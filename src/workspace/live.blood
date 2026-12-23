@@ -33,7 +33,7 @@ fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool, now: viz.ty
     viz.store.save_followup(w.live[i].thread, lane.followup, now)?
     w.live[i].lane = lane
     w.updates.push(.Followup { thread: w.live[i].thread, prompt: w.live[i].lane.followup.clone() })
-    if hurry { w.hurry(i) }
+    if hurry || w.live[i].lane.settle_due(now) { w.hurry(i) }
 }
 
 /// Cuts the turn off for what is waiting, if anything is.

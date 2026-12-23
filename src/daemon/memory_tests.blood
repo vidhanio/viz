@@ -363,3 +363,33 @@ test "a thread whose harness lost the session carries on with what was said" (se
         }
     }
 }
+
+test "a cold harness answers settings live and creates tuned threads in one step without a cache" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { InMemory(config, seed) } {
+            // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
+            let offered = sh("settings mock")?
+            assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")
+            // Invalid pick on `viz new` is refused before creating any thread.
+            assert sh("new --model huge bad")?.starts_with("viz: ")
+            assert sh("threads")?.contains("bad") == false
+            // Valid picks tune a live warm session in one command, with zero dummy turn.
+            let id = sh("new --model larg --effort high ready")?
+            assert sh("threads")?.contains("$id\tnew\tmock\tready")
+            assert sh("settings $id")?.contains("model\tlarge\tsmall large")
+            let _ = sh("send $id options")?
+            settle()
+            assert sh("show $id")?.contains("model=large effort=high mode=build")
+            // Live tuning on an idle warm session takes effect immediately on the next turn.
+            assert sh("set $id --effort low --mode plan")? == ""
+            let _ = sh("send $id options")?
+            settle()
+            assert sh("show $id")?.contains("model=large effort=low mode=plan")
+        }
+    }
+}

@@ -12,11 +12,21 @@ priv const HORIZON_MS: i64 = 3_600_000
 /// A turn being played, and the scripted agent it is with.
 priv struct Playing {
     start: viz.workspace.Start
-    turn: viz.run.Turn
+    session: viz.run.Session
+    prompted: bool = false
     trail: viz.git.Trail
     agent: viz.run.Scripted
     /// What the agent's command waits for.
     calling: Option<viz.types.CallId> = .None
+}
+
+/// An idle scripted session kept warm in `World`.
+priv struct WarmScripted {
+    thread: Option<viz.types.ThreadId>
+    harness: viz.types.HarnessName
+    cwd: str
+    session: viz.run.Session
+    agent: viz.run.Scripted
 }
 
 /// A bot that is on Discord, and what it was told to do there but hasn't yet.
@@ -31,6 +41,7 @@ priv struct Member {
 priv struct World {
     workspace: viz.workspace.Workspace
     playing: Vec<Playing> = []
+    warm: Vec<WarmScripted> = []
     members: Vec<Member>
     crew: viz.connector.discord.Crew = viz.connector.discord.Crew {}
     rng: std.rand.Rng
@@ -46,7 +57,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
-        try { world.with_mutex { mut w => w.workspace.handle(request, now())? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+        try { world.with_mutex { mut w => w.ask(request)? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
     }
     fn listen(on: |viz.client.News| -> bool) fails { viz.client.Error } {
         if !on(.Behind) { return }
@@ -60,6 +71,124 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
         }
         fail viz.client.Error.Down
     }
+}
+
+priv fn World.ask(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
+    needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
+{
+    match request {
+        .Settings { thread, harness } => {
+            let resolved = match w.workspace.probe_target(thread, harness, "/")? { .Ok(t) => t, .Err(why) => return .Refused { why } }
+            if thread is .Some(id) && w.workspace.is_busy(id) {
+                return w.workspace.handle(.Settings { thread, harness: harness.clone() }, now())?
+            }
+            let probed = w.probe_warm(resolved, []) catch { ProbeError { why } => return .Refused { why } }
+            if thread is .Some(id) {
+                let _ = w.workspace.apply_live_settings(id, resolved.harness, probed.session_id, probed.settings, [])?
+            }
+            return .Settings { harness: resolved.harness, settings: viz.settings.tuned(probed.settings, resolved.picks) }
+        }
+        .Create { dir, branch, harness, title, parent, picks } if !picks.is_empty() => {
+            let resolved = match w.workspace.probe_target(.None, harness, dir)? { .Ok(t) => t, .Err(why) => return .Refused { why } }
+            let probed = w.probe_warm(resolved, picks) catch { ProbeError { why } => return .Refused { why } }
+            let created = w.workspace.handle(.Create { dir: dir.clone(), branch: branch.clone(), harness: .Some(resolved.harness.clone()), title: title.clone(), parent, picks: [] }, now())?
+            if created is .Created { thread } {
+                let _ = w.workspace.apply_live_settings(thread, resolved.harness, probed.session_id, probed.settings, picks)?
+                w.adopt_warm(dir, resolved.harness, thread)
+            }
+            return created
+        }
+        .Set { thread, harness, picks } => {
+            let current = viz.store.thread(thread)?
+            let switching = if current is .Some(t) && harness is .Some(next) { t.harness != next } else { false }
+            let resolved = match w.workspace.probe_target(.Some(thread), harness, "/")? { .Ok(t) => t, .Err(why) => return .Refused { why } }
+            if switching { w.evict_warm(thread) }
+            if w.workspace.is_busy(thread) || picks.is_empty() {
+                return w.workspace.handle(.Set { thread, harness: harness.clone(), picks: picks.clone() }, now())?
+            }
+            let probed = w.probe_warm(resolved, picks) catch { ProbeError { why } => return .Refused { why } }
+            return w.workspace.apply_live_settings(thread, resolved.harness, probed.session_id, probed.settings, picks)?
+        }
+        _ => {}
+    }
+    let evict_id: Option<viz.types.ThreadId> = match request { .Undo { thread, .. } | .Delete { thread } => .Some(thread), _ => .None }
+    let reply = w.workspace.handle(request, now())?
+    if evict_id is .Some(id) && !(reply is .Refused { .. }) { w.evict_warm(id) }
+    reply
+}
+
+priv fn World.take_warm(mut w: World, thread: Option<viz.types.ThreadId>, harness: viz.types.HarnessName, cwd: str) -> Option<WarmScripted> {
+    for i in 0..w.warm.len() {
+        if w.warm[i].thread == thread && w.warm[i].harness == harness && w.warm[i].cwd == cwd {
+            return (try w.warm.swap_remove(i)).ok()
+        }
+    }
+    if thread is .Some {
+        for i in 0..w.warm.len() {
+            if w.warm[i].thread is .None && w.warm[i].harness == harness && w.warm[i].cwd == cwd {
+                return (try w.warm.swap_remove(i)).ok()
+            }
+        }
+    }
+    if thread is .None {
+        for i in 0..w.warm.len() {
+            if w.warm[i].harness == harness { return (try w.warm.swap_remove(i)).ok() }
+        }
+    }
+    .None
+}
+
+priv fn World.park_warm(mut w: World, move item: WarmScripted) {
+    if !item.session.is_idle() { return }
+    w.warm.retain { old => !(old.thread == item.thread && old.harness == item.harness) }
+    w.warm.push(move item)
+}
+
+priv fn World.adopt_warm(mut w: World, cwd: str, harness: viz.types.HarnessName, thread: viz.types.ThreadId) {
+    for i in 0..w.warm.len() {
+        if w.warm[i].thread is .None && w.warm[i].harness == harness && w.warm[i].cwd == cwd {
+            w.warm[i].thread = .Some(thread)
+            return
+        }
+    }
+}
+
+priv fn World.evict_warm(mut w: World, thread: viz.types.ThreadId) {
+    w.warm.retain { item => item.thread != .Some(thread) }
+}
+
+priv fn World.probe_warm(mut w: World, target: viz.workspace.ProbeTarget, tune: Vec<viz.settings.Pick>) -> Probed fails { ProbeError } {
+    let item = match w.take_warm(target.thread, target.harness, target.cwd) {
+        .Some(found) => found
+        .None => {
+            let session = viz.run.Session.open(target.cwd, target.origin, target.picks) catch {
+                e => fail ProbeError { why: end_reason(viz.run.failure(e)) }
+            }
+            WarmScripted {
+                thread: target.thread, harness: target.harness.clone(), cwd: target.cwd.clone(),
+                session, agent: viz.run.Scripted.new(w.rng.below(std.u64.MAX)),
+            }
+        }
+    }
+    while !item.session.is_idle() {
+        if item.session.dead_end(0) is .Some(end) { fail ProbeError { why: end_reason(end) } }
+        item.agent.exchange_session(mut item.session)
+    }
+    if !tune.is_empty() {
+        let all_picks = viz.settings.merge(target.picks, tune)
+        item.session.tune(all_picks) catch {
+            viz.settings.NotOffered { key, value, offers } =>
+                fail ProbeError { why: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() }
+            e => fail ProbeError { why: end_reason(viz.run.failure(e)) }
+        }
+        while !item.session.is_idle() {
+            if item.session.dead_end(0) is .Some(end) { fail ProbeError { why: end_reason(end) } }
+            item.agent.exchange_session(mut item.session)
+        }
+    }
+    let out = Probed { session_id: item.session.session_id(), settings: item.session.settings() }
+    w.park_warm(WarmScripted { thread: target.thread, ..item })
+    out
 }
 
 priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
@@ -103,10 +232,32 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
     std.sys.Clock.sleep(std.time.nanos(STEP_NS))
     let due = w.workspace.fire_timers(now())?
     for start in w.workspace.take_starts() {
-        let turn = viz.run.Turn.new(start.spec) catch { e => { w.workspace.ended(start.turn, viz.run.failure(e), now())?; continue } }
+        let warm_opt = w.take_warm(.Some(start.spec.thread), start.harness, start.spec.cwd)
+        let matched: Option<WarmScripted> = match warm_opt {
+            .Some(warm) if matches_origin(warm.session.session_id(), start.spec.origin) => .Some(warm)
+            _ => .None
+        }
+        let (session, agent, from_warm) = match matched {
+            .Some(warm) => (warm.session, warm.agent, true)
+            .None => {
+                let opened = viz.run.Session.open(start.spec.cwd, start.spec.origin, start.spec.picks) catch {
+                    e => { w.workspace.ended(start.turn, viz.run.failure(e), now())?; continue }
+                }
+                (opened, viz.run.Scripted.new(w.rng.below(std.u64.MAX)), false)
+            }
+        }
+        if from_warm && session.session_id() is .Some(sid) { w.workspace.note_session(start.turn, sid)? }
+        if from_warm && !start.spec.picks.is_empty() {
+            let tune_err: Option<viz.store.End> = try { session.tune(start.spec.picks)?; .None } catch {
+                viz.settings.NotOffered { key, value, offers } =>
+                    .Some(.Failed { error: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() })
+                e => .Some(viz.run.failure(e))
+            }
+            if tune_err is .Some(end) { w.workspace.ended(start.turn, end, now())?; continue }
+        }
         w.playing.push(Playing {
-            start: start.clone(), turn, agent: viz.run.Scripted.new(w.rng.below(std.u64.MAX))
-            trail: viz.git.Trail.begin(start.spec.cwd, start.spec.thread, start.turn)
+            start: start.clone(), session, prompted: false, agent,
+            trail: viz.git.Trail.begin(start.spec.cwd, start.spec.thread, start.turn),
         })
     }
     if !w.playing.is_empty() {
@@ -117,8 +268,16 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
             let at = (first + i) % all.len()
             if w.play(mut all[at])? { over.push(all[at].start.turn) }
         }
-        all.retain { p => !over.contains(p.start.turn) }
-        w.playing = all
+        for p in move all {
+            if over.contains(p.start.turn) {
+                if p.session.is_idle() {
+                    w.park_warm(WarmScripted {
+                        thread: .Some(p.start.spec.thread), harness: p.start.harness.clone(), cwd: p.start.spec.cwd.clone(),
+                        session: p.session, agent: p.agent,
+                    })
+                }
+            } else { w.playing.push(move p) }
+        }
     }
     let chatting = w.visit()?
     let updates = w.workspace.take_updates()
@@ -136,8 +295,14 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
 {
     let id = p.start.turn
-    let end = beat(mut p.turn, mut p.trail, w.workspace.take_commands(id), { mut t => p.agent.exchange(mut t) },
-        { step, change => w.workspace.follow(id, step, change)? })
+    if !p.prompted && p.session.is_idle() {
+        let prompt = if p.session.lost_session() { p.start.spec.afresh.clone() } else { p.start.spec.prompt.clone() }
+        let sent: Option<viz.store.End> = try { p.session.prompt(prompt)?; .None } catch { e => .Some(viz.run.failure(e)) }
+        if sent is .Some(how) { wrap_up(mut w.workspace, id, how, p.trail.changed())?; return true }
+        p.prompted = true
+    }
+    let end = beat_session(mut p.session, mut p.trail, w.workspace.take_commands(id, now()), { mut s => p.agent.exchange_session(mut s) },
+        { step, change => w.workspace.follow(id, step, change, now())? })
     if p.agent.take_command() is .Some(command) {
         if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.agent.ran(shell(p.start.spec.cwd, command)) }
     }
@@ -154,7 +319,7 @@ priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
     let printed = try {
         let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
         let .Some(request) = typed.request(here)? else { p.agent.ran("viz: not in this shell"); return }
-        let reply = w.workspace.handle(request, now())?
+        let reply = w.ask(request)?
         if reply is .Calling { call } { p.calling = .Some(call); return }
         std.text.join(viz.command.lines(reply)?, "\n")
     } catch {

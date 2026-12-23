@@ -1,0 +1,176 @@
+/// A live ACP session that outlives individual turns: opens once, tunes live, runs any number of prompts,
+/// and stays idle in the daemon's warm pool until reused, evicted, or closed.
+namespace viz.run
+
+/// What is needed to spawn a live harness process.
+pub struct OpenSpec {
+    pub harness: viz.config.Harness
+    pub thread: Option<viz.types.ThreadId>
+    pub cwd: str
+    pub origin: acp.Origin
+    pub picks: Vec<viz.settings.Pick> = []
+}
+
+/// How far a live session is in its lifecycle.
+priv enum SessionStage {
+    Opening
+    Tuning
+    Idle
+    Working
+    Stopping { kill_at: u64 }
+    Dead(viz.store.End)
+}
+
+pub struct Session {
+    priv client: acp.Client
+    priv unread: std.bytes.Bytes
+    priv tuner: viz.settings.Tuner
+    priv session_id: Option<acp.SessionId>
+    priv resumed_from: Option<acp.SessionId>
+    priv lost_session: bool
+    priv stage: SessionStage
+    priv steps: Vec<Step>
+    priv turn_end: Option<viz.store.End>
+}
+
+pub fn Session.open(cwd: str, origin: acp.Origin, picks: Vec<viz.settings.Pick> = []) -> Session fails { acp.Error } {
+    let resumed_from: Option<acp.SessionId> = if origin is .Resume(id) { .Some(id.clone()) } else { .None }
+    Session {
+        client: acp.Client.new(cwd, origin.clone())?, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new(picks),
+        session_id: .None, resumed_from, lost_session: false, stage: .Opening, steps: [], turn_end: .None,
+    }
+}
+
+/// Applies `picks` live against the idle session's current options.
+pub fn Session.tune(mut s: Session, picks: Vec<viz.settings.Pick>) fails { acp.Error, viz.settings.NotOffered } {
+    if !(s.stage is .Idle) { fail acp.Error.Busy }
+    s.tuner = viz.settings.Tuner.new(picks)
+    s.stage = .Tuning
+    s.advance_tuning()?
+}
+
+/// Starts a prompt turn on an idle session.
+pub fn Session.prompt(mut s: Session, text: str) fails { acp.Error } {
+    if !(s.stage is .Idle) { fail acp.Error.Busy }
+    s.lost_session = false
+    s.turn_end = .None
+    s.client.prompt(text)?
+    s.stage = .Working
+}
+
+/// Passes on what the owner wants during a running turn, at `now`.
+pub fn Session.order(mut s: Session, command: Command, now: u64) {
+    match command {
+        .Cancel => match s.stage {
+            .Opening | .Tuning => s.die(.Cancelled)
+            .Working => {
+                s.stage = .Stopping { kill_at: now + PATIENCE_NS }
+                s.client.cancel() catch { e => s.die(failure(e)) }
+            }
+            .Idle | .Stopping { .. } | .Dead(_) => {}
+        }
+        .Choose { id, choice } => s.client.choose(id, choice)
+        .Submit { id, content } => s.client.submit(id, content)
+    }
+}
+
+/// Everything to send the agent.
+pub fn Session.take_output(mut s: Session) -> std.bytes.Bytes { s.client.take_output() }
+
+/// Takes what the agent sent, however it was cut up.
+pub fn Session.receive(mut s: Session, bytes: [u8]) {
+    s.unread.push_bytes(bytes)
+    let at: u64 = 0
+    while !(s.stage is .Dead(_)) && line_end(s.unread, at) is .Some(end) {
+        let line = s.unread.view_range(at, end).to_vec()
+        at = end + 1
+        s.read(line) catch {
+            viz.settings.NotOffered { key, value, offers } =>
+                s.die(.Failed { error: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() })
+            e => s.die(failure(e))
+        }
+    }
+    s.unread.consume(at)
+}
+
+/// The agent process exited.
+pub fn Session.hung_up(mut s: Session) { s.die(.Failed { error: "the harness exited before finishing" }) }
+
+/// What has happened since the last call, oldest first.
+pub fn Session.take_steps(mut s: Session) -> Vec<Step> { std.mem.take(mut s.steps) }
+
+pub fn Session.is_idle(s: Session) -> bool { s.stage is .Idle }
+
+pub fn Session.is_dead(s: Session) -> bool { s.stage is .Dead(_) }
+
+pub fn Session.session_id(s: Session) -> Option<acp.SessionId> { s.session_id.clone() }
+
+pub fn Session.lost_session(s: Session) -> bool { s.lost_session }
+
+pub fn Session.settings(s: Session) -> Vec<viz.settings.Setting> { viz.settings.report(s.client.modes(), s.client.options()) }
+
+pub fn Session.dead_end(s: Session, now: u64) -> Option<viz.store.End> {
+    match s.stage {
+        .Dead(end) => .Some(end.clone())
+        .Stopping { kill_at } if now >= kill_at => .Some(.Cancelled)
+        _ => .None
+    }
+}
+
+/// Returns how the active turn ended, if it has finished (back to `Idle`) or died by `now`.
+pub fn Session.take_turn_end(mut s: Session, now: u64) -> Option<viz.store.End> {
+    if s.turn_end is .Some { return std.mem.replace(mut s.turn_end, .None) }
+    if s.stage is .Stopping { kill_at } && now >= kill_at {
+        s.stage = .Dead(.Cancelled)
+        return .Some(.Cancelled)
+    }
+    if s.stage is .Dead(end) { return .Some(end.clone()) }
+    .None
+}
+
+priv fn Session.die(mut s: Session, move end: viz.store.End) {
+    if !(s.stage is .Dead(_)) {
+        s.turn_end = .Some(end.clone())
+        s.stage = .Dead(end)
+    }
+}
+
+priv fn Session.read(mut s: Session, line: [u8]) fails { acp.Error, viz.settings.NotOffered } {
+    if s.client.receive(line)? is .Some(event) {
+        s.steps.push(.Heard(event.clone()))
+        match event {
+            .Tool(call) if may_have_written(call) => s.steps.push(.Wrote(call.id.clone()))
+            .Ready { session } if s.stage is .Opening => {
+                s.session_id = .Some(session.clone())
+                if s.resumed_from is .Some(before) && before != session { s.lost_session = true }
+                s.stage = .Tuning
+            }
+            .Config(_) | .Modes(_) if s.stage is .Working | .Stopping { .. } => s.steps.push(.Settled(s.settings()))
+            .Ended { reason } if s.stage is .Working | .Stopping { .. } => {
+                s.turn_end = .Some(if reason is .Cancelled { .Cancelled } else { .Completed })
+                s.stage = .Idle
+            }
+            _ => {}
+        }
+    }
+    if s.stage is .Tuning && !s.client.is_setting() { s.advance_tuning()? }
+}
+
+priv fn Session.advance_tuning(mut s: Session) fails { acp.Error, viz.settings.NotOffered } {
+    let now = s.settings()
+    match s.tuner.next(now)? {
+        .Some(step) => s.set(step)?
+        .None => {
+            s.steps.push(.Settled(now))
+            s.stage = .Idle
+        }
+    }
+}
+
+priv fn Session.set(mut s: Session, step: viz.settings.Step) fails { acp.Error } {
+    match step.control {
+        .Mode => s.client.set_mode(acp.ModeId.new(step.value))?
+        .Select => s.client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
+        .Switch => s.client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
+    }
+}

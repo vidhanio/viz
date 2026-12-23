@@ -18,8 +18,14 @@ priv enum Act {
     TakeBack
     Hurry
     Stop
-    /// A tool finished, and no other is running.
+    /// A tool started, cancelling any settle window.
+    Busy
+    /// A tool finished, and no other is running yet.
     Rest
+    /// The model started speaking after tools finished.
+    Speak
+    /// The settle window after `Rest` elapsed.
+    Settle
     End
 }
 
@@ -30,6 +36,8 @@ priv enum Bug {
     Forgets
     /// What waits is replaced by what is said after it.
     Replaces
+    /// Starting a second tool fails to cancel the settle window.
+    CutsBatch
 }
 
 @derive(Copy)
@@ -50,7 +58,7 @@ impl verify.Model<World, Act> for Lanes {
     fn actions(_m: Lanes, w: World, mut out: Vec<Act>) {
         if w.owed.len() < 2 { for prompt in ["a", "b"] { out.push(.Send { prompt: prompt.clone() }) } }
         if w.alive == 0 { return }
-        for act in [Act.TakeBack, .Hurry, .Stop, .Rest, .End] { out.push(act.clone()) }
+        for act in [Act.TakeBack, .Hurry, .Stop, .Busy, .Rest, .Speak, .Settle, .End] { out.push(act.clone()) }
     }
     fn step(m: Lanes, w: World, a: Act) -> Option<World> {
         let next = w.clone()
@@ -66,7 +74,15 @@ impl verify.Model<World, Act> for Lanes {
                 lane.add(prompt)
                 false
             }
-            .Hurry | .Rest => lane.hurry()
+            .Hurry => lane.hurry()
+            .Busy => {
+                if m.bug != .CutsBatch { lane.note_busy() }
+                if lane.rested_at is .Some { next.wrong = .Some("busy tool kept settle window armed") }
+                false
+            }
+            .Rest => { lane.note_rest(viz.types.Moment { ms: 100 }); false }
+            .Speak => lane.spoke()
+            .Settle => lane.settle_due(viz.types.Moment { ms: 100 + SETTLE_MS })
             .TakeBack | .Stop => {
                 let _ = lane.take_back()
                 next.owed = []
@@ -123,8 +139,8 @@ test "no order of sends, stops and endings overlaps turns, and whatever is said 
     lanes.liveness(space, .{ name: "lane" })
 }
 
-test "the check notices a lane that forgets what waits, or replaces it" {
-    for bug in [Bug.Forgets, .Replaces] {
+test "the check notices a lane that forgets, replaces, or cuts a busy tool batch" {
+    for bug in [Bug.Forgets, .Replaces, .CutsBatch] {
         verify.spec<Lanes, World, Act>(Lanes { bug }).try_explore(.{ name: "lane" }).verdict.assert_violated()
     }
 }

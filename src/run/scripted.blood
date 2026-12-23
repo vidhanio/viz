@@ -29,6 +29,18 @@ pub fn Scripted.exchange(mut a: Scripted, mut turn: Turn) {
     a.arriving.consume(size)
 }
 
+/// What `Process.exchange_session` does with a real harness.
+pub fn Scripted.exchange_session(mut a: Scripted, mut session: Session) {
+    a.take(session.take_output())
+    if a.arriving.len() == 0 {
+        if a.gone { session.hung_up() }
+        return
+    }
+    let size = a.rng.below(a.arriving.len() + 1)
+    session.receive(a.arriving.view_range(0, size))
+    a.arriving.consume(size)
+}
+
 /// The command the agent wants run, once. `ran` answers it.
 pub fn Scripted.take_command(mut a: Scripted) -> Option<str> { std.mem.replace(mut a.wanted, .None) }
 

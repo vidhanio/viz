@@ -30,7 +30,7 @@ pub struct BotName { priv text: str }
 pub struct HarnessName { priv text: str }
 
 /// Milliseconds since 1970, by the wall clock.
-@derive(Copy, Eq, Ord, Show, std.Json)
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
 @std.Json(transparent)
 pub struct Moment { pub ms: i64 }
 

@@ -1,5 +1,15 @@
 namespace viz.workspace
 
+/// What the daemon needs in order to open or reuse a live session outside the workspace lock.
+pub struct ProbeTarget {
+    pub harness: viz.types.HarnessName
+    pub config: viz.config.Harness
+    pub cwd: str
+    pub origin: acp.Origin
+    pub picks: Vec<viz.settings.Pick>
+    pub thread: Option<viz.types.ThreadId>
+}
+
 /// `old` with the owner's new picks on top, checked against what the harness offers.
 fn settle_all(offered: [viz.settings.Setting], old: [viz.settings.Pick], more: [viz.settings.Pick]) -> Vec<viz.settings.Pick>
     fails { viz.settings.NotOffered }
@@ -9,12 +19,51 @@ fn settle_all(offered: [viz.settings.Setting], old: [viz.settings.Pick], more: [
     viz.settings.merge(old, settled)
 }
 
-/// A harness's seat in a thread, or a new one. A thread it hasn't run in yet goes by what it offered elsewhere.
+/// A harness's seat in a thread, or an empty one.
 fn seat_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> viz.store.Seat needs { sql.Db } fails { sql.Error } {
-    let usual = viz.store.usual(harness)?
-    let .Some(seat) = viz.store.seat(thread, harness)? else { return usual }
-    if seat.settings.is_empty() { seat.settings = usual.settings }
-    seat
+    viz.store.seat(thread, harness)? ?? viz.store.Seat {}
+}
+
+/// Resolves which harness, directory and existing session a live probe should talk to.
+pub fn Workspace.probe_target(
+    w: Workspace, id: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>, fallback_dir: str,
+) -> std.Result<ProbeTarget, str> needs { sql.Db } fails { sql.Error } {
+    let (own, cwd): (Option<viz.types.HarnessName>, str) = match id {
+        .Some(thread) => match viz.store.thread(thread)? {
+            .Some(found) => (.Some(found.harness.clone()), found.cwd.clone())
+            .None => return .Err("there is no thread $thread")
+        }
+        .None => (w.default_harness.clone(), fallback_dir.clone())
+    }
+    let .Some(name) = if harness is .Some { harness.clone() } else { own } else { return .Err("say which harness") }
+    let config = w.harnesses.get(name) catch { std.NotFound {} => return .Err("no harness is called $name") }
+    let (origin, picks): (acp.Origin, Vec<viz.settings.Pick>) = match id {
+        .Some(thread) => {
+            let seat = seat_in(thread, name)?
+            let o: acp.Origin = match seat.session { .Some(s) => .Resume(s.clone()), .None => .New }
+            (o, seat.picks.clone())
+        }
+        .None => (.New, [])
+    }
+    .Ok(ProbeTarget { harness: name, config, cwd, origin, picks, thread: id })
+}
+
+/// Whether `thread` has a turn running right now.
+pub fn Workspace.is_busy(w: Workspace, thread: viz.types.ThreadId) -> bool { w.find(thread) is .Some }
+
+/// Persists what a live session reported (and optionally tuned to) for `thread`.
+pub fn Workspace.apply_live_settings(
+    mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.HarnessName,
+    session: Option<acp.SessionId>, settings: Vec<viz.settings.Setting>, more_picks: Vec<viz.settings.Pick>,
+) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
+    let seat = seat_in(id, harness)?
+    let settled = settle_all(settings.view_of(), seat.picks, more_picks) catch { e => return refused(e.message()) }
+    if harness != thread.harness { viz.store.change_harness(id, harness)? }
+    if session is .Some(sid) { viz.store.save_warm_session(id, harness, sid)? }
+    viz.store.save_settings(id, harness, settings.view_of(), settled)?
+    w.thread_changed(id)?
+    .Done
 }
 
 /// Takes effect with the next turn, so a running one is left alone.
@@ -28,8 +77,6 @@ fn Workspace.set(mut w: Workspace, id: viz.types.ThreadId, harness: Option<viz.t
     let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
     if next != thread.harness { viz.store.change_harness(id, next)? }
     viz.store.save_settings(id, next, seat.settings, settled)?
-    // What an agent or a bot is set to says nothing about what a person wants next.
-    if thread.parent is .None && thread.bot is .None { viz.store.save_usual(next, seat.settings, settled)? }
     w.thread_changed(id)?
     .Done
 }
@@ -46,6 +93,6 @@ fn Workspace.settings(w: Workspace, id: Option<viz.types.ThreadId>, harness: Opt
     }
     let .Some(name) = if harness is .Some { harness.clone() } else { own } else { return refused("say which harness") }
     if !w.harnesses.contains(name) { return refused("no harness is called $name") }
-    let seat = match id { .Some(thread) => seat_in(thread, name)?, .None => viz.store.usual(name)? }
+    let seat = match id { .Some(thread) => seat_in(thread, name)?, .None => viz.store.Seat {} }
     .Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }
 }

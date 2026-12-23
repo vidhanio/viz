@@ -51,11 +51,17 @@ check() { # NAME COMMAND...
 serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
 listen
 "$viz" watch >"$dir/watched" & sleep 0.1
+check "cold harness answers settings live"       has "small large" "$viz" settings mock
+tuned=$("$viz" new --model large --effort high tuned)
+check "new thread tunes live in one step"        has "tuned" "$viz" threads
+send "$tuned" "options" >/dev/null
+check "tuned thread runs with its live picks"    has "model=large effort=high" "$viz" show "$tuned"
 a=$(create)
 send "$a" "hello there" >/dev/null
 check "a turn completes"                         is completed statuses "$a"
-check "its harness is gone"                      is 0 harnesses
+before_warm=$(harnesses)
 send "$a" "wait-cancel" >/dev/null
+check "a second turn reuses the warm harness"    is "$before_warm" harnesses
 check "a second turn runs"                       is "completed running" statuses "$a"
 "$viz" stop "$a"
 check "stopping ends it"                         is "completed cancelled" statuses "$a"
@@ -72,7 +78,7 @@ once  "watching misses nothing"                  1 grep -c '"behind"' "$dir/watc
 
 many=(); for _ in $(seq 12); do many+=("$(create)"); done
 for t in "${many[@]}"; do send "$t" wait-cancel >/dev/null & done; sleep 0.05
-check "twelve threads run at once"               is 12 harnesses
+check "twelve threads run at once"               sh -c '[ "$(pgrep -fc "^'"$dir"'/harness")" -ge 12 ]'
 check "updates are numbered without a gap"       is 0 awk '/^id:/{n=$2; if (p && n != p+1) g++; p=n} END{print g+0}' "$dir/updates"
 once  "clients heard the updates"                true sh -c "[ \$(grep -c '^id:' '$dir/updates') -gt 30 ] && echo true"
 ticks() { awk '{print $14+$15}' "/proc/$daemon/stat"; }

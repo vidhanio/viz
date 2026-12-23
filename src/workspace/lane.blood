@@ -1,11 +1,17 @@
 /// Decides when a thread's prompts run. Knows nothing of processes, storage or clients.
 namespace viz.workspace
 
+/// How long to wait after the last tool finishes before cancelling for a waiting message.
+/// Lets a sequential batch of edits or writes finish together instead of cutting between them.
+pub const SETTLE_MS: i64 = 400
+
 /// A turn in progress. A thread without one has no lane.
 @derive(Eq, Hash, Show)
 pub struct Lane {
-    /// What to ask next. It waits until no tool is running, so that nothing is cut off halfway.
+    /// What to ask next. It waits until a tool batch settles, or the turn ends.
     followup: Option<str> = .None
+    /// When the last tool finished and no other has started yet.
+    rested_at: Option<viz.types.Moment> = .None
     /// Told to stop, and not over yet.
     stopping: bool = false
 }
@@ -21,3 +27,20 @@ pub fn Lane.stop(mut lane: Lane) -> bool { !std.mem.replace(mut lane.stopping, t
 
 /// Makes way for what is waiting, if anything is. Returns whether the turn still has to be told to stop.
 pub fn Lane.hurry(mut lane: Lane) -> bool { lane.followup is .Some && lane.stop() }
+
+/// A tool is now running, so any settle window from an earlier tool is over.
+pub fn Lane.note_busy(mut lane: Lane) { lane.rested_at = .None }
+
+/// No tool is running after a tool finished at `now`.
+pub fn Lane.note_rest(mut lane: Lane, now: viz.types.Moment) {
+    if lane.rested_at is .None { lane.rested_at = .Some(now) }
+}
+
+/// The model started speaking after tools finished: the tool batch is over, so steer now if anything waits.
+pub fn Lane.spoke(mut lane: Lane) -> bool { lane.rested_at is .Some && lane.hurry() }
+
+/// Whether the settle window since the last tool has passed and the turn should be stopped for what waits.
+pub fn Lane.settle_due(mut lane: Lane, now: viz.types.Moment) -> bool {
+    if lane.rested_at is .Some(at) && now.ms - at.ms >= SETTLE_MS { return lane.hurry() }
+    false
+}

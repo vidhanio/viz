@@ -8,9 +8,15 @@ priv const READ_SLICE_NS: u64 = 20_000_000
 pub linear struct Process { priv child: std.sys.IoChild }
 
 pub fn Process.start(spec: Spec) -> Process needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    Process.start_open(OpenSpec {
+        harness: spec.harness.clone(), thread: .Some(spec.thread), cwd: spec.cwd.clone(), origin: spec.origin.clone(), picks: spec.picks.clone(),
+    })?
+}
+
+pub fn Process.start_open(spec: OpenSpec) -> Process needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.argv_command(spec.harness.command)
     std.sys.in_dir(mut command, spec.cwd)
-    command.env = .Some(environment(spec))
+    command.env = .Some(open_environment(spec))
     let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
     Process { child: std.sys.spawn_io(command, options)? }
 }
@@ -26,14 +32,26 @@ pub fn Process.exchange(mut p: Process, mut turn: Turn) fails { std.sys.IoError 
     if got > 0 { turn.receive(more.view_of()) } else { turn.hung_up() }
 }
 
+/// Sends what a live session has to say, then waits a moment for an answer and hands it over.
+pub fn Process.exchange_session(mut p: Process, mut session: Session) fails { std.sys.IoError } {
+    p.child.write_all(session.take_output().view_of())?
+    let more = std.bytes.Bytes.new()
+    let got = p.child.read_stdout_within(mut more, READ_SLICE_NS) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => return
+        _ => ?
+    }
+    if got > 0 { session.receive(more.view_of()) } else { session.hung_up() }
+}
+
 pub fn Process.stop(move p: Process) needs { std.sys.Process } {
     let Process { child } = move p
     std.sys.IoChild.abort(move child)
 }
 
 /// The daemon's own environment with the harness's settings over it. `VIZ_THREAD` lets an agent name its own thread.
-priv fn environment(spec: Spec) -> Vec<str> needs { std.sys.Env } {
-    let all: Vec<str> = ["VIZ_THREAD=${spec.thread}"]
+priv fn open_environment(spec: OpenSpec) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    if spec.thread is .Some(id) { all.push("VIZ_THREAD=$id") }
     for (name, value) in std.sys.Env.vars() {
         if name != "VIZ_THREAD" && !spec.harness.env.contains_str(name) { all.push("$name=$value") }
     }

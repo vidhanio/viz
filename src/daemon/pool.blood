@@ -1,0 +1,275 @@
+/// Live warm ACP sessions kept idle between turns so settings are always live and follow-ups start in <1 ms.
+namespace viz.daemon
+
+/// Most idle warm sessions kept alive at once (oldest unused is evicted first).
+priv const MAX_WARM: u64 = 8
+
+/// Idle sessions unused for this long are stopped cleanly.
+priv const IDLE_TTL_NS: u64 = 15 * 60 * 1_000_000_000
+
+/// Maximum time a cold probe/tune handshake may take before giving up.
+priv const PROBE_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// A live idle harness process and its ACP session. Must be parked or stopped.
+pub linear struct Warm {
+    pub thread: Option<viz.types.ThreadId>
+    pub harness: viz.types.HarnessName
+    pub cwd: str
+    pub session: viz.run.Session
+    pub process: viz.run.Process
+    pub last_used_ns: u64
+}
+
+/// Live session metadata returned by probing or tuning a harness.
+pub struct Probed {
+    pub session_id: Option<acp.SessionId>
+    pub settings: Vec<viz.settings.Setting>
+}
+
+@derive(Eq, Show)
+pub struct ProbeError { pub why: str }
+
+/// Manages warm live harness sessions across the daemon's request handlers and turn runners.
+service Pool {
+    fn checkout(thread: viz.types.ThreadId, harness: viz.types.HarnessName, cwd: str, origin: acp.Origin) -> Option<Warm>
+    fn park(move warm: Warm)
+    fn evict(thread: viz.types.ThreadId)
+    fn adopt(cwd: str, harness: viz.types.HarnessName, thread: viz.types.ThreadId)
+    fn reap()
+    fn probe(target: viz.workspace.ProbeTarget, tune: Vec<viz.settings.Pick>) -> Probed fails { ProbeError }
+    fn close_all()
+}
+
+priv fn stop_warm(move warm: Warm) needs { std.sys.Process } {
+    let Warm { process, .. } = move warm
+    viz.run.Process.stop(move process)
+}
+
+/// One warm slot stored behind an `Option` inside `PoolState` so `Mutex` can swap entries cleanly.
+priv struct PoolState {
+    items: Vec<Warm>
+}
+
+priv fn new_pool_state() -> std.sync.Shared<std.sync.Mutex<PoolState>> {
+    std.sync.Shared.new_mutex(PoolState { items: [] })
+}
+
+priv fn drop_pool_state(move shared: std.sync.Shared<std.sync.Mutex<PoolState>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move shared) { move st =>
+        let PoolState { items } = move st
+        items.drain_with { move warm => stop_warm(move warm) }
+    }
+}
+
+layer OpenPool: Pool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let shared: std.sync.Shared<std.sync.Mutex<PoolState>> = new_pool_state()
+    defer drop_pool_state(move shared)
+
+    fn checkout(thread: viz.types.ThreadId, harness: viz.types.HarnessName, cwd: str, origin: acp.Origin) -> Option<Warm> {
+        let found = take_matching(shared, .Some(thread), harness, cwd)
+        let .Some(warm) = move found else { return .None }
+        if matches_origin(warm.session.session_id(), origin) { return .Some(move warm) }
+        stop_warm(move warm)
+        .None
+    }
+
+    fn park(move warm: Warm) {
+        if !warm.session.is_idle() { stop_warm(move warm); return }
+        let Warm { thread, harness, cwd, session, process, .. } = move warm
+        let stamped = Warm { thread, harness, cwd, session, process, last_used_ns: std.sys.Clock.now() }
+        let evicted = park_into(shared, move stamped)
+        evicted.drain_with { move old => stop_warm(move old) }
+    }
+
+    fn evict(thread: viz.types.ThreadId) {
+        let evicted = take_thread(shared, thread)
+        evicted.drain_with { move old => stop_warm(move old) }
+    }
+
+    fn adopt(cwd: str, harness: viz.types.HarnessName, thread: viz.types.ThreadId) {
+        shared.with_mutex { mut st =>
+            for i in 0..st.items.len() {
+                if st.items[i].thread is .None && st.items[i].harness == harness && st.items[i].cwd == cwd {
+                    st.items[i].thread = .Some(thread)
+                    break
+                }
+            }
+        }
+    }
+
+    fn reap() {
+        let cutoff = std.sys.Clock.now()
+        let evicted = take_expired(shared, cutoff)
+        evicted.drain_with { move old => stop_warm(move old) }
+    }
+
+    fn probe(target: viz.workspace.ProbeTarget, tune: Vec<viz.settings.Pick>) -> Probed fails { ProbeError } {
+        let existing = take_matching(shared, target.thread, target.harness, target.cwd)
+        let warm = match move existing {
+            .Some(w) => move w
+            .None => spawn_warm(target)?
+        }
+        let all_picks = if tune.is_empty() { [] } else { viz.settings.merge(target.picks, tune) }
+        let tuned = drive_warm(move warm, all_picks)?
+        let result = Probed { session_id: tuned.session.session_id(), settings: tuned.session.settings() }
+        let Warm { harness: h, cwd: c, session: s, process: p, .. } = move tuned
+        let parked = Warm { thread: target.thread, harness: h, cwd: c, session: s, process: p, last_used_ns: std.sys.Clock.now() }
+        let evicted = park_into(shared, move parked)
+        evicted.drain_with { move old => stop_warm(move old) }
+        result
+    }
+
+    fn close_all() {
+        let drained: Vec<Warm> = shared.with_mutex { mut st => std.mem.take(mut st.items) }
+        drained.drain_with { move warm => stop_warm(move warm) }
+    }
+}
+
+priv fn matches_origin(live_id: Option<acp.SessionId>, origin: acp.Origin) -> bool {
+    match origin {
+        .Resume(wanted) => live_id == .Some(wanted.clone())
+        .New => true
+    }
+}
+
+priv fn take_matching(
+    shared: std.sync.Shared<std.sync.Mutex<PoolState>>, thread: Option<viz.types.ThreadId>, harness: viz.types.HarnessName, cwd: str,
+) -> Option<Warm> {
+    shared.with_mutex { mut st =>
+        for i in 0..st.items.len() {
+            if st.items[i].thread == thread && st.items[i].harness == harness && st.items[i].cwd == cwd {
+                return (try st.items.swap_remove(i)).ok()
+            }
+        }
+        // If looking for a thread's session, adopt an unattached probe session for the same harness and directory.
+        if thread is .Some {
+            for i in 0..st.items.len() {
+                if st.items[i].thread is .None && st.items[i].harness == harness && st.items[i].cwd == cwd {
+                    return (try st.items.swap_remove(i)).ok()
+                }
+            }
+        }
+        // If looking for a harness-level probe (`thread: None`), reuse any idle session on that harness.
+        if thread is .None {
+            for i in 0..st.items.len() {
+                if st.items[i].harness == harness {
+                    return (try st.items.swap_remove(i)).ok()
+                }
+            }
+        }
+        .None
+    }
+}
+
+priv fn park_into(shared: std.sync.Shared<std.sync.Mutex<PoolState>>, move warm: Warm) -> Vec<Warm> {
+    shared.with_mutex { mut st =>
+        let evicted: Vec<Warm> = []
+        let i = 0u64
+        while i < st.items.len() {
+            if st.items[i].thread == warm.thread && st.items[i].harness == warm.harness {
+                if (try st.items.swap_remove(i)) is .Ok(old) { evicted.push(move old) }
+            } else { i += 1 }
+        }
+        while st.items.len() >= MAX_WARM {
+            let oldest = 0u64
+            for j in 1..st.items.len() {
+                if st.items[j].last_used_ns < st.items[oldest].last_used_ns { oldest = j }
+            }
+            if (try st.items.swap_remove(oldest)) is .Ok(old) { evicted.push(move old) } else { break }
+        }
+        st.items.push(move warm)
+        evicted
+    }
+}
+
+priv fn take_thread(shared: std.sync.Shared<std.sync.Mutex<PoolState>>, thread: viz.types.ThreadId) -> Vec<Warm> {
+    shared.with_mutex { mut st =>
+        let out: Vec<Warm> = []
+        let i = 0u64
+        while i < st.items.len() {
+            if st.items[i].thread == .Some(thread) {
+                if (try st.items.swap_remove(i)) is .Ok(old) { out.push(move old) }
+            } else { i += 1 }
+        }
+        out
+    }
+}
+
+priv fn take_expired(shared: std.sync.Shared<std.sync.Mutex<PoolState>>, now_ns: u64) -> Vec<Warm> {
+    shared.with_mutex { mut st =>
+        let out: Vec<Warm> = []
+        let i = 0u64
+        while i < st.items.len() {
+            if now_ns >= st.items[i].last_used_ns && now_ns - st.items[i].last_used_ns >= IDLE_TTL_NS {
+                if (try st.items.swap_remove(i)) is .Ok(old) { out.push(move old) }
+            } else { i += 1 }
+        }
+        out
+    }
+}
+
+priv fn spawn_warm(target: viz.workspace.ProbeTarget) -> Warm
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { ProbeError }
+{
+    let session = viz.run.Session.open(target.cwd, target.origin, target.picks) catch {
+        e => fail ProbeError { why: end_reason(viz.run.failure(e)) }
+    }
+    let open_spec = viz.run.OpenSpec {
+        harness: target.config.clone(), thread: target.thread, cwd: target.cwd.clone(),
+        origin: target.origin.clone(), picks: target.picks.clone(),
+    }
+    let process = viz.run.Process.start_open(open_spec) catch {
+        std.sys.IoError { kind, path } => fail ProbeError { why: "$path: ${kind.message()}" }
+    }
+    Warm {
+        thread: target.thread, harness: target.harness.clone(), cwd: target.cwd.clone(),
+        session, process, last_used_ns: std.sys.Clock.now(),
+    }
+}
+
+priv fn drive_warm(move warm: Warm, tune: Vec<viz.settings.Pick>) -> Warm
+    needs { std.sys.Clock, std.sys.Process } fails { ProbeError }
+{
+    let deadline = std.sys.Clock.now() + PROBE_TIMEOUT_NS
+    let Warm { thread, harness, cwd, session, process, last_used_ns } = move warm
+    let failed: Option<str> = .None
+    if !session.is_idle() {
+        failed = settle_session(mut process, mut session, deadline)
+    }
+    if failed is .None && !tune.is_empty() {
+        let tune_err: Option<str> = try { session.tune(tune)?; .None } catch {
+            viz.settings.NotOffered { key, value, offers } =>
+                .Some(viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message())
+            e => .Some(end_reason(viz.run.failure(e)))
+        }
+        if tune_err is .Some(why) { failed = .Some(why) }
+        else if !session.is_idle() { failed = settle_session(mut process, mut session, deadline) }
+    }
+    if failed is .Some(why) {
+        viz.run.Process.stop(move process)
+        fail ProbeError { why }
+    }
+    Warm { thread, harness, cwd, session, process, last_used_ns }
+}
+
+priv fn settle_session(mut process: viz.run.Process, mut session: viz.run.Session, deadline: u64) -> Option<str>
+    needs { std.sys.Clock }
+{
+    while !session.is_idle() {
+        let now_ns = std.sys.Clock.now()
+        if session.dead_end(now_ns) is .Some(end) { return .Some(end_reason(end)) }
+        if now_ns >= deadline { return .Some("the harness did not answer in time") }
+        let io = try process.exchange_session(mut session)
+        if io is .Err(std.sys.IoError { kind, path }) { return .Some("$path: ${kind.message()}") }
+    }
+    .None
+}
+
+priv fn end_reason(end: viz.store.End) -> str {
+    match end {
+        .Failed { error } => error.clone()
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+        .Completed => "completed"
+    }
+}

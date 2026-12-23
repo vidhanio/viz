@@ -64,28 +64,37 @@ priv fn tool(id: str, move status: acp.ToolStatus) -> acp.Event {
     })
 }
 
-test "what is said meanwhile waits as one prompt until no tool is running" {
+test "what is said meanwhile waits as one prompt until a tool batch settles" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        w.heard(turn, tool("a", .InProgress))?
-        w.heard(turn, tool("b", .Pending))?
+        w.heard(turn, tool("a", .InProgress), at(10))?
+        w.heard(turn, tool("b", .Pending), at(10))?
         let _ = w.take_updates()
         assert send(mut w, thread, "two", false)? == viz.types.TurnId.new(0)
         assert send(mut w, thread, "three", false)? == viz.types.TurnId.new(0)
         assert w.take_updates() == [.Followup { thread, prompt: .Some("two") }, .Followup { thread, prompt: .Some("two\n\nthree") }]
         assert w.handle(.Open { thread }, at(3))? is .Opened { followup: .Some(waiting), .. } && waiting == "two\n\nthree"
-        w.heard(turn, .Text("hm"))?
-        w.heard(turn, tool("a", .Completed))?
-        assert w.take_commands(turn).is_empty()
-        w.heard(turn, tool("b", .Failed))?
-        assert w.take_commands(turn) == [.Cancel]
-        w.ended(turn, .Cancelled, at(4))?
+        w.heard(turn, .Text("hm"), at(15))?
+        w.heard(turn, tool("a", .Completed), at(20))?
+        assert w.take_commands(turn, at(20)).is_empty()
+        w.heard(turn, tool("b", .Failed), at(30))?
+        // Within the settle window a follow-on tool in the same batch cancels the pending steer.
+        assert w.take_commands(turn, at(100)).is_empty()
+        w.heard(turn, tool("c", .InProgress), at(120))?
+        assert w.take_commands(turn, at(600)).is_empty()
+        w.heard(turn, tool("c", .Completed), at(700))?
+        assert w.take_commands(turn, at(700 + SETTLE_MS - 1)).is_empty()
+        assert w.take_commands(turn, at(700 + SETTLE_MS)) == [.Cancel]
+        w.ended(turn, .Cancelled, at(1200))?
         let next = started(w.take_starts())
         assert next != viz.types.TurnId.new(0) && viz.store.turns(thread, .None, 1)?[0].prompt == "two\n\nthree"
-        // Nothing waits now, so tools come and go.
-        w.heard(next, tool("c", .Completed))?
-        assert w.take_commands(next).is_empty()
+        // Post-tool speech after resting steers immediately without waiting out the window.
+        let _ = send(mut w, thread, "four", false)?
+        w.heard(next, tool("d", .Completed), at(1300))?
+        assert w.take_commands(next, at(1300)).is_empty()
+        w.heard(next, .Thought("next"), at(1310))?
+        assert w.take_commands(next, at(1310)) == [.Cancel]
     }
 }
 

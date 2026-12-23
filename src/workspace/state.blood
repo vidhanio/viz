@@ -20,7 +20,7 @@ pub struct Workspace {
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
 
 /// A turn to run.
-pub struct Start { pub turn: viz.types.TurnId, pub spec: viz.run.Spec }
+pub struct Start { pub turn: viz.types.TurnId, pub harness: viz.types.HarnessName, pub spec: viz.run.Spec }
 
 pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = []) -> Workspace {
     Workspace {
@@ -34,8 +34,9 @@ pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut 
 pub fn Workspace.take_posts(mut w: Workspace) -> Vec<Post> { std.mem.take(mut w.posts) }
 
 /// What the harness running `turn` should be told, oldest first.
-pub fn Workspace.take_commands(mut w: Workspace, turn: viz.types.TurnId) -> Vec<viz.run.Command> {
+pub fn Workspace.take_commands(mut w: Workspace, turn: viz.types.TurnId, now: viz.types.Moment = viz.types.Moment { ms: 0 }) -> Vec<viz.run.Command> {
     let .Some(i) = w.find_turn(turn) else { return [] }
+    if w.live[i].lane.settle_due(now) { w.live[i].commands.push(.Cancel) }
     std.mem.take(mut w.live[i].commands)
 }
 
@@ -151,16 +152,16 @@ priv fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str
 }
 
 /// Something happened in `turn`. `change` is what it did to files, if anything.
-pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     match step {
-        .Heard(event) => w.heard(turn, event)?
+        .Heard(event) => w.heard(turn, event, now)?
         .Settled(settings) => w.settled(turn, settings)?
         .Wrote(tool) => if change is .Some(done) { w.changed(turn, .Some(tool.clone()), done)? }
     }
 }
 
 /// The harness running `turn` did something.
-pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Event) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Event, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     match event {
         .Ready { session } => viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)?
@@ -179,8 +180,12 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Even
         entry => viz.store.save_entry(turn, place, entry)?
     }
     if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
-    // ACP can't add to a running turn. Between tools, stopping it loses the least.
-    if event is .Tool(_) && w.live[i].transcript.at_rest() { w.hurry(i) }
+    // ACP can't add to a running turn. Let a sequential tool batch settle, or steer on the first post-tool speech.
+    match event {
+        .Tool(_) => if w.live[i].transcript.at_rest() { w.live[i].lane.note_rest(now) } else { w.live[i].lane.note_busy() }
+        .Text(_) | .Thought(_) => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
+        _ => {}
+    }
 }
 
 /// The harness running `turn` is ready for its prompt, or changed what it offers since.
@@ -191,8 +196,13 @@ pub fn Workspace.settled(mut w: Workspace, turn: viz.types.TurnId, settings: Vec
     let seat = viz.store.seat(id, harness)? ?? viz.store.Seat {}
     let picks = viz.settings.follow(seat.picks, seat.settings, settings)
     viz.store.save_settings(id, harness, settings, picks)?
-    viz.store.save_usual(harness, settings, viz.store.usual(harness)?.picks)?
     w.thread_changed(id)?
+}
+
+/// Records that `turn` ran on an already-warm `session`, advancing `seat.seen` so later turns don't resend handoff.
+pub fn Workspace.note_session(mut w: Workspace, turn: viz.types.TurnId, session: acp.SessionId) needs { sql.Db } fails { sql.Error } {
+    let .Some(i) = w.find_turn(turn) else { return }
+    viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)?
 }
 
 /// Files changed while `turn` ran, by `tool` if one was running.
@@ -269,10 +279,10 @@ priv fn Workspace.create(
     }
     if !w.harnesses.contains(harness) { return refused("no harness is called $harness") }
     if parent is .Some(id) && viz.store.thread(id)? is .None { return refused("there is no thread $id to work for") }
-    // Agents hand on what they work with. Anyone else gets what was last chosen.
+    // Agents hand on what they work with. Fresh threads start from the harness's own live defaults.
     let seat = match parent {
         .Some(id) => seat_in(id, harness)?
-        .None => viz.store.usual(harness)?
+        .None => viz.store.Seat {}
     }
     let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
     let at = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
@@ -280,7 +290,6 @@ priv fn Workspace.create(
         title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent,
     }, now)?
     viz.store.save_settings(id, harness, seat.settings, settled)?
-    if parent is .None { viz.store.save_usual(harness, seat.settings, settled)? }
     w.thread_changed(id)?
     .Created { thread: id }
 }
@@ -326,7 +335,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
-    w.starts.push(Start { turn, spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() } })
+    w.starts.push(Start { turn, harness: thread.harness.clone(), spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() } })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })
     }

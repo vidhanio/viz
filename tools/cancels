@@ -29,7 +29,8 @@ for _ in $(seq 8); do storm & storms+=($!); done
 status=0; for one in "${storms[@]}"; do wait "$one" || status=1; done
 sleep 0.5; after=$(fds); left=$(pgrep -fc "^$dir/harness")
 kill $daemon; wait $daemon || status=1
+sleep 0.1; survivors=$(pgrep -fc "^$dir/harness")
 cancelled=$(sqlite3 "$dir/viz.db" "SELECT count(*) FROM turns WHERE status = 'cancelled'")
 sqlite3 "$dir/viz.db" "SELECT status, error, count(*) FROM turns WHERE status <> 'cancelled' GROUP BY 1, 2"
-echo "$cancelled cancels of $((8 * each)), $left harnesses left, descriptors $before to $after"
-[ $status = 0 ] && [ "$cancelled" = $((8 * each)) ] && [ "$left" = 0 ] && [ "$after" -le $((before + 2)) ]
+echo "$cancelled cancels of $((8 * each)), $left warm ($survivors after stop), descriptors $before to $after"
+[ $status = 0 ] && [ "$cancelled" = $((8 * each)) ] && [ "$left" -le 8 ] && [ "$survivors" = 0 ] && [ "$after" -le $((before + left * 3 + 2)) ]

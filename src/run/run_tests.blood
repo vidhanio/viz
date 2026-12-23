@@ -108,3 +108,34 @@ test "ending a turn kills what the harness left running" {
         assert is_gone_within(pid, 100)
     }
 }
+
+test "a live session opens without prompting, tunes live, and runs several turns on one script" (seed: u64) {
+    let agent = Scripted.new(seed)
+    let session = Session.open("/repo", .New, [viz.settings.Pick { key: "model", value: "large" }])?
+    while !session.is_idle() && !session.is_dead() { agent.exchange_session(mut session) }
+    assert session.is_idle() && session.session_id() == .Some(acp.SessionId.new("scripted"))
+    assert viz.settings.find(session.settings(), "model") is .Some(i) && session.settings()[i].current == "large"
+
+    session.tune([viz.settings.Pick { key: "effort", value: "high" }])?
+    while !session.is_idle() && !session.is_dead() { agent.exchange_session(mut session) }
+    assert session.is_idle()
+
+    session.prompt("options")?
+    let said: Vec<str> = []
+    loop {
+        agent.exchange_session(mut session)
+        for step in session.take_steps() { if step is .Heard(.Text(t)) { said.push(t.clone()) } }
+        if session.take_turn_end(0) is .Some(end) { assert end is .Completed; break }
+    }
+    assert session.is_idle() && std.text.join(said, "") == "model=large effort=high mode=build"
+
+    // Second turn reuses the exact same live session without reopening.
+    session.prompt("hello again")?
+    let second: Vec<str> = []
+    loop {
+        agent.exchange_session(mut session)
+        for step in session.take_steps() { if step is .Heard(.Text(t)) { second.push(t.clone()) } }
+        if session.take_turn_end(0) is .Some(end) { assert end is .Completed; break }
+    }
+    assert session.is_idle() && std.text.join(second, "") == "echo: hello again"
+}

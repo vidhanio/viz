@@ -123,7 +123,7 @@ priv fn Turn.read(mut t: Turn, line: [u8]) fails { acp.Error, viz.settings.NotOf
     if t.client.receive(line)? is .Some(event) {
         t.steps.push(.Heard(event.clone()))
         match event {
-            .Tool(call) if call.may_have_written() => t.steps.push(.Wrote(call.id.clone()))
+            .Tool(call) if may_have_written(call) => t.steps.push(.Wrote(call.id.clone()))
             .Ready { session } if t.stage is .Opening => {
                 if t.resumed is .Some(before) && before.0 != session { t.prompt = before.1.clone() }
                 t.stage = .Tuning
@@ -156,7 +156,7 @@ priv fn Turn.set(mut t: Turn, step: viz.settings.Step) fails { acp.Error } {
 }
 
 /// Whether a tool is done and could have changed files. Anything a harness calls by an unknown kind could.
-priv fn acp.ToolCall.may_have_written(call: acp.ToolCall) -> bool {
+fn may_have_written(call: acp.ToolCall) -> bool {
     call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
 }
 

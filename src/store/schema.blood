@@ -99,6 +99,9 @@ UPDATE entries
     WHERE json_extract(body, '$.kind') = 'tool';
 "#
 
+/// Harnesses now answer live from warm ACP sessions instead of a stale `usual` cache.
+priv const DROP_USUAL: str = "DROP TABLE IF EXISTS usual;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -112,5 +115,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 4, name: "undone", up: UNDONE.clone() },
         sql.Migration { version: 5, name: "given_up", up: GIVEN_UP.clone() },
         sql.Migration { version: 6, name: "acts", up: ACTS.clone() },
+        sql.Migration { version: 7, name: "drop_usual", up: DROP_USUAL.clone() },
     ]
 }

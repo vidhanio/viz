@@ -55,19 +55,14 @@ pub fn save_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, 
     """.exec()?
 }
 
-/// What a harness offered the last time it ran anywhere, and what the owner last chose from it, for threads new to it.
-pub fn usual(harness: viz.types.HarnessName) -> Seat needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT NULL AS session, NULL AS seen, settings, picks FROM usual WHERE harness = $harness".query_opt<SeatRow>()?
-    let .Some(row) = found else { return Seat {} }
-    Seat { settings: read<Vec<viz.settings.Setting>>(row.settings)?, picks: read<Vec<viz.settings.Pick>>(row.picks)? }
-}
-
-pub fn save_usual(harness: viz.types.HarnessName, settings: [viz.settings.Setting], picks: [viz.settings.Pick]) needs { sql.Db } fails { sql.Error } {
-    let all = std.json.encode(settings.to_vec())
-    let picked = std.json.encode(picks.to_vec())
+/// Records a live session opened before a turn has run, preserving any prior `seen` turn.
+pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, session: acp.SessionId)
+    needs { sql.Db } fails { sql.Error }
+{
+    let raw = session.as_str()
     let _ = sql"""
-        INSERT INTO usual (harness, settings, picks) VALUES ($harness, $all, $picked)
-        ON CONFLICT (harness) DO UPDATE SET settings = excluded.settings, picks = excluded.picks
+        INSERT INTO seats (thread, harness, session) VALUES ($thread, $harness, $raw)
+        ON CONFLICT (thread, harness) DO UPDATE SET session = excluded.session
     """.exec()?
 }
 

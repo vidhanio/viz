@@ -52,7 +52,7 @@ test "a thread takes its conversation to another harness, and back to the sessio
     }
 }
 
-test "a pick is checked, kept for the next turn, and what new threads start with" {
+test "a pick is checked, kept for the next turn, and inherited only by children" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
@@ -60,24 +60,11 @@ test "a pick is checked, kept for the next turn, and what new threads start with
         assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "larg")] }, at(4))? is .Done
         assert chosen(thread)? == ["large"]
         assert work(mut w, thread, "second", "c1", "two")?.picks == [pick("model", "large")]
-        let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
-        assert chosen(peer)? == ["large"]
-        // A child's own pick stays its own.
-        let .Created { thread: child } = create(mut w, .Some(peer), [pick("model", "small")])? else { assert false; return }
+        // A child inherits its parent's seat, and its own pick stays its own.
+        let .Created { thread: child } = create(mut w, .Some(thread), [pick("model", "small")])? else { assert false; return }
         assert chosen(child)? == ["small"]
-        let .Created { thread: next } = create(mut w, .None, [])? else { assert false; return }
-        assert chosen(next)? == ["large"]
-        assert create(mut w, .None, [pick("effort", "high")])? is .Refused { .. }
-    }
-}
-
-test "a thread made before its harness ever ran can be set once another has" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
-        let (w, thread) = begin()?
+        // An unrelated fresh thread starts clean rather than inheriting a cached global pick.
         let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
-        let _ = work(mut w, peer, "first", "c1", "one")?
-        assert w.handle(.Settings { thread: .Some(thread), harness: .None }, at(4))? is .Settings { settings, .. } && settings == model("small")
-        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "large")] }, at(4))? is .Done
-        assert chosen(thread)? == ["large"]
+        assert chosen(peer)?.is_empty()
     }
 }
