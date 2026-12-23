@@ -148,7 +148,11 @@ pub fn main() -> u8 {
                     let program = own_path()
                     provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
-                .Tui => provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { return viz.screen.open(socket, std.path.resolve(".")?)? }
+                .Tui => provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+                    let dir = std.path.resolve(".")?
+                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(socket, dir)? } }
+                    provide { viz.herdr.Herdr.None } { return viz.screen.open(socket, dir)? }
+                }
                 .Threads => viz.command.threads(socket)?
                 .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread())?
                 .Send { interrupt, thread, prompt } =>

@@ -1,0 +1,50 @@
+/// Tells Herdr, the terminal workspace viz may run in, whether this pane's agents work or wait for someone.
+/// Only the terminal client does so: the daemon runs outside any pane.
+namespace viz.herdr
+
+@derive(Copy, Eq, Show)
+pub enum Report {
+    State { attention: viz.session.Attention }
+    /// The client is closing, and the pane is a plain terminal again.
+    Release
+}
+
+pub service Herdr { fn tell(report: Report) }
+
+/// Outside Herdr there is nobody to tell.
+pub layer Herdr.None: Herdr { fn tell(_report: Report) {} }
+
+/// Reports for `pane` through the `herdr` program, which finds its session in the environment.
+pub layer Herdr.Pane(pane: str): Herdr needs { std.sys.Process, std.sys.Clock } {
+    fn tell(report: Report) {
+        // A pane without its badge is no reason to disturb the owner.
+        let _done: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(arguments(pane, report, std.sys.Clock.wall().ns.to_u64())))
+    }
+}
+
+/// `at` orders reports, also across restarts of the client.
+fn arguments(pane: str, report: Report, at: u64) -> Vec<str> {
+    let verb = if report is .Release { "release-agent" } else { "report-agent" }
+    let all: Vec<str> = ["herdr", "pane", verb, pane.clone(), "--source", "viz", "--agent", "viz", "--seq", "$at"]
+    if report is .State { attention } {
+        all.push("--state")
+        all.push(match attention { .Idle => "idle", .Working => "working", .Blocked => "blocked" })
+    }
+    all
+}
+
+/// The pane this process runs in, if Herdr made it.
+pub fn pane() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HERDR_ENV") != .Some("1") { return .None }
+    std.sys.Env.var_non_empty("HERDR_PANE_ID")
+}
+
+/// Passes on each change until `changes` closes, then lets go of the pane.
+pub fn follow(changes: std.sync.Channel<viz.session.Attention>) needs { Herdr } {
+    let told: Option<viz.session.Attention> = .None
+    while (try changes.recv()).ok() is .Some(attention) {
+        if told != .Some(attention) { Herdr.tell(.State { attention }) }
+        told = .Some(attention)
+    }
+    Herdr.tell(.Release)
+}

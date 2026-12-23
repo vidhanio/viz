@@ -1,0 +1,34 @@
+namespace viz.herdr
+
+priv layer Recorded(all: std.sync.Shared<std.sync.Mutex<Vec<Report>>>): Herdr {
+    fn tell(report: Report) { all.with_mutex { mut a => a.push(report) } }
+}
+
+test "herdr hears each change once and is let go at the end" {
+    let all = std.sync.Shared.new_mutex<Vec<Report>>([])
+    defer std.sync.Shared.release_mutex(move all)
+    let changes = std.sync.Channel.unbounded<viz.session.Attention>()
+    defer std.sync.Channel.release(move changes)
+    let states: Vec<viz.session.Attention> = [.Working, .Working, .Blocked, .Idle]
+    for state in states { let _ = changes.send(state) }
+    changes.close()
+    provide { Recorded(all) } { follow(changes) }
+    assert all.with_mutex { mut a => a.clone() } == [
+        Report.State { attention: .Working }, .State { attention: .Blocked }, .State { attention: .Idle }, .Release,
+    ]
+}
+
+test "herdr is told in its own words" {
+    assert std.text.join(arguments("w1:p2", .State { attention: .Blocked }, 7), " ")
+        == "herdr pane report-agent w1:p2 --source viz --agent viz --seq 7 --state blocked"
+    assert std.text.join(arguments("w1:p2", .Release, 8), " ") == "herdr pane release-agent w1:p2 --source viz --agent viz --seq 8"
+}
+
+test "a pane counts only inside herdr" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HERDR_PANE_ID", "w1:p2")
+        assert pane() is .None
+        std.sys.Env.Test.set("HERDR_ENV", "1")
+        assert pane() == .Some("w1:p2")
+    }
+}

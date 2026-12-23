@@ -65,6 +65,11 @@ Enter while an agent works stops its current step and continues the same session
 with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
+## Herdr
+
+Inside a [Herdr](https://herdr.dev) pane, the terminal workspace reports `working`, `blocked` or `idle` for the threads in
+its tabs and their children, and lets go of the pane when it closes. There is nothing to set up.
+
 ## Bots
 
 A bot is a named thread with a home and one conversation across viz and Discord. Add this to the example config

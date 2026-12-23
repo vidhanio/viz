@@ -1,0 +1,19 @@
+namespace viz.session
+
+priv fn running(number: i64, parent: Option<viz.types.ThreadId>) -> viz.store.Thread {
+    viz.store.Thread { status: .Some(.Running), ..thread(number, parent) }
+}
+
+test "attention follows open threads and their children, and questions come first" {
+    let one = viz.types.ThreadId.new(1)
+    let s = Model { threads: [thread(1), thread(2, .Some(one)), running(3, .None)], tabs: [one], active: .Some(one) }
+    assert s.attention() == .Idle
+    let _ = s.update(.Thread { thread: running(2, .Some(one)) })
+    assert s.attention() == .Working
+    let child = viz.types.ThreadId.new(2)
+    let q = viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "?", kind: .Form { schema: "{}" } }
+    let _ = s.update(.Questions { thread: child, questions: [q] })
+    assert s.attention() == .Blocked && s.questions.is_empty()
+    let _ = s.update(.Questions { thread: child, questions: [] })
+    assert s.attention() == .Working
+}

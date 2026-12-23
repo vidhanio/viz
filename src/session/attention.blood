@@ -1,0 +1,29 @@
+/// Whether the threads open here are busy or need their owner, for whatever shows it outside the terminal.
+namespace viz.session
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Attention { Idle, Working, Blocked }
+
+/// Whether `id` or a thread it works for has a tab here.
+priv fn Model.is_open_here(s: Model, id: viz.types.ThreadId) -> bool {
+    let at = id
+    // A parent is always older than its child, but never trust a stored tree to end.
+    for _ in 0..s.threads.len() + 1 {
+        if s.tabs.contains(at) { return true }
+        let .Some(i) = s.index(at) else { return false }
+        let .Some(parent) = s.threads[i].parent else { return false }
+        at = parent
+    }
+    false
+}
+
+/// A question outranks work, as the work may be waiting on it.
+pub fn Model.attention(s: Model) -> Attention {
+    let all = Attention.Idle
+    for thread in s.threads {
+        if !s.is_open_here(thread.id) { continue }
+        if s.waiting.contains(thread.id) { return .Blocked }
+        if thread.status == .Some(.Running) { all = .Working }
+    }
+    all
+}

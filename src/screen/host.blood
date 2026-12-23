@@ -13,7 +13,7 @@ enum Msg {
 }
 
 pub fn open(socket: str, dir: str) -> u8
-    needs { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    needs { viz.herdr.Herdr, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
     fails { viz.client.Error }
 {
     let s = Screen { dir: dir.clone() }
@@ -25,6 +25,8 @@ pub fn open(socket: str, dir: str) -> u8
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
     let messages = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move messages)
+    let changes = std.sync.Channel.unbounded<viz.session.Attention>()
+    defer std.sync.Channel.release(move changes)
     {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -32,14 +34,21 @@ pub fn open(socket: str, dir: str) -> u8
         let result = 1i32
         scope {
             let listener = fork { follow(socket, messages, waker) }
+            let reporter = fork { viz.herdr.follow(changes) }
             result = tui.run(mut rt, mut s, cfg, wake, messages,
                 { mut s, mut v => draw(mut s, mut v) },
                 { mut s, move msg => let action = s.receive(msg)
-                    dispatch(socket, mut s, action) },
+                    let next = dispatch(socket, mut s, action)
+                    let _ = changes.send(s.model.attention())
+                    next },
                 { mut s, ev, rx => let action = s.key(ev, rx)
-                    dispatch(socket, mut s, action) })
+                    let next = dispatch(socket, mut s, action)
+                    let _ = changes.send(s.model.attention())
+                    next })
             messages.close()
+            changes.close()
             std.tasks.Task.cancel(move listener)
+            std.tasks.Task.join_ok(move reporter)
         }
         if result == 0 { 0u8 } else { 1u8 }
     }

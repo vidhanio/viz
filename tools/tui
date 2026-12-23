@@ -41,6 +41,11 @@ timeout 8 ./viz wait "$root" >/dev/null || { echo "Demo agent did not finish" >&
 if [ $# = 0 ]; then ./viz tui; exit; fi
 mode=$1; shift
 unset NO_COLOR
+# Stand in for Herdr, so that a run inside a real pane never reports to it.
+mkdir bin
+printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$dir" >bin/herdr
+chmod +x bin/herdr
+export PATH=$dir/bin:$PATH HERDR_ENV=1 HERDR_PANE_ID=w1:p1
 mux new-session -d -x "${1:-140}" -y "${2:-34}" -s app "$BASH" -c 'export COLORTERM=truecolor; exec ./viz'
 frame() { mux capture-pane -pt app; }
 keys() { mux send-keys -t app -- "$@"; }
@@ -107,6 +112,8 @@ keys C-q
 for _ in {1..60}; do
   if ! mux has-session -t app 2>/dev/null; then
     ./viz threads | grep -w "$other" >/dev/null
+    for told in 'state working' 'state blocked' 'state idle'; do grep -q "report-agent w1:p1 .*$told" herdr || { echo "Herdr never heard $told"; exit 1; }; done
+    tail -1 herdr | grep -q 'release-agent w1:p1' || { echo "Herdr still holds the pane"; exit 1; }
     echo "ok    TUI"
     exit
   fi
