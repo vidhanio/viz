@@ -1,7 +1,7 @@
 /// A client is a pure value. Only the host sends its requests.
 namespace viz.screen
 
-enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str) }
+enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str), Paste }
 
 /// What the prompt box is for. In all but `Write` it filters or completes something, and the draft waits in `saved`.
 @derive(Eq, Show)
@@ -52,7 +52,7 @@ struct Screen {
     /// Chosen for the thread that the next prompt creates.
     fresh: Vec<viz.settings.Pick> = []
     hits: Vec<viz.store.Hit> = []
-    editor: tui.TextInputState = tui.TextInputState.multiline()
+    editor: Editor = Editor.empty()
     mode: Mode = .Write
     saved: str = ""
     /// Which of the thread's prompts is in the editor, and the draft it replaced.
@@ -64,6 +64,11 @@ struct Screen {
     composer_top: u64 = 0
     asking: Option<Asking> = .None
     question_top: u64 = 0
+    /// Where the last frame drew text that can be selected.
+    chat_pane: Pane = Pane {}
+    prompt_pane: Pane = Pane {}
+    held: Option<Held> = .None
+    clicked: Option<Click> = .None
     cursor: u64 = 0
     left: bool = true
     show_info: Option<bool> = .None
@@ -101,7 +106,7 @@ fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
     s.dismiss()
     if s.model.active == next { return }
     let draft = s.model.select(next, s.editor.text())
-    s.editor = tui.TextInputState.multiline().with_text(draft)
+    s.editor = Editor.new(draft)
     s.reset_view()
 }
 
@@ -109,6 +114,7 @@ fn Screen.reset_view(mut s: Screen) {
     s.scroll = 0
     s.recalled = .None
     s.asking = .None
+    s.held = .None
     s.toast = .None
     s.timeline = Timeline {}
 }

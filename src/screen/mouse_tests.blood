@@ -1,0 +1,157 @@
+namespace viz.screen
+
+/// Where `needle` is on the last frame.
+priv fn seen(app: tui.TestApp<Msg>, needle: str) -> Cell needs { std.test.Asserts } {
+    for row in 0..40u64 {
+        let text = app.row(row)
+        let found: Option<u64> = try std.text.find(text, needle)
+        if found is .Some(at) { return Cell { col: text[0..at].str_width(), row } }
+    }
+    assert app.contains(needle)
+    Cell { col: 0, row: 0 }
+}
+
+priv fn button(mut s: Screen, kind: u8, at: Cell, mods: u8 = 0, now_ns: u64 = 0) -> Effect {
+    s.key(.Mouse { kind, button: 0, col: at.col.to_u32(), row: at.row.to_u32(), mods }, [], now_ns)
+}
+
+/// Presses, drags and lets go. The clock stands an hour apart from any other click.
+priv fn sweep(mut s: Screen, from: Cell, to: Cell) -> Effect {
+    s.clicked = .None
+    let _ = button(mut s, terminal.MOUSE_PRESS, from)
+    let _ = button(mut s, terminal.MOUSE_DRAG, to)
+    button(mut s, terminal.MOUSE_RELEASE, to)
+}
+
+priv fn right(c: Cell, by: u64) -> Cell { Cell { col: c.col + by, row: c.row } }
+
+priv fn copied(effect: Effect) -> str { if effect is .Copy(text) { text.clone() } else { "nothing" } }
+
+priv fn shown_at(mut s: Screen, width: u16, height: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(width, height)
+    app.rt.set_theme(painted(viz.theme.Palette.standard(), .Truecolor))
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    app
+}
+
+test "screen drag over the conversation copies what it covers, wherever it is drawn" {
+    let s = mark_screen("Hello brave new world", 80)
+    for (w, h) in [(140u16, 34u16), (90, 24), (60, 20), (40, 30)] {
+        let app = shown_at(mut s, w, h)
+        let at = seen(app, "brave")
+        assert copied(sweep(mut s, at, right(at, 8))) == "brave new"
+        // Backwards takes the same letters.
+        assert copied(sweep(mut s, right(at, 8), at)) == "brave new"
+        assert copied(sweep(mut s, at, at)) == "nothing"
+    }
+}
+
+test "screen copies text the way it was written, not the way it was wrapped" {
+    let text = "Intro here\n\n- first point that is long enough to wrap around a narrow screen\n- second\n\n> quoted words that also have to wrap somewhere\n\n```\nlet a = 1\n  let b = 2\n```\n\nlast"
+    let s = mark_screen(text, 40)
+    let app = shown_at(mut s, 44, 40)
+    let end = seen(app, "last")
+    assert copied(sweep(mut s, seen(app, "Intro"), right(end, 3)))
+        == "Intro here\n\n• first point that is long enough to wrap around a narrow screen\n• second\n\nquoted words that also have to wrap somewhere\n\nlet a = 1\n  let b = 2\n\nlast"
+}
+
+test "screen double click takes a word and triple click the whole line, and a drag goes on by them" {
+    let s = mark_screen("some words_here to pick, long enough that this line has to wrap at least once\n\nnext", 40)
+    let app = shown_at(mut s, 44, 30)
+    let at = right(seen(app, "words_here"), 3)
+    let _ = button(mut s, terminal.MOUSE_PRESS, at, 0, 1_000)
+    let _ = button(mut s, terminal.MOUSE_RELEASE, at, 0, 2_000)
+    let _ = button(mut s, terminal.MOUSE_PRESS, at, 0, 3_000)
+    assert s.timeline.selected() == "words_here"
+    let _ = button(mut s, terminal.MOUSE_DRAG, right(at, 12))
+    assert s.timeline.selected() == "words_here to pick"
+    let _ = button(mut s, terminal.MOUSE_RELEASE, at)
+    let _ = button(mut s, terminal.MOUSE_PRESS, at, 0, 4_000)
+    assert s.timeline.selected() == "some words_here to pick, long enough that this line has to wrap at least once"
+    // Too late for a double click.
+    let _ = button(mut s, terminal.MOUSE_PRESS, at, 0, 9_000_000_000)
+    assert s.timeline.selected().is_empty()
+}
+
+test "screen ctrl+c copies a selection before it empties the prompt, and a selection outlives new text but not its own" {
+    let s = mark_screen("Hello brave world", 80)
+    s.editor.set_text("draft")
+    let app = shown_at(mut s, 100, 30)
+    let at = seen(app, "brave")
+    let _ = sweep(mut s, at, right(at, 4))
+    s.model.turns[0].entries.push(.Text { text: "and more" })
+    s.timeline.dirty = true
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert s.timeline.selected() == "brave"
+    assert copied(press(mut s, 'c', terminal.MOD_CTRL)) == "brave" && s.editor.text() == "draft"
+    let _ = sweep(mut s, seen(app, "brave"), right(seen(app, "brave"), 4))
+    s.model.turns[0].entries[0] = .Text { text: "Something else" }
+    s.timeline.dirty = true
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert s.timeline.marked is .None
+}
+
+test "screen paints a selection in the conversation and in the prompt" {
+    let s = mark_screen("Hello **brave** world", 80)
+    s.editor.set_text("write it")
+    let app = shown_at(mut s, 100, 30)
+    let c = viz.theme.Palette.standard().base(0x02).rgb()
+    let chosen = "48;2;${c >> 16};${c >> 8 & 255};${c & 255}"
+    // Each frame only says what changed since the last.
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert !app.ansi_str().contains(chosen)
+    let at = seen(app, "lo brave")
+    let _ = sweep(mut s, at, right(at, 7))
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.ansi_str().contains(chosen) && app.ansi_str().contains("brave") && !app.ansi_str().contains("world")
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert !app.ansi_str().contains(chosen)
+    let _ = press(mut s, 'a', terminal.MOD_CTRL)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.ansi_str().contains(chosen) && app.ansi_str().contains("write it")
+}
+
+test "screen mouse places the caret in the prompt, extends with shift, and takes words" {
+    let s = Screen { dir: "/sample" }
+    s.editor.set_text("one two three four five six seven eight nine ten eleven\nlast 世界 line")
+    for (w, h) in [(140u16, 34u16), (50, 24)] {
+        let app = shown_at(mut s, w, h)
+        let at = seen(app, "three")
+        s.clicked = .None
+        let _ = button(mut s, terminal.MOUSE_PRESS, at)
+        let _ = button(mut s, terminal.MOUSE_RELEASE, at)
+        assert s.editor.caret() == 8 && s.editor.selected().is_empty()
+        let _ = button(mut s, terminal.MOUSE_PRESS, seen(app, "ten"), terminal.MOD_SHIFT)
+        assert s.editor.selected() == "three four five six seven eight nine "
+        let wide = seen(app, "世界")
+        let _ = sweep(mut s, wide, right(wide, 4))
+        assert s.editor.selected() == "世界"
+        // Past the end of a row is the end of it.
+        let _ = sweep(mut s, right(wide, 5), right(wide, 25))
+        assert s.editor.selected() == "line"
+    }
+    let app = shown_at(mut s, 100, 30)
+    let at = right(seen(app, "four"), 1)
+    for now in [1u64, 2] { let _ = button(mut s, terminal.MOUSE_PRESS, at, 0, now) }
+    assert s.editor.selected() == "four"
+    let _ = press(mut s, 'x')
+    assert s.editor.text().starts_with("one two three x five")
+}
+
+test "screen mouse works in the field of a question" {
+    let s = Screen { dir: "/sample" }
+    let thread = viz.types.ThreadId.new(3)
+    let _ = s.pick(thread)
+    s.editor.set_text("my draft")
+    let schema = r#"{"properties":{"name":{"type":"string","title":"What name?","description":"Any will do"}}}"#
+    let _ = s.receive(.Update(.Questions { thread, questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: .Form { schema } }] }))
+    let typed: Vec<u32> = ['a', 'b', ' ', 'c', 'd']
+    for c in typed { let _ = press(mut s, c) }
+    let app = shown_at(mut s, 100, 30)
+    let at = seen(app, "ab cd")
+    let _ = sweep(mut s, at, right(at, 3))
+    let _ = press(mut s, 'z')
+    assert s.asking is .Some(open) && open.editor.text() == "zcd" && open.form.fields[0].text == "zcd"
+    assert s.editor.text() == "my draft"
+}

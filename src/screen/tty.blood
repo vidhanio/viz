@@ -6,6 +6,8 @@ pub service Tty {
     fn edit(text: str) -> Option<str>
     /// Puts `text` on the clipboard of the terminal, which may be on another machine.
     fn copy(text: str) -> bool
+    /// What is on the clipboard. Terminals don't let programs read it, so this asks the desktop viz runs on.
+    fn paste() -> Option<str>
 }
 
 /// Works through `/dev/tty`, as the standard streams of what `Process` runs are captured.
@@ -20,6 +22,10 @@ pub layer Tty.Device: Tty needs { std.sys.Env, std.sys.Process } {
         let done: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", r#"printf %s "$1" >/dev/tty"#, "sh", sequence]))
         done is .Some
     }
+    fn paste() -> Option<str> {
+        let text: Option<str> = try pasted()
+        text
+    }
 }
 
 /// The editor gets a private file, which is gone again whatever happens to it.
@@ -27,6 +33,14 @@ priv const EDIT: str = r#"
 d=$(mktemp -d) && trap 'rm -r "$d"' EXIT && f=$d/prompt.md && printf %s "$1" >"$f" &&
 ${VISUAL:-${EDITOR:-vi}} "$f" </dev/tty >/dev/tty 2>/dev/tty && cat "$f"
 "#
+
+priv const PASTE: str = "wl-paste -n 2>/dev/null || xclip -o -selection clipboard 2>/dev/null || pbpaste"
+
+priv fn pasted() -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let reader = std.sys.argv_command(["sh", "-c", PASTE.clone()])
+    reader.stdout = .Capture
+    std.sys.Process.run(reader)?.stdout.clone()
+}
 
 priv fn edited(text: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let editor = std.sys.argv_command(["sh", "-c", EDIT.clone(), "sh", text.clone()])

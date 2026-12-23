@@ -1,4 +1,4 @@
-/// The prompt box. `tui.TextInputState` owns the text and the caret but only scrolls sideways, so rows are wrapped here.
+/// The prompt box. `tui` only scrolls an input sideways, so its rows are wrapped here.
 namespace viz.screen
 
 /// One visible row: the bytes it shows, and where the row after it starts.
@@ -37,7 +37,7 @@ fn wrap(text: str, caret: u64, width: u64, method: ui.tokens.WidthMethod = .Unic
 }
 
 /// The byte offset nearest to `col` on a row.
-priv fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u64 {
+fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u64 {
     let pos = row.start
     while pos < row.end {
         let next = std.text.cluster_bounded(text, pos, row.end).end
@@ -45,24 +45,6 @@ priv fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) 
         pos = next
     }
     pos
-}
-
-/// Moves the caret one visible row. False when there is no row that way.
-fn Screen.move_row(mut s: Screen, up: bool) -> bool {
-    let text = s.editor.text()
-    let wrapped = wrap(text, s.editor.caret(), s.wrap_width, s.width_method)
-    if up && wrapped.row == 0 || !up && wrapped.row + 1 >= wrapped.rows.len() { return false }
-    let row = wrapped.rows[if up { wrapped.row - 1 } else { wrapped.row + 1 }]
-    let target = offset_at(text, row, wrapped.col, s.width_method)
-    // The editor lends no way to place its caret, so walk it there.
-    let code = if up { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
-    loop {
-        let at = s.editor.caret()
-        if up && at <= target || !up && at >= target { break }
-        let _ = s.editor.handle_key(tui.KeyEvent { code, mods: 0, kind: terminal.KEY_PRESS })
-        if s.editor.caret() == at { break }
-    }
-    true
 }
 
 /// Replaces the draft with an older or newer prompt of this thread. The draft comes back after the newest.
@@ -82,7 +64,8 @@ fn Screen.recall(mut s: Screen, older: bool) {
 }
 
 /// Draws editable text over `height` rows, keeping the caret in view. `top` is the first row shown.
-fn text_box(mut v: tui.View<Msg>, key: str, text: str, wrapped: Wrapped, height: u64, mut top: u64, hint: str) {
+fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str) {
+    let text = editor.text()
     let highest = std.u64.saturating_sub(wrapped.rows.len(), height)
     let lowest = std.u64.saturating_sub(wrapped.row + 1, height)
     top = std.num.min(std.num.min(std.num.max(top, lowest), wrapped.row), highest)
@@ -92,4 +75,13 @@ fn text_box(mut v: tui.View<Msg>, key: str, text: str, wrapped: Wrapped, height:
         cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: top.to_u32(),
         multiline: true, is_placeholder: text.is_empty(),
     })
+    let (from, to) = ends(editor.picked)
+    let start = 0u64
+    for r in wrapped.rows {
+        let (first, last) = (std.num.max(from, r.start), std.num.min(to, r.end))
+        if first < last {
+            v.input_span((start + first - r.start).to_u32(), (last - first).to_u32(), foreground: ink(v, .Text), background: v.theme.selected)
+        }
+        start += r.end - r.start + 1
+    }
 }

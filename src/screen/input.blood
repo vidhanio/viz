@@ -50,7 +50,7 @@ fn Screen.items(s: Screen) -> Vec<Item> {
 
 fn Screen.menu(mut s: Screen, move mode: Mode) -> Effect {
     if s.mode == .Write { s.saved = s.editor.text() }
-    s.editor = tui.TextInputState.single_line()
+    s.editor = Editor.new("", true)
     s.mode = mode
     s.cursor = 0
     .Draw
@@ -58,7 +58,7 @@ fn Screen.menu(mut s: Screen, move mode: Mode) -> Effect {
 
 fn Screen.dismiss(mut s: Screen) {
     if s.mode != .Write {
-        s.editor = tui.TextInputState.multiline().with_text(std.mem.take(mut s.saved))
+        s.editor = Editor.new(std.mem.take(mut s.saved))
         s.mode = .Write
     }
     s.cursor = 0
@@ -161,25 +161,32 @@ fn Screen.busy(s: Screen) -> bool {
     if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
 }
 
-fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
-    if ev is .Mouse { kind, .. } {
-        if kind == terminal.MOUSE_SCROLL_UP { s.scroll += 3; return .Draw }
-        if kind == terminal.MOUSE_SCROLL_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, 3); return .Draw }
+/// Takes one event from the terminal. `now_ns` only ever tells a double click from two.
+fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> Effect {
+    if ev is .Mouse { kind, button, col, row, mods, .. } {
+        return s.mouse(kind, button, Cell { col: col.to_u64(), row: row.to_u64() }, mods, now_ns)
     }
     if !s.info_only && ev is .Paste { span } {
         let off = span.off.to_u64()
         let text = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
-        if s.mode == .Write && s.asking is .Some { return s.answer(.Paste(text)) }
-        let _ = s.editor.paste(text)
-        s.cursor = 0
+        s.paste(text)
         return .Draw
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
-    if kind == terminal.KEY_RELEASE { return .None }
+    // Holding Ctrl for the next key is a key of its own to Kitty.
+    if kind == terminal.KEY_RELEASE || code >= MODIFIERS && code < MODIFIERS + 14 { return .None }
     s.toast = .None
+    let marked = s.timeline.selected()
+    if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.timeline.marked = .None }
     let armed = std.mem.replace(mut s.armed, .None)
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
-    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) { return s.clear_or_quit() }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && letter_of(code) == 'c' {
+        if !marked.is_empty() { return .Copy(marked) }
+        let picked = s.with_editor() { mut e => e.selected() }
+        if !picked.is_empty() { return .Copy(picked) }
+        return if (mods & terminal.MOD_SHIFT) != 0 { .None } else { s.clear_or_quit() }
+    }
     if s.info_only {
         if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
             s.show_info = .Some(false)
@@ -188,17 +195,26 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         return .None
     }
     if armed is .Some(.Lead) { return s.lead(ev) }
-    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) { s.armed = .Some(.Lead); return .Draw }
+    if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) {
+        let cut = s.with_editor() { mut e => let text = e.selected(); if !text.is_empty() { let _ = e.insert("") }
+            text }
+        if !cut.is_empty() { return .Copy(cut) }
+        s.armed = .Some(.Lead)
+        return .Draw
+    }
+    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return .Paste }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
     for bind in Command.binds() {
         if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
     }
     if s.mode == .Write && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
-        return s.answer(.Press { code, mods, kind })
+        if s.typing_answer() && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) { let _ = s.move_row(if code == terminal.KEY_UP { .Up } else { .Down }, (mods & terminal.MOD_SHIFT) != 0); return .Draw }
+        return s.answer(.Press { code, mods })
     }
     if code == terminal.KEY_ESCAPE {
-        if s.mode != .Write { s.dismiss() }
+        if !marked.is_empty() {}
+        else if s.mode != .Write { s.dismiss() }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
         else if s.scroll > 0 { s.scroll = 0 }
         else if s.busy() {
@@ -221,11 +237,30 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.want(.Step { key: viz.settings.MODE.clone() }) }
         if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
-    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && mods == 0 {
-        if !s.move_row(code == terminal.KEY_UP) && s.mode == .Write { s.recall(code == terminal.KEY_UP) }
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
+        let extend = (mods & terminal.MOD_SHIFT) != 0
+        if !s.move_row(way, extend) && !extend && s.mode == .Write { s.recall(way == .Up) }
         return .Draw
     }
-    let action = s.editor.handle_key(tui.KeyEvent { code, mods, kind })
-    if action == .Changed { s.cursor = 0; s.recalled = .None }
+    if s.editor.press(code, mods) { s.cursor = 0; s.recalled = .None }
     .Draw
+}
+
+/// Kitty's code for the first of the Shift, Ctrl, Alt and Super keys themselves.
+priv const MODIFIERS: u32 = 57441
+
+/// Moves the caret one visible row. With `extend` there is always somewhere to go: the end of the text.
+priv fn Screen.move_row(mut s: Screen, way: Way, extend: bool) -> bool {
+    let (width, method) = (s.wrap_width, s.width_method)
+    s.with_editor() { mut e =>
+        let moved = e.move_row(way, extend, width, method)
+        if !moved && extend { e.go(if way == .Up { 0 } else { e.text().len() }, true) }
+        moved
+    }
+}
+
+fn Screen.paste(mut s: Screen, text: str) {
+    let _ = s.with_editor() { mut e => e.paste(text) }
+    s.cursor = 0
 }

@@ -19,6 +19,8 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", .Faint); return }
     s.info_visible = s.show_info ?? (width >= if s.left { 108 } else { 84 })
     s.info_only = s.info_visible && width < 54
+    s.chat_pane = Pane {}
+    s.prompt_pane = Pane {}
     if s.info_only {
         s.measure(width)
         session(s, mut v, width)
@@ -35,19 +37,22 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
         v.col(width: .Fill, height: .Fill) { v =>
             tabs(s, mut v, center)
             v.col(width: .Fill, height: .Fill, padding: tui.Insets.x(pad.to_u8()), clip: true) { v =>
-                conversation(mut s, mut v, inner, height - 3)
+                conversation(mut s, mut v, inner, height - TABS, left + pad)
             }
         }
         if right > 0 { session(s, mut v, right) }
     }
 }
 
+/// Rows the tabs take.
+priv const TABS: u64 = 3
+
 priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
     let total = s.model.tabs.len() + if s.model.active is .None { 1u64 } else { 0u64 }
     let shown = std.num.min(total, std.num.max(1u64, (width - 5) / 18))
     let start = window(s.model.tab_index() ?? s.model.tabs.len(), total, shown)
     let size = std.num.min(32u64, (width - 5) / std.num.max(1u64, shown))
-    v.row(width: .Fill, height: cells(3), background: v.theme.raised) { v =>
+    v.row(width: .Fill, height: cells(TABS), background: v.theme.raised) { v =>
         for i in start..start + shown {
             let draft = i == s.model.tabs.len()
             let active = if draft { true } else { s.model.active == .Some(s.model.tabs[i]) }
@@ -67,7 +72,8 @@ priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
     }
 }
 
-priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
+/// `x` is the column it starts in, for tracing clicks back to the text.
+priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, x: u64) {
     let items = s.items()
     // One cell stays free for a caret at the end of a full row.
     s.wrap_width = width - 5
@@ -99,7 +105,14 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 }
             } else {
                 if end - first < rows { blank(mut v) }
-                for i in first..end { paint_line(mut v, s.timeline.lines[i]) }
+                s.chat_pane = Pane { x: x + 2, y: TABS + if end - first < rows { 1 } else { 0 }, width: width - 2, height: end - first, top: first }
+                let start = s.timeline.start_of(first)
+                let (from, to): (u64, u64) = if s.timeline.marked is .Some(marked) { ends(marked) } else { (0, 0) }
+                for i in first..end {
+                    let line = s.timeline.lines[i]
+                    paint_line(mut v, line, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start))
+                    start += line.text.len() + 1
+                }
             }
         }
     }
@@ -131,10 +144,16 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         } else { "Ask anything…   / commands" }
     }
     let busy = s.busy()
+    // One row of padding is above the text.
+    let box = Pane { x: x + 2, y: TABS + rows + n + 1, width: width - 2, height: lines }
     v.col(width: .Fill, height: cells(lines + 3 + margin), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: v.theme.raised) { v =>
         if answering && s.asking is .Some(open) {
             v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
-        } else { text_box(mut v, "prompt", s.editor.text(), wrapped, lines, mut s.composer_top, hint) }
+        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint) }
+        s.prompt_pane = match s.asking {
+            .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
+            _ => Pane { top: s.composer_top, ..box }
+        }
         blank(mut v)
         v.row(width: .Fill, height: cells(1)) { v =>
             agent_line(s, mut v)
@@ -160,7 +179,8 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 /// How strongly changed lines take the colour of what happened to them, out of 255.
 priv const PATCH_TINT: u8 = 45
 
-priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
+/// Draws a row. The bytes in `from..to` are selected.
+priv fn paint_line(mut v: tui.View<Msg>, line: Line, from: u64, to: u64) {
     let meaning: ui.tokens.Ink = match line.ink {
         .Body | .Prompt => .Text
         .From => .Link
@@ -178,14 +198,15 @@ priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
         _ => v.theme.base
     }
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: background) { v =>
-        if line.spans.is_empty() {
+        if line.spans.is_empty() && from >= to {
             label(mut v, line.text, meaning, line.ink == .Question)
         } else {
             v.rich(width: .Fill, height: cells(1), foreground: ink(v, meaning), bold: line.ink == .Question) { v =>
-                for sp in line.spans {
-                    let face = sp.face
-                    v.span(line.text[sp.start..sp.end],
+                for piece in line.pieces(from, to) {
+                    let face = piece.face
+                    v.span(line.text[piece.start..piece.end],
                         foreground: ink(v, if face.code { .Link } else { meaning }),
+                        background: if piece.picked { v.theme.selected } else { background },
                         bold: face.bold,
                         dim: face.dim,
                         italic: face.italic,

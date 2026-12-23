@@ -4,6 +4,7 @@ namespace viz.screen
 priv layer Unused: Tty {
     fn edit(_text: str) -> Option<str> { .None }
     fn copy(_text: str) -> bool { false }
+    fn paste() -> Option<str> { .None }
 }
 
 /// Types `text`, key by key, and presses Enter.

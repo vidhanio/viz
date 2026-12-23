@@ -119,7 +119,7 @@ a blocking compiler bug waits on upstream.
 Codex, a real Discord and a week of real work are untried. Rust viz stays the daily driver until then, and the port uses its
 own state directory.
 
-Done: wrapped prompt, steering, automatic permissions, question forms, folded tool calls, Markdown, Herdr, Base16 and Stylix,
+Done: wrapped prompt, steering, automatic permissions, question forms, folded tool calls, Markdown, selecting and copying with the mouse, Herdr, Base16 and Stylix,
 threads by repository, model, effort, mode and harness switching with a handoff.
 
 1. **Keys and editor.** Done. Recent models moved to step 6.

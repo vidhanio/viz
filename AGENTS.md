@@ -163,6 +163,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - A handler can't start a task that outlives it. Long-lived tasks take work from a `Channel` the layer owns.
 - `linear_not_consumed` for a value that has a `defer` means some path skips it, often a `catch` or `assert` deep inside.
   Move the failing call into its own function.
+- `package.lock: official dependency .. cannot be verified` from every command: run `blood pkg fetch`.
 - `std.sys.argv_command` drops stdout, which then reads as `""`. Set `.stdout = .Capture` to keep it.
 - `std.os.lock_file` needs the `.Ffi` capability. viz tries to connect to the socket instead.
 - `log.Stderr` wraps another `std.Log`; provide `std.Log.Null` around it.
@@ -182,7 +183,11 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `terminal.caps_from_env()` honours `NO_COLOR`. A monochrome capture can mean the calling shell exported it.
 - `tui.run` can call draw repeatedly to settle layout. Keep socket requests out of draw. Send to the channel
   before calling `Waker.wake()`, then close the channel before cancelling a listener blocked on a send.
-- `md.to_ansi` cuts the cells of a table that doesn't fit, without a mark. `src/screen/table.blood` wraps them instead.
+- Never read text back from something drawn. `src/screen/markdown.blood` builds rows from `md.parse_events`; `md.to_ansi` cuts table
+  cells and hides where lines wrapped. A `Line` keeps what is only drawn (`lead`) and what wrapping dropped (`gap`), so that copying
+  gives the text as written.
+- `tui.TextInputState` has no selection and hides its caret. `src/screen/editor.blood` does both over `ui.doc`. A click is traced to
+  text through the `Pane`s that `draw` leaves behind; `src/screen/mouse_tests.blood` finds words on the real frame to check them.
 - The `preview` prompt in `acp.Script` emits a plan, tool, reply and context update.
 
 **Toolchain**

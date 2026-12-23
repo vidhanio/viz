@@ -1,0 +1,88 @@
+/// One row of the conversation, and how longer text becomes rows.
+namespace viz.screen
+
+@derive(Copy, Eq, Show)
+enum Ink { Body, Prompt, From, Aside, Bad, Good, Question, Kept, Added, Removed }
+
+@derive(Copy, Eq, Show)
+struct Face {
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+    code: bool = false
+}
+
+@derive(Copy, Eq, Show)
+struct Span { start: u64, end: u64, face: Face }
+
+struct Line {
+    text: str = ""
+    ink: Ink = .Body
+    /// Only what has a face, in order.
+    spans: Vec<Span> = []
+    /// Bytes at the start that are only drawn, such as a line number or the bar of a quote. They are never copied.
+    lead: u64 = 0
+    /// What wrapping dropped between the row above and this one. `None` starts a new line.
+    gap: Option<str> = .None
+}
+
+/// A stretch of a row that looks the same all through.
+@derive(Copy, Eq, Show)
+struct Piece { start: u64, end: u64, face: Face, picked: bool }
+
+fn Line.add(mut l: Line, text: str, face: Face = Face {}) {
+    let start = l.text.len()
+    l.text.push(text)
+    if face == (Face {}) || text.is_empty() { return }
+    let last = l.spans.len()
+    if last > 0 && l.spans[last - 1].face == face && l.spans[last - 1].end == start { l.spans[last - 1].end = l.text.len() }
+    else { l.spans.push(Span { start, end: l.text.len(), face }) }
+}
+
+fn Line.append(mut l: Line, other: Line) {
+    let start = l.text.len()
+    l.text.push(other.text)
+    for s in other.spans { l.spans.push(Span { start: start + s.start, end: start + s.end, face: s.face }) }
+}
+
+fn Line.cut(l: Line, from: u64, to: u64) -> Line {
+    let spans = [Span { start: std.num.max(s.start, from) - from, end: std.num.min(s.end, to) - from, face: s.face } for s in l.spans if s.end > from && s.start < to]
+    Line { text: l.text[from..to].clone(), ink: l.ink, spans }
+}
+
+/// The row cut where its look changes. What lies in `from..to` is picked.
+fn Line.pieces(l: Line, from: u64, to: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (pos, next) = (0u64, 0u64)
+    while pos < l.text.len() {
+        while next < l.spans.len() && l.spans[next].end <= pos { next += 1 }
+        let (face, end) = if next == l.spans.len() { (Face {}, l.text.len()) }
+            else if l.spans[next].start > pos { (Face {}, l.spans[next].start) }
+            else { (l.spans[next].face, l.spans[next].end) }
+        if pos < from { end = std.num.min(end, from) } else if pos < to { end = std.num.min(end, to) }
+        out.push(Piece { start: pos, end, face, picked: pos >= from && pos < to })
+        pos = end
+    }
+    out
+}
+
+/// Breaks a line into rows of at most `width` cells, between words where it can and wherever the text has a newline.
+fn flow(line: Line, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from = 0u64
+    for part in std.text.split(line.text, "\n") {
+        let (pos, end) = (from, from + part.len())
+        if pos == end { out.push(line.cut(pos, end)) }
+        let gap: Option<str> = .None
+        while pos < end {
+            let at = ui.tokens.wrap_break(line.text, pos, end, std.num.max(width, 1u64))
+            out.push(Line { gap: gap.clone(), ..line.cut(pos, at.end) })
+            gap = .Some(line.text[at.end..at.next].clone())
+            pos = at.next
+        }
+        from = end + 1
+    }
+    out
+}

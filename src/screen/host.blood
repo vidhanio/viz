@@ -14,7 +14,7 @@ enum Msg {
 
 /// `theme` is a theme.toml. One that can't be read is reported on screen, over the standard colours.
 pub fn open(dir: str, theme: str) -> u8
-    needs { viz.herdr.Herdr, Tty, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, viz.client.Daemon }
+    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.tasks.Tasks, viz.client.Daemon }
     fails { viz.client.Error }
 {
     let s = begin(dir)?
@@ -45,7 +45,7 @@ pub fn open(dir: str, theme: str) -> u8
                         let next = dispatch(mut s, action)
                         let _ = changes.send(s.model.attention())
                         next },
-                    { mut s, ev, rx => let action = s.key(ev, rx)
+                    { mut s, ev, rx => let action = s.key(ev, rx, std.sys.Clock.now())
                         let next = dispatch(mut s, action)
                         let _ = changes.send(s.model.attention())
                         next })
@@ -101,7 +101,11 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
             .Draw => return .Redraw
             .Edit => { s.editing = true; return .Quit }
             .Copy(text) => {
-                if Tty.copy(text) { s.toast = .Some(.Good("Copied the last reply")) } else { s.toast = .Some(.Bad("Couldn't reach the clipboard")) }
+                if Tty.copy(text) { s.toast = .Some(.Good("Copied")) } else { s.toast = .Some(.Bad("Couldn't reach the clipboard")) }
+                return .Redraw
+            }
+            .Paste => {
+                if Tty.paste() is .Some(text) { s.paste(text) } else { s.toast = .Some(.Bad("Couldn't read the clipboard. Try your terminal's own paste key")) }
                 return .Redraw
             }
             .Ask(request) => {

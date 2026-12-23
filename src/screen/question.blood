@@ -7,7 +7,7 @@ struct Asking {
     form: viz.session.Form
     /// A bare choice is answered with its id, a form with JSON.
     bare: bool
-    editor: tui.TextInputState
+    editor: Editor
 }
 
 /// Opens the first question, unless it is open already. One no form can show is left to the prompt.
@@ -29,11 +29,11 @@ fn Screen.sync_question(mut s: Screen) {
     }
 }
 
-priv fn editor_for(form: viz.session.Form) -> tui.TextInputState {
-    tui.TextInputState.multiline().with_text(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
+priv fn editor_for(form: viz.session.Form) -> Editor {
+    Editor.new(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
 }
 
-priv fn Asking.typing(a: Asking) -> bool {
+fn Asking.typing(a: Asking) -> bool {
     a.form.at < a.form.fields.len() && a.form.fields[a.form.at].kind is .Text | .Number { .. }
 }
 
@@ -42,7 +42,7 @@ priv fn Asking.go(mut a: Asking, at: u64) {
     a.editor = editor_for(a.form)
 }
 
-priv fn Asking.typed(mut a: Asking) { if a.typing() { a.form.fields[a.form.at].text = a.editor.text() } }
+fn Asking.typed(mut a: Asking) { if a.typing() { a.form.fields[a.form.at].text = a.editor.text() } }
 
 /// Accepts the field, and sends the answer after the last one.
 priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
@@ -62,7 +62,7 @@ priv fn Asking.pick(mut a: Asking, at: u64) -> Effect fails { viz.session.Missin
     .Draw
 }
 
-priv fn Asking.press(mut a: Asking, code: u32, mods: u8, kind: u8) -> Effect fails { viz.session.Missing } {
+priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.session.Missing } {
     let count = a.form.fields.len()
     if code == terminal.KEY_ESCAPE { return .Ask(.Answer { thread: a.thread, question: a.question, answer: .None }) }
     if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 { return a.accept()? }
@@ -71,7 +71,7 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8, kind: u8) -> Effect fai
         return .Draw
     }
     if a.typing() {
-        let _ = a.editor.handle_key(tui.KeyEvent { code, mods, kind })
+        let _ = a.editor.press(code, mods)
         a.typed()
         return .Draw
     }
@@ -83,11 +83,11 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8, kind: u8) -> Effect fai
 
 /// What a person did to the open question.
 @derive(Eq, Show)
-enum Answering { Press { code: u32, mods: u8, kind: u8 }, Pick(u64), Paste(str) }
+enum Answering { Press { code: u32, mods: u8 }, Pick(u64), Paste(str) }
 
 priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session.Missing } {
     match did {
-        .Press { code, mods, kind } => a.press(code, mods, kind)?
+        .Press { code, mods } => a.press(code, mods)?
         .Pick(at) => a.pick(at)?
         .Paste(text) => {
             if a.typing() { let _ = a.editor.paste(text); a.typed() }
@@ -113,7 +113,7 @@ fn Asking.height(a: Asking, width: u64) -> u64 {
 }
 
 /// Rows for the title, the hint and the blank under them.
-priv fn Asking.head(a: Asking) -> u64 {
+fn Asking.head(a: Asking) -> u64 {
     let field = a.form.fields[a.form.at]
     let rows = (if field.title.is_empty() { 0u64 } else { 1 }) + if field.hint.is_empty() { 0u64 } else { 1 }
     if rows > 0 { rows + 1 } else { 0 }
@@ -155,7 +155,7 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
     if a.typing() {
         let wrapped = wrap(field.text, a.editor.caret(), width, v.width_method)
         let hint = if field.kind is .Text { "Type an answer" } else { "Type a number" }
-        text_box(mut v, "answer", field.text, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" })
+        text_box(mut v, "answer", a.editor, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" })
         return
     }
     let extra = std.num.min(hint_rows(field, width), rows - 1)

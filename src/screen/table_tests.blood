@@ -28,14 +28,31 @@ test "screen tables wrap their cells instead of cutting them" {
     ]
 }
 
-test "screen tables that fit, code that looks like one, and cells with bars are left to md" {
+test "screen tables that fit keep one rule, and code that looks like one is left alone" {
     let fits = mark_screen(WIDE, 140)
     let rules = [line.text.clone() for line in fits.timeline.lines if line.text.contains("┼")]
     assert rules.len() == 1
     let code = mark_screen("```\na │ b\n──┼──\n${"c".repeat(60)} │ d\n```\n", 40)
     assert words_of(code).contains("a │ b")
-    let bars = mark_screen("| a | b |\n|---|---|\n| x │ y | ${"long ".repeat(20)} |\n", 40)
-    assert words_of(bars).contains("x │ y")
+}
+
+test "screen tables wrap around cells with bars of their own, and keep to their alignment" {
+    let s = mark_screen("| a | b | n |\n|---|---|--:|\n| x │ y | ${"long ".repeat(20)} | 7 |\n| `p \\| q` | z | 100 |\n", 50)
+    let said = words_of(s)
+    assert said.contains("x │ y") && said.contains("p | q")
+    let shown = [line.text.clone() for line in s.timeline.lines if line.text.contains("long")]
+    let words = 0u64
+    for text in shown { words += std.text.split(text, "long").len() - 1 }
+    assert words == 20 && shown.len() > 1
+    for line in s.timeline.lines { assert line.text.str_width() <= 46 }
+    assert shown[0].ends_with("│   7")
+}
+
+test "screen tables draw the bars between styled cells" {
+    let s = mark_screen("| a | b |\n|---|---|\n| **bold** | `code` |\n", 80)
+    let app = tui.TestApp.new<Msg>(100, 30)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("bold │ code")
 }
 
 test "screen columns share the room by need" {

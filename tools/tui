@@ -58,6 +58,8 @@ printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$dir" >bin/herdr
 chmod +x bin/herdr
 printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
 chmod +x bin/pen
+printf '#!/bin/sh\nprintf "from the clipboard"\n' >bin/wl-paste
+chmod +x bin/wl-paste
 export EDITOR=$dir/bin/pen
 unset VISUAL
 export PATH=$dir/bin:$PATH HERDR_ENV=1 HERDR_PANE_ID=w1:p1
@@ -85,7 +87,20 @@ expect "All checks passed"
 expect "20%"
 expect "↳ Check coverage"
 frame | grep -Eq "^  site " || { echo "no heading for the second repository"; exit 1; }
-keys C-x
+# A drag over the conversation copies it. The terminal counts cells from 1.
+drag() { # TEXT
+  local row line col
+  row=$(frame | grep -nF -m1 -- "$1" | cut -d: -f1)
+  line=$(frame | sed -n "${row}p")
+  line=${line%%"$1"*}
+  col=$((${#line} + 1))
+  keys -l $'\e[<0;'"$col;${row}M"$'\e[<32;'"$((col + ${#1} - 1));${row}M"$'\e[<0;'"$((col + ${#1} - 1));${row}m"
+}
+drag "All checks passed"
+expect "Copied"
+keys C-v
+expect "from the clipboard"
+keys C-u C-x
 expect 'press a key'
 expect 'Agents pane'
 keys l 'coverage' Enter

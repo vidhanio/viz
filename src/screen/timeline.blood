@@ -1,227 +1,76 @@
 /// Rows are measured in terminal cells. Reuse them while the composer or a picker is changing.
 namespace viz.screen
 
-@derive(Copy, Eq, Show)
-enum Ink { Body, Prompt, From, Aside, Bad, Good, Question, Kept, Added, Removed }
-
-@derive(Copy, Eq, Show)
-struct Face {
-    bold: bool = false
-    dim: bool = false
-    italic: bool = false
-    underline: bool = false
-    strike: bool = false
-    code: bool = false
-}
-
-@derive(Copy, Eq, Show)
-struct Span { start: u64, end: u64, face: Face }
-
-struct Line { text: str, ink: Ink, spans: Vec<Span> = [] }
-
 struct Timeline {
     lines: Vec<Line> = []
     width: u64 = 0
     dirty: bool = true
     summary: viz.session.Summary = viz.session.Summary {}
+    /// What is selected. Positions count the bytes of every row and one more for its end.
+    marked: Option<ui.doc.Selection> = .None
 }
 
-fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
-    let width = std.num.max(1u64, std.u64.saturating_sub(t.width, 4))
-    for line in std.text.split(terminal.sanitize(text), "\n") {
-        if line.is_empty() { t.lines.push(Line { text: "", ink }) }
-        let pos = 0u64
-        while pos < line.len() {
-            let part = ui.tokens.wrap_break(line, pos, line.len(), width)
-            t.lines.push(Line { text: line[pos..part.end].clone(), ink })
-            pos = part.next
+/// Where a row starts.
+fn Timeline.start_of(t: Timeline, row: u64) -> u64 {
+    let at = 0u64
+    for line in t.lines[0..row] { at += line.text.len() + 1 }
+    at
+}
+
+fn Timeline.selected(t: Timeline) -> str {
+    let .Some(marked) = t.marked else { return "" }
+    let (from, to) = ends(marked)
+    t.said(from, to)
+}
+
+/// The text between two positions as it was written: rows that only wrapped are joined again, and nothing that is only drawn
+/// is in it.
+priv fn Timeline.said(t: Timeline, from: u64, to: u64) -> str {
+    let out = ""
+    let start = 0u64
+    for line in t.lines {
+        if start >= to { break }
+        let end = start + line.text.len()
+        if from < start { out.push(line.gap ?? "\n") }
+        if from <= end {
+            let first = std.text.floor_char_boundary(line.text, std.num.max(std.u64.saturating_sub(from, start), line.lead))
+            let last = std.text.floor_char_boundary(line.text, std.num.min(to - start, line.text.len()))
+            if first < last { out.push(line.text[first..last]) }
+        }
+        start = end + 1
+    }
+    out
+}
+
+/// What lies on a row, `col` cells in.
+fn Timeline.grasp(t: Timeline, row: u64, col: u64, grain: Grain, method: ui.tokens.WidthMethod) -> (u64, u64) {
+    if row >= t.lines.len() { return (0, 0) }
+    let text = t.lines[row].text
+    let start = t.start_of(row)
+    let at = std.num.max(offset_at(text, Row { start: 0, end: text.len(), next: text.len() }, col, method), t.lines[row].lead)
+    match grain {
+        .Place => (start + at, start + after_letter(text, at))
+        .Word => { let (from, to) = word_at(text, at); (start + std.num.max(from, t.lines[row].lead), start + to) }
+        .Line => {
+            let (first, last) = (row, row)
+            while first > 0 && t.lines[first].gap is .Some { first -= 1 }
+            while last + 1 < t.lines.len() && t.lines[last + 1].gap is .Some { last += 1 }
+            (t.start_of(first), t.start_of(last) + t.lines[last].text.len())
         }
     }
+}
+
+fn Timeline.room(t: Timeline) -> u64 { std.num.max(1u64, std.u64.saturating_sub(t.width, 4)) }
+
+fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
+    let rows = flow(Line { text: terminal.sanitize(text), ink }, t.room())
+    t.lines.append_move(move rows)
 }
 
 priv fn Timeline.markdown(mut t: Timeline, text: str) {
     // Agent text is untrusted: strip its controls before Markdown ever parses it.
-    let clean = terminal.sanitize(text)
-    let width = std.num.max(10u64, std.u64.saturating_sub(t.width, 4))
-    let lines = parse_markdown(md.to_ansi(clean, width))
-    if lines.any({ line => line.text.contains("┼") }) { lines = wrap_tables(lines, parse_markdown(md.to_ansi(clean, UNCUT)), width) }
-    for line in lines { t.write_mark(line) }
-}
-
-priv fn Face.plain(f: Face) -> bool {
-    !f.bold && !f.dim && !f.italic && !f.underline && !f.strike && !f.code
-}
-
-priv fn mark_face_code(face: Face, code: u64) -> Face {
-    let next = face
-    match code {
-        0 => next = Face {},
-        1 => next.bold = true,
-        2 => next.dim = true,
-        3 => next.italic = true,
-        4 => next.underline = true,
-        9 => next.strike = true,
-        22 => { next.bold = false; next.dim = false },
-        23 => next.italic = false,
-        24 => next.underline = false,
-        29 => next.strike = false,
-        36 => next.code = true,
-        39 => next.code = false,
-        _ => (),
-    }
-    next
-}
-
-priv fn mark_face_sgr(face: Face, seq: [u8]) -> Face {
-    let n = seq.len()
-    if n < 3 { return face }
-    let start = if seq[0] == 0x1Bu8 && seq[1] == '[' { 2u64 }
-        else if seq[0] == 0xC2u8 && seq[1] == 0x9Bu8 { 2u64 }
-        else { return face }
-    if seq[n - 1] != 'm' { return face }
-    let next = face
-    let code = 0u64
-    let digits = false
-    let i = start
-    while i < n {
-        let b = seq[i]
-        if b >= '0' && b <= '9' {
-            code = code * 10u64 + (b - '0').to_u64()
-            digits = true
-            i += 1u64
-            continue
-        }
-        if b == ';' || b == 'm' {
-            next = mark_face_code(next, if digits { code } else { 0u64 })
-            code = 0u64
-            digits = false
-            i += 1u64
-            if b == 'm' { break }
-            continue
-        }
-        return face
-    }
-    next
-}
-
-priv fn mark_append(mut bytes: std.bytes.Bytes, mut spans: Vec<Span>, chunk: [u8], face: Face) {
-    if chunk.len() == 0 { return }
-    let start = bytes.len()
-    bytes.push_bytes(chunk)
-    let end = bytes.len()
-    if spans.len() > 0 {
-        let last = spans.len() - 1
-        let prior = spans[last]
-        if prior.face == face && prior.end == start {
-            spans[last] = Span { start: prior.start, end, face }
-            return
-        }
-    }
-    spans.push(Span { start, end, face })
-}
-
-priv fn parse_markdown(formatted: str) -> Vec<Line> {
-    let lines: Vec<Line> = []
-    let bytes: [u8] = formatted
-    let at = 0u64
-    let line = std.bytes.Bytes.new()
-    let spans: Vec<Span> = []
-    let face = Face {}
-    while at < bytes.len {
-        let esc = ansi.find_control(bytes, at, bytes.len)
-        let i = at
-        while i < esc {
-            let nl = std.bytes.find_byte(bytes, i, esc, '\n')
-            let end = if nl < esc { nl } else { esc }
-            if end > i { mark_append(mut line, mut spans, bytes[i..end], face) }
-            if nl < esc {
-                let text = std.text.from_utf8_lossy(line.view_of())
-                lines.push(Line { text, ink: .Body, spans: spans.clone() })
-                line.clear()
-                spans = Vec.new()
-                i = nl + 1u64
-            } else { i = esc }
-        }
-        at = esc
-        if at < bytes.len {
-            let end = ansi.sequence_end(bytes, at)
-            let next = if end > at { end } else { at + 1u64 }
-            face = mark_face_sgr(face, bytes[at..next])
-            at = next
-        }
-    }
-    if lines.len() == 0 || line.len() > 0 {
-        let text = std.text.from_utf8_lossy(line.view_of())
-        lines.push(Line { text, ink: .Body, spans })
-    }
-    while lines.len() > 0 {
-        let last = lines.len() - 1
-        let trimmed = std.text.trim_end(lines[last].text.clone())
-        if trimmed.len() == 0 && last > 0 {
-            lines.truncate(last)
-            continue
-        }
-        if trimmed.len() == lines[last].text.len() { break }
-        if trimmed.len() == 0 {
-            lines[0] = Line { text: "", ink: .Body }
-            break
-        }
-        let spans = trim_mark_spans(lines[last].spans.clone(), trimmed.len())
-        lines[last] = Line { text: trimmed, ink: .Body, spans }
-        break
-    }
-    if lines.is_empty() { lines.push(Line { text: "", ink: .Body }) }
-    lines
-}
-
-priv fn trim_mark_spans(spans: Vec<Span>, keep: u64) -> Vec<Span> {
-    let out: Vec<Span> = []
-    for sp in spans {
-        if sp.start >= keep { break }
-        let end = std.num.min(sp.end, keep)
-        if end > sp.start { out.push(Span { start: sp.start, end, face: sp.face }) }
-    }
-    out
-}
-
-fn slice_mark_spans(spans: [Span], from: u64, to: u64) -> Vec<Span> {
-    let out: Vec<Span> = []
-    for sp in spans {
-        if sp.end <= from { continue }
-        if sp.start >= to { break }
-        let start = std.num.max(sp.start, from)
-        let end = std.num.min(sp.end, to)
-        if end > start {
-            out.push(Span { start: start - from, end: end - from, face: sp.face })
-        }
-    }
-    out
-}
-
-priv fn mark_styled_spans(spans: Vec<Span>) -> Vec<Span> {
-    let styled = false
-    for sp in spans {
-        if !sp.face.plain() { styled = true }
-    }
-    if styled { spans } else { Vec.new() }
-}
-
-priv fn Timeline.write_mark(mut t: Timeline, line: Line) {
-    let lines = wrap_line(line, std.num.max(1u64, std.u64.saturating_sub(t.width, 4)))
-    t.lines.append_move(move lines)
-}
-
-fn wrap_line(line: Line, width: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
-    let pos = 0u64
-    while pos < line.text.len() {
-        let part = ui.tokens.wrap_break(line.text, pos, line.text.len(), width)
-        let spans = mark_styled_spans(slice_mark_spans(line.spans.view_of(), pos, part.end))
-        out.push(Line { text: line.text[pos..part.end].clone(), ink: .Body, spans })
-        pos = part.next
-    }
-    if out.is_empty() { out.push(Line { text: "", ink: .Body }) }
-    out
+    let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()))
+    t.lines.append_move(move rows)
 }
 
 priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: bool) {
@@ -336,6 +185,11 @@ fn Screen.measure(mut s: Screen, width: u64) {
     }
     if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
         s.scroll += t.lines.len() - s.timeline.lines.len()
+    }
+    // Rows only ever get added while an agent talks. Anything else drops the selection with the text it was on.
+    if s.timeline.marked is .Some(marked) {
+        t.marked = .Some(marked)
+        if t.selected() != s.timeline.selected() { t.marked = .None; s.held = .None }
     }
     s.timeline = t
 }

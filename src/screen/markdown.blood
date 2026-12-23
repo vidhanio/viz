@@ -1,0 +1,157 @@
+/// Markdown as rows. They are built from what `md` parsed, so nothing here has to be read back from a picture of it.
+namespace viz.screen
+
+/// Rows being written, and what goes in front of them inside lists and quotes.
+struct Page {
+    lines: Vec<Line> = []
+    width: u64
+    /// In front of the next row, when that one differs: it has the bullet.
+    lead: Option<str> = .None
+    /// In front of every other row.
+    under: str = ""
+    /// Whether a blank row goes before the next block.
+    apart: bool = false
+    in_list: bool = false
+    outer: Vec<Nest> = []
+}
+
+/// What a list item or a quote gives back when it ends.
+struct Nest { under: str, in_list: bool }
+
+/// The longest rule drawn between two paragraphs.
+priv const RULE: u64 = 60
+
+fn markdown(text: str, width: u64) -> Vec<Line> {
+    let page = Page { width }
+    md.parse_events(text, .Document) { batch, mut inlines => page.batch(batch, mut inlines) }
+    if page.lines.is_empty() { page.lines.push(Line {}) }
+    page.lines.clone()
+}
+
+priv fn Page.batch(mut p: Page, batch: md.Batch, mut inlines: md.Inlines) {
+    for event in batch.events {
+        match event {
+            .Quote { count } => { p.space(); for _ in 0..count { p.enter("│ ", "│ ", false) } }
+            .Item { kind, position, task } => {
+                if position is .First { p.space() }
+                let mark = match kind { .Bullet => "• ", .Ordered { start } => "$start. " }
+                let box = match task { .None => "", .Unchecked => "[ ] ", .Checked => "[x] " }
+                p.enter("$mark$box", " ".repeat(mark.str_width()), true)
+            }
+            .EndQuote { count } | .EndList { count, .. } => for _ in 0..count { p.leave() }
+            .EndItem => p.leave()
+            .Heading { level, text } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face { bold: true, underline: level <= 2 })) }
+            .Para { text, .. } => { p.space(); p.put(said(mut inlines, text.slice(batch.text))) }
+            .Rule => { p.space(); let rule = Line {}; rule.add("─".repeat(std.num.min(p.room(), RULE)), Face { dim: true }); p.put(rule) }
+            .Code { text, .. } | .Raw { text } => { p.space(); p.code(std.text.from_utf8_lossy(text.slice(batch.text))) }
+            .Table { text, layout } => {
+                p.space()
+                p.table(read_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body))
+            }
+        }
+    }
+}
+
+/// Starts a block, apart from the one before unless both are in a list.
+priv fn Page.space(mut p: Page) {
+    if p.apart && !p.in_list { p.lines.push(Line { text: std.text.trim_end(p.under), lead: std.text.trim_end(p.under).len() }) }
+    p.apart = true
+}
+
+priv fn Page.enter(mut p: Page, mark: str, under: str, in_list: bool) {
+    p.outer.push(Nest { under: p.under.clone(), in_list: p.in_list })
+    // Nested past half the width, only the marks go on.
+    let deep = p.under.str_width() + under.str_width() > p.width / 2
+    if in_list || p.lead is .Some { if !deep || p.lead is .None { p.lead = .Some("${p.lead ?? p.under}$mark") } }
+    if !deep { p.under.push(under) }
+    p.in_list = in_list
+    p.apart = false
+}
+
+priv fn Page.leave(mut p: Page) {
+    // An item with nothing in it still shows its bullet.
+    if p.lead is .Some && p.in_list { p.put(Line {}) }
+    let nest = p.outer.pop() ?? Nest { under: "", in_list: false }
+    p.under = nest.under
+    p.in_list = nest.in_list
+    p.apart = true
+}
+
+fn Page.room(p: Page) -> u64 {
+    std.num.max(1u64, std.u64.saturating_sub(p.width, std.num.max(p.under.str_width(), (p.lead ?? "").str_width())))
+}
+
+/// Writes a line, wrapped, with what belongs in front of each row. `indent` is drawn after that, and not copied either.
+fn Page.put(mut p: Page, line: Line, indent: str = "") {
+    for row in flow(line, std.u64.saturating_sub(p.room(), indent.len())) {
+        let first = std.mem.replace(mut p.lead, .None)
+        let out = Line { gap: row.gap.clone() }
+        out.add(first ?? p.under, Face { dim: true })
+        out.add(indent)
+        // A bullet is part of what was said.
+        if first is .None { out.lead = out.text.len() }
+        out.append(row)
+        p.lines.push(out)
+    }
+}
+
+priv fn Page.code(mut p: Page, text: str) {
+    let body = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let line = Line {}
+    line.add(terminal.sanitize(body.replace("\t", "    ")), Face { dim: true })
+    p.put(line, "  ")
+}
+
+/// Text while it is being read: the faces around it, and the link it is in.
+priv struct Reading {
+    line: Line = Line {}
+    faces: Vec<Face> = []
+    face: Face
+    link: Option<Link> = .None
+}
+
+priv struct Link { start: u64, to: str }
+
+/// What a paragraph, a heading or a cell says.
+fn said(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false) -> Line {
+    let r = Reading { face }
+    if cell { inlines.parse_cell(text) { one => r.take(one) } } else { inlines.parse(text) { one => r.take(one) } }
+    r.line.clone()
+}
+
+priv fn Reading.say(mut r: Reading, text: [u8], face: Face) {
+    // `&#27;` is an escape too, and only shows once it is parsed.
+    r.line.add(terminal.sanitize(std.text.from_utf8_lossy(text)), face)
+}
+
+priv fn Reading.enter(mut r: Reading, face: Face) {
+    r.faces.push(r.face)
+    r.face = face
+}
+
+priv fn Reading.leave(mut r: Reading) { r.face = r.faces.pop() ?? Face {} }
+
+priv fn Reading.take(mut r: Reading, one: md.Inline) {
+    let face = r.face
+    match one {
+        .Text { text } | .Html { text } => r.say(text, face)
+        .Code { text } => r.say(text, Face { code: true, ..face })
+        .Autolink { text, .. } => r.say(text, Face { underline: true, ..face })
+        .Break { .. } => r.line.add("\n", face)
+        .Open { tag } => r.enter(match tag { .Em => Face { italic: true, ..face }, .Strong => Face { bold: true, ..face }, .Del => Face { strike: true, ..face } })
+        .Close { .. } => r.leave()
+        .Link { dest, safe, .. } => {
+            r.enter(Face { underline: face.underline || safe, ..face })
+            if safe { r.link = .Some(Link { start: r.line.text.len(), to: std.text.from_utf8_lossy(dest) }) }
+        }
+        .EndLink => {
+            r.leave()
+            let .Some(link) = std.mem.replace(mut r.link, .None) else { return }
+            if link.to.is_empty() || link.to.starts_with("#") || r.line.text[link.start..] == link.to { return }
+            r.line.add(" ", r.face)
+            r.say(link.to, Face { dim: true, ..r.face })
+        }
+        .Image { .. } => { r.enter(Face { dim: true, ..face }); r.line.add("[image: ", r.face) }
+        .EndImage => { r.line.add("]", r.face); r.leave() }
+    }
+}

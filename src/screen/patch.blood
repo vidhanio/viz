@@ -44,13 +44,9 @@ priv fn Timeline.row(mut t: Timeline, number: str, sign: str, text: str, ink: In
     let width = std.num.max(8u64, std.u64.saturating_sub(t.width, 4 + GUTTER))
     let line = std.text.replace(terminal.sanitize(std.text.replace(text, "\t", "    ")), "\n", "")
     let start = "${" ".repeat(std.u64.saturating_sub(GUTTER - 3, number.len()))}$number $sign "
-    if line.is_empty() { t.lines.push(Line { text: start, ink }); return }
     let under = " ".repeat(GUTTER)
-    let pos = 0u64
-    while pos < line.len() {
-        let part = ui.tokens.wrap_break(line, pos, line.len(), width)
-        let gutter: view str = if pos == 0 { start } else { under }
-        t.lines.push(Line { text: "$gutter${line[pos..part.end]}", ink })
-        pos = part.next
+    for part in flow(Line { text: line, ink }, width) {
+        let gutter: view str = if part.gap is .None { start } else { under }
+        t.lines.push(Line { text: "$gutter${part.text}", lead: gutter.len(), ..part.clone() })
     }
 }
