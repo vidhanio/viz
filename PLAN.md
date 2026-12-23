@@ -140,7 +140,10 @@ one namespace per service, configured per bot; Discord is required.
 
 ## Toolchain
 
-`nix run .#blood-bin -- new app`. The compiler hashes its own executable and rejects a standard library built for any
-other image, so the package runs the untouched release in an FHS environment. Dev builds and tests need `lld`.
-**Ran on x86_64 Linux**. A fixed-output derivation fetches locked packages. The sandbox builds the release offline,
-then checks that the installed daemon can create and list a thread. Home Manager uses a separate `viz-blood` directory.
+[blood-nix](https://github.com/polyvariant/blood-nix) supplies the compiler, dev shell toolchain and
+`buildBloodApplication`. The flake follows its nixpkgs pin to use the cached compiler. The existing
+`nix run .#blood-bin -- new app` command still works.
+
+Blood fetches dependencies from `package.lock` in a fixed-output derivation. The sandbox builds the release
+offline and checks that the installed daemon can create and list a thread. Home Manager uses a separate
+`viz-blood` directory.

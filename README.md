@@ -5,7 +5,9 @@ The daemon and CLI work today. The TUI is next. [PLAN.md](PLAN.md) covers the de
 
 ## Try it
 
-On Linux, `nix build` produces `result/bin/viz`. In the dev shell you can also run
+On Linux, `nix build` produces `result/bin/viz`. The flake offers the
+[blood-nix](https://github.com/polyvariant/blood-nix) Cachix cache for the compiler. Accept the flake's
+cache settings when prompted to use it. In the dev shell you can also run
 `blood build viz.main -o ./viz`. This example assumes `dsh` is installed and configured for ACP.
 
 ```sh

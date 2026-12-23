@@ -1,14 +1,16 @@
-# viz, built by the released Blood compiler.
 {
   lib,
-  stdenvNoCC,
-  blood-bin,
-  cacert,
+  buildBloodApplication,
   git,
   makeWrapper,
+  tzdata,
 }:
-let
+buildBloodApplication {
+  pname = "viz";
   version = "0.2.0";
+  entry = "viz.main";
+  bloodBuildFlags = [ "--release" ];
+  depsHash = "sha256-zc9/Cs6oMHwfx1WfBq5zrRma6tpId/Ob9zKPEFUEwnc=";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -22,54 +24,17 @@ let
     ];
   };
 
-  # Blood fetches the packages in `package.lock`, and checks their hashes itself.
-  packages = stdenvNoCC.mkDerivation {
-    pname = "viz-blood-packages";
-    inherit version;
-    src = lib.fileset.toSource {
-      root = ../.;
-      fileset = lib.fileset.fileFilter (
-        file: file.hasExt "lock" || file.name == "package.blood" || file.name == "workspace.blood"
-      ) ../.;
-    };
-    nativeBuildInputs = [
-      blood-bin
-      cacert
-    ];
-    buildPhase = ''
-      export HOME=$TMPDIR XDG_CACHE_HOME=$TMPDIR/cache
-      blood pkg fetch
-    '';
-    installPhase = "cp -r $TMPDIR/cache/blood/pkgs $out";
-    dontFixup = true;
-    outputHashMode = "recursive";
-    outputHash = "sha256-J8d/AqeOTV3gCHSPgq/MDmqL+PZJVf4oOOIPMZySyW4=";
-  };
-in
-stdenvNoCC.mkDerivation {
-  pname = "viz";
-  inherit version src;
+  nativeBuildInputs = [ makeWrapper ];
+  nativeCheckInputs = [ git ];
 
-  nativeBuildInputs = [
-    blood-bin
-    makeWrapper
-  ];
-
-  buildPhase = ''
-    runHook preBuild
-    export HOME=$TMPDIR XDG_CACHE_HOME=$TMPDIR/cache
-    mkdir -p $XDG_CACHE_HOME/blood
-    cp -r ${packages} $XDG_CACHE_HOME/blood/pkgs
-    chmod -R u+w $XDG_CACHE_HOME/blood/pkgs
-    blood build viz.main --release -o viz
-    runHook postBuild
+  # Blood's time package looks in /usr/share/zoneinfo and the sandbox has no system zones.
+  postPatch = ''
+    substituteInPlace src/timer/timer_tests.blood \
+      --replace-fail /etc/zoneinfo ${tzdata}/share/zoneinfo
   '';
 
-  installPhase = ''
-    runHook preInstall
-    install -Dm755 viz $out/bin/viz
+  postInstall = ''
     wrapProgram $out/bin/viz --suffix PATH : "${lib.makeBinPath [ git ]}"
-    runHook postInstall
   '';
 
   doInstallCheck = true;
@@ -93,12 +58,8 @@ stdenvNoCC.mkDerivation {
     runHook postInstallCheck
   '';
 
-  passthru = { inherit packages; };
-
   meta = {
     description = "Persistent terminal workspace for coding agents";
     homepage = "https://github.com/vidhanio/viz";
-    mainProgram = "viz";
-    inherit (blood-bin.meta) platforms;
   };
 }

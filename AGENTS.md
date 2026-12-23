@@ -141,11 +141,10 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `sql.migrate` doesn't understand `CREATE TRIGGER` bodies (read in its README).
 
 **Toolchain**
-- The compiler hashes its own executable, so patching it breaks the standard library. `nix/blood-bin.nix` runs the release
-  untouched and sets `BLOOD_CC`; without that, another `clang` on `PATH` breaks linking.
-
-- `nix flake check` builds and smoke-tests the packaged daemon. After dependency changes, update the fixed-output hash
-  in `nix/viz.nix`. Keep executable bits intact when copying the package cache.
+- The flake follows `blood-nix/nixpkgs` to match the signed toolchain on Cachix. On Linux, blood-nix rebuilds
+  the standard library against the patched release compiler and supplies Clang and LLD.
+- After dependency changes, run `blood pkg lock`, set `depsHash = lib.fakeHash;` in `nix/viz.nix` and copy the hash
+  reported by `nix build`. Run `nix flake check` to verify the package and the installed daemon.
 
 ### Tests
 

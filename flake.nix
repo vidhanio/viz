@@ -1,8 +1,16 @@
 {
   description = "viz: a persistent terminal workspace for coding agents";
 
+  nixConfig = {
+    extra-substituters = [ "https://blood-nix.cachix.org" ];
+    extra-trusted-public-keys = [
+      "blood-nix.cachix.org-1:Rn5z1w6gncVJEeeT/Ym9s8AWbNj0b3lVwe9UP3d5tgI="
+    ];
+  };
+
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    blood-nix.url = "github:polyvariant/blood-nix";
+    nixpkgs.follows = "blood-nix/nixpkgs";
     flake-parts = {
       url = "github:hercules-ci/flake-parts";
       inputs.nixpkgs-lib.follows = "nixpkgs";
@@ -30,20 +38,26 @@
           config,
           pkgs,
           self',
+          system,
           ...
         }:
         {
+          _module.args.pkgs = import inputs.nixpkgs {
+            inherit system;
+            overlays = [ inputs.blood-nix.overlays.default ];
+          };
+
           packages = {
-            blood-bin = pkgs.callPackage ./nix/blood-bin.nix { };
-            viz = pkgs.callPackage ./nix/viz.nix { inherit (self'.packages) blood-bin; };
+            blood-bin = pkgs.blood;
+            viz = pkgs.callPackage ./nix/viz.nix { };
             default = self'.packages.viz;
           };
 
           checks.viz = self'.packages.viz;
 
-          devShells.default = pkgs.mkShellNoCC {
+          devShells.default = pkgs.mkShell.override { stdenv = pkgs.bloodStdenv; } {
             packages = [
-              self'.packages.blood-bin
+              pkgs.blood
               config.treefmt.build.wrapper
               pkgs.llvm # llvm-symbolizer, for the sanitizers
               pkgs.sqlite
