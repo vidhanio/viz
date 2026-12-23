@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Opt-in, uses two paid turns. Verify that an ACP session survives a full daemon restart.
+# tools/deepseek /absolute/path/to/viz
+set -euo pipefail
+viz=$(realpath "${1:?give the path to the Blood viz binary}")
+command -v dsh >/dev/null
+unset VIZ_THREAD VIZ_CONFIG
+root=$(mktemp -d "$HOME/viz-smoke.XXXXXX")
+export VIZ_DIR=$root/state
+mkdir "$VIZ_DIR" "$root/work"
+cd "$root/work"
+printf '[harnesses.dsh]\ncommand = ["dsh", "--profile", "acp"]\n' >"$VIZ_DIR/config.toml"
+stop_daemon() {
+  if [[ -n ${daemon:-} ]]; then
+    kill "$daemon" 2>/dev/null || true
+    wait "$daemon" || true
+    daemon=
+  fi
+}
+trap 'stop_daemon; rm -rf "$root"' EXIT
+start_daemon() {
+  "$viz" serve >>"$root/log" 2>&1 & daemon=$!
+  for _ in {1..100}; do
+    if "$viz" threads >/dev/null 2>&1; then return; fi
+    kill -0 "$daemon" || break
+    sleep 0.05
+  done
+  echo 'FAIL  daemon startup' >&2
+  exit 1
+}
+start_daemon
+id=$("$viz" new "Session check")
+marker="lake-$RANDOM-$RANDOM"
+"$viz" send "$id" "Remember the word $marker in this chat. Answer only READY. Do not use tools or write files."
+timeout 90 "$viz" wait "$id" > "$root/first"
+grep -q '^READY$' "$root/first"
+stop_daemon
+start_daemon
+"$viz" send "$id" "Which word did I ask you to remember? Answer only that word. Do not use tools."
+timeout 90 "$viz" wait "$id" > "$root/second"
+grep -Fxq "$marker" "$root/second"
+echo 'ok    DeepSeek resumed the saved session after restart'

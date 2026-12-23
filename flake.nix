@@ -15,11 +15,15 @@
   };
 
   outputs =
-    inputs:
+    inputs@{ self, ... }:
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [ inputs.treefmt-nix.flakeModule ];
 
       systems = import inputs.systems;
+      flake.homeModules = {
+        viz = import ./nix/home-module.nix { inherit self; };
+        default = self.homeModules.viz;
+      };
 
       perSystem =
         {
@@ -29,7 +33,13 @@
           ...
         }:
         {
-          packages.blood-bin = pkgs.callPackage ./nix/blood-bin.nix { };
+          packages = {
+            blood-bin = pkgs.callPackage ./nix/blood-bin.nix { };
+            viz = pkgs.callPackage ./nix/viz.nix { inherit (self'.packages) blood-bin; };
+            default = self'.packages.viz;
+          };
+
+          checks.viz = self'.packages.viz;
 
           devShells.default = pkgs.mkShellNoCC {
             packages = [

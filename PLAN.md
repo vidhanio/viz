@@ -52,8 +52,7 @@ viz CLI ──┴─ Unix socket ─ Workspace ─┬─ Store       (threads, t
 - Prompts commit before dispatch. A restart marks unfinished turns interrupted. Nothing is replayed.
 - An entry is one piece of a turn (text, thought, tool, plan), keyed by turn and place. Changing it replaces it, so the
   store and every screen apply the same update.
-- One package, with a namespace per part: `acp`, `run`, `transcript`, `store`, `git`, `config`, `timer`, `connector`,
-  `daemon`, `tui`.
+- The workspace includes viz, standalone `acp` and `discord` packages, and test programs under `tools/`.
 
 ## Connectors
 
@@ -78,7 +77,7 @@ channels = ["1319482207996870718"]   # and where; both must match. Direct messag
   last 5, and it judges whether that was meant for it. Bots hear each other only when tagged, and stop after 20 messages
   without a person.
 - A stranger's words reach a bot only as a quote in an allowed person's reply, or when it reads a channel, marked as untrusted.
-- viz's database holds every message, with Discord's ids and a link. Screens show the bot's chat, never a copy of Discord.
+- viz stores prompts when turns start, with source IDs and links. Messages queued behind a busy bot live in memory. Screens show the bot's chat, never a copy of Discord.
 - Discord uses Blood's own TLS, which its authors call unaudited. The bot token passes through it.
 
 ## Timers
@@ -89,8 +88,7 @@ share it.
 - Fake time in tests. **ran**: a wait eight hours out ends exactly on time under `SimClock`, with no real waiting.
 - Waits are capped at a minute and checked against wall time, so sleep and clock changes cannot strand a timer.
 - Missed one-shot reminders fire once on wake; missed recurring ones are skipped, as today.
-- The daemon must be running. The TUI and CLI start it on demand; starting it at login stays optional packaging
-  (systemd, launchd), never a dependency.
+- The daemon must be running. Run `viz serve` or enable the optional Home Manager user service.
 - Cron parsing comes from `pkg/schedule` and time zones from `pkg/time` (**read**).
 
 ## Can Blood do it?
@@ -102,8 +100,8 @@ share it.
 | SQLite schema | Good | **ran**: `0001_schema.sql` unchanged on `bsqlite`; partial unique index, upsert, `RETURNING`, cascades; stock SQLite reports `integrity_check` ok |
 | Full-text search | Usable | **ran**: contentless-delete FTS5 inserts, `MATCH`, trigger deletes. `bm25()` and `rank` fail |
 | Correlated subqueries | Quirk | **ran**: refused with `Error.Usage` unless the inner table has an alias |
-| Unix socket, signals | Likely | **read**: `std.sys.Unix`, pollable signal watchers |
-| JSON, JSON-RPC | Likely | **read**: unknown fields skipped, tagged enums, bidirectional `pkg/jsonrpc`. No untagged enums; ACP types are ours to write |
+| Unix socket, signals | Good | **ran** with the HTTP daemon, CLI and signal shutdown |
+| JSON, JSON-RPC | Good | **ran** with `pkg/acp` against DeepSeek and a scripted agent |
 | TUI | Likely | **read**: `pkg/tui`, virtual list, wake channel, headless `TestApp`; `pkg/md` streams block events |
 | Waiting on a child *and* commands | Good enough | **ran**: `IoChild` lends no descriptor, so a run reads in 20 ms slices; twelve cost 1% of a core |
 | Crash durability | Good | **ran**: 60 `kill -9`s across 4 writers, 150,166 acknowledged turns, none lost, stock `integrity_check` ok. Power loss untested |
@@ -143,4 +141,5 @@ one namespace per service, configured per bot; Discord is required.
 
 `nix run .#blood-bin -- new app`. The compiler hashes its own executable and rejects a standard library built for any
 other image, so the package runs the untouched release in an FHS environment. Dev builds and tests need `lld`.
-**Unknown**: building a Blood viz inside the Nix sandbox, since `blood pkg` fetches from GitHub.
+**Ran on x86_64 Linux**. A fixed-output derivation fetches locked packages. The sandbox builds the release offline,
+then checks that the installed daemon can create and list a thread. Home Manager uses a separate `viz-blood` directory.

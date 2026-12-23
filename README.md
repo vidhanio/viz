@@ -1,45 +1,100 @@
 # viz
 
 A persistent terminal workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
-
-Early in its port from Rust. [PLAN.md](PLAN.md) has the design and what's left.
+The daemon and CLI work today. The TUI is next. [PLAN.md](PLAN.md) covers the design and remaining tests.
 
 ## Try it
 
-There is no terminal interface yet, only a daemon and commands.
+On Linux, `nix build` produces `result/bin/viz`. In the dev shell you can also run
+`blood build viz.main -o ./viz`. This example assumes `dsh` is installed and configured for ACP.
 
 ```sh
-blood build viz.main -o ./viz
-export VIZ_DIR=/tmp/viz-try && mkdir -p "$VIZ_DIR"
-printf '[harnesses.claude]\ncommand = ["claude-agent-acp"]\n' > "$VIZ_DIR/config.toml"
-./viz serve &
-./viz new "First thread"                    # in this directory; prints the thread's id
-./viz new --branch fix "Second thread"      # in a new worktree
-./viz send 1 "What is in this directory?"
-./viz wait 1                                # until it finishes or asks something
-./viz search directory
-./viz remind --thread 1 1h30m "Check again"
-./viz watch                                 # every change, as JSON
+nix build
+export PATH="$PWD/result/bin:$PATH"
+unset VIZ_CONFIG VIZ_THREAD
+export VIZ_DIR="$(mktemp -d "$HOME/viz-try.XXXXXX")"
+printf '[harnesses.dsh]\ncommand = ["dsh", "--profile", "acp"]\n' > "$VIZ_DIR/config.toml"
+viz serve &
+daemon=$!
 ```
+
+Once the daemon starts, use the same shell to try a thread. Keep the daemon running for reminders and bots.
+
+```sh
+id=$(viz new "First thread")
+viz send "$id" "What is in this directory?"
+viz wait "$id"
+viz show "$id"
+viz search directory
+viz remind --thread "$id" 1h30m "Check again"
+viz watch                         # Ctrl-C stops watching
+kill "$daemon"                    # when finished
+```
+
+`VIZ_DIR` holds the database, socket, worktrees and bot homes. Use a private directory separate from Rust viz.
+`VIZ_CONFIG` overrides the path to config.toml. Choose a harness with `viz new --harness dsh "Title"` or
+set `default_harness` at the top of your config if there is more than one.
 
 ## Bots
 
-A bot is a thread with a name, a home and one long memory. It can hear you on Discord, talk to other bots, and remind itself
-of things.
+A bot is a named thread with a home and one conversation across viz and Discord. Add this to the example config
+and restart the daemon. Omit the Discord table to use the bot entirely inside viz.
 
 ```toml
-default_harness = "claude"
-
 [bots.ava]
-harness = "claude"
+harness = "dsh"
 instructions = "You are Ava. You look after the build."
 schedule = [{ name = "morning", cron = "0 9 * * *", prompt = "What broke overnight?" }]
 
 [bots.ava.discord]
 token = { file = "/run/secrets/ava" }
-users = ["198273645091827364"]       # who it listens to
-channels = ["1319482207996870718"]   # and where: both must match. Direct messages need only an allowed user
+users = ["198273645091827364"]
+channels = ["1319482207996870718"]
 ```
 
-Each bot needs a Discord app of its own, with *Message Content Intent* turned on in the developer portal. To try one without
-Discord, run `tools/fake-discord` and set `gateway` and `api` in its config, as `tools/e2e-discord` does.
+Each connected bot uses its own Discord app with Message Content Intent enabled. Server messages need both
+an allowed user and an allowed channel. DMs require an allowed user. Tags and replies wake the bot even with
+the reply ping off. Other messages from you wake it if it spoke in the previous five messages. Other viz bots
+can tag or reply to it. After twenty consecutive bot messages the bots wait for a person.
+
+The bot writes normally to answer you in viz. Its other actions are explicit commands in its harness environment.
+
+| Command | Effect |
+|---|---|
+| `viz message ben "Can you check?"` | Send a native message to another configured bot |
+| `viz discord reply CHANNEL MESSAGE "On it"` | Reply to a Discord message |
+| `viz discord send CHANNEL "Thanks @ben"` | Post and mention Ben on Discord |
+| `viz discord react CHANNEL MESSAGE 👍` | React with a Unicode emoji or custom `name:id` |
+| `viz discord read CHANNEL --last 20` | Read channel history, oldest first |
+| `viz search build` | Search saved prompts and entries |
+
+Use Discord's own numeric IDs. `viz show` includes the source, channel and message links. Quotes and requested
+history can include strangers' words, marked as untrusted. Only give trusted people access to a bot that runs
+commands on your machine. Discord has been tested against the local fake. Blood's TLS is still unaudited.
+
+## Home Manager
+
+Import `inputs.viz.homeModules.default` in your home configuration.
+
+```nix
+programs.viz = {
+  enable = true;
+  settings.harnesses.dsh.command = [ "dsh" "--profile" "acp" ];
+};
+```
+
+This installs the CLI, sets `VIZ_DIR` and `VIZ_CONFIG`, and runs `viz-blood.service` at login.
+Set `programs.viz.server.enable = false` to start the daemon yourself. The defaults use
+`$XDG_STATE_HOME/viz-blood` and `$XDG_CONFIG_HOME/viz-blood/config.toml`. On systems with ephemeral homes,
+persist the new state directory. Reference secrets by file or environment variable.
+
+The module accepts the previous `settings.server.harnesses` format and combines each command and its arguments.
+Display names and idle timeouts are dropped. Activating it replaces the old CLI and service. It does not migrate
+the Rust database or start a TUI.
+
+## Tests
+
+Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers, more seeds, crash tests and
+cancellation stress. `tools/e2e-discord` starts a local Discord, a real daemon and two scripted agents.
+It needs no credentials. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
+`tools/deepseek /absolute/path/to/viz` uses two paid DeepSeek turns to check session resume across a daemon restart.

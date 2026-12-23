@@ -12,7 +12,7 @@ result-*
 *.sqlite
 *.sqlite-*
 
-# left from the Rust viz: target/ still holds the mock harness tools/e2e drives
+# local build output from the Rust branch
 /target/
 /docs/
 /.claude/

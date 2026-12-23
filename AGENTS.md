@@ -39,6 +39,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 | `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD` |
 | `Scripted` in `src/run/script_tests.blood` | A whole turn in memory: random delivery, `SimClock`, one seed per case. Ten simulated seconds cost nothing |
 | `tools/fake-agent` | The same script as a process, for `tools/e2e` |
+| `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
 | `tools/fake-discord` | A Discord on localhost for any number of bots; `curl` speaks as a person. `tools/e2e-discord` shows how |
 | `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |
 
@@ -131,6 +132,8 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `log.Stderr` wraps another `std.Log`; provide `std.Log.Null` around it.
 
 **SQLite**
+- A package cannot implement `sql.FromVal` for another package’s type (`orphan_impl`). Wrap it locally like
+  `viz.store.Session` to keep the protocol package independent of SQL.
 - A correlated subquery needs an alias on its own table, or it fails with `Error.Usage`. `check` can't see this; test every query.
 - FTS5 `MATCH` takes only quoted words, `AND` and a trailing `*`; quote what people type. FTS tables can't be `UPDATE`d:
   delete and insert.
@@ -141,9 +144,12 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - The compiler hashes its own executable, so patching it breaks the standard library. `nix/blood-bin.nix` runs the release
   untouched and sets `BLOOD_CC`; without that, another `clang` on `PATH` breaks linking.
 
+- `nix flake check` builds and smoke-tests the packaged daemon. After dependency changes, update the fixed-output hash
+  in `nix/viz.nix`. Keep executable bits intact when copying the package cache.
+
 ### Tests
 
-- `/tmp` tools and real harness runs get a `VIZ_DIR` of their own; `viz` on the `PATH` may be the installed Rust one.
+- Unset inherited `VIZ_CONFIG` and `VIZ_THREAD` before testing. Give each test a private `VIZ_DIR`; `viz` on the `PATH` may be the installed Rust one.
 - A test that takes `(seed: u64)` is a seeded test, the only kind `blood test --seeds N` runs; it runs once per seed.
 - Under `--asan`, any test with real `PoolTasks` reports one 73,728-byte leak per worker. That is Blood's pool, which
   `tools/gate --deep` suppresses by name; it needs `llvm-symbolizer`.
