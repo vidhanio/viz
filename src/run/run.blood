@@ -33,9 +33,12 @@ pub service Owner {
 /// descriptor, so output and commands cannot share one wait.
 priv const READ_SLICE_NS: u64 = 20_000_000
 
+/// How long a harness told to stop may take before it is killed.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
 /// Runs one turn and returns why the harness stopped.
-pub fn run(spec: Spec) -> acp.StopReason
-    needs { Owner, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
+    needs { Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let command = std.sys.argv_command(spec.harness.command)
     std.sys.in_dir(mut command, spec.cwd)
@@ -46,10 +49,18 @@ pub fn run(spec: Spec) -> acp.StopReason
 
     let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
+    let prompted = false
+    let kill_at: Option<u64> = .None
     loop {
         // The daemon is shutting down; the process must not outlive it.
         if std.tasks.scope_cancelled() { fail Exited {} }
-        for next in Owner.commands() { apply(mut client, next)? }
+        for next in Owner.commands() {
+            // Without a prompt there is nothing to ask the harness to stop.
+            if next is .Cancel && !prompted { return .Cancelled }
+            if next is .Cancel && kill_at is .None { kill_at = .Some(std.sys.Clock.now() + patience_ns) }
+            apply(mut client, next)?
+        }
+        if kill_at is .Some(at) && std.sys.Clock.now() >= at { return .Cancelled }
         child.write_all(client.take_output())?
         if !read_some(mut child, mut input)? { fail Exited {} }
         let at: u64 = 0
@@ -57,7 +68,10 @@ pub fn run(spec: Spec) -> acp.StopReason
             let event = client.receive(input.view_range(at, end))?
             at = end + 1
             if event is .Some(e) { Owner.heard(e)? }
-            if event is .Some(.Ready { .. }) { client.prompt(spec.prompt)? }
+            if event is .Some(.Ready { .. }) {
+                client.prompt(spec.prompt)?
+                prompted = true
+            }
             if event is .Some(.Ended { reason }) { return reason.clone() }
         }
         input.consume(at)

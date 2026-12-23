@@ -82,7 +82,7 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, std.Log, std.sys.Env, std.sys.Process } {
+priv fn run_turns() needs { Desk, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
         let end = provide { ForDesk(start.turn) } { play(start.spec) }
         // A turn cut short by the daemon closing is marked interrupted with the others.
@@ -97,7 +97,7 @@ priv layer ForDesk(turn: i64): viz.run.Owner needs { Desk } {
     fn heard(event: acp.Event) fails { sql.Error } { Desk.heard(turn, event)? }
 }
 
-priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Owner, std.sys.Env, std.sys.Process } {
+priv fn play(spec: viz.run.Spec) -> viz.store.End needs { viz.run.Owner, std.sys.Clock, std.sys.Env, std.sys.Process } {
     try {
         if viz.run.run(spec)? is .Cancelled { .Cancelled } else { .Completed }
     } catch {

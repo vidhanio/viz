@@ -2,6 +2,8 @@ namespace viz.daemon
 
 priv const ASK: u32 = 1
 priv const LISTEN: u32 = 2
+/// Blood's client gives up on a stream after a silent minute.
+priv const HEARTBEAT_MS: u64 = 15_000
 
 /// `POST /ask` takes a `Request` and answers with a `Reply`. `GET /updates` streams every `Update`,
 /// numbered: a client that sees a number skipped fell behind, and should open its thread again.
@@ -13,7 +15,7 @@ layer Api: http.Exchange needs { Desk, http.SseHub } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == LISTEN {
             if !http.SseHub.subscribe(meta.conn_id, UPDATES) { return .Abort }
-            return .Sse { head: http.ResponseHead.sse() }
+            return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
         }
         .Reply(try { http.Response.json(200, Desk.ask(req.json<viz.protocol.Request>()?)?) } catch {
             http.Answered { answer } => answer

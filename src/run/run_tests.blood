@@ -36,11 +36,11 @@ priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: st
 
 /// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
 priv fn play(script: str, cancel_on: str) -> (acp.StopReason, Vec<str>)
-    needs { std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
     let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
     defer std.sync.Shared.release_mutex(move heard)
-    let reason = provide { Listener(heard, cancel_on) } { run(harness(script))? }
+    let reason = provide { Listener(heard, cancel_on) } { run(harness(script), 200_000_000)? }
     (reason, heard.with_mutex { mut h => std.mem.take(mut h.said) })
 }
 
@@ -80,6 +80,26 @@ test "cancelling a running turn reaches the harness" {
     provide { std.sys.Host } {
         let (reason, _) = play(r#"say started; read -r next; case $next in *session/cancel*) end cancelled;; *) end wrong;; esac"#, "started")?
         assert reason is .Cancelled
+    }
+}
+
+test "a harness that ignores being cancelled is killed" {
+    provide { std.sys.Host } {
+        let (reason, said) = play(r#"say $$; while :; do sleep 0.05; say busy; done"#, "busy")?
+        assert reason is .Cancelled
+        assert is_gone_within(std.num.parse_u64(said[0])?, 100)
+    }
+}
+
+/// Cancels at once.
+priv layer Impatient: Owner {
+    fn commands() -> Vec<Command> { [Command.Cancel] }
+    fn heard(_event: acp.Event) {}
+}
+
+test "a turn cancelled before its harness is ready never starts" {
+    provide { std.sys.Host, Impatient } {
+        assert run(harness("say started; end end_turn"))? is .Cancelled
     }
 }
 

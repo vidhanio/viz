@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The check to run before a commit. Prints one line per step, and details only for what failed.
 #   tools/gate          check, lint, tests, the end-to-end run, formatting
-#   tools/gate --deep   also every test under ASan+UBSan and TSan, more property seeds, and the crash test
+#   tools/gate --deep   also every test under ASan+UBSan and TSan, more property seeds, the crash test and a storm of cancels
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
@@ -11,9 +11,9 @@ failed=0
 step() { # NAME COMMAND...
   local name=$1 start=$SECONDS; shift
   if "$@" >"$logs/$name" 2>&1; then
-    printf 'ok    %-7s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|[0-9]+ kills.*' "$logs/$name" | tail -1)"
+    printf 'ok    %-8s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|[0-9]+ (kills|cancels).*' "$logs/$name" | tail -1)"
   else
-    printf 'FAIL  %-7s %3ds\n' "$name" $((SECONDS - start)); cut -c1-300 "$logs/$name" | tail -40; return 1
+    printf 'FAIL  %-8s %3ds\n' "$name" $((SECONDS - start)); cut -c1-300 "$logs/$name" | tail -40; return 1
   fi
 }
 together() { # Waits for every background step and fails if any did.
@@ -42,6 +42,7 @@ if [ "${1:-}" = --deep ]; then
   together
   step seeds blood test --seeds 50 &
   step crash tools/crash &
+  step cancels tools/cancels &
   together
 fi
 exit $failed
