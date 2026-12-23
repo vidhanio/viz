@@ -123,6 +123,7 @@ Use top-level `settings.harnesses` with an argument list for each command. Start
 ## Preview and test
 
 `tools/tui` opens a private workspace with a scripted agent and sample conversations.
+The first launch builds viz and the agent. Later launches reuse unchanged binaries and start with fresh data.
 `tools/tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
 or set `ANSI=1` for colour. `tools/tui --check` exercises the real terminal in a private tmux session.
 

@@ -25,7 +25,8 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   and every update. Add a scenario there for anything a client can see.
 - `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours. Run `tools/tui` to explore by hand.
-  `tools/tui --check` covers live input, resize and teardown in the gate. Set `BUILT=DIR` to reuse viz and harness.
+  Standalone previews cache viz and the harness in `.blood/preview` by source and toolchain.
+  `tools/tui --check` in the gate uses the fresh `BUILT=DIR` binaries instead.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.

@@ -4,7 +4,14 @@
 set -euo pipefail
 unset VIZ_THREAD VIZ_CONFIG
 cd "$(dirname "$0")/.."
-if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
+if [ -z "${IN_NIX_SHELL:-}" ]; then
+  echo "Loading the viz dev shell…" >&2
+  exec direnv exec . "$0" "$@"
+fi
+if [ $# = 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+  echo "Interactive preview needs a terminal. For a snapshot, run tools/tui --capture." >&2
+  exit 1
+fi
 dir=$(mktemp -d /tmp/viz-tui.XXXXXX)
 export VIZ_DIR=$dir
 mux() { tmux -S "$dir/mux" -f /dev/null "$@"; }
@@ -14,20 +21,23 @@ cleanup() {
   if [ -n "${KEEP:-}" ]; then echo "kept $dir" >&2; else rm -rf "$dir"; fi
 }
 trap cleanup EXIT
-if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir"; fi
+if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir" --preview; fi
+if [ $# = 0 ]; then echo "Starting the private viz demo…" >&2; fi
 cd "$dir"
 printf '[harnesses.script]\ncommand = ["%s/harness"]\n' "$dir" >config.toml
 ./viz serve >log 2>&1 & pid=$!
+ready=0
 for _ in {1..100}; do
-  if ./viz threads >/dev/null 2>&1; then break; fi
+  if ./viz threads >/dev/null 2>&1; then ready=1; break; fi
   kill -0 "$pid" || { cat log; exit 1; }
   sleep .05
 done
+if [ "$ready" != 1 ]; then echo "Demo daemon did not start" >&2; cat log >&2; exit 1; fi
 root=$(./viz new "Reconnect stream")
 child=$(VIZ_THREAD=$root ./viz new "Check coverage")
 other=$(./viz new "Review changes")
 ./viz send "$root" $'Check the client after a dropped connection.\npreview'
-timeout 8 ./viz wait "$root" >/dev/null
+timeout 8 ./viz wait "$root" >/dev/null || { echo "Demo agent did not finish" >&2; cat log >&2; exit 1; }
 if [ $# = 0 ]; then ./viz tui; exit; fi
 mode=$1; shift
 unset NO_COLOR
