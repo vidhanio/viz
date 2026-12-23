@@ -42,8 +42,10 @@ fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
 priv fn Timeline.markdown(mut t: Timeline, text: str) {
     // Agent text is untrusted: strip its controls before Markdown ever parses it.
     let clean = terminal.sanitize(text)
-    let formatted = md.to_ansi(clean, std.num.max(10u64, std.u64.saturating_sub(t.width, 4)))
-    for line in parse_markdown(formatted) { t.write_mark(line) }
+    let width = std.num.max(10u64, std.u64.saturating_sub(t.width, 4))
+    let lines = parse_markdown(md.to_ansi(clean, width))
+    if lines.any({ line => line.text.contains("┼") }) { lines = wrap_tables(lines, parse_markdown(md.to_ansi(clean, UNCUT)), width) }
+    for line in lines { t.write_mark(line) }
 }
 
 priv fn Face.plain(f: Face) -> bool {
@@ -182,7 +184,7 @@ priv fn trim_mark_spans(spans: Vec<Span>, keep: u64) -> Vec<Span> {
     out
 }
 
-priv fn slice_mark_spans(spans: [Span], from: u64, to: u64) -> Vec<Span> {
+fn slice_mark_spans(spans: [Span], from: u64, to: u64) -> Vec<Span> {
     let out: Vec<Span> = []
     for sp in spans {
         if sp.end <= from { continue }
@@ -205,19 +207,21 @@ priv fn mark_styled_spans(spans: Vec<Span>) -> Vec<Span> {
 }
 
 priv fn Timeline.write_mark(mut t: Timeline, line: Line) {
-    let width = std.num.max(1u64, std.u64.saturating_sub(t.width, 4))
-    if line.text.len() == 0 {
-        t.lines.push(Line { text: "", ink: .Body })
-        return
-    }
+    let lines = wrap_line(line, std.num.max(1u64, std.u64.saturating_sub(t.width, 4)))
+    t.lines.append_move(move lines)
+}
+
+fn wrap_line(line: Line, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
     let pos = 0u64
     while pos < line.text.len() {
         let part = ui.tokens.wrap_break(line.text, pos, line.text.len(), width)
-        let end = part.end
-        let spans = mark_styled_spans(slice_mark_spans(line.spans.view_of(), pos, end))
-        t.lines.push(Line { text: line.text[pos..end].clone(), ink: .Body, spans })
+        let spans = mark_styled_spans(slice_mark_spans(line.spans.view_of(), pos, part.end))
+        out.push(Line { text: line.text[pos..part.end].clone(), ink: .Body, spans })
         pos = part.next
     }
+    if out.is_empty() { out.push(Line { text: "", ink: .Body }) }
+    out
 }
 
 priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: bool) {

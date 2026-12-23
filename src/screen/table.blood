@@ -1,0 +1,128 @@
+/// Tables too wide for the screen. `md` cuts their cells to fit, so these are laid out here, with cells wrapped instead.
+namespace viz.screen
+
+/// Wide enough for `md` to draw a table without cutting it, as long as no cell is longer than this.
+const UNCUT: u64 = 4_000
+
+priv const BAR: str = "│"
+
+/// Where a table is among the lines `md` drew: `head` and the rule under it, then rows up to `end`.
+@derive(Copy)
+priv struct Place { head: u64, end: u64, columns: u64, indent: u64 }
+
+/// Swaps every table in `cut` for the same one in `uncut`, wrapped to `width`, if it didn't fit.
+fn wrap_tables(cut: Vec<Line>, uncut: Vec<Line>, width: u64) -> Vec<Line> {
+    let (here, there) = (tables_in(cut), tables_in(uncut))
+    if here.len() != there.len() { return cut.clone() }
+    let out: Vec<Line> = []
+    let at = 0u64
+    for i in 0..here.len() {
+        for line in cut[at..here[i].head] { out.push(line.clone()) }
+        at = here[i].end
+        let whole = uncut[there[i].head..there[i].end]
+        let fits = whole[1].text.str_width() <= width
+        let wrapped: Option<Vec<Line>> = if fits { .None } else { wrap_table(whole, there[i], width) }
+        if wrapped is .Some(lines) { for line in lines { out.push(line.clone()) } }
+        else { for line in cut[here[i].head..at] { out.push(line.clone()) } }
+    }
+    for line in cut[at..] { out.push(line.clone()) }
+    out
+}
+
+/// A table is a bold line, a rule with a crossing for each gap between columns, and the lines with bars under it. Code that
+/// only looks like one has no bold.
+priv fn tables_in(lines: Vec<Line>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let i = 1u64
+    while i < lines.len() {
+        let rule = lines[i].text
+        let indent = std.text.find(rule, "─") ?? 0
+        let crossings = std.text.split(rule, "┼").len() - 1
+        let is_rule = crossings > 0 && rule[indent..].clone().replace("─", "").replace("┼", "").is_empty()
+        if !is_rule || !lines[i - 1].spans.any({ s => s.face.bold }) { i += 1; continue }
+        let end = i + 1
+        while end < lines.len() && lines[end].text.contains(BAR) && lines[end].text.starts_with(rule[0..indent]) { end += 1 }
+        out.push(Place { head: i - 1, end, columns: crossings + 1, indent })
+        i = end + 1
+    }
+    out
+}
+
+/// `None` when a cell has a bar of its own, so that nobody can tell where it ends.
+priv fn wrap_table(lines: [Line], place: Place, width: u64) -> Option<Vec<Line>> {
+    let rows: Vec<Vec<Line>> = []
+    for i in 0..lines.len() {
+        if i == 1 { continue }
+        let cells = cells_of(lines[i], place.indent)
+        if cells.len() > place.columns { return .None }
+        rows.push(cells)
+    }
+    let natural: Vec<u64> = [1u64 for _ in 0..place.columns]
+    for row in rows { for c in 0..row.len() { natural[c] = std.num.max(natural[c], row[c].text.str_width()) } }
+    let widths = share(natural, std.u64.saturating_sub(width, place.indent + 3 * (place.columns - 1)))
+    let left = " ".repeat(place.indent)
+    let rule = Line { text: "$left${std.text.join(["─".repeat(w) for w in widths], "─┼─")}", ink: .Body }
+    let out: Vec<Line> = []
+    for r in 0..rows.len() {
+        // Rows can be several lines high now, so each gets a rule.
+        if r > 0 { out.push(rule.clone()) }
+        let parts: Vec<Vec<Line>> = [wrap_line(rows[r][c], widths[c]) for c in 0..rows[r].len()]
+        let height = 1u64
+        for part in parts { height = std.num.max(height, part.len()) }
+        for h in 0..height {
+            let line = Line { text: left.clone(), ink: .Body }
+            for c in 0..place.columns {
+                if c > 0 { line.text.push(" $BAR ") }
+                let used = 0u64
+                if c < parts.len() && h < parts[c].len() {
+                    let piece = parts[c][h]
+                    let start = line.text.len()
+                    for s in piece.spans { line.spans.push(Span { start: start + s.start, end: start + s.end, face: s.face }) }
+                    line.text.push(piece.text)
+                    used = piece.text.str_width()
+                }
+                if c + 1 < place.columns { line.text.push(" ".repeat(std.u64.saturating_sub(widths[c], used))) }
+            }
+            out.push(line)
+        }
+    }
+    .Some(out)
+}
+
+/// The cells of a row, without the space around them.
+priv fn cells_of(line: Line, indent: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at = std.num.min(indent, line.text.len())
+    for raw in std.text.split(line.text[at..].clone(), BAR) {
+        let end = at + std.text.trim_end(raw).len()
+        let start = std.num.min(end, at + raw.len() - std.text.trim_start(raw).len())
+        out.push(Line { text: line.text[start..end].clone(), ink: .Body, spans: slice_mark_spans(line.spans.view_of(), start, end) })
+        at += raw.len() + BAR.len()
+    }
+    out
+}
+
+/// Splits `room` between columns. Ones that need less than an even share get what they need, and the rest share what is left.
+fn share(natural: Vec<u64>, room: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0u64 for _ in natural]
+    let (left, open) = (room, natural.len())
+    loop {
+        let settled = false
+        for i in 0..natural.len() {
+            if out[i] > 0 || natural[i] > left / std.num.max(open, 1u64) { continue }
+            out[i] = natural[i]
+            left -= natural[i]
+            open -= 1
+            settled = true
+        }
+        if !settled { break }
+    }
+    for i in 0..out.len() {
+        if out[i] > 0 { continue }
+        let part = left / open
+        out[i] = std.num.max(part, 1u64)
+        left -= part
+        open -= 1
+    }
+    out
+}

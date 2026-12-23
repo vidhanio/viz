@@ -182,6 +182,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `terminal.caps_from_env()` honours `NO_COLOR`. A monochrome capture can mean the calling shell exported it.
 - `tui.run` can call draw repeatedly to settle layout. Keep socket requests out of draw. Send to the channel
   before calling `Waker.wake()`, then close the channel before cancelling a listener blocked on a send.
+- `md.to_ansi` cuts the cells of a table that doesn't fit, without a mark. `src/screen/table.blood` wraps them instead.
 - The `preview` prompt in `acp.Script` emits a plan, tool, reply and context update.
 
 **Toolchain**

@@ -1,6 +1,6 @@
 namespace viz.screen
 
-priv fn mark_screen(text: str, width: u64) -> Screen {
+fn mark_screen(text: str, width: u64) -> Screen {
     let s = Screen { dir: "/r" }
     let turn = viz.store.Turn {
         id: viz.types.TurnId.new(1), prompt: "", source: .None,
@@ -14,7 +14,7 @@ priv fn mark_screen(text: str, width: u64) -> Screen {
     s
 }
 
-priv fn mark_span(s: Screen, needle: str) -> Option<Span> {
+fn mark_span(s: Screen, needle: str) -> Option<Span> {
     for line in s.timeline.lines {
         if line.text.contains(needle) {
             let at = std.text.find(line.text, needle) ?? 0u64
