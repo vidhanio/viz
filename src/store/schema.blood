@@ -64,10 +64,33 @@ CREATE TABLE inbox (
 CREATE INDEX inbox_order ON inbox(thread, priority DESC, id);
 "#
 
+/// Each harness has its own session and settings in a thread. `usual` is what new threads start from.
+priv const SEATS: str = r#"
+CREATE TABLE seats (
+    thread   INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    harness  TEXT NOT NULL,
+    session  TEXT,
+    seen     INTEGER,
+    settings TEXT NOT NULL DEFAULT '[]',
+    picks    TEXT NOT NULL DEFAULT '[]',
+    shown    TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (thread, harness)
+) STRICT;
+INSERT INTO seats (thread, harness, session, seen)
+    SELECT t.id, t.harness, t.session, (SELECT MAX(u.id) FROM turns u WHERE u.thread = t.id) FROM threads t WHERE t.session IS NOT NULL;
+ALTER TABLE threads DROP COLUMN session;
+CREATE TABLE usual (
+    harness  TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    picks    TEXT NOT NULL
+) STRICT;
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
         sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },
         sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
+        sql.Migration { version: 3, name: "seats", up: SEATS.clone() },
     ])?
 }

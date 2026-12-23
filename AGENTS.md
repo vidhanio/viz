@@ -142,7 +142,8 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 **SQLite**
 - A package cannot implement `sql.FromVal` for another package’s type (`orphan_impl`). Wrap it locally like
   `viz.store.Session` to keep the protocol package independent of SQL.
-- A correlated subquery needs an alias on its own table, or it fails with `Error.Usage`. `check` can't see this; test every query.
+- A correlated subquery needs an alias on its own table, and can refer to the outer row only once, or it fails with
+  `Error.Usage`. A join has no such limit. `check` can't see this; test every query.
 - FTS5 `MATCH` takes only quoted words, `AND` and a trailing `*`; quote what people type. FTS tables can't be `UPDATE`d:
   delete and insert.
 - `bm25()` and `rank` don't work. Order search results by time.

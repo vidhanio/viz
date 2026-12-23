@@ -122,13 +122,12 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
+        .Values => "Choose ${s.choosing ?? ""}"
         .Results => "Search results"
         .Write => if !s.model.questions.is_empty() {
             if s.model.questions[0].kind is .Choice { .. } { "Choice ID   /decline" } else { "Answer as JSON   /decline" }
         } else { "Ask anything…   / commands" }
     }
-    let agent = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
-        else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
     let busy = s.busy()
     v.col(width: .Fill, height: cells(lines + 3 + margin), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: v.theme.raised) { v =>
         if answering && s.asking is .Some(open) {
@@ -136,7 +135,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         } else { text_box(mut v, "prompt", s.editor.text(), wrapped, lines, mut s.composer_top, hint) }
         blank(mut v)
         v.row(width: .Fill, height: cells(1)) { v =>
-            label(mut v, agent, .Accent, true)
+            agent_line(s, mut v)
             let status = if s.offline { "Offline" } else if s.mode is .Argument { "enter confirm   esc back" }
                 else if s.mode != .Write && items.is_empty() { "No matches   esc back" }
                 else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }

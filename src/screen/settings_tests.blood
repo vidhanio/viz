@@ -1,0 +1,51 @@
+namespace viz.screen
+
+priv fn offers(current: str) -> viz.protocol.Reply {
+    .Settings { harness: viz.types.HarnessName.new("script"), settings: [viz.settings.Setting {
+        key: "model", name: "Model", current: current.clone(), id: "model", control: .Select
+        choices: [viz.settings.Choice { value: "s", name: "Small" }, viz.settings.Choice { value: "l", name: "Large" }]
+    }] }
+}
+
+/// Sends a request to a pretend daemon that offers two models.
+priv fn answer(mut s: Screen, effect: Effect) -> Option<viz.protocol.Request> {
+    let .Ask(request) = effect else { return .None }
+    let _ = s.accept(request, if request is .Settings { .. } { offers("s") } else { .Done })
+    .Some(request.clone())
+}
+
+test "screen picks a model for a new thread and sends it along" {
+    let s = Screen { dir: "/sample", preferred: .Some(viz.types.HarnessName.new("script")) }
+    s.editor.set_text("/model")
+    let _ = answer(mut s, press(mut s, terminal.KEY_ENTER))
+    assert s.mode == .Values && s.cursor == 0
+    let app = tui.TestApp.new<Msg>(100, 24)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("Large") && app.contains("current")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert press(mut s, terminal.KEY_ENTER) is .Draw
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("Large · script")
+    s.editor.set_text("hello")
+    let sent = press(mut s, terminal.KEY_ENTER)
+    assert sent is .Ask(.Create { picks, .. }) && picks == [viz.settings.Pick { key: "model", value: "l" }]
+}
+
+test "screen moves an open thread to another model or harness" {
+    let other = viz.types.HarnessName.new("other")
+    let s = Screen { dir: "/sample", names: [other.clone()] }
+    let id = viz.types.ThreadId.new(3)
+    let _ = s.pick(id)
+    s.editor.set_text("my draft")
+    let asked = answer(mut s, s.choose("model"))
+    assert asked == .Some(.Settings { thread: .Some(id), harness: .None })
+    s.editor.set_text("larg")
+    let set = answer(mut s, press(mut s, terminal.KEY_ENTER))
+    assert set == .Some(.Set { thread: id, harness: .None, picks: [viz.settings.Pick { key: "model", value: "l" }] })
+    let _ = s.menu(.Harnesses)
+    let moved = answer(mut s, press(mut s, terminal.KEY_ENTER))
+    assert moved == .Some(.Set { thread: id, harness: .Some(other), picks: [] })
+    assert s.editor.text() == "my draft"
+    let _ = answer(mut s, s.choose("effort"))
+    assert s.mode == .Write && s.notice.contains("no effort")
+}

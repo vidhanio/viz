@@ -3,7 +3,7 @@ namespace viz.session
 priv fn thread(number: i64, parent: Option<viz.types.ThreadId> = .None) -> viz.store.Thread {
     viz.store.Thread {
         id: viz.types.ThreadId.new(number), title: "Thread $number", repo: "/r", cwd: "/r",
-        harness: viz.types.HarnessName.new("example"), parent, session: .None, bot: .None, archived: false,
+        harness: viz.types.HarnessName.new("example"), parent, settings: viz.store.Tuned { all: [] }, bot: .None, archived: false,
         updated_at: viz.types.Moment { ms: 0 }, status: .None,
     }
 }

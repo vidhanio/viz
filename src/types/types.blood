@@ -8,7 +8,7 @@ pub struct ThreadId { priv raw: i64 }
 
 pub fn ThreadId.new(raw: i64) -> ThreadId { ThreadId { raw } }
 
-@derive(Copy, Eq, Hash, std.Json)
+@derive(Copy, Eq, Hash, Ord, std.Json)
 @std.Json(transparent)
 pub struct TurnId { priv raw: i64 }
 

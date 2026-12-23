@@ -1,0 +1,81 @@
+namespace viz.store
+
+/// A harness's place in a thread. A thread can move between harnesses, and each keeps its own session there.
+pub struct Seat {
+    pub session: Option<acp.SessionId> = .None
+    /// The last turn its session took part in.
+    pub seen: Option<viz.types.TurnId> = .None
+    /// What it last said it offers.
+    pub settings: Vec<viz.settings.Setting> = []
+    /// What the owner chose from that.
+    pub picks: Vec<viz.settings.Pick> = []
+}
+
+@derive(sql.Row)
+priv struct SeatRow { session: Option<str>, seen: Option<viz.types.TurnId>, settings: str, picks: str }
+
+priv fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
+pub fn seat(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT session, seen, settings, picks FROM seats WHERE thread = $thread AND harness = $harness".query_opt<SeatRow>()?
+    let .Some(row) = found else { return .None }
+    let session: Option<acp.SessionId> = if row.session is .Some(raw) { .Some(acp.SessionId.new(raw)) } else { .None }
+    .Some(Seat {
+        session, seen: row.seen
+        settings: read<Vec<viz.settings.Setting>>(row.settings)?
+        picks: read<Vec<viz.settings.Pick>>(row.picks)?
+    })
+}
+
+pub fn save_settings(thread: viz.types.ThreadId, harness: viz.types.HarnessName, settings: [viz.settings.Setting], picks: [viz.settings.Pick])
+    needs { sql.Db } fails { sql.Error }
+{
+    let all = std.json.encode(settings.to_vec())
+    let picked = std.json.encode(picks.to_vec())
+    let shown = std.json.encode(viz.settings.shown(settings, picks))
+    let _ = sql"""
+        INSERT INTO seats (thread, harness, settings, picks, shown) VALUES ($thread, $harness, $all, $picked, $shown)
+        ON CONFLICT (thread, harness) DO UPDATE SET settings = excluded.settings, picks = excluded.picks, shown = excluded.shown
+    """.exec()?
+}
+
+/// The harness opened `session` for `turn`.
+pub fn save_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, session: acp.SessionId, turn: viz.types.TurnId)
+    needs { sql.Db } fails { sql.Error }
+{
+    let raw = session.as_str()
+    let _ = sql"""
+        INSERT INTO seats (thread, harness, session, seen) VALUES ($thread, $harness, $raw, $turn)
+        ON CONFLICT (thread, harness) DO UPDATE SET session = excluded.session, seen = excluded.seen
+    """.exec()?
+}
+
+/// What a harness offered the last time it ran anywhere, and what the owner last chose from it, for threads new to it.
+pub fn usual(harness: viz.types.HarnessName) -> Seat needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT NULL AS session, NULL AS seen, settings, picks FROM usual WHERE harness = $harness".query_opt<SeatRow>()?
+    let .Some(row) = found else { return Seat {} }
+    Seat { settings: read<Vec<viz.settings.Setting>>(row.settings)?, picks: read<Vec<viz.settings.Pick>>(row.picks)? }
+}
+
+pub fn save_usual(harness: viz.types.HarnessName, settings: [viz.settings.Setting], picks: [viz.settings.Pick]) needs { sql.Db } fails { sql.Error } {
+    let all = std.json.encode(settings.to_vec())
+    let picked = std.json.encode(picks.to_vec())
+    let _ = sql"""
+        INSERT INTO usual (harness, settings, picks) VALUES ($harness, $all, $picked)
+        ON CONFLICT (harness) DO UPDATE SET settings = excluded.settings, picks = excluded.picks
+    """.exec()?
+}
+
+/// The settings a list of threads shows, as JSON in its row.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Tuned { pub all: Vec<viz.settings.Shown> }
+
+impl sql.FromVal for Tuned {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        Tuned { all: read<Vec<viz.settings.Shown>>(text)? }
+    }
+}

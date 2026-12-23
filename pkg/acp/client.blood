@@ -195,6 +195,13 @@ pub fn Client.authenticate(mut c: Client, method_id: AuthMethodId) fails { Error
     c.phase = .Authenticating
 }
 
+/// The modes and options as they now are.
+pub fn Client.modes(c: Client) -> Option<Modes> { c.modes.clone() }
+pub fn Client.options(c: Client) -> Vec<ConfigOption> { c.options.clone() }
+
+/// Whether the harness has yet to answer a change of mode or option. Another one has to wait.
+pub fn Client.is_setting(c: Client) -> bool { c.setting_config || c.setting_mode }
+
 /// Sets one session configuration option. The agent answers with the full current list.
 pub fn Client.set_config_option(mut c: Client, config_id: ConfigId, move value: ConfigValue) fails { Error } {
     if !(c.phase is .Idle | .Prompting) || c.session is .None || c.setting_config { fail .Busy }

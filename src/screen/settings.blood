@@ -1,0 +1,42 @@
+namespace viz.screen
+
+/// Asks what there is to choose, in this thread or for a new one.
+fn Screen.ask_settings(s: Screen) -> Effect {
+    .Ask(.Settings { thread: s.model.active, harness: if s.model.active is .None { s.preferred.clone() } else { .None } })
+}
+
+/// Opens the picker for a setting once its choices are here.
+fn Screen.choose(mut s: Screen, key: str) -> Effect {
+    if s.model.active is .None && s.preferred is .None { return s.menu(.Harnesses) }
+    s.choosing = .Some(key.clone())
+    s.ask_settings()
+}
+
+fn Screen.choose_value(mut s: Screen, key: str, at: u64) -> Effect {
+    let .Some(i) = viz.settings.find(s.offered, key) else { return .Draw }
+    let pick = viz.settings.Pick { key: key.clone(), value: s.offered[i].choices[at].value.clone() }
+    if s.model.active is .Some(thread) { return .Ask(.Set { thread, harness: .None, picks: [pick] }) }
+    s.fresh = viz.settings.merge(s.fresh, [pick])
+    .Draw
+}
+
+/// What the next prompt will run with.
+fn Screen.set_to(s: Screen) -> Vec<viz.settings.Shown> {
+    if s.model.current() is .Some(i) { s.model.threads[i].settings.all.clone() }
+    else if s.model.active is .None { viz.settings.shown(s.offered, s.fresh) }
+    else { [] }
+}
+
+/// The line under the prompt: mode, model, effort and harness.
+fn agent_line(s: Screen, mut v: tui.View<Msg>) {
+    let harness = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
+        else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
+    let set = s.set_to()
+    let parts: Vec<str> = []
+    for key in [viz.settings.MODEL, viz.settings.EFFORT] {
+        for one in set { if one.key == key { parts.push(one.name.clone()) } }
+    }
+    parts.push(harness)
+    for one in set { if one.key == viz.settings.MODE { v.text_untrusted("${one.name}  ", foreground: ink(v, .Accent), bold: true) } }
+    label(mut v, std.text.join(parts, " · "), .Quiet)
+}

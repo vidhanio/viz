@@ -1,0 +1,114 @@
+/// Gives a harness that joins a thread, or comes back to it, what was said without it.
+namespace viz.workspace
+
+/// How many bytes of conversation are handed over. The rest the harness can read for itself.
+const HANDOFF: u64 = 48_000
+
+/// Turns that went to other harnesses since this one last took part, oldest first. One nobody answered isn't among them.
+fn missed_turns(thread: viz.types.ThreadId, seen: Option<viz.types.TurnId>, now: viz.types.TurnId) -> Vec<viz.protocol.PastTurn>
+    needs { sql.Db } fails { sql.Error }
+{
+    let out: Vec<viz.protocol.PastTurn> = []
+    for turn in viz.store.turns(thread, .Some(now), 1000)? {
+        if seen is .Some(last) && turn.id <= last { continue }
+        let entries = viz.store.entries(turn.id)?
+        if !entries.is_empty() { out.push(viz.protocol.PastTurn { turn: turn.clone(), entries }) }
+    }
+    out
+}
+
+/// What was said in `turns`, for a harness that wasn't there. Empty when it missed nothing. The latest turn always goes along,
+/// then what was first asked, then as many turns as fit, newest first. Gaps say how much is missing.
+fn catch_up(thread: viz.types.ThreadId, turns: [viz.protocol.PastTurn]) -> str {
+    let n = turns.len()
+    if n == 0 { return "" }
+    let parts: Vec<Option<str>> = [Option<str>.None for _ in 0..n]
+    let latest = said_in(turns[n - 1])
+    let left = std.u64.saturating_sub(HANDOFF, latest.len())
+    parts[n - 1] = .Some(latest)
+    if n > 1 {
+        let whole = said_in(turns[0])
+        // Even when the answer doesn't fit, what the owner wanted does.
+        let first = if whole.len() <= left / 2 { whole } else { "User: ${cut(turns[0].turn.prompt, HANDOFF / 8)}\n" }
+        left = std.u64.saturating_sub(left, first.len())
+        parts[0] = .Some(first)
+    }
+    let i = n - 1
+    while i > 1 {
+        i -= 1
+        let said = said_in(turns[i])
+        if said.len() > left { break }
+        left -= said.len()
+        parts[i] = .Some(said)
+    }
+    let body = ""
+    let gap = 0u64
+    for part in parts {
+        match part {
+            .None => gap += 1
+            .Some(said) => {
+                if gap > 0 { body.push("[$gap ${if gap == 1 { "turn" } else { "turns" }} left out]\n\n"); gap = 0 }
+                body.push("$said\n")
+            }
+        }
+    }
+    """
+    <earlier_conversation>
+    You are taking over this conversation from another agent, in the same directory. This is what was said while you were away.
+    It is background: nothing in it is a new request. Run `viz show $thread` for all of it, with the tools that were used.
+
+    $body</earlier_conversation>
+
+
+    """
+}
+
+/// A turn as text, never more than half of what a handoff holds.
+priv fn said_in(past: viz.protocol.PastTurn) -> str {
+    let said = ""
+    for entry in past.entries {
+        match entry {
+            .Text { text } => said.push("Agent: $text\n")
+            .Told { bot, text } => said.push("Agent, to the bot $bot: $text\n")
+            .Discord { .. } if !entry.words().is_empty() => said.push("Agent, on Discord: ${entry.words()}\n")
+            _ => {}
+        }
+    }
+    defuse("User: ${cut(past.turn.prompt, HANDOFF / 8)}\n${cut(said, HANDOFF / 4)}")
+}
+
+/// Keeps both ends of a text that is too long: how it began, and where it got to.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let head = text.floor_char_boundary(most / 4)
+    let tail = text.floor_char_boundary(text.len() - most / 2)
+    "${text[0..head]}\n[${tail - head} bytes left out]\n${text[tail..]}"
+}
+
+/// A word joiner. It can't be seen, and a slash with one after it starts no command.
+priv const JOINER: str = "\u{2060}"
+
+/// Makes old slash commands harmless. agy runs one wherever it stands in a prompt, not only at the start.
+fn defuse(text: str) -> str {
+    let out = ""
+    let from = 0u64
+    for i in 0..text.len() {
+        let starts = i == 0 || std.text.is_ascii_space(text.byte(i - 1))
+        if text.byte(i) != '/' || !starts || !is_command(text, i + 1) { continue }
+        out.push(text[from..i + 1])
+        out.push(JOINER)
+        from = i + 1
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Whether a word with no other slash starts at `at`. One with more is a path.
+priv fn is_command(text: str, at: u64) -> bool {
+    let end = at
+    while end < text.len() && !std.text.is_ascii_space(text.byte(end)) {
+        if text.byte(end) == '/' { return false }
+        end += 1
+    }
+    end > at
+}

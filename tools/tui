@@ -84,6 +84,11 @@ keys 'work in progress' Tab
 expect "#$root"
 keys BTab
 expect 'work in progress'
+# A model is picked from what the harness offers, and shows under the prompt.
+keys C-u '/model' Enter
+expect 'Choose model'
+keys Down Enter
+expect 'Large · Low · script'
 # A permission is granted without asking. A form is walked with the keyboard.
 keys C-u 'choose' Enter
 expect 'selected'

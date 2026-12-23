@@ -81,7 +81,7 @@ test "screen enter steers a running turn and starts one otherwise" {
     let s = Screen { dir: "/sample" }
     let id = viz.types.ThreadId.new(3)
     s.model.threads.push(viz.store.Thread {
-        id, title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("script"), session: .None, parent: .None,
+        id, title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("script"), settings: viz.store.Tuned { all: [] }, parent: .None,
         bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
     })
     let _ = s.pick(id)

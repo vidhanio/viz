@@ -29,7 +29,7 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Search | Keep, newest first | Finding old work matters; ranking barely does. |
 | Federation | **Deleted** (owner, 2026-12-22) | `ssh host viz` covers it. No peers, tailnet admission or remote subagents. |
 | Discord inside the server | A **connector** in its own namespace, configured per bot | Other services can be added without touching the engine. See [Connectors](#connectors). |
-| Bots | A named thread with a home directory | No second execution model. |
+| Bots | A named thread with a home directory | No second execution model. The config's harness is only where it starts. |
 | Timers | Keep in viz, rebuilt on a `Clock` service | Portable without systemd, and testable on a fake clock. See [Timers](#timers). |
 | Client | One TUI now | Share the session model, agent tree, tabs, drafts and live updates with any future desktop view. |
 
@@ -115,28 +115,35 @@ a blocking compiler bug waits on upstream.
 
 ## Plan
 
-**Where it is (2026-12-22):** 1 and 2 are done. 3 works with DeepSeek; Claude and Codex are untried. 4 runs
-end to end against a fake Discord, not yet the real one. 5 has an interactive TUI and CLI. Long transcript testing continues.
+**Where it is (2026-12-23):** the engine, store, socket, connectors and CLI work. The TUI is close to daily use. Claude and
+Codex, a real Discord and a week of real work are untried. Rust viz stays the daily driver until then, and the port uses its
+own state directory.
 
-Rust viz stays the daily driver until step 6, and the port uses its own state directory. A *stop* means pausing to ask the owner.
+Done: wrapped prompt, steering, automatic permissions, question forms, folded tool calls, Markdown, Herdr, Base16 and Stylix,
+threads by repository, model, effort, mode and harness switching with a handoff.
 
-1. **Run loop.** One scope owning a child, a command channel and a cancel, eight at once, with noisy stderr, partial
-   lines and stalls. *Stop if* it needs busy polling, `std.Unsafe` across the code, or leaks anything over 1,000 cancels.
-2. **Store under fire.** The real schema behind a `Store` service; `kill -9` during writes, checked by stock SQLite.
-   *If bsqlite loses an acknowledged turn*, bind stock SQLite over FFI and rerun. *Stop if* that fails too.
-3. **Real harnesses.** Claude and Codex: prompt, tool calls, a question, cancel, resume. *Stop if* it needs a Rust proxy.
-4. **Connectors and timers.** A scripted connector first, then Discord in a real DM. Timer races replayed from seeds on
-   `SimClock`. *Stop if* fake and real clocks disagree in ways tests cannot catch.
-5. **Socket and TUI.** Attach, stream a long transcript with tables, code, emoji and CJK, resize, detach, reattach.
-   *Stop if* `pkg/tui` has to be replaced.
-6. **Live in it.** Real daily work, including one Blood upgrade. *Stop on* any memory corruption or miscompile in safe
-   code, or if the upgrade costs more than the feature work around it.
-
+1. **Keys and editor.** Ctrl+X as leader with hints, Esc twice to stop, Ctrl+C clears then quits, recent models, `$EDITOR`.
+2. **Checkpoints and Git.** A hidden checkpoint around every turn and tool call, so any tool's edits show as an inline diff.
+   Diffs by turn and thread, line comments to the agent, rewind, commit, merge, clean up. No GitHub yet. The handoff then
+   lists commands and changed files.
+3. **Orchestration in the CLI.** Presets (`viz new --as flash`), a setup command for new worktrees, several children at once,
+   `viz wait` for any or all, only the final answer, stopping a whole tree, limits on depth and number. Starting children
+   from the TUI, moving between parent and child, what needs you, cost per tree. Parents wait; nothing notifies them.
+4. **Usage.** 5-hour and weekly limits of each subscription, bottom left. One service, a layer per provider, a fake for tests.
+5. **One test world.** The client connection as a service, so the real screen, commands, workspace and scripted agents run
+   together in memory. Most of `tools/e2e*` moves there; a small smoke test keeps signals, `kill -9` and a real terminal.
+6. **Comfort.** Expandable tool output, `@` files, the harness's own slash commands, image paste, centred pickers, elapsed time.
+7. **Live in it.** Claude and Codex, a bot on the real Discord with stricter permissions per bot, one Blood upgrade.
+   *Stop on* any memory corruption or miscompile in safe code.
 
 ## Owner decisions
 
 2026-12-22: port to Blood, all of it. No federation. viz runs its own timers, without systemd. Connectors stay inside viz,
 one namespace per service, configured per bot; Discord is required.
+
+2026-12-23: permissions are always granted. Busy threads are steered, not queued. The CLI does everything, without MCP. Parents
+run `viz wait`; children never notify them. Tool calls fold, they don't hide. Herdr is told by the TUI, not the daemon. No
+desktop notifications. Threads and bots move between harnesses. Colours are Base16 throughout. GitHub waits; Git doesn't.
 
 ## Toolchain
 

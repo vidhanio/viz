@@ -8,8 +8,8 @@ pub struct Thread {
     pub repo: str
     pub cwd: str
     pub harness: viz.types.HarnessName
-    /// The harness's own name for the conversation, once it has one.
-    pub session: Option<Session>
+    /// What its harness is set to for the next turn.
+    pub settings: Tuned
     pub parent: Option<viz.types.ThreadId>
     pub bot: Option<viz.types.BotName>
     pub archived: bool
@@ -30,9 +30,10 @@ pub struct NewThread {
 /// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
-        SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.session, t.parent, t.bot, t.archived, t.updated_at,
+        SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.parent, t.bot, t.archived, t.updated_at,
+               COALESCE(s.shown, '[]') AS settings,
                (SELECT u.status FROM turns u WHERE u.thread = t.id ORDER BY u.id DESC LIMIT 1) AS status
-        FROM threads t ${rest}
+        FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness ${rest}
     """
 }
 
@@ -57,14 +58,9 @@ pub fn bot_thread(bot: viz.types.BotName) -> Option<Thread> needs { sql.Db } fai
     select_threads(sql"WHERE t.bot = $bot").query_opt<Thread>()?
 }
 
-pub fn set_session(id: viz.types.ThreadId, session: Option<acp.SessionId>) needs { sql.Db } fails { sql.Error } {
-    let raw: Option<str> = match session { .Some(value) => .Some(value.as_str()), .None => .None }
-    let _ = sql"UPDATE threads SET session = $raw WHERE id = $id".exec()?
-}
-
-/// Moves a thread to another harness, whose sessions are its own.
+/// Moves a thread to another harness. What each harness has there stays, for when the thread comes back.
 pub fn change_harness(id: viz.types.ThreadId, harness: viz.types.HarnessName) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE threads SET harness = $harness, session = NULL WHERE id = $id AND harness <> $harness".exec()?
+    let _ = sql"UPDATE threads SET harness = $harness WHERE id = $id".exec()?
 }
 
 pub fn rename_thread(id: viz.types.ThreadId, title: str) needs { sql.Db } fails { sql.Error } {
@@ -88,15 +84,4 @@ pub fn delete_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error 
         """)?
         let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
     }?
-}
-
-/// Keep ACP independent of SQL. Only the store needs to decode a session from a row.
-@derive(Eq, Show, std.Json)
-@std.Json(transparent)
-pub struct Session { pub id: acp.SessionId }
-impl sql.FromVal for Session {
-    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
-        let text: str = sql.FromVal.from_val(v)?
-        Session { id: acp.SessionId.new(text) }
-    }
 }

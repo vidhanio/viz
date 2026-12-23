@@ -17,7 +17,7 @@ priv layer NoGit: Places {
 priv fn begin() -> (Workspace, viz.types.ThreadId) needs { sql.Db, Places, std.test.Asserts } fails { sql.Error } {
     viz.store.migrate()?
     let w = Workspace.new(harnesses(), .Some(viz.types.HarnessName.new("claude")), time.TimeZone.utc())
-    let made = w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None }, at(1))?
+    let made = w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None, picks: [] }, at(1))?
     assert made is .Created { .. }
     let id = match made { .Created { thread } => thread, _ => viz.types.ThreadId.new(0) }
     let _ = w.take_updates()
@@ -27,6 +27,7 @@ priv fn begin() -> (Workspace, viz.types.ThreadId) needs { sql.Db, Places, std.t
 priv fn harnesses() -> Map<viz.types.HarnessName, viz.config.Harness> {
     let all: Map<viz.types.HarnessName, viz.config.Harness> = Map.new()
     all.insert(viz.types.HarnessName.new("claude"), viz.config.Harness { command: ["claude-acp"], env: Map.new() })
+    all.insert(viz.types.HarnessName.new("codex"), viz.config.Harness { command: ["codex-acp"], env: Map.new() })
     all
 }
 
@@ -153,13 +154,13 @@ test "a running thread can't be deleted" {
 test "a thread can ask for a branch of its own" {
     provide { sql.sqlite.Memory, NoGit } {
         let (w, _) = begin()?
-        let made = w.handle(.Create { dir: "/r", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, at(2))?
+        let made = w.handle(.Create { dir: "/r", branch: .Some("fix"), harness: .None, title: "t", parent: .None, picks: [] }, at(2))?
         let id = match made { .Created { thread } => thread, _ => viz.types.ThreadId.new(0) }
         let thread = viz.store.thread(id)? ?? fail std.NotFound {}
         assert thread.repo == "/r" && thread.cwd == "/worktrees/fix"
-        let lost = w.handle(.Create { dir: "/tmp", branch: .Some("fix"), harness: .None, title: "t", parent: .None }, at(2))?
+        let lost = w.handle(.Create { dir: "/tmp", branch: .Some("fix"), harness: .None, title: "t", parent: .None, picks: [] }, at(2))?
         assert lost == .Refused { why: "not a repository" }
-        let unknown = w.handle(.Create { dir: "/r", branch: .None, harness: .Some(viz.types.HarnessName.new("gpt")), title: "t", parent: .None }, at(2))?
+        let unknown = w.handle(.Create { dir: "/r", branch: .None, harness: .Some(viz.types.HarnessName.new("gpt")), title: "t", parent: .None, picks: [] }, at(2))?
         assert unknown == .Refused { why: "no harness is called gpt" }
     }
 }
@@ -174,7 +175,7 @@ test "a thread can only work for one that exists" {
 }
 
 priv fn child_of(parent: viz.types.ThreadId) -> viz.protocol.Request {
-    .Create { dir: "/r", branch: .None, harness: .None, title: "c", parent: .Some(parent) }
+    .Create { dir: "/r", branch: .None, harness: .None, title: "c", parent: .Some(parent), picks: [] }
 }
 
 test "a form takes a JSON object, and stays open for one" {

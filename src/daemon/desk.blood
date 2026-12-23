@@ -18,6 +18,7 @@ service Desk {
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
     fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error }
+    fn settled(turn: viz.types.TurnId, settings: Vec<viz.settings.Setting>) fails { sql.Error }
     fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error }
     fn close()
 }
@@ -92,6 +93,9 @@ layer OpenDesk(
     }
     fn heard(turn: viz.types.TurnId, event: acp.Event) fails { sql.Error } {
         state.with_mutex { mut s => s.workspace.heard(turn, event)? }
+    }
+    fn settled(turn: viz.types.TurnId, settings: Vec<viz.settings.Setting>) fails { sql.Error } {
+        state.with_mutex { mut s => s.workspace.settled(turn, settings)? }
     }
     fn ended(turn: viz.types.TurnId, end: viz.store.End) fails { sql.Error } {
         state.with_mutex { mut s =>

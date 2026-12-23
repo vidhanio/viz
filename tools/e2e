@@ -12,7 +12,10 @@ dir=$(mktemp -d /tmp/viz-e2e.XXXXXX); failed=0
 if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir" || exit 1; fi
 export VIZ_DIR=$dir; viz=$dir/viz
 cat >"$dir/config.toml" <<TOML
+default_harness = "mock"
 [harnesses.mock]
+command = ["$dir/harness"]
+[harnesses.spare]
 command = ["$dir/harness"]
 [bots.keeper]
 harness = "mock"
@@ -51,7 +54,7 @@ check() { # NAME COMMAND...
 
 serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
 listen
-catalog() { ask '{"do":"harnesses"}' | jq -e '.names == ["mock"] and .preferred == "mock"' >/dev/null; }
+catalog() { ask '{"do":"harnesses"}' | jq -e '(.names | sort) == ["mock", "spare"] and .preferred == "mock"' >/dev/null; }
 context() { open "$1" | jq -e '[.turns[].entries[] | select(.kind=="usage").context.used] == [12800]' >/dev/null; }
 check "only harness names and default" catalog
 sample=$(create)
@@ -67,6 +70,17 @@ once  "a busy thread refuses a prompt"           refused send "$a" "me too"
 send "$a" "after" true >/dev/null
 check "interrupting cancels, then runs"          is "completed cancelled completed" statuses "$a"
 check "a resumed session's history isn't repeated" is 0 sh -c "curl -s --unix-socket '$dir/viz.sock' -d '{\"do\":\"open\",\"thread\":$a}' http://viz/ask | grep -c 'replayed history'"
+m=$("$viz" new "models")
+"$viz" send "$m" "good morning"
+check "a harness says what it offers"            has $'model\tsmall\tsmall large' "$viz" settings "$m"
+"$viz" set "$m" --effort high --model larg
+check "a model has to be one there is"           is 1 sh -c "'$viz' set '$m' --model huge >/dev/null 2>&1; echo \$?"
+check "the first turn ends"                      is completed statuses "$m"
+"$viz" send "$m" options
+check "the next turn runs as it was set"         has "model=large effort=high mode=build" text "$m"
+"$viz" set "$m" --harness spare
+"$viz" send "$m" options
+check "another harness takes over the thread"    has "good morning.*model=small effort=low" text "$m"
 b=$(create); send "$b" crash >/dev/null
 check "a crashed harness fails its turn"         is failed statuses "$b"
 check "a bad request is refused, not fatal"      is 422 curl -s -o /dev/null -w '%{http_code}' --unix-socket "$dir/viz.sock" -d '{"do":"dance"}' http://viz/ask

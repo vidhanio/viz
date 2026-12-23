@@ -17,6 +17,12 @@ pub enum Cli {
     New {
         @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
         harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", help: "Its name, or enough of it. See viz settings")
+        model: Option<str>
+        @cli.Command(value_name: "TEXT", help: "How hard to think")
+        effort: Option<str>
+        @cli.Command(value_name: "TEXT", help: "The mode to work in")
+        mode: Option<str>
         @cli.Command(value_name: "BRANCH", help: "Work in a new worktree on BRANCH")
         branch: Option<str>
         @cli.Command(positional: true, help: "What to call it")
@@ -35,6 +41,28 @@ pub enum Cli {
     Stop {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
+    Set {
+        @cli.Command(value_name: "NAME", help: "The harness to move to")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", help: "Its name, or enough of it. See viz settings")
+        model: Option<str>
+        @cli.Command(value_name: "TEXT", help: "How hard to think")
+        effort: Option<str>
+        @cli.Command(value_name: "TEXT", help: "The mode to work in")
+        mode: Option<str>
+        @cli.Command(value_name: "KEY=VALUE", help: "Anything else viz settings lists")
+        option: Option<str>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "List what a thread, or a harness, lets you choose: setting, current value and choices")
+    Settings {
+        @cli.Command(value_name: "NAME", help: "The harness, instead of the thread's or the default")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: Option<viz.types.ThreadId>
     }
     @cli.Command(help: "Wait until a thread's turn ends or it asks a question, then print that turn")
     Wait {
@@ -155,9 +183,20 @@ pub fn main() -> u8 {
                     provide { viz.herdr.Herdr.None } { return viz.screen.open(socket, dir, theme)? }
                 }
                 .Threads => viz.command.threads(socket)?
-                .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread())?
+                .New { harness, model, effort, mode, branch, title } =>
+                    viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread(), picks(model, effort, mode))?
                 .Send { interrupt, thread, prompt } =>
                     viz.command.tell(socket, .Send { thread, prompt: prompt.clone(), interrupt })?
+                .Set { harness, model, effort, mode, option, thread } => {
+                    let chosen = picks(model, effort, mode)
+                    if option is .Some(text) {
+                        let parts = std.text.splitn(text, "=", 2)
+                        if parts.len() != 2 { return report("write --option as key=value") }
+                        chosen.push(viz.settings.Pick { key: parts[0].clone(), value: parts[1].clone() })
+                    }
+                    viz.command.tell(socket, .Set { thread, harness, picks: chosen })?
+                }
+                .Settings { harness, thread } => viz.command.settings(socket, thread, harness)?
                 .Stop { thread } => viz.command.tell(socket, .Stop { thread })?
                 .Wait { thread } => viz.command.wait(socket, thread)?
                 .Answer { thread, question, answer } =>
@@ -202,6 +241,14 @@ fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
     let name = bytes.into_str_lossy()
     let found = std.sys.which(name, .BinaryOnly) ?? name
     (try std.path.resolve(found)).ok() ?? found
+}
+
+priv fn picks(model: Option<str>, effort: Option<str>, mode: Option<str>) -> Vec<viz.settings.Pick> {
+    let out: Vec<viz.settings.Pick> = []
+    for (key, value) in [(viz.settings.MODEL, model.clone()), (viz.settings.EFFORT, effort.clone()), (viz.settings.MODE, mode.clone())] {
+        if value is .Some(text) { out.push(viz.settings.Pick { key: key.clone(), value: text.clone() }) }
+    }
+    out
 }
 
 /// The thread whose harness ran this program.

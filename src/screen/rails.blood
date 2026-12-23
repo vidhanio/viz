@@ -50,6 +50,9 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     }
 }
 
+/// A key as a label: `model` is Model.
+priv fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.text.upper(key[0..1])}${key[1..]}" } }
+
 priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
     v.row(width: .Fill, height: cells(1)) { v =>
         v.text(key, foreground: ink(v, .Faint))
@@ -66,6 +69,7 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
             let state = match t.status { .Some(status) => "$status", .None => "new" }
             stat(mut v, "Status", state)
             stat(mut v, "Harness", "${t.harness}")
+            for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turns.len()}")
             stat(mut v, "Tools", "${s.timeline.summary.tools}")

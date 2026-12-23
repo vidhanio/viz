@@ -47,6 +47,10 @@ priv layer Fickle(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_at: Opti
         if std.sys.Clock.now() < at { return [] }
         heard.with_mutex { mut h => if std.mem.replace(mut h.cancelling, false) { [Command.Cancel] } else { [] } }
     }
+    /// Notes what the harness is set to, each time it says so.
+    fn settled(settings: Vec<viz.settings.Setting>) {
+        heard.with_mutex { mut h => h.said.push(std.text.join([s.current.clone() for s in settings], ",")) }
+    }
     fn heard(event: acp.Event) {
         if event is .Text(text) { heard.with_mutex { mut h => h.said.push(text.clone()) } }
     }
@@ -58,8 +62,8 @@ priv const PATIENCE: u64 = 10_000_000_000
 @derive(Eq, Show)
 priv struct Went { reason: Option<acp.StopReason>, said: str, took_ns: u64 }
 
-priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>) -> Went
-    needs { std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError }
+priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: Vec<viz.settings.Pick> = []) -> Went
+    needs { std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered }
 {
     let pretend = std.sync.Shared.new_mutex(Pretend {
         script: acp.Script.new(), unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
@@ -71,6 +75,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>) -> Went
     let cancel_at: Option<u64> = if cancel_after is .Some(wait) { .Some(began + wait) } else { .None }
     let spec = harness("")
     spec.prompt = prompt.clone()
+    spec.picks = picks.clone()
     let reason: Option<acp.StopReason> = provide { Scripted(pretend), Fickle(heard, cancel_at) } {
         try { .Some(converse(spec, PATIENCE)?) } catch { Exited {} => .None, _ => ? }
     }
@@ -80,7 +85,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>) -> Went
 test "a turn is the same however its agent's words arrive" (seed: u64) {
     provide { std.sim.SimClockStore(), std.sim.SimClock } {
         let went = converse_with("good morning", seed, .None)?
-        assert went.reason == .Some(.EndTurn) && went.said == "echo: good morning"
+        assert went.reason == .Some(.EndTurn) && went.said == "small,low,build|echo: good morning"
     }
 }
 
@@ -98,5 +103,28 @@ test "whenever a turn is cancelled, it stops, and only a deaf agent is waited ou
         assert patient.reason == .Some(.Cancelled) && patient.took_ns < wait + PATIENCE
         let deaf = converse_with("hang", seed, .Some(wait))?
         assert deaf.reason == .Some(.Cancelled) && deaf.took_ns <= wait + PATIENCE + 100_000_000
+    }
+}
+
+priv fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
+
+test "an agent works as it was set, however late it answers" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        // The script's effort goes back to low whenever its model changes.
+        let picks: Vec<viz.settings.Pick> = [pick("effort", "high"), pick("mode", "plan"), pick("model", "Large")]
+        let went = converse_with("options", seed, .None, picks)?
+        assert went.said == "large,high,plan|model=large effort=high mode=plan"
+        let changed = converse_with("replan", seed, .None)?
+        assert changed.said == "small,low,build|small,low,plan"
+    }
+}
+
+test "an agent without the model asked for is never prompted" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let why = try { converse_with("good morning", seed, .None, [pick("model", "huge")])?.said } catch {
+            viz.settings.NotOffered { value, .. } => "no $value"
+            _ => ?
+        }
+        assert why == "no huge"
     }
 }

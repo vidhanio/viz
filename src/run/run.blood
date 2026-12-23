@@ -16,6 +16,8 @@ pub struct Spec {
     pub cwd: str
     pub origin: acp.Origin
     pub prompt: str
+    /// What to set the harness to first.
+    pub picks: Vec<viz.settings.Pick> = []
 }
 
 /// The harness exited before the turn ended.
@@ -27,6 +29,8 @@ pub service Owner {
     /// Commands given since the last call, oldest first.
     fn commands() -> Vec<Command>
     fn heard(event: acp.Event) fails { sql.Error }
+    /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
+    fn settled(settings: Vec<viz.settings.Setting>) fails { sql.Error }
 }
 
 /// The agent at the other end of a turn, already started. Dropping the layer ends it.
@@ -41,17 +45,19 @@ priv const PATIENCE_NS: u64 = 10_000_000_000
 
 /// Runs one turn with a harness process and returns why it stopped. The process group never outlives the turn.
 pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
 {
     provide { Process(spec) } { converse(spec, patience_ns)? }
 }
 
 /// Runs one turn with the agent that is there.
 pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
-    needs { Agent, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { Agent, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
 {
     let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
+    let tuner = viz.settings.Tuner.new(spec.picks)
+    let ready = false
     let prompted = false
     let kill_at: Option<u64> = .None
     loop {
@@ -72,13 +78,32 @@ pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
             let event = client.receive(input.view_range(at, end))?
             at = end + 1
             if event is .Some(e) { Owner.heard(e)? }
-            if event is .Some(.Ready { .. }) {
-                client.prompt(spec.prompt)?
-                prompted = true
+            if event is .Some(.Ready { .. }) { ready = true }
+            if prompted && event is .Some(.Config(_)) | .Some(.Modes(_)) { Owner.settled(settings_of(client))? }
+            if ready && !prompted && !client.is_setting() {
+                let now = settings_of(client)
+                match tuner.next(now)? {
+                    .Some(step) => tell(mut client, step)?
+                    .None => {
+                        Owner.settled(now)?
+                        client.prompt(spec.prompt)?
+                        prompted = true
+                    }
+                }
             }
             if event is .Some(.Ended { reason }) { return reason.clone() }
         }
         input.consume(at)
+    }
+}
+
+priv fn settings_of(client: acp.Client) -> Vec<viz.settings.Setting> { viz.settings.report(client.modes(), client.options()) }
+
+priv fn tell(mut client: acp.Client, step: viz.settings.Step) fails { acp.Error } {
+    match step.control {
+        .Mode => client.set_mode(acp.ModeId.new(step.value))?
+        .Select => client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
+        .Switch => client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
     }
 }
 

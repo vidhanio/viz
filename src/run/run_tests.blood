@@ -24,6 +24,7 @@ priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: st
     fn commands() -> Vec<Command> {
         heard.with_mutex { mut h => if std.mem.replace(mut h.cancelling, false) { [Command.Cancel] } else { [] } }
     }
+    fn settled(_settings: Vec<viz.settings.Setting>) {}
     fn heard(event: acp.Event) {
         if event is .Text(text) {
             heard.with_mutex { mut h =>
@@ -36,7 +37,7 @@ priv layer Listener(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_on: st
 
 /// Runs `script` and collects what it said, cancelling as soon as it says `cancel_on`.
 priv fn play(script: str, cancel_on: str) -> (acp.StopReason, Vec<str>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, viz.settings.NotOffered, Exited }
 {
     let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: false })
     defer std.sync.Shared.release_mutex(move heard)
@@ -93,6 +94,7 @@ test "a harness that ignores being cancelled is killed" {
 
 /// Cancels at once.
 priv layer Impatient: Owner {
+    fn settled(_settings: Vec<viz.settings.Setting>) {}
     fn commands() -> Vec<Command> { [Command.Cancel] }
     fn heard(_event: acp.Event) {}
 }

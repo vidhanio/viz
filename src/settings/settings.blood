@@ -1,0 +1,209 @@
+/// What a harness lets its owner choose: a model, how hard it thinks, a mode. Harnesses offer these as config options, as
+/// modes, or both; here they are one list, with the same keys for all of them. Nothing here does any I/O.
+namespace viz.settings
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Choice {
+    pub value: str
+    pub name: str
+    @std.Json(omit_empty) pub hint: Option<str> = .None
+}
+
+/// How the harness is told.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Control { Select, Switch, Mode }
+
+pub const MODEL: str = "model"
+pub const EFFORT: str = "effort"
+pub const MODE: str = "mode"
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct Setting {
+    /// `model`, `effort` or `mode` whatever the harness calls it, and the harness's own id for anything else.
+    pub key: str
+    pub name: str
+    pub current: str
+    pub choices: Vec<Choice>
+    pub id: str
+    pub control: Control
+}
+
+/// What the owner wants a setting to be.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Pick { pub key: str, pub value: str }
+
+/// A setting as a list of threads shows it.
+@derive(Eq, Show, std.Json)
+pub struct Shown { pub key: str, pub value: str, pub name: str }
+
+/// A pick the harness doesn't offer.
+@derive(Eq, Show)
+pub struct NotOffered { pub key: str, pub value: str, pub offers: Vec<str> }
+
+pub fn NotOffered.message(n: NotOffered) -> str {
+    if n.offers.is_empty() { return "this harness has no ${n.key} to choose" }
+    let shown = [n.offers[i].clone() for i in 0..std.num.min(n.offers.len(), 12u64)]
+    let more = if n.offers.len() > 12 { " and ${n.offers.len() - 12} more" } else { "" }
+    "no single ${n.key} matches \"${n.value}\"; there is ${std.text.join(shown, ", ")}$more"
+}
+
+/// Everything the harness offers, from both of the ways it can say so.
+pub fn report(modes: Option<acp.Modes>, options: [acp.ConfigOption]) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    for option in options {
+        let id = option.id.as_str()
+        let common = key_of(option.category, id)
+        let key = if out.any({ s => s.key == common }) { id.clone() } else { common }
+        match option.kind {
+            .Select { current, options: offered } => out.push(Setting { key, name: option.name.clone(), current: current.clone(), choices: flat(offered), id, control: .Select })
+            .Boolean { current } => out.push(Setting {
+                key, name: option.name.clone(), current: "$current", id, control: .Switch
+                choices: [Choice { value: "true", name: "On" }, Choice { value: "false", name: "Off" }]
+            })
+        }
+    }
+    // A harness that has both keeps its modes only for older clients.
+    if modes is .Some(all) && !out.any({ s => s.key == MODE }) {
+        out.push(Setting {
+            key: MODE.clone(), name: "Mode", current: all.current.as_str(), id: "", control: .Mode
+            choices: [Choice { value: m.id.as_str(), name: m.name.clone(), hint: m.description.clone() } for m in all.available]
+        })
+    }
+    out
+}
+
+priv fn key_of(category: Option<acp.ConfigCategory>, id: str) -> str {
+    match category {
+        .Some(.Model) => MODEL.clone()
+        .Some(.ThoughtLevel) => EFFORT.clone()
+        .Some(.Mode) => MODE.clone()
+        _ => id.clone()
+    }
+}
+
+priv fn flat(choices: acp.ConfigChoices) -> Vec<Choice> {
+    match choices {
+        .Ungrouped(all) => [choice(c) for c in all]
+        .Grouped(groups) => {
+            let out: Vec<Choice> = []
+            for group in groups { for c in group.options { out.push(choice(c)) } }
+            out
+        }
+    }
+}
+
+priv fn choice(c: acp.ConfigChoice) -> Choice { Choice { value: c.value.clone(), name: c.name.clone(), hint: c.description.clone() } }
+
+pub fn find(settings: [Setting], key: str) -> Option<u64> {
+    for i in 0..settings.len() { if settings[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The one choice `text` means: its value, its name in any case, or a part of either that only one of them has.
+pub fn Setting.resolve(s: Setting, text: str) -> Option<str> {
+    for c in s.choices { if c.value == text { return .Some(text.clone()) } }
+    let wanted = std.text.lower(text)
+    if wanted.is_empty() { return .None }
+    let partial: Vec<str> = []
+    for c in s.choices {
+        let value = std.text.lower(c.value)
+        let name = std.text.lower(c.name)
+        if value == wanted || name == wanted { return .Some(c.value.clone()) }
+        if value.contains(wanted) || name.contains(wanted) { partial.push(c.value.clone()) }
+    }
+    if partial.len() == 1 { .Some(partial[0].clone()) } else { .None }
+}
+
+/// Checks a pick against what is offered and names its value in full. Before the harness has ever run there is nothing to
+/// check against, so it is taken at its word until then.
+pub fn settle(offered: [Setting], pick: Pick) -> Pick fails { NotOffered } {
+    if offered.is_empty() { return pick.clone() }
+    let .Some(i) = find(offered, pick.key) else { fail NotOffered { key: pick.key.clone(), value: pick.value.clone(), offers: [] } }
+    let .Some(value) = offered[i].resolve(pick.value) else { fail offered[i].without(pick.value) }
+    Pick { key: pick.key.clone(), value }
+}
+
+priv fn Setting.without(s: Setting, value: str) -> NotOffered {
+    NotOffered { key: s.key.clone(), value: value.clone(), offers: [c.value.clone() for c in s.choices] }
+}
+
+/// `picks` with `more` on top.
+pub fn merge(picks: [Pick], more: [Pick]) -> Vec<Pick> {
+    let out = [p.clone() for p in picks if !more.any({ m => m.key == p.key })]
+    for pick in more { out.push(pick.clone()) }
+    out
+}
+
+/// The picks after a harness reported `now`, having last reported `before`. When it changed a setting itself, as one that
+/// leaves its plan mode does, the pick goes along. A pick made since `before` stays.
+pub fn follow(picks: [Pick], before: [Setting], now: [Setting]) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for pick in picks {
+        let value = pick.value.clone()
+        if find(now, pick.key) is .Some(i) {
+            value = now[i].resolve(value) ?? value
+            if find(before, pick.key) is .Some(j) && before[j].current != now[i].current { value = now[i].current.clone() }
+        }
+        out.push(Pick { key: pick.key.clone(), value })
+    }
+    out
+}
+
+/// The settings as they will be for the next turn.
+pub fn tuned(settings: [Setting], picks: [Pick]) -> Vec<Setting> {
+    let out = settings.to_vec()
+    for pick in picks {
+        if find(out, pick.key) is .Some(i) && out[i].resolve(pick.value) is .Some(value) { out[i].current = value }
+    }
+    out
+}
+
+/// The short form of `tuned`. A pick for a harness that never ran is shown as it was typed.
+pub fn shown(settings: [Setting], picks: [Pick]) -> Vec<Shown> {
+    if settings.is_empty() { return [Shown { key: p.key.clone(), value: p.value.clone(), name: p.value.clone() } for p in picks] }
+    let out: Vec<Shown> = []
+    for s in tuned(settings, picks) {
+        let name = s.current.clone()
+        for c in s.choices { if c.value == s.current { name = c.name.clone() } }
+        out.push(Shown { key: s.key.clone(), value: s.current.clone(), name })
+    }
+    out
+}
+
+/// One thing to tell the harness.
+@derive(Eq, Hash, Show)
+pub struct Step { pub id: str, pub control: Control, pub value: str }
+
+/// Brings a harness that just started to the owner's picks, one step at a time. The model goes first, because changing it
+/// can reset the rest.
+@derive(Eq, Hash, Show)
+pub struct Tuner {
+    /// The next one is last.
+    left: Vec<Pick>
+}
+
+pub fn Tuner.new(picks: [Pick]) -> Tuner {
+    let left = [p.clone() for p in picks if p.key != MODEL]
+    for pick in picks { if pick.key == MODEL { left.push(pick.clone()) } }
+    Tuner { left }
+}
+
+/// What to do next, with the harness as it now is, or `None` once it is ready for a prompt. Each pick is tried once, so this
+/// ends whatever the harness answers. Another model can lack an effort, but working with the wrong model or mode is an error.
+pub fn Tuner.next(mut t: Tuner, now: [Setting]) -> Option<Step> fails { NotOffered } {
+    while !t.left.is_empty() {
+        let pick = t.left.pop() ?? { break }
+        let essential = pick.key == MODEL || pick.key == MODE
+        let .Some(i) = find(now, pick.key) else {
+            if essential { fail NotOffered { key: pick.key.clone(), value: pick.value.clone(), offers: [] } }
+            continue
+        }
+        let .Some(value) = now[i].resolve(pick.value) else {
+            if essential { fail now[i].without(pick.value) }
+            continue
+        }
+        if value != now[i].current { return .Some(Step { id: now[i].id.clone(), control: now[i].control, value }) }
+    }
+    .None
+}

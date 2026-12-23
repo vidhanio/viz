@@ -6,15 +6,21 @@ priv fn add_thread(title: str, now: i64) -> viz.types.ThreadId needs { sql.Db } 
     create_thread(NewThread { title: title.clone(), repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(now))?
 }
 
-test "a thread's session is a plain string in the row and JSON" {
+test "each harness keeps its own session and settings in a thread" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let id = add_thread("a", 1)?
-        set_session(id, .Some(acp.SessionId.new("s1")))?
-        assert sql"SELECT session FROM threads WHERE id = $id".scalar<str>()? == "s1"
-        let seen = thread(id)? ?? fail std.NotFound {}
-        assert seen.session == .Some(viz.store.Session { id: acp.SessionId.new("s1") })
-        assert std.json.encode(seen).contains("\"session\":\"s1\"")
+        let claude = viz.types.HarnessName.new("claude")
+        let codex = viz.types.HarnessName.new("codex")
+        let turn = start_turn(id, "one", .None, at(2))?
+        save_session(id, claude, acp.SessionId.new("s1"), turn)?
+        save_settings(id, codex, [], [viz.settings.Pick { key: "model", value: "big" }])?
+        assert (thread(id)? ?? fail std.NotFound {}).settings.all.is_empty()
+        change_harness(id, codex)?
+        assert [s.value.clone() for s in (thread(id)? ?? fail std.NotFound {}).settings.all] == ["big"]
+        let old = seat(id, claude)? ?? fail std.NotFound {}
+        assert old.session == .Some(acp.SessionId.new("s1")) && old.seen == .Some(turn)
+        assert (seat(id, codex)? ?? fail std.NotFound {}).session is .None
     }
 }
 

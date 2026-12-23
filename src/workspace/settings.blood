@@ -1,0 +1,51 @@
+namespace viz.workspace
+
+/// `old` with the owner's new picks on top, checked against what the harness offers.
+fn settle_all(offered: [viz.settings.Setting], old: [viz.settings.Pick], more: [viz.settings.Pick]) -> Vec<viz.settings.Pick>
+    fails { viz.settings.NotOffered }
+{
+    let settled: Vec<viz.settings.Pick> = []
+    for pick in more { settled.push(viz.settings.settle(offered, pick)?) }
+    viz.settings.merge(old, settled)
+}
+
+/// A harness's seat in a thread, or a new one. A thread it hasn't run in yet goes by what it offered elsewhere.
+fn seat_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> viz.store.Seat needs { sql.Db } fails { sql.Error } {
+    let usual = viz.store.usual(harness)?
+    let .Some(seat) = viz.store.seat(thread, harness)? else { return usual }
+    if seat.settings.is_empty() { seat.settings = usual.settings }
+    seat
+}
+
+/// Takes effect with the next turn, so a running one is left alone.
+fn Workspace.set(mut w: Workspace, id: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
+    let next = harness ?? thread.harness.clone()
+    if !w.harnesses.contains(next) { return refused("no harness is called $next") }
+    let seat = seat_in(id, next)?
+    let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
+    if next != thread.harness { viz.store.change_harness(id, next)? }
+    viz.store.save_settings(id, next, seat.settings, settled)?
+    // What an agent or a bot is set to says nothing about what a person wants next.
+    if thread.parent is .None && thread.bot is .None { viz.store.save_usual(next, seat.settings, settled)? }
+    w.thread_changed(id)?
+    .Done
+}
+
+fn Workspace.settings(w: Workspace, id: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let own: Option<viz.types.HarnessName> = match id {
+        .Some(thread) => match viz.store.thread(thread)? {
+            .Some(found) => .Some(found.harness.clone())
+            .None => return refused("there is no thread $thread")
+        }
+        .None => w.default_harness.clone()
+    }
+    let .Some(name) = if harness is .Some { harness.clone() } else { own } else { return refused("say which harness") }
+    if !w.harnesses.contains(name) { return refused("no harness is called $name") }
+    let seat = match id { .Some(thread) => seat_in(thread, name)?, .None => viz.store.usual(name)? }
+    .Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }
+}

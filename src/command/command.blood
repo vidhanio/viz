@@ -14,15 +14,26 @@ pub fn threads(socket: str)
     }
 }
 
-pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>)
+pub fn create(socket: str, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
     fails { viz.client.Error, std.sys.IoError, Refused }
 {
-    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent })?
+    let reply = viz.client.ask(socket, .Create { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() })?
     match reply {
         .Created { thread } => print("$thread")?
         _ => accepted(reply)?
     }
+}
+
+/// Prints a line for each setting: its key, its current value and the values there are.
+pub fn settings(socket: str, thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
+    fails { viz.client.Error, std.sys.IoError, Refused }
+{
+    let reply = viz.client.ask(socket, .Settings { thread, harness: harness.clone() })?
+    let .Settings { harness: asked, settings } = reply else { return accepted(reply)? }
+    if settings.is_empty() { fail Refused { why: "$asked hasn't said what it offers; it does when it first runs" } }
+    for s in settings { print("${s.key}\t${s.current}\t${std.text.join([c.value.clone() for c in s.choices], " ")}")? }
 }
 
 /// Asks for something whose only answer is yes or no.

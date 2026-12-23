@@ -1,0 +1,104 @@
+namespace viz.settings
+
+priv fn setting(key: str, current: str, values: Vec<str>) -> Setting {
+    Setting { key: key.clone(), name: key.clone(), current: current.clone(), id: key.clone(), control: .Select, choices: [Choice { value: v.clone(), name: v.clone() } for v in values] }
+}
+
+priv fn pick(key: str, value: str) -> Pick { Pick { key: key.clone(), value: value.clone() } }
+
+test "a report has one list whichever way a harness offers things" {
+    let modes = acp.Modes { current: acp.ModeId.new("ask"), available: [acp.Mode { id: acp.ModeId.new("ask"), name: "Ask", description: .None }] }
+    let options: Vec<acp.ConfigOption> = [
+        acp.ConfigOption {
+            id: acp.ConfigId.new("llm"), name: "LLM", description: .None, category: .Some(.Model),
+            kind: .Select { current: "a", options: .Grouped([acp.ConfigGroup { id: "g", name: "G", options: [acp.ConfigChoice { value: "a", name: "A", description: .None }] }]) },
+        },
+        acp.ConfigOption { id: acp.ConfigId.new("fast"), name: "Fast", description: .None, category: .None, kind: .Boolean { current: true } },
+    ]
+    let all = report(.Some(modes), options)
+    assert [s.key.clone() for s in all] == ["model", "fast", "mode"]
+    assert [s.current.clone() for s in all] == ["a", "true", "ask"]
+    assert [s.control for s in all] == [Control.Select, .Switch, .Mode]
+}
+
+test "a pick can be a name or the only part that fits" {
+    let s = Setting { choices: [
+        Choice { value: "ds/v4.1-flash", name: "Flash 4.1" }, Choice { value: "ds/v4.1-pro", name: "Pro 4.1" }, Choice { value: "pro", name: "Other" },
+    ], ..setting("model", "pro", []) }
+    assert s.resolve("flash") == .Some("ds/v4.1-flash")
+    assert s.resolve("PRO 4.1") == .Some("ds/v4.1-pro")
+    assert s.resolve("pro") == .Some("pro")
+    assert s.resolve("4.1") is .None
+    assert s.resolve("") is .None
+    let why = try { settle([s], pick("model", "4.1"))?.value } catch { e => e.message() }
+    assert why == "no single model matches \"4.1\"; there is ds/v4.1-flash, ds/v4.1-pro, pro"
+}
+
+test "a pick follows the harness when it changes its mind, and outlives a stale report" {
+    let before = [setting("mode", "plan", ["plan", "build"]), setting("model", "a", ["a", "b"])]
+    let now = [setting("mode", "build", ["plan", "build"]), setting("model", "a", ["a", "b"])]
+    assert follow([pick("mode", "plan"), pick("model", "b")], before, now) == [pick("mode", "build"), pick("model", "b")]
+    assert [s.name.clone() for s in shown(now, [pick("model", "b")])] == ["build", "b"]
+}
+
+/// A harness being tuned, and whether it got its prompt.
+@derive(Eq, Hash, Show)
+priv struct Tuning { picks: Vec<Pick>, harness: Vec<Setting>, tuner: Tuner, prompted: bool }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Obeys, ResetsEffort, DropsEffort }
+
+/// `hasty` plants a bug: the model is changed last.
+@derive(Copy)
+priv struct Harness { hasty: bool }
+
+impl verify.Model<Tuning, Answer> for Harness {
+    fn init(m: Harness, mut out: Vec<Tuning>) {
+        let harness: Vec<Setting> = [setting("effort", "low", ["low", "high"]), setting("mode", "build", ["build", "plan"]), setting("model", "a", ["a", "b"])]
+        for model in ["a", "b"] {
+            for effort in ["low", "high"] {
+                for mode in ["build", "plan"] {
+                    let picks: Vec<Pick> = [pick("effort", effort), pick("mode", mode), pick("model", model)]
+                    let tuner = if m.hasty { Tuner { left: [picks[2].clone(), picks[1].clone(), picks[0].clone()] } } else { Tuner.new(picks) }
+                    out.push(Tuning { picks, harness: harness.clone(), tuner, prompted: false })
+                }
+            }
+        }
+    }
+    fn actions(_m: Harness, s: Tuning, mut out: Vec<Answer>) {
+        if !s.prompted { for answer in [Answer.Obeys, .ResetsEffort, .DropsEffort] { out.push(answer) } }
+    }
+    fn step(_m: Harness, s: Tuning, answer: Answer) -> Option<Tuning> {
+        let next = s.clone()
+        let step = next.tuner.next(next.harness) catch { NotOffered { .. } => return .None }
+        let .Some(told) = step else { next.prompted = true; return .Some(next) }
+        let i = find(next.harness, told.id)?
+        next.harness[i].current = told.value.clone()
+        // Only another model changes what else there is.
+        if told.id == MODEL {
+            match answer {
+                .Obeys => {}
+                .ResetsEffort => if find(next.harness, EFFORT) is .Some(e) { next.harness[e].current = "low" }
+                .DropsEffort => next.harness.retain { s => s.key != EFFORT }
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Harness, s: Tuning, mut broken: Vec<verify.FailureId>) {
+        let right = true
+        for p in s.picks {
+            if find(s.harness, p.key) is .Some(i) && s.harness[i].current != p.value { right = false }
+        }
+        if s.prompted && !right { broken.push(verify.FailureId.invariant("state", .Custom("a prompt waits for every pick that can be had"))) }
+    }
+}
+
+impl verify.Named<Answer> for Harness { fn action_name(_m: Harness, a: Answer) -> str { "$a" } }
+
+test "no harness is prompted before it is set as asked" {
+    verify.spec<Harness, Tuning, Answer>(Harness { hasty: false }).try_explore(.{ name: "tuning" }).verdict.assert_proved()
+}
+
+test "the check notices an effort lost to a later change of model" {
+    verify.spec<Harness, Tuning, Answer>(Harness { hasty: true }).try_explore(.{ name: "tuning" }).verdict.assert_violated()
+}

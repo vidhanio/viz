@@ -34,7 +34,7 @@ priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: tim
         for name in ["AGENTS.md", "CLAUDE.md"] {
             std.sys.write_text("$home/$name", "# ${bot.name}\n${about_bots(program)}\n${bot.instructions ?? ""}\n")?
         }
-        let thread = settle_thread(bot, home)?
+        let thread = settle_thread(bot, home, config.harnesses)?
         plan(bot, thread, zone)?
         threads.push(thread)
     }
@@ -42,9 +42,10 @@ priv fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: tim
     threads
 }
 
-priv fn settle_thread(bot: viz.config.Bot, home: str) -> viz.types.ThreadId needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn settle_thread(bot: viz.config.Bot, home: str, harnesses: Map<viz.types.HarnessName, viz.config.Harness>) -> viz.types.ThreadId needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if viz.store.bot_thread(bot.name)? is .Some(found) {
-        viz.store.change_harness(found.id, bot.harness)?
+        // The config says where a bot starts. Its owner can move it, as long as that harness is still there.
+        if !harnesses.contains(found.harness) { viz.store.change_harness(found.id, bot.harness)? }
         return found.id
     }
     viz.store.create_thread(viz.store.NewThread {

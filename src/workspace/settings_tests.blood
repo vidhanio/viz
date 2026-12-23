@@ -1,0 +1,83 @@
+namespace viz.workspace
+
+priv fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
+
+priv fn model(current: str) -> Vec<viz.settings.Setting> {
+    [viz.settings.Setting {
+        key: "model", name: "Model", current: current.clone(), id: "m", control: .Select
+        choices: [viz.settings.Choice { value: "small", name: "Small" }, viz.settings.Choice { value: "large", name: "Large" }]
+    }]
+}
+
+priv fn create(mut w: Workspace, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>) -> viz.protocol.Reply
+    needs { sql.Db, Places } fails { sql.Error }
+{
+    w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent, picks: picks.clone() }, at(5))?
+}
+
+priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    match viz.store.thread(id)? { .Some(thread) => [s.value.clone() for s in thread.settings.all], .None => [] }
+}
+
+/// Runs a whole turn as a harness that offers two models, and returns what it was started with.
+priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session: str, answer: str) -> viz.run.Spec
+    needs { sql.Db, Places } fails { sql.Error, std.NotFound }
+{
+    let _ = w.handle(.Send { thread, prompt: prompt.clone(), interrupt: false }, at(2))?
+    let starts = w.take_starts()
+    let start = starts.remove(0) ?? { fail std.NotFound {} }
+    w.heard(start.turn, .Ready { session: acp.SessionId.new(session), modes: .None, options: [] })?
+    w.settled(start.turn, model("small"))?
+    w.heard(start.turn, .Text(answer.clone()))?
+    w.ended(start.turn, .Completed, at(3))?
+    start.spec.clone()
+}
+
+test "a thread takes its conversation to another harness, and back to the session it left" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let claude = viz.types.HarnessName.new("claude")
+        let codex = viz.types.HarnessName.new("codex")
+        assert work(mut w, thread, "first", "c1", "one")?.prompt == "first"
+        assert w.handle(.Set { thread, harness: .Some(codex), picks: [] }, at(4))? is .Done
+        let moved = work(mut w, thread, "second", "x1", "two")?
+        assert moved.origin is .New && moved.harness.command == ["codex-acp"]
+        assert moved.prompt.contains("User: first\nAgent: one") && moved.prompt.ends_with("second")
+        assert work(mut w, thread, "third", "x1", "three")?.prompt == "third"
+        let _ = w.handle(.Set { thread, harness: .Some(claude), picks: [] }, at(4))?
+        let back = work(mut w, thread, "fourth", "c1", "four")?
+        assert back.origin == .Resume(acp.SessionId.new("c1"))
+        assert !back.prompt.contains("first") && back.prompt.contains("Agent: two") && back.prompt.contains("Agent: three")
+        assert viz.store.turns(thread, .None, 9)?[3].prompt == "fourth"
+    }
+}
+
+test "a pick is checked, kept for the next turn, and what new threads start with" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let _ = work(mut w, thread, "first", "c1", "one")?
+        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "huge")] }, at(4))? is .Refused { .. }
+        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "larg")] }, at(4))? is .Done
+        assert chosen(thread)? == ["large"]
+        assert work(mut w, thread, "second", "c1", "two")?.picks == [pick("model", "large")]
+        let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
+        assert chosen(peer)? == ["large"]
+        // A child's own pick stays its own.
+        let .Created { thread: child } = create(mut w, .Some(peer), [pick("model", "small")])? else { assert false; return }
+        assert chosen(child)? == ["small"]
+        let .Created { thread: next } = create(mut w, .None, [])? else { assert false; return }
+        assert chosen(next)? == ["large"]
+        assert create(mut w, .None, [pick("effort", "high")])? is .Refused { .. }
+    }
+}
+
+test "a thread made before its harness ever ran can be set once another has" {
+    provide { sql.sqlite.Memory, NoGit } {
+        let (w, thread) = begin()?
+        let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
+        let _ = work(mut w, peer, "first", "c1", "one")?
+        assert w.handle(.Settings { thread: .Some(thread), harness: .None }, at(4))? is .Settings { settings, .. } && settings == model("small")
+        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "large")] }, at(4))? is .Done
+        assert chosen(thread)? == ["large"]
+    }
+}

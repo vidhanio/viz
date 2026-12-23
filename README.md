@@ -47,7 +47,8 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Action | Keys or command |
 |---|---|
 | New thread in the current directory | Ctrl+N or `/new` |
-| Choose a harness for a new thread | `/harness` |
+| Choose the model, how hard it thinks, the mode | `/model`, `/effort`, `/mode` |
+| Move to another harness, or start with one | `/harness` |
 | Switch agent | Ctrl+T, type a name, then Enter |
 | Next, previous, close tab | Tab, Shift+Tab, Ctrl+W |
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
@@ -65,6 +66,22 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 Enter while an agent works stops its current step and continues the same session with your message. Use `//` to start a message
 with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
+
+## Models and harnesses
+
+The line under the prompt shows what the next turn runs with. A choice is kept for the thread, takes effect with its next
+turn, and is where new threads start. viz learns what a harness offers when it first runs.
+
+```sh
+viz settings "$id"                                 # what there is to choose
+viz new --harness dsh --model flash --effort high "Small fix"
+viz set "$id" --model pro                          # any part of a name that fits only one
+viz set "$id" --harness codex                      # carries on there
+```
+
+A thread can move between harnesses. Each keeps its own session, and the next prompt tells it what was said without it:
+the first request, then the latest turns that fit in 48 KB. Tool calls aren't included; the agent can run `viz show`.
+A bot's `harness` is only where it starts.
 
 ## Theme
 

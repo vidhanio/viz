@@ -7,11 +7,15 @@ pub enum Request {
     Harnesses
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
-    Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId> }
+    Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>, @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [] }
     Open { thread: viz.types.ThreadId }
     /// With `interrupt`, stops the running turn and runs this once it has stopped.
     Send { thread: viz.types.ThreadId, prompt: str, interrupt: bool }
     Stop { thread: viz.types.ThreadId }
+    /// Moves a thread to another harness, or changes what its harness is set to, from its next turn on.
+    Set { thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick> }
+    /// What there is to choose in a thread, or in a new one on `harness`.
+    Settings { thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName> }
     /// Answers a question. No `answer` declines it.
     Answer { thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str> }
     Rename { thread: viz.types.ThreadId, title: str }
@@ -35,6 +39,8 @@ pub enum Reply {
     Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName> }
     Done
     Threads { threads: Vec<viz.store.Thread> }
+    /// Empty when the harness never ran, as only it knows.
+    Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
     Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question> }
     Timers { timers: Vec<viz.store.Timer> }
