@@ -47,11 +47,12 @@ test "screen markdown keeps bold, italic, code, headings, links and code blocks 
     assert block.face.dim
 
     let app = tui.TestApp.new<Msg>(120u16, 36u16)
+    app.rt.set_theme(painted(viz.theme.Palette.standard(), .Truecolor))
     let _ = app.draw() { v => draw(mut s, mut v) }
     let out = app.ansi_str()
     assert out.contains("Head") && out.contains("bold") && out.contains("fn main()")
-    // Inline code uses the palette's blue rather than md's raw cyan SGR.
-    assert out.contains("38;2;146;186;250mcode")
+    // Inline code uses the theme's base0C rather than md's raw cyan SGR.
+    assert out.contains("38;2;143;208;207mcode")
 }
 
 test "screen markdown sanitizes agent escapes before formatting" {

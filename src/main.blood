@@ -149,9 +149,10 @@ pub fn main() -> u8 {
                     provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
                 .Tui => provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+                    let theme = std.path.join(std.path.parent(config_path(dir)) ?? dir, "theme.toml")
                     let dir = std.path.resolve(".")?
-                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(socket, dir)? } }
-                    provide { viz.herdr.Herdr.None } { return viz.screen.open(socket, dir)? }
+                    if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(socket, dir, theme)? } }
+                    provide { viz.herdr.Herdr.None } { return viz.screen.open(socket, dir, theme)? }
                 }
                 .Threads => viz.command.threads(socket)?
                 .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread())?
@@ -192,6 +193,9 @@ pub fn main() -> u8 {
     }
 }
 
+/// The config file. theme.toml sits beside it.
+priv fn config_path(dir: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$dir/config.toml" }
+
 /// Where this program is, for bots to run it by.
 fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
     let .Some(bytes) = std.os.argv0_bytes() else { return "viz" }
@@ -224,8 +228,7 @@ priv fn serve(program: str, dir: str, socket: str)
     }
     // Nobody answers, so a socket here was left by a daemon that is gone.
     if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
-    let path = std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$dir/config.toml"
-    let config = viz.config.load(path, std.sys.home_dir() ?? "/")?
+    let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
     provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
         viz.store.migrate()?
         viz.daemon.serve(program, socket, dir, config)?

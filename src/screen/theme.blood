@@ -1,0 +1,18 @@
+/// Where each Base16 slot goes in the terminal. The views ask for a meaning, such as `.Faint`, and never for a colour.
+/// Follows Stylix: base01 for bars and boxes, base02 for what is selected, base0D for focus.
+namespace viz.screen
+
+fn painted(p: viz.theme.Palette, depth: terminal.ColorDepth) -> tui.Theme {
+    tui.Theme {
+        sunken: at(p, 0x00), base: at(p, 0x00), raised: at(p, 0x01), overlay: at(p, 0x01), selected: at(p, 0x02),
+        text: pen(p, 0x05), title: pen(p, 0x05), quiet: pen(p, 0x04), faint: pen(p, 0x03),
+        accent: pen(p, 0x0D), link: pen(p, 0x0C), ok: pen(p, 0x0B), warn: pen(p, 0x0A), danger: pen(p, 0x08),
+        border: at(p, 0x03), border_focus: at(p, 0x0D),
+        depth, mode: if p.is_dark() { .Dark } else { .Light },
+    }
+}
+
+priv fn at(p: viz.theme.Palette, slot: viz.theme.Slot) -> tui.Color { tui.Color.hex(p.base(slot).rgb()) }
+priv fn pen(p: viz.theme.Palette, slot: viz.theme.Slot) -> tui.InkPen { tui.InkPen { foreground: at(p, slot) } }
+
+fn ink(v: tui.View<Msg>, meaning: ui.tokens.Ink) -> tui.Color { v.theme.ink(meaning).foreground }

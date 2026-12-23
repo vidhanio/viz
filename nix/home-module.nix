@@ -1,6 +1,7 @@
 { self }:
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -9,6 +10,8 @@ let
   cfg = config.programs.viz;
   format = pkgs.formats.toml { };
   generated = format.generate "viz-config.toml" cfg.settings;
+  slots = map (digit: "base0${digit}") (lib.stringToCharacters "0123456789ABCDEF");
+  stylix = options ? stylix && config.stylix.enable && config.stylix.autoEnable;
   env = {
     VIZ_DIR = cfg.stateDirectory;
     VIZ_CONFIG = "${config.xdg.configHome}/viz/config.toml";
@@ -42,6 +45,24 @@ in
         TOML settings for viz. Use file or environment references for secrets.
       '';
     };
+    theme = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = lib.genAttrs slots (
+            slot:
+            lib.mkOption {
+              type = lib.types.strMatching "#?[0-9a-fA-F]{6}";
+              description = "The ${slot} colour.";
+            }
+          );
+        }
+      );
+      default = if stylix then lib.getAttrs slots config.lib.stylix.colors.withHashtag else null;
+      defaultText = lib.literalMD "the Stylix scheme when Stylix is on, otherwise viz's own colours";
+      description = ''
+        A Base16 scheme for every viz client. It has its own file, so changing it doesn't restart the daemon.
+      '';
+    };
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -61,6 +82,9 @@ in
       run ${pkgs.coreutils}/bin/mkdir -m 700 -p -- ${lib.escapeShellArg cfg.stateDirectory}
     '';
     xdg.configFile."viz/config.toml".source = generated;
+    xdg.configFile."viz/theme.toml" = lib.mkIf (cfg.theme != null) {
+      source = format.generate "viz-theme.toml" cfg.theme;
+    };
     systemd.user.services.viz = lib.mkIf cfg.server.enable {
       Unit = {
         Description = "viz workspace";

@@ -65,6 +65,20 @@ Enter while an agent works stops its current step and continues the same session
 with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
+## Theme
+
+viz paints with a [Base16](https://github.com/tinted-theming/home) scheme, read from `theme.toml` beside the config file when
+the TUI starts:
+
+```toml
+base00 = "#111112"  # background
+base01 = "#1b1b1d"  # sidebars, tabs, the prompt
+# ... all sixteen, to base0F
+```
+
+Without the file it uses its own colours. Changing it never restarts the daemon. With Stylix and the Home Manager
+module there is nothing to do: the file follows your scheme. `programs.viz.theme` sets another one, or `null` for viz's own.
+
 ## Herdr
 
 Inside a [Herdr](https://herdr.dev) pane, the terminal workspace reports `working`, `blocked` or `idle` for the threads in

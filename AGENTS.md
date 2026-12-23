@@ -9,6 +9,8 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
 - Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
   `src/screen` owns keys, menus, the editor and cell layout. A desktop view can reuse the same model and `viz.client`.
+- Views never name a colour. Ask `ink(v, .Faint)` or `v.theme` for a meaning; `src/screen/theme.blood` maps meanings to Base16
+  slots, and `src/theme` is the scheme itself, shared by every client.
 - Types say what a value is. An id is a one-field struct with a private value, a name or other checked text has a `parse`
   that can fail, a number with limits is a refinement (`type Hops = u64 where self <= 20`), a status is an enum. Plain `str`
   is for text people or models wrote. Viz's own are in `src/types`. Text becomes a type once, where it enters. Never refine
@@ -24,7 +26,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `tools/e2e` drives the real `viz serve` with `curl` and a scripted harness; the gate runs it. `KEEP=1` keeps its log, database
   and every update. Add a scenario there for anything a client can see.
 - `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
-  Omit the keys for the initial frame. Set `ANSI=1` to inspect colours. Run `tools/tui` to explore by hand.
+  Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
   Standalone previews cache viz and the harness in `.blood/preview` by source and toolchain.
   `tools/tui --check` in the gate uses the fresh `BUILT=DIR` binaries instead.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Open a private demo, print a frame, or drive the actual TUI through a PTY.
 # tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]
+# THEME=FILE paints with that theme.toml.
 set -euo pipefail
 unset VIZ_THREAD VIZ_CONFIG
+theme=${THEME:+$(realpath "$THEME")}
 cd "$(dirname "$0")/.."
 if [ -z "${IN_NIX_SHELL:-}" ]; then
   echo "Loading the viz dev shell…" >&2
-  exec direnv exec . "$0" "$@"
+  THEME=$theme exec direnv exec . "$PWD/tools/tui" "$@"
 fi
 if [ $# = 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
   echo "Interactive preview needs a terminal. For a snapshot, run tools/tui --capture." >&2
@@ -25,6 +27,11 @@ if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build 
 if [ $# = 0 ]; then echo "Starting the private viz demo…" >&2; fi
 cd "$dir"
 printf '[harnesses.script]\ncommand = ["%s/harness"]\n' "$dir" >config.toml
+if [ -n "$theme" ]; then cp "$theme" theme.toml; fi
+if [ "${1:-}" = --check ]; then
+  # Every colour is base05 but the background, which no built-in palette has.
+  for i in {0..9} {A..F}; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >theme.toml
+fi
 ./viz serve >log 2>&1 & pid=$!
 ready=0
 for _ in {1..100}; do
@@ -65,6 +72,7 @@ if [ "$mode" = --capture ]; then
   exit
 fi
 [ "$mode" = --check ] || { echo "usage: tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]" >&2; exit 2; }
+if ! mux capture-pane -ept app | grep -Fq '48;2;19;26;23'; then echo "theme.toml was not painted"; exit 1; fi
 expect "All checks passed"
 expect "20%"
 expect "↳ Check coverage"

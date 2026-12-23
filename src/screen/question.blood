@@ -144,11 +144,11 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
     if head > 0 {
         if !field.title.is_empty() {
             v.row(width: .Fill, height: cells(1)) { v =>
-                label(mut v, field.title, TEXT, true)
-                if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: color(DIM)) }
+                label(mut v, field.title, .Text, true)
+                if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: ink(v, .Faint)) }
             }
         }
-        if !field.hint.is_empty() { label(mut v, field.hint, SOFT) }
+        if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
         blank(mut v)
     }
     let rows = std.num.max(1u64, std.u64.saturating_sub(height, head))
@@ -164,15 +164,15 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
     for i in start..start + shown {
         let here = i == a.form.cursor
         let box = match field.kind { .Many => if field.chosen.contains(i) { "[✓] " } else { "[ ] " }, _ => "" }
-        v.row_keyed("pick-$i", width: .Fill, height: cells(1), background: color(if here { SELECTED } else { FIELD }), hover_background: color(SELECTED)) { v =>
-            v.text(if here { "› " } else { "  " }, foreground: color(ACCENT))
-            v.text("${i + 1}  $box", foreground: color(if field.chosen.contains(i) { GREEN } else { DIM }))
-            label(mut v, field.picks[i].name, if here { ACCENT } else { TEXT }, here)
+        v.row_keyed("pick-$i", width: .Fill, height: cells(1), background: if here { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+            v.text(if here { "› " } else { "  " }, foreground: ink(v, .Accent))
+            v.text("${i + 1}  $box", foreground: ink(v, if field.chosen.contains(i) { .Ok } else { .Faint }))
+            label(mut v, field.picks[i].name, if here { .Accent } else { .Text }, here)
         }
         v.on_click(.Choose(i))
         if here && extra > 0 && !field.picks[i].hint.is_empty() {
             v.col(width: .Fill, height: .Hug, max_height: extra.to_u16(), padding: tui.Insets { left: 5 }, clip: true) { v =>
-                v.text_untrusted(field.picks[i].hint, width: .Fill, wrap: true, foreground: color(SOFT))
+                v.text_untrusted(field.picks[i].hint, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
             }
         }
     }

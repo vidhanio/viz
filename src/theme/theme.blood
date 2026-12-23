@@ -1,0 +1,114 @@
+/// The colours every viz client paints with: a Base16 scheme, read from theme.toml. A client maps the sixteen slots onto
+/// its own widgets, so nothing here knows about terminals or windows.
+///
+/// The theme has its own file because the daemon restarts when config.toml changes, and a new colour shouldn't stop a turn.
+namespace viz.theme
+
+/// An sRGB colour, `0xRRGGBB`.
+@derive(Copy, Eq)
+pub struct Color { priv rgb: u32 }
+
+/// Text that isn't six hexadecimal digits, with or without a `#`.
+@derive(Copy, Eq, Show)
+pub struct BadColor {}
+
+pub fn Color.parse(text: str) -> Color fails { BadColor } {
+    let digits = text.strip_prefix("#") ?? text
+    if digits.len() != 6 { fail BadColor {} }
+    let rgb = 0u32
+    for i in 0..digits.len() {
+        let .Some(nibble) = std.enc.hex_nibble(digits.byte(i)) else { fail BadColor {} }
+        rgb = rgb * 16 + nibble.to_u32()
+    }
+    Color { rgb }
+}
+
+pub fn Color.rgb(c: Color) -> u32 { c.rgb }
+
+/// How light the eye finds it, from 0 to 255.
+pub fn Color.lightness(c: Color) -> u32 ensures { r => r <= 255 } {
+    (((c.rgb >> 16) & 0xff) * 299 + ((c.rgb >> 8) & 0xff) * 587 + (c.rgb & 0xff) * 114) / 1000
+}
+
+impl std.Show for Color {
+    fn show(x: Self, mut s: str) {
+        s.push("#")
+        for shift in [20u32, 16, 12, 8, 4, 0] {
+            let digit = ((x.rgb >> shift) & 0xf).to_u64()
+            s.push("0123456789abcdef"[digit..digit + 1])
+        }
+    }
+}
+
+/// Which of the sixteen colours: `0x0D` is base0D.
+pub type Slot = u64 where self < 16
+
+/// A Base16 scheme. base00 to base07 run from the background to the brightest text, base08 to base0F are the accents.
+@derive(Copy, Eq, Show)
+pub struct Palette { priv slots: [Color; 16] }
+
+/// What viz looks like without a theme.toml.
+const DEFAULT: [u32; 16] = [
+    0x111112, 0x1b1b1d, 0x303034, 0x919195, 0xb3b1b3, 0xe9e7e3, 0xf3f1ee, 0xfbfaf8,
+    0xf39088, 0xf2b584, 0xe8cf8a, 0x94cfab, 0x8fd0cf, 0x92bafa, 0xcba6f0, 0xc99a7c,
+]
+
+pub fn Palette.standard() -> Palette {
+    let slots = [Color { rgb: 0 }; 16]
+    for i in 0u64..16 { slots[i] = Color { rgb: DEFAULT[i] } }
+    Palette { slots }
+}
+
+pub fn Palette.base(p: Palette, slot: Slot) -> Color { let at: u64 = slot; p.slots[at] }
+
+/// Whether it puts light text on a dark background.
+pub fn Palette.is_dark(p: Palette) -> bool { p.base(0x00).lightness() < p.base(0x05).lightness() }
+
+/// What is wrong with a theme.toml, as a single line.
+@derive(Eq)
+pub struct Error { pub message: str }
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// The key of a slot, `base0D`.
+pub fn key(slot: Slot) -> str {
+    let at: u64 = slot
+    "base0${"0123456789ABCDEF"[at..at + 1]}"
+}
+
+priv fn is_key(name: str) -> bool {
+    for i in 0u64..16 { if key(Slot(i)) == name { return true } }
+    false
+}
+
+/// Reads `base00 = "#111112"` to `base0F`. A scheme is all sixteen, and nothing else.
+pub fn parse(text: str) -> Palette fails { Error } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
+    }
+    let toml.Value.Table { entries } = doc else { fail Error { message: "expected a table" } }
+    for entry in entries {
+        if !is_key(entry.key) { fail Error { message: "${entry.key}: unknown colour" } }
+    }
+    let palette = Palette.standard()
+    for i in 0u64..16 {
+        let name = key(Slot(i))
+        let .Some(value) = doc.get_str(name) else { fail Error { message: "$name: expected a colour such as \"#92bafa\"" } }
+        palette.slots[i] = Color.parse(value) catch {
+            BadColor {} => fail Error { message: "$name: \"$value\" isn't a colour such as \"#92bafa\"" }
+        }
+    }
+    palette
+}
+
+/// Reads the theme at `path`. Without a file it is the standard one.
+pub fn load(path: str) -> Palette needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Palette.standard()
+        std.sys.IoError { kind, .. } => fail Error { message: kind.message() }
+        std.Malformed { .. } => fail Error { message: "not valid UTF-8" }
+    }
+    parse(text)?
+}

@@ -88,7 +88,7 @@ fn text_box(mut v: tui.View<Msg>, key: str, text: str, wrapped: Wrapped, height:
     top = std.num.min(std.num.min(std.num.max(top, lowest), wrapped.row), highest)
     let shown = std.text.join([text[r.start..r.end].clone() for r in wrapped.rows], "\n")
     v.input_box(key, if text.is_empty() { hint } else { shown }, tui.InputOptions {
-        height: cells(height), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM),
+        height: cells(height), foreground: ink(v, .Text), background: v.theme.raised, placeholder_color: ink(v, .Faint),
         cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: top.to_u32(),
         multiline: true, is_placeholder: text.is_empty(),
     })
