@@ -108,5 +108,6 @@ test "undo keeps the owner's edits, and redo won't lose one" {
         assert read_all(names) == "mine now|-|owner"
         std.sys.Fs.make_dir_all("/plain")?
         assert undo("/plain", THREAD, [one, two])? == Restored { files: [], unknown: 2 }
+        assert Restored { files: [], unknown: 1 }.summary() == "no files changed. One turn had no snapshots to go back to"
     }
 }

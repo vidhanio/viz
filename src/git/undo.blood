@@ -51,7 +51,7 @@ pub fn redo(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Res
 /// One line for whoever asked.
 pub fn Restored.summary(r: Restored) -> str {
     let files = if r.files.is_empty() { "no files changed" } else { viz.change.describe(r.files) }
-    if r.unknown == 0 { files } else { "$files. ${r.unknown} turns had no snapshots, so their files stay" }
+    if r.unknown == 0 { files } else { "$files. ${if r.unknown == 1 { "One turn" } else { "${r.unknown} turns" }} had no snapshots to go back to" }
 }
 
 priv fn paths_of(change: viz.change.Change) -> Vec<str> { [file.path.clone() for file in change.files] }
