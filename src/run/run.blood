@@ -30,17 +30,25 @@ pub enum Step {
     Wrote(acp.ToolCallId)
 }
 
+/// How far a turn has come. Each stage leads only to later ones.
+priv enum Stage {
+    /// The session isn't open yet.
+    Opening
+    /// Bringing the harness to the owner's picks.
+    Tuning
+    Working
+    /// Told to stop, with until `kill_at` to do so.
+    Stopping { kill_at: u64 }
+    Over(viz.store.End)
+}
+
 pub struct Turn {
     priv client: acp.Client
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     priv prompt: str
-    priv ready: bool
-    priv prompted: bool
-    /// When a harness told to stop has had long enough.
-    priv kill_at: Option<u64>
+    priv stage: Stage
     priv steps: Vec<Step>
-    priv end: Option<viz.store.End>
 }
 
 /// How long a harness told to stop may take before it is killed.
@@ -49,18 +57,21 @@ pub const PATIENCE_NS: u64 = 10_000_000_000
 pub fn Turn.new(spec: Spec) -> Turn fails { acp.Error } {
     Turn {
         client: acp.Client.new(spec.cwd, spec.origin.clone())?, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new(spec.picks),
-        prompt: spec.prompt.clone(), ready: false, prompted: false, kill_at: .None, steps: [], end: .None,
+        prompt: spec.prompt.clone(), stage: .Opening, steps: [],
     }
 }
 
 /// Passes on what the owner wants, at the time `now`.
 pub fn Turn.order(mut t: Turn, command: Command, now: u64) {
     match command {
-        .Cancel => {
+        .Cancel => match t.stage {
             // Without a prompt there is nothing to ask the harness to stop.
-            if !t.prompted { t.finish(.Cancelled); return }
-            if t.kill_at is .None { t.kill_at = .Some(now + PATIENCE_NS) }
-            t.client.cancel() catch { e => t.finish(failure(e)) }
+            .Opening | .Tuning => t.stage = .Over(.Cancelled)
+            .Working => {
+                t.stage = .Stopping { kill_at: now + PATIENCE_NS }
+                t.client.cancel() catch { e => t.finish(failure(e)) }
+            }
+            .Stopping { .. } | .Over(_) => {}
         }
         .Choose { id, choice } => t.client.choose(id, choice)
         .Submit { id, content } => t.client.submit(id, content)
@@ -74,7 +85,7 @@ pub fn Turn.take_output(mut t: Turn) -> std.bytes.Bytes { t.client.take_output()
 pub fn Turn.receive(mut t: Turn, bytes: [u8]) {
     t.unread.push_bytes(bytes)
     let at: u64 = 0
-    while t.end is .None && line_end(t.unread, at) is .Some(end) {
+    while !(t.stage is .Over(_)) && line_end(t.unread, at) is .Some(end) {
         let line = t.unread.view_range(at, end).to_vec()
         at = end + 1
         t.read(line) catch {
@@ -94,32 +105,35 @@ pub fn Turn.take_steps(mut t: Turn) -> Vec<Step> { std.mem.take(mut t.steps) }
 
 /// How the turn ended, if it has by `now`. The agent isn't needed after that.
 pub fn Turn.end(t: Turn, now: u64) -> Option<viz.store.End> {
-    if t.end is .Some(end) { return .Some(end.clone()) }
-    if t.kill_at is .Some(at) && now >= at { .Some(.Cancelled) } else { .None }
+    match t.stage {
+        .Over(end) => .Some(end.clone())
+        .Stopping { kill_at } if now >= kill_at => .Some(.Cancelled)
+        _ => .None
+    }
 }
 
 /// The first ending counts.
-priv fn Turn.finish(mut t: Turn, move end: viz.store.End) { if t.end is .None { t.end = .Some(end) } }
+priv fn Turn.finish(mut t: Turn, move end: viz.store.End) { if !(t.stage is .Over(_)) { t.stage = .Over(end) } }
 
 priv fn Turn.read(mut t: Turn, line: [u8]) fails { acp.Error, viz.settings.NotOffered } {
     if t.client.receive(line)? is .Some(event) {
         t.steps.push(.Heard(event.clone()))
         match event {
             .Tool(call) if call.may_have_written() => t.steps.push(.Wrote(call.id.clone()))
-            .Ready { .. } => t.ready = true
-            .Config(_) | .Modes(_) if t.prompted => t.steps.push(.Settled(t.settings()))
+            .Ready { .. } if t.stage is .Opening => t.stage = .Tuning
+            .Config(_) | .Modes(_) if t.stage is .Working | .Stopping { .. } => t.steps.push(.Settled(t.settings()))
             .Ended { reason } => t.finish(if reason is .Cancelled { .Cancelled } else { .Completed })
             _ => {}
         }
     }
-    if !t.ready || t.prompted || t.client.is_setting() { return }
+    if !(t.stage is .Tuning) || t.client.is_setting() { return }
     let now = t.settings()
     match t.tuner.next(now)? {
         .Some(step) => t.set(step)?
         .None => {
             t.steps.push(.Settled(now))
             t.client.prompt(t.prompt)?
-            t.prompted = true
+            t.stage = .Working
         }
     }
 }
