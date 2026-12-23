@@ -7,6 +7,8 @@ priv const VERSION: str = "0.2.0"
 /// worktrees and config.toml. VIZ_CONFIG names another config file.
 @derive(cli.Command)
 pub enum Cli {
+    @cli.Command(help: "Open the terminal workspace")
+    Tui
     @cli.Command(help: "Serve clients until told to stop")
     Serve
     @cli.Command(help: "List threads: id, status, harness and title")
@@ -134,7 +136,8 @@ fn DiscordCommand.action(c: DiscordCommand) -> viz.connector.discord.Action {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone } {
-        let args = cli.parse_versioned<Cli>("viz", VERSION, std.os.args()) catch { usage => return cli.report(usage) }
+        let raw = std.os.args()
+        let args = if raw.is_empty() { Cli.Tui } else { cli.parse_versioned<Cli>("viz", VERSION, raw) catch { usage => return cli.report(usage) } }
         try {
             let .Some(dir) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
             let socket = "$dir/viz.sock"
@@ -145,6 +148,7 @@ pub fn main() -> u8 {
                     let program = own_path()
                     provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
+                .Tui => provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { return viz.screen.open(socket, std.path.resolve(".")?)? }
                 .Threads => viz.command.threads(socket)?
                 .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title, own_thread())?
                 .Send { interrupt, thread, prompt } =>

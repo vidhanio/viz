@@ -1,7 +1,7 @@
 # viz
 
 A persistent terminal workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
-The daemon and CLI work today. The TUI is next. [PLAN.md](PLAN.md) covers the design and remaining tests.
+Use the terminal UI and CLI against the same daemon. [PLAN.md](PLAN.md) covers the design and remaining tests.
 
 ## Try it
 
@@ -23,6 +23,7 @@ daemon=$!
 Once the daemon starts, use the same shell to try a thread. Keep the daemon running for reminders and bots.
 
 ```sh
+viz                               # opens the terminal UI, Ctrl+Q returns to the shell
 id=$(viz new "First thread")
 viz send "$id" "What is in this directory?"
 viz wait "$id"
@@ -36,6 +37,30 @@ kill "$daemon"                    # when finished
 `VIZ_DIR` holds the database, socket, worktrees and bot homes. Use a private directory separate from Rust viz.
 `VIZ_CONFIG` overrides the path to config.toml. Choose a harness with `viz new --harness dsh "Title"` or
 set `default_harness` at the top of your config if there is more than one.
+
+## Terminal workspace
+
+Run `viz` or `viz tui` with the daemon running. Open agents from the tree or use the switcher.
+Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the agents running.
+
+| Action | Keys or command |
+|---|---|
+| New thread in the current directory | Ctrl+N or `/new` |
+| Choose a harness for a new thread | `/harness` |
+| Switch agent | Ctrl+T, type a name, then Enter |
+| Next, previous, close tab | Tab, Shift+Tab, Ctrl+W |
+| Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
+| Send, insert a newline | Enter, Alt+Enter |
+| Stop, interrupt with a new prompt | Ctrl+X, `/interrupt prompt` |
+| Answer a question | Send the choice ID or JSON, or use `/decline` |
+| Rename, search saved conversations | `/rename title`, `/search words` |
+| Scroll, return to latest | PgUp / PgDn or wheel, Esc |
+| Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |
+| Quit | Ctrl+Q or `/quit` |
+
+An already busy agent refuses a normal send and keeps your draft. Use `//` to start a message
+with a literal slash. The session pane shows context and cost when the agent reports them.
+The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
 ## Bots
 
@@ -95,7 +120,12 @@ persist the new state directory. Reference secrets by file or environment variab
 
 Use top-level `settings.harnesses` with an argument list for each command. Start with a fresh database.
 
-## Tests
+## Preview and test
+
+`tools/tui` opens a private workspace with a scripted agent and sample conversations.
+`tools/tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
+or set `ANSI=1` for colour. `tools/tui --check` exercises the real terminal in a private tmux session.
+
 
 Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers, more seeds, crash tests and
 cancellation stress. `tools/e2e-discord` starts a local Discord, a real daemon and two scripted agents.

@@ -1,0 +1,160 @@
+namespace viz.screen
+
+// Keep the rails quiet. The warm accent follows focus, blue marks work in progress.
+const BASE: u32 = 0x111112
+const RAIL: u32 = 0x18181a
+const FIELD: u32 = 0x222225
+const SELECTED: u32 = 0x303034
+const TEXT: u32 = 0xe9e7e3
+const SOFT: u32 = 0xb3b1b3
+const DIM: u32 = 0x919195
+const ACCENT: u32 = 0xf2b584
+const BLUE: u32 = 0x92bafa
+const GREEN: u32 = 0x94cfab
+const RED: u32 = 0xf39088
+
+fn color(rgb: u32) -> tui.Color { tui.Color.hex(rgb) }
+fn cells(n: u64) -> tui.Sizing { .Fixed { cells: n.to_u16() } }
+
+fn label(mut v: tui.View<Msg>, text: str, ink: u32 = TEXT, bold: bool = false) {
+    v.text_untrusted(text, foreground: color(ink), width: .Fill, height: cells(1), bold: bold)
+}
+
+fn blank(mut v: tui.View<Msg>) { v.spacer(.Fill, cells(1)) }
+
+fn window(at: u64, count: u64, size: u64) -> u64 {
+    std.num.min(std.u64.saturating_sub(at, size / 2), std.u64.saturating_sub(count, size))
+}
+
+fn draw(mut s: Screen, mut v: tui.View<Msg>) {
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", DIM); return }
+    let left = if s.left && width >= 80 { if width >= 130 { 29u64 } else { 24u64 } } else { 0u64 }
+    let right = if s.right && width - left >= 84 { if width >= 130 { 29u64 } else { 25u64 } } else { 0u64 }
+    let center = width - left - right
+    let pad = if center > 55 { 3u64 } else { 1u64 }
+    let inner = center - 2 * pad
+    s.measure(inner)
+    v.row(width: .Fill, height: .Fill, background: color(BASE)) { v =>
+        if left > 0 { agents(s, mut v, left, height) }
+        v.col(width: .Fill, height: .Fill) { v =>
+            tabs(s, mut v, center)
+            v.col(width: .Fill, height: .Fill, padding: tui.Insets.x(pad.to_u8()), clip: true) { v =>
+                conversation(mut s, mut v, inner, height - 3)
+            }
+        }
+        if right > 0 { session(s, mut v, right) }
+    }
+}
+
+priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
+    let total = s.tabs.len() + if s.active is .None { 1u64 } else { 0u64 }
+    let shown = std.num.min(total, std.num.max(1u64, (width - 5) / 18))
+    let start = window(s.tab_index() ?? s.tabs.len(), total, shown)
+    let size = std.num.min(32u64, (width - 5) / std.num.max(1u64, shown))
+    v.row(width: .Fill, height: cells(3), background: color(RAIL)) { v =>
+        for i in start..start + shown {
+            let draft = i == s.tabs.len()
+            let active = if draft { true } else { s.active == .Some(s.tabs[i]) }
+            let title = if draft { "New thread" } else if s.index(s.tabs[i]) is .Some(j) {
+                s.threads[j].title.clone()
+            } else { "Opening…" }
+            v.row_keyed("tab-$i", width: cells(size), height: .Fill, padding: tui.Insets.xy(2, 1),
+                background: color(if active { BASE } else { RAIL }), hover_background: color(FIELD)) { v =>
+                label(mut v, title, if active { TEXT } else { DIM }, active)
+            }
+            if !draft { v.on_click(.Pick(s.tabs[i])) }
+        }
+        v.col_keyed("plus", width: cells(5), height: .Fill, padding: tui.Insets.xy(2, 1), hover_background: color(FIELD)) { v =>
+            label(mut v, "+", ACCENT, true)
+        }
+        v.on_click(.New)
+    }
+}
+
+priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let items = s.items()
+    let lines = std.num.min(std.num.max(1u64, s.editor.line_count()), std.num.min(5u64, height - 4))
+    let space = height - lines - 4
+    let n = std.num.min(7u64, std.num.min(items.len(), space))
+    let rows = space - n
+    let count = s.timeline.lines.len()
+    s.page = std.num.max(rows, 1u64)
+    s.scroll = std.num.min(s.scroll, std.u64.saturating_sub(count, rows))
+    let end = count - s.scroll
+    let first = std.u64.saturating_sub(end, rows)
+    if rows > 0 {
+        v.col(width: .Fill, height: cells(rows), clip: true) { v =>
+            if count == 0 {
+                if rows >= 5 {
+                    v.spacer(.Fill, cells((rows - 3) / 2))
+                    v.text("viz", width: .Fill, height: cells(1), align: .Center, foreground: color(ACCENT), bold: true)
+                    blank(mut v)
+                    let folder = if std.path.file_name_view(s.dir) is .Some(name) { name.to_owned() } else { s.dir.clone() }
+                    v.text_untrusted(folder, width: .Fill, height: cells(1), align: .Center, foreground: color(DIM))
+                }
+            } else {
+                if end - first < rows { blank(mut v) }
+                for i in first..end { paint_line(mut v, s.timeline.lines[i]) }
+            }
+        }
+    }
+    if n > 0 {
+        let start = window(s.cursor, items.len(), n)
+        for i in start..start + n {
+            let item = items[i]
+            let selected = i == s.cursor
+            v.row_keyed("item-$i", width: .Fill, height: cells(1), padding: tui.Insets.x(2),
+                background: color(if selected { SELECTED } else { RAIL }), hover_background: color(FIELD)) { v =>
+                label(mut v, item.title, if selected { ACCENT } else { TEXT }, selected)
+                if width > 42 { v.text_untrusted(item.hint, foreground: color(DIM)) }
+            }
+            v.on_click(.Select(i))
+        }
+    }
+    let hint = match s.mode {
+        .Commands => "Commands"
+        .Threads => "Switch agent"
+        .Harnesses => "Choose harness"
+        .Results => "Search results"
+        .Write => if !s.questions.is_empty() { "Answer  ·  /decline" } else { "Ask anything…   / commands" }
+    }
+    let agent = if s.current() is .Some(i) { "${s.threads[i].harness}" }
+        else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
+    let busy = if s.current() is .Some(i) { s.threads[i].status == .Some(.Running) } else { false }
+    s.editor.sync_scroll((width - 4).to_u16(), lines.to_u16())
+    v.col(width: .Fill, height: cells(lines + 3), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
+        tui.text_input(mut v, "prompt", mut s.editor, hint, height: cells(lines), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM))
+        blank(mut v)
+        v.row(width: .Fill, height: cells(1)) { v =>
+            label(mut v, agent, ACCENT, true)
+            let status = if s.offline { "Offline" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
+                else if !s.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
+                else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
+            v.text(status, foreground: color(if busy { BLUE } else { DIM }))
+        }
+    }
+    if !s.notice.is_empty() { label(mut v, s.notice, RED) }
+    else {
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>
+            if width >= 52 { label(mut v, "ctrl+t agents   tab next", DIM) }
+            v.text("ctrl+p commands", foreground: color(SOFT))
+        }
+    }
+}
+
+priv fn paint_line(mut v: tui.View<Msg>, line: Line) {
+    let ink = match line.ink {
+        .Body | .Prompt => TEXT
+        .From => BLUE
+        .Aside => DIM
+        .Bad => RED
+        .Good => GREEN
+        .Question => ACCENT
+    }
+    let bg = if line.ink == .Prompt || line.ink == .From { FIELD } else { BASE }
+    v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: color(bg)) { v =>
+        label(mut v, line.text, ink, line.ink == .Question)
+    }
+}

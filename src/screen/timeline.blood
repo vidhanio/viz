@@ -1,0 +1,109 @@
+/// Rows are measured in terminal cells. Reuse them while the composer or a picker is changing.
+namespace viz.screen
+
+@derive(Copy, Eq, Show)
+enum Ink { Body, Prompt, From, Aside, Bad, Good, Question }
+
+struct Line { text: str, ink: Ink }
+
+struct Timeline {
+    lines: Vec<Line> = []
+    width: u64 = 0
+    dirty: bool = true
+    usage: Option<acp.Usage> = .None
+    plan: Vec<acp.PlanStep> = []
+    tools: u64 = 0
+}
+
+priv fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
+    let width = std.num.max(1u64, std.u64.saturating_sub(t.width, 4))
+    for line in std.text.split(terminal.sanitize(text), "\n") {
+        if line.is_empty() { t.lines.push(Line { text: "", ink }) }
+        let pos = 0u64
+        while pos < line.len() {
+            let part = ui.tokens.wrap_break(line, pos, line.len(), width)
+            t.lines.push(Line { text: line[pos..part.end].clone(), ink })
+            pos = part.next
+        }
+    }
+}
+
+priv fn Timeline.markdown(mut t: Timeline, text: str) {
+    // md owns Markdown, the cell renderer owns styling. Never feed agent escapes to the host.
+    let formatted = md.to_ansi(text, std.num.max(10u64, std.u64.saturating_sub(t.width, 4)))
+    let plain = std.bytes.Bytes.new()
+    let pending: ansi.Pending = .None
+    ansi.strip_into(formatted, mut pending, .All, mut plain)
+    t.write(std.text.trim_end(plain.into_str_lossy()), .Body)
+}
+
+priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: bool) {
+    match source {
+        .Discord { post } => {
+            let where = if post.channel_name is .Some(name) { "#$name" } else { "DM" }
+            t.write("${post.author}  ·  via Discord  ·  $where", .From)
+            if details { t.write(post.link, .From) }
+        }
+        .Bot { name, .. } => t.write("From $name", .From)
+        .Timer { name } => t.write(name ?? "Reminder", .From)
+        .Nudge => t.write("viz", .From)
+    }
+}
+
+priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool) {
+    match entry {
+        .Text { text } => t.markdown(text)
+        .Thought { text } => if details { t.write(text, .Aside) } else { t.write("› Thinking", .Aside) }
+        .Tool { title, status, .. } => {
+            t.tools += 1
+            let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
+            t.write("$mark  $title", if status is .Failed { .Bad } else { .Aside })
+        }
+        .Plan { steps } => {
+            t.plan = steps.clone()
+            if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
+        }
+        .Usage { context } => t.usage = .Some(context.clone())
+        .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
+        .Discord { action, outcome, .. } => {
+            let label = match action {
+                .Send { text, .. } => { t.write(text, .Body); "Post" }
+                .Reply { text, .. } => { t.write(text, .Body); "Reply" }
+                .Read { last, .. } => "Read $last messages"
+                .React { emoji, .. } => "React $emoji"
+            }
+            if outcome is .Some(done) {
+                if done.ok { t.write("$label  ·  via Discord", .Good) }
+                else { t.write("Discord  ·  ${done.text}", .Bad) }
+                if details && done.link is .Some(link) { t.write(link, .Aside) }
+            } else { t.write("$label  ·  Discord…", .Aside) }
+        }
+    }
+}
+
+fn Screen.measure(mut s: Screen, width: u64) {
+    if !s.timeline.dirty && s.timeline.width == width { return }
+    let t = Timeline { width, dirty: false }
+    for past in s.turns {
+        if !t.lines.is_empty() { t.write("", .Body) }
+        t.write("", .Prompt)
+        t.write(past.turn.prompt, .Prompt)
+        if past.turn.source is .Some(source) { t.source(source, s.details) }
+        t.write("", .Prompt)
+        t.write("", .Body)
+        for entry in past.entries { t.entry(entry, s.details) }
+        if past.turn.error is .Some(reason) { t.write(reason, .Bad) }
+        else if past.turn.status != .Completed && past.turn.status != .Running { t.write("${past.turn.status}", .Aside) }
+    }
+    for q in s.questions {
+        t.write(q.text, .Question)
+        match q.kind {
+            .Choice { choices } => for c in choices { t.write("${c.id.as_str()}  ·  ${c.name}", .Body) }
+            .Form { schema } => t.write(schema, .Aside)
+        }
+    }
+    if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
+        s.scroll += t.lines.len() - s.timeline.lines.len()
+    }
+    s.timeline = t
+}

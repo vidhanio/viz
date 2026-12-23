@@ -103,7 +103,7 @@ share it.
 | Correlated subqueries | Quirk | **ran**: refused with `Error.Usage` unless the inner table has an alias |
 | Unix socket, signals | Good | **ran** with the HTTP daemon, CLI and signal shutdown |
 | JSON, JSON-RPC | Good | **ran** with `pkg/acp` against DeepSeek and a scripted agent |
-| TUI | Likely | **read**: `pkg/tui`, virtual list, wake channel, headless `TestApp`; `pkg/md` streams block events |
+| TUI | Working | **ran** `tools/tui --check` with the real terminal loop, workspace updates, tabs and resizing |
 | Waiting on a child *and* commands | Good enough | **ran**: `IoChild` lends no descriptor, so a run reads in 20 ms slices; twelve cost 1% of a core |
 | Crash durability | Good | **ran**: 60 `kill -9`s across 4 writers, 150,166 acknowledged turns, none lost, stock `integrity_check` ok. Power loss untested |
 | Weeks of uptime | **Unknown** | No evidence exists for anyone yet |
@@ -116,7 +116,7 @@ a blocking compiler bug waits on upstream.
 ## Plan
 
 **Where it is (2026-12-22):** 1 and 2 are done. 3 works with DeepSeek; Claude and Codex are untried. 4 runs
-end to end against a fake Discord, not yet the real one. 5 has the socket and every command; the TUI comes next.
+end to end against a fake Discord, not yet the real one. 5 has an interactive TUI and CLI. Long transcript testing continues.
 
 Rust viz stays the daily driver until step 6, and the port uses its own state directory. A *stop* means pausing to ask the owner.
 
@@ -146,4 +146,4 @@ one namespace per service, configured per bot; Discord is required.
 
 Blood fetches dependencies from `package.lock` in a fixed-output derivation. The sandbox builds the release
 offline and checks that the installed daemon can create and list a thread. Home Manager uses a separate
-`viz-blood` directory.
+`viz/workspace` directory under XDG state.

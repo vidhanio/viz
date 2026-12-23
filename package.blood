@@ -16,6 +16,12 @@ Package {
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "time", source: .Blood, caps: [.Fs] },
         Dep { name: "toml", source: .Blood },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "ansi", source: .Blood },
     ]
+    ffi: Ffi {}
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

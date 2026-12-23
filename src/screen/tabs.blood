@@ -1,0 +1,35 @@
+namespace viz.screen
+
+/// Tabs are local to a terminal. Closing one never changes a thread on the server.
+fn Screen.tab_index(s: Screen) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.active == .Some(s.tabs[i]) { return .Some(i) } }
+    .None
+}
+
+fn Screen.pin(mut s: Screen) {
+    if s.active is .Some(id) && s.tab_index() is .None { s.tabs.push(id) }
+}
+
+fn Screen.cycle(mut s: Screen, back: bool) -> Effect {
+    let n = s.tabs.len()
+    if n == 0 { return s.menu(.Threads) }
+    let index = if s.tab_index() is .Some(i) {
+        (i + if back { n - 1 } else { 1 }) % n
+    } else { if back { n - 1 } else { 0 } }
+    let next = s.tabs[index]
+    s.pick(next)
+}
+
+fn Screen.close_tab(mut s: Screen) -> Effect {
+    let i = s.tab_index() ?? s.tabs.len()
+    if i < s.tabs.len() { let _ = s.tabs.remove(i) ?? { return .Draw } }
+    if s.tabs.is_empty() { return s.new_chat() }
+    let next = s.tabs[std.num.min(i, s.tabs.len() - 1)]
+    s.pick(next)
+}
+
+fn Screen.reconcile(mut s: Screen) {
+    let open: Vec<viz.types.ThreadId> = []
+    for id in s.tabs { if s.index(id) is .Some { open.push(id) } }
+    s.tabs = open
+}

@@ -41,6 +41,7 @@ background lint lint
 background test blood test
 background e2e tools/e2e
 background discord tools/e2e-discord
+background tui tools/tui --check
 background format treefmt --ci
 together
 if [ "${1:-}" = --deep ]; then

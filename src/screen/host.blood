@@ -1,0 +1,83 @@
+/// The terminal owns the view. A single listener wakes it when the workspace changes.
+namespace viz.screen
+
+enum Msg {
+    Update(viz.protocol.Update)
+    Refresh
+    Offline
+    Pick(viz.types.ThreadId)
+    New
+    Select(u64)
+}
+
+pub fn open(socket: str, dir: str) -> u8
+    needs { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+    fails { viz.client.Error }
+{
+    let s = Screen { dir: dir.clone() }
+    if viz.client.ask(socket, .Harnesses)? is .Harnesses { names, preferred } {
+        s.names = names.clone()
+        s.preferred = preferred.clone()
+    }
+    let cfg = tui.RunConfig { title: "viz" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), cfg)
+    let messages = std.sync.Channel.new<Msg>(256)
+    defer std.sync.Channel.release(move messages)
+    {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let result = 1i32
+        scope {
+            let listener = fork { follow(socket, messages, waker) }
+            result = tui.run(mut rt, mut s, cfg, wake, messages,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg => let action = s.receive(msg)
+                    dispatch(socket, mut s, action) },
+                { mut s, ev, rx => let action = s.key(ev, rx)
+                    dispatch(socket, mut s, action) })
+            messages.close()
+            std.tasks.Task.cancel(move listener)
+        }
+        if result == 0 { 0u8 } else { 1u8 }
+    }
+}
+
+priv fn follow(socket: str, messages: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { terminal.TermWakeSys, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    viz.client.listen(socket) { news =>
+        let next: Msg = match news {
+            .Behind => .Refresh
+            .Changed(update) => .Update(update.clone())
+        }
+        let _ = messages.send(next)
+        let _ = waker.wake()
+        true
+    } catch {
+        viz.client.Error.Down | viz.client.Error.Confused { .. } => {
+            let _ = messages.send(.Offline)
+            let _ = waker.wake()
+        }
+    }
+}
+
+priv fn dispatch(socket: str, mut s: Screen, action: Effect) -> tui.Action
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    let next = action.clone()
+    loop {
+        match next {
+            .Quit => return .Quit
+            .None => return .None
+            .Draw => return .Redraw
+            .Ask(request) => {
+                let reply = viz.client.ask(socket, request) catch {
+                    viz.client.Error.Down => .Refused { why: "Daemon offline" }
+                    viz.client.Error.Confused { why } => .Refused { why: why.clone() }
+                }
+                next = s.accept(request, reply)
+            }
+        }
+    }
+}

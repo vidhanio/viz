@@ -21,6 +21,9 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   before merging anything with tasks, processes or storage in it.
 - `tools/e2e` drives the real `viz serve` with `curl` and a scripted harness; the gate runs it. `KEEP=1` keeps its log, database
   and every update. Add a scenario there for anything a client can see.
+- `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
+  Omit the keys for the initial frame. Set `ANSI=1` to inspect colours. Run `tools/tui` to explore by hand.
+  `tools/tui --check` covers live input, resize and teardown in the gate. Set `BUILT=DIR` to reuse viz and harness.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
@@ -62,7 +65,7 @@ A failing seed prints a `blood test --replay` line that repeats it exactly.
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
 | Local server, live events, clients | `http` over a Unix socket with `SseHub`; `src/daemon/` is the pattern. `HttpStream` for clients (read, not yet tried here) |
-| Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `fuzzy`, `diff`, `syntax` (read, not yet tried here) |
+| Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `tui.filter_commands` in `src/screen`. Also available are `diff` and `syntax` |
 | Command line | `@derive(cli.Command)` |
 | Secrets | `std.Redacted` |
 
@@ -139,6 +142,12 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
   delete and insert.
 - `bm25()` and `rank` don't work. Order search results by time.
 - `sql.migrate` doesn't understand `CREATE TRIGGER` bodies (read in its README).
+
+**Terminal**
+- `terminal.caps_from_env()` honours `NO_COLOR`. A monochrome capture can mean the calling shell exported it.
+- `tui.run` can call draw repeatedly to settle layout. Keep socket requests out of draw. Send to the channel
+  before calling `Waker.wake()`, then close the channel before cancelling a listener blocked on a send.
+- The `preview` prompt in `acp.Script` emits a plan, tool, reply and context update.
 
 **Toolchain**
 - The flake follows `blood-nix/nixpkgs` to match the signed toolchain on Cachix. On Linux, blood-nix rebuilds

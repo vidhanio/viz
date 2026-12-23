@@ -1,0 +1,206 @@
+/// A client is a pure value. Only the host sends its requests.
+namespace viz.screen
+
+enum Effect { Quit, None, Draw, Ask(viz.protocol.Request) }
+
+@derive(Copy, Eq, Show)
+enum Mode { Write, Commands, Threads, Harnesses, Results }
+
+struct Draft { thread: Option<viz.types.ThreadId>, text: str }
+
+struct Screen {
+    dir: str
+    names: Vec<viz.types.HarnessName> = []
+    preferred: Option<viz.types.HarnessName> = .None
+    threads: Vec<viz.store.Thread> = []
+    active: Option<viz.types.ThreadId> = .None
+    tabs: Vec<viz.types.ThreadId> = []
+    initial: bool = true
+    turns: Vec<viz.protocol.PastTurn> = []
+    questions: Vec<viz.protocol.Question> = []
+    hits: Vec<viz.store.Hit> = []
+    editor: tui.TextInputState = tui.TextInputState.multiline()
+    drafts: Vec<Draft> = []
+    mode: Mode = .Write
+    saved: str = ""
+    cursor: u64 = 0
+    left: bool = true
+    right: bool = true
+    details: bool = false
+    notice: str = ""
+    offline: bool = false
+    scroll: u64 = 0
+    page: u64 = 10
+    timeline: Timeline = Timeline {}
+}
+
+fn Screen.index(s: Screen, id: viz.types.ThreadId) -> Option<u64> {
+    for i in 0..s.threads.len() { if s.threads[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Screen.current(s: Screen) -> Option<u64> { s.index(s.active?) }
+
+fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
+    match msg {
+        .Offline => { s.offline = true; .Draw }
+        .Refresh => .Ask(.Threads)
+        .Update(update) => s.update(update)
+        .New => s.new_chat()
+        .Pick(id) => s.pick(id)
+        .Select(i) => { s.cursor = i; s.submit(false) }
+    }
+}
+
+fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
+    s.dismiss()
+    if s.active == next { return }
+    if !s.editor.is_empty() { s.drafts.push(Draft { thread: s.active, text: s.editor.text() }) }
+    s.editor = tui.TextInputState.multiline()
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].thread == next {
+            let draft = s.drafts.swap_remove(i) ?? { break }
+            s.editor.set_text(draft.text.clone())
+            break
+        }
+    }
+    s.active = next
+    s.turns.clear()
+    s.questions.clear()
+    s.reset_view()
+}
+
+fn Screen.reset_view(mut s: Screen) {
+    s.scroll = 0
+    s.notice = ""
+    s.timeline = Timeline {}
+}
+
+fn Screen.pick(mut s: Screen, id: viz.types.ThreadId) -> Effect {
+    s.switch_to(.Some(id))
+    s.pin()
+    .Ask(.Open { thread: id })
+}
+
+fn Screen.new_chat(mut s: Screen) -> Effect {
+    s.switch_to(.None)
+    if s.preferred is .None { return s.menu(.Harnesses) }
+    .Draw
+}
+
+fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
+    match reply {
+        .Refused { why } => { s.notice = why.clone(); return .Draw }
+        .Threads { threads } => {
+            s.threads = threads.clone()
+            s.reconcile()
+            if s.initial || s.active is .Some && s.current() is .None {
+                s.initial = false
+                if s.threads.is_empty() { return s.new_chat() }
+                let first = s.threads[0].id
+                return s.pick(first)
+            }
+            if s.active is .Some(thread) { return .Ask(.Open { thread }) }
+        }
+        .Opened { thread, turns, questions } => {
+            s.upsert(thread)
+            s.turns = turns.clone()
+            s.questions = questions.clone()
+            s.timeline = Timeline {}
+        }
+        .Created { thread } => {
+            // Keep the first prompt visible if sending it fails.
+            s.active = .Some(thread)
+            s.pin()
+            return .Ask(.Send { thread, prompt: s.editor.text(), interrupt: false })
+        }
+        .Hits { hits } => {
+            if hits.is_empty() { s.notice = "No matches"; return .Draw }
+            s.hits = hits.clone()
+            return s.menu(.Results)
+        }
+        .Done => {
+            s.notice = ""
+            if request is .Send { thread, .. } {
+                s.editor.clear()
+                s.scroll = 0
+                if s.index(thread) is .None { return .Ask(.Open { thread }) }
+            }
+            if request is .Answer { .. } || request is .Rename { .. } || request is .Remind { .. } {
+                s.editor.clear()
+            }
+        }
+        .Harnesses { .. } | .Timers { .. } | .Calling { .. } => {}
+    }
+    .Draw
+}
+
+priv fn Screen.upsert(mut s: Screen, thread: viz.store.Thread) {
+    if s.index(thread.id) is .Some(i) { s.threads[i] = thread.clone() }
+    else { s.threads.push(thread.clone()) }
+}
+
+priv fn Screen.update(mut s: Screen, change: viz.protocol.Update) -> Effect {
+    match change {
+        .Deleted { .. } => return .Ask(.Threads)
+        .Thread { thread } => {
+            if thread.archived { return .Ask(.Threads) }
+            s.upsert(thread)
+        }
+        .Questions { thread, questions } if s.active == .Some(thread) => { s.questions = questions.clone(); s.timeline.dirty = true }
+        .Turn { thread, turn } if s.active == .Some(thread) => {
+            s.timeline.dirty = true
+            for i in 0..s.turns.len() {
+                if s.turns[i].turn.id == turn.id {
+                    s.turns[i].turn = turn.clone()
+                    return .Draw
+                }
+            }
+            s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] })
+        }
+        .Entry { thread, turn, place, entry } if s.active == .Some(thread) => {
+            for i in 0..s.turns.len() {
+                if s.turns[i].turn.id != turn { continue }
+                let count = s.turns[i].entries.len()
+                if place > count { return .Ask(.Open { thread }) }
+                if place == count { s.turns[i].entries.push(entry.clone()) }
+                else { s.turns[i].entries[place] = entry.clone() }
+                s.timeline.dirty = true
+                return .Draw
+            }
+            return .Ask(.Open { thread })
+        }
+        _ => return .None
+    }
+    .Draw
+}
+
+/// A flat preorder for both keyboard navigation and painting. An archived parent leaves a visible root.
+@derive(Copy, Eq, Show)
+struct Node { index: u64, depth: u64 }
+
+fn tree(threads: [viz.store.Thread]) -> Vec<Node> {
+    let stack: Vec<Node> = []
+    let out: Vec<Node> = []
+    let i = threads.len()
+    while i > 0 {
+        i -= 1
+        let child = false
+        if threads[i].parent is .Some(parent) {
+            for t in threads { if t.id == parent { child = true; break } }
+        }
+        if !child { stack.push(Node { index: i, depth: 0 }) }
+    }
+    while !stack.is_empty() {
+        let node = stack.pop() ?? { break }
+        out.push(node)
+        i = threads.len()
+        while i > 0 {
+            i -= 1
+            if threads[i].parent == .Some(threads[node.index].id) {
+                stack.push(Node { index: i, depth: node.depth + 1 })
+            }
+        }
+    }
+    out
+}

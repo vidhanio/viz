@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Open a private demo, print a frame, or drive the actual TUI through a PTY.
+# tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]
+set -euo pipefail
+unset VIZ_THREAD VIZ_CONFIG
+cd "$(dirname "$0")/.."
+if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
+dir=$(mktemp -d /tmp/viz-tui.XXXXXX)
+export VIZ_DIR=$dir
+mux() { tmux -S "$dir/mux" -f /dev/null "$@"; }
+cleanup() {
+  mux kill-server 2>/dev/null || true
+  if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  if [ -n "${KEEP:-}" ]; then echo "kept $dir" >&2; else rm -rf "$dir"; fi
+}
+trap cleanup EXIT
+if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir"; fi
+cd "$dir"
+printf '[harnesses.script]\ncommand = ["%s/harness"]\n' "$dir" >config.toml
+./viz serve >log 2>&1 & pid=$!
+for _ in {1..100}; do
+  if ./viz threads >/dev/null 2>&1; then break; fi
+  kill -0 "$pid" || { cat log; exit 1; }
+  sleep .05
+done
+root=$(./viz new "Reconnect stream")
+child=$(VIZ_THREAD=$root ./viz new "Check coverage")
+other=$(./viz new "Review changes")
+./viz send "$root" $'Check the client after a dropped connection.\npreview'
+timeout 8 ./viz wait "$root" >/dev/null
+if [ $# = 0 ]; then ./viz tui; exit; fi
+mode=$1; shift
+unset NO_COLOR
+mux new-session -d -x "${1:-140}" -y "${2:-34}" -s app "$BASH" -c 'export COLORTERM=truecolor; exec ./viz'
+frame() { mux capture-pane -pt app; }
+keys() { mux send-keys -t app -- "$@"; }
+expect() {
+  local want=$1 got
+  for _ in {1..100}; do
+    got=$(frame) || break
+    if grep -Fq -- "$want" <<<"$got"; then return; fi
+    sleep .05
+  done
+  echo "missing $want" >&2; frame >&2 || true; cat log >&2; exit 1
+}
+expect "Reconnect stream"
+if [ "$mode" = --capture ]; then
+  if [ $# -gt 2 ]; then shift 2; keys "$@"; sleep .2; fi
+  mux capture-pane -pt app ${ANSI:+-e}
+  exit
+fi
+[ "$mode" = --check ] || { echo "usage: tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]" >&2; exit 2; }
+expect "All checks passed"
+expect "20%"
+expect "↳ Check coverage"
+keys C-t 'coverage' Enter
+expect "#$child"
+keys 'work in progress' Tab
+expect "#$root"
+keys BTab
+expect 'work in progress'
+keys C-u 'choose' Enter
+expect 'Paint'
+keys 'yes' Enter
+expect 'answered'
+keys C-w
+expect "#$root"
+./viz send "$root" 'update from elsewhere'
+expect 'echo: update from elsewhere'
+keys C-p
+expect '/rename'
+keys Escape
+sleep .1
+mux resize-window -t app -x 54 -y 14
+expect 'echo: update from elsewhere'
+if frame | grep -q 'Session'; then echo "sidebars still visible"; exit 1; fi
+keys C-n 'first prompt' Enter
+expect 'echo: first prompt'
+keys C-q
+for _ in {1..60}; do
+  if ! mux has-session -t app 2>/dev/null; then
+    ./viz threads | grep -w "$other" >/dev/null
+    echo "ok    TUI"
+    exit
+  fi
+  sleep .05
+done
+echo "TUI did not exit"; exit 1

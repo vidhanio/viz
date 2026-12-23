@@ -10,7 +10,7 @@ buildBloodApplication {
   version = "0.2.0";
   entry = "viz.main";
   bloodBuildFlags = [ "--release" ];
-  depsHash = "sha256-zc9/Cs6oMHwfx1WfBq5zrRma6tpId/Ob9zKPEFUEwnc=";
+  depsHash = "sha256-AJH6ZydyUp793y+hoj6LdQsqxzJ1iEQ2siB5ehDKP9w=";
 
   src = lib.fileset.toSource {
     root = ../.;
