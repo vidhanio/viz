@@ -35,6 +35,7 @@
             packages = [
               self'.packages.blood-bin
               config.treefmt.build.wrapper
+              pkgs.llvm # llvm-symbolizer, for the sanitizers
               pkgs.sqlite
             ];
           };

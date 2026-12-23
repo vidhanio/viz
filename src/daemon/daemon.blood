@@ -5,8 +5,8 @@ namespace viz.daemon
 priv const RUNNERS: u64 = 32
 
 /// Serves clients at the Unix socket `path` until a signal stops it. The caller owns `path` and `dir`, where new
-/// worktrees go.
-pub fn serve(path: str, dir: str, config: viz.config.Config)
+/// worktrees go. `program` is what bots run to reach viz.
+pub fn serve(program: str, path: str, dir: str, config: viz.config.Config)
     needs {
         sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -15,7 +15,7 @@ pub fn serve(path: str, dir: str, config: viz.config.Config)
 {
     let _ = viz.store.interrupt_turns(now())?
     let zone = local_zone()
-    let bots = settle_bots(dir, config, zone)?
+    let bots = settle_bots(program, dir, config, zone)?
     // A task can't be handed its bot's number, so each takes the next one from here.
     let numbers = std.sync.Channel.unbounded<u64>()
     defer std.sync.Channel.release(move numbers)

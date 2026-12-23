@@ -74,7 +74,8 @@ pub fn main() -> u8 {
                 .Serve => {
                     // Tasks may not read the live environment, so they share a copy.
                     let environment = std.sys.Env.snapshot()
-                    provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(dir, socket)? }
+                    let program = own_path()
+                    provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
                 }
                 .Threads => viz.command.threads(socket)?
                 .New { harness, branch, title } => viz.command.create(socket, std.path.resolve(".")?, branch, harness, title)?
@@ -104,6 +105,14 @@ pub fn main() -> u8 {
     }
 }
 
+/// Where this program is, for bots to run it by.
+fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return "viz" }
+    let name = bytes.into_str_lossy()
+    let found = std.sys.which(name, .BinaryOnly) ?? name
+    (try std.path.resolve(found)).ok() ?? found
+}
+
 /// The thread whose harness ran this program.
 priv fn own_thread() -> Option<i64> needs { std.sys.Env } {
     let .Some(id) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
@@ -113,7 +122,7 @@ priv fn own_thread() -> Option<i64> needs { std.sys.Env } {
 @derive(Copy, Show)
 priv struct AlreadyServing {}
 
-priv fn serve(dir: str, socket: str)
+priv fn serve(program: str, dir: str, socket: str)
     needs {
         std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
         std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -131,7 +140,7 @@ priv fn serve(dir: str, socket: str)
     let config = viz.config.load(path, std.sys.home_dir() ?? "/")?
     provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
         viz.store.migrate()?
-        viz.daemon.serve(socket, dir, config)?
+        viz.daemon.serve(program, socket, dir, config)?
     }
 }
 

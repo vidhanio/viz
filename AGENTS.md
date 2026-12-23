@@ -97,9 +97,18 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 
 **SQLite**
 - A correlated subquery needs an alias on its own table, or it fails with `Error.Usage`. `check` can't see this; test every query.
+- FTS5 `MATCH` takes only quoted words, `AND` and a trailing `*`; quote what people type. FTS tables can't be `UPDATE`d:
+  delete and insert.
 - `bm25()` and `rank` don't work. Order search results by time.
 - `sql.migrate` doesn't understand `CREATE TRIGGER` bodies (read in its README).
 
 **Toolchain**
 - The compiler hashes its own executable, so patching it breaks the standard library. `nix/blood-bin.nix` runs the release
   untouched and sets `BLOOD_CC`; without that, another `clang` on `PATH` breaks linking.
+
+### Tests
+
+- A test that takes `(seed: u64)` is a seeded test, the only kind `blood test --seeds N` runs; it runs once per seed.
+- Under `--asan`, any test with real `PoolTasks` reports one 73,728-byte leak per worker. That is Blood's pool, which
+  `tools/gate --deep` suppresses by name; it needs `llvm-symbolizer`.
+- Try real agents outside `/tmp`: DeepSeek's sandbox hides it, and with it viz's socket and program.

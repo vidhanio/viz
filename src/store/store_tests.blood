@@ -204,12 +204,12 @@ test "a turn appears once with a one-line snippet around its match" {
     }
 }
 
-test "no query text makes search fail" {
+test "no query text makes search fail" (seed: u64) {
     provide { sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "ordinary words", .None, 2)?
         save_entry(turn, 0, .Text { text: "more words \" - * OR café 東京" })?
-        verify.property(name: "search_tolerates_any_query", seed: 0x5ea7c4u64, trials: 120u64) { mut t =>
+        verify.property(name: "search_tolerates_any_query", seed: seed, trials: 40) { mut t =>
             let ascii = t.ascii(48u64)
             let unicode = t.utf8(32u64)
             let plain: Result<Vec<Hit>, sql.Error> = try search(ascii, 10u64)

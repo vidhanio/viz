@@ -33,6 +33,10 @@ step e2e tools/e2e &
 step format treefmt --ci &
 together
 if [ "${1:-}" = --deep ]; then
+  # Blood's own thread pool never frees one fixed block per worker.
+  echo 'leak:std.rt.pool_init_slot' >"$logs/known-leaks"
+  export ASAN_SYMBOLIZER_PATH; ASAN_SYMBOLIZER_PATH=$(command -v llvm-symbolizer)
+  export LSAN_OPTIONS=suppressions=$logs/known-leaks
   step asan blood test --asan &
   step tsan blood test --tsan &
   together

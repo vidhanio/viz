@@ -86,7 +86,7 @@ check "watching prints every change"             has '"changed":"entry"' cat "$d
 once  "watching misses nothing"                  0 grep -c '"behind"' "$dir/watched"
 
 k=$("$viz" threads | awk -F'\t' '$4 == "keeper" {print $1}')
-check "a bot has a thread and a home"            has "viz remind" cat "$dir/bots/keeper/AGENTS.md"
+check "a bot has a thread and a home"            has "$viz remind" cat "$dir/bots/keeper/AGENTS.md"
 check "its schedule is planned"                  has "	$k	.* 03:00.*	tidy	tidy up$" "$viz" timers
 "$viz" remind --thread "$k" 1h "not yet"; VIZ_THREAD=$k "$viz" remind 1s "stretch"
 check "a reminder is planned"                    has "	-	stretch$" "$viz" timers
