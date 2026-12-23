@@ -7,7 +7,7 @@ test "a turn reads as the prompt, what was done, and how it ended" {
     let text = turn_text(viz.protocol.PastTurn {
         turn, entries: [
             .Text { text: "On it." },
-            .Tool { id: acp.ToolCallId.new("1"), title: "Read a.txt", status: acp.ToolStatus.Completed },
+            .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read a.txt" }, status: acp.ToolStatus.Completed },
         ],
     })
     assert text == "> fix it\n> please\n\n*turn 1*\n\nOn it.\n\n- Read a.txt (completed)\n\n**Failed:** it crashed\n"
@@ -17,8 +17,8 @@ test "a glance at a turn says how it is doing and its last words" {
     let turn = viz.store.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 1000 }, ending: .None }
     let past = viz.protocol.PastTurn {
         turn, entries: [
-            .Text { text: "Looking.\n" }, .Tool { id: acp.ToolCallId.new("1"), title: "File ../../../../a.txt", status: .Completed },
-            .Tool { id: acp.ToolCallId.new("2"), title: "cat <<E\n  one\nE", status: .InProgress },
+            .Text { text: "Looking.\n" }, .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "File ../../../../a.txt" }, status: .Completed },
+            .Tool { id: acp.ToolCallId.new("2"), act: .Other { title: "cat <<E\n  one\nE" }, status: .InProgress },
         ],
     }
     let now = viz.types.Moment { ms: 76_000 }

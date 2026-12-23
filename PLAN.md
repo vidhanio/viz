@@ -22,6 +22,7 @@ Conversations outlive processes and stay readable when execution fails. Everythi
 | Custom framed RPC | HTTP over a Unix socket, updates as server-sent events | Blood's `http` already does it, and `curl` can drive it. |
 | Actor per thread | A **run** per active turn | A thread is data. Only a run needs a process, a scope and memory. |
 | Harness catalog, startup probes | Delete | Ask the harness when it is selected; validate against the live session. |
+| Tool calls | One `Act` per call: run, read, write, edit, search, find, list, fetch, look up | Owner, 2026-12-23. Harnesses name the same few tools differently. `src/tool` is the only place that may know which harness does what; running them stays plain ACP. |
 | Send while busy | It waits for the running tool, then steers; `--now` and Ctrl+Enter don't wait | Owner, 2026-12-23, after T3 Code. ACP can't add to a running turn, so viz stops it between tools and resumes the session, the same for every harness. |
 | Forced full access | viz grants every permission request | Owner, 2026-12-23. Questions with several ways to say yes, and forms, still reach a person. |
 | Worktrees | Keep, creation only | Git owns them. |
@@ -156,7 +157,7 @@ on 30,000 files (measured 2026-12-23), and Blood's server runs one handler at a 
 2026-12-22: port to Blood, all of it. No federation. viz runs its own timers, without systemd. Connectors stay inside viz,
 one namespace per service, configured per bot; Discord is required.
 
-2026-12-23: permissions are always granted. What is said to a busy thread waits for the running tool as one message, which can be edited, hurried or taken back; no harness is a special case. The CLI does everything, without MCP. Parents
+2026-12-23: permissions are always granted. What is said to a busy thread waits for the running tool as one message, which can be edited, hurried or taken back. Harnesses run on plain ACP, without special cases; only recognising tool calls may know them apart. The CLI does everything, without MCP. Parents
 run `viz wait`; children never notify them. A finished tool call is one row, with its diff under it; they are never counted together. Herdr is told by the TUI, not the daemon. No
 desktop notifications. Snapshots learn from T3 Code, opencode, Cline and Zed. Threads and bots move between harnesses. Colours are Base16 throughout. GitHub waits; Git doesn't.
 

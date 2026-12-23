@@ -92,13 +92,25 @@ priv const UNDONE: str = "ALTER TABLE turns ADD COLUMN undone INTEGER;"
 /// An undone turn is given up once a new turn takes its place.
 priv const GIVEN_UP: str = "ALTER TABLE turns ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0;"
 
+/// Tools were kept as whatever title their harness gave them.
+priv const ACTS: str = r#"
+UPDATE entries
+    SET body = json_set(json_remove(body, '$.title'), '$.act', json_object('kind', 'other', 'title', json_extract(body, '$.title')))
+    WHERE json_extract(body, '$.kind') = 'tool';
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([
+    let _ = sql.migrate(migrations())?
+}
+
+fn migrations() -> Vec<sql.Migration> {
+    [
         sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },
         sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
         sql.Migration { version: 3, name: "seats", up: SEATS.clone() },
         sql.Migration { version: 4, name: "undone", up: UNDONE.clone() },
         sql.Migration { version: 5, name: "given_up", up: GIVEN_UP.clone() },
-    ])?
+        sql.Migration { version: 6, name: "acts", up: ACTS.clone() },
+    ]
 }

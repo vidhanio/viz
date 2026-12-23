@@ -8,7 +8,7 @@ pub enum Entry {
     Text { text: str }
     Thought { text: str }
     /// `changes` are to files, seen by comparing them before and after, so a script's edits count as much as an editor's.
-    Tool { id: acp.ToolCallId, title: str, status: acp.ToolStatus, @std.Json(omit_empty) changes: Vec<viz.change.Change> = [] }
+    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, @std.Json(omit_empty) changes: Vec<viz.change.Change> = [] }
     /// Files that changed during the turn, but not while any one tool ran.
     Changed { change: viz.change.Change }
     Plan { steps: Vec<acp.PlanStep> }
@@ -18,9 +18,9 @@ pub enum Entry {
     Told { bot: viz.types.BotName, text: str }
 }
 
-/// A tool's title on one line. Harnesses put whole scripts in it, and paths that climb out of the directory step by step.
-pub fn short_title(title: str) -> str {
-    let line = std.text.join(std.text.split_whitespace(title), " ")
+/// What a tool does, on one line. Commands can be whole scripts, and paths can climb out of the directory step by step.
+pub fn short_title(act: viz.tool.Act) -> str {
+    let line = std.text.join(std.text.split_whitespace(act.title()), " ")
     let out = ""
     let from = 0u64
     while from < line.len() {
@@ -41,7 +41,7 @@ priv const TITLE: u64 = 160
 pub fn Entry.words(entry: Entry) -> str {
     match entry {
         .Text { text } | .Thought { text } => text.clone()
-        .Tool { title, .. } => title.clone()
+        .Tool { act, .. } => act.title()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
         .Discord { .. } | .Usage { .. } | .Changed { .. } => ""
@@ -49,9 +49,10 @@ pub fn Entry.words(entry: Entry) -> str {
 }
 
 /// The entries of a running turn. An entry's index is its place in the turn and never changes.
-pub struct Transcript { entries: Vec<Entry> }
+pub struct Transcript { root: str, entries: Vec<Entry> }
 
-pub fn Transcript.new() -> Transcript { Transcript { entries: [] } }
+/// `root` is where the agent works.
+pub fn Transcript.new(root: str) -> Transcript { Transcript { root: root.clone(), entries: [] } }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
@@ -76,10 +77,10 @@ pub fn Transcript.settle(mut t: Transcript, id: viz.types.CallId, how: viz.conne
 pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, change: viz.change.Change) -> u64 {
     if tool is .Some(id) {
         for i in 0..t.entries.len() {
-            if t.entries[i] is .Tool { id: known, title, status, changes } && known == id {
+            if t.entries[i] is .Tool { id: known, act, status, changes } && known == id {
                 let all = changes.clone()
                 all.push(change.clone())
-                t.entries[i] = .Tool { id: id.clone(), title: title.clone(), status: status.clone(), changes: all }
+                t.entries[i] = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: all }
                 return i
             }
         }
@@ -92,9 +93,7 @@ pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
     match event {
         .Text(more) => .Some(t.say(.Text { text: more.clone() }))
         .Thought(more) => .Some(t.say(.Thought { text: more.clone() }))
-        .Tool(call) => {
-            .Some(t.update_tool(call.id, call.title, call.status))
-        }
+        .Tool(call) => .Some(t.update_tool(call.id, viz.tool.act_of(call, t.root), viz.tool.status_of(call)))
         .Plan(steps) => .Some(t.replace_plan(steps.clone()))
         .Usage(context) => {
             for i in 0..t.entries.len() {
@@ -145,11 +144,11 @@ pub fn Entry.grow(mut e: Entry, from: u64, more: str) -> bool {
     from <= known
 }
 
-priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, title: str, status: acp.ToolStatus) -> u64 {
+priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus) -> u64 {
     for i in 0..t.entries.len() {
         let changed: Option<Entry> = match t.entries[i] {
             .Tool { id: known, changes, .. } if known == id =>
-                .Some(.Tool { id: id.clone(), title: title.clone(), status: status.clone(), changes: changes.clone() })
+                .Some(.Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: changes.clone() })
             _ => .None
         }
         if changed is .Some(entry) {
@@ -157,7 +156,7 @@ priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, title: str
             return i
         }
     }
-    t.push(.Tool { id: id.clone(), title: title.clone(), status: status.clone() })
+    t.push(.Tool { id: id.clone(), act: act.clone(), status: status.clone() })
 }
 
 /// A harness resends its whole plan each time, so a turn keeps one.

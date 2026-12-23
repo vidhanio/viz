@@ -7,7 +7,8 @@ priv const PATCH_ROWS: u64 = 40
 /// Numbers up to 9999, a sign and the space around them.
 priv const GUTTER: u64 = 9
 
-fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool) {
+/// Draws what happened to files. The file `named` has had its name and counts drawn already.
+fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool, named: Option<str> = .None) {
     let shown = if change.patch.is_empty() { Vec.new<str>() } else { viz.change.worth_showing(change.files) }
     let limit = if details { std.u64.MAX } else { PATCH_ROWS }
     let bytes: [u8] = change.patch
@@ -17,7 +18,7 @@ fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool) {
         match row {
             // Git lists files in one order everywhere, so the patch follows the list.
             .Meta { text, .. } if std.text.from_utf8_lossy(text.slice(bytes)).starts_with("diff --git ") => {
-                if file < shown.len() { t.file(change.files, shown[file]) }
+                if file < shown.len() && named != .Some(shown[file].clone()) { t.file(change.files, shown[file]) }
                 file += 1
                 hunks = 0
             }
@@ -32,7 +33,7 @@ fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool) {
         }
     }
     if drawn > limit { t.write("   … ${drawn - limit} more lines  ·  /details", .Kept) }
-    for one in change.files { if !shown.contains(one.path) { t.file(change.files, one.path) } }
+    for one in change.files { if !shown.contains(one.path) && named != .Some(one.path.clone()) { t.file(change.files, one.path) } }
 }
 
 priv fn Timeline.file(mut t: Timeline, files: [viz.change.File], path: str) {

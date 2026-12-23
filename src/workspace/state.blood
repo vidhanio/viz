@@ -321,7 +321,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
     // Harnesses clean up old sessions.
     let whole = if seat.session is .None { "" } else { catch_up(id, missed_turns(id, .None, turn)?) }
     w.live.push(Live {
-        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: Lane {}, transcript: viz.transcript.Transcript.new(),
+        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: Lane {}, transcript: viz.transcript.Transcript.new(thread.cwd),
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }

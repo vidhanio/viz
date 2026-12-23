@@ -80,10 +80,10 @@ test "saving an entry twice keeps the second and its place" {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 1, .Text { text: "after" })?
-        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Pending })?
-        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed })?
+        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read" }, status: .Pending })?
+        save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read" }, status: .Completed })?
         assert entries(turn)? == [
-            .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed }, .Text { text: "after" },
+            .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read" }, status: .Completed }, .Text { text: "after" },
         ]
     }
 }
@@ -272,5 +272,20 @@ test "a restart keeps every queued prompt, in order and searchable, without repl
         for turn in past { assert turn.ending == .Some(Ending { how: .Interrupted, at: at(4) }) }
         assert past[1].source == source && past[2].source == source
         assert search("three", 10)?[0].turn == past[2].id
+    }
+}
+
+test "tools stored by their harness's title are still there after an upgrade" {
+    provide { sql.sqlite.Memory } {
+        let before = [step.clone() for step in migrations() if step.version < 6]
+        let _ = sql.migrate(before)?
+        let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
+        let old = r#"{"kind":"tool","id":"1","title":"say \"hi\"","status":"completed"}"#
+        let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, $old)".exec()?
+        save_entry(turn, 1, .Text { text: "a title" })?
+        migrate()?
+        assert entries(turn)? == [
+            .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }, .Text { text: "a title" },
+        ]
     }
 }

@@ -4,7 +4,7 @@ priv const PATCH: str = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.
 
 priv fn by_jq(patch: str) -> viz.transcript.Entry {
     let files: Vec<viz.change.File> = [viz.change.File { path: "a.txt", added: 1, removed: 2 }, viz.change.File { path: "logo.png", binary: true }]
-    .Tool { id: acp.ToolCallId.new("1"), title: "jq", status: .Completed, changes: [viz.change.Change { files, patch: patch.clone() }] }
+    .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "jq" }, status: .Completed, changes: [viz.change.Change { files, patch: patch.clone() }] }
 }
 
 priv fn lines_of(entry: viz.transcript.Entry, details: bool) -> Vec<str> {

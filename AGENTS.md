@@ -99,6 +99,7 @@ fails, and check each time that trying again works and loses nothing.
 |---|---|
 | Reading a patch | `diff.patch_rows`; `viz.git.Trail` tells what a turn changed |
 | Anything from Git | The `viz.git.Git` service, named by what viz wants and not by Git's commands |
+| What a tool call does, whichever harness made it | `viz.tool.act_of`. It is the only code that may know one harness from another: add names and input keys to its tables, and what the harness really sent to `act_tests.blood` |
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |

@@ -58,13 +58,18 @@ pub fn worth_showing(files: [File]) -> Vec<str> {
 
 /// `3 files  +20 −4`, or the file's name when there is only one.
 pub fn describe(files: [File]) -> str {
+    let what = if files.len() == 1 { files[0].path.clone() } else { "${files.len()} files" }
+    "$what${count_lines(files)}"
+}
+
+/// `  +20 −4`, or nothing if no lines were counted.
+pub fn count_lines(files: [File]) -> str {
     let (added, removed): (u64, u64) = (0, 0)
     for file in files {
         added = std.u64.saturating_add(added, file.added)
         removed = std.u64.saturating_add(removed, file.removed)
     }
-    let what = if files.len() == 1 { files[0].path.clone() } else { "${files.len()} files" }
-    if added == 0 && removed == 0 { what } else { "$what  +$added −$removed" }
+    if added == 0 && removed == 0 { "" } else { "  +$added −$removed" }
 }
 
 /// Every file these changes touched, each once with its lines added up.

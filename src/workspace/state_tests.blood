@@ -148,7 +148,7 @@ test "everything said is stored once the turn ends, however it ended" {
         w.heard(turn, read_file(.Completed))?
         w.ended(turn, .Failed { error: "harness exited" }, at(3))?
         assert viz.store.entries(turn)? == [
-            .Text { text: "a" }, .Tool { id: acp.ToolCallId.new("1"), title: "Read", status: .Completed },
+            .Text { text: "a" }, .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read" }, status: .Completed },
             .Text { text: "b" },
         ]
     }

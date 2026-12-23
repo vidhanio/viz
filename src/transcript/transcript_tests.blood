@@ -1,7 +1,7 @@
 namespace viz.transcript
 
 priv fn fold(events: [acp.Event]) -> (Vec<u64>, Vec<Entry>) {
-    let t = Transcript.new()
+    let t = Transcript.new("/work")
     let touched: Vec<u64> = []
     for event in events {
         if t.apply(event) is .Some(i) { touched.push(i) }
@@ -36,7 +36,7 @@ test "a tool event replaces the entry it started" {
         tool(acp.ToolCallId.new("1"), "Read a file", .Completed),
     ])
     assert touched == [0, 1, 0]
-    assert entries[0] == .Tool { id: acp.ToolCallId.new("1"), title: "Read a file", status: .Completed }
+    assert entries[0] == .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read a file" }, status: .Completed }
 }
 
 test "a turn keeps only the latest plan" {
@@ -52,16 +52,16 @@ test "questions and endings leave no entry" {
 }
 
 test "an entry survives being stored as JSON" {
-    let entry = Entry.Tool { id: acp.ToolCallId.new("1"), title: "say \"hi\"", status: .Completed }
+    let entry = Entry.Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }
     let encoded = std.json.encode(entry)
     assert encoded.contains("\"id\":\"1\"") && encoded.contains("\"status\":\"completed\"")
     assert std.json.decode<Entry>(encoded)? == entry
 }
 
 test "a tool's title fits on a line, without the climb out of its directory" {
-    assert short_title("File ../../../../../a/b.txt") == "File …/a/b.txt"
-    assert short_title("File ../a.txt") == "File ../a.txt"
-    assert short_title("cat <<E\n  x\nE") == "cat <<E x E"
-    let long = short_title(std.text.repeat("é", 200))
+    assert short_title(.Other { title: "File ../../../../../a/b.txt" }) == "File …/a/b.txt"
+    assert short_title(.Other { title: "File ../a.txt" }) == "File ../a.txt"
+    assert short_title(.Other { title: "cat <<E\n  x\nE" }) == "cat <<E x E"
+    let long = short_title(.Other { title: std.text.repeat("é", 200) })
     assert std.text.char_count(long) <= 161 && long.ends_with("…")
 }

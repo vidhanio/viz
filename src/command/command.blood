@@ -100,7 +100,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     let words = ""
     for entry in past.entries {
         match entry {
-            .Tool { title, status, .. } => { calls += 1; doing = if status is .Completed | .Failed { "" } else { viz.transcript.short_title(title) } }
+            .Tool { act, status, .. } => { calls += 1; doing = if status is .Completed | .Failed { "" } else { viz.transcript.short_title(act) } }
             .Text { text } => { words = std.text.trim(text); doing = "" }
             _ => {}
         }
@@ -175,10 +175,12 @@ fn turn_text(past: viz.protocol.PastTurn) -> str {
                 if shown.is_empty() { continue }
                 std.text.join(shown, "\n")
             }
-            .Tool { title, status, changes, .. } => {
+            .Tool { act, status, changes, .. } => {
                 let files = viz.change.files_of(changes)
-                let title = viz.transcript.short_title(title)
-                if files.is_empty() { "- $title (${status.as_str()})" } else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
+                let title = viz.transcript.short_title(act)
+                if act.only_changed(files) is .Some { "- $title${viz.change.count_lines(files)} (${status.as_str()})" }
+                else if files.is_empty() { "- $title (${status.as_str()})" }
+                else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
             }
             .Changed { change } => "- ${viz.change.describe(change.files)}"
             .Plan { steps } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
