@@ -140,11 +140,16 @@ fn Screen.submit(mut s: Screen, interrupt: bool) -> Effect {
             let q = s.model.questions[0]
             return .Ask(.Answer { thread, question: q.id, answer: .Some(s.editor.text()) })
         }
-        return .Ask(.Send { thread, prompt: s.editor.text(), interrupt })
+        // ACP can't add to a running turn, so steering stops it and carries on in the same session.
+        return .Ask(.Send { thread, prompt: s.editor.text(), interrupt: interrupt || s.busy() })
     }
     if s.preferred is .None { return s.menu(.Harnesses) }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
     .Ask(.Create { dir: s.dir.clone(), title, branch: .None, harness: s.preferred.clone(), parent: .None })
+}
+
+fn Screen.busy(s: Screen) -> bool {
+    if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
 }
 
 fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
@@ -195,7 +200,11 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Effect {
         }
         if code == terminal.KEY_TAB { return if s.model.neighbor((mods & terminal.MOD_SHIFT) != 0) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
+    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && mods == 0 {
+        if !s.move_row(code == terminal.KEY_UP) && s.mode == .Write { s.recall(code == terminal.KEY_UP) }
+        return .Draw
+    }
     let action = s.editor.handle_key(tui.KeyEvent { code, mods, kind })
-    if action == .Changed { s.cursor = 0 }
+    if action == .Changed { s.cursor = 0; s.recalled = .None }
     .Draw
 }

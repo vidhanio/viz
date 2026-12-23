@@ -82,7 +82,11 @@ priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
 
 priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     let items = s.items()
-    let lines = std.num.min(std.num.max(1u64, s.editor.line_count()), std.num.min(5u64, height - 4))
+    // One cell stays free for a caret at the end of a full row.
+    s.wrap_width = width - 5
+    s.width_method = v.width_method
+    let wrapped = wrap(s.editor.text(), s.editor.caret(), s.wrap_width, s.width_method)
+    let lines = std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4))
     let margin = if height >= 20 { 1u64 } else { 0u64 }
     let space = height - lines - 4 - margin * 2
     let n = std.num.min(7u64, std.num.min(items.len(), space))
@@ -136,10 +140,9 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     }
     let agent = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
-    let busy = if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
-    s.editor.sync_scroll((width - 4).to_u16(), lines.to_u16())
+    let busy = s.busy()
     v.col(width: .Fill, height: cells(lines + 3 + margin), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
-        tui.text_input(mut v, "prompt", mut s.editor, hint, height: cells(lines), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM))
+        composer(mut s, mut v, wrapped, lines, hint)
         blank(mut v)
         v.row(width: .Fill, height: cells(1)) { v =>
             label(mut v, agent, ACCENT, true)

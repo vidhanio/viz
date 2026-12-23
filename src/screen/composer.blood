@@ -1,0 +1,97 @@
+/// The prompt box. `tui.TextInputState` owns the text and the caret but only scrolls sideways, so rows are wrapped here.
+namespace viz.screen
+
+/// One visible row: the bytes it shows, and where the row after it starts.
+@derive(Copy, Eq, Show)
+struct Row { start: u64, end: u64, next: u64 }
+
+struct Wrapped {
+    rows: Vec<Row>
+    /// The caret's row and column.
+    row: u64
+    col: u64
+}
+
+/// Breaks `text` between words into rows of at most `width` cells, and finds the caret in them.
+fn wrap(text: str, caret: u64, width: u64, method: ui.tokens.WidthMethod = .Unicode) -> Wrapped {
+    let rows: Vec<Row> = []
+    let from = 0u64
+    for line in std.text.split(text, "\n") {
+        let limit = from + line.len()
+        let pos = from
+        while pos < limit {
+            let part = ui.tokens.wrap_break_with(text, pos, limit, std.num.max(width, 1u64), method)
+            rows.push(Row { start: pos, end: part.end, next: part.next })
+            pos = part.next
+        }
+        if line.is_empty() { rows.push(Row { start: from, end: from, next: from }) }
+        // The newline belongs to the row it ends.
+        let last = rows.len() - 1
+        rows[last] = Row { next: limit + 1, ..rows[last] }
+        from = limit + 1
+    }
+    let row = rows.len() - 1
+    for i in 0..rows.len() { if caret < rows[i].next { row = i; break } }
+    let at = std.num.min(caret, rows[row].end)
+    Wrapped { rows, row, col: ui.tokens.str_width_with(text[rows[row].start..at], method) }
+}
+
+/// The byte offset nearest to `col` on a row.
+priv fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u64 {
+    let pos = row.start
+    while pos < row.end {
+        let next = std.text.cluster_bounded(text, pos, row.end).end
+        if next <= pos || ui.tokens.str_width_with(text[row.start..next], method) > col { break }
+        pos = next
+    }
+    pos
+}
+
+/// Moves the caret one visible row. False when there is no row that way.
+fn Screen.move_row(mut s: Screen, up: bool) -> bool {
+    let text = s.editor.text()
+    let wrapped = wrap(text, s.editor.caret(), s.wrap_width, s.width_method)
+    if up && wrapped.row == 0 || !up && wrapped.row + 1 >= wrapped.rows.len() { return false }
+    let row = wrapped.rows[if up { wrapped.row - 1 } else { wrapped.row + 1 }]
+    let target = offset_at(text, row, wrapped.col, s.width_method)
+    // The editor lends no way to place its caret, so walk it there.
+    let code = if up { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
+    loop {
+        let at = s.editor.caret()
+        if up && at <= target || !up && at >= target { break }
+        let _ = s.editor.handle_key(tui.KeyEvent { code, mods: 0, kind: terminal.KEY_PRESS })
+        if s.editor.caret() == at { break }
+    }
+    true
+}
+
+/// Replaces the draft with an older or newer prompt of this thread. The draft comes back after the newest.
+fn Screen.recall(mut s: Screen, older: bool) {
+    let prompts = [past.turn.prompt.clone() for past in s.model.turns if past.turn.source is .None]
+    let at = s.recalled ?? prompts.len()
+    if older && at == 0 || !older && at >= prompts.len() { return }
+    if s.recalled is .None { s.unsent = s.editor.text() }
+    let next = if older { at - 1 } else { at + 1 }
+    if next == prompts.len() {
+        s.recalled = .None
+        s.editor.set_text(std.mem.take(mut s.unsent))
+    } else {
+        s.recalled = .Some(next)
+        s.editor.set_text(prompts[next].clone())
+    }
+}
+
+/// Draws the prompt over `height` rows of at most `width` cells, keeping the caret in view.
+fn composer(mut s: Screen, mut v: tui.View<Msg>, wrapped: Wrapped, height: u64, hint: str) {
+    let empty = s.editor.is_empty()
+    let highest = std.u64.saturating_sub(wrapped.rows.len(), height)
+    let lowest = std.u64.saturating_sub(wrapped.row + 1, height)
+    s.composer_top = std.num.min(std.num.min(std.num.max(s.composer_top, lowest), wrapped.row), highest)
+    let text = s.editor.text()
+    let shown = std.text.join([text[r.start..r.end].clone() for r in wrapped.rows], "\n")
+    v.input_box("prompt", if empty { hint } else { shown }, tui.InputOptions {
+        height: cells(height), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM),
+        cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: s.composer_top.to_u32(),
+        multiline: true, is_placeholder: empty,
+    })
+}

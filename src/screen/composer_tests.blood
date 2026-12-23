@@ -1,0 +1,94 @@
+namespace viz.screen
+
+priv fn shown(text: str, width: u64) -> Vec<str> {
+    [text[r.start..r.end].clone() for r in wrap(text, 0, width).rows]
+}
+
+priv fn tap(mut s: Screen, code: u32) {
+    let _ = s.key(.Key { code, mods: 0, kind: terminal.KEY_PRESS }, [])
+}
+
+test "screen composer wraps between words and keeps blank lines" {
+    assert shown("one two three", 7) == ["one two", "three"]
+    assert shown("abcdefgh", 3) == ["abc", "def", "gh"]
+    assert shown("a\n\nb\n", 9) == ["a", "", "b", ""]
+    assert shown("", 9) == [""]
+}
+
+test "screen composer finds the caret at every edge" {
+    let text = "one two three"
+    let end = wrap(text, text.len(), 7)
+    assert end.row == 1 && end.col == 5
+    let start = wrap(text, 8, 7)
+    assert start.row == 1 && start.col == 0
+    let broken = wrap("abcdef", 3, 3)
+    assert broken.row == 1 && broken.col == 0
+    let blank = wrap("a\n", 2, 7)
+    assert blank.row == 1 && blank.col == 0
+    let wide = wrap("世界", 3, 9)
+    assert wide.row == 0 && wide.col == 2
+}
+
+test "screen composer covers every byte once and never exceeds its width" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let text = ""
+        for _ in 0..t.uint_span(0, 40) { text.push(["a", "bc", " ", "\n", "世", "é"][t.pick(6)]) }
+        let width = t.uint_span(2, 12)
+        let at = 0u64
+        let ok = true
+        for r in wrap(text, 0, width).rows {
+            if r.start != at || r.end < r.start || r.next < r.end { ok = false }
+            if ui.tokens.str_width_with(text[r.start..r.end], .Unicode) > width { ok = false }
+            at = r.next
+        }
+        ok && at == text.len() + 1
+    }
+}
+
+test "screen composer arrows follow visible rows, then recall prompts and restore the draft" {
+    let s = Screen { dir: "/sample", wrap_width: 7 }
+    s.editor.set_text("one two three")
+    tap(mut s, terminal.KEY_UP)
+    assert s.editor.caret() == 5
+    tap(mut s, terminal.KEY_DOWN)
+    assert s.editor.caret() == 13
+    for prompt in ["first", "second"] {
+        s.model.turns.push(viz.protocol.PastTurn { entries: [], turn: viz.store.Turn {
+            id: viz.types.TurnId.new(1), status: .Completed, prompt: prompt.clone(), source: .None, error: .None,
+            started_at: viz.types.Moment { ms: 0 }, ended_at: .None,
+        } })
+    }
+    tap(mut s, terminal.KEY_UP)
+    tap(mut s, terminal.KEY_UP)
+    assert s.editor.text() == "second"
+    tap(mut s, terminal.KEY_UP)
+    tap(mut s, terminal.KEY_UP)
+    assert s.editor.text() == "first"
+    tap(mut s, terminal.KEY_DOWN)
+    tap(mut s, terminal.KEY_DOWN)
+    assert s.editor.text() == "one two three"
+}
+
+test "screen composer grows with a long line and shows both ends of it" {
+    let s = Screen { dir: "/sample" }
+    s.editor.set_text("start of a prompt that is much too long for one row of a small terminal, the end")
+    let app = tui.TestApp.new<Msg>(50, 24)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("start of a prompt") && app.contains("the end")
+}
+
+test "screen enter steers a running turn and starts one otherwise" {
+    let s = Screen { dir: "/sample" }
+    let id = viz.types.ThreadId.new(3)
+    s.model.threads.push(viz.store.Thread {
+        id, title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("script"), session: .None, parent: .None,
+        bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
+    })
+    let _ = s.pick(id)
+    for running in [true, false] {
+        s.model.threads[0].status = .Some(if running { .Running } else { .Completed })
+        s.editor.set_text("look left")
+        let effect = s.key(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, [])
+        assert effect is .Ask(.Send { interrupt, prompt, .. }) && interrupt == running && prompt == "look left"
+    }
+}

@@ -50,7 +50,9 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Switch agent | Ctrl+T, type a name, then Enter |
 | Next, previous, close tab | Tab, Shift+Tab, Ctrl+W |
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
-| Send, insert a newline | Enter, Alt+Enter |
+| Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
+| Steer a working agent | Enter |
+| Move by visible row, recall earlier prompts | ↑ ↓ |
 | Stop, interrupt with a new prompt | Ctrl+X, `/interrupt prompt` |
 | Answer a question | Send the choice ID or JSON, or use `/decline` |
 | Rename, search saved conversations | `/rename title`, `/search words` |
@@ -58,7 +60,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Toggle agents, session, thinking and links | Ctrl+B, Ctrl+R, `/details` |
 | Quit | Ctrl+Q or `/quit` |
 
-An already busy agent refuses a normal send and keeps your draft. Use `//` to start a message
+Enter while an agent works stops its current step and continues the same session with your message. Use `//` to start a message
 with a literal slash. The session pane shows context and cost when the agent reports them.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
 
