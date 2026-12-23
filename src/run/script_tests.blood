@@ -1,0 +1,102 @@
+namespace viz.run
+
+/// `acp.Script` in memory, with a wire as unkind as a real one: it is late, and cuts lines anywhere.
+priv struct Pretend {
+    script: acp.Script
+    unread: std.bytes.Bytes
+    arriving: std.bytes.Bytes
+    gone: bool
+    rng: std.rand.Rng
+}
+
+priv layer Scripted(pretend: std.sync.Shared<std.sync.Mutex<Pretend>>): Agent needs { std.sys.Clock } {
+    fn send(bytes: std.bytes.Bytes) { pretend.with_mutex { mut p => p.take(bytes) } }
+    fn hear() -> Option<std.bytes.Bytes> {
+        std.sys.Clock.sleep(std.time.millis(20))
+        pretend.with_mutex { mut p => p.next_piece() }
+    }
+}
+
+priv fn Pretend.take(mut p: Pretend, bytes: std.bytes.Bytes) {
+    p.unread.push_bytes(bytes.view_of())
+    let at: u64 = 0
+    while !p.gone && line_end(p.unread, at) is .Some(end) {
+        match p.script.receive(p.unread.view_range(at, end)) {
+            .Exit => p.gone = true
+            .Run { .. } | .Nothing => {}
+        }
+        at = end + 1
+    }
+    p.unread.consume(at)
+    p.arriving.push_bytes(p.script.take_output().view_of())
+}
+
+priv fn Pretend.next_piece(mut p: Pretend) -> Option<std.bytes.Bytes> {
+    let piece = std.bytes.Bytes.new()
+    if p.arriving.len() == 0 { return if p.gone { .None } else { .Some(piece) } }
+    let size = p.rng.below(p.arriving.len() + 1)
+    piece.push_bytes(p.arriving.view_range(0, size))
+    p.arriving.consume(size)
+    .Some(piece)
+}
+
+/// Cancels once, `cancel_at` after the turn began.
+priv layer Fickle(heard: std.sync.Shared<std.sync.Mutex<Heard>>, cancel_at: Option<u64>): Owner needs { std.sys.Clock } {
+    fn commands() -> Vec<Command> {
+        let .Some(at) = cancel_at else { return [] }
+        if std.sys.Clock.now() < at { return [] }
+        heard.with_mutex { mut h => if std.mem.replace(mut h.cancelling, false) { [Command.Cancel] } else { [] } }
+    }
+    fn heard(event: acp.Event) {
+        if event is .Text(text) { heard.with_mutex { mut h => h.said.push(text.clone()) } }
+    }
+}
+
+priv const PATIENCE: u64 = 10_000_000_000
+
+/// How a turn went: why it stopped, or `None` if the agent died, what was said, and how long it took.
+@derive(Eq, Show)
+priv struct Went { reason: Option<acp.StopReason>, said: str, took_ns: u64 }
+
+priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>) -> Went
+    needs { std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError }
+{
+    let pretend = std.sync.Shared.new_mutex(Pretend {
+        script: acp.Script.new(), unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
+    })
+    defer std.sync.Shared.release_mutex(move pretend)
+    let heard = std.sync.Shared.new_mutex(Heard { said: [], cancelling: true })
+    defer std.sync.Shared.release_mutex(move heard)
+    let began = std.sys.Clock.now()
+    let cancel_at: Option<u64> = if cancel_after is .Some(wait) { .Some(began + wait) } else { .None }
+    let spec = harness("")
+    spec.prompt = prompt.clone()
+    let reason: Option<acp.StopReason> = provide { Scripted(pretend), Fickle(heard, cancel_at) } {
+        try { .Some(converse(spec, PATIENCE)?) } catch { Exited {} => .None, _ => ? }
+    }
+    Went { reason, said: heard.with_mutex { mut h => std.text.join(h.said, "|") }, took_ns: std.sys.Clock.now() - began }
+}
+
+test "a turn is the same however its agent's words arrive" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let went = converse_with("good morning", seed, .None)?
+        assert went.reason == .Some(.EndTurn) && went.said == "echo: good morning"
+    }
+}
+
+test "an agent that dies never leaves a turn running" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        assert converse_with("crash", seed, .None)?.reason is .None
+    }
+}
+
+test "whenever a turn is cancelled, it stops, and only a deaf agent is waited out" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let rng = std.rand.seeded(seed)
+        let wait = rng.below(3_000_000_000)
+        let patient = converse_with("wait-cancel", seed, .Some(wait))?
+        assert patient.reason == .Some(.Cancelled) && patient.took_ns < wait + PATIENCE
+        let deaf = converse_with("hang", seed, .Some(wait))?
+        assert deaf.reason == .Some(.Cancelled) && deaf.took_ns <= wait + PATIENCE + 100_000_000
+    }
+}

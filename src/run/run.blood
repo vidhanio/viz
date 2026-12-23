@@ -1,4 +1,4 @@
-/// One harness process and the turn it is running. Leaving `run` always kills the process group.
+/// One turn: a conversation with an agent, whether it is a harness process or a script in memory.
 namespace viz.run
 
 /// What the owner can do to a running turn.
@@ -29,24 +29,27 @@ pub service Owner {
     fn heard(event: acp.Event) fails { sql.Error }
 }
 
-/// How long one read waits before the loop asks for commands again. `IoChild` lends no
-/// descriptor, so output and commands cannot share one wait.
-priv const READ_SLICE_NS: u64 = 20_000_000
+/// The agent at the other end of a turn, already started. Dropping the layer ends it.
+pub service Agent {
+    fn send(bytes: std.bytes.Bytes) fails { std.sys.IoError }
+    /// What has arrived, after waiting a moment for something to. `None` once the agent has hung up.
+    fn hear() -> Option<std.bytes.Bytes> fails { std.sys.IoError }
+}
 
 /// How long a harness told to stop may take before it is killed.
 priv const PATIENCE_NS: u64 = 10_000_000_000
 
-/// Runs one turn and returns why the harness stopped.
+/// Runs one turn with a harness process and returns why it stopped. The process group never outlives the turn.
 pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
     needs { Owner, std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
 {
-    let command = std.sys.argv_command(spec.harness.command)
-    std.sys.in_dir(mut command, spec.cwd)
-    command.env = .Some(environment(spec))
-    let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
-    let child = std.sys.spawn_io(command, options)?
-    defer std.sys.IoChild.abort(move child)
+    provide { Process(spec) } { converse(spec, patience_ns)? }
+}
 
+/// Runs one turn with the agent that is there.
+pub fn converse(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
+    needs { Agent, Owner, std.sys.Clock } fails { acp.Error, sql.Error, std.sys.IoError, Exited }
+{
     let client = acp.Client.new(spec.cwd, spec.origin.clone())?
     let input = std.bytes.Bytes.new()
     let prompted = false
@@ -61,8 +64,9 @@ pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
             apply(mut client, next)?
         }
         if kill_at is .Some(at) && std.sys.Clock.now() >= at { return .Cancelled }
-        child.write_all(client.take_output())?
-        if !read_some(mut child, mut input)? { fail Exited {} }
+        Agent.send(client.take_output())?
+        let .Some(more) = Agent.hear()? else { fail Exited {} }
+        input.push_bytes(more.view_of())
         let at: u64 = 0
         while line_end(input, at) is .Some(end) {
             let event = client.receive(input.view_range(at, end))?
@@ -78,29 +82,11 @@ pub fn run(spec: Spec, patience_ns: u64 = PATIENCE_NS) -> acp.StopReason
     }
 }
 
-/// The daemon's own environment with the harness's settings over it. `VIZ_THREAD` lets an agent name its own thread.
-priv fn environment(spec: Spec) -> Vec<str> needs { std.sys.Env } {
-    let all: Vec<str> = ["VIZ_THREAD=${spec.thread}"]
-    for (name, value) in std.sys.Env.vars() {
-        if name != "VIZ_THREAD" && !spec.harness.env.contains_str(name) { all.push("$name=$value") }
-    }
-    for (name, value) in spec.harness.env.entries() { all.push("$name=${value.expose()}") }
-    all
-}
-
 priv fn apply(mut client: acp.Client, command: Command) fails { acp.Error } {
     match command {
         .Cancel => client.cancel()?
         .Choose { id, choice } => client.choose(id, choice)
         .Submit { id, content } => client.submit(id, content)
-    }
-}
-
-/// Appends whatever arrives within one slice. False once the harness has closed its output.
-priv fn read_some(mut child: std.sys.IoChild, mut input: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
-    try { child.read_stdout_within(mut input, READ_SLICE_NS)? > 0 } catch {
-        std.sys.IoError { kind, .. } if kind is .TimedOut => true
-        _ => ?
     }
 }
 
