@@ -4,7 +4,7 @@ namespace viz.screen
 enum Effect { Quit, None, Draw, Ask(viz.protocol.Request) }
 
 @derive(Copy, Eq, Show)
-enum Mode { Write, Commands, Threads, Harnesses, Results }
+enum Mode { Write, Commands, Threads, Harnesses, Results, Argument(Command) }
 
 struct Screen {
     dir: str
@@ -18,7 +18,9 @@ struct Screen {
     saved: str = ""
     cursor: u64 = 0
     left: bool = true
-    right: bool = true
+    show_info: Option<bool> = .None
+    info_visible: bool = false
+    info_only: bool = false
     details: bool = false
     notice: str = ""
     offline: bool = false
@@ -98,12 +100,16 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Done => {
             s.notice = ""
+            if s.mode is .Argument && (request is .Send || request is .Rename) {
+                s.dismiss()
+                return .Draw
+            }
             if request is .Send { thread, .. } {
                 s.editor.clear()
                 s.scroll = 0
                 if s.model.index(thread) is .None { return .Ask(.Open { thread }) }
             }
-            if request is .Answer { .. } || request is .Rename { .. } || request is .Remind { .. } {
+            if request is .Answer { answer: .Some(_), .. } || request is .Rename { .. } {
                 s.editor.clear()
             }
         }

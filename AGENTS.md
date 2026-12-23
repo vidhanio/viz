@@ -146,6 +146,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - `sql.migrate` doesn't understand `CREATE TRIGGER` bodies (read in its README).
 
 **Terminal**
+- `blood test -k "screen "` runs the headless resize and input tests with `tui.TestApp` in `src/screen/view_tests.blood`.
 - `terminal.caps_from_env()` honours `NO_COLOR`. A monochrome capture can mean the calling shell exported it.
 - `tui.run` can call draw repeatedly to settle layout. Keep socket requests out of draw. Send to the channel
   before calling `Waker.wake()`, then close the channel before cancelling a listener blocked on a send.

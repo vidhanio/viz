@@ -74,8 +74,16 @@ sleep .1
 mux resize-window -t app -x 54 -y 14
 expect 'echo: update from elsewhere'
 if frame | grep -q 'Session'; then echo "sidebars still visible"; exit 1; fi
+keys C-r
+expect 'Session'
+keys C-r
 keys C-n 'first prompt' Enter
 expect 'echo: first prompt'
+keys 'keep this draft' C-p 'rename' Enter
+expect 'New title'
+keys 'Fresh tab' Enter
+expect 'Fresh tab'
+expect 'keep this draft'
 keys C-q
 for _ in {1..60}; do
   if ! mux has-session -t app 2>/dev/null; then

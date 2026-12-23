@@ -30,8 +30,15 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", DIM); return }
-    let left = if s.left && width >= 80 { if width >= 130 { 29u64 } else { 24u64 } } else { 0u64 }
-    let right = if s.right && width - left >= 84 { if width >= 130 { 29u64 } else { 25u64 } } else { 0u64 }
+    s.info_visible = s.show_info ?? (width >= if s.left { 108 } else { 84 })
+    s.info_only = s.info_visible && width < 54
+    if s.info_only {
+        s.measure(width)
+        session(s, mut v, width)
+        return
+    }
+    let right = if s.info_visible { if width >= 130 { 29u64 } else { 25u64 } } else { 0u64 }
+    let left = if s.left && width - right >= 80 { if width >= 130 { 29u64 } else { 24u64 } } else { 0u64 }
     let center = width - left - right
     let pad = if center > 55 { 3u64 } else { 1u64 }
     let inner = center - 2 * pad
@@ -76,7 +83,8 @@ priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
 priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     let items = s.items()
     let lines = std.num.min(std.num.max(1u64, s.editor.line_count()), std.num.min(5u64, height - 4))
-    let space = height - lines - 4
+    let margin = if height >= 20 { 1u64 } else { 0u64 }
+    let space = height - lines - 4 - margin * 2
     let n = std.num.min(7u64, std.num.min(items.len(), space))
     let rows = space - n
     let count = s.timeline.lines.len()
@@ -91,7 +99,8 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                     v.spacer(.Fill, cells((rows - 3) / 2))
                     v.text("viz", width: .Fill, height: cells(1), align: .Center, foreground: color(ACCENT), bold: true)
                     blank(mut v)
-                    let folder = if std.path.file_name_view(s.dir) is .Some(name) { name.to_owned() } else { s.dir.clone() }
+                    let cwd = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
+                    let folder = if std.path.file_name_view(cwd) is .Some(name) { name.to_owned() } else { cwd.clone() }
                     v.text_untrusted(folder, width: .Fill, height: cells(1), align: .Center, foreground: color(DIM))
                 }
             } else {
@@ -114,27 +123,35 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         }
     }
     let hint = match s.mode {
+        .Argument(.Search) => "Search saved conversations"
+        .Argument(.Rename) => "New title"
+        .Argument(_) => "Interrupt with…"
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
         .Results => "Search results"
-        .Write => if !s.model.questions.is_empty() { "Answer  ·  /decline" } else { "Ask anything…   / commands" }
+        .Write => if !s.model.questions.is_empty() {
+            if s.model.questions[0].kind is .Choice { .. } { "Choice ID   /decline" } else { "Answer as JSON   /decline" }
+        } else { "Ask anything…   / commands" }
     }
     let agent = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
     let busy = if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
     s.editor.sync_scroll((width - 4).to_u16(), lines.to_u16())
-    v.col(width: .Fill, height: cells(lines + 3), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
+    v.col(width: .Fill, height: cells(lines + 3 + margin), padding: tui.Insets { top: 1, left: 2, right: 2 }, background: color(FIELD)) { v =>
         tui.text_input(mut v, "prompt", mut s.editor, hint, height: cells(lines), foreground: color(TEXT), background: color(FIELD), placeholder_color: color(DIM))
         blank(mut v)
         v.row(width: .Fill, height: cells(1)) { v =>
             label(mut v, agent, ACCENT, true)
-            let status = if s.offline { "Offline" } else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
+            let status = if s.offline { "Offline" } else if s.mode is .Argument { "enter confirm   esc back" }
+                else if s.mode != .Write && items.is_empty() { "No matches   esc back" }
+                else if s.mode != .Write || n > 0 { "↑↓ select   esc back" }
                 else if !s.model.questions.is_empty() { "Needs answer" } else if busy { "● Working   ctrl+x stop" }
                 else if s.scroll > 0 { "↓ Latest   esc" } else { "enter send" }
             v.text(status, foreground: color(if busy { BLUE } else { DIM }))
         }
     }
+    if margin > 0 { blank(mut v) }
     if !s.notice.is_empty() { label(mut v, s.notice, RED) }
     else {
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>

@@ -52,7 +52,7 @@ priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
 
 fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
     v.col(width: cells(width), height: .Fill, padding: tui.Insets.xy(2, 1), background: color(RAIL), clip: true) { v =>
-        label(mut v, "Session", TEXT, true)
+        label(mut v, if s.info_only { "Session   esc back" } else { "Session" }, TEXT, true)
         blank(mut v)
         if s.model.current() is .Some(i) {
             let t = s.model.threads[i]
