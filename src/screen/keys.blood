@@ -125,25 +125,42 @@ fn Screen.last_reply(s: Screen) -> Option<str> {
     .None
 }
 
-/// How many columns of keys fit after Ctrl+X, and how many rows they take.
-fn lead_shape(width: u64) -> (u64, u64) {
-    let columns = std.num.max(1u64, width / 26)
-    let count = 0u64
-    for bind in Command.binds() { if bind.after != 0 { count += 1 } }
-    (columns, (count + columns - 1) / columns)
+/// A key and what it does.
+priv struct Hint { key: str, does: str }
+
+/// Every key that does something here: those that follow Ctrl+X, then those that work without it.
+priv fn Screen.hints(s: Screen) -> Vec<Hint> {
+    let all = [Hint { key: letter(b.after), does: b.hint.clone() } for b in Command.binds() if b.after != 0]
+    let direct: Vec<(str, str)> = if s.asking is .Some {
+        [("enter", "Accept"), ("tab", "Next field"), ("space", "Pick one of several"), ("esc", "Decline")]
+    } else if s.review is .Some {
+        [("↑ ↓", "Go to a line"), ("tab", "Quote it"), ("enter", "Send"), ("esc", "Back")]
+    } else {
+        [("enter", "Send"), ("ctrl+enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
+    }
+    for (key, does) in direct { all.push(Hint { key: key.clone(), does: does.clone() }) }
+    all.push(Hint { key: "ctrl+p", does: "Commands" })
+    all.push(Hint { key: "pgup", does: "Scroll back" })
+    all
 }
 
-fn lead_menu(mut v: tui.View<Msg>, width: u64) {
-    let (columns, rows) = lead_shape(width)
-    let keys = [b.clone() for b in Command.binds() if b.after != 0]
+/// How many columns of keys fit after Ctrl+X, and how many rows they take.
+fn lead_shape(s: Screen, width: u64) -> (u64, u64) {
+    let columns = std.num.max(1u64, width / 30)
+    (columns, (s.hints().len() + columns - 1) / columns)
+}
+
+fn lead_menu(s: Screen, mut v: tui.View<Msg>, width: u64) {
+    let (columns, rows) = lead_shape(s, width)
+    let hints = s.hints()
     for r in 0..rows {
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2), background: v.theme.raised) { v =>
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(s.gutter.to_u8()), background: v.theme.raised) { v =>
             for c in 0..columns {
                 let i = r + c * rows
-                if i >= keys.len() { continue }
-                v.row(width: cells(26), height: cells(1)) { v =>
-                    v.text("${letter(keys[i].after)}  ", foreground: ink(v, .Accent), bold: true)
-                    label(mut v, keys[i].hint, .Quiet)
+                if i >= hints.len() { continue }
+                v.row(width: cells(30), height: cells(1), padding: tui.Insets { right: 2 }) { v =>
+                    v.text("${hints[i].key}  ", foreground: ink(v, .Accent), bold: true)
+                    label(mut v, hints[i].does, .Quiet)
                 }
             }
         }

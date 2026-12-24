@@ -40,8 +40,8 @@ set `default_harness` at the top of your config if there is more than one.
 
 ## Terminal workspace
 
-Run `viz` or `viz tui` with the daemon running. Open agents from the list, grouped by repository, or use the switcher.
-Agents in worktrees are listed under the repository they came from, and bots share a group.
+Run `viz` or `viz tui` with the daemon running. Open agents from the list, or use the switcher. The latest used come first, with the
+agents that a thread started under it. Below each title are its project, its machine if that is another one, and its harness.
 Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the agents running.
 
 | Action | Keys or command |
@@ -74,7 +74,8 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 What you send while an agent works waits until no tool is running, so nothing is cut off halfway. More messages join the one that
 waits. ACP can't add to a running turn, so viz then stops it and carries on in the same session with your message. Stopping the
 agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash. The session pane shows context and cost when the agent reports them.
-The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically.
+The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically,
+and below 64 columns text goes right up to the edges. Ctrl+X lists every key.
 
 ## What changed
 
@@ -133,13 +134,14 @@ viz send "$id" "Run them, and fix what fails"              # from here on it is 
 viz wait "$id"
 ```
 
-Every thread on `laptop` is listed here among yours, also those started over there, and you can open, prompt, rename or archive any
-of them. Threads that work on clones of the same repository share a group, whichever machine they are on; `viz threads` calls their
-harness `claude@laptop`. While `laptop` can't be reached they stay listed, as offline. Take it out of the config, and they go from
-this list but not from `laptop`. Name only other machines there, and on `laptop` you can name this one.
+Every thread on `laptop` is listed here among yours, also those started over there, and you can open, prompt, rename or
+archive any of them. `viz threads` calls their harness `claude@laptop`. While `laptop` can't be reached they stay listed, as
+offline. Take it out of the config, and they go from this list but not from `laptop`. Name only other machines there, and on
+`laptop` you can name this one.
 
-In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. Agents can use `--on` too, and the threads
-they start are listed under them.
+In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. The harnesses and models to choose from
+are then the ones that machine has; `viz settings --on laptop` lists them. Agents can use `--on` too, and the threads they
+start are listed under them.
 
 viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on what
 you ask and shows what comes back, so a lost connection never stops an agent. A stop that can't be delivered is delivered once it

@@ -5,6 +5,8 @@ namespace viz.protocol
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
     Harnesses
+    /// The same of another machine.
+    HarnessesOn { machine: viz.types.MachineName }
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
     Create {
@@ -37,6 +39,8 @@ pub enum Request {
     Set { thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick> }
     /// What there is to choose in a thread, or in a new one on `harness`.
     Settings { thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName> }
+    /// What there is to choose in a new thread on another machine.
+    SettingsOn { machine: viz.types.MachineName, harness: Option<viz.types.HarnessName> }
     /// Answers a question. No `answer` declines it.
     Answer { thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str> }
     Rename { thread: viz.types.ThreadId, title: str }
@@ -59,7 +63,7 @@ pub enum Request {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Reply {
-    /// What threads can run on: harnesses, and other `machines` by name.
+    /// What threads can run on: harnesses, and other `machines` by name. Of whichever machine was asked.
     Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
     /// Of this machine and every other one. Those of a `silent` machine are as they were last seen.
@@ -92,7 +96,7 @@ pub fn Request.thread(r: Request) -> Option<viz.types.ThreadId> {
         | .Changes { thread, .. } | .Set { thread, .. } | .Answer { thread, .. } | .Rename { thread, .. } | .Archive { thread, .. } | .Delete { thread }
         | .Remind { thread, .. } | .Message { thread, .. } | .Discord { thread, .. } => .Some(thread)
         .Settings { thread, .. } => thread
-        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => .None
+        .Harnesses | .HarnessesOn { .. } | .SettingsOn { .. } | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => .None
     }
 }
 
@@ -116,7 +120,7 @@ pub fn Request.about(r: Request, thread: viz.types.ThreadId) -> Request {
         .Remind { when, prompt, .. } => .Remind { thread, when: when.clone(), prompt: prompt.clone() }
         .Message { bot, text, .. } => .Message { thread, bot: bot.clone(), text: text.clone() }
         .Discord { action, .. } => .Discord { thread, action: action.clone() }
-        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => r.clone()
+        .Harnesses | .HarnessesOn { .. } | .SettingsOn { .. } | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => r.clone()
     }
 }
 

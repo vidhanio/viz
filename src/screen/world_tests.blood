@@ -71,7 +71,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
             say(mut s, "go left")
             say(mut s, "or right")
             watch(mut s)
-            assert_shows(mut s, ["Next  go left", "or right", "↑ edit"])
+            assert_shows(mut s, ["Next  go left", "or right"])
             act(mut s, terminal.KEY_UP)
             watch(mut s)
             assert s.editor.text() == "go left\n\nor right" && s.model.followup is .None
@@ -252,7 +252,7 @@ test "screen reviews what a thread changed, and sends the lines it quotes" (seed
             watch(mut s)
             act(mut s, 'x', terminal.MOD_CTRL)
             act(mut s, 'g')
-            assert_shows(mut s, ["Since the thread began", "2 files  +1 −1", "+ a", "- two", "tab quote"])
+            assert_shows(mut s, ["Since the thread began", "2 files  +1 −1", "+ a", "- two"])
             act(mut s, terminal.KEY_TAB)
             assert s.editor.text() == "made:1\n> + a\n"
             write(mut s, "why?")
@@ -317,7 +317,10 @@ test "screen starts a thread on another machine, and says where it is" {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.daemon.Links.None,
     } {
-        let there = one_repo()?
+        let _ = one_repo()?
+        // It has other harnesses than this machine.
+        std.sys.write_text("/config.toml", "default_harness = \"theirs\"\n[harnesses.theirs]\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
+        let there = viz.config.load("/config.toml", "/")?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
         let laptop = viz.types.MachineName.new("laptop")
         provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
@@ -338,7 +341,16 @@ test "screen starts a thread on another machine, and says where it is" {
                     assert_shows(mut s, ["Choose machine", "This machine", "laptop"])
                     act(mut s, terminal.KEY_DOWN)
                     act(mut s, terminal.KEY_ENTER)
-                    assert_shows(mut s, ["mock on laptop"])
+                    // Laptop doesn't have what is used here, so what it prefers is taken.
+                    assert_shows(mut s, ["Small · Low · theirs on laptop"])
+                    say(mut s, "/harness")
+                    assert_shows(mut s, ["Choose harness", "spare"])
+                    assert [item.title.clone() for item in s.items()] == ["theirs", "spare"]
+                    act(mut s, terminal.KEY_ESCAPE)
+                    say(mut s, "/model")
+                    act(mut s, terminal.KEY_DOWN)
+                    act(mut s, terminal.KEY_ENTER)
+                    assert_shows(mut s, ["Large · Low · theirs on laptop"])
                     say(mut s, "run echo hi > made")
                     watch(mut s)
                     assert_shows(mut s, ["made", "+1 −0", "+ hi", "Machine"])
@@ -346,8 +358,14 @@ test "screen starts a thread on another machine, and says where it is" {
                     say(mut s, "/search echo")
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
                     act(mut s, terminal.KEY_ESCAPE)
-                    assert s.receive(.Update(.Machine { machine: laptop, silent: true })) is .Draw
-                    assert_shows(mut s, ["○ before", "was completed", "laptop, offline"])
+                    assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
+                    assert_shows(mut s, ["○ before", "viz · laptop · theirs", "was completed", "laptop, offline"])
+                    // Back here there is only what is here.
+                    say(mut s, "/machine")
+                    act(mut s, terminal.KEY_ENTER)
+                    assert_shows(mut s, ["Small · Low · mock"])
+                    say(mut s, "/harness")
+                    assert [item.title.clone() for item in s.items()] == ["mock"]
                 }
             }
         }

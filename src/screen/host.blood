@@ -53,6 +53,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
 
 priv const MAX_RX_BATCH: u64 = 64
 priv const SETTLE_RETRY_NS: u64 = 16_000_000
+priv const MINUTE_NS: u64 = 60_000_000_000
 
 /// Runs one terminal session until quit or `$EDITOR` handoff, using `render_with_canvas` so OSC 8 links
 /// (and later Kitty graphics / clipboard replies) stay first-class on the real host.
@@ -80,14 +81,17 @@ priv fn run_screen(
         let retry_dl = 0u64
         if rt.is_dirty() {
             let now = h.now()
+            s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
             present_frame(mut rt, mut s, now)
             if !rt.flush(mut h) { status = 1; break }
             if rt.is_dirty() { retry_dl = h.now() + SETTLE_RETRY_NS }
         }
-        let deadline = rt.keys.wait_deadline(retry_dl)
+        // What was `now` is `1m` ago a minute later.
+        let deadline = rt.keys.wait_deadline(if retry_dl > 0 { retry_dl } else { h.now() + MINUTE_NS })
         rt.compact_rx()
         let ready = rt.poll_host(mut h, wake, if more_rx { 1u64 } else { deadline }, mut scratch)
         if ready < 0 { status = 1; break }
+        if ready == 0 { rt.mark_dirty() }
         let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
         let ev_now = h.now()
         let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || ev_now >= rt.keys.deadline)

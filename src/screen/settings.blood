@@ -2,12 +2,41 @@ namespace viz.screen
 
 /// Asks what there is to choose, in this thread or for a new one.
 fn Screen.ask_settings(s: Screen) -> Effect {
-    .Ask(.Settings { thread: s.model.active, harness: if s.model.active is .None { s.preferred.clone() } else { .None } })
+    .Ask(if s.model.active is .Some(thread) { .Settings { thread: .Some(thread), harness: .None } }
+        else if s.machine is .Some(machine) { .SettingsOn { machine: machine.clone(), harness: s.preferred.clone() } }
+        else { .Settings { thread: .None, harness: s.preferred.clone() } })
+}
+
+/// The machine that this thread, or the one the next prompt creates, runs on. `None` is this one.
+priv fn Screen.place(s: Screen) -> Option<viz.types.MachineName> {
+    if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
+}
+
+/// Asks which harnesses `machine` has. Every machine has its own.
+fn harnesses_of(machine: Option<viz.types.MachineName>) -> Effect {
+    .Ask(if machine is .Some(name) { .HarnessesOn { machine: name.clone() } } else { .Harnesses })
+}
+
+/// Lets the owner choose from the harnesses there are where this runs.
+fn Screen.want_harness(mut s: Screen) -> Effect {
+    s.wanted = .Some(.Harness)
+    harnesses_of(s.place())
+}
+
+/// `machine` has these harnesses. Unless they were wanted to choose from, it was chosen for the next thread.
+fn Screen.meet(mut s: Screen, machine: Option<viz.types.MachineName>, names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>) -> Effect {
+    s.names = names.clone()
+    if std.mem.replace(mut s.wanted, .None) is .Some(.Harness) { return s.menu(.Harnesses) }
+    s.machine = machine.clone()
+    s.fresh = []
+    s.offered = []
+    if !(s.preferred is .Some(name) && names.contains(name)) { s.preferred = preferred.clone() }
+    s.new_chat()
 }
 
 /// Asks for the settings, to act on one of them once they are here.
 fn Screen.want(mut s: Screen, move wanted: Wanted) -> Effect {
-    if s.model.active is .None && s.preferred is .None { return s.menu(.Harnesses) }
+    if s.model.active is .None && s.preferred is .None { return s.want_harness() }
     s.wanted = .Some(wanted)
     s.ask_settings()
 }
@@ -31,7 +60,7 @@ fn Screen.set_to(s: Screen) -> Vec<viz.settings.Shown> {
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     let harness = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
-    let machine = if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
+    let machine = s.place()
     let set = s.set_to()
     let parts: Vec<str> = []
     for key in [viz.settings.MODEL, viz.settings.EFFORT] {

@@ -57,3 +57,24 @@ test "screen handles tiny resizes and multiline text without losing a draft" {
         assert s.editor.text() == "first\n世界\nthird"
     }
 }
+
+test "screen gives a narrow terminal to the text alone, and a wide one some air" {
+    let s = mark_screen("Hello there", 80)
+    let app = tui.TestApp.new<Msg>(60, 20)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let rows = [app.row(i) for i in 0..20u64]
+    assert rows.any({ row => row.starts_with("Hello there") }) && rows[18].starts_with("Ask anything") && !std.text.trim(rows[19]).is_empty()
+    app.resize(100, 24)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    assert app.contains("  Hello there") && std.text.trim(app.row(23)).is_empty()
+}
+
+test "screen keeps keys to itself until ctrl+x asks for them" {
+    let s = mark_screen("Hello there", 80)
+    let app = tui.TestApp.new<Msg>(140, 34)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in ["ctrl", "enter", "esc", "tab ", "Working"] { assert !app.contains(word) }
+    s.armed = .Some(.Lead)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in ["ctrl+enter  Send now", "esc esc  Stop", "shift+tab  Think harder", "ctrl+p  Commands"] { assert app.contains(word) }
+}

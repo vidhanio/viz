@@ -85,8 +85,8 @@ fi
 if ! mux capture-pane -ept app | grep -Fq '48;2;19;26;23'; then echo "theme.toml was not painted"; exit 1; fi
 expect "All checks passed"
 expect "20%"
-expect "↳ Check coverage"
-frame | grep -Eq "^  site " || { echo "no heading for the second repository"; exit 1; }
+expect "  • Check coverage"
+expect "site · script"
 # A drag over the conversation copies it. The terminal counts cells from 1.
 drag() { # TEXT
   local row line col
@@ -101,7 +101,6 @@ expect "Copied"
 keys C-v
 expect "from the clipboard"
 keys C-u C-x
-expect 'press a key'
 expect 'Agents pane'
 keys l 'coverage' Enter
 expect "#$child"

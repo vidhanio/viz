@@ -27,6 +27,11 @@ fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, dir: Op
     .Ask(Errand { machine: machine.clone(), request: .Host { order }, purpose: .Relay { thread } })
 }
 
+/// Asks `machine` what it offers. It says so of itself, so its answer is passed on as it is.
+fn browse(machine: viz.types.MachineName, move request: viz.protocol.Request) -> Step {
+    .Ask(Errand { machine: machine.clone(), request, purpose: .Browse })
+}
+
 /// Where on `machine` a thread should work that was asked for in `from` here.
 priv fn site_on(machine: viz.types.MachineName, dir: Option<str>, from: str) -> std.Result<viz.away.Site, str> needs { viz.git.Git } {
     if dir is .Some(path) {
@@ -60,6 +65,11 @@ pub fn Workspace.hear_back(mut w: Workspace, errand: Errand, outcome: std.Result
 {
     let thread = match errand.purpose {
         .Search(hunt) => return w.searched(hunt.clone(), errand.machine, outcome)?
+        .Browse => return .Answered(match outcome {
+            .Ok(reply) => reply.clone()
+            .Err(.Unheard { why }) => refused(why)
+            .Err(.Lost) => refused("${errand.machine} didn't answer")
+        })
         .Relay { thread } => thread
     }
     let .Some(away) = viz.store.away(thread)? else { return .Answered(refused("there is no thread $thread")) }

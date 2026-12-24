@@ -40,6 +40,9 @@ test "settings are listed for a thread by number or a harness by name" {
     assert of_agy == .Some(.Settings { thread: .None, harness: .Some(viz.types.HarnessName.new("agy")) })
     let of_five = cli.parse<Cli>(["settings", "5"])?.request(here)?
     assert of_five == .Some(.Settings { thread: .Some(viz.types.ThreadId.new(5)), harness: .None })
+    let on_laptop = cli.parse<Cli>(["settings", "--on", "laptop", "agy"])?.request(here)?
+    assert on_laptop == .Some(.SettingsOn { machine: viz.types.MachineName.new("laptop"), harness: .Some(viz.types.HarnessName.new("agy")) })
+    assert (try cli.parse<Cli>(["settings", "--on", "laptop", "5"])?.request(here)) is .Err(_)
 }
 
 test "a diff is a patch, after what is too big or binary to be in it" {

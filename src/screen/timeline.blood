@@ -4,6 +4,8 @@ namespace viz.screen
 struct Timeline {
     lines: Vec<Line> = []
     width: u64 = 0
+    /// Cells left empty on each side. Without any, there are no empty rows around prompts either.
+    gutter: u64 = 2
     dirty: bool = true
     summary: viz.session.Summary = viz.session.Summary {}
     /// What is selected. Positions count the bytes of every row and one more for its end.
@@ -60,7 +62,7 @@ fn Timeline.grasp(t: Timeline, row: u64, col: u64, grain: Grain, method: ui.toke
     }
 }
 
-fn Timeline.room(t: Timeline) -> u64 { std.num.max(1u64, std.u64.saturating_sub(t.width, 4)) }
+fn Timeline.room(t: Timeline) -> u64 { std.num.max(1u64, std.u64.saturating_sub(t.width, 2 * t.gutter)) }
 
 fn Timeline.write(mut t: Timeline, text: str, ink: Ink) {
     let rows = flow(Line { text: terminal.sanitize(text), ink }, t.room())
@@ -162,8 +164,8 @@ priv fn headline(thought: str) -> str {
 }
 
 fn Screen.measure(mut s: Screen, width: u64) {
-    if !s.timeline.dirty && s.timeline.width == width { return }
-    let t = Timeline { width, dirty: false, summary: s.model.summary() }
+    if !s.timeline.dirty && s.timeline.width == width && s.timeline.gutter == s.gutter { return }
+    let t = Timeline { width, gutter: s.gutter, dirty: false, summary: s.model.summary() }
     if s.review is .Some(open) { t.review(open) } else { s.write_turns(mut t) }
     if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
         s.scroll += t.lines.len() - s.timeline.lines.len()
@@ -180,10 +182,10 @@ fn Screen.measure(mut s: Screen, width: u64) {
 priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
     for past in s.model.turns {
         if !t.lines.is_empty() { t.write("", .Body) }
-        t.write("", .Prompt)
+        if t.gutter > 0 { t.write("", .Prompt) }
         t.write(past.turn.prompt, .Prompt)
         if past.turn.source is .Some(source) { t.source(source, s.details) }
-        t.write("", .Prompt)
+        if t.gutter > 0 { t.write("", .Prompt) }
         t.write("", .Body)
         let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
         for entry in past.entries { t.entry(entry, s.details, links) }

@@ -128,14 +128,6 @@ priv fn hint_rows(field: viz.session.Field, width: u64) -> u64 {
 
 priv fn hint_width(width: u64) -> u64 { std.u64.saturating_sub(width, 5) }
 
-/// What the keys do here.
-fn Asking.keys(a: Asking) -> str {
-    let last = a.form.at + 1 >= a.form.fields.len()
-    let enter = if last { "enter send" } else { "enter next" }
-    if a.form.fields.is_empty() || a.typing() { return "$enter   esc decline" }
-    if a.form.fields[a.form.at].kind is .Many { "space pick   $enter   esc decline" } else { "↑↓ $enter   esc decline" }
-}
-
 /// Draws the current field over `height` rows of `width` cells.
 fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64) {
     if a.form.at >= a.form.fields.len() { label(mut v, "Go ahead?"); return }

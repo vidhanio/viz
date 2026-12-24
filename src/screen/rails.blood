@@ -1,55 +1,49 @@
 namespace viz.screen
 
-fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
-    // `.None` is the gap above a repository.
-    let rows: Vec<Option<viz.session.Row>> = []
-    let cursor = 0u64
-    for row in viz.session.outline(s.model.threads) {
-        if row is .Repo(_) && !rows.is_empty() { rows.push(.None) }
-        if row is .Thread(node) && s.model.current() == .Some(node.index) { cursor = rows.len() }
-        rows.push(.Some(row.clone()))
+/// How a thread is doing, as one sign.
+fn sign(s: Screen, thread: viz.store.Thread) -> (str, ui.tokens.Ink) {
+    if s.model.lost_sight(thread) { return ("○", .Faint) }
+    if s.model.waiting.contains(thread.id) { return ("?", .Accent) }
+    match thread.status {
+        .Some(.Running) => ("●", .Warn)
+        .Some(.Failed) | .Some(.Interrupted) => ("●", .Danger)
+        _ => ("•", .Faint)
     }
-    let count = std.num.min(rows.len(), height - 7)
-    let start = window(cursor, rows.len(), count)
-    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(1), background: v.theme.raised, clip: true) { v =>
-        blank(mut v)
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1)) { v =>
-            label(mut v, "viz", .Accent, true)
-            v.text("ctrl+n  +", foreground: ink(v, .Faint))
+}
+
+/// Rows a thread takes in the list.
+priv const ENTRY: u64 = 2
+
+fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let nodes = viz.session.outline(s.model.threads)
+    let cursor = 0u64
+    for i in 0..nodes.len() { if s.model.current() == .Some(nodes[i].index) { cursor = i } }
+    let count = std.num.min(nodes.len(), (height - 1) / ENTRY)
+    let start = window(cursor, nodes.len(), count)
+    v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
+        v.row_keyed("new", width: .Fill, height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
+            label(mut v, "Agents", .Quiet, true)
+            v.text("+", foreground: ink(v, .Accent), bold: true)
         }
         v.on_click(.New)
-        blank(mut v)
-        label(mut v, " Agents", .Quiet, true)
-        blank(mut v)
         for i in start..start + count {
-            let node = match rows[i] {
-                .Some(.Thread(node)) => node
-                .Some(.Repo(name)) => { label(mut v, " $name", .Accent, true); continue }
-                .None => { blank(mut v); continue }
-            }
+            let node = nodes[i]
             let thread = s.model.threads[node.index]
             let selected = s.model.active == .Some(thread.id)
-            let indent = std.num.min(node.depth, 5u64) * 2
-            let lost = s.model.lost_sight(thread)
-            let mark = if lost { "○" } else if thread.bot is .Some { "@" } else if node.depth > 0 { "↳" } else { "•" }
-            let meaning: ui.tokens.Ink = match thread.status {
-                _ if lost => .Faint
-                .Some(.Running) => .Warn
-                .Some(.Failed) | .Some(.Interrupted) => .Danger
-                _ => if selected { .Accent } else { .Faint }
-            }
-            v.row_keyed("agent-$i", width: .Fill, height: cells(1), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
+            let indent = std.num.min(node.depth, 4u64) * 2
+            let (mark, meaning) = sign(s, thread)
+            let title: ui.tokens.Ink = if selected { .Text } else if s.model.lost_sight(thread) { .Faint } else { .Quiet }
+            v.col_keyed("agent-$i", width: .Fill, height: cells(ENTRY), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
                 background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
-                v.text("$mark ", foreground: ink(v, meaning))
-                label(mut v, thread.title, if selected { .Text } else if lost { .Faint } else { .Quiet }, selected)
-                if thread.machine is .Some(machine) { v.text(" $machine", foreground: ink(v, .Faint)) }
+                v.row(width: .Fill, height: cells(1)) { v =>
+                    v.text("$mark ", foreground: ink(v, meaning))
+                    label(mut v, thread.title, title, selected)
+                    v.text(" ${viz.session.ago(thread.updated_at, s.now)}", foreground: ink(v, .Faint))
+                }
+                label(mut v, "  ${viz.session.about(thread)}", .Faint)
             }
             v.on_click(.Pick(thread.id))
         }
-        v.spacer(.Fill, .Fill)
-        let total = s.model.threads.len()
-        label(mut v, if s.offline { " Offline" } else { " $total open" }, .Faint)
-        blank(mut v)
     }
 }
 
@@ -64,8 +58,8 @@ priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
 }
 
 fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    v.col(width: cells(width), height: .Fill, padding: tui.Insets.xy(2, 1), background: v.theme.raised, clip: true) { v =>
-        label(mut v, if s.info_only { "Session   esc back" } else { "Session" }, .Text, true)
+    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(if s.info_only { 0 } else { 2 }), background: v.theme.raised, clip: true) { v =>
+        label(mut v, "Session", .Quiet, true)
         blank(mut v)
         if s.model.current() is .Some(i) {
             let t = s.model.threads[i]

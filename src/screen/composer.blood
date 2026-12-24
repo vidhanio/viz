@@ -84,12 +84,11 @@ fn Screen.waiting(s: Screen, width: u64) -> Vec<str> {
 }
 
 /// Draws what waits for the running turn, just above the box it can come back to.
-fn waiting_box(mut v: tui.View<Msg>, rows: [str], width: u64) {
+fn waiting_box(mut v: tui.View<Msg>, rows: [str], gutter: u64) {
     for i in 0..rows.len() {
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(2)) { v =>
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(gutter.to_u8())) { v =>
             v.text(if i == 0 { "Next  " } else { "      " }, foreground: ink(v, .Warn))
             label(mut v, rows[i], .Quiet)
-            if i == 0 && width >= 60 { v.text("↑ edit   ctrl+enter now", foreground: ink(v, .Faint)) }
         }
     }
 }

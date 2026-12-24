@@ -1,94 +1,34 @@
 namespace viz.session
 
-/// A visible thread and its indentation, in parent-first order.
+/// A visible thread and its indentation.
 @derive(Copy, Eq, Show)
 pub struct Node { pub index: u64, pub depth: u64 }
 
-/// A line of the thread list: a project, or a thread in the one above it.
-@derive(Eq, Show)
-pub enum Row {
-    Repo(str)
-    Thread(Node)
-}
-
-/// What a thread works on. Threads on the same share a group, whichever machine they belong to.
-@derive(Eq, Hash)
-priv enum Project {
-    /// What a bot has to itself, and what it started there.
-    Home
-    Clone(viz.git.Origin)
-    /// Of a repository that nobody cloned, or no repository at all. The same path is another folder on another machine.
-    Folder { machine: Option<viz.types.MachineName>, path: str }
-}
-
-/// Every thread's project.
-priv fn projects(threads: [viz.store.Thread]) -> Vec<Project> {
-    let homes = [thread.folder() for thread in threads if thread.bot is .Some]
-    [
-        match thread.origin {
-            _ if homes.contains(thread.folder()) => .Home
-            .Some(origin) => .Clone(origin.clone())
-            .None => thread.folder()
-        } for thread in threads
-    ]
-}
-
-priv fn viz.store.Thread.folder(t: viz.store.Thread) -> Project { .Folder { machine: t.machine.clone(), path: t.repo.clone() } }
-
-/// Threads under their project, the one with the latest activity first. Worktrees belong to the repository they came from.
-pub fn outline(threads: [viz.store.Thread]) -> Vec<Row> {
-    let of = projects(threads)
-    let order: Vec<Project> = []
-    let members: Map<Project, Vec<Node>> = Map.new()
-    let project: Project = .Home
-    for node in tree(threads, of) {
-        // A tree never leaves its project, so only a root can start another.
-        if node.depth == 0 {
-            project = of[node.index].clone()
-            if !members.contains(project) { order.push(project.clone()) }
-        }
-        members.push_entry(project.clone(), node)
-    }
-    let paths = [one.path() for one in order]
-    let rows: Vec<Row> = []
-    for one in order {
-        rows.push(.Repo(if one is .Home { "Bots" } else { repo_name(one.path(), paths) }))
-        if members.get_view(one) is .Some(group) {
-            for node in group.view_of() { rows.push(.Thread(node)) }
-        }
-    }
-    rows
-}
-
-priv fn Project.path(p: Project) -> str {
-    match p { .Home => "", .Clone(origin) => origin.name(), .Folder { path, .. } => path.clone() }
-}
-
-/// The last part of its path, with the folder it is in when another repository has the same one.
-fn repo_name(path: str, all: Vec<str>) -> str {
-    let parts = [part.clone() for part in std.text.split(path, "/") if !part.is_empty()]
-    let n = parts.len()
-    if n == 0 { return path.clone() }
-    let name = parts[n - 1]
-    let twins = 0u64
-    for other in all { if other == path || other.ends_with("/$name") { twins += 1 } }
-    if twins > 1 && n > 1 { "${parts[n - 2]}/$name" } else { name.clone() }
-}
-
-/// Preserve sibling order. Hiding a parent, or working on another of the projects `of` them, makes a child a root.
-fn tree(threads: [viz.store.Thread], of: [Project]) -> Vec<Node> {
+/// Threads from the latest used to the oldest. One that was started by another stays under it, and they stand where the latest of
+/// them would.
+pub fn outline(threads: [viz.store.Thread]) -> Vec<Node> {
     let indices: Map<viz.types.ThreadId, u64> = Map.new()
     for i in 0..threads.len() { indices.insert(threads[i].id, i) }
+    let parents: Vec<Option<u64>> = [if thread.parent is .Some(id) { indices.get_cloned(id) } else { .None } for thread in threads]
+    let used = [thread.updated_at.ms for thread in threads]
+    for i in 0..threads.len() {
+        let at = parents[i]
+        // A parent is always older than its child, but never trust a stored tree to end.
+        for _ in 0..threads.len() {
+            let .Some(parent) = at else { break }
+            used[parent] = std.num.max(used[parent], threads[i].updated_at.ms)
+            at = parents[parent]
+        }
+    }
+    let order = [i for i in 0..threads.len()]
+    // Oldest first, as a stack gives back the last one first.
+    order.sort_by { a, b => if used[a] == used[b] { b.cmp(a) } else { used[a].cmp(used[b]) } }
     let children: Map<u64, Vec<u64>> = Map.new()
     let stack: Vec<Node> = []
-    let out: Vec<Node> = []
-    let i = threads.len()
-    while i > 0 {
-        i -= 1
-        if threads[i].parent is .Some(parent) && indices.get_cloned(parent) is .Some(index) && of[index] == of[i] {
-            children.push_entry(index, i)
-        } else { stack.push(Node { index: i, depth: 0 }) }
+    for i in order {
+        if parents[i] is .Some(parent) { children.push_entry(parent, i) } else { stack.push(Node { index: i, depth: 0 }) }
     }
+    let out: Vec<Node> = []
     while !stack.is_empty() {
         let node = stack.pop() ?? { break }
         out.push(node)
@@ -97,4 +37,22 @@ fn tree(threads: [viz.store.Thread], of: [Project]) -> Vec<Node> {
         }
     }
     out
+}
+
+/// Where a thread works and with what, in few words: `viz · laptop · claude`.
+pub fn about(thread: viz.store.Thread) -> str {
+    let project = if thread.origin is .Some(origin) { last_part(origin.name()) } else { last_part(thread.repo) }
+    let harness = "${thread.harness}"
+    std.text.join(if thread.machine is .Some(machine) { [project, "$machine", harness] } else { [project, harness] }, " · ")
+}
+
+priv fn last_part(path: str) -> str { if std.path.file_name_view(path) is .Some(name) { name.to_owned() } else { path.clone() } }
+
+/// How long ago `then` was, as `5m` or `3d`. Clocks of two machines may disagree, so the future is now.
+pub fn ago(then: viz.types.Moment, now: viz.types.Moment) -> str {
+    let minutes = std.num.max(now.ms - then.ms, 0) / 60_000
+    if minutes < 1 { "now" }
+    else if minutes < 60 { "${minutes}m" }
+    else if minutes < 24 * 60 { "${minutes / 60}h" }
+    else { "${minutes / (24 * 60)}d" }
 }

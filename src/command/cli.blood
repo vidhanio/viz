@@ -91,6 +91,8 @@ pub enum Cli {
     Settings {
         @cli.Command(value_name: "NAME", help: "The harness, instead of the thread's or the default")
         harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "MACHINE", help: "What another machine from the config offers new threads")
+        on: Option<viz.types.MachineName>
         @cli.Command(positional: true, help: "A thread's id, or a harness")
         of: Option<Whose>
     }
@@ -241,13 +243,14 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
             }
             .Set { thread, harness: harness.clone(), picks: chosen }
         }
-        .Settings { harness, of } => match of {
-            .Some(.Thread(id)) => .Settings { thread: .Some(id), harness: harness.clone() }
-            .Some(.Harness(name)) => {
-                if harness is .Some { fail Refused { why: "name one harness, not two" } }
-                .Settings { thread: .None, harness: .Some(name.clone()) }
+        .Settings { harness, on, of } => {
+            if of is .Some(.Thread(id)) {
+                if on is .Some { fail Refused { why: "a thread knows its machine, so leave out --on" } }
+                return .Some(.Settings { thread: .Some(id), harness: harness.clone() })
             }
-            .None => .Settings { thread: .None, harness: harness.clone() }
+            if of is .Some(_) && harness is .Some { fail Refused { why: "name one harness, not two" } }
+            let name: Option<viz.types.HarnessName> = if of is .Some(.Harness(name)) { .Some(name.clone()) } else { harness.clone() }
+            if on is .Some(machine) { .SettingsOn { machine: machine.clone(), harness: name } } else { .Settings { thread: .None, harness: name } }
         }
         .Stop { thread } => .Stop { thread }
         .Undo { thread, from } => .Undo { thread, from }

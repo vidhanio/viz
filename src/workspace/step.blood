@@ -21,6 +21,8 @@ pub struct Errand { pub machine: viz.types.MachineName, pub request: viz.protoco
 enum Purpose {
     /// It is about this thread of ours, which is over there.
     Relay { thread: viz.types.ThreadId }
+    /// Someone wants to know what it offers.
+    Browse
     Search(Hunt)
 }
 
@@ -58,6 +60,8 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
     if w.relay(request)? is .Some(step) { return step }
     .Answered(match request {
         .Create { dir, branch, harness, title, parent, picks } =>
+        .SettingsOn { machine, harness } => return browse(machine, .Settings { thread: .None, harness: harness.clone() })
+        .HarnessesOn { machine } => return browse(machine, .Harnesses)
             return w.create(Wish { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }, now)?
         .CreateOn { machine, dir, from, branch, harness, title, parent, picks } => {
             let wish = Wish { dir: from.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }

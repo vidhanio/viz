@@ -13,16 +13,18 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Ctrl+Enter` cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
 - **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, whole-turn & whole-thread diff review (`Ctrl+X G`, `viz diff`) with `Tab` line-quoting, selective `undo` / `redo`.
-- **Threads on other machines:** every thread of every linked machine is in one list, grouped by the repository it was cloned from. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
+- **Threads on other machines:** every thread of every linked machine is in one list, the latest used first. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
 ## Roadmap (what's next)
 
+### 0. Git panel
+Review, commit, merge and clean up worktrees in a pane beside the conversation: [PLAN-GIT.md](PLAN-GIT.md). It takes over `/diff`.
+
 ### 1. Several machines, continued
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:
-- **Work that comes back:** push a branch over there and fetch it here, or send uncommitted work along when a thread starts.
-- **What a machine offers:** its own harnesses, models and repositories to choose from in the terminal workspace. It offers this one's now.
-- **Moving a thread to another machine:** with its conversation, commits nobody pushed and uncommitted work.
+- **What a machine offers:** its own repositories to choose from. It offers its harnesses and models already.
+- **Moving a thread to another machine:** with its conversation, commits nobody pushed and uncommitted work. Builds on the Git panel.
 - **Reminders:** `viz timers` over every machine. It only knows this one's now.
 - **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
@@ -36,9 +38,9 @@ Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use
 ### 3. Lean Live Markdown Composer
 - Pure `src/screen/draft.blood` (~250 LOC over `md.parse_events` + `v.input_span`): dim Markdown delimiters, style headings/bold/italic/code/fences and inline `@file`/attachment pills, and smart list/quote continuation on newline.
 
-### 4. Git Finishing & Orchestration
-- **Worktree lifecycle:** Commit, merge, and clean up a thread's worktree; include commands and changed files in harness handoffs.
-- **Multi-thread orchestration:** `viz wait ID... --any`, presets (`viz new --as flash`), setup command for new worktrees, stopping a whole tree, attention marks in the agent tree + jump-to-next-attention key, cost per tree.
+### 4. Orchestration
+- **Handoffs:** include commands and changed files when a thread changes harness.
+- **Multi-thread orchestration:** `viz wait ID... --any`, presets (`viz new --as flash`), stopping a whole tree, a key that jumps to the next thread with a question, cost per tree.
 - **Diagnostics:** Capture and attach a harness's stderr when it exits abnormally instead of only `"the harness exited before finishing"`.
 
 ### 5. Usage Limits & Polish
@@ -53,4 +55,4 @@ Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use
 - **Generic ACP execution**; only tool-call recognition (`src/tool`) may know harnesses apart.
 - **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech); `Ctrl+Enter` / `--now` cuts immediately; `↑` recalls to composer.
 - **Several machines:** a way to run threads elsewhere and split work. Only daemons talk to each other, directly over the owner's `ssh`; no central hub.
-- **UI:** One row per finished tool call + inline diff; `Ctrl+T` details, `Shift+Tab` effort; Base16/Stylix colours only; Herdr driven by TUI; no desktop notifications.
+- **UI:** Threads by last use, two rows each, never grouped by project. No key reminders on screen: `Ctrl+X` lists every key. Below 64 columns no margins. One row per finished tool call + inline diff; `Ctrl+T` details, `Shift+Tab` effort; Base16/Stylix colours only; Herdr driven by TUI; no desktop notifications.
