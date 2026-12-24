@@ -171,10 +171,16 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.fresh = []
             return .Ask(.Send { thread, prompt: s.editor.text(), hurry: false })
         }
-        .Hits { hits } => {
-            if hits.is_empty() { s.toast = .Some(.Bad("No matches")); return .Draw }
+        .Hits { hits, silent } => {
+            let missed = if silent.is_empty() { "" } else { "${std.text.join(["$machine" for machine in silent], ", ")} can't be searched now" }
+            if hits.is_empty() {
+                s.toast = .Some(.Bad(if missed.is_empty() { "No matches" } else { "No matches, but $missed" }))
+                return .Draw
+            }
             s.hits = hits.clone()
-            return s.menu(.Results)
+            let shown = s.menu(.Results)
+            if !missed.is_empty() { s.toast = .Some(.Bad(missed)) }
+            return shown
         }
         .Unsent { prompt } => s.bring_back(prompt)
         .Done => {
@@ -223,7 +229,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             let _ = s.menu(.Values { key })
             s.cursor = at
         }
-        .Harnesses { .. } | .Timers { .. } | .Calling { .. } => {}
+        .Harnesses { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw
 }

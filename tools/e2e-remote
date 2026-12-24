@@ -68,6 +68,7 @@ check "everything since shares one connection"    "$ways" ways
 kill "$far"; wait "$far" 2>/dev/null; serve_far
 within 10 viz send "$id" "hello there"
 check "the other viz can restart meanwhile"       "hello there" viz wait "$id"
+check "what was said there is found here"        "$id" viz search hello there
 viz send "$id" hang; within 5 shows running there threads; hang_up
 check "a stop without a connection is owed"       "as soon as it can" viz stop "$id"
 within 10 shows offline viz threads

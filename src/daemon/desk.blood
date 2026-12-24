@@ -11,11 +11,10 @@ priv const TIMER_CHECK_MS: i64 = 60_000
 
 /// The one workspace, shared by the clients asking things of it and the turns running for it.
 service Desk {
-    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error }
-    /// The workspace's own, for what involves another machine.
-    fn route(request: viz.protocol.Request) -> viz.workspace.Route fails { sql.Error }
-    fn came_back(errand: viz.workspace.Errand, reply: viz.protocol.Reply) -> viz.protocol.Reply fails { sql.Error }
-    fn gave_up(errand: viz.workspace.Errand, silence: viz.away.Silence) -> viz.protocol.Reply fails { sql.Error, viz.away.Silence }
+    /// The workspace's own: how a request is answered, step by step.
+    fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error }
+    fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error }
+    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
     fn lost(machine: viz.types.MachineName)
@@ -27,8 +26,6 @@ service Desk {
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
     /// `change` is what the step did to files.
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error }
-    /// Records that a turn reused an already-warm `session`.
-    fn note_session(turn: viz.types.TurnId, session: acp.SessionId) fails { sql.Error }
     /// `change` is what happened to files after the last step.
     fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error }
     fn close()
@@ -42,8 +39,8 @@ priv struct State {
     told_at: u64
 }
 
-priv fn State.shared(config: viz.config.Config, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
-    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines)
+priv fn State.shared(config: viz.config.Config, dir: str, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
+    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines, dir)
     std.sync.Shared.new_mutex(State { workspace, sent: 0, told_at: 0 })
 }
 
@@ -58,50 +55,29 @@ layer OpenDesk(
 ): Desk
     needs { Pool, sql.Db, std.Log, std.sys.Clock, std.sys.Random, http.SseHub, viz.git.Git }
 {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, zone)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, dir, zone)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
     defer end_starts(move starts)
 
-    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error } {
-        match request {
-            .Settings { thread, harness } => return ask_settings(state, dir, config, mail, starts, server, thread, harness)?
-            .Create { dir: at, branch, harness, title, parent, picks, key } if !picks.is_empty() =>
-                return ask_create_tuned(state, config, mail, starts, server, at, branch, harness, title, parent, picks, key)?
-            .Set { thread, harness, picks } =>
-                return ask_set(state, config, mail, starts, server, thread, harness, picks)?
-            _ => {}
-        }
-        let evict_id: Option<viz.types.ThreadId> = match request {
-            .Undo { thread, .. } | .Delete { thread } => .Some(thread)
-            _ => .None
-        }
-        let reply = state.with_mutex { mut s =>
-            let out = s.workspace.handle(request, now())?
+    fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.begin(request, new_key(), now())?
             s.pass_on(config, mail, starts, server)
             if request is .Remind { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
-        if evict_id is .Some(id) && !(reply is .Refused { .. }) { Pool.evict(id) }
-        reply
     }
-    fn route(request: viz.protocol.Request) -> viz.workspace.Route fails { sql.Error } {
+    fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
-            let out = s.workspace.route(request, new_key(), now())?
-            s.tell_clients(server)
+            let out = s.workspace.hear_back(errand, outcome)?
+            s.pass_on(config, mail, starts, server)
             out
         }
     }
-    fn came_back(errand: viz.workspace.Errand, reply: viz.protocol.Reply) -> viz.protocol.Reply fails { sql.Error } {
+    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
-            let out = s.workspace.came_back(errand, reply)?
-            s.tell_clients(server)
-            out
-        }
-    }
-    fn gave_up(errand: viz.workspace.Errand, silence: viz.away.Silence) -> viz.protocol.Reply fails { sql.Error, viz.away.Silence } {
-        state.with_mutex { mut s =>
-            let out = s.workspace.gave_up(errand, silence)?
-            s.tell_clients(server)
+            let out = s.workspace.opened(visit, outcome, now())?
+            s.pass_on(config, mail, starts, server)
             out
         }
     }
@@ -152,9 +128,6 @@ layer OpenDesk(
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s => s.workspace.follow(turn, step, change, now())? }
     }
-    fn note_session(turn: viz.types.TurnId, session: acp.SessionId) fails { sql.Error } {
-        state.with_mutex { mut s => s.workspace.note_session(turn, session)? }
-    }
     fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
             wrap_up(mut s.workspace, turn, end, change)?
@@ -169,86 +142,13 @@ layer OpenDesk(
     }
 }
 
-/// Asks a live session what `harness` offers (probing outside the workspace mutex).
-priv fn ask_settings(
-    state: std.sync.Shared<std.sync.Mutex<State>>, dir: str, config: viz.config.Config,
-    mail: Vec<std.sync.Channel<viz.connector.Outgoing>>, starts: std.sync.Channel<viz.workspace.Start>,
-    server: http.ServerHandle, thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>,
-) -> viz.protocol.Reply needs { Pool, sql.Db, std.sys.Clock, http.SseHub, viz.git.Git } fails { sql.Error } {
-    let (target, busy): (std.Result<viz.workspace.ProbeTarget, str>, bool) = state.with_mutex { mut s =>
-        let is_busy = if thread is .Some(id) { s.workspace.is_busy(id) } else { false }
-        (s.workspace.probe_target(thread, harness, dir)?, is_busy)
-    }
-    let resolved = match target { .Ok(t) => t, .Err(why) => return .Refused { why } }
-    // A running turn already reported its live settings into `seats`; avoid spawning a duplicate session for it.
-    if busy {
-        return state.with_mutex { mut s => s.workspace.handle(.Settings { thread, harness: harness.clone() }, now())? }
-    }
-    let probed = Pool.probe(resolved, []) catch { ProbeError { why } => return .Refused { why } }
-    if thread is .Some(id) {
-        let _ = state.with_mutex { mut s =>
-            let r = s.workspace.apply_live_settings(id, resolved.harness, probed.session_id, probed.settings, [])?
-            s.pass_on(config, mail, starts, server)
-            r
-        }
-    }
-    .Settings { harness: resolved.harness, settings: viz.settings.tuned(probed.settings, resolved.picks) }
-}
-
-/// Opens and tunes a live session before creating a thread with initial picks, so invalid picks fail immediately.
-priv fn ask_create_tuned(
-    state: std.sync.Shared<std.sync.Mutex<State>>, config: viz.config.Config,
-    mail: Vec<std.sync.Channel<viz.connector.Outgoing>>, starts: std.sync.Channel<viz.workspace.Start>,
-    server: http.ServerHandle, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>,
-    title: str, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>, key: Option<viz.types.StartKey>,
-) -> viz.protocol.Reply needs { Pool, sql.Db, std.sys.Clock, http.SseHub, viz.git.Git } fails { sql.Error } {
-    let target = state.with_mutex { mut s => s.workspace.probe_target(.None, harness, dir)? }
-    let resolved = match target { .Ok(t) => t, .Err(why) => return .Refused { why } }
-    let probed = Pool.probe(resolved, picks) catch { ProbeError { why } => return .Refused { why } }
-    let reply = state.with_mutex { mut s =>
-        let created = s.workspace.handle(.Create { dir: dir.clone(), branch: branch.clone(), harness: .Some(resolved.harness.clone()), title: title.clone(), parent, picks: [], key: key.clone() }, now())?
-        if created is .Created { thread } {
-            let _ = s.workspace.apply_live_settings(thread, resolved.harness, probed.session_id, probed.settings, picks)?
-        }
-        s.pass_on(config, mail, starts, server)
-        created
-    }
-    if reply is .Created { thread } { Pool.adopt(dir, resolved.harness, thread) }
-    reply
-}
-
-/// Changes a thread's harness or tunes its live session directly when idle.
-priv fn ask_set(
-    state: std.sync.Shared<std.sync.Mutex<State>>, config: viz.config.Config,
-    mail: Vec<std.sync.Channel<viz.connector.Outgoing>>, starts: std.sync.Channel<viz.workspace.Start>,
-    server: http.ServerHandle, thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick>,
-) -> viz.protocol.Reply needs { Pool, sql.Db, std.sys.Clock, http.SseHub, viz.git.Git } fails { sql.Error } {
-    let (target, busy, switching): (std.Result<viz.workspace.ProbeTarget, str>, bool, bool) = state.with_mutex { mut s =>
-        let current = viz.store.thread(thread)?
-        let is_switch = if current is .Some(t) && harness is .Some(next) { t.harness != next } else { false }
-        (s.workspace.probe_target(.Some(thread), harness, "/")?, s.workspace.is_busy(thread), is_switch)
-    }
-    let resolved = match target { .Ok(t) => t, .Err(why) => return .Refused { why } }
-    if switching { Pool.evict(thread) }
-    if busy || picks.is_empty() {
-        return state.with_mutex { mut s =>
-            let out = s.workspace.handle(.Set { thread, harness: harness.clone(), picks: picks.clone() }, now())?
-            s.pass_on(config, mail, starts, server)
-            out
-        }
-    }
-    let probed = Pool.probe(resolved, picks) catch { ProbeError { why } => return .Refused { why } }
-    state.with_mutex { mut s =>
-        let out = s.workspace.apply_live_settings(thread, resolved.harness, probed.session_id, probed.settings, picks)?
-        s.pass_on(config, mail, starts, server)
-        out
-    }
-}
-
+/// Hands on whatever the workspace left for others.
 priv fn State.pass_on(
     mut s: State, config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     starts: std.sync.Channel<viz.workspace.Start>, server: http.ServerHandle,
-) needs { std.sys.Clock, http.SseHub } {
+) needs { Pool, std.sys.Clock, http.SseHub } {
+    // Before anything else can start in a session that has to go.
+    for care in s.workspace.take_upkeep() { Pool.mind(care) }
     for post in s.workspace.take_posts() {
         for i in 0..config.bots.len() {
             if config.bots[i].name == post.bot { let _ = mail[i].send(post.message.clone()) }

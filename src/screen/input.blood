@@ -40,7 +40,8 @@ fn Screen.items(s: Screen) -> Vec<Item> {
         }
         .Results => for i in 0..s.hits.len() {
             let hit = s.hits[i]
-            options.push(Item { title: "${hit.title}  ·  ${hit.snippet}", index: i })
+            let machine = if s.model.index(hit.thread) is .Some(at) { s.model.threads[at].machine.clone() } else { Option<viz.types.MachineName>.None }
+            options.push(Item { title: "${hit.title}  ·  ${hit.snippet}", hint: if machine is .Some(name) { "$name" } else { "" }, index: i })
         }
     }
     if query.is_empty() { return options }

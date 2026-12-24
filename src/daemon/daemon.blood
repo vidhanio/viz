@@ -146,13 +146,10 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn run_turns() needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock } {
     while Desk.next_turn() is .Some(start) {
-        let trail = viz.git.Trail.begin(start.spec.cwd, start.spec.thread, start.turn)
-        let end = play(start, mut trail) catch {
-            std.sys.IoError { kind, path } => .Failed { error: "$path: ${kind.message()}" }
-            e => .Failed { error: "could not save what the harness said: $e" }
-        }
+        let trail = viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn)
+        let end = play(start, mut trail) catch { e => .Failed { error: "could not save what the harness said: $e" } }
         // A turn cut short by the daemon closing is marked interrupted with the others.
         if std.tasks.scope_cancelled() { return }
         // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
@@ -160,73 +157,35 @@ priv fn run_turns() needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std
     }
 }
 
-/// Moves bytes between a live session and its harness until the turn ends. Healthy idle sessions are parked back into `Pool`.
+/// Moves bytes between a session and its harness until the turn ends.
 priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.End
-    needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { sql.Error, std.sys.IoError }
+    needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock } fails { sql.Error }
 {
-    let checked = Pool.checkout(start.spec.thread, start.harness, start.spec.cwd, start.spec.origin)
-    let (process, session, from_warm) = match move checked {
-        .Some(Warm { process, session, .. }) => (move process, session, true)
-        .None => {
-            let opened = viz.run.Session.open(start.spec.cwd, start.spec.origin, start.spec.picks) catch {
-                e => return viz.run.failure(e)
-            }
-            let spawned = viz.run.Process.start(start.spec)?
-            (move spawned, opened, false)
-        }
-    }
-    let keep = false
-    defer if keep {
-        Pool.park(Warm {
-            thread: .Some(start.spec.thread), harness: start.harness.clone(), cwd: start.spec.cwd.clone(),
-            session, process, last_used_ns: std.sys.Clock.now(),
-        })
-    } else {
-        viz.run.Process.stop(move process)
-    }
-    if from_warm && session.session_id() is .Some(sid) { Desk.note_session(start.turn, sid)? }
-    if from_warm && !start.spec.picks.is_empty() {
-        let tune_err: Option<viz.store.End> = try { session.tune(start.spec.picks)?; .None } catch {
-            viz.settings.NotOffered { key, value, offers } =>
-                .Some(.Failed { error: viz.settings.NotOffered { key: key.clone(), value: value.clone(), offers: offers.clone() }.message() })
-            e => .Some(viz.run.failure(e))
-        }
-        if tune_err is .Some(end) { return end }
-    }
-    while !session.is_idle() {
-        if std.tasks.scope_cancelled() { session.hung_up() }
-        if beat_session(mut session, mut trail, Desk.commands(start.turn), { mut s => process.exchange_session(mut s)? },
-            { step, change => Desk.follow(start.turn, step, change)? }) is .Some(end)
-        { return end }
-    }
-    let prompt = if session.lost_session() { start.spec.afresh.clone() } else { start.spec.prompt.clone() }
-    let sent: Option<viz.store.End> = try { session.prompt(prompt)?; .None } catch { e => .Some(viz.run.failure(e)) }
-    if sent is .Some(end) { return end }
+    let Kept { place, session, link, since } = Pool.open(start.spec.place) catch { viz.workspace.NotOpened { why } => return .Failed { error: why } }
+    defer Pool.keep(Kept { place, session, link, since })
+    session.run(start.spec)
     loop {
         if std.tasks.scope_cancelled() { session.hung_up() }
-        if beat_session(mut session, mut trail, Desk.commands(start.turn), { mut s => process.exchange_session(mut s)? },
-            { step, change => Desk.follow(start.turn, step, change)? }) is .Some(end)
-        {
-            if session.is_idle() && !std.tasks.scope_cancelled() { keep = true }
+        if beat(mut session, mut trail, Desk.commands(start.turn), { mut s => link.exchange(mut s) }, { step, change => Desk.follow(start.turn, step, change)? }) is .Some(end) {
             return end
         }
     }
 }
 
-/// Moves a live session along by one `exchange`, forwarding steps and tool diffs. Both daemon and `InMemory` use this.
+/// Moves a turn along by one `exchange`, and passes on what happened to `follow`. Returns how it ended, if it has.
 @inline
-fn beat_session(
+fn beat(
     mut session: viz.run.Session, mut trail: viz.git.Trail, commands: Vec<viz.run.Command>,
     exchange: |mut viz.run.Session| -> (), follow: |viz.run.Step, Option<viz.change.Change>| -> (),
 ) -> Option<viz.store.End> needs { viz.git.Git, std.Log, std.sys.Clock } {
     for command in commands { session.order(command, std.sys.Clock.now()) }
-    if session.take_turn_end(std.sys.Clock.now()) is .Some(end) { return .Some(end) }
+    if session.take_end(std.sys.Clock.now()) is .Some(end) { return .Some(end) }
     exchange(mut session)
     for step in session.take_steps() {
         let change: Option<viz.change.Change> = if step is .Wrote(_) { trail.changed() } else { .None }
         follow(step, change)
     }
-    session.take_turn_end(std.sys.Clock.now())
+    session.take_end(std.sys.Clock.now())
 }
 
 /// Records how a turn went, and what happened to files after its last step.

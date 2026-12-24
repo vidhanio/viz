@@ -52,20 +52,19 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
     }
 }
 
-/// Answers a client, asking another machine if it is about a thread there. If that one is silent, `owing` hears.
-fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply needs { Desk, Links } fails { sql.Error, viz.away.Silence } {
-    match Desk.route(request)? {
-        .Here(local) => Desk.ask(local)?
-        .Answered(reply) => reply
-        .There(errand) => {
-            let outcome = try Links.ask(errand.machine, errand.request)
-            match outcome {
-                .Ok(reply) => Desk.came_back(errand, reply)?
-                .Err(silence) => {
-                    defer { let _ = owing.send(()) }
-                    Desk.gave_up(errand, silence)?
-                }
+/// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
+fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply needs { Desk, Links, Pool } fails { sql.Error, viz.away.Silence } {
+    let step = Desk.begin(request)?
+    loop {
+        step = match step {
+            .Answered(reply) => return reply
+            .Unknown => fail viz.away.Silence.Lost
+            .Ask(errand) => {
+                let outcome = try Links.ask(errand.machine, errand.request)
+                if outcome is .Err(_) { let _ = owing.send(()) }
+                Desk.hear_back(errand, outcome)?
             }
+            .Visit(visit) => return Desk.opened(visit, try Pool.visit(visit))?
         }
     }
 }
@@ -102,7 +101,7 @@ fn keep_reminding(owing: std.sync.Channel<()>) needs { Desk, Links, std.Log, std
 priv fn remind() -> bool needs { Desk, Links } fails { sql.Error } {
     for errand in Desk.owed()? {
         let outcome = try Links.ask(errand.machine, errand.request)
-        if outcome is .Ok(reply) { let _ = Desk.came_back(errand, reply)? }
+        if outcome is .Ok(_) { let _ = Desk.hear_back(errand, outcome)? }
     }
     Desk.owed()?.is_empty()
 }

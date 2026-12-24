@@ -1,0 +1,106 @@
+/// How a request is answered. The workspace decides everything and does nothing outside its database and Git: `begin` returns
+/// the answer, or the one thing that has to be done first. Whoever does it hands the outcome back, until there is an answer.
+/// The daemon and its stand-in for tests differ only in how they do these things.
+namespace viz.workspace
+
+pub enum Step {
+    Answered(viz.protocol.Reply)
+    /// Ask another machine, and pass on what comes of it to `hear_back`.
+    Ask(Errand)
+    /// Have a session with a harness ready, and pass it on to `opened`.
+    Visit(Visit)
+    /// It was asked, but the answer was lost, and nobody can know whether it was done.
+    Unknown
+}
+
+/// Something to ask another machine.
+@derive(Eq, Show)
+pub struct Errand { pub machine: viz.types.MachineName, pub request: viz.protocol.Request, purpose: Purpose }
+
+@derive(Eq, Show)
+enum Purpose {
+    /// It is about this thread of ours, which is over there.
+    Relay { thread: viz.types.ThreadId }
+    Search(Hunt)
+}
+
+/// A session that is needed at `place`, with the harness set to `picks`.
+pub struct Visit { pub place: viz.run.Place, pub picks: Vec<viz.settings.Pick>, reason: Reason }
+
+enum Reason {
+    /// Someone wants to know what there is to choose.
+    Look
+    /// The owner chose these for the thread.
+    Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
+    Create(Wish)
+}
+
+/// What a session that was visited says of itself.
+pub struct Opened { pub session: Option<acp.SessionId>, pub settings: Vec<viz.settings.Setting> }
+
+/// There is no session, because of `why`.
+@derive(Eq, Show)
+pub struct NotOpened { pub why: str }
+
+/// What to do with sessions that are kept idle.
+@derive(Eq, Show)
+pub enum Upkeep {
+    /// What the thread's sessions remember is no longer so.
+    Drop { thread: viz.types.ThreadId }
+    /// This one was opened for a thread that didn't exist yet.
+    Give { session: acp.SessionId, thread: viz.types.ThreadId }
+}
+
+/// Starts on `request`. `key` is one that was never used.
+pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz.types.StartKey, now: viz.types.Moment) -> Step
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    if w.relay(request)? is .Some(step) { return step }
+    .Answered(match request {
+        .Create { dir, branch, harness, title, parent, picks } =>
+            return w.create(Wish { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }, now)?
+        .CreateOn { machine, dir, from, branch, harness, title, parent, picks } => {
+            let wish = Wish { dir: from.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }
+            return w.send_away(machine, dir, wish, key, now)?
+        }
+        .Host { order } => return w.receive(order, now)?
+        .Set { thread, harness, picks } => return w.set(thread, harness, picks)?
+        .Settings { thread, harness } => return w.settings(thread, harness)?
+        .Search { query } => return w.hunt(query)?.next()
+        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
+        .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
+        .Open { thread } => w.open(thread)?
+        .Send { thread, prompt, hurry } => {
+            if w.find(thread) is .Some(i) { w.add(i, prompt, hurry, now)?; .Done } else { w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
+        }
+        .Hurry { thread } => {
+            if w.find(thread) is .Some(i) { w.hurry(i) }
+            .Done
+        }
+        .Unsend { thread } => {
+            if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { refused("nothing is waiting") }
+        }
+        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
+        .Answer { thread, question, answer } => w.answer(thread, question, answer)
+        .Undo { thread, from } => w.undo_turns(thread, from)?
+        .Redo { thread } => w.redo_turns(thread)?
+        .Changes { thread, turn } => w.changes(thread, turn)?
+        .Rename { thread, title } => {
+            viz.store.rename_thread(thread, title)?
+            w.thread_changed(thread)?
+            .Done
+        }
+        .Archive { thread, archived } => {
+            viz.store.archive_thread(thread, archived)?
+            w.thread_changed(thread)?
+            .Done
+        }
+        .Delete { thread } => w.delete(thread)?
+        .Remind { thread, when, prompt } => w.remind(thread, when, prompt, now)?
+        .Timers => .Timers { timers: viz.store.timers()? }
+        .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
+        .Message { thread, bot, text } => w.message(thread, bot, text, now)?
+        .Discord { thread, action } => w.call(thread, action)?
+        .SearchHere { query } => found_here(query)?
+    })
+}

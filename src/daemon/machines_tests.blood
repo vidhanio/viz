@@ -149,6 +149,9 @@ test "what runs on another machine is listed here too, with its children and bot
                     assert viz.client.Daemon.ask(.Archive { thread: known.id, archived: true })? == .Done
                     settle()
                     assert !sh("threads")?.contains("theirs") && listed_there()?.len() == 2
+                    // It is archived, but not forgotten.
+                    let found = sh("search hello")?
+                    assert found.starts_with("$id\t") && found.contains("theirs\thello") && !found.contains("\n")
                 }
             }
         }
@@ -183,6 +186,9 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.A
         // Waiting that never ends is `down` here.
         assert waited.contains("made") || waited != "viz: down" && sh("wait $id")?.contains("made")
     }
+    // Whatever can't be searched is named.
+    let found = sh("search hello")?
+    assert found.starts_with("$id\t") || found == "# laptop can't be reached, so it wasn't searched"
     assert listed_there()?.len() == 1
     settle()
     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }

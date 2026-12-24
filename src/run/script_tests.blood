@@ -12,20 +12,21 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
     let spec = harness("")
     spec.prompt = prompt.clone()
     spec.picks = picks.clone()
-    let turn = Turn.new(spec)?
+    let session = Session.open(spec.place.cwd, spec.place.origin)?
+    session.run(spec)
     let said: Vec<str> = []
     let cancel_at = cancel_after
     let now: u64 = 0
     loop {
-        if cancel_at is .Some(at) && now >= at { turn.order(.Cancel, now); cancel_at = .None }
-        if turn.end(now) is .Some(end) { return Went { end, said: std.text.join(said, "|"), took_ns: now } }
+        if cancel_at is .Some(at) && now >= at { session.order(.Cancel, now); cancel_at = .None }
+        if session.take_end(now) is .Some(end) { return Went { end, said: std.text.join(said, "|"), took_ns: now } }
         now += TICK_NS
-        agent.exchange(mut turn)
+        agent.exchange(mut session)
         if agent.take_command() is .Some(command) { agent.ran("ran $command") }
-        for step in turn.take_steps() {
+        for step in session.take_steps() {
             match step {
                 .Heard(.Text(text)) => said.push(text.clone())
-                .Heard(_) => {}
+                .Heard(_) | .Opened(_) => {}
                 .Settled(settings) => said.push(std.text.join([s.current.clone() for s in settings], ","))
                 .Wrote(tool) => said.push("wrote ${tool.as_str()}")
             }
@@ -51,7 +52,7 @@ test "whenever a turn is cancelled, it stops, and only a deaf agent is waited ou
     assert deaf.end is .Cancelled && deaf.took_ns <= wait + PATIENCE_NS + 100_000_000
 }
 
-priv fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
+fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
 
 test "an agent works as it was set, however late it answers" (seed: u64) {
     // The script's effort goes back to low whenever its model changes.

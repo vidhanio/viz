@@ -1,7 +1,7 @@
 namespace viz.workspace
 
-/// Every running turn, and the rules for what clients may ask of them. It does no process or socket
-/// work itself: it leaves turns to start, commands for running turns, and updates for clients.
+/// Every running turn, and the rules for what clients may ask of them. It does no process or socket work itself: it leaves
+/// turns to start, commands for running turns, updates for clients and word for whoever keeps idle sessions.
 pub struct Workspace {
     harnesses: Map<viz.types.HarnessName, viz.config.Harness>
     default_harness: Option<viz.types.HarnessName>
@@ -17,6 +17,9 @@ pub struct Workspace {
     silent: Vec<viz.types.MachineName>
     last_call: viz.types.CallId
     updates: Vec<viz.protocol.Update>
+    upkeep: Vec<Upkeep>
+    /// Where to have a session that is about no directory.
+    home: str
 }
 
 /// Something for a bot's connector to deliver.
@@ -24,16 +27,21 @@ pub struct Workspace {
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
 
 /// A turn to run.
-pub struct Start { pub turn: viz.types.TurnId, pub harness: viz.types.HarnessName, pub spec: viz.run.Spec }
+pub struct Start { pub thread: viz.types.ThreadId, pub turn: viz.types.TurnId, pub spec: viz.run.Spec }
 
-pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = []) -> Workspace {
+pub fn Workspace.new(
+    harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone,
+    on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
+) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [],
+        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], upkeep: [], home: home.clone(),
     }
 }
 
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
+
+pub fn Workspace.take_upkeep(mut w: Workspace) -> Vec<Upkeep> { std.mem.take(mut w.upkeep) }
 
 pub fn Workspace.take_posts(mut w: Workspace) -> Vec<Post> { std.mem.take(mut w.posts) }
 
@@ -58,63 +66,6 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
         }
     }
     std.mem.take(mut w.updates)
-}
-
-pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
-    match request {
-        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
-        .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
-        .Create { dir, branch, harness, title, parent, picks, key } => w.create(dir, branch, harness, title, parent, picks, key, now)?
-        // `route` turns these into something else.
-        .CreateOn { .. } | .Host { .. } => refused("that needs another machine")
-        .Set { thread, harness, picks } => w.set(thread, harness, picks)?
-        .Settings { thread, harness } => w.settings(thread, harness)?
-        .Open { thread } => w.open(thread)?
-        .Send { thread, prompt, hurry } => {
-            let .Some(i) = w.find(thread) else { return w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
-            w.add(i, prompt, hurry, now)?
-            .Done
-        }
-        .Hurry { thread } => {
-            if w.find(thread) is .Some(i) { w.hurry(i) }
-            .Done
-        }
-        .Unsend { thread } => {
-            if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { return .Unsent { prompt: prompt.clone() } }
-            refused("nothing is waiting")
-        }
-        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
-        .Answer { thread, question, answer } => w.answer(thread, question, answer)
-        .Undo { thread, from } => w.undo_turns(thread, from)?
-        .Redo { thread } => w.redo_turns(thread)?
-        .Changes { thread, turn } => w.changes(thread, turn)?
-        .Rename { thread, title } => {
-            viz.store.rename_thread(thread, title)?
-            w.thread_changed(thread)?
-            .Done
-        }
-        .Archive { thread, archived } => {
-            viz.store.archive_thread(thread, archived)?
-            w.thread_changed(thread)?
-            .Done
-        }
-        .Delete { thread } => {
-            if w.find(thread) is .Some { return refused("stop the thread before deleting it") }
-            // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
-            if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
-            viz.store.delete_thread(thread)?
-            w.updates.push(.Deleted { thread })
-            .Done
-        }
-        .Remind { thread, when, prompt } => w.remind(thread, when, prompt, now)?
-        .Timers => .Timers { timers: viz.store.timers()? }
-        .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
-        .Message { thread, bot, text } => w.message(thread, bot, text, now)?
-        .Discord { thread, action } => w.call(thread, action)?
-        .Search { query } => .Hits { hits: viz.store.search(query, 20u64)? }
-    }
 }
 
 /// Gives a thread a prompt that waits for the whole turn, unlike one from a client, which goes in between tools.
@@ -148,7 +99,7 @@ priv fn Workspace.fire(mut w: Workspace, timer: viz.store.Timer, now: viz.types.
     w.deliver(timer.thread, timer.prompt, .Some(timer.source()), now)?
 }
 
-priv fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str, prompt: str, now: viz.types.Moment) -> viz.protocol.Reply
+fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str, prompt: str, now: viz.types.Moment) -> viz.protocol.Reply
     needs { sql.Db } fails { sql.Error }
 {
     if viz.store.thread(thread)? is .None { return refused("there is no thread $thread") }
@@ -160,6 +111,7 @@ priv fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str
 /// Something happened in `turn`. `change` is what it did to files, if anything.
 pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     match step {
+        .Opened(session) => if w.find_turn(turn) is .Some(i) { viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)? }
         .Heard(event) => w.heard(turn, event, now)?
         .Settled(settings) => w.settled(turn, settings)?
         .Wrote(tool) => if change is .Some(done) { w.changed(turn, .Some(tool.clone()), done)? }
@@ -170,7 +122,6 @@ pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.
 pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Event, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     match event {
-        .Ready { session } => viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)?
         // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
         .Permission { id, title, choices } => match acp.grant(choices) {
             .Some(choice) => w.live[i].commands.push(.Choose { id: id.clone(), choice: .Some(choice) })
@@ -199,16 +150,10 @@ pub fn Workspace.settled(mut w: Workspace, turn: viz.types.TurnId, settings: Vec
     let .Some(i) = w.find_turn(turn) else { return }
     let id = w.live[i].thread
     let harness = w.live[i].harness.clone()
-    let seat = viz.store.seat(id, harness)? ?? viz.store.Seat {}
+    let seat = seat_in(id, harness)?
     let picks = viz.settings.follow(seat.picks, seat.settings, settings)
     viz.store.save_settings(id, harness, settings, picks)?
     w.thread_changed(id)?
-}
-
-/// Records that `turn` ran on an already-warm `session`, advancing `seat.seen` so later turns don't resend handoff.
-pub fn Workspace.note_session(mut w: Workspace, turn: viz.types.TurnId, session: acp.SessionId) needs { sql.Db } fails { sql.Error } {
-    let .Some(i) = w.find_turn(turn) else { return }
-    viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)?
 }
 
 /// Files changed while `turn` ran, by `tool` if one was running.
@@ -256,6 +201,16 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
     w.tell_person(bot, prompt.source, "I couldn't start: $why")
 }
 
+fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    if w.find(thread) is .Some { return refused("stop the thread before deleting it") }
+    // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
+    if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
+    viz.store.delete_thread(thread)?
+    w.updates.push(.Deleted { thread })
+    w.upkeep.push(.Drop { thread })
+    .Done
+}
+
 fn refused(why: str) -> viz.protocol.Reply { .Refused { why: why.clone() } }
 
 fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> {
@@ -268,43 +223,7 @@ priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64>
     .None
 }
 
-/// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
-priv fn place(dir: str, branch: Option<str>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
-    if branch is .Some(name) { return viz.git.Git.add_worktree(dir, name)? }
-    viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() }
-}
-
-priv fn Workspace.create(
-    mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
-    picks: Vec<viz.settings.Pick>, key: Option<viz.types.StartKey>, now: viz.types.Moment,
-) -> viz.protocol.Reply
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
-    if key is .Some(asked) && viz.store.thread_started_as(asked)? is .Some(thread) { return .Created { thread } }
-    let .Some(harness) = if wanted is .Some { wanted.clone() } else { w.default_harness.clone() } else {
-        return refused("say which harness to use, or set default_harness")
-    }
-    if !w.harnesses.contains(harness) { return refused("no harness is called $harness") }
-    if parent is .Some(id) && viz.store.thread(id)? is .None { return refused("there is no thread $id to work for") }
-    // Agents hand on what they work with. Fresh threads start from the harness's own live defaults.
-    let seat = match parent {
-        .Some(id) => seat_in(id, harness)?
-        .None => viz.store.Seat {}
-    }
-    let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
-    let at = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
-    let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent, started_as: key.clone(),
-    }, now)?
-    if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
-        for sibling in viz.store.note_origin(at.root, origin)? { if sibling != id { w.thread_changed(sibling)? } }
-    }
-    viz.store.save_settings(id, harness, seat.settings, settled)?
-    w.thread_changed(id)?
-    .Created { thread: id }
-}
-
-priv fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let turns: Vec<viz.protocol.PastTurn> = []
     for turn in viz.store.turns(id, .None, 50)? {
@@ -321,7 +240,7 @@ priv fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Rep
     .Opened { thread, turns, questions, followup }
 }
 
-priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
+fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
     needs { sql.Db } fails { sql.Error }
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
@@ -332,11 +251,7 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
         viz.store.Busy {} => return refused("the thread is busy")
         _ => ?
     }
-    let seat = viz.store.seat(id, thread.harness)? ?? viz.store.Seat {}
-    let origin: acp.Origin = match seat.session {
-        .Some(session) => .Resume(session.clone())
-        .None => .New
-    }
+    let seat = seat_in(id, thread.harness)?
     let missed = catch_up(id, missed_turns(id, seat.seen, turn)?)
     // Harnesses clean up old sessions.
     let whole = if seat.session is .None { "" } else { catch_up(id, missed_turns(id, .None, turn)?) }
@@ -345,7 +260,9 @@ priv fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
-    w.starts.push(Start { turn, harness: thread.harness.clone(), spec: viz.run.Spec { harness, thread: id, cwd: thread.cwd.clone(), origin, prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() } })
+    w.starts.push(Start {
+        thread: id, turn, spec: viz.run.Spec { place: place_in(thread, thread.harness, harness, seat), prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() },
+    })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })
     }

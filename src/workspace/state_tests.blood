@@ -19,6 +19,22 @@ priv fn begin() -> (Workspace, viz.types.ThreadId) needs { sql.Db, viz.git.Git, 
     (w, id)
 }
 
+/// What `request` is answered with, where every harness is there and offers two models.
+fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    match w.begin(request, viz.types.StartKey.new("unused"), now)? {
+        .Answered(reply) => reply
+        .Unknown => refused("nobody knows")
+        .Ask(errand) => refused("${errand.machine} would be asked")
+        .Visit(visit) => w.opened(visit, .Ok(offering(visit)), now)?
+    }
+}
+
+/// A session with a harness that offers two models.
+fn offering(visit: Visit) -> Opened {
+    let session = match visit.place.origin { .Resume(id) => id.clone(), .New => acp.SessionId.new("new") }
+    Opened { session: .Some(session), settings: model("small") }
+}
+
 priv fn harnesses() -> Map<viz.types.HarnessName, viz.config.Harness> {
     let all: Map<viz.types.HarnessName, viz.config.Harness> = Map.new()
     all.insert(viz.types.HarnessName.new("claude"), viz.config.Harness { command: ["claude-acp"], env: Map.new() })
@@ -196,13 +212,13 @@ test "the next turn resumes the harness's session" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        w.heard(turn, .Ready { session: acp.SessionId.new("abc"), modes: .None, options: [] })?
+        w.follow(turn, .Opened(acp.SessionId.new("abc")), .None)?
         w.ended(turn, .Completed, at(3))?
         viz.store.save_entry(turn, 0, .Text { text: "done" })?
         let _ = w.handle(.Send { thread, prompt: "two", hurry: false }, at(4))?
         let starts = w.take_starts()
         assert starts.len() == 1
-        assert starts[0].spec.origin == .Resume(acp.SessionId.new("abc"))
+        assert starts[0].spec.place.origin == .Resume(acp.SessionId.new("abc"))
         assert starts[0].spec.prompt == "two" && starts[0].spec.afresh.contains("User: one") && starts[0].spec.afresh.ends_with("two")
     }
 }

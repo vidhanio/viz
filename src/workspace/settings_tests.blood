@@ -2,7 +2,7 @@ namespace viz.workspace
 
 priv fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
 
-priv fn model(current: str) -> Vec<viz.settings.Setting> {
+fn model(current: str) -> Vec<viz.settings.Setting> {
     [viz.settings.Setting {
         key: "model", name: "Model", current: current.clone(), id: "m", control: .Select
         choices: [viz.settings.Choice { value: "small", name: "Small" }, viz.settings.Choice { value: "large", name: "Large" }]
@@ -26,7 +26,7 @@ priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session:
     let _ = w.handle(.Send { thread, prompt: prompt.clone(), hurry: false }, at(2))?
     let starts = w.take_starts()
     let start = starts.remove(0) ?? { fail std.NotFound {} }
-    w.heard(start.turn, .Ready { session: acp.SessionId.new(session), modes: .None, options: [] })?
+    w.follow(start.turn, .Opened(acp.SessionId.new(session)), .None)?
     w.settled(start.turn, model("small"))?
     w.heard(start.turn, .Text(answer.clone()))?
     w.ended(start.turn, .Completed, at(3))?
@@ -41,12 +41,12 @@ test "a thread takes its conversation to another harness, and back to the sessio
         assert work(mut w, thread, "first", "c1", "one")?.prompt == "first"
         assert w.handle(.Set { thread, harness: .Some(codex), picks: [] }, at(4))? is .Done
         let moved = work(mut w, thread, "second", "x1", "two")?
-        assert moved.origin is .New && moved.harness.command == ["codex-acp"]
+        assert moved.place.origin is .New && moved.place.config.command == ["codex-acp"]
         assert moved.prompt.contains("User: first\nAgent: one") && moved.prompt.ends_with("second")
         assert work(mut w, thread, "third", "x1", "three")?.prompt == "third"
         let _ = w.handle(.Set { thread, harness: .Some(claude), picks: [] }, at(4))?
         let back = work(mut w, thread, "fourth", "c1", "four")?
-        assert back.origin == .Resume(acp.SessionId.new("c1"))
+        assert back.place.origin == .Resume(acp.SessionId.new("c1"))
         assert !back.prompt.contains("first") && back.prompt.contains("Agent: two") && back.prompt.contains("Agent: three")
         assert viz.store.turns(thread, .None, 9)?[3].prompt == "fourth"
     }
@@ -66,5 +66,31 @@ test "a pick is checked, kept for the next turn, and inherited only by children"
         // An unrelated fresh thread starts clean rather than inheriting a cached global pick.
         let .Created { thread: peer } = create(mut w, .None, [])? else { assert false; return }
         assert chosen(peer)?.is_empty()
+    }
+}
+
+test "looking at what another harness offers changes nothing in the thread" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let codex = viz.types.HarnessName.new("codex")
+        let before = viz.store.thread(thread)?
+        let seen = w.handle(.Settings { thread: .Some(thread), harness: .Some(codex.clone()) }, at(4))?
+        assert seen is .Settings { harness, settings } && harness == codex && settings.len() == 1
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).harness == (before ?? fail std.NotFound {}).harness
+    }
+}
+
+test "a session opened by looking knows nothing of the conversation, unless it is the one that had it" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let _ = work(mut w, thread, "first", "c1", "one")?
+        let look = viz.protocol.Request.Settings { thread: .Some(thread), harness: .None }
+        let _ = w.handle(look, at(4))?
+        assert work(mut w, thread, "second", "c1", "two")?.prompt == "second"
+
+        let .Visit(visit) = w.begin(look, viz.types.StartKey.new("unused"), at(5))? else { assert false; return }
+        let _ = w.opened(visit, .Ok(Opened { session: .Some(acp.SessionId.new("c2")), settings: model("small") }), at(5))?
+        let third = work(mut w, thread, "third", "c2", "three")?
+        assert third.place.origin == .Resume(acp.SessionId.new("c2")) && third.prompt.contains("User: first") && third.prompt.contains("Agent: two")
     }
 }

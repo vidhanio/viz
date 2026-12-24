@@ -394,3 +394,23 @@ test "a cold harness answers settings live and creates tuned threads in one step
         }
     }
 }
+
+test "threads never share a session, whoever else asks their harness something" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, InMemory(config, seed) } {
+            let first = sh("new --effort high first")?
+            let _ = sh("send $first options")?
+            settle()
+            // The script keeps its effort for as long as a session lives, so whoever got the first one's would show it.
+            assert sh("settings mock")?.contains("effort\tlow\tlow high")
+            let second = sh("new --model large second")?
+            for id in [first.clone(), second.clone()] { let _ = sh("send $id options")?; settle() }
+            assert sh("show $first")?.contains("model=small effort=high") && sh("show $second")?.contains("model=large effort=low")
+        }
+    }
+}

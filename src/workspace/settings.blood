@@ -1,14 +1,5 @@
+/// What harnesses offer and what the owner chose from it. Harnesses are asked each time, as only they know.
 namespace viz.workspace
-
-/// What the daemon needs in order to open or reuse a live session outside the workspace lock.
-pub struct ProbeTarget {
-    pub harness: viz.types.HarnessName
-    pub config: viz.config.Harness
-    pub cwd: str
-    pub origin: acp.Origin
-    pub picks: Vec<viz.settings.Pick>
-    pub thread: Option<viz.types.ThreadId>
-}
 
 /// `old` with the owner's new picks on top, checked against what the harness offers.
 fn settle_all(offered: [viz.settings.Setting], old: [viz.settings.Pick], more: [viz.settings.Pick]) -> Vec<viz.settings.Pick>
@@ -24,75 +15,80 @@ fn seat_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> viz.st
     viz.store.seat(thread, harness)? ?? viz.store.Seat {}
 }
 
-/// Resolves which harness, directory and existing session a live probe should talk to.
-pub fn Workspace.probe_target(
-    w: Workspace, id: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>, fallback_dir: str,
-) -> std.Result<ProbeTarget, str> needs { sql.Db } fails { sql.Error } {
-    let (own, cwd): (Option<viz.types.HarnessName>, str) = match id {
-        .Some(thread) => match viz.store.thread(thread)? {
-            .Some(found) => (.Some(found.harness.clone()), found.cwd.clone())
-            .None => return .Err("there is no thread $thread")
-        }
-        .None => (w.default_harness.clone(), fallback_dir.clone())
-    }
-    let .Some(name) = if harness is .Some { harness.clone() } else { own } else { return .Err("say which harness") }
-    let config = w.harnesses.get(name) catch { std.NotFound {} => return .Err("no harness is called $name") }
-    let (origin, picks): (acp.Origin, Vec<viz.settings.Pick>) = match id {
-        .Some(thread) => {
-            let seat = seat_in(thread, name)?
-            let o: acp.Origin = match seat.session { .Some(s) => .Resume(s.clone()), .None => .New }
-            (o, seat.picks.clone())
-        }
-        .None => (.New, [])
-    }
-    .Ok(ProbeTarget { harness: name, config, cwd, origin, picks, thread: id })
-}
-
-/// Whether `thread` has a turn running right now.
-pub fn Workspace.is_busy(w: Workspace, thread: viz.types.ThreadId) -> bool { w.find(thread) is .Some }
-
-/// Persists what a live session reported (and optionally tuned to) for `thread`.
-pub fn Workspace.apply_live_settings(
-    mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.HarnessName,
-    session: Option<acp.SessionId>, settings: Vec<viz.settings.Setting>, more_picks: Vec<viz.settings.Pick>,
-) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
-    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
-    let seat = seat_in(id, harness)?
-    let settled = settle_all(settings.view_of(), seat.picks, more_picks) catch { e => return refused(e.message()) }
-    if harness != thread.harness { viz.store.change_harness(id, harness)? }
-    if session is .Some(sid) { viz.store.save_warm_session(id, harness, sid)? }
-    viz.store.save_settings(id, harness, settings.view_of(), settled)?
-    w.thread_changed(id)?
-    .Done
+/// Where `thread` talks to `harness`, which has `seat` in it.
+fn place_in(thread: viz.store.Thread, harness: viz.types.HarnessName, config: viz.config.Harness, seat: viz.store.Seat) -> viz.run.Place {
+    let origin: acp.Origin = if seat.session is .Some(session) { .Resume(session.clone()) } else { .New }
+    viz.run.Place { thread: .Some(thread.id), harness: harness.clone(), config: config.clone(), cwd: thread.cwd.clone(), origin }
 }
 
 /// Takes effect with the next turn, so a running one is left alone.
-fn Workspace.set(mut w: Workspace, id: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick>) -> viz.protocol.Reply
+fn Workspace.set(mut w: Workspace, id: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, more: Vec<viz.settings.Pick>) -> Step
     needs { sql.Db } fails { sql.Error }
 {
-    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
-    let next = harness ?? thread.harness.clone()
-    if !w.harnesses.contains(next) { return refused("no harness is called $next") }
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    let next = harness ?? thread.harness
+    let config = w.harnesses.get(next) catch { std.NotFound {} => return .Answered(refused("no harness is called $next")) }
     let seat = seat_in(id, next)?
-    let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
-    if next != thread.harness { viz.store.change_harness(id, next)? }
-    viz.store.save_settings(id, next, seat.settings, settled)?
-    w.thread_changed(id)?
+    if more.is_empty() || w.find(id) is .Some { return .Answered(w.choose(id, next, seat.settings, more)?) }
+    .Visit(Visit { place: place_in(thread, next, config, seat), picks: viz.settings.merge(seat.picks, more), reason: .Set { thread: id, more: more.clone() } })
+}
+
+/// The owner chose `harness` for the thread, and `more` from what it offers.
+priv fn Workspace.choose(mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.HarnessName, offered: Vec<viz.settings.Setting>, more: Vec<viz.settings.Pick>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let seat = seat_in(id, harness)?
+    let picks = settle_all(offered, seat.picks, more) catch { e => return refused(e.message()) }
+    viz.store.change_harness(id, harness)?
+    w.learn(id, harness, offered, picks)?
     .Done
 }
 
-fn Workspace.settings(w: Workspace, id: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>) -> viz.protocol.Reply
+/// Keeps what `harness` offers and is to be set to in the thread.
+fn Workspace.learn(mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.HarnessName, offered: [viz.settings.Setting], picks: [viz.settings.Pick])
     needs { sql.Db } fails { sql.Error }
 {
-    let own: Option<viz.types.HarnessName> = match id {
-        .Some(thread) => match viz.store.thread(thread)? {
-            .Some(found) => .Some(found.harness.clone())
-            .None => return refused("there is no thread $thread")
-        }
-        .None => w.default_harness.clone()
+    viz.store.save_settings(id, harness, offered, picks)?
+    w.thread_changed(id)?
+}
+
+/// What there is to choose from `harness` in the thread, or in a new one.
+fn Workspace.settings(w: Workspace, thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>) -> Step needs { sql.Db } fails { sql.Error } {
+    let found: Option<viz.store.Thread> = if thread is .Some(id) { viz.store.thread(id)? } else { .None }
+    if thread is .Some(id) && found is .None { return .Answered(refused("there is no thread $id")) }
+    let wanted: Option<viz.types.HarnessName> = match (harness, found) {
+        (.Some(name), _) => .Some(name.clone())
+        (.None, .Some(t)) => .Some(t.harness.clone())
+        (.None, .None) => w.default_harness.clone()
     }
-    let .Some(name) = if harness is .Some { harness.clone() } else { own } else { return refused("say which harness") }
-    if !w.harnesses.contains(name) { return refused("no harness is called $name") }
-    let seat = match id { .Some(thread) => seat_in(thread, name)?, .None => viz.store.Seat {} }
-    .Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }
+    let .Some(name) = wanted else { return .Answered(refused("say which harness")) }
+    let config = w.harnesses.get(name) catch { std.NotFound {} => return .Answered(refused("no harness is called $name")) }
+    let .Some(t) = found else {
+        let place = viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .New }
+        return .Visit(Visit { place, picks: [], reason: .Look })
+    }
+    let seat = seat_in(t.id, name)?
+    // It said so when its turn began, and has no time for questions now.
+    if w.find(t.id) is .Some && name == t.harness { return .Answered(.Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }) }
+    .Visit(Visit { place: place_in(t, name, config, seat), picks: seat.picks, reason: .Look })
+}
+
+/// The session that was needed is ready, or isn't for a reason.
+pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Opened, NotOpened>, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    let said = match outcome { .Ok(said) => said, .Err(NotOpened { why }) => return refused(why) }
+    let harness = visit.place.harness
+    if visit.place.thread is .Some(id) {
+        if viz.store.thread(id)? is .None { return refused("there is no thread $id") }
+        if said.session is .Some(session) { viz.store.save_warm_session(id, harness, session)? }
+    }
+    match visit.reason {
+        .Look => {
+            if visit.place.thread is .Some(id) { w.learn(id, harness, said.settings, seat_in(id, harness)?.picks)? }
+            .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
+        }
+        .Set { thread, more } => w.choose(thread, harness, said.settings, more)?
+        .Create(wish) => w.make(wish, harness, .Some(said.clone()), now)?
+    }
 }

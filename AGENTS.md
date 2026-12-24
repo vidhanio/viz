@@ -81,10 +81,15 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 
 A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.
 
-The real daemon and the in-memory one share `beat` and `wrap_up` in `src/daemon/daemon.blood`. What a turn does goes there, not in either loop.
+Every request is decided in `src/workspace`. `begin` returns the answer, or the one thing to do first: ask another machine, or have a
+session ready (`src/workspace/step.blood`). A new request is a new arm there, never a branch in a daemon.
+
+The real daemon and the in-memory one only move bytes. They share `beat` and `wrap_up` (`src/daemon/daemon.blood`) for turns, `prepare`
+for sessions and `Shelf` (`src/daemon/idle.blood`) for idle ones. A `viz.run.Session` runs whole turns by itself. A session that a thread
+has talked in is never given to another thread.
 
 A thread belongs to the machine it runs on, which decides everything about it. Others only list it: whatever they show comes from
-that machine (`seen_away`), and whatever they are asked goes there (`route`). A listing is never listed again by a third machine.
+that machine (`seen_away`), and whatever they are asked goes there (`relay`). A listing is never listed again by a third machine.
 
 What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
 crash forgets it.

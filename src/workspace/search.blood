@@ -1,0 +1,66 @@
+/// Finds old turns here and on every other machine, one after the other.
+namespace viz.workspace
+
+/// How many turns a search finds at most.
+priv const MOST_HITS: u64 = 20
+
+/// A search under way.
+@derive(Eq, Show)
+struct Hunt {
+    query: str
+    hits: Vec<viz.store.Hit>
+    /// Machines still to be asked.
+    left: Vec<viz.types.MachineName>
+    /// Machines that couldn't be asked.
+    silent: Vec<viz.types.MachineName>
+}
+
+/// Begins here. Waiting for a machine that is known to be silent would only hold up what the others found.
+fn Workspace.hunt(w: Workspace, query: str) -> Hunt needs { sql.Db } fails { sql.Error } {
+    Hunt {
+        query: query.clone(), hits: viz.store.search(query, MOST_HITS)?, left: [machine.clone() for machine in w.machines if w.hears(machine)], silent: w.silent.clone(),
+    }
+}
+
+/// Asks the next machine, or answers with the newest of what all of them found.
+fn Hunt.next(move h: Hunt) -> Step {
+    if (try h.left.remove(0)) is .Ok(machine) {
+        return .Ask(Errand { machine: machine.clone(), request: .SearchHere { query: h.query.clone() }, purpose: .Search(h) })
+    }
+    h.hits.sort_by { a, b => b.started_at.ms.cmp(a.started_at.ms) }
+    h.hits.truncate(MOST_HITS)
+    .Answered(.Hits { hits: h.hits, silent: h.silent })
+}
+
+/// `machine` was asked. Goes on with the next.
+fn Workspace.searched(_w: Workspace, move h: Hunt, machine: viz.types.MachineName, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step
+    needs { sql.Db } fails { sql.Error }
+{
+    if outcome is .Ok(.Found { hits, threads }) { for hit in ours(machine, hits, threads)? { h.hits.push(hit.clone()) } }
+    else { h.silent.push(machine.clone()) }
+    h.next()
+}
+
+/// What `machine` found, under our numbers. A thread in it that was never listed here, as one that was archived long ago, is
+/// known from now on.
+priv fn ours(machine: viz.types.MachineName, hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread>) -> Vec<viz.store.Hit> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<viz.store.Hit> = []
+    for there in threads {
+        if there.machine is .Some { continue }
+        let here = recognise(machine, there)? ?? viz.store.adopt_away(machine, there)?
+        viz.store.seen_away(here, machine, there)?
+        for hit in hits { if hit.thread == there.id { out.push(viz.store.Hit { thread: here, ..hit.clone() }) } }
+    }
+    out
+}
+
+/// What another machine wants to know: turns of this one, and the threads they are in, as it may not list them.
+fn found_here(query: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let hits = viz.store.search(query, MOST_HITS)?
+    let threads: Vec<viz.store.Thread> = []
+    for hit in hits {
+        if threads.any({ one => one.id == hit.thread }) { continue }
+        if viz.store.thread(hit.thread)? is .Some(thread) { threads.push(thread.clone()) }
+    }
+    .Found { hits, threads }
+}

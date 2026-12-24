@@ -18,19 +18,7 @@ pub fn Scripted.new(seed: u64) -> Scripted {
 }
 
 /// What `Process.exchange` does with a real harness.
-pub fn Scripted.exchange(mut a: Scripted, mut turn: Turn) {
-    a.take(turn.take_output())
-    if a.arriving.len() == 0 {
-        if a.gone { turn.hung_up() }
-        return
-    }
-    let size = a.rng.below(a.arriving.len() + 1)
-    turn.receive(a.arriving.view_range(0, size))
-    a.arriving.consume(size)
-}
-
-/// What `Process.exchange_session` does with a real harness.
-pub fn Scripted.exchange_session(mut a: Scripted, mut session: Session) {
+pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
     a.take(session.take_output())
     if a.arriving.len() == 0 {
         if a.gone { session.hung_up() }

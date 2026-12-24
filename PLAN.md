@@ -22,7 +22,8 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:
 - **Work that comes back:** push a branch over there and fetch it here, or send uncommitted work along when a thread starts.
 - **What a machine offers:** its own harnesses, models and repositories to choose from in the terminal workspace. It offers this one's now.
-- **Reminders and history:** `viz timers` and `viz search` over every machine. They only know this one's now.
+- **Moving a thread to another machine:** with its conversation, commits nobody pushed and uncommitted work.
+- **Reminders:** `viz timers` over every machine. It only knows this one's now.
 - **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
 ### 2. Attachments, `@file`, Kitty Paste & Inline Images

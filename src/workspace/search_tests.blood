@@ -1,0 +1,74 @@
+namespace viz.workspace
+
+priv fn hit(thread: i64, ms: i64) -> viz.store.Hit {
+    viz.store.Hit { thread: viz.types.ThreadId.new(thread), title: "t", turn: viz.types.TurnId.new(ms), snippet: "quartz", started_at: at(ms) }
+}
+
+/// Searches from `w`, where laptop is the only machine that can be heard, and answers as laptop.
+priv fn search(mut w: Workspace, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> (Vec<viz.store.Hit>, Vec<viz.types.MachineName>)
+    needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
+{
+    let .Ask(errand) = w.begin(.Search { query: "quartz" }, viz.types.StartKey.new("k"), at(1))? else { fail std.NotFound {} }
+    if errand.machine != laptop() || !(errand.request == .SearchHere { query: "quartz" }) { fail std.NotFound {} }
+    let .Answered(.Hits { hits, silent }) = w.hear_back(errand, outcome)? else { fail std.NotFound {} }
+    (hits.clone(), silent.clone())
+}
+
+/// The first `n` milliseconds.
+priv fn newest(n: i64) -> Vec<i64> { [i for i in 0i64..n] }
+
+/// A thread with a turn at each of these times that says what `search` looks for.
+priv fn said(times: [i64]) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error, viz.store.Busy } {
+    let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: mock() }, at(1))?
+    for ms in times {
+        let turn = viz.store.start_turn(thread, "quartz $ms", .None, at(ms))?
+        viz.store.end_turn(turn, .Completed, at(ms))?
+    }
+    thread
+}
+
+test "a search asks the machines that can be heard, names the others and keeps the newest of all" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        let desktop = viz.types.MachineName.new("desktop")
+        let w = Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc(), [], [laptop(), desktop.clone()])
+        w.reunited(laptop(), [there(70, "listed")])?
+        let ours = said(newest(15))?
+        let theirs = viz.store.thread_there(laptop(), far())? ?? fail sql.Error.Decode
+        let (hits, silent) = search(mut w, .Ok(.Found { hits: [hit(70, i) for i in 10i64..25], threads: [there(70, "listed")] }))?
+        assert silent == [desktop.clone()] && hits.len() == 20
+        assert hits[0].started_at == at(24) && hits[0].thread == theirs && hits[19].started_at == at(10)
+        for i in 1..hits.len() { assert hits[i].started_at.ms <= hits[i - 1].started_at.ms }
+
+        // Whoever falls silent meanwhile is named too, and holds up nothing.
+        let (left, both) = search(mut w, .Err(.Lost))?
+        assert both == [desktop, laptop()] && left.len() == 15 && left.all({ one => one.thread == ours })
+    }
+}
+
+test "what another machine found is under our numbers, even in a thread it archived before we knew it" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        let w = Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc(), [], [laptop()])
+        w.reunited(laptop(), [there(70, "listed")])?
+        let listed = viz.store.thread_there(laptop(), far())? ?? fail sql.Error.Decode
+        let old = there(71, "archived")
+        old.archived = true
+        for _ in 0..2 {
+            let (hits, _) = search(mut w, .Ok(.Found { hits: [hit(71, 9), hit(70, 8), hit(70, 7)], threads: [old.clone(), there(70, "listed")] }))?
+            let known = viz.store.thread_there(laptop(), old.id)? ?? fail sql.Error.Decode
+            assert [(one.thread, one.started_at.ms) for one in hits] == [(known, 9), (listed, 8), (listed, 7)]
+        }
+        assert [one.title.clone() for one in viz.store.threads()?] == ["listed"]
+    }
+}
+
+test "what is found here for another machine comes with its threads, once each" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        let w = new_workspace()
+        let thread = said([0, 1])?
+        let .Found { hits, threads } = w.handle(.SearchHere { query: "quartz" }, at(3))? else { assert false; return }
+        assert hits.len() == 2 && threads.len() == 1 && threads[0].id == thread
+    }
+}

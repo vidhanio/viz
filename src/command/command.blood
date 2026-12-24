@@ -33,8 +33,8 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             if settings.is_empty() { fail Refused { why: "$harness hasn't said what it offers; it does when it first runs" } }
             ["${s.key}\t${s.current}\t${std.text.join([c.value.clone() for c in s.choices], " ")}" for s in settings]
         }
-        .Hits { hits } => {
-            let out: Vec<str> = []
+        .Hits { hits, silent } => {
+            let out = ["# $machine can't be reached, so it wasn't searched" for machine in silent]
             for hit in hits { out.push("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}") }
             out
         }
@@ -53,7 +53,7 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
         .Changes { change } => patch_lines(change)
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Refused { why } => fail Refused { why: why.clone() }
-        .Harnesses { .. } | .Done | .Calling { .. } => []
+        .Harnesses { .. } | .Found { .. } | .Done | .Calling { .. } => []
     }
 }
 

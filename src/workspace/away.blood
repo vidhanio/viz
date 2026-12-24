@@ -1,53 +1,30 @@
-/// Threads that belong to another machine, as `viz.away` rules. Nothing here talks to a machine: `route` says what to ask
-/// of which, and `came_back` or `gave_up` takes in how that went.
+/// Threads that belong to another machine, as `viz.away` rules.
 namespace viz.workspace
 
-/// Something to ask another machine for one of our threads.
-@derive(Eq, Show)
-pub struct Errand {
-    pub thread: viz.types.ThreadId
-    pub machine: viz.types.MachineName
-    pub request: viz.protocol.Request
+/// Passes on what is about a thread of another machine. `None` if it isn't about one.
+fn Workspace.relay(mut w: Workspace, request: viz.protocol.Request) -> Option<Step> needs { sql.Db } fails { sql.Error } {
+    let .Some(thread) = request.thread() else { return .None }
+    let .Some(away) = viz.store.away(thread)? else { return .None }
+    let .Some((said, standing)) = away.standing.ask(request) else {
+        let news = if away.standing is .Stopping { .. } { "that this thread should stop" } else { "of this thread" }
+        return .Some(.Answered(refused("${away.machine} hasn't heard $news yet. viz keeps trying")))
+    }
+    viz.store.stand(thread, standing)?
+    .Some(.Ask(Errand { machine: away.machine, request: said, purpose: .Relay { thread } }))
 }
 
-/// What to do about a request.
-pub enum Route {
-    /// Do this here.
-    Here(viz.protocol.Request)
-    There(Errand)
-    Answered(viz.protocol.Reply)
-}
-
-/// Where `request` has to go. `key` is one that was never used.
-pub fn Workspace.route(mut w: Workspace, request: viz.protocol.Request, key: viz.types.StartKey, now: viz.types.Moment) -> Route
+/// Has `machine` start a thread, in `dir` over there or in its checkout of what `wish.dir` is in here.
+fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, dir: Option<str>, wish: Wish, key: viz.types.StartKey, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    match request {
-        .CreateOn { machine, dir, from, branch, harness, title, parent, picks } => {
-            // Both machines may have a default, and whoever is asked for a thread here means this one's.
-            let .Some(harness) = if harness is .Some { harness.clone() } else { w.default_harness.clone() } else {
-                return .Answered(refused("say which harness to use, or set default_harness"))
-            }
-            if parent is .Some(id) && viz.store.thread(id)? is .None { return .Answered(refused("there is no thread $id to work for")) }
-            let site = match site_on(machine, dir, from) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
-            let place = if dir is .Some(path) { path.clone() } else { from.clone() }
-            let order = viz.away.Order { key: key.clone(), site, branch: branch.clone(), harness: harness.clone(), title: title.clone(), picks: picks.clone() }
-            let new = viz.store.NewThread { title: title.clone(), repo: place.clone(), cwd: place, parent, harness }
-            let thread = viz.store.create_away(new, machine, order, now)?
-            .There(Errand { thread, machine: machine.clone(), request: .Host { order } })
-        }
-        .Host { order } => w.receive(order)?
-        _ => {
-            let .Some(thread) = request.thread() else { return .Here(request.clone()) }
-            let .Some(away) = viz.store.away(thread)? else { return .Here(request.clone()) }
-            let .Some((said, standing)) = away.standing.ask(request) else {
-                let news = if away.standing is .Stopping { .. } { "that this thread should stop" } else { "of this thread" }
-                return .Answered(refused("${away.machine} hasn't heard $news yet. viz keeps trying"))
-            }
-            viz.store.stand(thread, standing)?
-            .There(Errand { thread, machine: away.machine.clone(), request: said })
-        }
-    }
+    // Both machines may have a default, and whoever asks here means this one's.
+    let harness = match w.harness_for(wish)? { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
+    let site = match site_on(machine, dir, wish.dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
+    let place = if dir is .Some(path) { path.clone() } else { wish.dir.clone() }
+    let order = viz.away.Order { key: key.clone(), site, branch: wish.branch.clone(), harness: harness.clone(), title: wish.title.clone(), picks: wish.picks.clone() }
+    let new = viz.store.NewThread { title: wish.title.clone(), repo: place.clone(), cwd: place, parent: wish.parent, harness }
+    let thread = viz.store.create_away(new, machine, order, now)?
+    .Ask(Errand { machine: machine.clone(), request: .Host { order }, purpose: .Relay { thread } })
 }
 
 /// Where on `machine` a thread should work that was asked for in `from` here.
@@ -60,8 +37,8 @@ priv fn site_on(machine: viz.types.MachineName, dir: Option<str>, from: str) -> 
     .Ok(.Checkout { origin })
 }
 
-/// What another machine's order comes down to here.
-priv fn Workspace.receive(w: Workspace, order: viz.away.Order) -> Route needs { sql.Db } fails { sql.Error } {
+/// Does what another machine ordered.
+fn Workspace.receive(mut w: Workspace, order: viz.away.Order, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if viz.store.thread_started_as(order.key)? is .Some(thread) { return .Answered(.Created { thread }) }
     let dir = match order.site {
         .Directory { path } => path.clone()
@@ -72,17 +49,40 @@ priv fn Workspace.receive(w: Workspace, order: viz.away.Order) -> Route needs { 
             repo
         }
     }
-    .Here(.Create {
-        dir, branch: order.branch.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), parent: .None, picks: order.picks.clone(),
-        key: .Some(order.key.clone()),
+    w.create(Wish {
+        dir, branch: order.branch.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), parent: .None, picks: order.picks.clone(), key: .Some(order.key.clone()),
+    }, now)?
+}
+
+/// Another machine answered, or didn't.
+pub fn Workspace.hear_back(mut w: Workspace, errand: Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step
+    needs { sql.Db } fails { sql.Error }
+{
+    let thread = match errand.purpose {
+        .Search(hunt) => return w.searched(hunt.clone(), errand.machine, outcome)?
+        .Relay { thread } => thread
+    }
+    let .Some(away) = viz.store.away(thread)? else { return .Answered(refused("there is no thread $thread")) }
+    .Answered(match outcome {
+        .Ok(reply) => {
+            w.move_on(away, away.standing.answered(errand.request, reply))?
+            translate(away, reply)?
+        }
+        .Err(silence) => {
+            w.move_on(away, away.standing.unanswered(errand.request, silence))?
+            match (errand.request, silence) {
+                (.Host { .. }, .Lost) => .Created { thread }
+                (.Stop { .. }, _) => refused("${away.machine} can't be reached now. viz tells it to stop as soon as it can")
+                (_, .Unheard { why }) => refused(why)
+                (_, .Lost) => return .Unknown
+            }
+        }
     })
 }
 
-/// The machine answered. Returns what to tell whoever asked.
-pub fn Workspace.came_back(mut w: Workspace, errand: Errand, reply: viz.protocol.Reply) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
-    let thread = errand.thread
-    let .Some(away) = viz.store.away(thread)? else { return refused("there is no thread $thread") }
-    w.move_on(away, away.standing.answered(errand.request, reply))?
+/// What a machine said of its thread, as said of ours.
+priv fn translate(away: viz.store.Away, reply: viz.protocol.Reply) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let thread = away.thread
     match reply {
         .Created { .. } => .Created { thread }
         .Opened { thread: there, turns, questions, followup } => {
@@ -91,19 +91,6 @@ pub fn Workspace.came_back(mut w: Workspace, errand: Errand, reply: viz.protocol
             .Opened { thread: here, turns: turns.clone(), questions: questions.clone(), followup: followup.clone() }
         }
         _ => reply.clone()
-    }
-}
-
-/// The machine didn't answer. Returns what to tell whoever asked, or fails if nobody can know.
-pub fn Workspace.gave_up(mut w: Workspace, errand: Errand, silence: viz.away.Silence) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error, viz.away.Silence } {
-    let thread = errand.thread
-    let .Some(away) = viz.store.away(thread)? else { return refused("there is no thread $thread") }
-    w.move_on(away, away.standing.unanswered(errand.request, silence))?
-    match (errand.request, silence) {
-        (.Host { .. }, .Lost) => .Created { thread }
-        (.Stop { .. }, _) => refused("${away.machine} can't be reached now. viz tells it to stop as soon as it can")
-        (_, .Unheard { why }) => refused(why)
-        (_, .Lost) => fail viz.away.Silence.Lost
     }
 }
 
@@ -121,7 +108,7 @@ priv fn Workspace.move_on(mut w: Workspace, away: viz.store.Away, next: Option<v
 
 /// The thread here that stands for `there`, made now if there is none. `None` if it isn't one to list: it is archived, or only
 /// stands for one on yet another machine, perhaps this one.
-priv fn recognise(machine: viz.types.MachineName, there: viz.store.Thread) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+fn recognise(machine: viz.types.MachineName, there: viz.store.Thread) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     if there.machine is .Some { return .None }
     if viz.store.thread_there(machine, there.id)? is .Some(known) { return .Some(known) }
     if there.started_as is .Some(key) {
@@ -193,11 +180,11 @@ pub fn settle_threads(machines: Vec<viz.types.MachineName>) needs { sql.Db, viz.
     }
 }
 
-/// What other machines still have to be told, until `came_back` hears otherwise.
+/// What other machines still have to be told, until `hear_back` hears that they were.
 pub fn Workspace.owed(_w: Workspace) -> Vec<Errand> needs { sql.Db } fails { sql.Error } {
     let owed: Vec<Errand> = []
     for away in viz.store.unsettled_away()? {
-        if away.standing.owes() is .Some(request) { owed.push(Errand { thread: away.thread, machine: away.machine.clone(), request }) }
+        if away.standing.owes() is .Some(request) { owed.push(Errand { machine: away.machine.clone(), request, purpose: .Relay { thread: away.thread } }) }
     }
     owed
 }

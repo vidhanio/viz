@@ -144,7 +144,8 @@ they start are listed under them.
 viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on what
 you ask and shows what comes back, so a lost connection never stops an agent. A stop that can't be delivered is delivered once it
 can. Uncommitted work isn't sent along. The checkout is found by its Git origin, among the repositories threads have worked in
-over there. Reminders and history belong to the machine a thread works on, so `viz timers` and `viz search` here leave them out.
+over there. `viz search` and `/search` look through every machine's history and say which ones they couldn't reach. Reminders
+belong to the machine a thread works on, so `viz timers` here leaves them out.
 
 `laptop` is whatever `ssh laptop` reaches, so keys, users, ports and trust stay in your `~/.ssh/config`, and viz opens no port of
 its own. The name keeps to letters, digits, `-` and `_`. It needs a key that works without a password prompt, and over there `viz`
@@ -200,7 +201,7 @@ The bot writes normally to answer you in viz. Its other actions are explicit com
 | `viz discord send CHANNEL "Thanks @ben"` | Post and mention Ben on Discord |
 | `viz discord react CHANNEL MESSAGE 👍` | React with a Unicode emoji or custom `name:id` |
 | `viz discord read CHANNEL --last 20` | Read channel history, oldest first |
-| `viz search build` | Search saved prompts and entries |
+| `viz search build` | Search saved prompts and entries, on every machine |
 
 Messages to a busy bot wait in SQLite. When the daemon stops, queued and running work remains in the
 transcript as interrupted turns. You choose which ones to retry.

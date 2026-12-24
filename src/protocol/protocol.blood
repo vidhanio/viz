@@ -7,10 +7,9 @@ pub enum Request {
     Harnesses
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
-    /// Asking again with the same `key` answers with the thread it started.
     Create {
         dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
-        @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [], @std.Json(omit_empty) key: Option<viz.types.StartKey> = .None,
+        @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [],
     }
     /// The same on another machine: in `dir` over there, or in its checkout of the repository that `from` is in here.
     CreateOn {
@@ -51,8 +50,10 @@ pub enum Request {
     Message { thread: viz.types.ThreadId, bot: viz.types.BotName, text: str }
     /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
     Discord { thread: viz.types.ThreadId, action: viz.connector.discord.Action }
-    /// Finds old turns by their words.
+    /// Finds old turns by their words, on every machine.
     Search { query: str }
+    /// What one machine's viz asks of another's for `Search`.
+    SearchHere { query: str }
 }
 
 @derive(Eq, Show, std.Json, viz.wire.Shape)
@@ -75,7 +76,10 @@ pub enum Reply {
     Redone { prompt: str, restored: viz.git.Restored }
     Changes { change: viz.change.Change }
     Timers { timers: Vec<viz.store.Timer> }
-    Hits { hits: Vec<viz.store.Hit> }
+    /// `silent` machines couldn't be asked.
+    Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
+    /// The answer to `SearchHere`, with the threads that `hits` are in.
+    Found { hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread> }
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     Refused { why: str }
@@ -88,7 +92,7 @@ pub fn Request.thread(r: Request) -> Option<viz.types.ThreadId> {
         | .Changes { thread, .. } | .Set { thread, .. } | .Answer { thread, .. } | .Rename { thread, .. } | .Archive { thread, .. } | .Delete { thread }
         | .Remind { thread, .. } | .Message { thread, .. } | .Discord { thread, .. } => .Some(thread)
         .Settings { thread, .. } => thread
-        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } => .None
+        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => .None
     }
 }
 
@@ -112,7 +116,7 @@ pub fn Request.about(r: Request, thread: viz.types.ThreadId) -> Request {
         .Remind { when, prompt, .. } => .Remind { thread, when: when.clone(), prompt: prompt.clone() }
         .Message { bot, text, .. } => .Message { thread, bot: bot.clone(), text: text.clone() }
         .Discord { action, .. } => .Discord { thread, action: action.clone() }
-        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } => r.clone()
+        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => r.clone()
     }
 }
 

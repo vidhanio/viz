@@ -55,14 +55,15 @@ pub fn save_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, 
     """.exec()?
 }
 
-/// Records a live session opened before a turn has run, preserving any prior `seen` turn.
+/// The harness opened `session` without a turn. Unless it is the one that was there before, it has seen none.
 pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, session: acp.SessionId)
     needs { sql.Db } fails { sql.Error }
 {
     let raw = session.as_str()
     let _ = sql"""
         INSERT INTO seats (thread, harness, session) VALUES ($thread, $harness, $raw)
-        ON CONFLICT (thread, harness) DO UPDATE SET session = excluded.session
+        ON CONFLICT (thread, harness) DO UPDATE SET
+            session = excluded.session, seen = CASE WHEN seats.session = excluded.session THEN seats.seen END
     """.exec()?
 }
 

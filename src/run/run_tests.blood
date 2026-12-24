@@ -13,8 +13,10 @@ eval "$1"
 priv fn harness(script: str) -> Spec {
     let env: Map<str, std.Redacted<str>> = Map.new()
     env.insert("VIZ_TEST_SECRET", std.Redacted.new("hush"))
-    let harness = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], env }
-    Spec { harness, thread: viz.types.ThreadId.new(7), cwd: "/", origin: .New, prompt: "go" }
+    let config = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], env }
+    Spec {
+        place: Place { thread: .Some(viz.types.ThreadId.new(7)), harness: viz.types.HarnessName.new("sh"), config, cwd: "/", origin: .New }, prompt: "go",
+    }
 }
 
 /// Runs `script` as a turn and collects what it said, cancelling as soon as it says `cancel_on`.
@@ -22,16 +24,17 @@ priv fn play(script: str, cancel_on: str) -> (viz.store.End, Vec<str>)
     needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, std.sys.IoError }
 {
     let spec = harness(script)
-    let turn = Turn.new(spec)?
-    let process = Process.start(spec)?
+    let session = Session.open(spec.place.cwd, spec.place.origin)?
+    session.run(spec)
+    let process = Process.start(spec.place)?
     defer Process.stop(move process)
     let said: Vec<str> = []
     loop {
-        if turn.end(std.sys.Clock.now()) is .Some(end) { return (end, said) }
-        process.exchange(mut turn)?
-        for step in turn.take_steps() {
+        if session.take_end(std.sys.Clock.now()) is .Some(end) { return (end, said) }
+        process.exchange(mut session)
+        for step in session.take_steps() {
             if step is .Heard(.Text(text)) {
-                if text == cancel_on { turn.order(.Cancel, std.sys.Clock.now()) }
+                if text == cancel_on { session.order(.Cancel, std.sys.Clock.now()) }
                 said.push(text.clone())
             }
         }
@@ -109,33 +112,38 @@ test "ending a turn kills what the harness left running" {
     }
 }
 
-test "a live session opens without prompting, tunes live, and runs several turns on one script" (seed: u64) {
-    let agent = Scripted.new(seed)
-    let session = Session.open("/repo", .New, [viz.settings.Pick { key: "model", value: "large" }])?
-    while !session.is_idle() && !session.is_dead() { agent.exchange_session(mut session) }
-    assert session.is_idle() && session.session_id() == .Some(acp.SessionId.new("scripted"))
-    assert viz.settings.find(session.settings(), "model") is .Some(i) && session.settings()[i].current == "large"
-
-    session.tune([viz.settings.Pick { key: "effort", value: "high" }])?
-    while !session.is_idle() && !session.is_dead() { agent.exchange_session(mut session) }
-    assert session.is_idle()
-
-    session.prompt("options")?
+/// Runs a turn on `session` and returns what was said.
+priv fn ask(mut agent: Scripted, mut session: Session, prompt: str, picks: Vec<viz.settings.Pick>) -> str {
+    session.run(Spec { prompt: prompt.clone(), picks: picks.clone(), ..harness("") })
     let said: Vec<str> = []
-    loop {
-        agent.exchange_session(mut session)
+    for _ in 0..10_000 {
+        agent.exchange(mut session)
         for step in session.take_steps() { if step is .Heard(.Text(t)) { said.push(t.clone()) } }
-        if session.take_turn_end(0) is .Some(end) { assert end is .Completed; break }
+        if session.take_end(0) is .Some(_) { break }
     }
-    assert session.is_idle() && std.text.join(said, "") == "model=large effort=high mode=build"
+    std.text.join(said, "")
+}
 
-    // Second turn reuses the exact same live session without reopening.
-    session.prompt("hello again")?
-    let second: Vec<str> = []
-    loop {
-        agent.exchange_session(mut session)
-        for step in session.take_steps() { if step is .Heard(.Text(t)) { second.push(t.clone()) } }
-        if session.take_turn_end(0) is .Some(end) { assert end is .Completed; break }
+test "a session opens and is set without a prompt, and then runs turn after turn" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let agent = Scripted.new(seed)
+        let session = Session.open("/repo", .New)?
+        session.tune([pick("model", "large")])
+        assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .None
+        assert session.id() == .Some(acp.SessionId.new("scripted"))
+        assert viz.settings.find(session.settings(), "model") is .Some(i) && session.settings()[i].current == "large"
+        assert ask(mut agent, mut session, "options", [pick("effort", "high")]) == "model=large effort=high mode=build"
+        assert session.is_idle() && ask(mut agent, mut session, "hello again", []) == "echo: hello again" && session.is_idle()
     }
-    assert session.is_idle() && std.text.join(second, "") == "echo: hello again"
+}
+
+test "a harness that can't be set as asked says why, and one that never answers is given up on" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let agent = Scripted.new(seed)
+        let session = Session.open("/repo", .New)?
+        session.tune([pick("model", "huge")])
+        assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .Some(why) && why.starts_with("no single model matches \"huge\"")
+        let deaf = Session.open("/repo", .New)?
+        assert deaf.get_ready(50, { mut _s => std.sys.Clock.sleep(std.time.nanos(10)) }) == .Some("the harness did not answer in time")
+    }
 }

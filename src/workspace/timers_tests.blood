@@ -26,9 +26,6 @@ priv fn says(to: discord.ChannelId, text: str) -> Post fails { discord.InvalidId
     Post { bot: viz.types.BotName.new("keeper"), message: .Do(viz.connector.Call { id: .None, action }) }
 }
 
-/// A harness opened its session, as one does before it can say anything.
-priv fn ready() -> acp.Event { .Ready { session: acp.SessionId.new("s"), modes: .None, options: [] } }
-
 /// Has the bot react, so that nobody is left hanging.
 priv fn react(mut w: Workspace, thread: viz.types.ThreadId) -> viz.types.CallId needs { sql.Db, viz.git.Git, std.test.Asserts } fails { sql.Error, discord.InvalidId } {
     let reply = w.handle(.Discord { thread, action: .React { channel: discord.ChannelId.from_str("10")?, message: discord.MessageId.from_str("1")?, emoji: .Unicode("👍") } }, at(5))?
@@ -44,7 +41,7 @@ test "messages to a busy bot wait in order, and it types where each came from" {
         for to in channels {
             let starts = w.take_starts()
             assert starts.len() == 1
-            w.heard(starts[0].turn, ready())?
+            w.follow(starts[0].turn, .Opened(acp.SessionId.new("s")), .None)?
             assert starts[0].spec.prompt.starts_with("[Discord, direct message, from vee")
             assert starts[0].spec.prompt.ends_with("\n$to")
             assert w.take_posts() == [typing(to)]
@@ -209,7 +206,7 @@ test "in any order of events, each message to a bot starts one turn, in order" (
 priv fn note_starts(mut w: Workspace, mut started: Vec<str>) -> Vec<Start> needs { sql.Db } fails { sql.Error } {
     let starts = w.take_starts()
     for start in starts {
-        w.heard(start.turn, ready())?
+        w.follow(start.turn, .Opened(acp.SessionId.new("s")), .None)?
         if start.spec.prompt.starts_with("[Discord") { started.push(std.text.split(start.spec.prompt, "\n")[1].clone()) }
     }
     starts

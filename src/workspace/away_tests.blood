@@ -1,12 +1,12 @@
 namespace viz.workspace
 
-priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
-priv fn mock() -> viz.types.HarnessName { viz.types.HarnessName.new("mock") }
+fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
+fn mock() -> viz.types.HarnessName { viz.types.HarnessName.new("mock") }
 
-priv fn new_workspace() -> Workspace { Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc()) }
+fn new_workspace() -> Workspace { Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc()) }
 
 /// A thread as laptop would describe it.
-priv fn there(id: i64, title: str) -> viz.store.Thread {
+fn there(id: i64, title: str) -> viz.store.Thread {
     viz.store.Thread {
         id: viz.types.ThreadId.new(id), title: title.clone(), repo: "/home/ava/viz", cwd: "/home/ava/viz", harness: mock(), settings: viz.store.Tuned { all: [] },
         parent: .None, bot: .None, archived: false, updated_at: at(5), status: .None,
@@ -19,29 +19,40 @@ priv fn wish(dir: Option<str> = .None) -> viz.protocol.Request {
 
 fn far() -> viz.types.ThreadId { viz.types.ThreadId.new(70) }
 
-/// Where `request` goes when it goes to laptop.
+/// What laptop is asked because of `request`.
 priv fn errand(mut w: Workspace, request: viz.protocol.Request, key: str = "k") -> Errand
     needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
 {
-    match w.route(request, viz.types.StartKey.new(key), at(1))? {
-        .There(errand) => errand
-        .Here(_) | .Answered(_) => fail std.NotFound {}
-    }
+    let .Ask(errand) = w.begin(request, viz.types.StartKey.new(key), at(1))? else { fail std.NotFound {} }
+    errand.clone()
+}
+
+/// The thread here that `errand` is about.
+priv fn about(errand: Errand) -> viz.types.ThreadId fails { std.NotFound } {
+    let .Relay { thread } = errand.purpose else { fail std.NotFound {} }
+    thread
+}
+
+/// What the owner is told once laptop has answered `errand`, or hasn't.
+priv fn told(mut w: Workspace, errand: Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error, std.NotFound }
+{
+    let .Answered(reply) = w.hear_back(errand, outcome)? else { fail std.NotFound {} }
+    reply.clone()
 }
 
 /// Why `request` goes nowhere.
 priv fn refusal(mut w: Workspace, request: viz.protocol.Request) -> str needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound } {
-    let route = w.route(request, viz.types.StartKey.new("unused"), at(1))?
-    let .Answered(.Refused { why }) = route else { fail std.NotFound {} }
+    let .Answered(.Refused { why }) = w.begin(request, viz.types.StartKey.new("unused"), at(1))? else { fail std.NotFound {} }
     why.clone()
 }
 
 /// Starts a thread on laptop, where it is number 70.
 priv fn sent_away(mut w: Workspace) -> viz.types.ThreadId needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound } {
     let start = errand(mut w, wish(.Some("/home/ava/viz")))?
-    let _ = w.came_back(start, .Created { thread: far() })?
+    let _ = told(mut w, start, .Ok(.Created { thread: far() }))?
     let _ = w.take_updates()
-    start.thread
+    about(start)?
 }
 
 test "a thread for another machine is asked for by repository, and is one of ours once it is there" {
@@ -55,13 +66,13 @@ test "a thread for another machine is asked for by repository, and is one of our
 
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
         let start = errand(mut w, wish())?
-        let thread = start.thread
+        let thread = about(start)?
         assert start.machine == laptop() && start.request is .Host { order: viz.away.Order { site: .Checkout { .. }, .. } }
         assert refusal(mut w, .Send { thread, prompt: "go", hurry: false })? == "laptop hasn't heard of this thread yet. viz keeps trying"
 
-        assert w.came_back(start, .Created { thread: far() })? == .Created { thread }
+        assert told(mut w, start, .Ok(.Created { thread: far() }))? == .Created { thread }
         let sent = errand(mut w, .Send { thread, prompt: "go", hurry: true })?
-        assert sent == Errand { thread, machine: laptop(), request: .Send { thread: far(), prompt: "go", hurry: true } }
+        assert sent == Errand { machine: laptop(), request: .Send { thread: far(), prompt: "go", hurry: true }, purpose: .Relay { thread } }
         // What it is called is up to the machine it belongs to.
         assert errand(mut w, .Rename { thread, title: "x" })?.request == .Rename { thread: far(), title: "x" }
     }
@@ -71,11 +82,11 @@ test "a machine that never heard or says no leaves no thread, but one that never
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
         viz.store.migrate()?
         let w = new_workspace()
-        assert w.came_back(errand(mut w, wish(.Some("/v")), "a")?, .Refused { why: "no" })? == .Refused { why: "no" }
-        assert w.gave_up(errand(mut w, wish(.Some("/v")), "b")?, .Unheard { why: "asleep" })? == .Refused { why: "asleep" }
+        assert told(mut w, errand(mut w, wish(.Some("/v")), "a")?, .Ok(.Refused { why: "no" }))? == .Refused { why: "no" }
+        assert told(mut w, errand(mut w, wish(.Some("/v")), "b")?, .Err(.Unheard { why: "asleep" }))? == .Refused { why: "asleep" }
         assert viz.store.threads()?.is_empty()
         let start = errand(mut w, wish(.Some("/v")), "c")?
-        assert w.gave_up(start, .Lost)? == .Created { thread: start.thread }
+        assert told(mut w, start, .Err(.Lost))? == .Created { thread: about(start)? }
         assert w.owed()? == [start]
     }
 }
@@ -86,10 +97,10 @@ test "a stop nobody heard is owed until it is, and nothing overtakes it" {
         let w = new_workspace()
         let thread = sent_away(mut w)?
         let stop = errand(mut w, .Stop { thread })?
-        assert w.gave_up(stop, .Unheard { why: "asleep" })? == .Refused { why: "laptop can't be reached now. viz tells it to stop as soon as it can" }
+        assert told(mut w, stop, .Err(.Unheard { why: "asleep" }))? == .Refused { why: "laptop can't be reached now. viz tells it to stop as soon as it can" }
         assert refusal(mut w, .Send { thread, prompt: "go", hurry: false })? == "laptop hasn't heard that this thread should stop yet. viz keeps trying"
         assert w.owed()? == [stop.clone()]
-        assert w.came_back(stop, .Done)? == .Done
+        assert told(mut w, stop, .Ok(.Done))? == .Done
         assert w.owed()?.is_empty()
         assert errand(mut w, .Send { thread, prompt: "go", hurry: false })?.request is .Send { .. }
     }
@@ -156,13 +167,13 @@ test "news of a thread that was ordered is as good as the answer, whichever come
         let news = there(70, "slow tests")
         news.started_as = .Some(viz.types.StartKey.new("k"))
         w.overheard(laptop(), .Thread { thread: news.clone() })?
-        assert viz.store.away(start.thread)?.map { move a => a.standing } == .Some(.There { far: far() })
-        assert w.came_back(start, .Created { thread: far() })? == .Created { thread: start.thread }
+        assert viz.store.away(about(start)?)?.map { move a => a.standing } == .Some(.There { far: far() })
+        assert told(mut w, start, .Ok(.Created { thread: far() }))? == .Created { thread: about(start)? }
         w.overheard(laptop(), .Thread { thread: news })?
         assert viz.store.threads()?.len() == 1
 
         let second = errand(mut w, wish(.Some("/v")), "l")?
-        assert w.gave_up(second, .Lost)? == .Created { thread: second.thread }
+        assert told(mut w, second, .Err(.Lost))? == .Created { thread: about(second)? }
         let found = there(71, "slow tests")
         found.started_as = .Some(viz.types.StartKey.new("l"))
         w.reunited(laptop(), [found, there(70, "slow tests")])?
@@ -183,10 +194,16 @@ test "an order from another machine starts one thread, where work on that reposi
         assert refusal(mut w, .Host { order: order.clone() })?.starts_with("no thread there has worked in ")
         let _ = w.handle(.Create { dir: "/repo", branch: .None, harness: .None, title: "before", parent: .None }, at(1))?
 
-        let .Here(create) = w.route(.Host { order: order.clone() }, viz.types.StartKey.new("unused"), at(2))? else { assert false; return }
-        assert create is .Create { dir: "/repo", key: .Some(_), .. }
-        let .Created { thread } = w.handle(create, at(2))? else { assert false; return }
-        assert w.handle(create, at(3))? == .Created { thread }
-        assert w.route(.Host { order }, viz.types.StartKey.new("unused"), at(4))? is .Answered(.Created { thread: again }) && again == thread
+        let .Created { thread } = w.handle(.Host { order: order.clone() }, at(2))? else { assert false; return }
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).cwd == "/repo"
+        assert w.handle(.Host { order: order.clone() }, at(3))? == .Created { thread }
+
+        // The same order comes again while the harness is still being asked about the first.
+        order.key = viz.types.StartKey.new("l")
+        order.picks = [viz.settings.Pick { key: "model", value: "large" }]
+        let .Visit(once) = w.begin(.Host { order: order.clone() }, viz.types.StartKey.new("unused"), at(4))? else { assert false; return }
+        let .Visit(again) = w.begin(.Host { order }, viz.types.StartKey.new("unused"), at(4))? else { assert false; return }
+        let made = w.opened(once, .Ok(offering(once)), at(5))?
+        assert made is .Created { .. } && w.opened(again, .Ok(offering(again)), at(6))? == made
     }
 }
