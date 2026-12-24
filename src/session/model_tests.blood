@@ -16,10 +16,12 @@ test "session tree orders siblings and promotes children of missing parents" {
     let child = thread(2, .Some(root.id))
     let grandchild = thread(3, .Some(child.id))
     let peer = thread(4, .Some(root.id))
-    let rows = tree([grandchild.clone(), root.clone(), peer.clone(), child.clone()])
+    let family = [grandchild.clone(), root.clone(), peer.clone(), child.clone()]
+    let rows = tree(family, projects(family))
     assert [row.index for row in rows] == [1, 2, 3, 0]
     assert [row.depth for row in rows] == [0, 1, 1, 2]
-    let orphans = tree([grandchild, peer, child])
+    let rest = [grandchild, peer, child]
+    let orphans = tree(rest, projects(rest))
     assert [row.depth for row in orphans] == [0, 0, 1]
 }
 
@@ -37,6 +39,35 @@ test "session outline groups threads by repository and keeps bots together" {
     assert shown == ["site", "0:0", "Bots", "0:1", "1:4", "work/viz", "0:2", "1:5", "fork/viz", "0:3"]
 }
 
+test "session outline puts clones of one repository together, whichever machine they are on" {
+    let origin = viz.git.Origin.parse("git@github.com:ava/viz.git")
+    let laptop: Option<viz.types.MachineName> = .Some(viz.types.MachineName.new("laptop"))
+    let here = viz.store.Thread { origin: origin.clone(), ..placed(thread(1), "/work/viz") }
+    let there = viz.store.Thread { origin: origin.clone(), machine: laptop.clone(), ..placed(thread(2), "/home/ava/code") }
+    let helper = viz.store.Thread { origin, machine: laptop.clone(), ..placed(thread(3, .Some(here.id)), "/home/ava/code") }
+    let notes = placed(thread(4), "/notes")
+    let theirs = viz.store.Thread { machine: laptop.clone(), ..placed(thread(5), "/notes") }
+    let bot = viz.store.Thread { machine: laptop, bot: .Some(viz.types.BotName.new("ava")), ..placed(thread(6), "/bots/ava") }
+    let shown: Vec<str> = []
+    for row in outline([there, here, helper, notes, theirs, bot]) {
+        shown.push(match row { .Repo(name) => name.clone(), .Thread(node) => "${node.depth}:${node.index}" })
+    }
+    assert shown.len() == 10 && shown[0] == "viz" && shown[9] == "0:5"
+    assert [shown[i].clone() for i in 1..4] == ["0:0", "0:1", "1:2"] && shown[8] == "Bots"
+}
+
+test "session shows a silent machine's threads as they were, and looks again once it is back" {
+    let s = Model {}
+    let laptop = viz.types.MachineName.new("laptop")
+    let away = viz.store.Thread { machine: .Some(laptop.clone()), status: .Some(.Running), ..thread(1) }
+    s.replace_threads([away.clone(), thread(2)], [])
+    let _ = s.select(.Some(away.id), "")
+    assert s.attention() == .Working && !s.lost_sight(away)
+    assert s.update(.Machine { machine: laptop.clone(), silent: true }) == .Threads
+    assert s.lost_sight(away) && !s.lost_sight(thread(2)) && s.attention() == .Idle
+    assert s.update(.Machine { machine: laptop, silent: false }) == .Reload && !s.lost_sight(away)
+}
+
 priv fn placed(move t: viz.store.Thread, repo: str) -> viz.store.Thread {
     t.repo = repo.clone()
     t
@@ -46,7 +77,7 @@ test "session tabs cycle in both directions and keep drafts even across a close"
     let s = Model {}
     let a = thread(1)
     let b = thread(2)
-    s.replace_threads([a.clone(), b.clone()])
+    s.replace_threads([a.clone(), b.clone()], [])
     assert s.select(.Some(a.id), "new") == ""
     assert s.select(.Some(b.id), "a") == ""
     assert s.neighbor(false) == .Some(a.id)
@@ -56,7 +87,7 @@ test "session tabs cycle in both directions and keep drafts even across a close"
     assert s.tabs == [a.id]
     assert s.select(.Some(b.id), "") == "b"
     assert s.select(.None, "") == "new"
-    s.replace_threads([b.clone()])
+    s.replace_threads([b.clone()], [])
     assert s.tabs == [b.id]
 }
 

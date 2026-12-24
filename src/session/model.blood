@@ -4,6 +4,8 @@ namespace viz.session
 
 pub struct Model {
     pub threads: Vec<viz.store.Thread> = []
+    /// Machines that can't be heard now. Their threads are as they were last seen.
+    pub silent: Vec<viz.types.MachineName> = []
     pub active: Option<viz.types.ThreadId> = .None
     pub tabs: Vec<viz.types.ThreadId> = []
     pub turns: Vec<viz.protocol.PastTurn> = []
@@ -22,6 +24,9 @@ pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> {
     for i in 0..s.threads.len() { if s.threads[i].id == id { return .Some(i) } }
     .None
 }
+
+/// Whether nobody knows how `thread` is doing now.
+pub fn Model.lost_sight(s: Model, thread: viz.store.Thread) -> bool { thread.machine is .Some(machine) && s.silent.contains(machine) }
 
 pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
@@ -47,6 +52,12 @@ priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
 pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
     match change {
         .Deleted { .. } => return .Reload
+        .Machine { machine, silent } => {
+            s.silent.retain { one => one != machine }
+            if !silent { return .Reload }
+            s.silent.push(machine.clone())
+            return .Threads
+        }
         .Rewound { thread } => return if s.active == .Some(thread) { .Reopen(thread) } else { .None }
         .Thread { thread } => {
             if thread.archived { return .Reload }

@@ -7,13 +7,17 @@ pub struct Thread {
     pub title: str
     pub repo: str
     pub cwd: str
+    /// Where `repo` was cloned from. Threads with the same one work on the same project, on whichever machine.
+    pub origin: Option<viz.git.Origin> = .None
     pub harness: viz.types.HarnessName
     /// What its harness is set to for the next turn.
     pub settings: Tuned
     pub parent: Option<viz.types.ThreadId>
     pub bot: Option<viz.types.BotName>
-    /// Where its work happens, if not here. `cwd` and `repo` are over there.
+    /// The machine it belongs to, if not this one. `cwd` and `repo` are over there.
     pub machine: Option<viz.types.MachineName> = .None
+    /// The order it was started by, if that came from another machine.
+    pub started_as: Option<viz.types.StartKey> = .None
     pub archived: bool
     pub updated_at: viz.types.Moment
     /// Status of the latest turn; `.None` before the first.
@@ -34,8 +38,8 @@ pub struct NewThread {
 /// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
-        SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.parent, t.bot, t.archived, t.updated_at,
-               a.machine, COALESCE(a.shown, s.shown, '[]') AS settings,
+        SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
+               a.machine, COALESCE(a.bot, t.bot) AS bot, COALESCE(a.shown, s.shown, '[]') AS settings,
                COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
         FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness
              LEFT JOIN away a ON a.thread = t.id ${rest}
@@ -53,6 +57,24 @@ pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadI
 /// The thread that `key` started, if it did.
 pub fn thread_started_as(key: viz.types.StartKey) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id FROM threads WHERE started_as = $key".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// Records where `repo` here was cloned from. Returns the threads that this is news about.
+pub fn note_origin(repo: str, origin: Option<viz.git.Origin>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE threads SET origin = $origin WHERE repo = $repo AND origin IS NOT $origin AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
+    """.query_as<Numbered>()?.map { row => row.id }
+}
+
+@derive(Copy, sql.Row)
+priv struct Numbered { id: viz.types.ThreadId }
+
+/// Where threads here last worked in a clone of `origin`.
+pub fn checkout_of(origin: viz.git.Origin) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL AND t.origin = $origin
+        ORDER BY t.updated_at DESC, t.id DESC LIMIT 1
+    """.scalar_opt<str>()?
 }
 
 /// The repositories threads worked in on this machine, latest first.

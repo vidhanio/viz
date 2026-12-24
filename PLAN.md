@@ -13,7 +13,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Ctrl+Enter` cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
 - **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, whole-turn & whole-thread diff review (`Ctrl+X G`, `viz diff`) with `Tab` line-quoting, selective `undo` / `redo`.
-- **Threads on other machines:** the other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
+- **Threads on other machines:** every thread of every linked machine is in one list, grouped by the repository it was cloned from. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
 ## Roadmap (what's next)
@@ -22,7 +22,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:
 - **Work that comes back:** push a branch over there and fetch it here, or send uncommitted work along when a thread starts.
 - **What a machine offers:** its own harnesses, models and repositories to choose from in the terminal workspace. It offers this one's now.
-- **Trees that span machines:** threads that an agent over there starts on its own machine, listed under it here; its reminders too.
+- **Reminders and history:** `viz timers` and `viz search` over every machine. They only know this one's now.
 - **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
 ### 2. Attachments, `@file`, Kitty Paste & Inline Images

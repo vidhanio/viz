@@ -29,7 +29,7 @@ priv fn furnish(config: str) -> viz.config.Config needs { std.sys.Env, std.sys.F
 priv fn listed_there() -> Vec<viz.store.Thread> needs { Links } fails { viz.away.Silence } {
     let first = try Links.ask(laptop(), .Threads)
     match if first is .Ok(reply) { reply.clone() } else { Links.ask(laptop(), .Threads)? } {
-        .Threads { threads } => threads
+        .Threads { threads, .. } => threads
         _ => []
     }
 }
@@ -70,7 +70,7 @@ test "a thread on another machine is used like any other, and does its work ther
                     let known = viz.types.ThreadId.new(std.num.parse_i64(other)?)
                     assert viz.client.Daemon.ask(.Rename { thread: known, title: "a better name" })? == .Done
                     settle()
-                    assert [thread.title.clone() for thread in listed_there()?] == ["other", "slow"]
+                    assert [thread.title.clone() for thread in listed_there()?] == ["a better name", "slow"]
                     assert sh("threads")?.contains("a better name")
                     assert viz.client.Daemon.ask(.Delete { thread: known })? == .Done
                     assert listed_there()?.len() == 1 && !sh("threads")?.contains("a better name")
@@ -95,9 +95,60 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
                     let lead = sh("new lead")?
                     let _ = sh("send $lead 'run viz new --on laptop --dir /repo helper'")?
                     settle()
-                    let .Threads { threads } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     let helpers = [thread.clone() for thread in threads if thread.title == "helper"]
                     assert helpers.len() == 1 && helpers[0].machine == .Some(laptop()) && helpers[0].parent is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+priv fn called(threads: [viz.store.Thread], title: str) -> viz.store.Thread fails { std.NotFound } {
+    for thread in threads { if thread.title == title { return thread.clone() } }
+    fail std.NotFound {}
+}
+
+priv const DESKTOP: str = r#"
+default_harness = "mock"
+machines = ["laptop"]
+[harnesses.mock]
+command = ["mock"]
+[bots.ava]
+harness = "mock"
+"#
+
+test "what runs on another machine is listed here too, with its children and bots, and can be taken part in" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        // It lists threads of a third machine, which are for it to tell us about and not ours to list.
+        let there = furnish(DESKTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { dir: "/repo", branch: .None, harness: .None, title: "theirs", parent: .None })? else { assert false; return }
+            let _ = Links.ask(laptop(), .Send { thread: theirs, prompt: "run viz new helper", hurry: false })?
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let _ = sh("new ours")?
+                    settle()
+                    let .Threads { threads, silent } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+                    assert silent.is_empty() && threads.len() == 4
+                    let known = called(threads, "theirs")?
+                    let helper = called(threads, "helper")?
+                    let ours = called(threads, "ours")?
+                    assert helper.parent == .Some(known.id) && helper.machine == .Some(laptop())
+                    assert called(threads, "ava")?.bot is .Some(_) && ours.machine is .None && ours.origin is .Some(_) && ours.origin == known.origin
+                    let id = "${known.id}"
+                    let listed = sh("threads")?
+                    assert listed.contains("$id\tcompleted\tmock@laptop\ttheirs\t-\t")
+                    let _ = sh("send $id hello")?
+                    assert sh("wait $id")?.contains("echo: hello")
+                    assert viz.client.Daemon.ask(.Archive { thread: known.id, archived: true })? == .Done
+                    settle()
+                    assert !sh("threads")?.contains("theirs") && listed_there()?.len() == 2
                 }
             }
         }
@@ -115,7 +166,7 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.A
 {
     let id = sh("new --on laptop --dir /repo away")?
     if id.starts_with("viz: ") {
-        assert !sh("threads")?.contains("away")
+        assert !sh("threads")?.contains("\taway\t")
         id = sh("new --on laptop --dir /repo away")?
     }
     settle()
@@ -133,6 +184,9 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.A
         assert waited.contains("made") || waited != "viz: down" && sh("wait $id")?.contains("made")
     }
     assert listed_there()?.len() == 1
+    settle()
+    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+    assert threads.len() == 1
 }
 
 /// Sends `prompt`, and again if it didn't get there. Then the thread is `status`, and its turns went like `after`.

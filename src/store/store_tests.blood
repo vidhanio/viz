@@ -313,15 +313,44 @@ test "a thread on another machine is asked for, then there, and is listed as it 
         assert there.machine == .Some(laptop.clone()) && there.status is .None
         there.id = far
         there.title = "renamed over there"
+        there.origin = viz.git.Origin.parse("git@github.com:ava/r.git")
+        there.bot = .Some(viz.types.BotName.new("ava"))
+        there.machine = .None
         there.cwd = "/home/ava/r"
         there.status = .Some(.Running)
         there.settings = Tuned { all: [viz.settings.Shown { key: "model", value: "large", name: "Large" }] }
-        seen_away(id, there)?
+        seen_away(id, laptop, there)?
         let here = threads()?[0]
-        assert here.id == id && here.title == "far" && here.cwd == "/home/ava/r" && here.status == .Some(.Running) && here.settings == there.settings
-        assert repositories()?.is_empty()
-        delete_thread(id)?
-        assert away(id)? is .None
+        assert here.id == id && here.title == "renamed over there" && here.origin == there.origin && here.bot == there.bot && here.cwd == "/home/ava/r" && here.status == .Some(.Running) && here.settings == there.settings
+        // It is the bot of that name over there, not here, and so is its checkout.
+        assert repositories()?.is_empty() && bot_thread(viz.types.BotName.new("ava"))? is .None
+        assert checkout_of(there.origin ?? fail sql.Error.Decode)? is .None
+
+        there.id = viz.types.ThreadId.new(71)
+        there.parent = .Some(far)
+        let child = adopt_away(laptop, there)?
+        seen_away(child, laptop, there)?
+        assert thread(child)?.map { move t => t.parent } == .Some(.Some(id))
+        // Ours is still the parent of what works for nobody over there.
+        there.parent = .None
+        seen_away(child, laptop, there)?
+        assert thread(child)?.map { move t => t.parent } == .Some(.Some(id))
+        keep_machines([laptop])?
+        assert threads()?.len() == 2
+        keep_machines([])?
+        assert threads()?.is_empty() && away(id)? is .None
+    }
+}
+
+test "threads learn where their repository was cloned from" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let id = create_thread(NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(1))?
+        let origin = viz.git.Origin.parse("https://github.com/ava/r") ?? fail sql.Error.Decode
+        assert checkout_of(origin)? is .None
+        assert note_origin("/r", .Some(origin.clone()))? == [id] && note_origin("/r", .Some(origin.clone()))?.is_empty()
+        assert checkout_of(origin)? == .Some("/r") && thread(id)?.map { move t => t.origin } == .Some(.Some(origin.clone()))
+        assert note_origin("/r", .None)? == [id] && checkout_of(origin)? is .None
     }
 }
 

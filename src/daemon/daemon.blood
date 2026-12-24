@@ -50,7 +50,6 @@ pub fn serve(places: Places, config: viz.config.Config)
     fails { sql.Error, std.sys.IoError }
 {
     let _ = viz.store.interrupt_turns(now())?
-    viz.store.restart_away()?
     let zone = local_zone()
     settle_bots(places.program, places.data, config, zone)?
     // A task can't be handed what it is for, so each takes the next duty from here.
@@ -75,6 +74,7 @@ pub fn serve(places: Places, config: viz.config.Config)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data), OpenPool } {
+        viz.workspace.settle_threads(config.machines)?
         let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200 })?
         defer handle.release()
         provide { OpenDesk(config, places.data, mail, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {

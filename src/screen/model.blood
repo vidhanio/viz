@@ -145,14 +145,15 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
     match reply {
         .Refused { why } => { s.toast = .Some(.Bad(why.clone())); return .Draw }
-        .Threads { threads } => {
-            s.model.replace_threads(threads)
+        .Threads { threads, silent } => {
+            s.model.replace_threads(threads, silent)
             if s.unsure is .Some(.Thread { .. }) && s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
             if s.initial || s.model.active is .Some && s.model.current() is .None {
                 s.initial = false
                 if s.model.threads.is_empty() { return s.new_chat() }
-                let first = s.model.threads[0].id
-                return s.pick(first)
+                // One that can't be opened now is a poor start.
+                let first = [thread.id for thread in s.model.threads if !s.model.lost_sight(thread)]
+                return if first.is_empty() { s.new_chat() } else { s.pick(first[0]) }
             }
             if s.model.active is .Some(thread) { return .Ask(.Open { thread }) }
         }

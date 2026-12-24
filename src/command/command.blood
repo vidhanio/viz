@@ -27,8 +27,7 @@ pub fn run(typed: Cli, here: Here)
 /// A reply as what a shell prints. What is only done prints nothing.
 pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
-        .Threads { threads } =>
-            ["${t.id}\t${if t.status is .Some(status) { "$status" } else { "new" }}\t${t.harness}\t${t.title}\t${if t.parent is .Some(id) { "$id" } else { "-" }}\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}" for t in threads]
+        .Threads { threads, silent } => [thread_line(t, t.machine is .Some(machine) && silent.contains(machine)) for t in threads]
         .Created { thread } => ["$thread"]
         .Settings { harness, settings } => {
             if settings.is_empty() { fail Refused { why: "$harness hasn't said what it offers; it does when it first runs" } }
@@ -56,6 +55,14 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
         .Refused { why } => fail Refused { why: why.clone() }
         .Harnesses { .. } | .Done | .Calling { .. } => []
     }
+}
+
+/// A thread in the list. If its machine was `lost`, nobody knows how it is doing.
+priv fn thread_line(t: viz.store.Thread, lost: bool) -> str {
+    let status = if lost { "offline" } else if t.status is .Some(status) { "$status" } else { "new" }
+    let harness = if t.machine is .Some(machine) { "${t.harness}@$machine" } else { "${t.harness}" }
+    let parent = if t.parent is .Some(id) { "$id" } else { "-" }
+    "${t.id}\t$status\t$harness\t${t.title}\t$parent\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}"
 }
 
 /// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
@@ -127,7 +134,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
 /// Whether the thread may have stopped working because of `news`.
 priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     match news {
-        .Behind => true
+        .Behind | .Changed(.Machine { silent: false, .. }) => true
         .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) | .Changed(.Rewound { thread }) => thread == id
         _ => false
     }

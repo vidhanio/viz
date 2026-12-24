@@ -83,6 +83,9 @@ A caller that sees `viz.client.Error.Lost` must look before it asks again: viz m
 
 The real daemon and the in-memory one share `beat` and `wrap_up` in `src/daemon/daemon.blood`. What a turn does goes there, not in either loop.
 
+A thread belongs to the machine it runs on, which decides everything about it. Others only list it: whatever they show comes from
+that machine (`seen_away`), and whatever they are asked goes there (`route`). A listing is never listed again by a third machine.
+
 What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
 crash forgets it.
 

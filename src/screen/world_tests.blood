@@ -332,6 +332,8 @@ test "screen starts a thread on another machine, and says where it is" {
                 provide { viz.daemon.InMemory(here, 2) } {
                     let s = begin("/repo")?
                     watch(mut s)
+                    // What was started there is listed here, beside what is started here.
+                    assert_shows(mut s, ["before", "laptop"])
                     say(mut s, "/machine")
                     assert_shows(mut s, ["Choose machine", "This machine", "laptop"])
                     act(mut s, terminal.KEY_DOWN)
@@ -341,6 +343,8 @@ test "screen starts a thread on another machine, and says where it is" {
                     watch(mut s)
                     assert_shows(mut s, ["made", "+1 −0", "+ hi", "Machine"])
                     assert !std.sys.Fs.exists("/repo/made")?
+                    assert s.receive(.Update(.Machine { machine: laptop, silent: true })) is .Draw
+                    assert_shows(mut s, ["○ before", "was completed", "laptop, offline"])
                 }
             }
         }

@@ -30,8 +30,10 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
             let thread = s.model.threads[node.index]
             let selected = s.model.active == .Some(thread.id)
             let indent = std.num.min(node.depth, 5u64) * 2
-            let mark = if thread.bot is .Some { "@" } else if node.depth > 0 { "↳" } else { "•" }
+            let lost = s.model.lost_sight(thread)
+            let mark = if lost { "○" } else if thread.bot is .Some { "@" } else if node.depth > 0 { "↳" } else { "•" }
             let meaning: ui.tokens.Ink = match thread.status {
+                _ if lost => .Faint
                 .Some(.Running) => .Warn
                 .Some(.Failed) | .Some(.Interrupted) => .Danger
                 _ => if selected { .Accent } else { .Faint }
@@ -39,7 +41,7 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
             v.row_keyed("agent-$i", width: .Fill, height: cells(1), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
                 background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
                 v.text("$mark ", foreground: ink(v, meaning))
-                label(mut v, thread.title, if selected { .Text } else { .Quiet }, selected)
+                label(mut v, thread.title, if selected { .Text } else if lost { .Faint } else { .Quiet }, selected)
                 if thread.machine is .Some(machine) { v.text(" $machine", foreground: ink(v, .Faint)) }
             }
             v.on_click(.Pick(thread.id))
@@ -68,9 +70,10 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
         if s.model.current() is .Some(i) {
             let t = s.model.threads[i]
             let state = match t.status { .Some(status) => "$status", .None => "new" }
-            stat(mut v, "Status", state)
+            let lost = s.model.lost_sight(t)
+            stat(mut v, "Status", if lost { "was $state" } else { state })
             stat(mut v, "Harness", "${t.harness}")
-            if t.machine is .Some(machine) { stat(mut v, "Machine", "$machine") }
+            if t.machine is .Some(machine) { stat(mut v, "Machine", if lost { "$machine, offline" } else { "$machine" }) }
             for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turns.len()}")

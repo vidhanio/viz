@@ -61,7 +61,8 @@ pub enum Reply {
     /// What threads can run on: harnesses, and other `machines` by name.
     Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
-    Threads { threads: Vec<viz.store.Thread> }
+    /// Of this machine and every other one. Those of a `silent` machine are as they were last seen.
+    Threads { threads: Vec<viz.store.Thread>, silent: Vec<viz.types.MachineName> }
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
@@ -164,6 +165,8 @@ pub enum Update {
     /// What waits for the running turn is now this.
     Followup { thread: viz.types.ThreadId, prompt: Option<str> }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
+    /// Another machine fell silent, or can be heard again. What its threads did meanwhile wasn't told, so look again.
+    Machine { machine: viz.types.MachineName, silent: bool }
 }
 
 pub fn Update.thread(u: Update) -> Option<viz.types.ThreadId> {
@@ -171,6 +174,6 @@ pub fn Update.thread(u: Update) -> Option<viz.types.ThreadId> {
         .Thread { thread } => .Some(thread.id)
         .Deleted { thread } | .Turn { thread, .. } | .Rewound { thread } | .Entry { thread, .. } | .Grew { thread, .. } | .Questions { thread, .. }
         | .Followup { thread, .. } => .Some(thread)
-        .Did { .. } => .None
+        .Did { .. } | .Machine { .. } => .None
     }
 }

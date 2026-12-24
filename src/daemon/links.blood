@@ -107,16 +107,17 @@ priv fn remind() -> bool needs { Desk, Links } fails { sql.Error } {
     Desk.owed()?.is_empty()
 }
 
-/// Hears what our threads on `machine` do, until the daemon closes.
+/// Hears what threads on `machine` do, until the daemon closes.
 fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, closing: std.sync.WaitFlag) needs { Desk, Links, std.Log, std.sys.Clock } {
     let retries = patience()
     loop {
         let ended = try Links.listen(machine) { news =>
             if news is .Behind { std.Log.info("in touch with $machine") }
             retries.reset()
-            hear(machine, news, owing) catch { e => std.Log.error("news from $machine was lost: $e") }
-            !closing.is_set()
+            let caught_up = hear(machine, news, owing) catch { e => { std.Log.error("news from $machine was lost: $e"); false } }
+            caught_up && !closing.is_set()
         }
+        Desk.lost(machine)
         // Said once, not on every try.
         if ended is .Err(silence) && retries.steps() == 0 { std.Log.warn("lost touch with $machine: $silence") }
         // Cancelling a task doesn't wake it from `Clock.sleep`.
@@ -124,10 +125,13 @@ fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, cl
     }
 }
 
-/// Takes in what `machine` said. After a silence, our threads there may have changed, and it may have missed something.
-priv fn hear(machine: viz.types.MachineName, news: viz.client.News, owing: std.sync.Channel<()>) needs { Desk, Links } fails { sql.Error } {
-    if news is .Changed(update) { return Desk.overheard(machine, update)? }
+/// Takes in what `machine` said. After a silence, its threads may have changed, and it may have missed something. False if that
+/// couldn't be made up for, and so has to begin again.
+priv fn hear(machine: viz.types.MachineName, news: viz.client.News, owing: std.sync.Channel<()>) -> bool needs { Desk, Links } fails { sql.Error } {
+    if news is .Changed(update) { Desk.overheard(machine, update)?; return true }
     let _ = owing.send(())
     let listed = try Links.ask(machine, .Threads)
-    if listed is .Ok(.Threads { threads }) { Desk.reunited(machine, threads)? }
+    let .Ok(.Threads { threads, .. }) = listed else { return false }
+    Desk.reunited(machine, threads)?
+    true
 }

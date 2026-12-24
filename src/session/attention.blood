@@ -23,7 +23,7 @@ pub fn Model.attention(s: Model) -> Attention {
     for thread in s.threads {
         if !s.is_open_here(thread.id) { continue }
         if s.waiting.contains(thread.id) { return .Blocked }
-        if thread.status == .Some(.Running) { all = .Working }
+        if thread.status == .Some(.Running) && !s.lost_sight(thread) { all = .Working }
     }
     all
 }

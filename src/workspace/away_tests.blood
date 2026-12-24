@@ -62,7 +62,8 @@ test "a thread for another machine is asked for by repository, and is one of our
         assert w.came_back(start, .Created { thread: far() })? == .Created { thread }
         let sent = errand(mut w, .Send { thread, prompt: "go", hurry: true })?
         assert sent == Errand { thread, machine: laptop(), request: .Send { thread: far(), prompt: "go", hurry: true } }
-        assert w.route(.Rename { thread, title: "x" }, viz.types.StartKey.new("k"), at(3))? is .Here(_)
+        // What it is called is up to the machine it belongs to.
+        assert errand(mut w, .Rename { thread, title: "x" })?.request == .Rename { thread: far(), title: "x" }
     }
 }
 
@@ -94,24 +95,78 @@ test "a stop nobody heard is owed until it is, and nothing overtakes it" {
     }
 }
 
-test "what our threads do elsewhere is told under their numbers here, and the rest is not" {
+test "what another machine's threads do is told under their numbers here" {
     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
         viz.store.migrate()?
         let w = new_workspace()
         let thread = sent_away(mut w)?
-        let busy = there(70, "called otherwise there")
+        let busy = there(70, "renamed over there")
         busy.status = .Some(.Running)
         w.overheard(laptop(), .Thread { thread: busy })?
-        w.overheard(laptop(), .Followup { thread: viz.types.ThreadId.new(70), prompt: .Some("and lint") })?
-        w.overheard(laptop(), .Followup { thread: viz.types.ThreadId.new(71), prompt: .Some("none of ours") })?
+        w.overheard(laptop(), .Followup { thread: far(), prompt: .Some("and lint") })?
+        w.overheard(laptop(), .Followup { thread: viz.types.ThreadId.new(71), prompt: .Some("nobody told us of this one") })?
         let here = viz.store.thread(thread)? ?? fail sql.Error.Decode
-        assert here.title == "slow tests" && here.status == .Some(.Running) && here.machine == .Some(laptop())
+        assert here.title == "renamed over there" && here.status == .Some(.Running) && here.machine == .Some(laptop())
         assert w.take_updates() == [.Thread { thread: here }, .Followup { thread, prompt: .Some("and lint") }]
-
-        w.reunited(laptop(), [there(70, "")])?
-        assert w.take_updates().len() == 2
-        w.overheard(laptop(), .Deleted { thread: viz.types.ThreadId.new(70) })?
+        w.overheard(laptop(), .Deleted { thread: far() })?
         assert viz.store.threads()?.is_empty() && w.take_updates() == [.Deleted { thread }]
+    }
+}
+
+test "every thread of another machine is listed here once, except those that only stand for one elsewhere" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        let w = Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc(), [], [laptop()])
+        assert !w.hears(laptop())
+        let child = there(81, "child")
+        child.parent = .Some(viz.types.ThreadId.new(80))
+        let ours = there(82, "really one of ours")
+        ours.machine = .Some(viz.types.MachineName.new("desktop"))
+        let listed: Vec<viz.store.Thread> = [child.clone(), there(80, "parent"), ours.clone()]
+        w.reunited(laptop(), listed)?
+        assert w.hears(laptop()) && w.take_updates() == [.Machine { machine: laptop(), silent: false }]
+        w.reunited(laptop(), listed)?
+        w.overheard(laptop(), .Thread { thread: child })?
+        w.overheard(laptop(), .Thread { thread: ours })?
+        let all = viz.store.threads()?
+        assert all.len() == 2
+        for one in all {
+            assert one.machine == .Some(laptop())
+            let parent = if one.parent is .Some(id) { viz.store.thread(id)? } else { Option<viz.store.Thread>.None }
+            assert if one.title == "child" { parent is .Some(found) && found.title == "parent" } else { parent is .None }
+        }
+
+        // One is archived over there while nobody here could hear it, and the other is back.
+        let _ = w.take_updates()
+        w.lost(laptop())
+        w.lost(laptop())
+        assert !w.hears(laptop()) && w.take_updates() == [.Machine { machine: laptop(), silent: true }]
+        w.reunited(laptop(), [there(80, "parent")])?
+        assert [one.title.clone() for one in viz.store.threads()?] == ["parent"]
+        w.reunited(laptop(), listed)?
+        assert viz.store.threads()?.len() == 2
+    }
+}
+
+test "news of a thread that was ordered is as good as the answer, whichever comes first" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        let w = new_workspace()
+        let start = errand(mut w, wish(.Some("/v")), "k")?
+        let news = there(70, "slow tests")
+        news.started_as = .Some(viz.types.StartKey.new("k"))
+        w.overheard(laptop(), .Thread { thread: news.clone() })?
+        assert viz.store.away(start.thread)?.map { move a => a.standing } == .Some(.There { far: far() })
+        assert w.came_back(start, .Created { thread: far() })? == .Created { thread: start.thread }
+        w.overheard(laptop(), .Thread { thread: news })?
+        assert viz.store.threads()?.len() == 1
+
+        let second = errand(mut w, wish(.Some("/v")), "l")?
+        assert w.gave_up(second, .Lost)? == .Created { thread: second.thread }
+        let found = there(71, "slow tests")
+        found.started_as = .Some(viz.types.StartKey.new("l"))
+        w.reunited(laptop(), [found, there(70, "slow tests")])?
+        assert w.owed()?.is_empty() && viz.store.threads()?.len() == 2
     }
 }
 

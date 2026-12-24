@@ -29,6 +29,10 @@ pub fn Origin.parse(url: str) -> Option<Origin> {
 
 pub fn Origin.name(o: Origin) -> str { o.text.clone() }
 
+impl sql.ToVal for Origin { fn to_val(v: Self) -> sql.Val fails { sql.Error } { .Text(v.text.clone()) } }
+impl sql.Param for Origin { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Origin { fn from_val(v: sql.Val) -> Self fails { sql.Error } { Origin { text: sql.FromVal.from_val(v)? } } }
+
 fn cloned_from(dir: str) -> Option<Origin> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = run_git(dir, ["remote", "get-url", "origin"]) catch {
         // Git says so only in words, and either way there is nothing to go by.

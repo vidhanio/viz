@@ -1,5 +1,6 @@
-/// Threads whose work happens on another machine. That machine's viz runs them and keeps the conversation; this one lists them
-/// among its own. These are the rules for what may be asked of such a thread, and for what an answer, or silence, means.
+/// Threads that belong to another machine. That machine's viz runs them, keeps the conversation and decides what they are called;
+/// this one lists them among its own. These are the rules for what may be asked of such a thread, and for what an answer, or
+/// silence, means.
 ///
 /// Whatever that machine has to hear is written down before it is said, so that neither a lost connection nor a crash here can
 /// make viz forget it.
@@ -87,6 +88,11 @@ pub fn Standing.unanswered(s: Standing, request: viz.protocol.Request, silence: 
         (.Asking { order }, .Host { .. }) => if silence == .Lost { .Some(.Asked { order: order.clone() }) } else { .None }
         _ => .Some(s.clone())
     }
+}
+
+/// Whether a thread there that `key` started is the one this order asks for. Such news can come before the answer, or instead.
+pub fn Standing.awaits(s: Standing, key: viz.types.StartKey) -> bool {
+    match s { .Asking { order } | .Asked { order } => order.key == key, .There { .. } | .Stopping { .. } => false }
 }
 
 /// Where it stands after viz here was restarted, perhaps while it waited for an answer.

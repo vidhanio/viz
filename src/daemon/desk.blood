@@ -18,6 +18,7 @@ service Desk {
     fn gave_up(errand: viz.workspace.Errand, silence: viz.away.Silence) -> viz.protocol.Reply fails { sql.Error, viz.away.Silence }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
+    fn lost(machine: viz.types.MachineName)
     fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error }
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
@@ -113,6 +114,12 @@ layer OpenDesk(
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.reunited(machine, threads)?
+            s.tell_clients(server)
+        }
+    }
+    fn lost(machine: viz.types.MachineName) {
+        state.with_mutex { mut s =>
+            s.workspace.lost(machine)
             s.tell_clients(server)
         }
     }

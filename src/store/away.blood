@@ -1,6 +1,6 @@
 namespace viz.store
 
-/// A thread whose work happens on `machine`.
+/// A thread that belongs to `machine`.
 @derive(Eq, Show)
 pub struct Away {
     pub thread: viz.types.ThreadId
@@ -38,7 +38,7 @@ pub fn away(thread: viz.types.ThreadId) -> Option<Away> needs { sql.Db } fails {
     if found is .Some(row) { .Some(row.read()?) } else { .None }
 }
 
-/// Every thread whose work happens on `machine`.
+/// Every thread that belongs to `machine`.
 pub fn all_away(machine: viz.types.MachineName) -> Vec<Away> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT thread, machine, standing, asked, far FROM away WHERE machine = $machine ORDER BY thread".query_as<AwayRow>()?
     [row.read()? for row in rows]
@@ -71,10 +71,30 @@ pub fn restart_away() needs { sql.Db } fails { sql.Error } {
     for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? { stand(row.thread, row.read()?.standing.after_restart())? }
 }
 
-/// Keeps how `thread` looks on its own machine, for lists and for when that can't be reached. What it is called, whose child it
-/// is and whether it is archived are decided here.
-pub fn seen_away(thread: viz.types.ThreadId, there: Thread) needs { sql.Db } fails { sql.Error } {
+/// Lists `there`, a thread of `machine` that is new to us.
+pub fn adopt_away(machine: viz.types.MachineName, there: Thread) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    let new = NewThread { title: there.title.clone(), repo: there.repo.clone(), cwd: there.cwd.clone(), harness: there.harness.clone() }
+    let id = create_thread(new, there.updated_at)?
+    let _ = sql"INSERT INTO away (thread, machine, standing, far) VALUES ($id, $machine, 'there', ${there.id})".exec()?
+    id
+}
+
+/// Keeps how `thread` looks on `machine`, where it belongs, for lists and for when that can't be reached. If it works for nobody
+/// over there, whoever asked for it here is still its parent.
+pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, there: Thread) needs { sql.Db } fails { sql.Error } {
     let shown = std.json.encode(there.settings)
-    let _ = sql"UPDATE away SET status = ${there.status}, shown = $shown WHERE thread = $thread".exec()?
-    let _ = sql"UPDATE threads SET repo = ${there.repo}, cwd = ${there.cwd}, harness = ${there.harness}, updated_at = ${there.updated_at} WHERE id = $thread".exec()?
+    let parent: Option<viz.types.ThreadId> = if there.parent is .Some(far) { thread_there(machine, far)? } else { .None }
+    let _ = sql"UPDATE away SET status = ${there.status}, shown = $shown, bot = ${there.bot} WHERE thread = $thread".exec()?
+    let _ = sql"""
+        UPDATE threads SET title = ${there.title}, repo = ${there.repo}, cwd = ${there.cwd}, origin = ${there.origin}, harness = ${there.harness},
+            parent = COALESCE($parent, parent), archived = ${there.archived}, updated_at = ${there.updated_at}
+        WHERE id = $thread
+    """.exec()?
+}
+
+/// Forgets the threads of every machine but `known`. They go on over there.
+pub fn keep_machines(known: Vec<viz.types.MachineName>) needs { sql.Db } fails { sql.Error } {
+    for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? {
+        if !known.contains(row.machine) { delete_thread(row.thread)? }
+    }
 }

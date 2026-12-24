@@ -61,12 +61,17 @@ within 10 shows "completed" viz threads
 check "its conversation is seen here"             "Run a command" viz wait "$id"
 check "and so are its changes"                      "+hi" viz diff "$id"
 check "it is that machine's own thread too"       "slow" there threads
+mkdir "$dir/theirs"; theirs=$(there new --dir "$dir/theirs" "from over there")
+within 5 shows "@far.from over there" viz threads
+check "a thread started there is listed here"     "@far" sh -c "VIZ_DIR=$dir/near $dir/bin/viz threads | grep 'from over there'"
 check "everything since shares one connection"    "$ways" ways
 kill "$far"; wait "$far" 2>/dev/null; serve_far
 within 10 viz send "$id" "hello there"
 check "the other viz can restart meanwhile"       "hello there" viz wait "$id"
 viz send "$id" hang; within 5 shows running there threads; hang_up
 check "a stop without a connection is owed"       "as soon as it can" viz stop "$id"
+within 10 shows offline viz threads
+check "nobody claims to know how it is doing"     "offline" viz threads
 check "and the agent goes on meanwhile"           "running" there threads
 connect; within 30 shows cancelled there threads
 check "it stops once there is a connection"       "cancelled" there threads

@@ -47,8 +47,9 @@ pub fn Model.close_tab(mut s: Model) -> Option<viz.types.ThreadId> {
     .Some(s.tabs[std.num.min(i, s.tabs.len() - 1)])
 }
 
-pub fn Model.replace_threads(mut s: Model, threads: [viz.store.Thread]) {
+pub fn Model.replace_threads(mut s: Model, threads: [viz.store.Thread], silent: [viz.types.MachineName]) {
     s.threads = threads.to_vec()
+    s.silent = silent.to_vec()
     let open: Vec<viz.types.ThreadId> = []
     for id in s.tabs { if s.index(id) is .Some { open.push(id) } }
     s.tabs = open

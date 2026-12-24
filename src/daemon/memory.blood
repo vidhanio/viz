@@ -38,12 +38,10 @@ priv struct Member {
     mail: Vec<viz.connector.Outgoing> = []
 }
 
-/// Another machine, and whether it was heard since it was last lost.
-priv struct Neighbour { machine: viz.types.MachineName, in_touch: bool = false }
-
 priv struct World {
     workspace: viz.workspace.Workspace
-    neighbours: Vec<Neighbour>
+    /// Other machines.
+    neighbours: Vec<viz.types.MachineName>
     playing: Vec<Playing> = []
     warm: Vec<WarmScripted> = []
     members: Vec<Member>
@@ -123,8 +121,7 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
 /// Lets a moment pass on every other machine, and takes in what is heard of it. False once nothing is left to happen there.
 priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db } fails { sql.Error } {
     let busy = false
-    for i in 0..w.neighbours.len() {
-        let machine = w.neighbours[i].machine.clone()
+    for machine in w.neighbours.clone() {
         let heard: Vec<viz.client.News> = []
         let ended = try Links.listen(machine) { news => heard.push(news.clone()); true }
         // A connection that breaks takes with it what was on the way.
@@ -133,10 +130,10 @@ priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db } fail
         for news in heard {
             match news {
                 .Changed(update) => w.workspace.overheard(machine, update)?
-                .Behind => if !w.neighbours[i].in_touch { w.catch_up_with(machine)? }
+                .Behind => if !w.workspace.hears(machine) { w.catch_up_with(machine)? }
             }
         }
-        w.neighbours[i].in_touch = idle || ended is .Ok(_)
+        if !idle && ended is .Err(_) { w.workspace.lost(machine) }
         if !idle { busy = true }
     }
     for errand in w.workspace.owed()? {
@@ -149,7 +146,7 @@ priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db } fail
 
 priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs { Links, sql.Db } fails { sql.Error } {
     let listed = try Links.ask(machine, .Threads)
-    if listed is .Ok(.Threads { threads }) { w.workspace.reunited(machine, threads)? }
+    if listed is .Ok(.Threads { threads, .. }) { w.workspace.reunited(machine, threads)? }
 }
 
 priv fn World.ask(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
@@ -271,13 +268,13 @@ priv fn World.probe_warm(mut w: World, target: viz.workspace.ProbeTarget, tune: 
 }
 
 priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
-    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs }
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
 {
     let zone = time.TimeZone.utc()
     try {
         viz.store.migrate()?
         let _ = viz.store.interrupt_turns(now())?
-        viz.store.restart_away()?
+        viz.workspace.settle_threads(config.machines)?
         settle_bots("viz", "/state", config, zone)?
     } catch {
         std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
@@ -285,7 +282,7 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
     }
     let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines)
     std.sync.Shared.new_mutex(World {
-        workspace, neighbours: [Neighbour { machine: machine.clone() } for machine in config.machines], members: members_of(config), rng: std.rand.seeded(seed),
+        workspace, neighbours: config.machines.clone(), members: members_of(config), rng: std.rand.seeded(seed),
     })
 }
 

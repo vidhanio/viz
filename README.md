@@ -133,6 +133,11 @@ viz send "$id" "Run them, and fix what fails"              # from here on it is 
 viz wait "$id"
 ```
 
+Every thread on `laptop` is listed here among yours, also those started over there, and you can open, prompt, rename or archive any
+of them. Threads that work on clones of the same repository share a group, whichever machine they are on; `viz threads` calls their
+harness `claude@laptop`. While `laptop` can't be reached they stay listed, as offline. Take it out of the config, and they go from
+this list but not from `laptop`. Name only other machines there, and on `laptop` you can name this one.
+
 In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. Agents can use `--on` too, and the threads
 they start are listed under them.
 

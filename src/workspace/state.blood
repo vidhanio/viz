@@ -13,6 +13,8 @@ pub struct Workspace {
     on_discord: Vec<viz.types.BotName>
     /// Other machines that threads can work on.
     machines: Vec<viz.types.MachineName>
+    /// Those of them that can't be heard now.
+    silent: Vec<viz.types.MachineName>
     last_call: viz.types.CallId
     updates: Vec<viz.protocol.Update>
 }
@@ -27,7 +29,7 @@ pub struct Start { pub turn: viz.types.TurnId, pub harness: viz.types.HarnessNam
 pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = []) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), last_call: viz.types.CallId.new(0), updates: [],
+        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [],
     }
 }
 
@@ -63,7 +65,7 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
 {
     match request {
         .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
-        .Threads => .Threads { threads: viz.store.threads()? }
+        .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
         .Create { dir, branch, harness, title, parent, picks, key } => w.create(dir, branch, harness, title, parent, picks, key, now)?
         // `route` turns these into something else.
         .CreateOn { .. } | .Host { .. } => refused("that needs another machine")
@@ -294,6 +296,9 @@ priv fn Workspace.create(
     let id = viz.store.create_thread(viz.store.NewThread {
         title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent, started_as: key.clone(),
     }, now)?
+    if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
+        for sibling in viz.store.note_origin(at.root, origin)? { if sibling != id { w.thread_changed(sibling)? } }
+    }
     viz.store.save_settings(id, harness, seat.settings, settled)?
     w.thread_changed(id)?
     .Created { thread: id }

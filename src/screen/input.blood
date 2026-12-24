@@ -28,7 +28,7 @@ fn Screen.items(s: Screen) -> Vec<Item> {
         .Harnesses => for i in 0..s.names.len() { options.push(Item { title: "${s.names[i]}", index: i }) }
         .Machines => {
             options.push(Item { title: "This machine" })
-            for i in 0..s.machines.len() { options.push(Item { title: "${s.machines[i]}", index: i + 1 }) }
+            for i in 0..s.machines.len() { options.push(Item { title: "${s.machines[i]}", hint: if s.model.silent.contains(s.machines[i]) { "offline" } else { "" }, index: i + 1 }) }
         }
         .Values { key } => if viz.settings.find(s.offered, key) is .Some(at) {
             let setting = s.offered[at]

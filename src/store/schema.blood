@@ -102,9 +102,10 @@ UPDATE entries
 /// Harnesses now answer live from warm ACP sessions instead of a stale `usual` cache.
 priv const DROP_USUAL: str = "DROP TABLE IF EXISTS usual;"
 
-/// A thread whose work happens on another machine. That machine has the conversation; here is where to find it, and how it was
-/// last seen. `standing` is a `viz.away.Standing`: it is there as `far`, or `asked` is the order that starts it.
-/// Over there, `started_as` is that order's key, so that giving it twice starts one thread.
+/// A thread that belongs to another machine. That machine has the conversation; here is where to find it, and how it was last
+/// seen. `standing` is a `viz.away.Standing`: it is there as `far`, or `asked` is the order that starts it.
+/// Over there, `started_as` is that order's key, so that giving it twice starts one thread. `bot` is a bot of that machine,
+/// which may have the name of one here. `origin` is where a thread's repository was cloned from, on any machine.
 priv const AWAY: str = r#"
 CREATE TABLE away (
     thread    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -114,12 +115,14 @@ CREATE TABLE away (
     far       INTEGER,
     status    TEXT CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
     shown     TEXT NOT NULL DEFAULT '[]',
+    bot       TEXT,
     UNIQUE (machine, far),
     CHECK ((standing IN ('asking', 'asked')) = (asked IS NOT NULL)),
     CHECK ((standing IN ('there', 'stopping')) = (far IS NOT NULL))
 ) STRICT;
 ALTER TABLE threads ADD COLUMN started_as TEXT;
 CREATE UNIQUE INDEX threads_started_as ON threads(started_as);
+ALTER TABLE threads ADD COLUMN origin TEXT;
 "#
 
 /// Brings the database up to date.
