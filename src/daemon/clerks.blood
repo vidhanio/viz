@@ -1,0 +1,54 @@
+namespace viz.daemon
+
+/// What came of a client's request.
+enum Answer {
+    Reply(viz.protocol.Reply)
+    /// It was about a thread on another machine, which may have done it.
+    Lost
+    Failed { why: str }
+}
+
+/// A client's request, and where it waits for the answer. Whoever takes one has to answer it or let it go, and the client
+/// notices either.
+linear struct Job { request: viz.protocol.Request, answer: std.sync.Sink<Answer> }
+
+fn Job.let_go(move job: Job) {
+    let Job { answer, .. } = move job
+    std.sync.Sink.release(move answer)
+}
+
+fn new_jobs() -> std.sync.Channel<Job> { std.sync.Channel.unbounded<Job>() }
+
+fn end_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.close_drain(move jobs) { move job => Job.let_go(move job) } }
+
+/// Hands `request` to a clerk and waits for what comes of it. `None` if the daemon is closing.
+fn have_done(jobs: std.sync.Channel<Job>, request: viz.protocol.Request) -> Option<Answer> {
+    let waiting = std.sync.Channel.new<Answer>(1)
+    defer std.sync.Channel.release(move waiting)
+    let handed = jobs.send(Job { request: request.clone(), answer: waiting.sink() })
+    if move handed is .Err(refused) {
+        let (.Closed { item } | .Full { item }) = move refused
+        Job.let_go(move item)
+        return .None
+    }
+    (try waiting.recv()).ok()
+}
+
+/// Answers clients, one after another, until the daemon closes. One clerk may wait for a harness or another machine while the
+/// others go on.
+fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links } {
+    loop {
+        let taken = try jobs.recv()
+        let .Ok(job) = move taken else { return }
+        let Job { request, answer } = move job
+        let _ = answer.send(settle_request(request, owing))
+        std.sync.Sink.release(move answer)
+    }
+}
+
+priv fn settle_request(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> Answer needs { Desk, Links } {
+    try { .Reply(attend(request, owing)?) } catch {
+        viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => .Lost
+        e => .Failed { why: "$e" }
+    }
+}

@@ -1,13 +1,24 @@
 /// What clients and the daemon say to each other: one JSON value per line.
 namespace viz.protocol
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
     Harnesses
     Threads
     /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
-    Create { dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>, @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [] }
+    /// Asking again with the same `key` answers with the thread it started.
+    Create {
+        dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
+        @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [], @std.Json(omit_empty) key: Option<viz.types.StartKey> = .None,
+    }
+    /// The same on another machine: in `dir` over there, or in its checkout of the repository that `from` is in here.
+    CreateOn {
+        machine: viz.types.MachineName, dir: Option<str>, from: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str,
+        parent: Option<viz.types.ThreadId>, @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [],
+    }
+    /// What one machine's viz asks of another's for `CreateOn`. The answer is as for `Create`.
+    Host { order: viz.away.Order }
     Open { thread: viz.types.ThreadId }
     /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
     Send { thread: viz.types.ThreadId, prompt: str, hurry: bool }
@@ -44,10 +55,11 @@ pub enum Request {
     Search { query: str }
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Reply {
-    Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName> }
+    /// What threads can run on: harnesses, and other `machines` by name.
+    Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
     Threads { threads: Vec<viz.store.Thread> }
     /// Empty when the harness never ran, as only it knows.
@@ -66,6 +78,47 @@ pub enum Reply {
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     Refused { why: str }
+}
+
+/// The thread a request is about, if it is about one.
+pub fn Request.thread(r: Request) -> Option<viz.types.ThreadId> {
+    match r {
+        .Open { thread } | .Send { thread, .. } | .Hurry { thread } | .Unsend { thread } | .Stop { thread } | .Undo { thread, .. } | .Redo { thread }
+        | .Changes { thread, .. } | .Set { thread, .. } | .Answer { thread, .. } | .Rename { thread, .. } | .Archive { thread, .. } | .Delete { thread }
+        | .Remind { thread, .. } | .Message { thread, .. } | .Discord { thread, .. } => .Some(thread)
+        .Settings { thread, .. } => thread
+        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } => .None
+    }
+}
+
+/// The same request about the thread that goes by `thread` elsewhere.
+pub fn Request.about(r: Request, thread: viz.types.ThreadId) -> Request {
+    match r {
+        .Open { .. } => .Open { thread }
+        .Send { prompt, hurry, .. } => .Send { thread, prompt: prompt.clone(), hurry }
+        .Hurry { .. } => .Hurry { thread }
+        .Unsend { .. } => .Unsend { thread }
+        .Stop { .. } => .Stop { thread }
+        .Undo { from, .. } => .Undo { thread, from }
+        .Redo { .. } => .Redo { thread }
+        .Changes { turn, .. } => .Changes { thread, turn }
+        .Set { harness, picks, .. } => .Set { thread, harness: harness.clone(), picks: picks.clone() }
+        .Settings { harness, .. } => .Settings { thread: .Some(thread), harness: harness.clone() }
+        .Answer { question, answer, .. } => .Answer { thread, question, answer: answer.clone() }
+        .Rename { title, .. } => .Rename { thread, title: title.clone() }
+        .Archive { archived, .. } => .Archive { thread, archived }
+        .Delete { .. } => .Delete { thread }
+        .Remind { when, prompt, .. } => .Remind { thread, when: when.clone(), prompt: prompt.clone() }
+        .Message { bot, text, .. } => .Message { thread, bot: bot.clone(), text: text.clone() }
+        .Discord { action, .. } => .Discord { thread, action: action.clone() }
+        .Harnesses | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } => r.clone()
+    }
+}
+
+/// Which protocol this program speaks. Any change to a message changes it, so programs that agree on it understand each other.
+pub fn dialect() -> str {
+    let all = "${viz.wire.Shape.shape<Request>()} ${viz.wire.Shape.shape<Reply>()} ${viz.wire.Shape.shape<Update>()}"
+    "${std.hash.fnv1a(all)}"
 }
 
 /// What is waiting, with `more` said after it: one prompt, a paragraph each.
@@ -95,7 +148,7 @@ pub enum QuestionKind {
 }
 
 /// Something changed. Applying every update to an opened thread keeps it current.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "changed", rename_all: "snake_case")
 pub enum Update {
     Thread { thread: viz.store.Thread }
@@ -111,4 +164,13 @@ pub enum Update {
     /// What waits for the running turn is now this.
     Followup { thread: viz.types.ThreadId, prompt: Option<str> }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
+}
+
+pub fn Update.thread(u: Update) -> Option<viz.types.ThreadId> {
+    match u {
+        .Thread { thread } => .Some(thread.id)
+        .Deleted { thread } | .Turn { thread, .. } | .Rewound { thread } | .Entry { thread, .. } | .Grew { thread, .. } | .Questions { thread, .. }
+        | .Followup { thread, .. } => .Some(thread)
+        .Did { .. } => .None
+    }
 }

@@ -11,6 +11,8 @@ pub struct Workspace {
     posts: Vec<Post>
     /// The bots that can use Discord.
     on_discord: Vec<viz.types.BotName>
+    /// Other machines that threads can work on.
+    machines: Vec<viz.types.MachineName>
     last_call: viz.types.CallId
     updates: Vec<viz.protocol.Update>
 }
@@ -22,10 +24,10 @@ pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoin
 /// A turn to run.
 pub struct Start { pub turn: viz.types.TurnId, pub harness: viz.types.HarnessName, pub spec: viz.run.Spec }
 
-pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = []) -> Workspace {
+pub fn Workspace.new(harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone, on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = []) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), last_call: viz.types.CallId.new(0), updates: [],
+        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), last_call: viz.types.CallId.new(0), updates: [],
     }
 }
 
@@ -60,9 +62,11 @@ pub fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: vi
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     match request {
-        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone() }
+        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
         .Threads => .Threads { threads: viz.store.threads()? }
-        .Create { dir, branch, harness, title, parent, picks } => w.create(dir, branch, harness, title, parent, picks, now)?
+        .Create { dir, branch, harness, title, parent, picks, key } => w.create(dir, branch, harness, title, parent, picks, key, now)?
+        // `route` turns these into something else.
+        .CreateOn { .. } | .Host { .. } => refused("that needs another machine")
         .Set { thread, harness, picks } => w.set(thread, harness, picks)?
         .Settings { thread, harness } => w.settings(thread, harness)?
         .Open { thread } => w.open(thread)?
@@ -270,10 +274,11 @@ priv fn place(dir: str, branch: Option<str>) -> viz.git.Worktree needs { viz.git
 
 priv fn Workspace.create(
     mut w: Workspace, dir: str, branch: Option<str>, wanted: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
-    picks: Vec<viz.settings.Pick>, now: viz.types.Moment,
+    picks: Vec<viz.settings.Pick>, key: Option<viz.types.StartKey>, now: viz.types.Moment,
 ) -> viz.protocol.Reply
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
+    if key is .Some(asked) && viz.store.thread_started_as(asked)? is .Some(thread) { return .Created { thread } }
     let .Some(harness) = if wanted is .Some { wanted.clone() } else { w.default_harness.clone() } else {
         return refused("say which harness to use, or set default_harness")
     }
@@ -287,7 +292,7 @@ priv fn Workspace.create(
     let settled = settle_all(seat.settings, seat.picks, picks) catch { e => return refused(e.message()) }
     let at = place(dir, branch) catch { e => return refused("$dir: ${e.message()}") }
     let id = viz.store.create_thread(viz.store.NewThread {
-        title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent,
+        title: title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent, started_as: key.clone(),
     }, now)?
     viz.store.save_settings(id, harness, seat.settings, settled)?
     w.thread_changed(id)?

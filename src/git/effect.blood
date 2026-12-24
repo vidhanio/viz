@@ -5,6 +5,8 @@ namespace viz.git
 pub service Git {
     /// Root of the main repository around `dir`, even from one of its worktrees. `None` outside Git.
     fn root(dir: str) -> Option<str> fails { Error }
+    /// Where the repository around `dir` was cloned from. `None` if it wasn't.
+    fn origin(dir: str) -> Option<Origin> fails { Error }
     /// A new worktree on `branch`, which is made if there is none.
     fn add_worktree(dir: str, branch: str) -> Worktree fails { Error }
     /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
@@ -26,6 +28,9 @@ pub service Git {
 pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     fn root(from: str) -> Option<str> fails { Error } {
         try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+    }
+    fn origin(from: str) -> Option<Origin> fails { Error } {
+        try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
     }
     fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
         try { add_worktree(dir, from, branch)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }

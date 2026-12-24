@@ -49,6 +49,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | New thread in the current directory | Ctrl+N or `/new` |
 | Choose the model, how hard it thinks, the mode | Ctrl+X M, Ctrl+X T; `/model`, `/effort`, `/mode` |
 | Next effort | Shift+Tab |
+| Start a thread on another machine | Ctrl+X O or `/machine` |
 | Move to another harness, or start with one | `/harness` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
 | Switch agent | Ctrl+X L, type a name, then Enter |
@@ -116,6 +117,33 @@ viz set "$id" --harness codex                      # carries on there
 A thread can move between harnesses. Each keeps its own session, and the next prompt tells it what was said without it:
 the first request, then the latest turns that fit in 48 KB. Tool calls aren't included; the agent can run `viz show`.
 A bot's `harness` is only where it starts.
+
+## Other machines
+
+A thread can work on another computer that runs viz. Name it in the config, as `ssh` knows it:
+
+```toml
+machines = ["laptop"]
+```
+
+```sh
+id=$(viz new --on laptop "Run the slow tests")             # in laptop's checkout of this repository
+viz new --on laptop --dir /home/me/project "Fix the build" # or anywhere, by its whole path
+viz send "$id" "Run them, and fix what fails"              # from here on it is a thread like any other
+viz wait "$id"
+```
+
+In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. Agents can use `--on` too, and the threads
+they start are listed under them.
+
+viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on what
+you ask and shows what comes back, so a lost connection never stops an agent. A stop that can't be delivered is delivered once it
+can. Uncommitted work isn't sent along. The checkout is found by its Git origin, among the repositories threads have worked in
+over there. Reminders and history belong to the machine a thread works on, so `viz timers` and `viz search` here leave them out.
+
+`laptop` is whatever `ssh laptop` reaches, so keys, users, ports and trust stay in your `~/.ssh/config`, and viz opens no port of
+its own. The name keeps to letters, digits, `-` and `_`. It needs a key that works without a password prompt, and over there `viz`
+on the `PATH` with its daemon running. Both must be builds that speak the same protocol, or they say so.
 
 ## Theme
 

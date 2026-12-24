@@ -279,7 +279,8 @@ test "tools stored by their harness's title are still there after an upgrade" {
     provide { sql.sqlite.Memory } {
         let before = [step.clone() for step in migrations() if step.version < 6]
         let _ = sql.migrate(before)?
-        let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
+        let thread = sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('a', '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
+        let turn = start_turn(thread, "go", .None, at(2))?
         let old = r#"{"kind":"tool","id":"1","title":"say \"hi\"","status":"completed"}"#
         let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, $old)".exec()?
         save_entry(turn, 1, .Text { text: "a title" })?
@@ -287,5 +288,51 @@ test "tools stored by their harness's title are still there after an upgrade" {
         assert entries(turn)? == [
             .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }, .Text { text: "a title" },
         ]
+    }
+}
+
+test "a thread on another machine is asked for, then there, and is listed as it was last seen" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let laptop = viz.types.MachineName.new("laptop")
+        let order = viz.away.Order {
+            key: viz.types.StartKey.new("k"), site: .Directory { path: "/there" }, branch: .Some("fix"), harness: viz.types.HarnessName.new("claude"), title: "far", picks: [],
+        }
+        let id = create_away(NewThread { title: "far", repo: "/r", cwd: "/r", harness: order.harness.clone() }, laptop, order, at(1))?
+        assert away(id)? == .Some(Away { thread: id, machine: laptop.clone(), standing: .Asking { order: order.clone() } })
+        restart_away()?
+        assert away(id)? == .Some(Away { thread: id, machine: laptop.clone(), standing: .Asked { order } })
+        let far = viz.types.ThreadId.new(70)
+        for standing in [viz.away.Standing.There { far }, .Stopping { far }] {
+            stand(id, standing)?
+            assert all_away(laptop)? == [Away { thread: id, machine: laptop.clone(), standing: standing.clone() }]
+        }
+        assert thread_there(laptop, far)? == .Some(id)
+
+        let there = thread(id)? ?? fail sql.Error.Decode
+        assert there.machine == .Some(laptop.clone()) && there.status is .None
+        there.id = far
+        there.title = "renamed over there"
+        there.cwd = "/home/ava/r"
+        there.status = .Some(.Running)
+        there.settings = Tuned { all: [viz.settings.Shown { key: "model", value: "large", name: "Large" }] }
+        seen_away(id, there)?
+        let here = threads()?[0]
+        assert here.id == id && here.title == "far" && here.cwd == "/home/ava/r" && here.status == .Some(.Running) && here.settings == there.settings
+        assert repositories()?.is_empty()
+        delete_thread(id)?
+        assert away(id)? is .None
+    }
+}
+
+test "the same request never starts two threads" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let key = viz.types.StartKey.new("abc")
+        let new = NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude"), started_as: .Some(key.clone()) }
+        let id = create_thread(new, at(1))?
+        assert thread_started_as(key)? == .Some(id) && thread_started_as(viz.types.StartKey.new("other"))? is .None
+        assert (try create_thread(new, at(2))) is .Err(_)
+        assert repositories()? == ["/r"]
     }
 }

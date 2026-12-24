@@ -1,0 +1,93 @@
+namespace viz.client
+
+/// What a machine says of its viz to someone who came by `ssh`.
+@derive(Eq, Show, std.Json)
+pub struct Welcome {
+    /// The socket its daemon serves.
+    pub socket: str
+    pub home: str
+}
+
+/// `ssh` said no, in its own words.
+@derive(Eq, Show)
+pub struct SshFailed { pub said: str }
+
+/// The owner's `ssh`, which already knows their machines, keys and who to trust.
+pub service Ssh {
+    /// Runs it with `args`, and returns what it printed.
+    fn run(args: Vec<str>) -> str fails { SshFailed }
+}
+
+pub layer Ssh.Program: Ssh needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> str fails { SshFailed } {
+        let command = std.sys.command("ssh")
+        command.args = args.clone()
+        command.timeout_ns = 20_000_000_000
+        let output = std.sys.Process.run(command) catch {
+            std.sys.Nonzero { output } => fail SshFailed { said: last_line(output.stderr) }
+            std.sys.IoError { kind, .. } => fail SshFailed { said: "ssh: ${kind.message()}" }
+        }
+        output.stdout.clone()
+    }
+}
+
+/// The one on another computer. `room` is a directory of the owner's for the sockets that lead there.
+///
+/// `ssh` holds one connection open for everyone here who talks to that machine, and drops it ten minutes after the last
+/// of them left. The far daemon's socket shows up in `room`, so asking is the same as asking the one next door.
+pub layer Daemon.Remote(machine: viz.types.MachineName, room: str): Daemon
+    needs { Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_over(dial(machine, room)?, request)? }
+    fn listen(on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, on)? }
+}
+
+priv fn dial(machine: viz.types.MachineName, room: str) -> std.os.Fd needs { Ssh, std.sys.Unix } fails { Error } {
+    let near = near_socket(machine, room)
+    if (try std.sys.Unix.connect(near)) is .Ok(fd) { return fd }
+    let _ = reach(machine, room)?
+    std.sys.Unix.connect(near) catch { _ => fail Error.Down }
+}
+
+/// Opens the way to `machine`, or finds it open, and asks what is there.
+pub fn reach(machine: viz.types.MachineName, room: str) -> Welcome needs { Ssh } fails { Error } {
+    let said = Ssh.run(greeting(machine, room)) catch { SshFailed { said } => fail Error.Unreachable { why: "$machine: $said" } }
+    let welcome = std.json.decode<Welcome>(said) catch { _ => fail Error.Unreachable { why: "$machine: viz greet said something else: $said" } }
+    let _ = Ssh.run(forwarding(machine, room, welcome.socket)) catch { SshFailed { said } => fail Error.Unreachable { why: "$machine: $said" } }
+    welcome
+}
+
+fn near_socket(machine: viz.types.MachineName, room: str) -> str { "$room/$machine.sock" }
+
+fn greeting(machine: viz.types.MachineName, room: str) -> Vec<str> {
+    let args = shared(machine, room)
+    for arg in ["$machine", "viz", "greet"] { args.push(arg.clone()) }
+    args
+}
+
+fn forwarding(machine: viz.types.MachineName, room: str, far: str) -> Vec<str> {
+    let args = shared(machine, room)
+    for arg in ["-O", "forward", "-L", "${near_socket(machine, room)}:$far", "$machine"] { args.push(arg.clone()) }
+    args
+}
+
+/// What makes every `ssh` here use the same connection. It never asks for a password, as nobody may be there to give it,
+/// and notices within 15 seconds that the other side is gone.
+priv fn shared(machine: viz.types.MachineName, room: str) -> Vec<str> {
+    let args: Vec<str> = ["-a", "-x", "-T"]
+    for option in [
+        "BatchMode=yes", "ControlMaster=auto", "ControlPath=$room/$machine.ssh", "ControlPersist=600", "ConnectTimeout=5",
+        "ServerAliveInterval=5", "ServerAliveCountMax=2", "StreamLocalBindUnlink=yes",
+    ] {
+        args.push("-o")
+        args.push(option.clone())
+    }
+    args
+}
+
+/// The last thing in `text`, which is where programs say what went wrong.
+fn last_line(text: str) -> str {
+    let last = "it gave no reason"
+    for line in std.text.split(text, "\n") { if !std.text.trim(line).is_empty() { last = std.text.trim(line).clone() } }
+    last
+}

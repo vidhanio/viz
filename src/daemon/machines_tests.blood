@@ -1,0 +1,182 @@
+/// Two machines, each with a viz, database and files of its own. `sh` is typed here; `laptop` is where the work happens.
+namespace viz.daemon
+
+priv const HERE: str = r#"
+default_harness = "mock"
+machines = ["laptop"]
+[harnesses.mock]
+command = ["mock"]
+[harnesses.spare]
+command = ["spare"]
+"#
+
+priv const LAPTOP: str = r#"
+default_harness = "mock"
+[harnesses.mock]
+command = ["mock"]
+"#
+
+priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
+
+/// Fills the files of a machine with this config, and a clone of the same repository.
+priv fn furnish(config: str) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    let read = settings_from(config)?
+    std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+    read
+}
+
+/// The threads on laptop, as it lists them itself. This asks again if that is what fails.
+priv fn listed_there() -> Vec<viz.store.Thread> needs { Links } fails { viz.away.Silence } {
+    let first = try Links.ask(laptop(), .Threads)
+    match if first is .Ok(reply) { reply.clone() } else { Links.ask(laptop(), .Threads)? } {
+        .Threads { threads } => threads
+        _ => []
+    }
+}
+
+test "a thread on another machine is used like any other, and does its work there" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let lead = sh("new lead")?
+                    let parent = viz.types.ThreadId.new(std.num.parse_i64(lead)?)
+                    assert sh("new --on laptop slow")? == "viz: no thread there has worked in github.com/ava/viz yet, so say which directory with --dir"
+                    let id = sh("new --on laptop --dir /repo --model large slow", .Some(parent))?
+                    assert sh("send $id 'run echo hi > made'")? == ""
+                    assert sh("wait $id")?.contains("- Run a command (completed, made  +1 −0)")
+                    assert sh("diff $id")?.contains("+hi")
+                    assert !std.sys.Fs.exists("/repo/made")?
+                    let _ = sh("send $id options")?
+                    settle()
+                    assert sh("show $id")?.contains("model=large")
+
+                    let _ = sh("send $id wait-cancel")?
+                    let _ = sh("send $id 'me too'")?
+                    settle()
+                    assert sh("show $id")?.contains("*waiting:* me too")
+                    assert sh("stop $id")? == "me too"
+                    settle()
+                    assert statuses(id)? == "completed completed cancelled"
+
+                    // It worked in that repository, so nobody has to say where it is again.
+                    let other = sh("new --on laptop other")?
+                    let known = viz.types.ThreadId.new(std.num.parse_i64(other)?)
+                    assert viz.client.Daemon.ask(.Rename { thread: known, title: "a better name" })? == .Done
+                    settle()
+                    assert [thread.title.clone() for thread in listed_there()?] == ["other", "slow"]
+                    assert sh("threads")?.contains("a better name")
+                    assert viz.client.Daemon.ask(.Delete { thread: known })? == .Done
+                    assert listed_there()?.len() == 1 && !sh("threads")?.contains("a better name")
+                    assert sh("new --on laptop --harness spare odd")? == "viz: no harness is called spare"
+                }
+            }
+        }
+    }
+}
+
+test "an agent hands work to another machine and waits for it" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let lead = sh("new lead")?
+                    let _ = sh("send $lead 'run viz new --on laptop --dir /repo helper'")?
+                    settle()
+                    let .Threads { threads } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+                    let helpers = [thread.clone() for thread in threads if thread.title == "helper"]
+                    assert helpers.len() == 1 && helpers[0].machine == .Some(laptop()) && helpers[0].parent is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+/// Lets things happen until the thread `id` is seen to be `status`, or nothing is left to happen.
+priv fn until(id: str, status: viz.store.Status) needs { viz.client.Daemon } {
+    let _ = try viz.client.Daemon.listen() { news => !(news is .Changed(.Thread { thread }) && "${thread.id}" == id && thread.status == .Some(status)) }
+}
+
+/// Starts a thread on laptop, gives it work, stops it and gives it more, trying again as its owner would.
+priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.Asserts }
+    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error, viz.away.Silence }
+{
+    let id = sh("new --on laptop --dir /repo away")?
+    if id.starts_with("viz: ") {
+        assert !sh("threads")?.contains("away")
+        id = sh("new --on laptop --dir /repo away")?
+    }
+    settle()
+    give(id, "wait-cancel", .Running, "running")?
+    let stopped = sh("stop $id")?
+    assert stopped == "" || stopped.contains("tells it to stop as soon as it can")
+    until(id, .Cancelled)
+    assert look(id)? == "cancelled"
+    give(id, "hello", .Completed, "cancelled completed")?
+    // A turn may end while nobody here can hear it.
+    let _ = sh("send $id 'run echo hi > made'")?
+    if look(id)? != "cancelled completed" {
+        let waited = sh("wait $id")?
+        // Waiting that never ends is `down` here.
+        assert waited.contains("made") || waited != "viz: down" && sh("wait $id")?.contains("made")
+    }
+    assert listed_there()?.len() == 1
+}
+
+/// Sends `prompt`, and again if it didn't get there. Then the thread is `status`, and its turns went like `after`.
+priv fn give(id: str, prompt: str, status: viz.store.Status, after: str) needs { viz.client.Daemon, std.sys.Clock, std.test.Asserts }
+    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error }
+{
+    let said = sh("send $id $prompt")?
+    until(id, status)
+    // Whoever hears that it may have arrived looks first.
+    if said != "" && !(said == "viz: lost" && look(id)? == after) {
+        assert sh("send $id $prompt")? == ""
+        until(id, status)
+    }
+    assert look(id)? == after
+}
+
+/// `statuses`, trying again if that is what fails.
+priv fn look(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
+    let first: Option<str> = try statuses(id)
+    if first is .Some(found) && found != "not a thread" { return found }
+    statuses(id)?
+}
+
+test "work on another machine starts, stops and arrives once, whichever call to it fails" (seed: u64) {
+    let call = if seed % 2 == 0 { "Links.ask" } else { "Links.listen" }
+    // The seed stays, so that each failure strikes the same story one call later.
+    let n: u64 = 0
+    loop {
+        let env = std.sys.EnvMap.from([])?
+        let struck = provide {
+            std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+            viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+        } {
+            let there = furnish(LAPTOP)?
+            provide { Links.InMemory(laptop(), there, seed) } {
+                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
+                    let here = furnish(HERE)?
+                    provide { InMemory(here, seed + 1) } { works_away()? }
+                }
+            }
+            viz.fault.Fate.struck()
+        }
+        if !struck { break }
+        n += 1
+    }
+    assert n > 12
+}

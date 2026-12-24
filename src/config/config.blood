@@ -173,6 +173,7 @@ pub fn BotSpec.check(s: BotSpec, path: str) fails { Error } {
 @derive(Eq, Show, std.Json)
 pub struct File {
     pub default_harness: Option<str> = .None
+    pub machines: Vec<str> = []
     pub harnesses: Map<str, HarnessSpec>
     pub bots: Vec<BotSpec>
 }
@@ -220,6 +221,8 @@ impl std.Show for Bot {
 /// The loaded config: everything resolved except what individual bots could not read.
 @derive(Show)
 pub struct Config {
+    /// Other machines with a viz, by the names `ssh` knows them under.
+    pub machines: Vec<viz.types.MachineName>
     pub default_harness: Option<viz.types.HarnessName>
     pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>

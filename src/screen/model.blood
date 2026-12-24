@@ -10,6 +10,8 @@ enum Mode {
     Commands
     Threads
     Harnesses
+    /// Where the next thread runs.
+    Machines
     /// Choices of the setting `key`.
     Values { key: str }
     Results
@@ -41,6 +43,9 @@ struct Screen {
     dir: str
     names: Vec<viz.types.HarnessName> = []
     preferred: Option<viz.types.HarnessName> = .None
+    machines: Vec<viz.types.MachineName> = []
+    /// Where the thread that the next prompt creates runs, if not here.
+    machine: Option<viz.types.MachineName> = .None
     model: viz.session.Model = viz.session.Model {}
     initial: bool = true
     /// What can be chosen, as last asked.

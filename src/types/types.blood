@@ -29,6 +29,14 @@ pub struct BotName { priv text: str }
 @derive(Eq, Hash, Name)
 pub struct HarnessName { priv text: str }
 
+/// Another computer with a viz, by the name the owner's `ssh` knows it under.
+@derive(Eq, Hash, Name)
+pub struct MachineName { priv text: str }
+
+/// What a machine calls its request to start a thread on another, so that asking again never starts a second one.
+@derive(Eq, Hash, Name)
+pub struct StartKey { priv text: str }
+
 /// Milliseconds since 1970, by the wall clock.
 @derive(Copy, Eq, Hash, Ord, Show, std.Json)
 @std.Json(transparent)

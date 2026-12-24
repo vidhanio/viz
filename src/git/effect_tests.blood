@@ -67,6 +67,9 @@ test "git in memory does what viz counts on" {
     provide { std.sys.MemFs, Git.Memory("/state") } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         put("/repo", "file.txt", "base\n")?
+        assert Git.origin("/repo")? is .None
+        put("/repo", ".git/origin", "git@github.com:ava/viz.git")?
+        assert Git.origin("/repo")? == Origin.parse("https://github.com/ava/viz")
         assert_contract("/repo")?
     }
 }
@@ -78,7 +81,12 @@ test "the git program does what viz counts on" {
         defer std.r#test.TempDir.close_quiet(move td)
         let base = std.sys.Fs.resolve(std.r#test.TempDir.path(td))?
         let root = repo_in(base)?
-        provide { Git.Program(std.path.join(base, "state")) } { assert_contract(root)? }
+        provide { Git.Program(std.path.join(base, "state")) } {
+            assert Git.origin(root)? is .None && Git.origin(base)? is .None
+            let _ = run_git(root, ["remote", "add", "origin", "git@github.com:ava/viz.git"])?
+            assert Git.origin(root)? == Origin.parse("https://github.com/ava/viz")
+            assert_contract(root)?
+        }
     }
 }
 

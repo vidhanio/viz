@@ -51,6 +51,8 @@ check() { # NAME COMMAND...
 serve || { echo "FAIL  the daemon never answered"; cat "$dir/log"; failed=1; exit 1; }
 listen
 "$viz" watch >"$dir/watched" & sleep 0.1
+foreign() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'viz-dialect: 1' --unix-socket "$dir/viz.sock" -d '{"do":"threads"}' http://viz/ask; }
+check "another protocol is refused"              is 426 foreign
 check "cold harness answers settings live"       has "small large" "$viz" settings mock
 tuned=$("$viz" new --model large --effort high tuned)
 check "new thread tunes live in one step"        has "tuned" "$viz" threads

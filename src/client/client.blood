@@ -10,6 +10,10 @@ pub enum Error {
     Lost
     /// It answered with something other than what was asked for.
     Confused { why: str }
+    /// It is on another machine, and there was no getting there.
+    Unreachable { why: str }
+    /// It speaks another protocol, so it or this program is out of date.
+    Foreign
 }
 
 impl viz.fault.Broken for Error {
@@ -18,6 +22,7 @@ impl viz.fault.Broken for Error {
 }
 
 /// What a listener hears.
+@derive(Eq, Show)
 pub enum News {
     Changed(viz.protocol.Update)
     /// Updates may have been missed, as before the first one: ask again for whatever matters.
@@ -34,25 +39,36 @@ pub service Daemon {
 
 /// The one serving the Unix socket at `path`.
 pub layer Daemon.Socket(path: str): Daemon needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } {
-    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_at(path, request)? }
-    fn listen(on: |News| -> bool) fails { Error } { listen_at(path, on)? }
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_over(next_door(path)?, request)? }
+    fn listen(on: |News| -> bool) fails { Error } { listen_over(next_door(path)?, on)? }
 }
 
-priv fn ask_at(socket: str, request: viz.protocol.Request) -> viz.protocol.Reply
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+priv fn next_door(path: str) -> std.os.Fd needs { std.sys.Unix } fails { Error } { std.sys.Unix.connect(path) catch { _ => fail Error.Down } }
+
+/// Which protocol a client speaks. A daemon that speaks another refuses with `FOREIGN` instead of misunderstanding.
+pub const DIALECT: str = "viz-dialect"
+pub const FOREIGN: u16 = 426
+/// The daemon asked another machine's, which never answered: `Error.Lost`.
+pub const LOST: u16 = 504
+
+fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(socket, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
+    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
     defer http.HttpStream.close(move stream)
+    if stream.status() == FOREIGN { fail Error.Foreign }
+    if stream.status() == LOST { fail Error.Lost }
     let body = stream.read_all_text() catch { _ => fail Error.Lost }
     if !stream.is_ok() { fail Error.Confused { why: body } }
     std.json.decode<viz.protocol.Reply>(body) catch { e => fail Error.Confused { why: "$e" } }
 }
 
-priv fn listen_at(socket: str, on: |News| -> bool)
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+fn listen_over(move way: std.os.Fd, on: |News| -> bool)
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(socket, http.ClientRequest.get("http://viz/updates").with_timeout(http.ClientTimeout.streaming()))?
+    let stream = open(move way, http.ClientRequest.get("http://viz/updates").with_timeout(http.ClientTimeout.streaming()))?
     defer http.HttpStream.close(move stream)
+    if stream.status() == FOREIGN { fail Error.Foreign }
     let parser = http.SseParser.new()
     let last: Option<u64> = .None
     if !on(.Behind) { return }
@@ -68,9 +84,13 @@ priv fn listen_at(socket: str, on: |News| -> bool)
     }
 }
 
-priv fn open(socket: str, request: http.ClientRequest) -> http.HttpStream
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { Error }
+priv fn spoken(move request: http.ClientRequest) -> http.ClientRequest {
+    // Only a malformed name or value is refused, and both are ours.
+    (move request).with_header(DIALECT, viz.protocol.dialect()) catch { _ => assert false }
+}
+
+priv fn open(move way: std.os.Fd, move request: http.ClientRequest) -> http.HttpStream
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let fd = std.sys.Unix.connect(socket) catch { _ => fail Error.Down }
-    http.HttpStream.open_fd(move fd, request, http.StreamConfig.default()) catch { _ => fail Error.Lost }
+    http.HttpStream.open_fd(move way, spoken(move request), http.StreamConfig.default()) catch { _ => fail Error.Lost }
 }

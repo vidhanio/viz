@@ -143,6 +143,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
+        .Machines => "Choose machine"
         .Values { key } => "Choose $key"
         .Results => "Search results"
         .Write => if !s.model.questions.is_empty() {

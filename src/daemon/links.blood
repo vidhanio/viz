@@ -1,0 +1,133 @@
+namespace viz.daemon
+
+/// The viz of each other machine in the config.
+@derive(viz.fault.Faulty)
+service Links {
+    fn ask(machine: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence }
+    /// Passes on what happens there until `on` returns false or the machine is lost.
+    fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence }
+}
+
+/// Over `ssh`, whose sockets are kept in `room`.
+layer Links.Ssh(machines: Vec<viz.types.MachineName>, room: str): Links
+    needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    fn ask(machine: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } {
+        if !machines.contains(machine) { fail unknown(machine) }
+        ask_there(machine, room, request) catch { e => fail silence(machine, e) }
+    }
+    fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
+        listen_there(machine, room, on) catch { e => fail silence(machine, e) }
+    }
+}
+
+/// For a machine on its own.
+layer Links.None: Links {
+    fn ask(machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail unknown(machine) }
+    fn listen(machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail unknown(machine) }
+}
+
+fn unknown(machine: viz.types.MachineName) -> viz.away.Silence { .Unheard { why: "$machine isn't under machines in the config" } }
+
+priv fn ask_there(machine: viz.types.MachineName, room: str, request: viz.protocol.Request) -> viz.protocol.Reply
+    needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
+{
+    provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.ask(request)? }
+}
+
+priv fn listen_there(machine: viz.types.MachineName, room: str, on: |viz.client.News| -> bool)
+    needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
+{
+    provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.listen(on)? }
+}
+
+/// What it means for `machine` that asking it failed with `error`.
+fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.Silence {
+    match error {
+        .Down => .Unheard { why: "viz isn't running on $machine" }
+        .Foreign => .Unheard { why: "viz on $machine is another version. Update it, or this one" }
+        .Unreachable { why } => .Unheard { why: why.clone() }
+        // Whatever it said, it was asked.
+        .Lost | .Confused { .. } => .Lost
+    }
+}
+
+/// Answers a client, asking another machine if it is about a thread there. If that one is silent, `owing` hears.
+fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply needs { Desk, Links } fails { sql.Error, viz.away.Silence } {
+    match Desk.route(request)? {
+        .Here(local) => Desk.ask(local)?
+        .Answered(reply) => reply
+        .There(errand) => {
+            let outcome = try Links.ask(errand.machine, errand.request)
+            match outcome {
+                .Ok(reply) => Desk.came_back(errand, reply)?
+                .Err(silence) => {
+                    defer { let _ = owing.send(()) }
+                    Desk.gave_up(errand, silence)?
+                }
+            }
+        }
+    }
+}
+
+/// How long to leave a silent machine alone: a second, then twice as long each time, up to a minute.
+priv fn patience() -> schedule.Driver {
+    // Only numbers out of range are refused, and these are ours.
+    let doubling = schedule.exponential(1_000_000_000).capped(60_000_000_000) catch { _ => assert false }
+    doubling.start()
+}
+
+/// The next pause, in nanoseconds.
+priv fn pause(mut retries: schedule.Driver) -> u64 needs { std.sys.Clock } {
+    match retries.step(std.sys.Clock.now(), 0, .None) {
+        .Continue { delay_ns, .. } => delay_ns
+        .Done => 0
+    }
+}
+
+/// Tells other machines what they still have to hear, whenever `owing` says there may be something, until the daemon closes.
+fn keep_reminding(owing: std.sync.Channel<()>) needs { Desk, Links, std.Log, std.sys.Clock } {
+    let retries = patience()
+    loop {
+        let settled = remind() catch { e => { std.Log.error("what other machines have to hear was lost: $e"); false } }
+        if settled {
+            retries.reset()
+            let next = try owing.recv()
+            if next is .Err(_) { return }
+        } else if owing.recv_timeout(pause(mut retries)) is .Err(.Closed) { return }
+    }
+}
+
+/// Says everything owed once more. False if some of it still wasn't heard.
+priv fn remind() -> bool needs { Desk, Links } fails { sql.Error } {
+    for errand in Desk.owed()? {
+        let outcome = try Links.ask(errand.machine, errand.request)
+        if outcome is .Ok(reply) { let _ = Desk.came_back(errand, reply)? }
+    }
+    Desk.owed()?.is_empty()
+}
+
+/// Hears what our threads on `machine` do, until the daemon closes.
+fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, closing: std.sync.WaitFlag) needs { Desk, Links, std.Log, std.sys.Clock } {
+    let retries = patience()
+    loop {
+        let ended = try Links.listen(machine) { news =>
+            if news is .Behind { std.Log.info("in touch with $machine") }
+            retries.reset()
+            hear(machine, news, owing) catch { e => std.Log.error("news from $machine was lost: $e") }
+            !closing.is_set()
+        }
+        // Said once, not on every try.
+        if ended is .Err(silence) && retries.steps() == 0 { std.Log.warn("lost touch with $machine: $silence") }
+        // Cancelling a task doesn't wake it from `Clock.sleep`.
+        if closing.wait_timeout(pause(mut retries)) { return }
+    }
+}
+
+/// Takes in what `machine` said. After a silence, our threads there may have changed, and it may have missed something.
+priv fn hear(machine: viz.types.MachineName, news: viz.client.News, owing: std.sync.Channel<()>) needs { Desk, Links } fails { sql.Error } {
+    if news is .Changed(update) { return Desk.overheard(machine, update)? }
+    let _ = owing.send(())
+    let listed = try Links.ask(machine, .Threads)
+    if listed is .Ok(.Threads { threads }) { Desk.reunited(machine, threads)? }
+}

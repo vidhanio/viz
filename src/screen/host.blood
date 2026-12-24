@@ -183,8 +183,9 @@ fn write_outside(mut s: Screen) needs { Tty } {
 /// A screen that knows which harnesses there are.
 fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Error } {
     let s = Screen { dir: dir.clone() }
-    if viz.client.Daemon.ask(.Harnesses)? is .Harnesses { names, preferred } {
+    if viz.client.Daemon.ask(.Harnesses)? is .Harnesses { names, preferred, machines } {
         s.names = names.clone()
+        s.machines = machines.clone()
         s.preferred = preferred.clone()
     }
     s
@@ -202,7 +203,7 @@ priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
                 true
             }?
         } catch {
-            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused => {
+            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused { .. } | viz.client.Error.Unreachable { .. } | viz.client.Error.Foreign => {
                 let _ = messages.send(.Offline)
                 let _ = waker.wake()
             }
@@ -244,7 +245,8 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                     .Ok(answer) => s.accept(request, answer)
                     .Err(.Lost) => s.lost(request)
                     .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
-                    .Err(.Confused { why }) => s.accept(request, .Refused { why: why.clone() })
+                    .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
+                    .Err(.Confused { why }) | .Err(.Unreachable { why }) => s.accept(request, .Refused { why: why.clone() })
                 }
             }
         }

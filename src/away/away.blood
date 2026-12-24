@@ -1,0 +1,98 @@
+/// Threads whose work happens on another machine. That machine's viz runs them and keeps the conversation; this one lists them
+/// among its own. These are the rules for what may be asked of such a thread, and for what an answer, or silence, means.
+///
+/// Whatever that machine has to hear is written down before it is said, so that neither a lost connection nor a crash here can
+/// make viz forget it.
+namespace viz.away
+
+/// A thread to start on another machine.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Order {
+    /// The same order always starts the same thread, however often it is given.
+    pub key: viz.types.StartKey
+    pub site: Site
+    pub branch: Option<str>
+    pub harness: viz.types.HarnessName
+    pub title: str
+    pub picks: Vec<viz.settings.Pick>
+}
+
+/// Where on that machine it works.
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Site {
+    Directory { path: str }
+    /// Wherever that machine last worked in a checkout of this.
+    Checkout { origin: viz.git.Origin }
+}
+
+/// How far a thread on another machine has come. `far` is its number there.
+@derive(Eq, Hash, Show)
+pub enum Standing {
+    /// The order is on its way for the first time.
+    Asking { order: Order }
+    /// The order may have been heard, so it is given again until someone knows.
+    Asked { order: Order }
+    There { far: viz.types.ThreadId }
+    /// It was stopped here, and hasn't heard of it yet.
+    Stopping { far: viz.types.ThreadId }
+}
+
+/// Why another machine didn't answer.
+@derive(Eq, Show)
+pub enum Silence {
+    /// It never heard what it was asked, because of `why`.
+    Unheard { why: str }
+    /// It may have done what it was asked.
+    Lost
+}
+
+impl viz.fault.Broken for Silence {
+    fn broken(call: str) -> Self { .Unheard { why: "$call failed" } }
+    fn lost(_call: str) -> Self { .Lost }
+}
+
+/// What that machine has to be told again until it answers.
+pub fn Standing.owes(s: Standing) -> Option<viz.protocol.Request> {
+    match s {
+        .Asked { order } => .Some(.Host { order: order.clone() })
+        .Stopping { far } => .Some(.Stop { thread: far })
+        .Asking { .. } | .There { .. } => .None
+    }
+}
+
+/// `request` as that machine should hear it, and where the thread stands from before it is said. `None` if it can't be said yet.
+pub fn Standing.ask(s: Standing, request: viz.protocol.Request) -> Option<(viz.protocol.Request, Standing)> {
+    match s {
+        .Asking { .. } | .Asked { .. } => .None
+        // A stop that arrives late would cut these off too.
+        .Stopping { .. } if request is .Send { .. } | .Hurry { .. } => .None
+        .There { far } | .Stopping { far } => .Some((request.about(far), if request is .Stop { .. } { .Stopping { far } } else { s.clone() }))
+    }
+}
+
+/// Where it stands after that machine answered `request` with `reply`. `None` if the thread is no more.
+pub fn Standing.answered(s: Standing, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Option<Standing> {
+    match (s, request) {
+        (.Asking { .. } | .Asked { .. }, .Host { .. }) => if reply is .Created { thread } { .Some(.There { far: thread }) } else { .None }
+        (.Stopping { far }, .Stop { .. }) => .Some(.There { far })
+        (_, .Delete { .. }) if reply is .Done => .None
+        _ => .Some(s.clone())
+    }
+}
+
+/// Where it stands after `request` got no answer. `None` if the thread never came to be.
+pub fn Standing.unanswered(s: Standing, request: viz.protocol.Request, silence: Silence) -> Option<Standing> {
+    match (s, request) {
+        (.Asking { order }, .Host { .. }) => if silence == .Lost { .Some(.Asked { order: order.clone() }) } else { .None }
+        _ => .Some(s.clone())
+    }
+}
+
+/// Where it stands after viz here was restarted, perhaps while it waited for an answer.
+pub fn Standing.after_restart(s: Standing) -> Standing {
+    match s {
+        .Asking { order } => .Asked { order: order.clone() }
+        .Asked { .. } | .There { .. } | .Stopping { .. } => s.clone()
+    }
+}

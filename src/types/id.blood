@@ -44,9 +44,9 @@ pub trait Name {
 @derive(Copy, Eq, Show)
 pub struct BadName {}
 
-/// Names end up in paths, commands and tags, so they keep to letters, digits, `-` and `_`.
+/// Names end up in paths, commands and tags, so they keep to letters, digits, `-` and `_`, and don't look like an option.
 pub fn is_name(text: str) -> bool {
-    if text.len == 0 || text.len > 64 { return false }
+    if text.len == 0 || text.len > 64 || text.byte(0) == '-' { return false }
     for i in 0..text.len { if !is_name_byte(text.byte(i)) { return false } }
     true
 }

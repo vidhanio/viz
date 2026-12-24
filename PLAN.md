@@ -6,23 +6,24 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 
 - **Strict client–server boundary:** The daemon owns SQLite, Git, worktrees, blobs, live ACP harness sessions, timers, and connectors. Clients (`viz.screen`, `viz.session`, `viz.command`, `viz.client`) hold zero repo/Fs/Git/SQL capabilities — enforced by Blood's effect checker.
 - **Plain ACP for execution:** All harnesses share one ACP lifecycle with live warm sessions (`initialize` → `session/new|load` → idle pool, evicted on idle TTL/LRU/undo/shutdown; no cached `usual` settings table). Only tool-call classification (`src/tool`) may know harness names apart.
-- **HTTP + SSE transport:** Unix socket locally today, designed to extend cleanly to direct multi-environment HTTP+SSE with cursor/snapshot recovery.
+- **HTTP + SSE transport:** Clients use the Unix socket of the viz next door. Only daemons talk to other machines, over the same socket forwarded by the owner's `ssh`. A fingerprint of every message type, derived while compiling, keeps two different builds from misunderstanding each other.
 - **One test world:** `Daemon`, `Git`, `Clock`, `Fs`, `Tty`, `sql.Db`, and `discord.Town` are Blood effects, so full multi-agent and TUI scenarios replay deterministically from a seed in memory.
 
 ## Built so far (brief)
 
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Ctrl+Enter` cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
 - **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, whole-turn & whole-thread diff review (`Ctrl+X G`, `viz diff`) with `Tab` line-quoting, selective `undo` / `redo`.
+- **Threads on other machines:** the other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
 ## Roadmap (what's next)
 
-### 1. Distributed Environments (after T3 Code review, 2026-12-23)
-Goal: run `viz` daemons across multiple machines and let clients + environments talk cleanly without a central mutable hub.
-- **Environment identity:** Stable persisted `EnvironmentId` + pinned daemon public key + descriptor endpoint (`GET /.well-known/viz/environment`: id, label, platform, protocol version, small capability set). Never leak host `cwd` paths in wire contracts once workspace/thread IDs cover them.
-- **Client-side catalog & fan-out:** Clients keep a local catalog of environments (id, label, routes, credentials, pinned/disabled), verify descriptor ID/key before sending credentials, run one HTTP+SSE supervisor per environment with `(logId, seq)` cursor + snapshot reset, and key all UI state by composite `(environmentId, localId)`.
-- **Direct pairwise peer links:** Explicit `PeerLink` records on both daemons (one-time pairing code / signed approval, rotating link token, direct HTTPS/TLS/Tailscale/SSH). Narrow peer API: descriptor, create/send/interrupt remote thread, SSE event stream, out-of-band blob transfer. Stamp remote work with `(sourceEnvironmentId, sourceThreadId)` and caller-scoped idempotency keys. Prefer direct client → target viewing; source may relay read-only SSE only when client cannot reach target.
-- **Avoid:** Central hub/data proxy, cloud relay/OAuth/MCP auth, 100+ capability booleans, client-side filesystem fallbacks.
+### 1. Several machines, continued
+Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:
+- **Work that comes back:** push a branch over there and fetch it here, or send uncommitted work along when a thread starts.
+- **What a machine offers:** its own harnesses, models and repositories to choose from in the terminal workspace. It offers this one's now.
+- **Trees that span machines:** threads that an agent over there starts on its own machine, listed under it here; its reminders too.
+- **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
 ### 2. Attachments, `@file`, Kitty Paste & Inline Images
 - **Server-owned content-addressed blobs:** `viz.blobs.Blobs` (`VIZ_DIR/blobs/sha256/<shard>/<hex>` + SQLite `blobs` table, 20 MiB/blob, 40 MiB/prompt). Out-of-band upload/fetch by SHA-256 digest (ready for cross-environment blob transfer & client caching by digest, never by signed URL).
@@ -50,5 +51,5 @@ Goal: run `viz` daemons across multiple machines and let clients + environments 
 - **Live warm ACP sessions, no `usual` cache.** Delete stale caches instead of papering over cold starts.
 - **Generic ACP execution**; only tool-call recognition (`src/tool`) may know harnesses apart.
 - **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech); `Ctrl+Enter` / `--now` cuts immediately; `↑` recalls to composer.
-- **Distributed environments:** T3-style independent daemons + direct pairwise peer links, no central hub.
+- **Several machines:** a way to run threads elsewhere and split work. Only daemons talk to each other, directly over the owner's `ssh`; no central hub.
 - **UI:** One row per finished tool call + inline diff; `Ctrl+T` details, `Shift+Tab` effort; Base16/Stylix colours only; Herdr driven by TUI; no desktop notifications.

@@ -1,0 +1,7 @@
+namespace viz.protocol
+
+test "every type in a message counts towards the dialect" {
+    let all = "${viz.wire.Shape.shape<Request>()} ${viz.wire.Shape.shape<Reply>()} ${viz.wire.Shape.shape<Update>()}"
+    assert !all.contains("?")
+    for name in ["viz.store.Thread{", "viz.transcript.Entry[", "acp.Choice{", "viz.settings.Pick{"] { assert all.contains(name) }
+}

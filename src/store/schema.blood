@@ -102,6 +102,26 @@ UPDATE entries
 /// Harnesses now answer live from warm ACP sessions instead of a stale `usual` cache.
 priv const DROP_USUAL: str = "DROP TABLE IF EXISTS usual;"
 
+/// A thread whose work happens on another machine. That machine has the conversation; here is where to find it, and how it was
+/// last seen. `standing` is a `viz.away.Standing`: it is there as `far`, or `asked` is the order that starts it.
+/// Over there, `started_as` is that order's key, so that giving it twice starts one thread.
+priv const AWAY: str = r#"
+CREATE TABLE away (
+    thread    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    machine   TEXT NOT NULL,
+    standing  TEXT NOT NULL CHECK (standing IN ('asking', 'asked', 'there', 'stopping')),
+    asked     TEXT,
+    far       INTEGER,
+    status    TEXT CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    shown     TEXT NOT NULL DEFAULT '[]',
+    UNIQUE (machine, far),
+    CHECK ((standing IN ('asking', 'asked')) = (asked IS NOT NULL)),
+    CHECK ((standing IN ('there', 'stopping')) = (far IS NOT NULL))
+) STRICT;
+ALTER TABLE threads ADD COLUMN started_as TEXT;
+CREATE UNIQUE INDEX threads_started_as ON threads(started_as);
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -116,5 +136,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 5, name: "given_up", up: GIVEN_UP.clone() },
         sql.Migration { version: 6, name: "acts", up: ACTS.clone() },
         sql.Migration { version: 7, name: "drop_usual", up: DROP_USUAL.clone() },
+        sql.Migration { version: 8, name: "away", up: AWAY.clone() },
     ]
 }

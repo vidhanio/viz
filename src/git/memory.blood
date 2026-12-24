@@ -20,6 +20,13 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
             match top_of(from)? { .Some(top) => .Some(owner_of(top)?), .None => .None }
         } catch { e => fail unreadable(e) }
     }
+    fn origin(from: str) -> Option<Origin> fails { Error } {
+        try {
+            let .Some(top) = top_of(from)? else { return .None }
+            let said = "${owner_of(top)?}/.git/origin"
+            if std.sys.Fs.exists(said)? { Origin.parse(std.sys.Fs.read_text(said)?) } else { .None }
+        } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, std.Malformed { .. } => .None }
+    }
     fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
         if branch.is_empty() || branch.starts_with("-") || branch.contains(" ") { fail Error.InvalidBranch }
         let top = try { top_of(from)? } catch { e => fail unreadable(e) } ?? fail Error.OutsideRepository

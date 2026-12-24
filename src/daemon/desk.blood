@@ -12,6 +12,13 @@ priv const TIMER_CHECK_MS: i64 = 60_000
 /// The one workspace, shared by the clients asking things of it and the turns running for it.
 service Desk {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error }
+    /// The workspace's own, for what involves another machine.
+    fn route(request: viz.protocol.Request) -> viz.workspace.Route fails { sql.Error }
+    fn came_back(errand: viz.workspace.Errand, reply: viz.protocol.Reply) -> viz.protocol.Reply fails { sql.Error }
+    fn gave_up(errand: viz.workspace.Errand, silence: viz.away.Silence) -> viz.protocol.Reply fails { sql.Error, viz.away.Silence }
+    fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
+    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
+    fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error }
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
     /// Waits for a turn to run. `None` once the daemon is closing.
@@ -35,7 +42,7 @@ priv struct State {
 }
 
 priv fn State.shared(config: viz.config.Config, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
-    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config))
+    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines)
     std.sync.Shared.new_mutex(State { workspace, sent: 0, told_at: 0 })
 }
 
@@ -48,7 +55,7 @@ layer OpenDesk(
     config: viz.config.Config, dir: str, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
     notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
-    needs { Pool, sql.Db, std.Log, std.sys.Clock, http.SseHub, viz.git.Git }
+    needs { Pool, sql.Db, std.Log, std.sys.Clock, std.sys.Random, http.SseHub, viz.git.Git }
 {
     let state: std.sync.Shared<std.sync.Mutex<State>> = State.shared(config, zone)
     let starts: std.sync.Channel<viz.workspace.Start> = new_starts()
@@ -57,8 +64,8 @@ layer OpenDesk(
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { sql.Error } {
         match request {
             .Settings { thread, harness } => return ask_settings(state, dir, config, mail, starts, server, thread, harness)?
-            .Create { dir: at, branch, harness, title, parent, picks } if !picks.is_empty() =>
-                return ask_create_tuned(state, config, mail, starts, server, at, branch, harness, title, parent, picks)?
+            .Create { dir: at, branch, harness, title, parent, picks, key } if !picks.is_empty() =>
+                return ask_create_tuned(state, config, mail, starts, server, at, branch, harness, title, parent, picks, key)?
             .Set { thread, harness, picks } =>
                 return ask_set(state, config, mail, starts, server, thread, harness, picks)?
             _ => {}
@@ -76,6 +83,40 @@ layer OpenDesk(
         if evict_id is .Some(id) && !(reply is .Refused { .. }) { Pool.evict(id) }
         reply
     }
+    fn route(request: viz.protocol.Request) -> viz.workspace.Route fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.route(request, new_key(), now())?
+            s.tell_clients(server)
+            out
+        }
+    }
+    fn came_back(errand: viz.workspace.Errand, reply: viz.protocol.Reply) -> viz.protocol.Reply fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.came_back(errand, reply)?
+            s.tell_clients(server)
+            out
+        }
+    }
+    fn gave_up(errand: viz.workspace.Errand, silence: viz.away.Silence) -> viz.protocol.Reply fails { sql.Error, viz.away.Silence } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.gave_up(errand, silence)?
+            s.tell_clients(server)
+            out
+        }
+    }
+    fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error } {
+        state.with_mutex { mut s =>
+            s.workspace.overheard(machine, update)?
+            s.tell_clients(server)
+        }
+    }
+    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error } {
+        state.with_mutex { mut s =>
+            s.workspace.reunited(machine, threads)?
+            s.tell_clients(server)
+        }
+    }
+    fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error } { state.with_mutex { mut s => s.workspace.owed()? } }
     fn tend() -> bool fails { sql.Error } {
         Pool.reap()
         let due = state.with_mutex { mut s =>
@@ -152,13 +193,13 @@ priv fn ask_create_tuned(
     state: std.sync.Shared<std.sync.Mutex<State>>, config: viz.config.Config,
     mail: Vec<std.sync.Channel<viz.connector.Outgoing>>, starts: std.sync.Channel<viz.workspace.Start>,
     server: http.ServerHandle, dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>,
-    title: str, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>,
+    title: str, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>, key: Option<viz.types.StartKey>,
 ) -> viz.protocol.Reply needs { Pool, sql.Db, std.sys.Clock, http.SseHub, viz.git.Git } fails { sql.Error } {
     let target = state.with_mutex { mut s => s.workspace.probe_target(.None, harness, dir)? }
     let resolved = match target { .Ok(t) => t, .Err(why) => return .Refused { why } }
     let probed = Pool.probe(resolved, picks) catch { ProbeError { why } => return .Refused { why } }
     let reply = state.with_mutex { mut s =>
-        let created = s.workspace.handle(.Create { dir: dir.clone(), branch: branch.clone(), harness: .Some(resolved.harness.clone()), title: title.clone(), parent, picks: [] }, now())?
+        let created = s.workspace.handle(.Create { dir: dir.clone(), branch: branch.clone(), harness: .Some(resolved.harness.clone()), title: title.clone(), parent, picks: [], key: key.clone() }, now())?
         if created is .Created { thread } {
             let _ = s.workspace.apply_live_settings(thread, resolved.harness, probed.session_id, probed.settings, picks)?
         }
@@ -222,3 +263,9 @@ priv fn State.tell_clients(mut s: State, server: http.ServerHandle) needs { std.
 }
 
 fn now() -> viz.types.Moment needs { std.sys.Clock } { viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 } }
+
+priv fn new_key() -> viz.types.StartKey needs { std.sys.Random } {
+    // Without randomness nothing on this computer works.
+    let bytes = std.sys.Random.bytes(16) catch { _ => assert false }
+    viz.types.StartKey.new(std.enc.hex_str(bytes))
+}

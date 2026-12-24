@@ -4,56 +4,118 @@ namespace viz.daemon
 /// How many turns can run at once. More wait for one to end.
 priv const RUNNERS: u64 = 32
 
-/// Serves clients at the Unix socket `path` until a signal stops it. The caller owns `path` and `dir`, where new
-/// worktrees go. `program` is what bots run to reach viz.
-pub fn serve(program: str, path: str, dir: str, config: viz.config.Config)
+/// How many requests can wait for a harness or another machine at once. Those behind them wait too.
+priv const CLERKS: u64 = 8
+
+/// What one of the daemon's tasks does until the daemon closes.
+enum Duty {
+    RunTurns
+    Tend
+    /// Take requests from clients, for a clerk to answer.
+    TakeRequests
+    AnswerClients
+    RemindMachines
+    StayInTouch { machine: viz.types.MachineName }
+    /// Be the config's bot at this place on whatever it is connected to.
+    Connect { bot: u64 }
+}
+
+priv fn duties(config: viz.config.Config) -> Vec<Duty> {
+    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines]
+    for _ in 0..RUNNERS { all.push(.RunTurns) }
+    for _ in 0..CLERKS { all.push(.AnswerClients) }
+    for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
+    for bot in 0..config.bots.len() { all.push(.Connect { bot }) }
+    all
+}
+
+/// Where the daemon's things are. The caller owns them.
+pub struct Places {
+    /// The Unix socket clients connect to.
+    pub socket: str
+    /// Where new worktrees go.
+    pub data: str
+    /// Where the ways to other machines are kept.
+    pub room: str
+    /// What bots run to reach viz.
+    pub program: str
+}
+
+/// Serves clients until a signal stops it.
+pub fn serve(places: Places, config: viz.config.Config)
     needs {
-        sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        http.Tls, viz.client.Ssh, sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError }
 {
     let _ = viz.store.interrupt_turns(now())?
+    viz.store.restart_away()?
     let zone = local_zone()
-    settle_bots(program, dir, config, zone)?
-    // A task can't be handed its bot's number, so each takes the next one from here.
-    let numbers = std.sync.Channel.unbounded<u64>()
-    defer std.sync.Channel.release(move numbers)
+    settle_bots(places.program, places.data, config, zone)?
+    // A task can't be handed what it is for, so each takes the next duty from here.
+    let open = std.sync.Channel.unbounded<Duty>()
+    defer std.sync.Channel.release(move open)
     let mail: Vec<std.sync.Channel<viz.connector.Outgoing>> = []
     defer mail.drain_with { move queue => std.sync.Channel.release(move queue) }
-    for i in 0..config.bots.len() {
-        let _ = numbers.send(i)
-        mail.push(std.sync.Channel.unbounded<viz.connector.Outgoing>())
-    }
+    for _ in config.bots { mail.push(std.sync.Channel.unbounded<viz.connector.Outgoing>()) }
+    let closing = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move closing)
+    // Hears when another machine may have missed something.
+    let owing = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move owing)
+    let jobs = new_jobs()
+    defer end_jobs(move jobs)
+    let workers = new_workers()
+    defer http.WorkerPool.release(move workers)
     let notes = std.sync.Channel.unbounded<viz.connector.Note>()
     defer std.sync.Channel.release(move notes)
     let crew = std.sync.Shared.new_mutex(viz.connector.discord.Crew {})
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(dir), OpenPool } {
-        let (server, handle) = http.BoundServer.bind_unix(path, http.ServerConfig { drain_ms: 200 })?
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data), OpenPool } {
+        let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200 })?
         defer handle.release()
-        provide { OpenDesk(config, dir, mail, notes, zone, handle) } {
+        provide { OpenDesk(config, places.data, mail, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
+                    closing.notify_all()
                     Desk.close()
+                    jobs.close()
+                    owing.close()
+                    workers.close()
                     for i in 0..mail.len() { mail[i].close() }
                     tasks.drain_with { move task => std.tasks.Task.cancel(move task) }
                 }
-                for _ in 0..RUNNERS { tasks.push(fork { run_turns() }) }
-                tasks.push(fork { tend() })
-                for _ in config.bots {
-                    tasks.push(fork { connect_next_bot(numbers, config, mail, notes, crew) })
+                for duty in move duties(config) {
+                    let _ = open.send(move duty)
+                    tasks.push(fork {
+                        match open.try_recv() {
+                            .Ok(.RunTurns) => run_turns()
+                            .Ok(.Tend) => tend()
+                            .Ok(.TakeRequests) => workers.run()
+                            .Ok(.AnswerClients) => answer_clients(jobs, owing)
+                            .Ok(.RemindMachines) => keep_reminding(owing)
+                            .Ok(.StayInTouch { machine }) => stay_in_touch(machine, owing, closing)
+                            .Ok(.Connect { bot }) => connect_bot(config.bots[bot], mail[bot], notes, crew)
+                            .Err(_) => {}
+                        }
+                    })
                 }
-                provide { Api, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+                provide { Api, http.Ticker.None, http.WorkerLane.FromPool(workers), http.PipeLane.None } {
                     listen(server, signals)?
                 }
             }
         }
     }
     let _ = viz.store.interrupt_turns(now())?
+}
+
+priv fn new_workers() -> http.WorkerPool needs { std.tasks.Tasks } {
+    // Only more than the computer can run are refused.
+    http.WorkerPool.new(http.WorkerConfig { workers: std.num.min(CLERKS, http.WorkerPool.max_workers()) }) catch { _ => assert false }
 }
 
 priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)

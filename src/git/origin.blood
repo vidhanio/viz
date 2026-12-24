@@ -1,0 +1,39 @@
+namespace viz.git
+
+/// Where a repository was cloned from, as `host/path`, however its URL was written. Two checkouts with the same one, on any
+/// machines, are of the same repository.
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct Origin { priv text: str }
+
+/// `None` for a path, which means something else on every machine.
+pub fn Origin.parse(url: str) -> Option<Origin> {
+    let text = std.text.trim(url).clone()
+    let host_ends = ":"
+    if text.contains("://") {
+        let parts = std.text.splitn(text, "://", 2)
+        if parts[0] == "file" { return .None }
+        text = parts[1].clone()
+        host_ends = "/"
+    }
+    let parts = std.text.splitn(text, host_ends, 2)
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].contains("/") { return .None }
+    let named = std.text.split(parts[0], "@")
+    // A port is about how to get there.
+    let host = std.text.ascii_lower_str(std.text.split(named[named.len() - 1], ":")[0])
+    let path = std.text.trim_matches(parts[1], "/")
+    let bare = if path.ends_with(".git") { path[..path.len() - 4].clone() } else { path.clone() }
+    if host.is_empty() || bare.is_empty() { return .None }
+    .Some(Origin { text: "$host/$bare" })
+}
+
+pub fn Origin.name(o: Origin) -> str { o.text.clone() }
+
+fn cloned_from(dir: str) -> Option<Origin> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run_git(dir, ["remote", "get-url", "origin"]) catch {
+        // Git says so only in words, and either way there is nothing to go by.
+        Error.Git { .. } | Error.OutsideRepository => return .None
+        _ => ?
+    }
+    Origin.parse(output.stdout)
+}

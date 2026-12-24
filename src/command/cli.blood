@@ -22,6 +22,10 @@ pub enum Cli {
         mode: Option<str>
         @cli.Command(value_name: "BRANCH", help: "Work in a new worktree on BRANCH")
         branch: Option<str>
+        @cli.Command(value_name: "MACHINE", help: "Work on another machine from the config, in its checkout of this repository")
+        on: Option<viz.types.MachineName>
+        @cli.Command(value_name: "PATH", help: "Work in PATH instead of here. With --on, the whole path over there")
+        dir: Option<str>
         @cli.Command(positional: true, help: "What to call it")
         title: str
     }
@@ -145,6 +149,8 @@ pub enum Cli {
     Discord { cmd: DiscordCommand }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
+    @cli.Command(hidden: true, help: "Say where this computer's viz is, to one that came by ssh")
+    Greet
 }
 
 /// Whose settings to list. A harness can't be called a number.
@@ -215,8 +221,13 @@ pub struct Here {
 pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
     .Some(match c {
         .Threads => .Threads
-        .New { harness, model, effort, mode, branch, title } => .Create {
-            dir: here.dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent: here.thread, picks: picks(model, effort, mode),
+        .New { harness, model, effort, mode, branch, on: .Some(machine), dir, title } => .CreateOn {
+            machine: machine.clone(), dir: dir.clone(), from: here.dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(),
+            parent: here.thread, picks: picks(model, effort, mode),
+        }
+        .New { harness, model, effort, mode, branch, on: .None, dir, title } => .Create {
+            dir: if dir is .Some(path) { std.path.join(here.dir, path) } else { here.dir.clone() }, branch: branch.clone(), harness: harness.clone(),
+            title: title.clone(), parent: here.thread, picks: picks(model, effort, mode),
         }
         .Send { now, thread, prompt } => .Send { thread, prompt: prompt.clone(), hurry: now }
         .Unsend { thread } => .Unsend { thread }
@@ -252,7 +263,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Search { words } => .Search { query: std.text.join(words, " ") }
         .Message { bot, text } => .Message { thread: here.bot()?, bot: bot.clone(), text: text.clone() }
         .Discord { cmd } => .Discord { thread: here.bot()?, action: cmd.action() }
-        .Tui | .Serve | .Wait { .. } | .Watch => return .None
+        .Tui | .Serve | .Greet | .Wait { .. } | .Watch => return .None
     })
 }
 

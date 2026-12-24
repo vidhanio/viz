@@ -3,38 +3,28 @@ namespace viz
 
 priv const VERSION: str = "0.2.0"
 
+/// What the screen needs of a real terminal.
+priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal } {
         let raw = std.os.args()
-        let args = if raw.is_empty() { viz.command.Cli.Tui } else { cli.parse_versioned<viz.command.Cli>("viz", VERSION, raw) catch { usage => return cli.report(usage) } }
+        let typed = if raw.is_empty() { viz.command.Cli.Tui } else { cli.parse_versioned<viz.command.Cli>("viz", VERSION, raw) catch { usage => return cli.report(usage) } }
         try {
-            let .Some(dir) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
-            let socket = "$dir/viz.sock"
-            match args {
-                .Serve => {
-                    // Tasks may not read the live environment, so they share a copy.
-                    let environment = std.sys.Env.snapshot()
-                    let program = own_path()
-                    provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, dir, socket)? }
-                }
-                .Tui => {
-                    let theme = std.path.join(std.path.parent(config_path(dir)) ?? dir, "theme.toml")
-                    let theme_note: Option<str> = .None
-                    let palette = viz.theme.load(theme) catch {
-                        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
-                    }
-                    let dir = std.path.resolve(".")?
-                    provide {
-                        viz.client.Daemon.Socket(socket), viz.screen.Tty.Device,
-                        terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
-                    } {
-                        if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, palette, theme_note)? } }
-                        provide { viz.herdr.Herdr.None } { return viz.screen.open(dir, palette, theme_note)? }
-                    }
-                }
-                _ => provide { viz.client.Daemon.Socket(socket) } {
-                    viz.command.run(args, viz.command.Here { dir: std.path.resolve(".")?, thread: own_thread() })?
-                }
+            if typed is .Greet { return greet()? }
+            let .Some(data) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
+            let socket = socket_in(data)
+            if typed is .Serve {
+                // Tasks may not read the live environment, so they share a copy.
+                let environment = std.sys.Env.snapshot()
+                let program = own_path()
+                provide { log.Stderr(.{}), std.sys.Env.Fixed(move environment) } { serve(program, data, socket)? }
+                return 0
+            }
+            let dir = std.path.resolve(".")?
+            provide { viz.client.Daemon.Socket(socket) } {
+                if typed is .Tui { return tui(dir, data)? }
+                viz.command.run(typed, viz.command.Here { dir, thread: own_thread() })?
             }
             0
         } catch {
@@ -42,12 +32,54 @@ pub fn main() -> u8 {
             viz.client.Error.Down => report("nothing is serving there; start it with viz serve")
             viz.client.Error.Lost => report("viz never answered. It may have been done, so look before trying again")
             viz.client.Error.Confused { why } => report("the daemon's answer made no sense: $why")
+            viz.client.Error.Unreachable { why } => report("couldn't get to $why")
+            viz.client.Error.Foreign => report("the daemon speaks another protocol; update viz here or there, and restart it")
             viz.command.Refused { why } => report(why)
             viz.config.Error { message } => report("config: $message")
             AlreadyServing {} => report("another viz is serving this directory")
             e => report("database: $e")
         }
     }
+}
+
+/// Opens the terminal workspace, for threads in `dir`. The owner's theme is in `data`.
+priv fn tui(dir: str, data: str) -> u8
+    needs {
+        viz.client.Daemon, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { viz.client.Error }
+{
+    let theme = std.path.join(std.path.parent(config_path(data)) ?? data, "theme.toml")
+    let theme_note: Option<str> = .None
+    let palette = viz.theme.load(theme) catch {
+        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
+    }
+    provide { viz.screen.Tty.Device } {
+        if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, palette, theme_note)? } }
+        provide { viz.herdr.Herdr.None } { viz.screen.open(dir, palette, theme_note)? }
+    }
+}
+
+/// Tells a viz elsewhere where this one is. `ssh` runs commands without the owner's settings, so without VIZ_DIR it is
+/// where the Home Manager module puts it.
+priv fn greet() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
+    let home = std.sys.home_dir() ?? "/"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+    let socket = socket_in(std.sys.Env.var_non_empty("VIZ_DIR") ?? "$state/viz/workspace")
+    let fd = std.sys.Unix.connect(socket) catch { _ => return report("nothing is serving $socket; start it with viz serve") }
+    std.sys.Net.close_quiet(move fd)
+    std.sys.Stdio.write_out(std.json.encode(viz.client.Welcome { socket, home }))?
+    0
+}
+
+priv fn socket_in(data: str) -> str { "$data/viz.sock" }
+
+/// Where the ways to other machines are kept, for the owner only.
+priv fn room(data: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let room = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(run) { "$run/viz" } else { "$data/ssh" }
+    if !std.sys.Fs.exists(room)? { std.sys.Fs.create_dir_mode(room, 0o700)? }
+    room
 }
 
 /// The config file. theme.toml sits beside it.
@@ -73,7 +105,7 @@ priv struct AlreadyServing {}
 
 priv fn serve(program: str, dir: str, socket: str)
     needs {
-        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        http.Tls, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
         std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError, viz.config.Error, AlreadyServing }
@@ -86,9 +118,9 @@ priv fn serve(program: str, dir: str, socket: str)
     // Nobody answers, so a socket here was left by a daemon that is gone.
     if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
     let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
-    provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
+    provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
         viz.store.migrate()?
-        viz.daemon.serve(program, socket, dir, config)?
+        viz.daemon.serve(viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, program: program.clone() }, config)?
     }
 }
 

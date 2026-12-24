@@ -128,7 +128,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
 priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     match news {
         .Behind => true
-        .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) => thread == id
+        .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) | .Changed(.Rewound { thread }) => thread == id
         _ => false
     }
 }

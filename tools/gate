@@ -11,7 +11,7 @@ failed=0
 step() { # NAME COMMAND...
   local name=$1 start=$SECONDS; shift
   if "$@" >"$logs/$name" 2>&1; then
-    printf 'ok    %-8s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|[0-9]+ (kills|cancels).*' "$logs/$name" | tail -1)"
+    printf 'ok    %-8s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|[0-9]+ (kills|cancels).*|^skip .*' "$logs/$name" | tail -1)"
   else
     printf 'FAIL  %-8s %3ds\n' "$name" $((SECONDS - start)); cut -c1-300 "$logs/$name" | tail -40; return 1
   fi
@@ -41,6 +41,7 @@ background lint lint
 background test blood test
 background e2e tools/e2e
 background discord tools/e2e-discord
+background remote tools/e2e-remote
 background tui tools/tui --check
 background format treefmt --ci
 together

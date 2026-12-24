@@ -33,6 +33,15 @@ pub layer Fate.Nth(n: u64): Fate {
     fn struck() -> bool { count.with { mut c => c.struck } }
 }
 
+/// The same, counting only the chances of `call`, like `Git.origin`.
+pub layer Fate.NthOf(call: str, n: u64): Fate {
+    let count: std.sync.Mutex<Count> = counting(n)
+    defer forget(move count)
+    fn before(made: str) -> bool { made == call && count.with { mut c => c.down() } }
+    fn after(made: str) -> bool { made == call && count.with { mut c => c.down() } }
+    fn struck() -> bool { count.with { mut c => c.struck } }
+}
+
 priv struct Dice { rng: std.rand.Rng, struck: bool }
 
 priv fn dice(seed: u64) -> std.sync.Mutex<Dice> { std.sync.Mutex.new(Dice { rng: std.rand.seeded(seed), struck: false }) }

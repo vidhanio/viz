@@ -75,21 +75,19 @@ priv fn drop_old_schedules(config: viz.config.Config, threads: [viz.types.Thread
     }
 }
 
-/// Carries the conversation of the next bot in `numbers` until its mail closes or its service turns it away for good.
-priv fn connect_next_bot(
-    numbers: std.sync.Channel<u64>, config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
-    notes: std.sync.Channel<viz.connector.Note>, crew: std.sync.Shared<std.sync.Mutex<viz.connector.discord.Crew>>,
+/// Carries the bot's conversations until its `mail` closes or its service turns it away for good.
+priv fn connect_bot(
+    bot: viz.config.Bot, mail: std.sync.Channel<viz.connector.Outgoing>, notes: std.sync.Channel<viz.connector.Note>,
+    crew: std.sync.Shared<std.sync.Mutex<viz.connector.discord.Crew>>,
 )
     needs {
         std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
     }
 {
-    let .Ok(bot) = numbers.try_recv() else { return }
-    let name = config.bots[bot].name.clone()
-    for connector in config.bots[bot].connectors {
+    for connector in bot.connectors {
         match connector {
             .Discord(discord) => {
-                let _ = viz.connector.discord.run(name, discord, crew, mail[bot], notes)
+                let _ = viz.connector.discord.run(bot.name, discord, crew, mail, notes)
             }
         }
     }

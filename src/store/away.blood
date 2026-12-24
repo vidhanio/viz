@@ -1,0 +1,80 @@
+namespace viz.store
+
+/// A thread whose work happens on `machine`.
+@derive(Eq, Show)
+pub struct Away {
+    pub thread: viz.types.ThreadId
+    pub machine: viz.types.MachineName
+    pub standing: viz.away.Standing
+}
+
+@derive(sql.Row)
+priv struct AwayRow { thread: viz.types.ThreadId, machine: viz.types.MachineName, standing: str, asked: Option<str>, far: Option<viz.types.ThreadId> }
+
+priv fn AwayRow.read(row: AwayRow) -> Away fails { sql.Error } {
+    let standing: viz.away.Standing = match (row.asked, row.far) {
+        (.Some(asked), .None) => {
+            let order = std.json.decode<viz.away.Order>(asked) catch { _ => fail sql.Error.Decode }
+            if row.standing == "asking" { .Asking { order } } else { .Asked { order } }
+        }
+        (.None, .Some(far)) => if row.standing == "stopping" { .Stopping { far } } else { .There { far } }
+        _ => fail sql.Error.Decode
+    }
+    Away { thread: row.thread, machine: row.machine.clone(), standing }
+}
+
+/// Makes the thread that stands here for the one `order` starts on `machine`.
+pub fn create_away(new: NewThread, machine: viz.types.MachineName, order: viz.away.Order, now: viz.types.Moment) -> viz.types.ThreadId
+    needs { sql.Db } fails { sql.Error }
+{
+    let id = create_thread(new, now)?
+    let asked = std.json.encode(order)
+    let _ = sql"INSERT INTO away (thread, machine, standing, asked) VALUES ($id, $machine, 'asking', $asked)".exec()?
+    id
+}
+
+pub fn away(thread: viz.types.ThreadId) -> Option<Away> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT thread, machine, standing, asked, far FROM away WHERE thread = $thread".query_opt<AwayRow>()?
+    if found is .Some(row) { .Some(row.read()?) } else { .None }
+}
+
+/// Every thread whose work happens on `machine`.
+pub fn all_away(machine: viz.types.MachineName) -> Vec<Away> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT thread, machine, standing, asked, far FROM away WHERE machine = $machine ORDER BY thread".query_as<AwayRow>()?
+    [row.read()? for row in rows]
+}
+
+/// Every thread whose machine isn't simply running it.
+pub fn unsettled_away() -> Vec<Away> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT thread, machine, standing, asked, far FROM away WHERE standing <> 'there' ORDER BY thread".query_as<AwayRow>()?
+    [row.read()? for row in rows]
+}
+
+/// The thread here that stands for `far` on `machine`.
+pub fn thread_there(machine: viz.types.MachineName, far: viz.types.ThreadId) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT thread FROM away WHERE machine = $machine AND far = $far".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// Records where `thread` stands now.
+pub fn stand(thread: viz.types.ThreadId, standing: viz.away.Standing) needs { sql.Db } fails { sql.Error } {
+    let (name, asked, far): (str, Option<str>, Option<viz.types.ThreadId>) = match standing {
+        .Asking { order } => ("asking", .Some(std.json.encode(order)), .None)
+        .Asked { order } => ("asked", .Some(std.json.encode(order)), .None)
+        .There { far } => ("there", .None, .Some(far))
+        .Stopping { far } => ("stopping", .None, .Some(far))
+    }
+    let _ = sql"UPDATE away SET standing = $name, asked = $asked, far = $far WHERE thread = $thread".exec()?
+}
+
+/// Whoever waited for answers from other machines is gone.
+pub fn restart_away() needs { sql.Db } fails { sql.Error } {
+    for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? { stand(row.thread, row.read()?.standing.after_restart())? }
+}
+
+/// Keeps how `thread` looks on its own machine, for lists and for when that can't be reached. What it is called, whose child it
+/// is and whether it is archived are decided here.
+pub fn seen_away(thread: viz.types.ThreadId, there: Thread) needs { sql.Db } fails { sql.Error } {
+    let shown = std.json.encode(there.settings)
+    let _ = sql"UPDATE away SET status = ${there.status}, shown = $shown WHERE thread = $thread".exec()?
+    let _ = sql"UPDATE threads SET repo = ${there.repo}, cwd = ${there.cwd}, harness = ${there.harness}, updated_at = ${there.updated_at} WHERE id = $thread".exec()?
+}

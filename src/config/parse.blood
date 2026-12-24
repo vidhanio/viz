@@ -6,10 +6,18 @@ pub fn parse(text: str) -> File fails { Error } {
     let doc = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
     }
-    known(doc, "", ["default_harness", "harnesses", "bots"])?
+    known(doc, "", ["default_harness", "machines", "harnesses", "bots"])?
     let default_harness: Option<str> = match doc.get("default_harness") {
         .Some(value) => .Some(decode<str>(value, "default_harness")?)
         .None => .None
+    }
+    let machines: Vec<str> = match doc.get("machines") {
+        .Some(value) => decode<Vec<str>>(value, "machines")?
+        .None => []
+    }
+    for i in 0..machines.len() {
+        check_name("machines", machines[i])?
+        if (machines[..i].any { earlier => earlier == machines[i] }) { fail Error { message: "machines: ${machines[i]} is there twice" } }
     }
     let harnesses: Map<str, HarnessSpec> = Map.new()
     for entry in move entries(doc.get("harnesses"), "harnesses")? {
@@ -29,11 +37,11 @@ pub fn parse(text: str) -> File fails { Error } {
         check_name("bots", name)?
         bots.push(parse_bot(value, name, default_harness, harnesses)?)
     }
-    File { default_harness, harnesses, bots }
+    File { default_harness, machines, harnesses, bots }
 }
 
 priv fn check_name(kind: str, name: str) fails { Error } {
-    if !viz.types.is_name(name) { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_'" } }
+    if !viz.types.is_name(name) { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_', and not begin with '-'" } }
 }
 
 priv fn check_secret(value: toml.Value, path: str) fails { Error } {

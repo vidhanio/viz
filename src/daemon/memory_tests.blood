@@ -32,7 +32,8 @@ fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
             viz.command.Refused { why } => return "viz: $why"
             viz.client.Error.Down => return "viz: down"
             viz.client.Error.Lost => return "viz: lost"
-            viz.client.Error.Confused { why } => return "viz: $why"
+            viz.client.Error.Confused { why } | viz.client.Error.Unreachable { why } => return "viz: $why"
+            viz.client.Error.Foreign => return "viz: foreign"
             std.sys.IoError { path, .. } => return "viz: $path"
         }
         std.text.trim_end(std.sys.Stdio.Capture.stdout_text()?)
@@ -65,7 +66,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let root = sh("new lead")?
             let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
             let one = sh("new --branch one first", .Some(parent))?
@@ -92,7 +93,7 @@ test "a busy thread keeps a prompt until its tool is done, or cuts itself off fo
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send $id 'hello there'")? == "" && sh("wait $id")?.contains("echo: hello there")
             assert sh("send $id wait-cancel")? == ""
@@ -129,7 +130,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new models")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -155,7 +156,7 @@ test "undone turns are forgotten until redone, with what they did to files" (see
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("undo $id")? == "viz: there is nothing to undo"
             for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
@@ -194,7 +195,7 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
     } {
         let config = settings()?
         provide { viz.git.Git.Faulty } {
-            provide { InMemory(config, seed) } {
+            provide { Links.None, InMemory(config, seed) } {
                 let id = ""
                 while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
                 for prompt in ["'run echo hi > made'", "'good morning'"] {
@@ -216,7 +217,7 @@ test "a search finds old turns by their words and ignores what isn't one" {
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, 1) } {
+        provide { Links.None, InMemory(config, 1) } {
             let id = sh("new 'from the shell'")?
             let _ = sh("send $id 'remember the milk'")?
             settle()
@@ -233,7 +234,7 @@ test "a permission is granted without asking" (seed: u64) {
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id choose")?
             assert sh("wait $id")?.contains("selected") && statuses(id)? == "completed"
@@ -248,7 +249,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, 1) } {
+        provide { Links.None, InMemory(config, 1) } {
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
             assert sh("timers")?.contains("\t$keeper\t") && sh("timers")?.contains(" 03:00")
@@ -276,7 +277,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     } {
         let config = settings()?
         let ids: Vec<str> = []
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             for _ in 0..12 { ids.push(sh("new t")?) }
             ids.push(bot("relay")?)
             for id in ids { let _ = sh("send $id wait-cancel")? }
@@ -285,7 +286,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
             let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
             assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
         }
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
             let _ = sh("send ${ids[0]} 'back again'")?
             settle()
@@ -302,7 +303,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id hang")?
             settle()
@@ -326,7 +327,7 @@ test "redo brings back what was last undone, never a branch that was given up" (
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
                 let printed = sh(order)?
@@ -350,7 +351,7 @@ test "a thread whose harness lost the session carries on with what was said" (se
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -371,7 +372,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { InMemory(config, seed) } {
+        provide { Links.None, InMemory(config, seed) } {
             // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
             let offered = sh("settings mock")?
             assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")

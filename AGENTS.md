@@ -38,6 +38,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `tools/gate --deep` also asks the real Discord if `~/.config/viz-test` holds `ava.token`, `ben.token` and `channel` (or
   `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
 - A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
+- `tools/e2e-remote` runs two vizzes, one reaching the other through a private `sshd`.
 - `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
@@ -55,6 +56,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 |---|---|
 | `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD`, `work CMD` |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
+| `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines. `src/daemon/machines_tests.blood` shows how |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
@@ -73,12 +75,16 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 | Derive | On | Gives |
 |---|---|---|
 | `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
-| `viz.fault.Faulty` | A service | `Git.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
+| `viz.fault.Faulty` | A service | `Git.Faulty`, `Links.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
+| `viz.wire.Shape` | `Request`, `Reply`, `Update` | Everything a message can hold, as text. `viz.protocol.dialect()` is its hash: builds that differ refuse each other |
 | `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
 
 A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.
 
 The real daemon and the in-memory one share `beat` and `wrap_up` in `src/daemon/daemon.blood`. What a turn does goes there, not in either loop.
+
+What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
+crash forgets it.
 
 Anything done in steps gets the sweep in `src/git/undo_tests.blood`: fail at the first call, then the second, until nothing
 fails, and check each time that trying again works and loses nothing.
@@ -106,6 +112,7 @@ fails, and check each time that trying again works and loses nothing.
 | Local server, live events, clients | `http` over a Unix socket with `SseHub`; `src/daemon/` is the pattern. `HttpStream` for clients (read, not yet tried here) |
 | Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `tui.filter_commands` in `src/screen`. Also available are `diff` and `syntax` |
 | Command line | `@derive(cli.Command)` |
+| Another machine's viz | The `viz.daemon.Links` service, only from the daemon: clients talk to the viz next door and nobody else. What may be asked of a thread there, and what silence means, is `viz.away` |
 | Secrets | `std.Redacted` |
 
 ## Pitfalls we hit
@@ -153,7 +160,13 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
   `snapshot()` around them.
 - A `fork` body may raise at most one error type.
 - `reading from an uninitialized or already-moved slot` at a `fork`, from `blood build` only (`check` passes): one scope had
-  three other `fork` sites and this one captured something. Fork from fewer places; which value it captures doesn't matter.
+  three other `fork` sites and this one captured something. Fork from one place, as `viz.daemon.serve` does: each task takes a
+  `Duty` from a channel.
+- Cancelling a native task doesn't wake it from `Clock.sleep`, whatever `blood guide concurrency` says. Wait on a `WaitFlag` that
+  closing sets.
+- Only `shareable` services reach an `http.WorkerHandler`, and `sql.Db` isn't one. `src/daemon/clerks.blood` passes requests to
+  tasks that can. Its `Job` carries a `Sink`, and dropping the last `Sink` of a channel wakes whoever waits on it.
+- A sweep over failures keeps one seed for all of them. With another seed each time the story changes, and calls are skipped.
 - A function that only `needs` a service can't fork a task that calls it, unless the service is `shareable`, and then all its
   layer needs must be too. Fork where the layer is provided.
 - `wait_any` polls every millisecond when a descriptor is in the list. `Poller.waker` wakes a poller with no polling.

@@ -31,12 +31,13 @@ fn Screen.set_to(s: Screen) -> Vec<viz.settings.Shown> {
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     let harness = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
         else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
+    let machine = if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
     let set = s.set_to()
     let parts: Vec<str> = []
     for key in [viz.settings.MODEL, viz.settings.EFFORT] {
         for one in set { if one.key == key { parts.push(one.name.clone()) } }
     }
-    parts.push(harness)
+    parts.push(if machine is .Some(name) { "$harness on $name" } else { harness })
     for one in set { if one.key == viz.settings.MODE { v.text_untrusted("${one.name}  ", foreground: ink(v, .Accent), bold: true) } }
     label(mut v, std.text.join(parts, " · "), .Quiet)
 }

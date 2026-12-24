@@ -12,6 +12,8 @@ pub struct Thread {
     pub settings: Tuned
     pub parent: Option<viz.types.ThreadId>
     pub bot: Option<viz.types.BotName>
+    /// Where its work happens, if not here. `cwd` and `repo` are over there.
+    pub machine: Option<viz.types.MachineName> = .None
     pub archived: bool
     pub updated_at: viz.types.Moment
     /// Status of the latest turn; `.None` before the first.
@@ -25,25 +27,44 @@ pub struct NewThread {
     pub harness: viz.types.HarnessName
     pub parent: Option<viz.types.ThreadId> = .None
     pub bot: Option<viz.types.BotName> = .None
+    /// The request it was started by, if that came from another machine.
+    pub started_as: Option<viz.types.StartKey> = .None
 }
 
 /// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
         SELECT t.id, t.title, t.repo, t.cwd, t.harness, t.parent, t.bot, t.archived, t.updated_at,
-               COALESCE(s.shown, '[]') AS settings,
-               (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1) AS status
-        FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness ${rest}
+               a.machine, COALESCE(a.shown, s.shown, '[]') AS settings,
+               COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
+        FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness
+             LEFT JOIN away a ON a.thread = t.id ${rest}
     """
 }
 
 pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     sql"""
-        INSERT INTO threads (title, repo, cwd, harness, parent, bot, updated_at)
-        VALUES (${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, $now)
+        INSERT INTO threads (title, repo, cwd, harness, parent, bot, started_as, updated_at)
+        VALUES (${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
         RETURNING id
     """.scalar<viz.types.ThreadId>()?
 }
+
+/// The thread that `key` started, if it did.
+pub fn thread_started_as(key: viz.types.StartKey) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM threads WHERE started_as = $key".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// The repositories threads worked in on this machine, latest first.
+pub fn repositories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL
+        GROUP BY t.repo ORDER BY MAX(t.updated_at) DESC
+    """.query_as<Repository>()?.map { r => r.repo.clone() }
+}
+
+@derive(sql.Row)
+priv struct Repository { repo: str }
 
 /// Threads outside the archive, latest activity first.
 pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {

@@ -40,6 +40,7 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
                 background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
                 v.text("$mark ", foreground: ink(v, meaning))
                 label(mut v, thread.title, if selected { .Text } else { .Quiet }, selected)
+                if thread.machine is .Some(machine) { v.text(" $machine", foreground: ink(v, .Faint)) }
             }
             v.on_click(.Pick(thread.id))
         }
@@ -69,6 +70,7 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
             let state = match t.status { .Some(status) => "$status", .None => "new" }
             stat(mut v, "Status", state)
             stat(mut v, "Harness", "${t.harness}")
+            if t.machine is .Some(machine) { stat(mut v, "Machine", "$machine") }
             for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turns.len()}")

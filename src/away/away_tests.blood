@@ -1,0 +1,175 @@
+namespace viz.away
+
+priv const FAR: i64 = 70
+
+/// One thread, as the machine that lists it and the one that runs it have it.
+@derive(Eq, Hash, Show)
+priv struct World {
+    here: Option<Standing>
+    /// Once it was, nobody asks for another.
+    ordered: bool
+    /// Threads that came to be over there.
+    started: u64
+    working: bool
+    /// It was given work since it was last told here to stop.
+    wanted: bool
+    wrong: Option<str>
+}
+
+/// What becomes of something said to the other machine.
+@derive(Copy, Eq, Hash, Show)
+priv enum Fate {
+    Heard
+    Unheard
+    /// It was heard, and the answer wasn't.
+    Lost
+    /// viz here died after saying it.
+    Died
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    Order { fate: Fate }
+    Send { fate: Fate }
+    Stop { fate: Fate }
+    /// Something owed is said again.
+    Remind { fate: Fate }
+    Finish
+}
+
+@derive(Copy, Eq)
+priv enum Bug {
+    None
+    /// Takes an order that couldn't be repeated for one that never arrived.
+    GivesUp
+    /// Sends work to a thread that is still to be stopped.
+    TalksOver
+    /// Says a stop only once.
+    Mumbles
+}
+
+@derive(Copy)
+priv struct Machines { bug: Bug }
+
+priv fn order() -> Order {
+    Order {
+        key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, branch: .None, harness: viz.types.HarnessName.new("mock"), title: "tests", picks: [],
+    }
+}
+
+/// What the other machine does when it hears `request`.
+priv fn World.hear(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply {
+    match request {
+        .Host { order: heard } => {
+            if w.started == 0 || heard != order() { w.started += 1 }
+            .Created { thread: viz.types.ThreadId.new(FAR) }
+        }
+        .Send { .. } => { w.working = true; .Done }
+        .Stop { .. } => {
+            if w.working && w.wanted { w.wrong = .Some("a stop cut off what was asked for after it") }
+            w.working = false
+            .Done
+        }
+        _ => .Done
+    }
+}
+
+/// Says `request` for a thread that stands at `standing`, and takes in what comes of it.
+priv fn World.say(mut w: World, standing: Standing, request: viz.protocol.Request, fate: Fate, bug: Bug) {
+    w.here = .Some(standing.clone())
+    if fate != .Unheard {
+        let reply = w.hear(request)
+        if fate == .Heard { w.here = standing.answered(request, reply); return }
+    }
+    if fate == .Died { w.here = .Some(standing.after_restart()); return }
+    w.here = standing.unanswered(request, if fate == .Lost { .Lost } else { .Unheard { why: "asleep" } })
+    if bug == .GivesUp && fate == .Unheard && request is .Host { .. } { w.here = .None }
+    if bug == .Mumbles && standing is .Stopping { far } { w.here = .Some(.There { far }) }
+}
+
+impl verify.Model<World, Act> for Machines {
+    fn init(_m: Machines, mut out: Vec<World>) {
+        out.push(World { here: .None, ordered: false, started: 0, working: false, wanted: false, wrong: .None })
+    }
+    fn actions(_m: Machines, w: World, mut out: Vec<Act>) {
+        for fate in [Fate.Heard, .Unheard, .Lost, .Died] {
+            if !w.ordered { out.push(.Order { fate }) }
+            let .Some(here) = w.here else { continue }
+            out.push(.Send { fate })
+            out.push(.Stop { fate })
+            if here.owes() is .Some { out.push(.Remind { fate }) }
+        }
+        if w.working { out.push(.Finish) }
+    }
+    fn step(m: Machines, w: World, a: Act) -> Option<World> {
+        let next = w.clone()
+        let thread = viz.types.ThreadId.new(1)
+        match a {
+            .Order { fate } => {
+                next.ordered = true
+                next.say(.Asking { order: order() }, .Host { order: order() }, fate, m.bug)
+            }
+            .Finish => next.working = false
+            .Remind { fate } => {
+                let .Some(here) = w.here else { return .None }
+                next.say(here, here.owes()?, fate, m.bug)
+            }
+            .Send { fate } => {
+                let .Some(here) = w.here else { return .None }
+                let send: viz.protocol.Request = .Send { thread, prompt: "go", hurry: false }
+                let talks_over = m.bug == .TalksOver && here is .Stopping { .. }
+                let (request, standing) = if talks_over { (send, here.clone()) } else { here.ask(send)? }
+                if fate != .Unheard { next.wanted = true }
+                next.say(standing, request, fate, m.bug)
+            }
+            .Stop { fate } => {
+                let .Some(here) = w.here else { return .None }
+                let (request, standing) = here.ask(.Stop { thread })?
+                next.wanted = false
+                next.say(standing, request, fate, m.bug)
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Machines, w: World, mut broken: Vec<verify.FailureId>) {
+        let rules: Vec<(str, bool)> = [
+            ("an order starts one thread at most", w.started <= 1),
+            ("what was started there is listed here", w.started == 0 || w.here is .Some),
+            ("a thread that is there was started", !(w.here is .Some(.There { .. } | .Stopping { .. })) || w.started == 1),
+            ("a stop only stops what came before it", w.wrong is .None),
+            ("work nobody wants is still to be stopped", !w.working || w.wanted || w.here is .Some(.Stopping { .. })),
+        ]
+        for (rule, holds) in rules { if !holds { broken.push(verify.FailureId.invariant("state", .Custom(rule.clone()))) } }
+    }
+}
+
+impl verify.Named<Act> for Machines {
+    fn action_name(_m: Machines, a: Act) -> str { "$a" }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Fact { Owed, Settled }
+
+@derive(Copy, Eq, Show)
+priv enum Law { RemindersArrive }
+
+impl verify.Temporal<World, Act, Fact, Law> for Machines {
+    fn holds(_m: Machines, p: Fact, w: World) -> bool { (p == .Owed) == (w.here is .Some(here) && here.owes() is .Some) }
+    fn law(_m: Machines, a: Act) -> Option<Law> { if a is .Remind { fate: .Heard } { .Some(.RemindersArrive) } else { .None } }
+    fn properties(_m: Machines, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.LeadsTo { trigger: .Owed, response: .Settled })
+        fair.push(.Weak { law: .RemindersArrive })
+    }
+}
+
+test "however connections and restarts fall, an order starts one thread, and every stop is heard in time" {
+    let machines = verify.spec<Machines, World, Act>(Machines { bug: .None })
+    let space = machines.explore(.{ name: "away" })
+    machines.liveness(space, .{ name: "away" })
+}
+
+test "the check notices a machine that gives up, talks over a stop, or says it only once" {
+    for bug in [Bug.GivesUp, .TalksOver, .Mumbles] {
+        verify.spec<Machines, World, Act>(Machines { bug }).try_explore(.{ name: "away" }).verdict.assert_violated()
+    }
+}

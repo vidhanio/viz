@@ -7,19 +7,34 @@ priv const HEARTBEAT_MS: u64 = 15_000
 
 /// `POST /ask` takes a `Request` and answers with a `Reply`. `GET /updates` streams every `Update`,
 /// numbered: a client that sees a number skipped fell behind, and should open its thread again.
-layer Api: http.Exchange needs { Desk, http.SseHub } {
+layer Api: http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Post, "/ask", ASK)?
+        // An answer may have to wait for a harness or another machine, and nobody else should.
+        b.add_with_plan(.Post, "/ask", ASK, .Worker {})?
         b.add(.Get, "/updates", LISTEN)?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == LISTEN {
-            if !http.SseHub.subscribe(meta.conn_id, UPDATES) { return .Abort }
-            return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
-        }
-        .Reply(try { http.Response.json(200, Desk.ask(req.json<viz.protocol.Request>()?)?) } catch {
-            http.Answered { answer } => answer
-            e => http.Response.error_json(500, "storage", "$e")
+        if is_foreign(req) { return refuse_foreign() }
+        if meta.route_id != LISTEN || !http.SseHub.subscribe(meta.conn_id, UPDATES) { return .Abort }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
+    }
+}
+
+/// Answers `/ask`. The server's workers can't reach the desk, so they hand requests to clerks, who can.
+layer Counter(jobs: std.sync.Channel<Job>): http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if is_foreign(req) { return refuse_foreign() }
+        let request = req.json<viz.protocol.Request>() catch { http.Answered { answer } => return .Reply(answer) }
+        .Reply(match have_done(jobs, request) {
+            .Some(.Reply(reply)) => http.Response.json(200, reply)
+            .Some(.Lost) => http.Response.error_json(viz.client.LOST, "lost", "another machine never answered")
+            .Some(.Failed { why }) => http.Response.error_json(500, "storage", why)
+            .None => http.Response.error_json(503, "closing", "viz is closing")
         })
     }
 }
+
+/// Whether a client said it speaks another protocol. Those who don't say, like curl, are on their own.
+priv fn is_foreign(req: http.Request) -> bool { req.header(viz.client.DIALECT) is .Some(theirs) && theirs != viz.protocol.dialect() }
+
+priv fn refuse_foreign() -> http.Outcome { .Reply(http.Response.error_json(viz.client.FOREIGN, "foreign", "this viz speaks another protocol")) }

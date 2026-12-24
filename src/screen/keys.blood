@@ -18,6 +18,8 @@ enum Command {
     Mode
     @Bound(hint: "Switch harness", after: "h")
     Harness
+    @Bound(hint: "New thread on another machine", after: "o")
+    Machine
     @Bound(hint: "Write in your editor", after: "e")
     Editor
     @Bound(hint: "Copy the last reply", after: "y")
