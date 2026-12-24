@@ -51,7 +51,7 @@ priv struct PromptCapabilitiesWire { image: bool = false }
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct SessionCapabilitiesWire { resume: Option<EmptyCapability> = .None }
+priv struct SessionCapabilitiesWire { resume: Option<EmptyCapability> = .None, system_prompt: Option<EmptyCapability> = .None }
 
 @derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -162,17 +162,37 @@ priv fn env_field(item: std.json.Cursor) -> Vec<EnvVariable> fails { std.json.Ba
 @derive(Copy, std.Json)
 priv struct McpServer {}
 
+/// Instructions for the agent, from its client. With the mode `append` they join its own.
 @derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct NewSessionParams { cwd: str, mcp_servers: Vec<McpServer> }
+priv struct SystemPrompt { mode: str, content: Vec<ContentBlock> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct LoadSessionParams { session_id: SessionId, cwd: str, mcp_servers: Vec<McpServer> }
+priv struct NewSessionParams {
+    cwd: str
+    mcp_servers: Vec<McpServer>
+    @std.Json(omit_empty: true)
+    system_prompt: Option<SystemPrompt> = .None
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ResumeParams { session_id: SessionId, cwd: str }
+priv struct LoadSessionParams {
+    session_id: SessionId
+    cwd: str
+    mcp_servers: Vec<McpServer>
+    @std.Json(omit_empty: true)
+    system_prompt: Option<SystemPrompt> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ResumeParams {
+    session_id: SessionId
+    cwd: str
+    @std.Json(omit_empty: true)
+    system_prompt: Option<SystemPrompt> = .None
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")

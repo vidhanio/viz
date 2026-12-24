@@ -106,14 +106,14 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             }
         }
     }
-    for care in w.workspace.take_upkeep() { let _ = w.idle.mind(care) }
+    for thread in w.workspace.take_forgetful() { let _ = w.idle.of_thread(thread) }
     reply
 }
 
 /// What `Pool` does with real harnesses.
 priv fn World.open(mut w: World, place: viz.run.Place) -> Kept<viz.run.Scripted> needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
     if w.idle.take(place) is .Some(kept) { return Kept { place: place.clone(), ..kept } }
-    let session = viz.run.Session.open(place.cwd, place.origin) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
+    let session = viz.run.Session.open(place) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
     Kept { place: place.clone(), session, link: viz.run.Scripted.new(w.rng.below(std.u64.MAX)), since: std.sys.Clock.now() }
 }
 

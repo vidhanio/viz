@@ -13,11 +13,12 @@ priv enum Stage {
     Dead(viz.store.End)
 }
 
-/// What to ask once the harness is ready, and what if it lost the conversation.
-priv struct Ask { prompt: str, afresh: str }
+/// What to ask once the harness is ready, and what if it lost the conversation. `first` if nothing was asked before.
+priv struct Ask { prompt: str, afresh: str, first: bool }
 
 pub struct Session {
     priv client: acp.Client
+    priv brief: Option<str>
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     priv next: Option<Ask> = .None
@@ -31,9 +32,10 @@ pub struct Session {
     priv ended: Option<viz.store.End> = .None
 }
 
-pub fn Session.open(cwd: str, origin: acp.Origin) -> Session fails { acp.Error } {
-    let resumed: Option<acp.SessionId> = if origin is .Resume(id) { .Some(id.clone()) } else { .None }
-    Session { client: acp.Client.new(cwd, origin.clone())?, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
+pub fn Session.open(place: Place) -> Session fails { acp.Error } {
+    let resumed: Option<acp.SessionId> = if place.origin is .Resume(id) { .Some(id.clone()) } else { .None }
+    let client = acp.Client.new(place.cwd, place.origin.clone(), place.brief)?
+    Session { client, brief: place.brief.clone(), unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
 }
 
 /// Brings the harness to `picks`, now or once it is open.
@@ -50,7 +52,7 @@ pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
     // What it said while nobody had asked it anything is no part of a turn.
     s.steps.clear()
     if s.id is .Some(id) { s.steps.push(.Opened(id.clone())) }
-    s.next = .Some(Ask { prompt: spec.prompt.clone(), afresh: spec.afresh.clone() })
+    s.next = .Some(Ask { prompt: spec.prompt.clone(), afresh: spec.afresh.clone(), first: spec.first })
     s.tune(spec.picks)
 }
 
@@ -162,9 +164,18 @@ priv fn Session.advance(mut s: Session) fails { acp.Error } {
     s.steps.push(.Settled(now))
     s.stage = .Idle
     let .Some(ask) = std.mem.replace(mut s.next, .None) else { return }
-    s.client.prompt(if s.lost { ask.afresh } else { ask.prompt })?
+    s.client.prompt(s.words_for(ask))?
     s.lost = false
     s.stage = .Working
+}
+
+/// What to prompt for `ask`. An agent that takes no instructions from its client reads them above the first prompt instead,
+/// unless that is a command, which harnesses only see at the start.
+priv fn Session.words_for(s: Session, ask: Ask) -> str {
+    let words = if s.lost { ask.afresh.clone() } else { ask.prompt.clone() }
+    let .Some(brief) = s.brief else { return words }
+    if s.client.is_instructed() || !(s.lost || ask.first) || words.starts_with("/") { return words }
+    "<about_viz>\n$brief\n</about_viz>\n\n$words"
 }
 
 priv fn Session.set(mut s: Session, step: viz.settings.Step) fails { acp.Error } {

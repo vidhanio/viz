@@ -54,7 +54,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 
 | Stand-in | Use it for |
 |---|---|
-| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `run CMD`, `work CMD` |
+| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `run CMD`, `work CMD` |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines. `src/daemon/machines_tests.blood` shows how |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |

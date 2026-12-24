@@ -7,6 +7,7 @@
 ///   survey         asks for one, several, typed and yes-or-no answers in one form
 ///   choose         asks for permission, and repeats the choice
 ///   options        says the current values: model, effort and mode
+///   brief          repeats the instructions its client gave it
 ///   replan         switches mode to plan and sends a config_option_update, then ends the turn
 ///   wait-cancel    runs until it is cancelled
 ///   hang           runs forever, ignoring a cancel
@@ -37,10 +38,20 @@ pub struct Script {
     priv model: str
     priv effort: str
     priv mode: str
+    /// Whether it takes instructions from its client, and those it got.
+    priv takes_instructions: bool
+    priv instructions: str = ""
 }
 
 @derive(std.Json)
 priv struct ScriptPrompt { sessionId: str = "", prompt: Vec<ScriptBlock> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ScriptOpening { system_prompt: Option<ScriptInstructions> = .None }
+
+@derive(std.Json)
+priv struct ScriptInstructions { mode: str, content: Vec<ScriptBlock> }
 
 @derive(std.Json)
 priv struct ScriptBlock { text: str = "" }
@@ -64,7 +75,7 @@ priv struct ScriptConfigOption {
     options: Vec<ScriptChoice>
 }
 
-pub fn Script.new() -> Script {
+pub fn Script.new(takes_instructions: bool = true) -> Script {
     Script {
         output: std.bytes.Bytes.new()
         session: "scripted"
@@ -74,6 +85,7 @@ pub fn Script.new() -> Script {
         model: "small"
         effort: "low"
         mode: "build"
+        takes_instructions
     }
 }
 
@@ -110,8 +122,12 @@ pub fn Script.ran(mut s: Script, printed: str) {
 priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
     let params = std.json.decode<ScriptPrompt>(request.params ?? "{}") catch { std.json.Bad { .. } => ScriptPrompt {} }
     match request.method {
-        "initialize" => s.reply(request.id, r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}"#)
+        "initialize" => {
+            let extra = if s.takes_instructions { r#","sessionCapabilities":{"systemPrompt":{}}"# } else { "" }
+            s.reply(request.id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true$extra},\"authMethods\":[]}")
+        }
         "session/new" => {
+            if !s.instruct(request) { return .Nothing }
             s.reset_options()
             s.reply(request.id, "{\"sessionId\":\"scripted\",\"configOptions\":${s.config_options()}}")
         }
@@ -120,6 +136,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
                 s.refuse(request.id, -32002, "no such session")
                 return .Nothing
             }
+            if !s.instruct(request) { return .Nothing }
             s.say("replayed history")
             s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
         }
@@ -140,6 +157,20 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
         _ => s.refuse(request.id, -32601, "not in the script")
     }
     .Nothing
+}
+
+/// Takes the instructions that come with a session. False if it refused to open it because of them.
+priv fn Script.instruct(mut s: Script, request: jsonrpc.Request) -> bool {
+    let opening = std.json.decode<ScriptOpening>(request.params ?? "{}") catch {
+        std.json.Bad { .. } => { s.refuse(request.id, -32602, "those are no instructions"); return false }
+    }
+    let .Some(given) = opening.system_prompt else { return true }
+    if !s.takes_instructions || given.mode != "append" || given.content.is_empty() {
+        s.refuse(request.id, -32602, "it doesn't take such instructions")
+        return false
+    }
+    s.instructions = std.text.join([b.text.clone() for b in given.content], "\n")
+    true
 }
 
 priv fn Script.act(mut s: Script, text: str) -> Effect {
@@ -167,6 +198,10 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
         "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
         "options" => {
             s.say("model=${s.model} effort=${s.effort} mode=${s.mode}")
+            s.end("end_turn")
+        }
+        "brief" => {
+            s.say("told: ${s.instructions}")
             s.end("end_turn")
         }
         "replan" => {

@@ -365,3 +365,15 @@ test "the same request never starts two threads" {
         assert repositories()? == ["/r"]
     }
 }
+
+test "a reserved number is for one thread only, and leaves nothing behind" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let kept = reserve_thread()?
+        let wasted = reserve_thread()?
+        let next = add_thread("next", 1)?
+        assert kept != wasted && next != kept && next != wasted
+        let id = create_thread(NewThread { id: .Some(kept), title: "kept", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(2))?
+        assert id == kept && threads()?.len() == 2
+    }
+}

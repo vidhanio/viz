@@ -12,7 +12,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
     let spec = harness("")
     spec.prompt = prompt.clone()
     spec.picks = picks.clone()
-    let session = Session.open(spec.place.cwd, spec.place.origin)?
+    let session = Session.open(spec.place)?
     session.run(spec)
     let said: Vec<str> = []
     let cancel_at = cancel_after

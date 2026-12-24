@@ -1,7 +1,7 @@
 namespace viz.workspace
 
 /// Every running turn, and the rules for what clients may ask of them. It does no process or socket work itself: it leaves
-/// turns to start, commands for running turns, updates for clients and word for whoever keeps idle sessions.
+/// turns to start, commands for running turns, updates for clients, and threads whose idle sessions have to go.
 pub struct Workspace {
     harnesses: Map<viz.types.HarnessName, viz.config.Harness>
     default_harness: Option<viz.types.HarnessName>
@@ -17,7 +17,8 @@ pub struct Workspace {
     silent: Vec<viz.types.MachineName>
     last_call: viz.types.CallId
     updates: Vec<viz.protocol.Update>
-    upkeep: Vec<Upkeep>
+    /// Threads whose open sessions remember what is no longer so.
+    forgetful: Vec<viz.types.ThreadId>
     /// Where to have a session that is about no directory.
     home: str
 }
@@ -35,13 +36,13 @@ pub fn Workspace.new(
 ) -> Workspace {
     Workspace {
         harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], upkeep: [], home: home.clone(),
+        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }
 
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
 
-pub fn Workspace.take_upkeep(mut w: Workspace) -> Vec<Upkeep> { std.mem.take(mut w.upkeep) }
+pub fn Workspace.take_forgetful(mut w: Workspace) -> Vec<viz.types.ThreadId> { std.mem.take(mut w.forgetful) }
 
 pub fn Workspace.take_posts(mut w: Workspace) -> Vec<Post> { std.mem.take(mut w.posts) }
 
@@ -207,7 +208,7 @@ fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protoco
     if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
     viz.store.delete_thread(thread)?
     w.updates.push(.Deleted { thread })
-    w.upkeep.push(.Drop { thread })
+    w.forgetful.push(thread)
     .Done
 }
 
@@ -261,7 +262,7 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
     w.starts.push(Start {
-        thread: id, turn, spec: viz.run.Spec { place: place_in(thread, thread.harness, harness, seat), prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone() },
+        thread: id, turn, spec: viz.run.Spec { place: w.place_in(thread, thread.harness, harness, seat), prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone(), first: seat.seen is .None },
     })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })

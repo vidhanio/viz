@@ -15,10 +15,10 @@ fn seat_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> viz.st
     viz.store.seat(thread, harness)? ?? viz.store.Seat {}
 }
 
-/// Where `thread` talks to `harness`, which has `seat` in it.
-fn place_in(thread: viz.store.Thread, harness: viz.types.HarnessName, config: viz.config.Harness, seat: viz.store.Seat) -> viz.run.Place {
+/// Where `thread` talks to `harness`, which has `seat` in it. Bots read about viz in their own directory.
+fn Workspace.place_in(w: Workspace, thread: viz.store.Thread, harness: viz.types.HarnessName, config: viz.config.Harness, seat: viz.store.Seat) -> viz.run.Place {
     let origin: acp.Origin = if seat.session is .Some(session) { .Resume(session.clone()) } else { .New }
-    viz.run.Place { thread: .Some(thread.id), harness: harness.clone(), config: config.clone(), cwd: thread.cwd.clone(), origin }
+    viz.run.Place { thread: .Some(thread.id), harness: harness.clone(), config: config.clone(), cwd: thread.cwd.clone(), origin, brief: if thread.bot is .None { .Some(about_viz(thread.id, w.machines)) } else { .None } }
 }
 
 /// Takes effect with the next turn, so a running one is left alone.
@@ -30,7 +30,7 @@ fn Workspace.set(mut w: Workspace, id: viz.types.ThreadId, harness: Option<viz.t
     let config = w.harnesses.get(next) catch { std.NotFound {} => return .Answered(refused("no harness is called $next")) }
     let seat = seat_in(id, next)?
     if more.is_empty() || w.find(id) is .Some { return .Answered(w.choose(id, next, seat.settings, more)?) }
-    .Visit(Visit { place: place_in(thread, next, config, seat), picks: viz.settings.merge(seat.picks, more), reason: .Set { thread: id, more: more.clone() } })
+    .Visit(Visit { place: w.place_in(thread, next, config, seat), picks: viz.settings.merge(seat.picks, more), reason: .Set { thread: id, more: more.clone() } })
 }
 
 /// The owner chose `harness` for the thread, and `more` from what it offers.
@@ -70,7 +70,7 @@ fn Workspace.settings(w: Workspace, thread: Option<viz.types.ThreadId>, harness:
     let seat = seat_in(t.id, name)?
     // It said so when its turn began, and has no time for questions now.
     if w.find(t.id) is .Some && name == t.harness { return .Answered(.Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }) }
-    .Visit(Visit { place: place_in(t, name, config, seat), picks: seat.picks, reason: .Look })
+    .Visit(Visit { place: w.place_in(t, name, config, seat), picks: seat.picks, reason: .Look })
 }
 
 /// The session that was needed is ready, or isn't for a reason.
@@ -79,16 +79,22 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
 {
     let said = match outcome { .Ok(said) => said, .Err(NotOpened { why }) => return refused(why) }
     let harness = visit.place.harness
-    if visit.place.thread is .Some(id) {
-        if viz.store.thread(id)? is .None { return refused("there is no thread $id") }
-        if said.session is .Some(session) { viz.store.save_warm_session(id, harness, session)? }
-    }
     match visit.reason {
         .Look => {
-            if visit.place.thread is .Some(id) { w.learn(id, harness, said.settings, seat_in(id, harness)?.picks)? }
+            if visit.place.thread is .Some(id) {
+                if !settle_in(id, harness, said)? { return refused("there is no thread $id") }
+                w.learn(id, harness, said.settings, seat_in(id, harness)?.picks)?
+            }
             .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
         }
-        .Set { thread, more } => w.choose(thread, harness, said.settings, more)?
-        .Create(wish) => w.make(wish, harness, .Some(said.clone()), now)?
+        .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
+        .Create { thread, wish } => w.make(wish, harness, .Some(Ready { thread, said: said.clone() }), now)?
     }
+}
+
+/// Keeps the session that was opened for a thread. False if the thread was deleted meanwhile.
+priv fn settle_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName, said: Opened) -> bool needs { sql.Db } fails { sql.Error } {
+    if viz.store.thread(thread)? is .None { return false }
+    if said.session is .Some(session) { viz.store.save_warm_session(thread, harness, session)? }
+    true
 }

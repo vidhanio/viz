@@ -34,7 +34,8 @@ enum Reason {
     Look
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
-    Create(Wish)
+    /// This number is reserved for the thread.
+    Create { thread: viz.types.ThreadId, wish: Wish }
 }
 
 /// What a session that was visited says of itself.
@@ -44,15 +45,6 @@ pub struct Opened { pub session: Option<acp.SessionId>, pub settings: Vec<viz.se
 @derive(Eq, Show)
 pub struct NotOpened { pub why: str }
 
-/// What to do with sessions that are kept idle.
-@derive(Eq, Show)
-pub enum Upkeep {
-    /// What the thread's sessions remember is no longer so.
-    Drop { thread: viz.types.ThreadId }
-    /// This one was opened for a thread that didn't exist yet.
-    Give { session: acp.SessionId, thread: viz.types.ThreadId }
-}
-
 /// Starts on `request`. `key` is one that was never used.
 pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz.types.StartKey, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
@@ -60,8 +52,6 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
     if w.relay(request)? is .Some(step) { return step }
     .Answered(match request {
         .Create { dir, branch, harness, title, parent, picks } =>
-        .SettingsOn { machine, harness } => return browse(machine, .Settings { thread: .None, harness: harness.clone() })
-        .HarnessesOn { machine } => return browse(machine, .Harnesses)
             return w.create(Wish { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }, now)?
         .CreateOn { machine, dir, from, branch, harness, title, parent, picks } => {
             let wish = Wish { dir: from.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }
@@ -70,6 +60,8 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Host { order } => return w.receive(order, now)?
         .Set { thread, harness, picks } => return w.set(thread, harness, picks)?
         .Settings { thread, harness } => return w.settings(thread, harness)?
+        .SettingsOn { machine, harness } => return browse(machine, .Settings { thread: .None, harness: harness.clone() })
+        .HarnessesOn { machine } => return browse(machine, .Harnesses)
         .Search { query } => return w.hunt(query)?.next()
         .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
         .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }

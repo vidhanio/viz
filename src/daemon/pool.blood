@@ -10,7 +10,8 @@ service Pool {
     /// Takes a session back. One that can't run another turn is ended.
     fn keep(move kept: Kept<viz.run.Process>)
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened }
-    fn mind(upkeep: viz.workspace.Upkeep)
+    /// Ends the sessions of a thread. What they remember is no longer so.
+    fn forget(thread: viz.types.ThreadId)
     /// Ends sessions that have been idle for too long.
     fn reap()
     fn close_all()
@@ -46,8 +47,8 @@ layer OpenPool: Pool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
         keep_on(shelf, Kept { place, session, link, since })
         outcome?
     }
-    fn mind(upkeep: viz.workspace.Upkeep) {
-        let gone = shelf.with_mutex { mut s => s.mind(upkeep) }
+    fn forget(thread: viz.types.ThreadId) {
+        let gone = shelf.with_mutex { mut s => s.of_thread(thread) }
         end_all(move gone)
     }
     fn reap() {
@@ -79,7 +80,7 @@ priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
 }
 
 priv fn begin_session(place: viz.run.Place) -> Kept<viz.run.Process> needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
-    let session = viz.run.Session.open(place.cwd, place.origin) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
+    let session = viz.run.Session.open(place) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
     let link = viz.run.Process.start(place) catch { std.sys.IoError { kind, path } => fail viz.workspace.NotOpened { why: "$path: ${kind.message()}" } }
     Kept { place: place.clone(), session, link, since: std.sys.Clock.now() }
 }

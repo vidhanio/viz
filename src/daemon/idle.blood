@@ -12,15 +12,15 @@ struct Kept<L> { place: viz.run.Place, session: viz.run.Session, link: L, since:
 
 struct Shelf<L> { kept: Vec<Kept<L>> }
 
-/// The session wanted for `place`: the very one it names, or else one that no thread has talked in.
+/// The session wanted for `place`: the very one it names, or for no thread, one that was opened just to look.
 fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept<L>> {
     for i in 0..s.kept.len() {
         let found = s.kept[i].place.clone()
         if found.harness != place.harness || found.cwd != place.cwd { continue }
-        let free = found.thread is .None
-        let right = match place.origin {
-            .New => free
-            .Resume(id) => (free || found.thread == place.thread) && s.kept[i].session.id() == .Some(id.clone())
+        let right = found.thread == place.thread && match place.origin {
+            // A thread that starts anew wants nothing that was said in an old session.
+            .New => place.thread is .None
+            .Resume(id) => s.kept[i].session.id() == .Some(id.clone())
         }
         if right { return (try s.kept.swap_remove(i)).ok() }
     }
@@ -40,17 +40,9 @@ fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
     gone
 }
 
-/// Does what the workspace asked. Returns those that have to go.
-fn Shelf.mind<L: ?Discard>(mut s: Shelf<L>, upkeep: viz.workspace.Upkeep) -> Vec<Kept<L>> {
-    match upkeep {
-        .Drop { thread } => s.remove_if({ whose, _harness, _since => whose == .Some(thread) })
-        .Give { session, thread } => {
-            for i in 0..s.kept.len() {
-                if s.kept[i].place.thread is .None && s.kept[i].session.id() == .Some(session.clone()) { s.kept[i].place.thread = .Some(thread); break }
-            }
-            []
-        }
-    }
+/// The sessions that `thread` has talked in.
+fn Shelf.of_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
+    s.remove_if({ whose, _harness, _since => whose == .Some(thread) })
 }
 
 /// Those that nobody has used for too long.

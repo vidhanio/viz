@@ -11,9 +11,9 @@ pub struct Scripted {
     priv rng: std.rand.Rng
 }
 
-pub fn Scripted.new(seed: u64) -> Scripted {
+pub fn Scripted.new(seed: u64, takes_instructions: bool = true) -> Scripted {
     Scripted {
-        script: acp.Script.new(), unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
+        script: acp.Script.new(takes_instructions), unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
     }
 }
 

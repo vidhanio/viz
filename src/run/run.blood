@@ -18,6 +18,8 @@ pub struct Place {
     pub config: viz.config.Harness
     pub cwd: str
     pub origin: acp.Origin
+    /// What the agent should know about where it runs.
+    pub brief: Option<str> = .None
 }
 
 /// A turn to run.
@@ -28,6 +30,8 @@ pub struct Spec {
     pub prompt: str
     /// What to ask instead when the harness no longer has the session.
     pub afresh: str = ""
+    /// Nothing was asked in the session so far.
+    pub first: bool = false
 }
 
 /// Something that happened in a turn, in order.

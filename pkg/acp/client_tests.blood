@@ -513,3 +513,31 @@ test "a refused request names the method" {
     }
     assert got == "initialize: log in first"
 }
+
+priv const INSTRUCTABLE: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"systemPrompt":{}}}}}"#
+priv const REFUSAL: str = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}"#
+
+test "an agent that takes instructions gets them however its session opens" {
+    let given = r#""systemPrompt":{"mode":"append","content":[{"type":"text","text":"be kind"}]}"#
+    let c = Client.new("/work", .New, .Some("be kind"))?
+    let _ = feed(mut c, INSTRUCTABLE)?
+    let opening = sent(mut c)
+    assert opening.contains("session/new") && opening.contains(given) && c.is_instructed()
+
+    let back = Client.new("/work", .Resume(SessionId.new("old")), .Some("be kind"))?
+    let _ = feed(mut back, INSTRUCTABLE)?
+    let resuming = sent(mut back)
+    assert resuming.contains("session/resume") && resuming.contains(given)
+    let _ = feed(mut back, REFUSAL)?
+    let loading = sent(mut back)
+    assert loading.contains("session/load") && loading.contains(given)
+}
+
+test "an agent that takes no instructions is sent none, and without any there is nothing to take" {
+    let c = Client.new("/work", .New, .Some("be kind"))?
+    let _ = feed(mut c, INITIALIZED_RESUME)?
+    assert !sent(mut c).contains("systemPrompt") && !c.is_instructed()
+    let plain = Client.new("/work", .New)?
+    let _ = feed(mut plain, INSTRUCTABLE)?
+    assert !sent(mut plain).contains("systemPrompt") && !plain.is_instructed()
+}

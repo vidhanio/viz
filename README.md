@@ -87,6 +87,9 @@ Snapshots are trees in the repository's own object store, kept from Git's cleani
 new files over 2 MB and repositories inside the repository aren't included. Agents that share a folder see each other's edits
 in their diffs; give each its own branch with `viz new --branch` to keep them apart.
 
+Every agent is told that it runs in viz, as which thread, and how to have other agents work for it. Harnesses that take a
+system prompt over ACP, such as Claude and Codex, get it there. Others read it above the first prompt of a session.
+
 ## Review
 
 Ctrl+X G shows everything that changed since the thread began, in place of the conversation, and once more only what its last

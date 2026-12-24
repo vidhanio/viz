@@ -11,7 +11,7 @@ fn Workspace.undo_turns(mut w: Workspace, id: viz.types.ThreadId, from: Option<v
     let ids = [turn.id for turn in turns]
     let restored = viz.git.undo(thread.cwd, id, ids) catch { e => return refused(e.message()) }
     viz.store.mark_undone(id, turns[0].id)?
-    w.upkeep.push(.Drop { thread: id })
+    w.forgetful.push(id)
     w.rewound(id)?
     .Undone { prompt: turns[0].prompt.clone(), restored }
 }

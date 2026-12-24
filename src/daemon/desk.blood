@@ -148,7 +148,7 @@ priv fn State.pass_on(
     starts: std.sync.Channel<viz.workspace.Start>, server: http.ServerHandle,
 ) needs { Pool, std.sys.Clock, http.SseHub } {
     // Before anything else can start in a session that has to go.
-    for care in s.workspace.take_upkeep() { Pool.mind(care) }
+    for thread in s.workspace.take_forgetful() { Pool.forget(thread) }
     for post in s.workspace.take_posts() {
         for i in 0..config.bots.len() {
             if config.bots[i].name == post.bot { let _ = mail[i].send(post.message.clone()) }

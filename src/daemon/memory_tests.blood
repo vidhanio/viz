@@ -252,6 +252,10 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
         provide { Links.None, InMemory(config, 1) } {
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
+            // It reads about viz there, so it isn't told twice.
+            let _ = sh("send $keeper brief")?
+            settle()
+            assert sh("show $keeper")?.contains("told:") && !sh("show $keeper")?.contains("You are running in viz")
             assert sh("timers")?.contains("\t$keeper\t") && sh("timers")?.contains(" 03:00")
             let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(keeper)?))
             assert sh("remind 1m stretch", me)? == "" && sh("remind --thread $keeper 30m 'not yet'")? == ""
@@ -391,6 +395,9 @@ test "a cold harness answers settings live and creates tuned threads in one step
             let _ = sh("send $id options")?
             settle()
             assert sh("show $id")?.contains("model=large effort=low mode=plan")
+            let _ = sh("send $id brief")?
+            settle()
+            assert sh("show $id --brief")?.contains("You are running in viz, as thread $id.")
         }
     }
 }

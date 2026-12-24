@@ -25,6 +25,8 @@ pub struct Thread {
 }
 
 pub struct NewThread {
+    /// Its number, if one was reserved.
+    pub id: Option<viz.types.ThreadId> = .None
     pub title: str
     pub repo: str
     pub cwd: str
@@ -48,10 +50,19 @@ priv fn select_threads(rest: sql.Query) -> sql.Query {
 
 pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     sql"""
-        INSERT INTO threads (title, repo, cwd, harness, parent, bot, started_as, updated_at)
-        VALUES (${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
+        INSERT INTO threads (id, title, repo, cwd, harness, parent, bot, started_as, updated_at)
+        VALUES (${new.id}, ${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
         RETURNING id
     """.scalar<viz.types.ThreadId>()?
+}
+
+/// A number for a thread that isn't there yet. No other thread ever gets it.
+pub fn reserve_thread() -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let id = tx.scalar<viz.types.ThreadId>(sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('', '', '', '', 0) RETURNING id")?
+        let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
+        id
+    }?
 }
 
 /// The thread that `key` started, if it did.

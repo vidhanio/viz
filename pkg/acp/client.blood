@@ -87,10 +87,12 @@ pub struct Client {
     priv session: Option<SessionId> = .None
     priv cwd: str
     priv origin: Origin
+    priv instructions: Option<str>
     priv out: std.bytes.Bytes
     priv can_load: bool = false
     priv can_resume: bool = false
     priv accepts_image: bool = false
+    priv takes_instructions: bool = false
     priv auth_methods: Vec<AuthMethod> = []
     priv auth_reopens: bool = false
     priv modes: Option<Modes> = .None
@@ -102,12 +104,14 @@ pub struct Client {
     priv requested_mode: Option<ModeId> = .None
 }
 
-/// Starts a session in `cwd`. The first output is the handshake.
-pub fn Client.new(cwd: str, move origin: Origin) -> Client fails { Error } {
+/// Starts a session in `cwd`. The first output is the handshake. An agent that takes `instructions` adds them to its own;
+/// `is_instructed` says whether it does.
+pub fn Client.new(cwd: str, move origin: Origin, instructions: Option<str> = .None) -> Client fails { Error } {
     let c = Client {
         phase: .Initializing
         cwd: cwd.clone()
         origin
+        instructions: instructions.clone()
         out: std.bytes.Bytes.new()
     }
     let params = InitializeParams { protocol_version: 1, client_capabilities: client_capabilities() }
@@ -194,6 +198,9 @@ pub fn Client.authenticate(mut c: Client, method_id: AuthMethodId) fails { Error
     c.auth_reopens = reopens
     c.phase = .Authenticating
 }
+
+/// Whether the agent got the client's instructions. Known once the session is open.
+pub fn Client.is_instructed(c: Client) -> bool { c.takes_instructions && c.instructions is .Some }
 
 /// The modes and options as they now are.
 pub fn Client.modes(c: Client) -> Option<Modes> { c.modes.clone() }
@@ -305,6 +312,7 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
             c.can_load = init.agent_capabilities.load_session
             c.accepts_image = init.agent_capabilities.prompt_capabilities.image
             c.can_resume = init.agent_capabilities.session_capabilities.resume is .Some(_)
+            c.takes_instructions = init.agent_capabilities.session_capabilities.system_prompt is .Some(_)
             let methods: Vec<AuthMethod> = try { auth_methods_of(init.auth_methods)? } catch {
                 b => fail parse_error(b)
             }
@@ -379,13 +387,20 @@ priv fn settle(mut c: Client, move response: jsonrpc.Response) -> Option<Event> 
     }
 }
 
+/// The instructions as the protocol has them. An agent that didn't say it takes them must not be sent any.
+priv fn Client.system_prompt(c: Client) -> Option<SystemPrompt> {
+    let .Some(text) = c.instructions else { return .None }
+    if !c.takes_instructions { return .None }
+    .Some(SystemPrompt { mode: "append", content: [ContentBlock.Text { text: text.clone() }] })
+}
+
 priv fn open_session(mut c: Client) fails { Error } {
     if c.origin is .Resume(id) {
         if c.can_resume {
             let session_id = id.clone()
             c.session = .Some(session_id.clone())
             c.phase = .Resuming
-            send(mut c, "session/resume", .ResumeSession, ResumeParams { session_id, cwd: c.cwd.clone() })?
+            send(mut c, "session/resume", .ResumeSession, ResumeParams { session_id, cwd: c.cwd.clone(), system_prompt: c.system_prompt() })?
         } else if c.can_load {
             let session_id = id.clone()
             c.session = .Some(session_id.clone())
@@ -394,6 +409,7 @@ priv fn open_session(mut c: Client) fails { Error } {
                 session_id
                 cwd: c.cwd.clone()
                 mcp_servers: []
+                system_prompt: c.system_prompt()
             })?
         } else { new_session(mut c)? }
     } else { new_session(mut c)? }
@@ -402,7 +418,7 @@ priv fn open_session(mut c: Client) fails { Error } {
 priv fn new_session(mut c: Client) fails { Error } {
     c.session = .None
     c.phase = .Creating
-    send(mut c, "session/new", .NewSession, NewSessionParams { cwd: c.cwd.clone(), mcp_servers: [] })?
+    send(mut c, "session/new", .NewSession, NewSessionParams { cwd: c.cwd.clone(), mcp_servers: [], system_prompt: c.system_prompt() })?
 }
 
 /// Handles a refused request: auth-required is typed, failed restores fall back, the rest surface.
@@ -439,6 +455,7 @@ priv fn refused(mut c: Client, kind: RequestKind, error: jsonrpc.RpcError) -> Op
                     session_id
                     cwd: c.cwd.clone()
                     mcp_servers: []
+                    system_prompt: c.system_prompt()
                 })?
             } else { new_session(mut c)? }
             .None

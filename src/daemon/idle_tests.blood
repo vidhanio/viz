@@ -9,7 +9,7 @@ priv fn place(thread: Option<i64>, origin: acp.Origin, cwd: str = "/r", harness:
 
 /// The session that its harness calls `session`, last used at `since` in the conversation of `thread`, if any.
 priv fn used(session: str, thread: Option<i64>, since: u64 = 0) -> Kept<str> fails { acp.Error } {
-    let opened = viz.run.Session.open("/r", .New)?
+    let opened = viz.run.Session.open(place(thread, .New))?
     for reply in ["{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$session\"}}\n"] {
         opened.receive(std.bytes.of_str(reply).view_of())
     }
@@ -29,13 +29,10 @@ test "nobody is handed a session that another thread has talked in" {
     assert got(mut shelf, place(.Some(1), again("a"))) == "a" && shelf.kept.is_empty()
 }
 
-test "a session opened just to look is there for whoever comes first, or for the thread made with it" {
+test "a session opened just to look is only there for looking, as its agent was told of no thread" {
     let shelf = Shelf<str> { kept: [used("a", .None)?] }
-    assert got(mut shelf, place(.Some(2), .New)) == "a"
-
-    assert shelf.put(used("b", .None)?).is_empty()
-    let _ = shelf.mind(.Give { session: acp.SessionId.new("b"), thread: viz.types.ThreadId.new(3) })
-    assert got(mut shelf, place(.None, .New)) == "none" && got(mut shelf, place(.Some(3), again("b"))) == "b"
+    assert got(mut shelf, place(.Some(2), .New)) == "none" && got(mut shelf, place(.Some(2), again("a"))) == "none"
+    assert got(mut shelf, place(.None, .New)) == "a"
 }
 
 test "what a thread forgot, what is old and what is too many comes off the shelf" {
@@ -43,7 +40,7 @@ test "what a thread forgot, what is old and what is too many comes off the shelf
     for i in 0..MOST_IDLE { assert shelf.put(used("s$i", .Some(i.to_i64()), 10 - i)?).is_empty() }
     assert [one.link.clone() for one in shelf.put(used("new", .Some(0), 20)?)] == ["s0"]
     assert [one.link.clone() for one in shelf.put(used("more", .Some(99), 21)?)] == ["s7"]
-    assert [one.link.clone() for one in shelf.mind(.Drop { thread: viz.types.ThreadId.new(1) })] == ["s1"]
+    assert [one.link.clone() for one in shelf.of_thread(viz.types.ThreadId.new(1))] == ["s1"]
     assert shelf.expired(20 + LONGEST_IDLE_NS - 1).len() == 5
     assert [one.link.clone() for one in shelf.kept] == ["new", "more"]
 }

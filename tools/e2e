@@ -58,6 +58,8 @@ tuned=$("$viz" new --model large --effort high tuned)
 check "new thread tunes live in one step"        has "tuned" "$viz" threads
 send "$tuned" "options" >/dev/null
 check "tuned thread runs with its live picks"    has "model=large effort=high" "$viz" show "$tuned"
+within 5 is completed statuses "$tuned"; send "$tuned" 'run echo "I am $VIZ_THREAD"' >/dev/null
+check "its agent knows which thread it is"       has "I am $tuned" "$viz" show "$tuned"
 a=$(create)
 send "$a" "hello there" >/dev/null
 check "a turn completes"                         is completed statuses "$a"

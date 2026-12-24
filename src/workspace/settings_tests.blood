@@ -94,3 +94,22 @@ test "a session opened by looking knows nothing of the conversation, unless it i
         assert third.place.origin == .Resume(acp.SessionId.new("c2")) && third.prompt.contains("User: first") && third.prompt.contains("Agent: two")
     }
 }
+
+test "an agent is told its own thread's number from the start, and what is new to a session is known" {
+    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let first = work(mut w, thread, "first", "c1", "one")?
+        assert first.first && first.place.brief is .Some(brief) && brief.contains("as thread $thread.")
+        let second = work(mut w, thread, "second", "c1", "two")?
+        assert !second.first && second.place.brief == first.place.brief
+
+        // A harness that is asked before there is a thread hears the number that the thread then gets.
+        let wish = viz.protocol.Request.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None, picks: [pick("model", "large")] }
+        let .Visit(visit) = w.begin(wish, viz.types.StartKey.new("unused"), at(4))? else { assert false; return }
+        let made = w.opened(visit, .Ok(offering(visit)), at(4))?
+        let .Created { thread: tuned } = made else { assert false; return }
+        assert visit.place.thread == .Some(tuned) && visit.place.brief is .Some(told) && told.contains("as thread $tuned.")
+        let started = work(mut w, tuned, "go", "new", "ok")?
+        assert started.first && started.place.origin == .Resume(acp.SessionId.new("new"))
+    }
+}

@@ -1,0 +1,17 @@
+/// What agents are told about viz.
+namespace viz.workspace
+
+/// For the agent of `thread`, which can have others work on `machines` too. It should stay the same for as long as they do:
+/// harnesses are given it again whenever a session is resumed.
+fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName]) -> str {
+    let away = if machines.is_empty() { "" } else { "; `--on MACHINE` runs it on another machine (${std.text.join(["$m" for m in machines], ", ")})" }
+    """
+    You are running in viz, as thread $thread. Your owner reads there what you write, and may send you more while you work.
+
+    You can have other agents work for you:
+    - `viz new "title"` makes a thread in this directory and prints its number. `--branch NAME` gives it a worktree of its own$away.
+    - `viz send ID "what to do"` starts it, `viz wait ID --brief` waits for its answer, and `viz diff ID` shows what it changed.
+
+    Only do so when it helps or you are asked to. `viz --help` lists everything else.
+    """
+}
