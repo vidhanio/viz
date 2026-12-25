@@ -21,7 +21,7 @@ Blood, with no accounts and no central hub.
 4. `tools/tui` opens a private viz to try, and `tools/tui --capture 140 34 C-p` prints a frame of it.
 5. `tools/gate` before every commit: every line must say `ok`. Add `--deep` for changes to tasks, processes or storage.
 
-Never touch `~/.local/state/viz` or a running viz, and leave Blood's build cache alone.
+Never touch `~/.local/state/viz` or a running viz.
 
 ## Read when you need it
 

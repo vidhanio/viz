@@ -29,8 +29,7 @@ Read this before writing or changing a test, or when the gate says something odd
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
 - When you check something by hand twice, make it a test. A script in `tools/` is for a real terminal or a real `ssh`.
-- `blood test` runs wait for each other, however many are started, so the gate's times for them include the wait. Leave it so:
-  no `--db` or other changes to how Blood keeps its builds.
+- `blood test` runs wait for each other, however many are started, so the gate's times for them include the wait.
 - Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
   `BUILT=DIR` hands the result to `tools/tui`. Two agents need two worktrees.
 
