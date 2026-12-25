@@ -59,7 +59,8 @@ if [ "${1:-}" = --deep ]; then
   together
   background seeds blood test --seeds 50
   # Two test bots and a channel, if the owner set them up. See `pkg/discord/contract_tests.blood`.
-  real=${DISCORD_TEST_DIR:-$HOME/.config/viz-test}
+  # They live in the main checkout, ignored by Git, and every worktree finds them there.
+  real=${DISCORD_TEST_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.discord-test}
   if [ -f "$real/channel" ]; then DISCORD_TEST_DIR=$real background live blood test -k "the real Discord keeps"
   else echo "skip  live     no test bots in $real, so the real Discord wasn't asked"; fi
   together

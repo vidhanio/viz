@@ -43,8 +43,8 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   processes. What only the installed program can show, like being killed, is in the `installCheckPhase` of `nix/viz.nix`.
 - `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
-- `tools/gate --deep` also asks the real Discord if `~/.config/viz-test` holds `ava.token`, `ben.token` and `channel` (or
-  `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
+- `tools/gate --deep` also asks the real Discord if `.discord-test/` in the main checkout, which Git ignores, holds
+  `ava.token`, `ben.token` and `channel` (or `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
 - A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
 - `src/daemon/ssh_tests.blood` has two installed vizzes talk through a private `sshd`, in thirteen seconds. It does nothing unless
   `VIZ_BUILT` names what `tools/build DIR` built, so it runs as the gate's `ssh` step, beside the other tests.
