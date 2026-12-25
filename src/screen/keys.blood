@@ -148,7 +148,7 @@ priv fn Screen.hints(s: Screen) -> Vec<Hint> {
     } else if s.review is .Some {
         [("↑ ↓", "Go to a line"), ("tab", "Quote it"), ("enter", "Send"), ("esc", "Back")]
     } else {
-        [("enter", "Send"), ("ctrl+enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
+        [("enter", "Send"), ("enter enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
     }
     for (key, does) in direct { all.push(Hint { key: key.clone(), does: does.clone() }) }
     all.push(Hint { key: "ctrl+p", does: "Commands" })

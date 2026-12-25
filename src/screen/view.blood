@@ -179,7 +179,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 /// What an empty prompt box is for.
 priv fn Screen.box_hint(s: Screen) -> str {
     let .Some(open) = s.popup else {
-        if s.model.questions.is_empty() { return "Ask anything…" }
+        if s.model.questions.is_empty() { return if s.model.followup is .Some { "Enter to send now" } else { "Ask anything…" } }
         return if s.model.questions[0].kind is .Choice { .. } { "Choice ID" } else { "Answer as JSON" }
     }
     match open.menu {
@@ -198,6 +198,7 @@ priv fn Screen.box_hint(s: Screen) -> str {
 /// What the owner can't see anywhere else, in the corner under the prompt.
 priv fn Screen.notice(s: Screen, nothing_fits: bool) -> Option<(str, ui.tokens.Ink)> {
     if s.offline { .Some(("Offline", .Danger)) }
+    else if s.model.is_stopping() { .Some(("Stopping…", .Warn)) }
     else if s.armed is .Some(.Stop) && s.busy() { .Some(("esc again to stop", .Warn)) }
     else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_)) { .Some(("No matches", .Faint)) }
     else if s.scroll > 0 && s.review is .None { .Some(("↓ Latest", .Faint)) }

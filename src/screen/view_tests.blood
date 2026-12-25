@@ -79,5 +79,5 @@ test "screen keeps keys to itself until ctrl+x asks for them" {
     for word in ["ctrl", "enter", "esc", "tab ", "Working"] { assert !app.contains(word) }
     s.armed = .Some(.Lead)
     let _ = app.draw() { v => draw(mut s, mut v) }
-    for word in ["ctrl+enter  Send now", "esc esc  Stop", "shift+tab  Think harder", "ctrl+p  Commands"] { assert app.contains(word) }
+    for word in ["enter enter  Send now", "esc esc  Stop", "shift+tab  Think harder", "ctrl+p  Commands"] { assert app.contains(word) }
 }

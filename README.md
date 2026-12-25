@@ -57,7 +57,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
 | Tell a working agent something, once its tool is done | Enter |
-| Cut it off for that instead | Ctrl+Enter or Ctrl+X S |
+| Cut it off for that instead | Enter again, with nothing written, or Ctrl+X S |
 | Edit what is waiting | ↑ at the top of the prompt |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
 | Review what the thread changed, or again for only its last turn | Ctrl+X G, `/diff` |

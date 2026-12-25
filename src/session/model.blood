@@ -12,6 +12,8 @@ pub struct Model {
     pub questions: Vec<viz.protocol.Question> = []
     /// What waits for the running turn.
     pub followup: Option<str> = .None
+    /// The turn that was told to stop.
+    stopping: Option<viz.types.TurnId> = .None
     /// Threads known to have an open question.
     pub waiting: Vec<viz.types.ThreadId> = []
     drafts: Vec<Draft> = []
@@ -49,6 +51,18 @@ pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol
 priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {
     s.waiting.retain { known => known != id }
     if open { s.waiting.push(id) }
+}
+
+/// Notes that the running turn was told to stop. It may take its harness a while.
+pub fn Model.stop(mut s: Model) {
+    s.stopping = .None
+    for past in s.turns { if past.turn.ending is .None { s.stopping = .Some(past.turn.id) } }
+}
+
+/// Whether a turn that was told to stop is still running.
+pub fn Model.is_stopping(s: Model) -> bool {
+    let .Some(id) = s.stopping else { return false }
+    s.turns.any({ past => past.turn.id == id && past.turn.ending is .None })
 }
 
 priv fn Model.place_of(s: Model, turn: viz.types.TurnId) -> Option<u64> { s.turns.find_index({ past => past.turn.id == turn }) }

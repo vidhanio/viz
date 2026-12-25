@@ -150,6 +150,7 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 }
 
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
+    if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
     match reply {
         .Refused { why } => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())); return .Draw }
         .Threads { threads, silent } => {

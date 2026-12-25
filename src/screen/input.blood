@@ -116,7 +116,8 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
     .Draw
 }
 
-/// Enter. With `hurry` a working agent is cut off instead of getting the prompt after the tool it is running.
+/// Enter. A working agent gets the prompt after the tool it is running, unless `hurry` cuts it off. With nothing written, Enter
+/// cuts it off for what is waiting already.
 fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     let prompt = s.editor.text()
     if s.popup is .Some(Popup { menu: .Argument(cmd), .. }) {
@@ -139,7 +140,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         }
     }
     if std.text.trim(prompt).is_empty() {
-        if hurry && s.model.followup is .Some && s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Hurry }) }
+        if s.model.followup is .Some && s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Hurry }) }
         return .None
     }
     if prompt.starts_with("/") && !prompt.starts_with("//") {
@@ -239,7 +240,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     if code == terminal.KEY_PAGE_UP { s.scroll += s.page; return .Draw }
     if code == terminal.KEY_PAGE_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, s.page); return .Draw }
     if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 {
-        return s.submit((mods & terminal.MOD_CTRL) != 0)
+        return s.submit(false)
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
         let n = s.items().len()

@@ -11,7 +11,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 
 ## Built so far (brief)
 
-- **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Ctrl+Enter` cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
+- **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Enter` again cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
 - **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, whole-turn & whole-thread diff review (`Ctrl+X G`, `viz diff`) with `Tab` line-quoting, selective `undo` / `redo`.
 - **Threads on other machines:** every thread of every linked machine is in one list, the latest used first. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
@@ -96,6 +96,6 @@ until someone decides, and a field that gets lost on the way fails.
 - **All Blood.** Strict client–server boundaries (server owns files/repos/blobs/sessions; clients stay thin).
 - **Live warm ACP sessions, no `usual` cache.** Delete stale caches instead of papering over cold starts.
 - **Generic ACP execution**; only the bridge (`src/bridge`) may know harnesses apart.
-- **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech); `Ctrl+Enter` / `--now` cuts immediately; `↑` recalls to composer.
+- **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech); `Enter` again on an empty prompt / `--now` cuts immediately; `↑` recalls to composer.
 - **Several machines:** a way to run threads elsewhere and split work. Only daemons talk to each other, directly over the owner's `ssh`; no central hub.
 - **UI:** Threads by last use, two rows each, never grouped by project. No key reminders on screen: `Ctrl+X` lists every key. Below 64 columns no margins. One row per finished tool call + inline diff; `Ctrl+T` details, `Shift+Tab` effort; Base16/Stylix colours only; Herdr driven by TUI; no desktop notifications.
