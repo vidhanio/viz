@@ -86,20 +86,17 @@ prompt = "Plan tomorrow"
     assert spec.users == [discord.UserId.from_str("123456789012345678")?] && spec.channels == [discord.ChannelId.from_str("7")?]
 }
 
-test "a lone harness is the default when default_harness is absent" {
-    let file = parse(r#"
+test "default and bot harnesses resolve to a defined harness" {
+    let solo = parse(r#"
 [harnesses.solo]
 command = ["solo"]
 
 [bots.keeper]
 "#)?
-    assert file.default_harness == .Some("solo")
-    let bot = file.bots.get_str("keeper")?
-    assert bot.harness == "solo"
-}
+    assert solo.default_harness == .Some("solo")
+    assert solo.bots.get_str("keeper")?.harness == "solo"
 
-test "a bot may name its harness when there is no default" {
-    let file = parse(r#"
+    let named = parse(r#"
 [harnesses.one]
 command = ["one"]
 
@@ -109,12 +106,10 @@ command = ["two"]
 [bots.keeper]
 harness = "two"
 "#)?
-    assert file.default_harness is .None
-    let bot = file.bots.get_str("keeper")?
-    assert bot.harness == "two"
-}
+    assert named.default_harness is .None
+    assert named.bots.get_str("keeper")?.harness == "two"
 
-test "a bot without a harness fails when no default can be chosen" {
+    let missing = "bots.keeper.harness: must be set when there is no default harness"
     let multiple = parse_error(r#"
 [harnesses.a]
 command = ["a"]
@@ -124,14 +119,10 @@ command = ["b"]
 
 [bots.keeper]
 "#)
-    assert multiple.contains("bots.keeper.harness: must be set when there is no default harness")
-    let none = parse_error("[bots.keeper]\n")
-    assert none.contains("bots.keeper.harness: must be set when there is no default harness")
-}
+    assert multiple.contains(missing)
+    assert parse_error("[bots.keeper]\n").contains(missing)
 
-test "harness references must name a defined harness" {
-    let default_missing = parse_error("default_harness = \"nope\"\n")
-    assert default_missing.contains("default_harness: undefined harness \"nope\"")
+    assert parse_error("default_harness = \"nope\"\n").contains("default_harness: undefined harness \"nope\"")
     let bot_missing = parse_error(r#"
 default_harness = "a"
 

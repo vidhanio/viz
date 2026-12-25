@@ -222,23 +222,26 @@ test "work on another machine starts, stops and arrives once, whichever call to 
     let order = seed / 8
     let call = if seed % 2 == 0 { "Links.ask" } else { "Links.listen" }
     let n = seed / 2 % 4
-    loop {
-        let env = std.sys.EnvMap.from([])?
-        let struck = provide {
-            std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-            viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
-        } {
-            let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, order) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
-                    let here = furnish(HERE)?
-                    provide { InMemory(here, order + 1) } { works_away()? }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+            } {
+                let there = furnish(LAPTOP)?
+                provide { Links.InMemory(laptop(), there, order) } {
+                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
+                        let here = furnish(HERE)?
+                        provide { InMemory(here, order + 1) } { works_away()? }
+                    }
                 }
+                viz.fault.Fate.struck()
             }
-            viz.fault.Fate.struck()
+            if !struck { break }
+            n += 4
         }
-        if !struck { break }
-        n += 4
     }
     assert n > 12
 }

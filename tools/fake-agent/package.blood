@@ -1,4 +1,4 @@
-/// A harness that does what its prompt says, for `tools/e2e` and trying things by hand.
+/// A harness that does what its prompt says, for `tools/tui`, `ssh_tests.blood` and trying things by hand.
 Package {
     name: "fake_agent"
     entry: "fake_agent.main"

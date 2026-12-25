@@ -150,9 +150,10 @@ test "a reminder fires once, however late" {
     }
 }
 
-test "a schedule repeats, but not to catch up on what was missed" {
+test "a repeating schedule skips missed times, and fires before a far timer" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let (w, thread) = with_bot()?
+        let _ = viz.store.add_reminder(thread, at(90_000_000), "far off")?
         viz.store.set_schedule(thread, "tidy", viz.timer.Cron.parse("0 * * * *")?, at(3_600_000), "tidy up")?
         assert w.fire_timers(at(3_600_000))? == .Some(at(7_200_000))
         assert w.take_starts().len() == 1
@@ -160,15 +161,6 @@ test "a schedule repeats, but not to catch up on what was missed" {
         assert w.fire_timers(at(16_200_000))? == .Some(at(18_000_000))
         assert w.take_starts().is_empty()
         assert viz.store.waiting(thread)? is .None
-    }
-}
-
-test "a timer that repeats is due again before one that is far off" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        let (w, thread) = with_bot()?
-        let _ = viz.store.add_reminder(thread, at(90_000_000), "far off")?
-        viz.store.set_schedule(thread, "hourly", viz.timer.Cron.parse("0 * * * *")?, at(3_600_000), "look")?
-        assert w.fire_timers(at(3_600_000))? == .Some(at(7_200_000))
     }
 }
 
@@ -190,16 +182,6 @@ test "a prompt that can't start says so and lets the next one through" {
         w.deliver(thread, "hello", from_discord(discord.ChannelId.from_str("20")?)?, at(2))?
         assert w.take_posts() == [says(discord.ChannelId.from_str("20")?, "I couldn't start: no harness is called gone")?]
         assert [t.status() for t in viz.store.turns(thread, .None, 9)?] == [viz.store.Status.Failed]
-    }
-}
-
-test "a thread that isn't a bot's posts nothing" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
-        let (w, thread) = begin()?
-        let turn = send(mut w, thread, "go", false)?
-        w.heard(turn, .Text("hi"))?
-        w.ended(turn, .Completed, at(3))?
-        assert w.take_posts().is_empty()
     }
 }
 

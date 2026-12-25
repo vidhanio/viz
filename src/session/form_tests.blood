@@ -28,8 +28,7 @@ test "a form reads every kind of field and answers with JSON that fits" {
 test "a schema a form can't show is left to JSON" {
     assert Form.parse(r#"{"properties":{"x":{"type":"object"}}}"#) is .None
     assert Form.parse("nonsense") is .None
-    let empty = Form.parse(r#"{"type":"object"}"#) ?? Form { fields: [Field { key: "", title: "", kind: .Text }] }
-    assert empty.next()? == .Some("{}")
+    assert Form.parse(r#"{"type":"object"}"#) is .Some(empty) && empty.next()? == .Some("{}")
 }
 
 test "typed text survives as JSON" (seed: u64) {

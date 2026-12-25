@@ -24,7 +24,7 @@ test "each harness keeps its own session and settings in a thread" {
     }
 }
 
-test "a thread runs one turn at a time" {
+test "a thread runs one turn at a time, and a refused turn leaves it as it was" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
@@ -32,22 +32,12 @@ test "a thread runs one turn at a time" {
         let first = start_turn(a, "one", .None, at(2))?
         let refused = try { let _ = start_turn(a, "two", .None, at(3))?; false } catch { Busy {} => true, _ => ? }
         assert refused
+        let .Some(seen) = thread(a)? else { assert false; return }
+        assert seen.updated_at == at(2) && seen.status == .Some(.Running)
         let _ = start_turn(b, "other", .None, at(3))?
         end_turn(first, .Completed, at(4))?
         let _ = start_turn(a, "two", .None, at(5))?
         assert [t.prompt.clone() for t in turns(a, .None, 10)?] == ["one", "two"]
-    }
-}
-
-test "a refused turn leaves the thread as it was" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate()?
-        let a = add_thread("a", 1)?
-        let _ = start_turn(a, "one", .None, at(2))?
-        let _ = (try start_turn(a, "two", .None, at(9))).ok()
-        let .Some(seen) = thread(a)? else { assert false; return }
-        assert seen.updated_at == at(2)
-        assert seen.status == .Some(.Running)
     }
 }
 

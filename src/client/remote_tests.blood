@@ -10,13 +10,10 @@ priv layer Ssh.Far(greeting: str, refusal: Option<str>): Ssh {
 
 priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
 
-test "reaching a machine tells where its viz is" {
+test "reaching a machine takes where its viz is, and passes on what went wrong" {
     provide { Ssh.Far(r#"{"socket":"/far/viz.sock","home":"/home/ava"}"#, .None) } {
         assert reach(laptop(), "/run")? == Welcome { socket: "/far/viz.sock", home: "/home/ava" }
     }
-}
-
-test "what ssh or the machine said against it is passed on" {
     provide { Ssh.Far("", .Some("Permission denied (publickey).")) } {
         assert (try reach(laptop(), "/run")) == .Err(.Unreachable { why: "laptop: Permission denied (publickey)." })
     }

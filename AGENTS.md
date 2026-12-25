@@ -43,16 +43,20 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `tools/gate --deep` also asks the real Discord if `~/.config/viz-test` holds `ava.token`, `ben.token` and `channel` (or
   `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
 - A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
-- `tools/e2e-remote` runs two vizzes, one reaching the other through a private `sshd`.
+- `src/daemon/ssh_tests.blood` has two installed vizzes talk through a private `sshd`, in thirteen seconds. It does nothing unless
+  `VIZ_BUILT` names what `tools/build DIR` built, so it runs as the gate's `ssh` step, beside the other tests.
 - Tests run one after another, on one core, and most of a simulated story's time goes into opening its database. So don't tell a story twice:
-  a sweep over failures splits them among its eight seeds, as in `machines_tests.blood`. `--slowest 20` shows where the time goes.
+  a sweep over failures splits them among its eight seeds, as in `machines_tests.blood`, and keeps one database that
+  `viz.store.wipe_for_tests` empties for each round. `--slowest 20` shows where the time goes.
+- Merge tests only when they are about one behaviour: a failing name must say what broke. A test that waits for real wants `Clock.Test`,
+  which works with real sockets too, as in `pkg/discord/connection_tests.blood`.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
 - When you check something by hand twice, make it a test. A script in `tools/` is for a real terminal or a real `ssh`.
 - Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
-  `BUILT=DIR` hands the result to the end-to-end scripts. Two agents need two worktrees.
+  `BUILT=DIR` hands the result to `tools/tui`. Two agents need two worktrees.
 
 ## Fakes
 
@@ -66,7 +70,7 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
-| `tools/fake-agent` | The same script as a process, for `tools/tui` and `tools/e2e-remote` |
+| `tools/fake-agent` | The same script as a process, for `tools/tui` and `src/daemon/ssh_tests.blood` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots. `src/daemon/discord_tests.blood` shows how. `pkg/discord/contract_tests.blood` holds it and the real one to the same promises; extend that first |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
 | `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |

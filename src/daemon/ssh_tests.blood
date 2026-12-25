@@ -1,0 +1,170 @@
+/// What only a real `ssh` can show: one connection for everything, losing it, and getting it back. Two installed vizzes talk
+/// through a private `sshd` on this machine. What they say to each other is told in `machines_tests.blood`.
+namespace viz.daemon
+
+/// Where everything is: `bin` holds the programs, and `near` and `far` are each a viz's own directory.
+priv struct Site { dir: str, port: u64 }
+
+priv const FURNISH: str = r#"
+set -e
+port=$1
+mkdir -m 700 bin near far run work
+cp "$2/viz" "$2/harness" bin
+config() { printf '%s\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$1" "$PWD"; }
+config 'machines = ["far", "nobody"]' >near/config.toml
+config '' >far/config.toml
+for key in host key; do ssh-keygen -qt ed25519 -N '' -f $key; done
+echo "[127.0.0.1]:$port $(cut -d' ' -f1,2 host.pub)" >known
+cat >sshd.conf <<C
+ListenAddress 127.0.0.1:$port
+HostKey $PWD/host
+AuthorizedKeysFile $PWD/key.pub
+PidFile $PWD/sshd.pid
+StrictModes no
+UsePAM no
+SetEnv PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/far
+C
+cat >ssh.conf <<C
+Host nobody
+  Port 1
+Host far nobody
+  HostName 127.0.0.1
+  Port $port
+  IdentityFile $PWD/key
+  IdentitiesOnly yes
+  UserKnownHostsFile $PWD/known
+C
+printf '#!/bin/sh\nexec %s -F %s/ssh.conf "$@"\n' "$(command -v ssh)" "$PWD" >bin/ssh
+chmod +x bin/ssh
+"#
+
+/// Runs `script` there in a shell, and returns what it printed, or its complaint.
+priv fn Site.run(s: Site, script: str, args: Vec<str> = []) -> str needs { std.sys.Process } {
+    let command = std.sys.command("sh")
+    command.args = ["-c", script.clone(), "sh"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = s.dir.clone()
+    command.timeout_ns = 20_000_000_000
+    let done = std.sys.Process.run_status(command) catch { std.sys.IoError { kind, .. } => return kind.message() }
+    std.text.trim("${done.stdout}${done.stderr}")
+}
+
+/// Lets `sshd` listen. Whatever it is told has to be a whole path, as it starts itself again for each guest.
+priv fn Site.connect(s: Site) -> str needs { std.sys.Process } {
+    s.run(r#""$(command -v sshd)" -f "$PWD/sshd.conf" -E "$PWD/sshd.log"; until [ -s sshd.pid ]; do sleep 0.02; done"#)
+}
+
+/// Ends the connection, and lets nobody make another.
+priv fn Site.hang_up(s: Site) needs { std.sys.Process } {
+    let _ = s.run(r#"kill "$(cat sshd.pid)"; rm -f sshd.pid; bin/ssh -o ControlPath="$PWD/run/viz/far.ssh" -O exit far"#)
+}
+
+/// How often someone came in by `ssh`.
+priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run("grep -c 'Accepted publickey' sshd.log") }
+
+/// Starts the viz in `side`, and waits until it answers.
+priv fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
+    let _ = s.run(r#"
+unset VIZ_THREAD VIZ_CONFIG
+PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/$1 XDG_RUNTIME_DIR=$PWD/run bin/viz serve >>"$1.log" 2>&1 </dev/null &
+echo $! >"$1.pid""#, [side.clone()])
+    provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { arrive() }
+}
+
+/// Asks the viz in `side` to stop, and tells whether it soon does.
+priv fn Site.stop(s: Site, side: str) -> bool needs { std.sys.Process } {
+    s.run(r#"
+pid=$(cat "$1.pid"); kill "$pid"
+for _ in $(seq 250); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.02; done
+kill -9 "$pid"; echo late"#, [side.clone()]).is_empty()
+}
+
+/// Types `viz` and `line` on `side`.
+priv fn Site.sh(s: Site, side: str, line: str) -> str
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+{
+    provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { sh(line)? }
+}
+
+/// Types it until it prints `want`, and returns that, or what it said after half a minute.
+priv fn Site.until(s: Site, side: str, line: str, want: str) -> str
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+{
+    let said = ""
+    for _ in 0..600 {
+        said = s.sh(side, line)?
+        if said == want || want != "" && said.contains(want) { return want.clone() }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    "$line: $said"
+}
+
+/// Works on `far` from `near`, through everything that can happen to a connection. Returns what was seen.
+priv fn Site.story(s: Site) -> Vec<str>
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+{
+    let slow = "--dir ${s.dir}/work slow"
+    let out: Vec<str> = [s.connect()]
+    s.start("near")
+    out.push(s.until("near", "new --on far $slow", "nothing is serving")?)
+    out.push(s.until("near", "new --on nobody $slow", "nobody: ")?)
+    out.push(s.sh("near", "threads")?)
+
+    s.start("far")
+    let id = s.sh("near", "new --on far $slow")?
+    let number: Option<i64> = try std.num.parse_i64(id)
+    if number is .None { out.push(id); return out }
+    let arrivals = s.arrivals()
+    let _ = s.sh("near", "send $id 'run echo hi'")?
+    out.push(s.until("near", "show $id", "(completed)")?)
+    let _ = s.sh("far", "new --dir ${s.dir} theirs")?
+    out.push(s.until("near", "threads", "@far\ttheirs")?)
+    out.push(if s.arrivals() == arrivals { "one connection" } else { "$arrivals connections, then ${s.arrivals()}" })
+
+    out.push(if s.stop("far") { "far stops" } else { "far lingers" })
+    s.start("far")
+    out.push(s.until("near", "send $id hang", "")?)
+    out.push(s.until("far", "threads", "\trunning\t")?)
+    s.hang_up()
+    out.push(s.until("near", "stop $id", "as soon as it can")?)
+    out.push(s.until("near", "threads", "offline")?)
+    out.push(s.until("far", "threads", "\trunning\t")?)
+    out.push(s.connect())
+    out.push(s.until("far", "threads", "\tcancelled\t")?)
+    out.push(s.until("near", "threads", "\tcancelled\t")?)
+    out
+}
+
+/// Tells the story with the programs in `built`, and leaves nothing running. Returns what went otherwise than it should.
+priv fn troubles(built: str) -> Vec<str>
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { std.sys.IoError }
+{
+    // A socket's path may only be 107 bytes long, and `ssh` adds to it.
+    let place = std.r#test.TempDir.new_in("/tmp", "viz-ssh")?
+    defer std.r#test.TempDir.close_quiet(move place)
+    let site = Site { dir: std.r#test.TempDir.path(place).clone(), port: 20_000 + std.sys.Process.pid().to_u64() % 20_000 }
+    let furnished = site.run(FURNISH, ["${site.port}", built.clone()])
+    if furnished != "" { return [furnished] }
+    let seen: Vec<str> = site.story() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
+    site.hang_up()
+    let want = [
+        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "far stops", "", "\trunning\t",
+        "as soon as it can", "offline", "\trunning\t", "", "\tcancelled\t", "\tcancelled\t",
+    ]
+    let out = ["step $i: ${seen[i]}" for i in 0..seen.len() if i >= want.len() || seen[i] != want[i]]
+    if seen.len() < want.len() { out.push("it ended after step ${seen.len()}") }
+    if !site.stop("far") { out.push("far lingers") }
+    // It can be told to stop while it tries to reach the other.
+    if !site.stop("near") { out.push("near lingers") }
+    out
+}
+
+test "a connection to another machine is shared, and what it missed is made up for when it is back" {
+    provide { std.sys.Host, http.TlsNone } {
+        // There is no way to skip a test. `tools/gate` runs this one by itself, with the programs it built.
+        let found: Vec<str> = if std.sys.Env.var("VIZ_BUILT") is .Some(built) { troubles(built)? } else { [] }
+        // An `assert` doesn't tell what it saw.
+        for trouble in found { std.sys.Stdio.eprintln(trouble) }
+        assert found.is_empty()
+    }
+}

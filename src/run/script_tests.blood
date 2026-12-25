@@ -50,6 +50,8 @@ test "whenever a turn is cancelled, it stops, and only a deaf agent is waited ou
     assert patient.end is .Cancelled && patient.took_ns < wait + PATIENCE_NS
     let deaf = converse_with("hang", seed, .Some(wait))?
     assert deaf.end is .Cancelled && deaf.took_ns <= wait + PATIENCE_NS + 100_000_000
+    let early = converse_with("good morning", seed, .Some(0))?
+    assert early.end is .Cancelled && early.took_ns == 0 && early.said == ""
 }
 
 fn pick(key: str, value: str) -> viz.settings.Pick { viz.settings.Pick { key: key.clone(), value: value.clone() } }
@@ -66,11 +68,6 @@ test "an agent works as it was set, however late it answers" (seed: u64) {
 test "an agent without the model asked for is never prompted" (seed: u64) {
     let went = converse_with("good morning", seed, .None, [pick("model", "huge")])?
     assert went.end is .Failed && went.said == ""
-}
-
-test "a turn cancelled before its agent is ready ends at once" {
-    let went = converse_with("good morning", 1, .Some(0))?
-    assert went.end is .Cancelled && went.took_ns == 0 && went.said == ""
 }
 
 test "a tool that may have written files says so once it is done, and one that read them doesn't" (seed: u64) {

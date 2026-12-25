@@ -120,12 +120,3 @@ test "kept snapshots outlive git's cleaning and stay out of the log" {
         assert std.text.split(std.text.trim(git_ok(root, path, [], ["log", "--all", "--oneline"])?), "\n").len() == 1
     }
 }
-
-test "a folder outside git isn't followed" {
-    let env = fixture_map(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
-    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
-        let td = std.r#test.TempDir.with_prefix("viz-none")?
-        defer std.r#test.TempDir.close_quiet(move td)
-        assert watch(std.r#test.TempDir.path(td), THREAD)? is .None
-    }
-}

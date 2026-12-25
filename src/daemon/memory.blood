@@ -28,6 +28,8 @@ priv struct Member {
 }
 
 priv struct World {
+    /// How many steps in a row nothing happened, nor was about to.
+    still: u64 = 0
     workspace: viz.workspace.Workspace
     /// Other machines.
     neighbours: Vec<viz.types.MachineName>
@@ -94,6 +96,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
 priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { Links, sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
+    w.still = 0
     let step = w.workspace.begin(request, viz.types.StartKey.new("k${w.rng.below(std.u64.MAX)}"), now())?
     let reply = loop {
         step = match step {
@@ -217,13 +220,24 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
     let chatting = w.chat()?
     let elsewhere = w.hear_neighbours()?
     let updates = w.workspace.take_updates()
-    if updates.is_empty() && !chatting && !elsewhere && w.playing.is_empty() {
+    w.still = if updates.is_empty() && !chatting && !elsewhere && w.is_silent() { w.still + 1 } else { 0 }
+    if w.still > 0 && w.is_stuck() {
         let .Some(at) = due else { return .None }
         if at.ms > until.ms { return .None }
         // Nobody has anything to do before the next timer.
         std.sys.Clock.sleep(std.time.millis(std.num.max(0i64, at.ms - now().ms)))
     }
     .Some(updates)
+}
+
+/// Whether nothing is on its way to or from any agent, and none has to stop within some time.
+priv fn World.is_silent(w: World) -> bool {
+    !w.playing.any({ p => !p.with.link.is_silent() || p.with.session.is_stopping() || p.calling is .Some })
+}
+
+/// Whether no turn will move until someone does something. A lane waits a while before it cuts its turn off for a follow-up.
+priv fn World.is_stuck(w: World) -> bool {
+    w.playing.is_empty() || w.still * STEP_NS > viz.workspace.SETTLE_MS.to_u64() * 1_000_000 + STEP_NS
 }
 
 /// Moves one turn along. True once it is over.

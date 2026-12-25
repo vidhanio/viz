@@ -50,11 +50,22 @@ test "questions leave no entry" {
     assert touched.is_empty()
 }
 
-test "an entry survives being stored as JSON" {
-    let entry = Entry.Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }
-    let encoded = std.json.encode(entry)
-    assert encoded.contains("\"id\":\"1\"") && encoded.contains("\"status\":\"completed\"")
-    assert std.json.decode<Entry>(encoded)? == entry
+/// Rows as databases hold them. Whatever changes here makes old conversations unreadable, unless a migration rewrites them.
+priv const STORED: str = r#"{"kind":"usage","context":{"used":5,"size":10,"cost":null}}
+{"kind":"compacted","id":"c","state":{"is":"failed","error":"no"}}
+{"kind":"took","tokens":{"totalTokens":9,"outputTokens":4,"cachedReadTokens":3}}
+{"kind":"text","text":"say \"hi\""}
+{"kind":"thought","text":"b"}
+{"kind":"tool","id":"1","act":{"kind":"search","words":"w","place":"src"},"status":"completed","changes":[{"files":[{"path":"a.txt","added":1,"removed":0,"binary":false}],"patch":"p"}]}
+{"kind":"tool","id":"2","act":{"kind":"edit","paths":["a"]},"status":"in_progress"}
+{"kind":"changed","change":{"files":[],"patch":""}}
+{"kind":"plan","steps":[{"content":"x","status":"in_progress"}]}
+{"kind":"discord","call":5,"action":{"act":"send","channel":"7","text":"hi"},"outcome":{"ok":true,"text":"sent","link":null}}
+{"kind":"said","text":"s"}
+{"kind":"told","bot":"ben","text":"t"}"#
+
+test "every kind of entry can still be read from an old database, and is written the same way" {
+    for row in std.text.lines(STORED) { assert std.json.encode(std.json.decode<Entry>(row)?) == row }
 }
 
 test "a tool's title fits on a line, without the climb out of its directory" {

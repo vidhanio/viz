@@ -33,13 +33,19 @@ lint() {
 # Blood takes these names for manifests and silently skips them as source, errors and all.
 skipped() { ! find src -name workspace.blood -o -name package.blood | grep .; }
 
+# The one test that wants the built programs and an `sshd`. In `test` it does nothing.
+over_ssh() {
+  command -v sshd >/dev/null || { echo "skip  no sshd"; return; }
+  VIZ_BUILT=$BUILT blood test --timeout 90 src/daemon/ssh_tests.blood
+}
+
 step names skipped || exit 1
 step check blood check || exit 1
 export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1
 background lint lint
 background test blood test
-background remote tools/e2e-remote
+background ssh over_ssh
 background tui tools/tui --check
 background format treefmt --ci
 together

@@ -89,7 +89,7 @@ test "session ignores another thread's updates and late snapshots, reopens after
         assert s.update(.In { thread: a.id, event: .Entry { turn: id, place: 0, entry: entry.clone() } }) == .Conversation
     }
     assert s.turns[0].entries == [entry]
-    // A snapshot can be ahead of what is still on its way.
+    // A snapshot can be ahead of what is still on its way, so words can come twice.
     for (from, more, whole) in [(6u64, " is", "answer is"), (6, " is", "answer is"), (0, "answer", "answer is"), (7, "is 4", "answer is 4")] {
         assert s.update(.In { thread: a.id, event: .Grew { turn: id, place: 0, from, more: more.clone() } }) == .Conversation
         assert s.turns[0].entries == [viz.transcript.Entry.Text { text: whole.clone() }]

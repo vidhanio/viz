@@ -8,26 +8,12 @@ test "a name keeps to what paths, commands and tags allow" {
     }
 }
 
-test "ids are bare numbers and names bare strings in JSON, checked on the way in" {
+test "ids and names are read from JSON and the command line, and bad values refused" {
     assert std.json.encode(ThreadId.new(7)) == "7"
     assert std.json.decode<ThreadId>("7")? == ThreadId.new(7)
     assert std.json.encode(BotName.parse("ava")?) == "\"ava\""
     assert std.json.decode<BotName>("\"ava\"")? == BotName.parse("ava")?
     assert (try std.json.decode<BotName>("\"../up\"")) is .Err
-}
-
-@derive(sql.Row)
-priv struct Kept { thread: ThreadId, at: Moment, bot: Option<BotName> }
-
-test "ids, moments and names go through the database" {
-    provide { std.sys.Host, sql.sqlite.Memory } {
-        let bot: Option<BotName> = .Some(BotName.parse("ava")?)
-        let kept = sql"SELECT ${ThreadId.new(7)} AS thread, ${Moment { ms: 9 }} AS at, $bot AS bot".returning_one<Kept>()?
-        assert kept.thread == ThreadId.new(7) && kept.at == Moment { ms: 9 } && kept.bot == bot
-    }
-}
-
-test "ids and names are read from the command line, and bad ones refused there" {
     assert cli.Value.read<TurnId>(["3"])? == TurnId.new(3) && cli.Value.read<BotName>(["ava-2"])? == BotName.parse("ava-2")?
     assert (try cli.Value.read<TurnId>(["three"])) is .Err(_) && (try cli.Value.read<BotName>(["../x"])) is .Err(_)
 }

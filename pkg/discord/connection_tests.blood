@@ -37,40 +37,6 @@ test "reconnect schedule doubles from one second to sixty with jitter" {
 
 // --- raw local test server helpers ---
 
-priv fn accept_until(listener: std.os.Fd, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    loop {
-        let accepted: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => Option.None,
-            err => fail err,
-        }
-        match move accepted {
-            .Some(fd) => return move fd,
-            .None => (),
-        }
-        if std.sys.Clock.now() >= deadline_ns { fail std.sys.io(std.sys.IoKind.TimedOut, "accept") }
-        std.sys.Clock.sleep(std.time.nanos(1_000_000u64))
-    }
-}
-
-priv fn accept_before(listener: std.os.Fd, deadline_ns: u64) -> Option<std.os.Fd>
-    needs { std.sys.Net, std.sys.Clock } {
-    loop {
-        let accepted: Option<std.os.Fd> = try {
-            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        match move accepted {
-            .Some(fd) => return .Some(move fd),
-            .None => (),
-        }
-        if std.sys.Clock.now() >= deadline_ns { return .None }
-        std.sys.Clock.sleep(std.time.nanos(1_000_000u64))
-    }
-}
-
 priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
     let data: Vec<u8> = std.bytes.of_str(text)
     std.sys.Net.send(fd, data.view_of())?
@@ -167,11 +133,10 @@ priv fn ws_receive(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.I
     }
 }
 
-priv fn fake_gateway(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
+priv fn fake_gateway(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let log: Vec<str> = []
     {
-        let first: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        let first: std.os.Fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move first)
         std.sys.Net.set_nonblocking(first, false)?
         ws_handshake(first)?
@@ -182,7 +147,7 @@ priv fn fake_gateway(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys
         ws_send(first, r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"1","channel_id":"123","author":{"id":"42","bot":false},"content":"first"}}"#)?
     }
     {
-        let second: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        let second: std.os.Fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move second)
         std.sys.Net.set_nonblocking(second, false)?
         ws_handshake(second)?
@@ -195,7 +160,10 @@ priv fn fake_gateway(listener: std.os.Fd, port: u16) -> Vec<str> needs { std.sys
 }
 
 test "connection identifies, receives messages, and resumes after a dropped socket" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -239,11 +207,10 @@ test "connection identifies, receives messages, and resumes after a dropped sock
     }
 }
 
-priv fn fake_rest_429(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
+priv fn fake_rest_429(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let log: Vec<str> = []
     {
-        let first: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        let first: std.os.Fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move first)
         std.sys.Net.set_nonblocking(first, false)?
         let req1: str = read_request(first)?
@@ -253,7 +220,7 @@ priv fn fake_rest_429(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.
         respond(first, 429, r#"{"retry_after":0.02,"global":false}"#, "Retry-After: 0.02\r\n")?
     }
     {
-        let second: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+        let second: std.os.Fd = std.sys.Net.accept(listener)?
         defer std.sys.Net.close_quiet(move second)
         std.sys.Net.set_nonblocking(second, false)?
         let req2: str = read_request(second)?
@@ -264,7 +231,10 @@ priv fn fake_rest_429(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.
 }
 
 test "the client sends the bot header and waits for retry_after on 429" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -289,7 +259,8 @@ test "the client sends the bot header and waits for retry_after on 429" {
             }
         }
         assert outcome == .Ok(MessageId.from_str("77")?)
-        assert elapsed >= 10_000_000u64
+        // It never waits less than this, however short Discord says.
+        assert elapsed >= 250_000_000u64
         assert log.len() == 4u64
         assert log[0] == "POST /api/v10/channels/123/messages HTTP/1.1"
         assert log[1] == "Bot ${TEST_TOKEN}"
@@ -298,13 +269,11 @@ test "the client sends the bot header and waits for retry_after on 429" {
     }
 }
 
-priv fn fake_rest_500(listener: std.os.Fd, successes_on: Option<u64>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
+priv fn fake_rest_500(listener: std.os.Fd, successes_on: Option<u64>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let log: Vec<str> = []
-    let attempts: u64 = if successes_on is .Some { 3u64 } else { 3u64 }
-    for i in 0..attempts {
+    for i in 0..3 {
         {
-            let fd: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+            let fd: std.os.Fd = std.sys.Net.accept(listener)?
             defer std.sys.Net.close_quiet(move fd)
             std.sys.Net.set_nonblocking(fd, false)?
             let req: str = read_request(fd)?
@@ -320,7 +289,10 @@ priv fn fake_rest_500(listener: std.os.Fd, successes_on: Option<u64>) -> Vec<str
 }
 
 test "the client retries a 5xx up to three attempts and succeeds when it recovers" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -343,7 +315,10 @@ test "the client retries a 5xx up to three attempts and succeeds when it recover
 }
 
 test "the client drops after three 5xx failures" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -365,25 +340,22 @@ test "the client drops after three 5xx failures" {
     }
 }
 
-priv fn fake_rest_400(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
+priv fn fake_rest_400(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
     let log: Vec<str> = []
-    let deadline: u64 = std.sys.Clock.now() + 250_000_000u64
-    loop {
-        let .Some(fd) = accept_before(listener, deadline) else { break }
-        {
-            defer std.sys.Net.close_quiet(move fd)
-            std.sys.Net.set_nonblocking(fd, false)?
-            let req: str = read_request(fd)?
-            log.push(request_line(req))
-            respond(fd, 400, r#"{"code":50035,"message":"bad"}"#, "")?
-        }
-    }
+    let fd: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    let req: str = read_request(fd)?
+    log.push(request_line(req))
+    respond(fd, 400, r#"{"code":50035,"message":"bad"}"#, "")?
     log
 }
 
 test "the client reports and drops other 4xx without retrying" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
@@ -406,12 +378,11 @@ test "the client reports and drops other 4xx without retrying" {
     }
 }
 
-priv fn fake_rest_drop(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(listener, true)?
+priv fn fake_rest_drop(listener: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
     let accepted: u64 = 0u64
     for _ in 0..3 {
         {
-            let fd: std.os.Fd = accept_until(listener, std.sys.Clock.now() + 5_000_000_000u64)?
+            let fd: std.os.Fd = std.sys.Net.accept(listener)?
             defer std.sys.Net.close_quiet(move fd)
             accepted += 1u64
         }
@@ -420,7 +391,10 @@ priv fn fake_rest_drop(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.
 }
 
 test "the client retries a network error three times in all" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null,
+    } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?

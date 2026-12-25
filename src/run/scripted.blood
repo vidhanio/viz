@@ -29,6 +29,9 @@ pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
     a.arriving.consume(size)
 }
 
+/// Whether nothing more comes from the agent until it is told something.
+pub fn Scripted.is_silent(a: Scripted) -> bool { a.arriving.len() == 0 && a.wanted is .None && !a.gone }
+
 /// The command the agent wants run, once. `ran` answers it.
 pub fn Scripted.take_command(mut a: Scripted) -> Option<str> { a.wanted.take() }
 

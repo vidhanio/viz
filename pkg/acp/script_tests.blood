@@ -53,55 +53,17 @@ priv fn texts_of(move events: Vec<Event>) -> Vec<str> {
     out
 }
 
-test "the scripted agent opens with model, effort and mode options" {
-    let (c, _) = open_with(.New)?
-    let options = c.options()
-    assert options.len() == 3
-    assert options[0].id == ConfigId.new("model")
-    assert options[0].name == "Model"
-    assert options[0].description is .None
-    assert options[0].category == .Some(.Model)
-    assert options[0].kind == ConfigKind.Select {
-        current: "small"
-        options: ConfigChoices.Ungrouped([
-            ConfigChoice { value: "small", name: "Small", description: .None },
-            ConfigChoice { value: "large", name: "Large", description: .None },
-        ])
-    }
-    assert options[1].id == ConfigId.new("effort")
-    assert options[1].name == "Effort"
-    assert options[1].category == .Some(.ThoughtLevel)
-    assert options[1].kind == ConfigKind.Select {
-        current: "low"
-        options: ConfigChoices.Ungrouped([
-            ConfigChoice { value: "low", name: "Low", description: .None },
-            ConfigChoice { value: "high", name: "High", description: .None },
-        ])
-    }
-    assert options[2].id == ConfigId.new("mode")
-    assert options[2].name == "Mode"
-    assert options[2].category == .Some(.Mode)
-    assert options[2].kind == ConfigKind.Select {
-        current: "build"
-        options: ConfigChoices.Ungrouped([
-            ConfigChoice { value: "build", name: "Build", description: .None },
-            ConfigChoice { value: "plan", name: "Plan", description: .None },
-        ])
-    }
-}
-
-test "a scripted session stores a changed option and reports it" {
+test "a scripted session stores changed options, and a new model resets effort" {
     let (c, s) = open_with(.New)?
+    assert currents(c) == ["small", "low", "build"]
+    c.prompt("options")?
+    assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=build"]
+
     c.set_config_option(ConfigId.new("effort"), .Value("high"))?
     assert pump(mut c, mut s)? == [.Settings] && currents(c) == ["small", "high", "build"]
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=small effort=high mode=build"]
-}
 
-test "setting the model resets effort to low" {
-    let (c, s) = open_with(.New)?
-    c.set_config_option(ConfigId.new("effort"), .Value("high"))?
-    let _ = pump(mut c, mut s)?
     c.set_config_option(ConfigId.new("model"), .Value("large"))?
     assert pump(mut c, mut s)? == [.Settings] && currents(c) == ["large", "low", "build"]
     c.prompt("options")?

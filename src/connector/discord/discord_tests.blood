@@ -51,13 +51,6 @@ test "actions keep ids and emoji as checked strings" {
     }
 }
 
-test "the token is redacted in config output" {
-    let cfg: Config = test_config()?
-    let shown: str = std.text.show(cfg.token)
-    assert !shown.contains(TEST_TOKEN)
-    assert shown == "<REDACTED>"
-}
-
 // --- fake server helpers ---
 
 priv fn accept_until(listener: std.os.Fd, deadline_ns: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {

@@ -11,12 +11,11 @@ priv fn working() -> Screen {
 
 test "screen stops an agent only on a second esc in a row" {
     let s = working()
-    let stop: Effect = .Ask(.To { thread: viz.types.ThreadId.new(3), ask: .Stop })
     assert press(mut s, terminal.KEY_ESCAPE) is .Draw
     let _ = press(mut s, 'a')
     assert press(mut s, terminal.KEY_ESCAPE) is .Draw
     let second = press(mut s, terminal.KEY_ESCAPE)
-    assert second is .Ask(.To { ask: .Stop, .. }) && stop is .Ask(_)
+    assert second is .Ask(.To { ask: .Stop, .. })
 }
 
 test "screen ctrl+c empties the prompt before it quits" {

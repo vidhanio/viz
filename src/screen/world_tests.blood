@@ -200,19 +200,20 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
     // Eight seeds share one order of events and split its failures: between them they strike each call once.
     let order = seed / 8
     let n = seed % 8
-    loop {
-        let env = std.sys.EnvMap.from([])?
-        let struck = provide {
-            std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-            viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
-        } {
-            std.sys.Fs.make_dir_all("/repo/.git")?
-            std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
-            let config = viz.config.load("/config.toml", "/")?
-            provide { viz.daemon.Links.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+            } {
+                let config = one_repo()?
+                provide { viz.daemon.Links.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+            }
+            if !struck { break }
+            n += 8
         }
-        if !struck { break }
-        n += 8
     }
     assert n > 20
 }

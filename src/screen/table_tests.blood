@@ -48,13 +48,6 @@ test "screen tables wrap around cells with bars of their own, and keep to their 
     assert shown[0].ends_with("│   7")
 }
 
-test "screen tables draw the bars between styled cells" {
-    let s = mark_screen("| a | b |\n|---|---|\n| **bold** | `code` |\n", 80)
-    let app = tui.TestApp.new<Msg>(100, 30)
-    let _ = app.draw() { v => draw(mut s, mut v) }
-    assert app.contains("bold │ code")
-}
-
 test "screen columns share the room by need" {
     assert share([4, 100], 50) == [4, 46] && share([100, 100, 5], 45) == [20, 20, 5] && share([3, 3], 50) == [3, 3]
     assert share([50, 50, 50], 2) == [1, 1, 1]

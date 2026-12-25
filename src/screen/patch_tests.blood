@@ -13,13 +13,10 @@ priv fn lines_of(entry: viz.transcript.Entry, details: bool) -> Vec<str> {
     [line.text.clone() for line in t.lines]
 }
 
-test "screen a tool's edits show under it, with line numbers and nothing the terminal would obey" {
+test "screen shows a tool's edits with line numbers, cut short until details are asked for" {
     assert lines_of(by_jq(PATCH), false) == [
         "✓  jq", "   a.txt  +1 −2", "     9   keep", "    10 - old", "    10 + new    one", "       ⋮", "    90 - gone", "   logo.png",
     ]
-}
-
-test "screen a long change is cut short until details are asked for" {
     let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,50 @@\n"
     for i in 0..50 { patch.push("+line $i\n") }
     let short = lines_of(by_jq(patch), false)

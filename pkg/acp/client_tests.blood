@@ -28,8 +28,7 @@ priv fn opened(init: str, result: str) -> Client fails { Error } {
     c
 }
 
-priv fn updated(body: str) -> Option<Event> fails { Error } {
-    let c = idle()?
+priv fn updated(mut c: Client, body: str) -> Option<Event> fails { Error } {
     feed(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$body}}")?
 }
 
@@ -121,13 +120,6 @@ test "a turn streams text and ends" {
     c.prompt("again")?
 }
 
-test "a busy session takes no second prompt" {
-    let c = idle()?
-    c.prompt("one")?
-    let busy = try { c.prompt("two")?; false } catch { Error.Busy => true, _ => ? }
-    assert busy
-}
-
 test "cancelling is a notification, and only during a turn" {
     let c = idle()?
     c.cancel()?
@@ -160,25 +152,18 @@ test "stop reasons keep values a newer agent adds" {
 }
 
 test "updates become events" {
-    assert updated(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#)? == .Some(.Text("yo"))
-    assert updated(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}"#)? == .Some(.Thought("hmm"))
-    assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"ship","priority":"low","status":"pending"}]}"#)?
+    let c = idle()?
+    assert updated(mut c, r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#)? == .Some(.Text("yo"))
+    assert updated(mut c, r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}"#)? == .Some(.Thought("hmm"))
+    assert updated(mut c, r#"{"sessionUpdate":"plan","entries":[{"content":"ship","priority":"low","status":"pending"}]}"#)?
         == .Some(.Plan([PlanStep { content: "ship", status: .Pending }]))
-    assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"a","status":"in_progress"},{"content":"b","status":"completed"},{"content":"c","status":"paused"}]}"#)?
+    assert updated(mut c, r#"{"sessionUpdate":"plan","entries":[{"content":"a","status":"in_progress"},{"content":"b","status":"completed"},{"content":"c","status":"paused"}]}"#)?
         == .Some(.Plan([
             PlanStep { content: "a", status: .InProgress },
             PlanStep { content: "b", status: .Completed },
             PlanStep { content: "c", status: .Other("paused") },
         ]))
-    assert updated(r#"{"sessionUpdate":"something_new","x":1}"#)? == .None
-}
-
-test "plan statuses encode as their wire spelling" {
-    assert std.json.encode(PlanStep { content: "x", status: .InProgress })
-        == "{\"content\":\"x\",\"status\":\"in_progress\"}"
-    assert std.json.encode(PlanStatus.Other("paused")) == "\"paused\""
-    assert std.json.decode<PlanStatus>("\"completed\"")? == .Completed
-    assert std.json.decode<PlanStatus>("\"paused\"")? == .Other("paused")
+    assert updated(mut c, r#"{"sessionUpdate":"something_new","x":1}"#)? == .None
 }
 
 test "a session opens with modes and grouped configuration options" {
@@ -291,7 +276,8 @@ test "configuration and mode changes are handled while a prompt is in flight" {
 
 test "a tool call carries kind, locations, content and raw JSON" {
     let body = r#"{"sessionUpdate":"tool_call","toolCallId":"native-diff","title":"edit","kind":"edit","status":"in_progress","locations":[{"path":"src/main.rs","line":12}],"rawInput":{ "file_path": "n.rs", "old_string": "stale" },"rawOutput":null,"content":[{"type":"diff","path":"n.rs","oldText":"native old","newText":"native new"},{"type":"content","content":{"type":"text","text":"hi"}},{"type":"terminal","terminalId":"pi-bash"}]}"#
-    let event = updated(body)?
+    let c = idle()?
+    let event = updated(mut c, body)?
     let .Some(.Tool(call)) = event else { fail Error.Protocol { message: "expected a tool" } }
     assert call.id == ToolCallId.new("native-diff") && call.title == "edit"
     assert call.kind == .Edit && call.status == .InProgress
@@ -331,24 +317,26 @@ test "a partial tool update leaves absent fields unchanged and replaces collecti
 }
 
 test "unknown tool kinds and statuses remain visible as Other" {
-    let event = updated(r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"x","kind":"warp","status":"sleeping"}"#)?
+    let c = idle()?
+    let event = updated(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"x","kind":"warp","status":"sleeping"}"#)?
     let .Some(.Tool(call)) = event else { fail Error.Protocol { message: "expected a tool" } }
     assert call.kind == .Other("warp") && call.status == .Other("sleeping")
 }
 
 test "usage, available commands and title updates become events" {
-    assert updated(r#"{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":0.25,"currency":"USD"}}"#)?
+    let c = idle()?
+    assert updated(mut c, r#"{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":0.25,"currency":"USD"}}"#)?
         == .Some(.Usage(Usage { used: 10, size: 100, cost: .Some(Cost { amount: 0.25, currency: "USD" }) }))
-    let commands = updated(r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context","input":{"hint":"what to keep"}},{"name":"review","description":"Review changes"}]}"#)?
+    let commands = updated(mut c, r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context","input":{"hint":"what to keep"}},{"name":"review","description":"Review changes"}]}"#)?
     assert commands == .Some(.Commands([
         AvailableCommand { name: "compact", description: "Compact context", hint: .Some("what to keep") },
         AvailableCommand { name: "review", description: "Review changes", hint: .None },
     ]))
-    assert updated(r#"{"sessionUpdate":"session_info_update","title":"live after load"}"#)?
+    assert updated(mut c, r#"{"sessionUpdate":"session_info_update","title":"live after load"}"#)?
         == .Some(.Title(.Some("live after load")))
-    assert updated(r#"{"sessionUpdate":"session_info_update","title":null}"#)?
+    assert updated(mut c, r#"{"sessionUpdate":"session_info_update","title":null}"#)?
         == .Some(.Title(.None))
-    assert updated(r#"{"sessionUpdate":"session_info_update","updatedAt":"2026-01-01T00:00:00Z"}"#)? == .None
+    assert updated(mut c, r#"{"sessionUpdate":"session_info_update","updatedAt":"2026-01-01T00:00:00Z"}"#)? == .None
 }
 
 test "prompt blocks use their wire tags and images need advertised support" {

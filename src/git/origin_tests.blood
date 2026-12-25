@@ -1,12 +1,9 @@
 namespace viz.git
 
-test "one repository has one origin, however its address is written" {
+test "origin is host/path however its url is written, and none for a path on this machine" {
     for url in ["git@github.com:ava/viz.git", "https://github.com/ava/viz", "https://ben@GitHub.com/ava/viz.git/", "ssh://git@github.com:22/ava/viz.git\n"] {
         let .Some(origin) = Origin.parse(url) else { assert false; return }
         assert origin.name() == "github.com/ava/viz"
     }
-}
-
-test "a path on this machine is no origin" {
     for url in ["/srv/viz.git", "../viz", "file:///srv/viz", "", "https://github.com/", "./a:b"] { assert Origin.parse(url) is .None }
 }

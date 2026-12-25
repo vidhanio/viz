@@ -98,6 +98,9 @@ pub fn Session.take_steps(mut s: Session) -> Vec<Step> { std.mem.take(mut s.step
 /// Ready for a turn, and set as the owner wanted.
 pub fn Session.is_idle(s: Session) -> bool { s.stage is .Idle }
 
+/// Told to stop, and still at it.
+pub fn Session.is_stopping(s: Session) -> bool { s.stage is .Stopping { .. } }
+
 /// Not in a turn.
 pub fn Session.is_free(s: Session) -> bool { s.stage is .Opening | .Idle }
 

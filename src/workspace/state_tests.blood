@@ -70,6 +70,8 @@ priv fn tool(id: str, move status: acp.ToolStatus) -> viz.bridge.News {
     .Tool { id: acp.ToolCallId.new(id), act: .Run { command: id.clone() }, status }
 }
 
+priv fn choice(id: str, kind: acp.ChoiceKind) -> acp.Choice { acp.Choice { id: acp.ChoiceId.new(id), name: id.clone(), kind } }
+
 test "what is said meanwhile waits as one prompt until a tool batch settles" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
@@ -137,7 +139,7 @@ test "what waits can be taken back, and comes back when the turn is stopped" {
     }
 }
 
-test "opening a running thread shows words that aren't stored yet" {
+test "streamed words show while a turn runs and are all kept when it ends" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
@@ -150,19 +152,15 @@ test "opening a running thread shows words that aren't stored yet" {
             _ => []
         }
         assert shown == [.Text { text: "hello" }]
-    }
-}
+        w.ended(turn, .Completed, at(3))?
 
-test "everything said is stored once the turn ends, however it ended" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
-        let (w, thread) = begin()?
-        let turn = send(mut w, thread, "go", false)?
-        w.heard(turn, .Text("a"))?
-        w.heard(turn, tool("1", .Pending))?
-        w.heard(turn, .Text("b"))?
-        w.heard(turn, tool("1", .Completed))?
-        w.ended(turn, .Failed { error: "harness exited" }, at(3))?
-        assert viz.store.entries(turn)? == [
+        let next = send(mut w, thread, "go", false)?
+        w.heard(next, .Text("a"))?
+        w.heard(next, tool("1", .Pending))?
+        w.heard(next, .Text("b"))?
+        w.heard(next, tool("1", .Completed))?
+        w.ended(next, .Failed { error: "harness exited" }, at(3))?
+        assert viz.store.entries(next)? == [
             .Text { text: "a" }, .Tool { id: acp.ToolCallId.new("1"), act: .Run { command: "1" }, status: .Completed },
             .Text { text: "b" },
         ]
@@ -184,7 +182,7 @@ test "clients hear a streamed entry once per round, and then only what it added"
     }
 }
 
-test "an answer reaches the harness once" {
+test "a permission is answered once, by viz or by its owner" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
@@ -195,6 +193,13 @@ test "an answer reaches the harness once" {
         assert w.take_commands(turn) == [.Choose { id: .Int(7), choice: .Some(acp.ChoiceId.new("tea")) }]
         assert w.take_commands(turn).is_empty()
         assert w.handle(answer, at(3))? is .Refused { .. }
+        let _ = w.take_updates()
+        w.heard(turn, .Permission { id: .Int(1), title: "ls?", choices: [choice("always", .AllowAlways), choice("no", .RejectOnce), choice("once", .AllowOnce)] })?
+        assert w.take_commands(turn) == [.Choose { id: .Int(1), choice: .Some(acp.ChoiceId.new("once")) }]
+        assert w.take_updates().is_empty()
+        w.heard(turn, .Permission { id: .Int(2), title: "Tea or coffee?", choices: [choice("tea", .AllowOnce), choice("coffee", .AllowOnce)] })?
+        assert w.take_commands(turn).is_empty()
+        assert w.take_updates().any { u => u is .In { event: .Questions { questions }, .. } && questions.len() == 1 }
     }
 }
 
@@ -290,21 +295,5 @@ test "usage updates replace one another and survive the end of a turn" {
         w.heard(turn, .Context(usage.clone()))?
         w.ended(turn, .Completed, at(3))?
         assert viz.store.entries(turn)? == [.Usage { context: usage }]
-    }
-}
-
-priv fn choice(id: str, kind: acp.ChoiceKind) -> acp.Choice { acp.Choice { id: acp.ChoiceId.new(id), name: id.clone(), kind } }
-
-test "a permission is granted at once, and a real choice is left to the owner" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
-        let (w, thread) = begin()?
-        let turn = send(mut w, thread, "go", false)?
-        let _ = w.take_updates()
-        w.heard(turn, .Permission { id: .Int(1), title: "ls?", choices: [choice("always", .AllowAlways), choice("no", .RejectOnce), choice("once", .AllowOnce)] })?
-        assert w.take_commands(turn) == [.Choose { id: .Int(1), choice: .Some(acp.ChoiceId.new("once")) }]
-        assert w.take_updates().is_empty()
-        w.heard(turn, .Permission { id: .Int(2), title: "Tea or coffee?", choices: [choice("tea", .AllowOnce), choice("coffee", .AllowOnce)] })?
-        assert w.take_commands(turn).is_empty()
-        assert w.take_updates().any { u => u is .In { event: .Questions { questions }, .. } && questions.len() == 1 }
     }
 }
