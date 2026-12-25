@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Open a private demo, print a frame, or check what only a real terminal shows: colours, the clipboard, an editor, resizing,
-# Herdr and a clean exit. What the screen does with keys is in src/screen/world_tests.blood.
-# tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]
+# Open a private demo, or print a frame of it. The tests are in src/daemon/terminal_tests.blood and src/screen.
+# tools/tui [--capture [WIDTH HEIGHT [KEY...]]]
 # THEME=FILE paints with that theme.toml.
 set -euo pipefail
 unset VIZ_THREAD VIZ_CONFIG
@@ -11,6 +10,7 @@ if [ -z "${IN_NIX_SHELL:-}" ]; then
   echo "Loading the viz dev shell…" >&2
   THEME=$theme exec direnv exec . "$PWD/tools/tui" "$@"
 fi
+if [ $# != 0 ] && [ "$1" != --capture ]; then echo "usage: tools/tui [--capture [WIDTH HEIGHT [KEY...]]]" >&2; exit 2; fi
 if [ $# = 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
   echo "Interactive preview needs a terminal. For a snapshot, run tools/tui --capture." >&2
   exit 1
@@ -29,10 +29,6 @@ if [ $# = 0 ]; then echo "Starting the private viz demo…" >&2; fi
 cd "$dir"
 printf '[harnesses.script]\nname = "Demo Agent"\ncommand = ["%s/harness"]\n' "$dir" >config.toml
 if [ -n "$theme" ]; then cp "$theme" theme.toml; fi
-if [ "${1:-}" = --check ]; then
-  # Every colour is base05 but the background, which no built-in palette has.
-  for i in {0..9} {A..F}; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >theme.toml
-fi
 ./viz serve >log 2>&1 & pid=$!
 ready=0
 for _ in {1..100}; do
@@ -51,22 +47,11 @@ timeout 8 ./viz wait "$other" >/dev/null || { echo "Demo agent did not finish" >
 ./viz send "$root" $'Check the client after a dropped connection.\npreview'
 timeout 8 ./viz wait "$root" >/dev/null || { echo "Demo agent did not finish" >&2; cat log >&2; exit 1; }
 if [ $# = 0 ]; then ./viz tui; exit; fi
-mode=$1; shift
-unset NO_COLOR
-# Stand in for Herdr, so that a run inside a real pane never reports to it.
-mkdir bin
-printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$dir" >bin/herdr
-chmod +x bin/herdr
-printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
-chmod +x bin/pen
-printf '#!/bin/sh\nprintf "from the clipboard"\n' >bin/wl-paste
-chmod +x bin/wl-paste
-export EDITOR=$dir/bin/pen
-unset VISUAL
-export PATH=$dir/bin:$PATH HERDR_ENV=1 HERDR_PANE_ID=w1:p1
+shift
+# A run inside a real pane of Herdr never reports to it.
+unset NO_COLOR HERDR_ENV
 mux new-session -d -x "${1:-140}" -y "${2:-34}" -s app "$BASH" -c 'export COLORTERM=truecolor; exec ./viz'
 frame() { mux capture-pane -pt app; }
-keys() { mux send-keys -t app -- "$@"; }
 expect() {
   local want=$1 got
   for _ in {1..100}; do
@@ -77,51 +62,5 @@ expect() {
   echo "missing $want" >&2; frame >&2 || true; cat log >&2; exit 1
 }
 expect "Reconnect stream"
-if [ "$mode" = --capture ]; then
-  if [ $# -gt 2 ]; then shift 2; keys "$@"; sleep .2; fi
-  mux capture-pane -pt app ${ANSI:+-e}
-  exit
-fi
-[ "$mode" = --check ] || { echo "usage: tools/tui [--check | --capture [WIDTH HEIGHT [KEY...]]]" >&2; exit 2; }
-if ! mux capture-pane -ept app | grep -Fq '48;2;19;26;23'; then echo "theme.toml was not painted"; exit 1; fi
-expect "All checks passed"
-# A drag over the conversation copies it. The terminal counts cells from 1.
-drag() { # TEXT
-  local row line col
-  row=$(frame | grep -nF -m1 -- "$1" | cut -d: -f1)
-  line=$(frame | sed -n "${row}p")
-  line=${line%%"$1"*}
-  col=$((${#line} + 1))
-  keys -l $'\e[<0;'"$col;${row}M"$'\e[<32;'"$((col + ${#1} - 1));${row}M"$'\e[<0;'"$((col + ${#1} - 1));${row}m"
-}
-drag "All checks passed"
-expect "Copied"
-keys C-v
-expect "from the clipboard"
-# The editor gets the terminal, and the prompt comes back changed.
-keys C-u 'draft' C-x e
-expect 'draft, edited'
-# A question, which Herdr hears of too.
-keys C-u 'ask' Enter
-expect 'Which colour?'
-keys 'teal' Enter
-expect '"color":"teal"'
-# What another client does shows up, and the frame follows the window.
-./viz send "$root" 'update from elsewhere'
-expect 'echo: update from elsewhere'
-mux resize-window -t app -x 54 -y 14
-for _ in {1..100}; do frame | grep -q 'Session' || break; sleep .05; done
-if frame | grep -q 'Session'; then echo "sidebars still visible"; exit 1; fi
-expect 'echo: update from elsewhere'
-keys C-q
-for _ in {1..60}; do
-  if ! mux has-session -t app 2>/dev/null; then
-    ./viz threads | grep -w "$other" >/dev/null
-    for told in 'state working' 'state blocked' 'state idle'; do grep -q "report-agent w1:p1 .*$told" herdr || { echo "Herdr never heard $told"; exit 1; }; done
-    tail -1 herdr | grep -q 'release-agent w1:p1' || { echo "Herdr still holds the pane"; exit 1; }
-    echo "ok    TUI"
-    exit
-  fi
-  sleep .05
-done
-echo "TUI did not exit"; exit 1
+if [ $# -gt 2 ]; then shift 2; mux send-keys -t app -- "$@"; sleep .2; fi
+mux capture-pane -pt app ${ANSI:+-e}

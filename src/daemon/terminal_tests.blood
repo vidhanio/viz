@@ -1,0 +1,130 @@
+/// What only a real terminal can show: colours, the clipboard, an editor, resizing, Herdr and a clean exit. The installed viz
+/// runs in a private `tmux`, which is asked what it sees. What the screen does with keys is in `src/screen/world_tests.blood`.
+namespace viz.daemon
+
+/// Programs that viz finds in its `PATH`. Every colour is base05 but the background, which no built-in palette has.
+priv const DRESS: str = r##"
+set -e
+mkdir -m 700 bin near run work
+cp "$1/viz" "$1/harness" bin
+printf 'default_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$PWD" >near/config.toml
+for i in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >near/theme.toml
+printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$PWD" >bin/herdr
+printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
+printf '#!/bin/sh\nprintf "from the clipboard"\n' >bin/wl-paste
+chmod +x bin/herdr bin/pen bin/wl-paste
+"##
+
+/// Opens viz in a terminal of its own, inside what it takes for a pane of Herdr's.
+priv const OPEN: str = r#"
+unset VIZ_THREAD VIZ_CONFIG NO_COLOR VISUAL TMUX
+export PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/near XDG_RUNTIME_DIR=$PWD/run EDITOR=$PWD/bin/pen HERDR_ENV=1 HERDR_PANE_ID=w1:p1
+tmux -S mux -f /dev/null new-session -d -x 140 -y 34 -s app 'COLORTERM=truecolor exec viz'
+"#
+
+/// Has `tmux` do something, and returns what it printed.
+priv fn Site.mux(s: Site, args: Vec<str>) -> str needs { std.sys.Process } { s.run(r#"exec tmux -S mux -f /dev/null "$@""#, args) }
+
+/// What the terminal shows.
+priv fn Site.frame(s: Site) -> str needs { std.sys.Process } { s.mux(["capture-pane", "-pt", "app"]) }
+
+/// Presses `keys`, as `tmux` calls them.
+priv fn Site.press(s: Site, keys: Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["send-keys", "-t", "app", "--"]
+    for key in keys { args.push(key.clone()) }
+    let _ = s.mux(args)
+}
+
+/// Waits until the terminal shows `want`, or no longer does if it isn't `there`. Returns what it shows if that never happens.
+priv fn Site.sees(s: Site, want: str, there: bool = true) -> str needs { std.sys.Clock, std.sys.Process } {
+    let frame = ""
+    for _ in 0..200 {
+        frame = s.frame()
+        if frame.contains(want) == there { return "" }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    "${if there { "never showed" } else { "still shows" }} $want:\n$frame"
+}
+
+/// Drags the mouse over `text`. The terminal counts cells from 1.
+priv fn Site.drag(s: Site, text: str) needs { std.sys.Process } {
+    let row = 0u64
+    for line in std.text.lines(s.frame()) {
+        row += 1
+        let at = std.text.find(line, text) catch { std.NotFound { .. } => continue }
+        let from = std.text.str_width(line[0..at]) + 1
+        let to = from + std.text.str_width(text) - 1
+        s.press(["-l", "\u{1b}[<0;$from;${row}M\u{1b}[<32;$to;${row}M\u{1b}[<0;$to;${row}m"])
+        return
+    }
+}
+
+/// Uses viz as someone at a terminal would. Returns what went otherwise than it should.
+priv fn Site.sitting(s: Site) -> Vec<str>
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+{
+    s.start("near")
+    let id = s.sh("near", "new --dir ${s.dir}/work Reconnect")?
+    let _ = s.sh("near", "send $id preview")?
+    let done = s.until("near", "show $id", "(completed)")?
+    if done != "(completed)" { return [done] }
+
+    let out: Vec<str> = [s.run(OPEN)]
+    out.push(s.sees("All checks passed"))
+    let painted = s.mux(["capture-pane", "-ept", "app"]).contains("48;2;19;26;23")
+    out.push(if painted { "" } else { "theme.toml was not painted" })
+    s.drag("All checks passed")
+    out.push(s.sees("Copied"))
+    s.press(["C-v"])
+    out.push(s.sees("from the clipboard"))
+    // The editor gets the terminal, and the prompt comes back changed.
+    s.press(["C-u", "draft", "C-x", "e"])
+    out.push(s.sees("draft, edited"))
+    // Herdr hears of a question too.
+    s.press(["C-u", "ask", "Enter"])
+    out.push(s.sees("Which colour?"))
+    s.press(["teal", "Enter"])
+    out.push(s.sees("\"color\":\"teal\""))
+
+    // What another client does shows up, and the frame follows the window.
+    let _ = s.sh("near", "send $id 'update from elsewhere'")?
+    out.push(s.sees("echo: update from elsewhere"))
+    out.push(s.sees("Session"))
+    let _ = s.mux(["resize-window", "-t", "app", "-x", "54", "-y", "14"])
+    out.push(s.sees("Session", false))
+    out.push(s.sees("echo: update from elsewhere"))
+
+    s.press(["C-q"])
+    out.push(s.run("for _ in $(seq 150); do tmux -S mux has-session -t app 2>/dev/null || exit 0; sleep 0.02; done; echo viz did not exit"))
+    let told = s.run("cat herdr")
+    for state in ["working", "blocked", "idle"] {
+        if !told.contains("report-agent w1:p1 --source viz --agent viz") || !told.contains("--state $state") { out.push("Herdr never heard $state") }
+    }
+    if !s.run("tail -n 1 herdr").contains("release-agent w1:p1") { out.push("Herdr still holds the pane") }
+    if !s.sh("near", "threads")?.contains("Reconnect") { out.push("the daemon is gone") }
+    [trouble.clone() for trouble in out if trouble != ""]
+}
+
+/// Sits down with the programs in `built`, and leaves nothing running.
+priv fn mishaps(built: str) -> Vec<str>
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { std.sys.IoError }
+{
+    let place = std.r#test.TempDir.new_in("/tmp", "viz-tui")?
+    defer std.r#test.TempDir.close_quiet(move place)
+    let site = Site { dir: std.r#test.TempDir.path(place).clone(), port: 0 }
+    let dressed = site.run(DRESS, [built.clone()])
+    if dressed != "" { return [dressed] }
+    let out: Vec<str> = site.sitting() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
+    let _ = site.mux(["kill-server"])
+    if !site.stop("near") { out.push("the daemon lingers") }
+    out
+}
+
+test "a real terminal shows viz in its colours, lends it the clipboard and an editor, and gets itself back" {
+    provide { std.sys.Host, http.TlsNone } {
+        // As in `ssh_tests.blood`, `tools/gate` runs this by itself, with the programs it built.
+        let found: Vec<str> = if std.sys.Env.var("VIZ_BUILT") is .Some(built) { mishaps(built)? } else { [] }
+        for trouble in found { std.sys.Stdio.eprintln(trouble) }
+        assert found.is_empty()
+    }
+}

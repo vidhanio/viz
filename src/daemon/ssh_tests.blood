@@ -3,7 +3,7 @@
 namespace viz.daemon
 
 /// Where everything is: `bin` holds the programs, and `near` and `far` are each a viz's own directory.
-priv struct Site { dir: str, port: u64 }
+struct Site { dir: str, port: u64 }
 
 priv const FURNISH: str = r#"
 set -e
@@ -39,7 +39,7 @@ chmod +x bin/ssh
 "#
 
 /// Runs `script` there in a shell, and returns what it printed, or its complaint.
-priv fn Site.run(s: Site, script: str, args: Vec<str> = []) -> str needs { std.sys.Process } {
+fn Site.run(s: Site, script: str, args: Vec<str> = []) -> str needs { std.sys.Process } {
     let command = std.sys.command("sh")
     command.args = ["-c", script.clone(), "sh"]
     for arg in args { command.args.push(arg.clone()) }
@@ -63,7 +63,7 @@ priv fn Site.hang_up(s: Site) needs { std.sys.Process } {
 priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run("grep -c 'Accepted publickey' sshd.log") }
 
 /// Starts the viz in `side`, and waits until it answers.
-priv fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
+fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
     let _ = s.run(r#"
 unset VIZ_THREAD VIZ_CONFIG
 PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/$1 XDG_RUNTIME_DIR=$PWD/run bin/viz serve >>"$1.log" 2>&1 </dev/null &
@@ -72,7 +72,7 @@ echo $! >"$1.pid""#, [side.clone()])
 }
 
 /// Asks the viz in `side` to stop, and tells whether it soon does.
-priv fn Site.stop(s: Site, side: str) -> bool needs { std.sys.Process } {
+fn Site.stop(s: Site, side: str) -> bool needs { std.sys.Process } {
     s.run(r#"
 pid=$(cat "$1.pid"); kill "$pid"
 for _ in $(seq 250); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.02; done
@@ -80,14 +80,14 @@ kill -9 "$pid"; echo late"#, [side.clone()]).is_empty()
 }
 
 /// Types `viz` and `line` on `side`.
-priv fn Site.sh(s: Site, side: str, line: str) -> str
+fn Site.sh(s: Site, side: str, line: str) -> str
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { sh(line)? }
 }
 
 /// Types it until it prints `want`, and returns that, or what it said after half a minute.
-priv fn Site.until(s: Site, side: str, line: str, want: str) -> str
+fn Site.until(s: Site, side: str, line: str, want: str) -> str
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     let said = ""

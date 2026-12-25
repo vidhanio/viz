@@ -48,6 +48,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
 - `src/daemon/ssh_tests.blood` has two installed vizzes talk through a private `sshd`, in thirteen seconds. It does nothing unless
   `VIZ_BUILT` names what `tools/build DIR` built, so it runs as the gate's `ssh` step, beside the other tests.
+  `src/daemon/terminal_tests.blood` is the same for a real terminal, in a private `tmux`: the gate's `tui` step.
 - Tests run one after another, on one core, and most of a simulated story's time goes into opening its database. So don't tell a story twice:
   a sweep over failures splits them among its eight seeds, as in `machines_tests.blood`, and keeps one database that
   `viz.store.wipe_for_tests` empties for each round. `--slowest 20` shows where the time goes.
@@ -58,6 +59,7 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
 - When you check something by hand twice, make it a test. A script in `tools/` is for a real terminal or a real `ssh`.
+- `blood test` runs over one database wait for each other, however many are started. Give one its own with `--db .blood/NAME`.
 - Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
   `BUILT=DIR` hands the result to `tools/tui`. Two agents need two worktrees.
 

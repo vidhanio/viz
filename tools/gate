@@ -33,10 +33,11 @@ lint() {
 # Blood takes these names for manifests and silently skips them as source, errors and all.
 skipped() { ! find src -name workspace.blood -o -name package.blood | grep .; }
 
-# The one test that wants the built programs and an `sshd`. In `test` it does nothing.
-over_ssh() {
-  command -v sshd >/dev/null || { echo "skip  no sshd"; return; }
-  VIZ_BUILT=$BUILT blood test --timeout 90 src/daemon/ssh_tests.blood
+# The tests that want the built programs and another one. In `test` they do nothing.
+# Test runs over one database wait for each other, so each of these has its own.
+with_built() { # PROGRAM FILE
+  command -v "$1" >/dev/null || { echo "skip  no $1"; return; }
+  VIZ_BUILT=$BUILT blood test --db ".blood/with-$1" --timeout 90 "$2"
 }
 
 step names skipped || exit 1
@@ -45,8 +46,8 @@ export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1
 background lint lint
 background test blood test
-background ssh over_ssh
-background tui tools/tui --check
+background ssh with_built sshd src/daemon/ssh_tests.blood
+background tui with_built tmux src/daemon/terminal_tests.blood
 background format treefmt --ci
 together
 if [ "${1:-}" = --deep ]; then
