@@ -34,10 +34,9 @@ lint() {
 skipped() { ! find src -name workspace.blood -o -name package.blood | grep .; }
 
 # The tests that want the built programs and another one. In `test` they do nothing.
-# Test runs over one database wait for each other, so each of these has its own.
 with_built() { # PROGRAM FILE
   command -v "$1" >/dev/null || { echo "skip  no $1"; return; }
-  VIZ_BUILT=$BUILT blood test --db ".blood/with-$1" --timeout 90 "$2"
+  VIZ_BUILT=$BUILT blood test --timeout 90 "$2"
 }
 
 step names skipped || exit 1
