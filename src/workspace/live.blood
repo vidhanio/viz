@@ -46,13 +46,20 @@ priv fn Live.cancel(mut live: Live) {
     if !live.commands.any({ command => command is .Cancel }) { live.commands.push(.Cancel) }
 }
 
-/// How the thread's turn stands with whoever wants it to stop, for the log. `None` if it has no turn.
-pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<str> {
+/// How a turn stands with whoever wants it to stop.
+@derive(Copy, Eq, Show)
+pub struct Standing {
+    pub turn: viz.types.TurnId
+    /// It was told to stop.
+    pub told: bool
+    pub prompt_waits: bool
+    pub tool_runs: bool
+}
+
+/// How the thread's turn stands, for the log. `None` if it has no turn.
+pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<Standing> {
     let live = w.live[w.find(thread) ?? return .None]
-    let told = if live.lane.stopping { "told to stop" } else { "not told to stop" }
-    let waiting = if live.lane.followup is .Some { "a prompt waits" } else { "no prompt waits" }
-    let tools = if live.transcript.at_rest() { "no tool runs" } else { "a tool runs" }
-    .Some("turn ${live.turn}: $told, $waiting, $tools")
+    .Some(Standing { turn: live.turn, told: live.lane.stopping, prompt_waits: live.lane.followup is .Some, tool_runs: !live.transcript.at_rest() })
 }
 
 fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<str> needs { sql.Db } fails { sql.Error } {

@@ -253,6 +253,17 @@ persist the new state directory. Reference secrets by file or environment variab
 
 Use top-level `settings.harnesses` with an argument list for each command. Start with a fresh database.
 
+## Logs
+
+`viz logs` prints the last 50 lines the daemon wrote about itself, and `viz logs 22 --last 200` those about thread 22: when its
+turns started and ended, each time it was asked to stop, and what its harness did about it. It works while the daemon is down.
+Prompts and answers are not logged, but errors are, in the words of whatever failed.
+
+The lines are JSON in `$VIZ_DIR/logs/daemon.jsonl`, kept to about 32 MB in all. Those of `info` and above also go to stderr, so
+`journalctl --user -u viz` has them. `VIZ_LOG` picks what is logged: `info,viz=debug` is the default, and `warn,viz.turn=trace`
+would be only problems, and everything about turns. The parts are `viz.daemon`, `viz.turn`, `viz.harness`, `viz.git`,
+`viz.machine` and `viz.bot`.
+
 ## Preview and test
 
 `tools/tui` opens a private workspace with a scripted agent and sample conversations.

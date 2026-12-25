@@ -61,8 +61,8 @@ layer OpenDesk(
 
     fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
-            let out = s.workspace.begin(request, new_key(), now())?
             if request is .To { thread, ask } && s.workspace.standing(thread) is .Some(standing) { note_ask(thread, ask, standing) }
+            let out = s.workspace.begin(request, new_key(), now())?
             s.pass_on(config, mail, starts, server)
             if request is .To { ask: .Remind { .. }, .. } { let _ = notes.send(.TimersChanged) }
             out
@@ -123,9 +123,7 @@ layer OpenDesk(
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command> {
         state.with_mutex { mut s =>
             if std.sys.Clock.now() - s.told_at >= STREAM_EVERY_NS { s.tell_clients(server) }
-            let commands = s.workspace.take_commands(turn, now())
-            if commands.any({ command => command is .Cancel }) { std.Log.info("turn $turn: telling its harness to stop") }
-            commands
+            s.workspace.take_commands(turn, now())
         }
     }
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error } {
@@ -133,28 +131,30 @@ layer OpenDesk(
     }
     fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
-            if end is .Cancelled { std.Log.info("turn $turn: stopped") }
             wrap_up(mut s.workspace, turn, end, change)?
             s.pass_on(config, mail, starts, server)
         }
     }
     fn close() {
-        state.with_mutex { mut s => s.workspace.save_all() catch { e => std.Log.error("the last words of running turns weren't saved: $e") } }
+        state.with_mutex { mut s => s.workspace.save_all() catch { e => viz.journal.write(.Error, .Daemon, "the last words of running turns weren't saved", [log.OwnedField.str("why", "$e")]) } }
         Pool.close_all()
         starts.close()
         notes.close()
     }
 }
 
-/// Logs that a running thread was asked to stop or make way, as nothing else tells why one didn't.
-priv fn note_ask(thread: viz.types.ThreadId, ask: viz.protocol.Ask, standing: str) needs { std.Log } {
+/// Logs that a running thread, which stood like this, was asked to stop or make way, as nothing else tells why one didn't.
+priv fn note_ask(thread: viz.types.ThreadId, ask: viz.protocol.Ask, standing: viz.workspace.Standing) needs { std.Log } {
     let asked = match ask {
-        .Stop => "stop"
-        .Hurry | .Send { hurry: true, .. } => "make way now"
-        .Send { .. } => "make way after its tool"
+        .Stop => "asked to stop"
+        .Hurry | .Send { hurry: true, .. } => "asked to make way now"
+        .Send { .. } => "asked to make way after its tool"
         _ => return
     }
-    std.Log.info("thread $thread was asked to $asked. $standing")
+    viz.journal.write(.Info, .Turn, asked, [
+        log.OwnedField.int(viz.journal.THREAD, viz.types.Id.number(thread)), log.OwnedField.int("turn", viz.types.Id.number(standing.turn)), log.OwnedField.bool("told_before", standing.told),
+        log.OwnedField.bool("prompt_waits", standing.prompt_waits), log.OwnedField.bool("tool_runs", standing.tool_runs),
+    ])
 }
 
 /// Hands on whatever the workspace left for others.

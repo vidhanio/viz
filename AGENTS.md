@@ -26,6 +26,9 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
   it is `viz.bridge.News`, the same for every harness. When some harnesses say a thing as ACP has it and others don't, the
   gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and a
   test that both ways read the same. A name of a harness anywhere else is a mistake.
+- Log with `viz.journal.write(.Info, .Turn, "what happened", [fields])`: a fixed sentence, and what varies in fields. Lines written
+  while a turn runs get its thread, turn and harness by themselves (`log.With` in `run_turns`); others about a thread name it with
+  `viz.journal.THREAD`, or `viz logs ID` can't find them. Never log what people or agents wrote.
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Never touch `~/.local/state/viz` or a running viz.
 
@@ -131,6 +134,7 @@ fails, and check each time that trying again works and loses nothing.
 | Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `tui.filter_commands` in `src/screen`. Also available are `diff` and `syntax` |
 | Command line | `@derive(cli.Command)` |
 | Another machine's viz | The `viz.daemon.Links` service, only from the daemon: clients talk to the viz next door and nobody else. What may be asked of a thread there, and what silence means, is `viz.away` |
+| Logging | `viz.journal` over the `log` package. `log.Ring` catches lines in a test |
 | Secrets | `std.Redacted` |
 
 ## Pitfalls we hit
@@ -149,6 +153,8 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
   Move the second half into a function.
 - `totality_violation` at an `ensures`: what it calls builds a string, and `"$x"` may not run there. Compare slices instead.
 - `catch` arms name the whole error, `Error.Busy`, not `.Busy`. With several error types, name the others before a final `e =>`.
+- `LenderKilled` from `blood test`, not from `check`: a list comprehension made values that borrow from what it walks. Fill a `Vec` in an
+  indexed loop, as `viz.journal.write` does.
 - Match arms on one line are separated by commas.
 - A `priv` method stays in its file, and a `priv` type's methods can't be called from sibling files. Leave both bare to share
   them within the namespace.

@@ -71,7 +71,7 @@ pub struct Trail { priv turn: viz.types.TurnId, priv at: Option<Followed> = .Non
 priv struct Followed { watch: Watch, last: Tree }
 
 pub fn Trail.begin(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Trail needs { Git, std.Log } {
-    let at = Followed.start(dir, thread, turn) catch { e => { std.Log.warn("turn $turn has no snapshots: ${e.message()}"); .None } }
+    let at = Followed.start(dir, thread, turn) catch { e => { viz.journal.write(.Warn, .Git, "a turn has no snapshots", [log.OwnedField.str("why", e.message())]); .None } }
     Trail { turn, at }
 }
 
@@ -84,7 +84,7 @@ priv fn Followed.start(dir: str, thread: viz.types.ThreadId, turn: viz.types.Tur
 
 /// What changed since this was last asked. `None` when nothing did, or when nobody can tell.
 pub fn Trail.changed(mut t: Trail) -> Option<viz.change.Change> needs { Git, std.Log } {
-    t.advance() catch { e => { std.Log.warn("a change in turn ${t.turn} wasn't recorded: ${e.message()}"); .None } }
+    t.advance() catch { e => { viz.journal.write(.Warn, .Git, "a change wasn't recorded", [log.OwnedField.str("why", e.message())]); .None } }
 }
 
 priv fn Trail.advance(mut t: Trail) -> Option<viz.change.Change> needs { Git } fails { Error } {

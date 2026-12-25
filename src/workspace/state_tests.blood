@@ -154,7 +154,7 @@ test "a turn that didn't hear it was to stop is told again each time the owner a
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
-        assert w.standing(thread) == .Some("turn $turn: not told to stop, no prompt waits, no tool runs")
+        assert w.standing(thread) == .Some(Standing { turn, told: false, prompt_waits: false, tool_runs: false })
         let _ = w.handle(.To { thread, ask: .Stop }, at(3))?
         // It is lost on the way, and the turn goes on.
         let _ = w.take_commands(turn)
@@ -162,7 +162,7 @@ test "a turn that didn't hear it was to stop is told again each time the owner a
         assert w.handle(.To { thread, ask: .Stop }, at(4))? == .Done
         assert w.take_commands(turn) == [.Cancel]
         let _ = send(mut w, thread, "two", false)?
-        assert w.standing(thread) == .Some("turn $turn: told to stop, a prompt waits, a tool runs")
+        assert w.standing(thread) == .Some(Standing { turn, told: true, prompt_waits: true, tool_runs: true })
         let _ = w.handle(.To { thread, ask: .Hurry }, at(5))?
         assert w.take_commands(turn) == [.Cancel]
         w.ended(turn, .Cancelled, at(6))?

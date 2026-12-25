@@ -34,7 +34,7 @@ pub fn run(
             stop.store(true, std.sync.Ordering.Release)
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move hand)
             if stopped is .Fatal { reason } {
-                std.Log.error("bot $name: Discord: $reason")
+                viz.journal.write(.Error, .Bot, "Discord turned it away", [log.OwnedField.str("bot", "$name"), log.OwnedField.str("why", "$reason")])
                 refuse_calls(outgoing, notes, "$reason")
             }
             stopped

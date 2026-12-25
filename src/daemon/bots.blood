@@ -31,7 +31,7 @@ fn settle_bots(program: str, dir: str, config: viz.config.Config, zone: time.Tim
 {
     let threads: Vec<viz.types.ThreadId> = []
     for bot in config.bots {
-        if bot.problem is .Some(problem) { std.Log.error("bot ${bot.name}: $problem") }
+        if bot.problem is .Some(problem) { viz.journal.write(.Error, .Bot, "can't do all the config asks", [log.OwnedField.str("bot", "${bot.name}"), log.OwnedField.str("why", problem)]) }
         let home = "$dir/bots/${bot.name}"
         std.sys.Fs.make_dir_all(home)?
         // Harnesses disagree on the name of this file.
@@ -90,7 +90,10 @@ priv fn connect_bot(
 
 /// This computer's time zone, or UTC if it can't be read.
 priv fn local_zone() -> time.TimeZone needs { std.Log, std.sys.Fs } {
-    try { time.TimeZone.parse(std.sys.Fs.read(std.sys.Fs.resolve("/etc/localtime")?)?)? } catch {
-        _ => { std.Log.warn("this computer's time zone can't be read; using UTC"); time.TimeZone.utc() }
+    let why = try { return time.TimeZone.parse(std.sys.Fs.read(std.sys.Fs.resolve("/etc/localtime")?)?)? } catch {
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        time.TzError { kind, .. } => "it isn't a time zone: $kind"
     }
+    viz.journal.write(.Warn, .Daemon, "this computer's time zone can't be read, so it is UTC", [log.OwnedField.str("why", why)])
+    time.TimeZone.utc()
 }

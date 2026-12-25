@@ -19,21 +19,22 @@ service Pool {
 
 priv fn new_shelf() -> std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>> { std.sync.Shared.new_mutex(Shelf<viz.run.Process> { kept: [] }) }
 
-priv fn drop_shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>) needs { std.sys.Process } {
+priv fn drop_shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>) needs { std.Log, std.sys.Process } {
     std.sync.Shared.release_mutex_with(move shelf) { move left =>
         let Shelf { kept } = move left
         end_all(move kept)
     }
 }
 
-priv fn end(move kept: Kept<viz.run.Process>) needs { std.sys.Process } {
-    let Kept { link, .. } = move kept
+priv fn end(move kept: Kept<viz.run.Process>) needs { std.Log, std.sys.Process } {
+    let Kept { place, link, .. } = move kept
+    log_harness("ended", place)
     viz.run.Process.stop(move link)
 }
 
-priv fn end_all(move gone: Vec<Kept<viz.run.Process>>) needs { std.sys.Process } { gone.drain_with { move one => end(move one) } }
+priv fn end_all(move gone: Vec<Kept<viz.run.Process>>) needs { std.Log, std.sys.Process } { gone.drain_with { move one => end(move one) } }
 
-layer OpenPool: Pool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>> = new_shelf()
     defer drop_shelf(move shelf)
 
@@ -62,7 +63,7 @@ layer OpenPool: Pool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
     }
 }
 
-priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, place: viz.run.Place) -> Kept<viz.run.Process> needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
+priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, place: viz.run.Place) -> Kept<viz.run.Process> needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
     let idle = shelf.with_mutex { mut s => s.take(place) }
     if move idle is .Some(kept) {
         let Kept { session, link, since, .. } = move kept
@@ -71,7 +72,7 @@ priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
     begin_session(place)?
 }
 
-priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, move kept: Kept<viz.run.Process>) needs { std.sys.Clock, std.sys.Process } {
+priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, move kept: Kept<viz.run.Process>) needs { std.Log, std.sys.Clock, std.sys.Process } {
     if !kept.session.is_idle() { end(move kept); return }
     let Kept { place, session, link, .. } = move kept
     let used = Kept { place, session, link, since: std.sys.Clock.now() }
@@ -79,10 +80,18 @@ priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
     end_all(move gone)
 }
 
-priv fn begin_session(place: viz.run.Place) -> Kept<viz.run.Process> needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
+priv fn begin_session(place: viz.run.Place) -> Kept<viz.run.Process> needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
     let session = viz.run.Session.open(place) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
     let link = viz.run.Process.start(place) catch { std.sys.IoError { kind, path } => fail viz.workspace.NotOpened { why: "$path: ${kind.message()}" } }
+    log_harness("started", place)
     Kept { place: place.clone(), session, link, since: std.sys.Clock.now() }
+}
+
+/// Logs what happened to the process that serves `place`. One that was only asked what it offers has no thread.
+priv fn log_harness(what: str, place: viz.run.Place) needs { std.Log } {
+    let harness = "${place.harness}"
+    if place.thread is .Some(id) { viz.journal.write(.Info, .Harness, what, [log.OwnedField.int(viz.journal.THREAD, viz.types.Id.number(id)), log.OwnedField.str("harness", harness)]) }
+    else { viz.journal.write(.Info, .Harness, what, [log.OwnedField.str("harness", harness)]) }
 }
 
 /// Has a session set to `picks`, unless it isn't ready by `until`.

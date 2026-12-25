@@ -13,6 +13,10 @@ pub fn main() -> u8 {
         try {
             if typed is .Greet { return greet()? }
             let .Some(data) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
+            if typed is .Logs { last, thread } {
+                for line in viz.journal.read(data, thread, last ?? 50)? { std.sys.Stdio.write_out("$line\n")? }
+                return 0
+            }
             let socket = socket_in(data)
             if typed is .Serve {
                 // Tasks may not read the live environment, so they share a copy.
@@ -109,10 +113,16 @@ priv fn serve(program: str, dir: str, socket: str)
 {
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     viz.daemon.claim(socket)?
-    let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
-    provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
-        viz.store.migrate()?
-        viz.daemon.serve(viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, program: program.clone() }, config)?
+    let wanted = viz.journal.wanted()
+    provide { log.File(viz.journal.file(dir)), log.Filter.By(move wanted) } {
+        viz.journal.write(.Info, .Daemon, "starting", [log.OwnedField.str("version", VERSION), log.OwnedField.str("dialect", viz.protocol.dialect())])
+        errdefer viz.journal.write(.Error, .Daemon, "gave up")
+        let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
+        provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
+            viz.store.migrate()?
+            viz.daemon.serve(viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, program: program.clone() }, config)?
+        }
+        viz.journal.write(.Info, .Daemon, "stopped")
     }
 }
 

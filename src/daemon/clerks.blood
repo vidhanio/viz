@@ -36,12 +36,14 @@ fn have_done(jobs: std.sync.Channel<Job>, request: viz.protocol.Request) -> Opti
 
 /// Answers clients, one after another, until the daemon closes. One clerk may wait for a harness or another machine while the
 /// others go on.
-fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links, Pool } {
+fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links, Pool, std.Log } {
     loop {
         let taken = try jobs.recv()
         let .Ok(job) = move taken else { return }
         let Job { request, answer } = move job
-        let _ = answer.send(settle_request(request, owing))
+        let outcome = settle_request(request, owing)
+        if outcome is .Failed { why } { viz.journal.write(.Error, .Daemon, "a request failed", [log.OwnedField.str("why", why)]) }
+        let _ = answer.send(move outcome)
         std.sync.Sink.release(move answer)
     }
 }

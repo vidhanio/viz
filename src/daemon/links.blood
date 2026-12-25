@@ -88,7 +88,7 @@ priv fn pause(mut retries: schedule.Driver) -> u64 needs { std.sys.Clock } {
 fn keep_reminding(owing: std.sync.Channel<()>) needs { Desk, Links, std.Log, std.sys.Clock } {
     let retries = patience()
     loop {
-        let settled = remind() catch { e => { std.Log.error("what other machines have to hear was lost: $e"); false } }
+        let settled = remind() catch { e => { viz.journal.write(.Error, .Machine, "what others have to hear was lost", [log.OwnedField.str("why", "$e")]); false } }
         if settled {
             retries.reset()
             let next = try owing.recv()
@@ -111,14 +111,14 @@ fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, cl
     let retries = patience()
     loop {
         let ended = try Links.listen(machine) { news =>
-            if news is .Behind { std.Log.info("in touch with $machine") }
+            if news is .Behind { viz.journal.write(.Info, .Machine, "in touch", [log.OwnedField.str("machine", "$machine")]) }
             retries.reset()
-            let caught_up = hear(machine, news, owing) catch { e => { std.Log.error("news from $machine was lost: $e"); false } }
+            let caught_up = hear(machine, news, owing) catch { e => { viz.journal.write(.Error, .Machine, "its news was lost", [log.OwnedField.str("machine", "$machine"), log.OwnedField.str("why", "$e")]); false } }
             caught_up && !closing.is_set()
         }
         Desk.lost(machine)
         // Said once, not on every try.
-        if ended is .Err(silence) && retries.steps() == 0 { std.Log.warn("lost touch with $machine: $silence") }
+        if ended is .Err(silence) && retries.steps() == 0 { viz.journal.write(.Warn, .Machine, "lost touch", [log.OwnedField.str("machine", "$machine"), log.OwnedField.str("why", "$silence")]) }
         // Cancelling a task doesn't wake it from `Clock.sleep`.
         if closing.wait_timeout(pause(mut retries)) { return }
     }

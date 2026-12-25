@@ -1,0 +1,111 @@
+/// What the daemon writes down about itself, so that someone can tell later why it did what it did.
+///
+/// Everything goes through `std.Log`, with what it is about as its target and the rest in fields, so that one thread's lines
+/// can be picked out. What people and agents wrote is never logged: it is in the database, for its owner.
+namespace viz.journal
+
+/// What a line is about. `VIZ_LOG` calls it `viz.turn` and so on.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    /// Starting, stopping, storage and timers.
+    Daemon
+    /// What becomes of a turn.
+    Turn
+    /// Harness processes.
+    Harness
+    /// Snapshots of what turns do to files.
+    Git
+    /// Other machines.
+    Machine
+    Bot
+}
+
+priv fn Part.target(p: Part) -> str {
+    match p { .Daemon => "viz.daemon", .Turn => "viz.turn", .Harness => "viz.harness", .Git => "viz.git", .Machine => "viz.machine", .Bot => "viz.bot" }
+}
+
+/// What is written down unless `VIZ_LOG` says otherwise: everything of viz's own, and what libraries think matters.
+priv const USUAL: str = "info,viz=debug"
+
+priv const ROTATE_AT: u64 = 8_000_000
+priv const KEPT: u8 = 3
+
+/// The file in a daemon's directory. Only that daemon may write it, and only once it has claimed its socket.
+pub fn file(dir: str) -> log.File.Config {
+    log.File.Config { path: path(dir), min_level: .Trace, max_bytes: ROTATE_AT, keep: KEPT, create_parent_dir: true }
+}
+
+priv fn path(dir: str) -> str { "$dir/logs/daemon.jsonl" }
+
+/// Which lines the owner wants, as `VIZ_LOG=info,viz.turn=trace` says it.
+pub fn wanted() -> log.Filter.Spec needs { std.sys.Env } { log.Filter.Spec.parse(std.sys.Env.var_non_empty("VIZ_LOG") ?? USUAL) }
+
+/// Writes a line.
+pub fn write(level: std.log.Level, part: Part, what: str, fields: Vec<log.OwnedField> = []) needs { std.Log } {
+    let target = part.target()
+    let lent: Vec<std.log.Field> = []
+    for i in 0..fields.len() { lent.push(borrowed(fields[i])) }
+    std.Log.log(level, target, what, lent)
+}
+
+priv fn borrowed(f: log.OwnedField) -> std.log.Field from { f } {
+    match f.value {
+        .Str(text) => .Str(f.key, text)
+        .Int(n) => .Int(f.key, n)
+        .Uint(n) => .Uint(f.key, n)
+        .Float(n) => .Float(f.key, n)
+        .Bool(yes) => .Bool(f.key, yes)
+    }
+}
+
+/// Goes with every line about a turn.
+pub fn about(thread: viz.types.ThreadId, turn: viz.types.TurnId, harness: viz.types.HarnessName) -> Vec<log.OwnedField> {
+    [log.OwnedField.int(THREAD, viz.types.Id.number(thread)), log.OwnedField.int("turn", viz.types.Id.number(turn)), log.OwnedField.str("harness", "$harness")]
+}
+
+/// The field that `read` picks lines by.
+pub const THREAD: str = "thread"
+
+/// The last `count` lines, oldest first, or the last about `thread`. Needs no daemon, as one that is gone is when it matters.
+pub fn read(dir: str, thread: Option<viz.types.ThreadId>, count: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let now = path(dir)
+    let newest_first: Vec<str> = []
+    for file in [now.clone(), "$now.1", "$now.2", "$now.3"] {
+        if newest_first.len() >= count || !std.sys.Fs.exists(file)? { break }
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(file)?)
+        let lines = std.text.lines(text)
+        for i in 0..lines.len() {
+            if newest_first.len() >= count { break }
+            if plain(lines[lines.len() - 1 - i], thread)? is .Some(line) { newest_first.push(line) }
+        }
+    }
+    newest_first.reverse()
+    newest_first
+}
+
+/// A line of the file as people read it. `None` if it isn't about `thread`, or was cut short when viz died.
+fn plain(line: str, thread: Option<viz.types.ThreadId>) -> Option<str> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let fields = root.get("fields")
+    if thread is .Some(id) {
+        let whose: Option<i64> = if fields is .Some(all) && all.get(THREAD) is .Some(field) { field.as_i64() } else { .None }
+        if whose != .Some(viz.types.Id.number(id)) { return .None }
+    }
+    let at = std.time.parse_rfc3339(text_at(root, "ts")) catch { std.Malformed { .. } => return .None }
+    let local = std.time.local(at)?
+    let ms = ""
+    std.text.push_u64_pad_start(mut ms, (at.ns / 1_000_000 % 1000).to_u64(), 3, std.text.Char('0'))
+    let part = text_at(root, "target")
+    let out = "${std.time.format_date(local.date)} ${std.time.format_time(local.time)}.$ms  ${text_at(root, "level")}  ${if part.starts_with("viz.") { part["viz.".len..].clone() } else { part }}  ${text_at(root, "msg")}"
+    if fields is .Some(all) {
+        let next = all.fields()
+        while next.next(all) is .Some(field) {
+            let key = field.key_str()
+            if all.get(key) is .Some(value) { out.push("  $key=${value.as_str() ?? value.encode()}") }
+        }
+    }
+    .Some(out)
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str { if node.get(key) is .Some(value) { value.as_str() ?? "" } else { "" } }

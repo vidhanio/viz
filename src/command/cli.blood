@@ -119,6 +119,13 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
+    @cli.Command(help: "Print what the daemon wrote down about itself, or about one thread: what started, stopped and went wrong")
+    Logs {
+        @cli.Command(value_name: "COUNT", help: "How many lines, 50 if not given")
+        last: Option<u64>
+        @cli.Command(positional: true, help: "Only what is about this thread")
+        thread: Option<viz.types.ThreadId>
+    }
     @cli.Command(help: "Give a thread a prompt later")
     Remind {
         @cli.Command(value_name: "ID", help: "The thread, instead of the one this runs in")
@@ -221,7 +228,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Say { text } => .To { thread: here.bot()?, ask: .Say { text: text.clone() } }
         .Message { bot, text } => .To { thread: here.bot()?, ask: .Message { bot: bot.clone(), text: text.clone() } }
         .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
-        .Tui | .Serve | .Greet | .Wait { .. } | .Watch => return .None
+        .Tui | .Serve | .Greet | .Logs { .. } | .Wait { .. } | .Watch => return .None
     })
 }
 

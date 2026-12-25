@@ -121,7 +121,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
         std.sys.write_text("$dir/config.toml", "default_harness = \"sh\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
         let config = viz.config.load("$dir/config.toml", "/")?
         let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
-        provide { std.sys.Env.Fixed(move environment), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
+        provide { std.sys.Env.Fixed(move environment), log.File(viz.journal.file(dir)), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
             viz.store.migrate()?
             for again in [false, true] {
                 claim(places.socket)?
@@ -139,6 +139,10 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 }
                 assert seen? == if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
                     "another daemon: taken", "another protocol: 426", "nonsense: 422"] }
+                // Every thread after the first thirteen lingers until it is told to stop.
+                let told = std.text.join(viz.journal.read(dir, .Some(viz.types.ThreadId.new(20)), 50)?, "\n")
+                let parts = ["turn  started", "asked to stop", "told_before=false", "turn  telling the harness to stop", "turn  stopped", "harness=sh"]
+                assert [part.clone() for part in parts if !told.contains(part)] == []
                 assert ended is .Some && agents_left(dir)? == 0 && open_files()? == before
             }
         }
