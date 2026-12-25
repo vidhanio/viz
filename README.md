@@ -273,4 +273,4 @@ or set `ANSI=1` for colour. `src/daemon/terminal_tests.blood` tests what only a 
 
 
 Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers and more seeds.
-It needs no credentials. `tools/gate --deep` also asks the real Discord if you give it two test bots; see `AGENTS.md`. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
+It needs no credentials. `tools/gate --deep` also asks the real Discord if you give it two test bots; see [notes/testing.md](notes/testing.md). The [Discord library](pkg/discord/README.md) also provides an in-memory client.

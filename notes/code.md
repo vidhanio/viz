@@ -1,0 +1,82 @@
+# How viz's code is written
+
+Read this before changing anything in `src/` or `pkg/`. The design behind it is in [PLAN.md](../PLAN.md).
+
+## Rules
+
+- Write Blood, not Rust in Blood's syntax. Read `blood guide list`, then `language`, `style`, `naming`, `effects`, `testing`,
+  `concurrency` and `traps` before your first line.
+- Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`. See [Already built](#already-built).
+- Make it an effect if it leaves the process, can fail or be slow, and a test wants a say in it. Otherwise it is a function.
+- Protocol and state logic does no I/O and is tested as plain values. Real processes, sockets and files sit in thin loops around it.
+- `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
+- Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
+  `src/screen` owns keys, menus, the editor and cell layout. A desktop view can reuse the same model and `viz.client`.
+- Views never name a colour. Ask `ink(v, .Faint)` or `v.theme` for a meaning; `src/screen/theme.blood` maps meanings to Base16
+  slots, and `src/theme` is the scheme itself, shared by every client.
+- Types say what a value is. An id is a one-field struct with a private value, a name or other checked text has a `parse`
+  that can fail, a number with limits is a refinement (`type Hops = u64 where self <= 20`), a status is an enum. Plain `str`
+  is for text people or models wrote. Viz's own are in `src/types`. Text becomes a type once, where it enters. Never refine
+  a `str`: a failed check can only trap.
+- Make nonsense unwritable. Fields that only make sense together are one type (`Turn.ending`, `Timer.repeat`), flags that exclude
+  each other are one enum (`Mode`, `Armed`), "nobody" is `None` and never 0 or `""`. Text is parsed where it enters: a bad cron
+  line fails the config, a choice nobody offered fails `viz answer`. A row whose columns disagree fails to decode.
+- When a second thing looks almost like the first, change the first; don't add a twin. A field that every arm of an enum repeats
+  belongs around the enum (`Request.To { thread, ask }`), `XOn { machine }` beside `X` is one `X` with an optional machine, an enum
+  with one arm is that arm, and a flag that other fields already tell is a function of them. Fix it when you see it.
+- Harnesses differ, and only `src/bridge` may know how. `viz.bridge.Harness` is the one wrapper around `acp.Client`; what comes out of
+  it is `viz.bridge.News`, the same for every harness. When some harnesses say a thing as ACP has it and others don't, the
+  gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and a
+  test that both ways read the same. A name of a harness anywhere else is a mistake.
+- Log with `viz.journal.write(.Info, .Turn, "what happened", [fields])`: a fixed sentence, and what varies in fields. Lines written
+  while a turn runs get its thread, turn and harness by themselves (`log.With` in `run_turns`); others about a thread name it with
+  `viz.journal.THREAD`, or `viz logs ID` can't find them. Never log what people or agents wrote.
+- A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
+- Never touch `~/.local/state/viz` or a running viz.
+
+## Derives, requests and machines
+
+A derive must save a mistake or four copies, and only connects a type to ordinary functions that do the work.
+
+| Derive | On | Gives |
+|---|---|---|
+| `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
+| `viz.fault.Faulty` | A service | `Git.Faulty`, `Links.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
+| `viz.wire.Shape` | `Request`, `Reply`, `Update` | Everything a message can hold, as text. `viz.protocol.dialect()` is its hash: builds that differ refuse each other |
+| `acp.Word` | An enum of words ACP defines | `as_str` and JSON, each word spelled like its arm. Unknown ones become `Other` |
+| `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
+
+A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.
+
+Every request is decided in `src/workspace`. `begin` returns the answer, or the one thing to do first: ask another machine, or have a
+session ready (`src/workspace/step.blood`). A new request is a new arm there, never a branch in a daemon.
+
+The real daemon and the in-memory one only move bytes. They share `beat` and `wrap_up` (`src/daemon/daemon.blood`) for turns, `prepare`
+for sessions and `Shelf` (`src/daemon/idle.blood`) for idle ones. A `viz.run.Session` runs whole turns by itself. A session that a thread
+has talked in is never given to another thread.
+
+A thread belongs to the machine it runs on, which decides everything about it. Others only list it: whatever they show comes from
+that machine (`seen_away`), and whatever they are asked goes there (`relay`). A listing is never listed again by a third machine.
+
+What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
+crash forgets it.
+
+Anything done in steps gets the sweep in `src/git/undo_tests.blood`: fail at the first call, then the second, until nothing
+fails, and check each time that trying again works and loses nothing.
+
+## Already built
+
+| Need | Use |
+|---|---|
+| Reading a patch | `diff.patch_rows`; `viz.git.Trail` tells what a turn changed |
+| Anything from Git | The `viz.git.Git` service, named by what viz wants and not by Git's commands |
+| What a tool call does, whichever harness made it | `src/bridge/tools.blood`: add names and input keys to its tables, and what the harness really sent to `tools_tests.blood` |
+| Splitting a stream of JSON values | `std.json.Framer` |
+| Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
+| Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
+| Local server, live events, clients | `http` over a Unix socket with `SseHub`; `src/daemon/` is the pattern. `HttpStream` for clients (read, not yet tried here) |
+| Terminal UI, Markdown, pickers, diffs, highlighting | `tui`, `md`, `tui.filter_commands` in `src/screen`. Also available are `diff` and `syntax` |
+| Command line | `@derive(cli.Command)` |
+| Another machine's viz | The `viz.daemon.Links` service, only from the daemon: clients talk to the viz next door and nobody else. What may be asked of a thread there, and what silence means, is `viz.away` |
+| Logging | `viz.journal` over the `log` package. `log.Ring` catches lines in a test |
+| Secrets | `std.Redacted` |
