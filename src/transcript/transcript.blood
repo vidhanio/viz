@@ -19,6 +19,8 @@ pub enum Entry {
     Plan { steps: Vec<acp.PlanStep> }
     /// Something done on Discord. No outcome yet means it is on its way.
     Discord { call: viz.types.CallId, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
+    /// A message from a bot to its owner, who sees the rest of what it writes only when asking for details.
+    Said { text: str }
     /// A message to another bot.
     Told { bot: viz.types.BotName, text: str }
 }
@@ -49,7 +51,7 @@ priv const TITLE: u64 = 160
 /// The words of an entry that search should find.
 pub fn Entry.words(entry: Entry) -> str {
     match entry {
-        .Text { text } | .Thought { text } => text.clone()
+        .Text { text } | .Thought { text } | .Said { text } => text.clone()
         .Tool { act, .. } => act.title()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
@@ -67,7 +69,10 @@ pub fn Transcript.at_rest(t: Transcript) -> bool {
     !t.entries.any({ e => e is .Tool { status, .. } && !(status is .Completed | .Failed) || e is .Compacted { state: .Running, .. } })
 }
 
-/// Whether the bot wrote to anyone through viz. Reading is not writing.
+/// Whether the bot wrote to its owner.
+pub fn Transcript.spoke(t: Transcript) -> bool { t.entries.any({ e => e is .Said { .. } }) }
+
+/// Whether the bot wrote to anyone else through viz. Reading is not writing.
 pub fn Transcript.reached_out(t: Transcript) -> bool {
     t.entries.any({ e => e is .Told { .. } || e is .Discord { action, .. } && !(action is .Read { .. }) })
 }

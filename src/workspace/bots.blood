@@ -1,4 +1,4 @@
-/// What bots do beyond their own thread: writing to each other and to people on Discord.
+/// What bots do beyond their own thread: writing to their owner, to each other and to people on Discord.
 namespace viz.workspace
 
 /// Gives a bot a message from outside viz. One that is no longer set up hears nothing.
@@ -6,6 +6,17 @@ pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: st
     needs { sql.Db } fails { sql.Error }
 {
     if viz.store.bot_thread(bot)? is .Some(thread) { w.deliver(thread.id, prompt, .Some(source.clone()), now)? }
+}
+
+/// Shows the owner what the bot says. It is kept with the turn it was said in, so there has to be one.
+fn Workspace.say(mut w: Workspace, thread: viz.types.ThreadId, text: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
+    if found.bot is .None { return refused("only bots need this; your owner sees what you write") }
+    if std.text.trim(text).is_empty() { return refused("say something") }
+    let .Some(i) = w.find(thread) else { return refused("your turn is over; use viz remind to speak up later") }
+    let place = w.live[i].transcript.note(.Said { text: text.clone() })
+    w.note(i, place)?
+    .Done
 }
 
 fn Workspace.message(mut w: Workspace, from: viz.types.ThreadId, to: viz.types.BotName, text: str, now: viz.types.Moment) -> viz.protocol.Reply
@@ -60,11 +71,15 @@ fn Workspace.rest(mut w: Workspace, i: u64) {
     }
 }
 
-const NUDGE: str = "Someone wrote to you on Discord and you sent nothing back there. If you meant to, do it now; if not, just say so."
+priv const UNANSWERED: str = "Your owner wrote to you and saw no answer: only `viz say \"...\"` reaches them. If you meant to answer, do it now; if not, end your turn."
+priv const UNANSWERED_ON_DISCORD: str = "Someone wrote to you on Discord and you sent nothing back there. If you meant to, do it now; if not, end your turn."
 
-/// Whether a person spoke to the bot on Discord and heard nothing back.
-fn Live.left_hanging(live: Live) -> bool {
-    !live.transcript.reached_out() && live.source is .Some(source) && source.from_person() is .Some
+/// What to tell the bot after its turn, if whoever wrote to it heard nothing back.
+fn Live.nudge(live: Live) -> Option<str> {
+    match live.source {
+        .None => if live.bot is .Some && !live.transcript.spoke() { .Some(UNANSWERED) } else { .None }
+        .Some(source) => if source.from_person() is .Some && !live.transcript.reached_out() { .Some(UNANSWERED_ON_DISCORD) } else { .None }
+    }
 }
 
 /// Lets a person on Discord know something the bot can't tell them itself.

@@ -72,6 +72,33 @@ test "a bot that leaves a person hanging is nudged once" {
     }
 }
 
+test "a bot that doesn't answer its owner is nudged once, and only what it says counts" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = with_bot()?
+        assert w.handle(.To { thread, ask: .Say { text: "hi" } }, at(1))? is .Refused { .. }
+        w.deliver(thread, "hello?", .None, at(2))?
+        let quiet = started(w.take_starts())
+        w.heard(quiet, .Text("a note to myself"))?
+        w.ended(quiet, .Completed, at(3))?
+        let nudged = w.take_starts()
+        assert nudged.len() == 1 && nudged[0].spec.prompt.contains("viz say")
+        w.ended(nudged[0].turn, .Completed, at(4))?
+        assert w.take_starts().is_empty()
+        w.deliver(thread, "hello again", .None, at(5))?
+        let turn = started(w.take_starts())
+        assert w.handle(.To { thread, ask: .Say { text: " " } }, at(6))? is .Refused { .. }
+        assert w.handle(.To { thread, ask: .Say { text: "hi" } }, at(6))? == .Done
+        w.ended(turn, .Completed, at(7))?
+        assert w.take_starts().is_empty() && viz.store.entries(turn)? == [.Said { text: "hi" }]
+        // Someone on Discord still hears nothing of what is said in viz.
+        w.deliver(thread, "and me?", from_discord(discord.ChannelId.from_str("10")?)?, at(8))?
+        let elsewhere = started(w.take_starts())
+        assert w.handle(.To { thread, ask: .Say { text: "vee wrote" } }, at(9))? == .Done
+        w.ended(elsewhere, .Completed, at(10))?
+        assert w.take_starts().len() == 1
+    }
+}
+
 test "a call to Discord is kept with its turn, but not what it read" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = with_bot()?
@@ -93,6 +120,8 @@ test "bots write to each other, but not forever" {
         }, at(1))?
         w.deliver(keeper, "say hi to ava", .None, at(2))?
         let turn = started(w.take_starts())
+        // Its owner has an answer, so nothing but the bots' own messages starts a turn.
+        assert w.handle(.To { thread: keeper, ask: .Say { text: "will do" } }, at(2))? == .Done
         let sent: u64 = 0
         loop {
             let (from, to) = if sent % 2 == 0 { (keeper, viz.types.BotName.new("ava")) } else { (ava, viz.types.BotName.new("keeper")) }

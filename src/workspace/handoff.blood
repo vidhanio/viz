@@ -69,6 +69,7 @@ priv fn said_in(past: viz.protocol.PastTurn) -> str {
     for entry in past.entries {
         match entry {
             .Text { text } => said.push("Agent: $text\n")
+            .Said { text } => said.push("Agent, to its owner: $text\n")
             .Told { bot, text } => said.push("Agent, to the bot $bot: $text\n")
             .Discord { .. } if !entry.words().is_empty() => said.push("Agent, on Discord: ${entry.words()}\n")
             _ => {}

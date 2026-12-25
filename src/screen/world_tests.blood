@@ -36,6 +36,13 @@ priv fn assert_shows(mut s: Screen, words: [str]) needs { std.test.Asserts, std.
         assert app.contains(word) }
 }
 
+priv fn assert_hides(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in words { if app.contains(word) { std.sys.Stdio.eprintln(app.text()) }
+        assert !app.contains(word) }
+}
+
 test "screen follows a conversation from the first prompt through an edit, a question and steering" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
@@ -116,6 +123,39 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
             act(mut s, 'x', terminal.MOD_CTRL)
             act(mut s, 'y')
             assert Tty.paste() == .Some("echo: one twotwo, edited") && s.toast == .Some(.Good("Copied"))
+        }
+    }
+}
+
+test "screen shows a bot's thread as a chat, and all of it when asked for details" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/")?
+            watch(mut s)
+            let ava = s.model.threads.find_index({ t => t.title == "ava" }) ?? 0
+            let _ = dispatch(mut s, s.receive(.Pick(s.model.threads[ava].id)))
+            watch(mut s)
+            say(mut s, "run viz say 'All **green**.'")
+            watch(mut s)
+            assert_shows(mut s, ["run viz say", "All green."])
+            assert_hides(mut s, ["Run a command", "Tools", "typing", "No reply"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'y')
+            assert Tty.paste() == .Some("All **green**.")
+            say(mut s, "run viz message ben 'you there?'")
+            watch(mut s)
+            assert_shows(mut s, ["→ ben: you there?", "No reply"])
+            say(mut s, "wait-cancel")
+            watch(mut s)
+            assert_shows(mut s, ["ava is typing…"])
+            act(mut s, 't', terminal.MOD_CTRL)
+            assert_shows(mut s, ["Run a command", "All green.", "→ you", "Tools"])
         }
     }
 }

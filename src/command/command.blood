@@ -111,13 +111,17 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     let calls = 0u64
     let doing = ""
     let words = ""
+    // What a bot told its owner counts for more than its notes.
+    let said = ""
     for entry in past.entries {
         match entry {
             .Tool { act, status, .. } => { calls += 1; doing = if status is .Completed | .Failed { "" } else { viz.transcript.short_title(act) } }
             .Text { text } => { words = std.text.trim(text); doing = "" }
+            .Said { text } => { said = std.text.trim(text); doing = "" }
             _ => {}
         }
     }
+    if !said.is_empty() { words = said }
     let until = if past.turn.ending is .Some(ending) { ending.at } else { now }
     let seconds = std.num.max(0i64, until.ms - past.turn.started_at.ms) / 1000
     let took = if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" }
@@ -202,6 +206,7 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
             .Changed { change } => "- ${viz.change.describe(change.files)}"
             .Plan { steps } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
             .Discord { action, outcome, .. } => discord_text(action, outcome)
+            .Said { text } => "→ owner: $text"
             .Told { bot, text } => "→ $bot: $text"
         })
     }

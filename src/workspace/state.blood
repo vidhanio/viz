@@ -180,14 +180,14 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     w.updates.append_move(move last_words)
     let thread = w.live[i].thread
     w.rest(i)
-    let nudge = end is .Completed && w.live[i].left_hanging()
+    let nudge: Option<str> = if end is .Completed { w.live[i].nudge() } else { .None }
     if end is .Failed { error } { w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "Something went wrong: $error") }
     if !w.live[i].questions.is_empty() { w.updates.push(.In { thread, event: .Questions { questions: [] } }) }
     // It is first in the inbox now.
     if w.live[i].lane.take_back() is .Some { w.updates.push(.In { thread, event: .Followup { prompt: .None } }) }
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
-    if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
+    if nudge is .Some(text) { viz.store.enqueue(thread, text, .Some(.Nudge), now)? }
     // One that can't start leaves the thread free for the one behind it.
     while w.find(thread) is .None {
         let .Some(next) = viz.store.waiting(thread)? else { return }

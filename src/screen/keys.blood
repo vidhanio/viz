@@ -130,7 +130,8 @@ fn Screen.last_reply(s: Screen) -> Option<str> {
     let i = s.model.turns.len()
     while i > 0 {
         i -= 1
-        let said = [text.clone() for entry in s.model.turns[i].entries if entry is .Text { text }]
+        let entries = s.model.turns[i].entries
+        let said = if s.chatting() { [text.clone() for entry in entries if entry is .Said { text }] } else { [text.clone() for entry in entries if entry is .Text { text }] }
         if !said.is_empty() { return .Some(std.text.join(said, "\n\n")) }
     }
     .None

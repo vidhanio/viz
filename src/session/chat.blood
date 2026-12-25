@@ -1,0 +1,82 @@
+/// A bot's thread as its owner reads it: messages, and not how the bot came to write them.
+namespace viz.session
+
+/// One thing in a chat.
+@derive(Eq, Show)
+pub enum Remark {
+    /// From the owner.
+    Asked { text: str }
+    /// From the bot to its owner.
+    Said { text: str }
+    /// What the bot heard or did elsewhere, in a few words.
+    Elsewhere { text: str }
+    Trouble { text: str }
+    /// The bot is busy with what its owner wrote.
+    Typing
+}
+
+/// The bot whose thread is open.
+pub fn Model.bot(s: Model) -> Option<viz.types.BotName> { s.threads[s.current()?].bot.clone() }
+
+pub fn Model.chat(s: Model) -> Vec<Remark> {
+    let out: Vec<Remark> = []
+    for n in 0..s.turns.len() {
+        let past = s.turns[n]
+        match past.turn.source {
+            .None => out.push(.Asked { text: past.turn.prompt.clone() })
+            .Some(source) => if heard(source, past.turn.prompt) is .Some(text) { out.push(.Elsewhere { text }) }
+        }
+        for entry in past.entries { if remark(entry, past.turn.source) is .Some(one) { out.push(one) } }
+        match past.turn.ending {
+            .None => if past.turn.source is .None && s.questions.is_empty() { out.push(.Typing) }
+            .Some(ending) => match ending.how {
+                .Failed { error } => out.push(.Trouble { text: error.clone() })
+                .Interrupted => out.push(.Trouble { text: "Interrupted" })
+                .Completed => if n > 0 && past.turn.source is .Some(.Nudge) && s.turns[n - 1].turn.source is .None && !past.entries.any({ e => e is .Said { .. } }) {
+                    out.push(.Elsewhere { text: "No reply" })
+                }
+                // Writing to a busy bot cuts its turn off, and the next one goes on from there.
+                .Cancelled => {}
+            }
+        }
+    }
+    out
+}
+
+/// What reached the bot from someone other than its owner in viz, if that is worth a line.
+priv fn heard(source: viz.connector.Source, prompt: str) -> Option<str> {
+    match source {
+        .Discord { post } => if post.why == .Nearby { .None } else { .Some("${post.author}, ${place(post)}: $prompt") }
+        .Bot { name, .. } => .Some("$name: $prompt")
+        .Timer { name } => .Some("${name ?? "Reminder"}: $prompt")
+        .Nudge => .None
+    }
+}
+
+priv fn place(post: viz.connector.discord.Post) -> str {
+    if post.channel_name is .Some(name) { "in #$name" } else { "in a direct message" }
+}
+
+priv fn remark(entry: viz.transcript.Entry, source: Option<viz.connector.Source>) -> Option<Remark> {
+    match entry {
+        .Said { text } => .Some(.Said { text: text.clone() })
+        .Told { bot, text } => .Some(.Elsewhere { text: "→ $bot: $text" })
+        .Discord { action, outcome, .. } => {
+            let what = match action {
+                .Read { .. } => return .None
+                .Reply { channel, message, text } => "→ ${addressee(channel, .Some(message), source)}: $text"
+                .Send { channel, text } => "→ ${addressee(channel, .None, source)}: $text"
+                .React { channel, message, emoji } => "$emoji → ${addressee(channel, .Some(message), source)}"
+            }
+            if outcome is .Some(done) && !done.ok { .Some(.Trouble { text: "$what (failed: ${done.text})" }) } else { .Some(.Elsewhere { text: what }) }
+        }
+        _ => .None
+    }
+}
+
+/// Whom something on Discord went to. Only the message that started the turn says who wrote it and what its channel is called.
+priv fn addressee(channel: discord.ChannelId, message: Option<discord.MessageId>, source: Option<viz.connector.Source>) -> str {
+    let .Some(.Discord { post }) = source else { return "Discord" }
+    if post.channel != channel { return "Discord" }
+    if message == .Some(post.message) { "${post.author}, ${place(post)}" } else if post.channel_name is .Some(name) { "#$name" } else { place(post) }
+}

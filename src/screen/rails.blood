@@ -72,7 +72,7 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
             for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turns.len()}")
-            stat(mut v, "Tools", "${summary.tools}")
+            if !s.chatting() { stat(mut v, "Tools", "${summary.tools}") }
             blank(mut v)
             label(mut v, "Context", .Text, true)
             blank(mut v)
@@ -88,7 +88,7 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
         label(mut v, "Directory", .Text, true)
         let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
         v.text_untrusted(path, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-        if !summary.plan.is_empty() {
+        if !summary.plan.is_empty() && !s.chatting() {
             blank(mut v)
             label(mut v, "Plan", .Text, true)
             blank(mut v)

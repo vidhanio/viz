@@ -128,6 +128,7 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
         }
         // `write_turns` says these, as it takes the turns around them.
         .Compacted { .. } | .Usage { .. } | .Took { .. } => {}
+        .Said { text } => { t.markdown(text, links); t.write("→ you", .Aside) }
         .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
         .Discord { action, outcome, .. } => {
             let label = match action {
@@ -164,7 +165,10 @@ priv fn headline(thought: str) -> str {
 
 fn Screen.measure(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: s.gutter }
-    if s.review is .Some(open) { t.review(open) } else { s.write_turns(mut t) }
+    if s.review is .Some(open) { t.review(open) } else {
+        if s.chatting() { s.write_chat(mut t) } else { s.write_turns(mut t) }
+        s.write_questions(mut t)
+    }
     if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
         s.scroll += t.lines.len() - s.timeline.lines.len()
     }
@@ -175,6 +179,28 @@ fn Screen.measure(mut s: Screen, width: u64) {
     }
     s.timeline = t
     if s.review is .Some(Review { at: .None, .. }) && s.timeline.line_from(0, s.timeline.lines.len()) is .Some(row) { s.point_at(row) }
+}
+
+/// Whether the open thread reads as a chat: it is a bot's, and nobody asked for details.
+fn Screen.chatting(s: Screen) -> bool { !s.details && s.model.bot() is .Some }
+
+/// A bot's thread as messages. What went on elsewhere takes a dim row each.
+priv fn Screen.write_chat(s: Screen, mut t: Timeline) {
+    let links: LinkView = if s.osc8 { .Osc8 } else { .Inline }
+    let dim = false
+    for remark in s.model.chat() {
+        let aside = remark is .Elsewhere { .. }
+        if !t.lines.is_empty() && !(dim && aside) { t.write("", .Body) }
+        dim = aside
+        match remark {
+            .Asked { text } => { t.write("", .Prompt); t.write(text, .Prompt); t.write("", .Prompt) }
+            .Said { text } => t.markdown(text, links)
+            .Elsewhere { text } => t.write_row(text, .Aside)
+            .Trouble { text } => t.write(text, .Bad)
+            .Typing => if s.model.bot() is .Some(name) { t.write("$name is typing…", .Aside) }
+        }
+    }
+    if !s.model.questions.is_empty() { t.write("", .Body) }
 }
 
 priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
@@ -201,6 +227,9 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
             .Some(ending) => t.write("${ending.how.status()}", .Aside)
         }
     }
+}
+
+priv fn Screen.write_questions(s: Screen, mut t: Timeline) {
     for q in s.model.questions {
         t.write(q.text, .Question)
         if s.asking is .Some { continue }

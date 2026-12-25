@@ -211,10 +211,13 @@ an allowed user and an allowed channel. DMs require an allowed user. Tags and re
 the reply ping off. Other messages from you wake it if it spoke in the previous five messages. Other viz bots
 can tag or reply to it. After twenty consecutive bot messages the bots wait for a person.
 
-The bot writes normally to answer you in viz. Its other actions are explicit commands in its harness environment.
+A bot's thread reads like a chat. It shows your messages, what the bot sends you with `viz say`, and a dim row for each thing it
+heard or did elsewhere. Everything else it writes is a note to itself: Ctrl+T (`/details`) shows that too, with its tools and
+changes. A bot that ends its turn without answering you is reminded once. All its actions are commands in its harness environment.
 
 | Command | Effect |
 |---|---|
+| `viz say "On it"` | Write to you in viz |
 | `viz message ben "Can you check?"` | Send a native message to another configured bot |
 | `viz discord reply CHANNEL MESSAGE "On it"` | Reply to a Discord message |
 | `viz discord send CHANNEL "Thanks @ben"` | Post and mention Ben on Discord |

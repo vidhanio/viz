@@ -104,6 +104,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         }
         .Delete => w.delete(thread)?
         .Remind { when, prompt } => w.remind(thread, when, prompt, now)?
+        .Say { text } => w.say(thread, text)?
         .Message { bot, text } => w.message(thread, bot, text, now)?
         .Discord { action } => w.call(thread, action)?
     })

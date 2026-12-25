@@ -140,6 +140,11 @@ pub enum Cli {
         @cli.Command(positional: true, allow_hyphen_values: true, help: "Words to look for")
         words: Vec<str>
     }
+    @cli.Command(help: "For bots: write to your owner, who sees nothing else you write")
+    Say {
+        @cli.Command(positional: true, help: "What to say, as Markdown")
+        text: str
+    }
     @cli.Command(help: "For bots: write to another bot")
     Message {
         @cli.Command(positional: true, help: "The bot's name")
@@ -213,6 +218,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Remind { thread, when, prompt } => .To {
             thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, ask: .Remind { when: when.clone(), prompt: prompt.clone() },
         }
+        .Say { text } => .To { thread: here.bot()?, ask: .Say { text: text.clone() } }
         .Message { bot, text } => .To { thread: here.bot()?, ask: .Message { bot: bot.clone(), text: text.clone() } }
         .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
         .Tui | .Serve | .Greet | .Wait { .. } | .Watch => return .None

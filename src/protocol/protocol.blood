@@ -52,6 +52,8 @@ pub enum Ask {
     Delete
     /// Gives it a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
     Remind { when: str, prompt: str }
+    /// Shows the owner a message from the bot whose thread this is.
+    Say { text: str }
     /// Gives another bot a message from the bot whose thread this is.
     Message { bot: viz.types.BotName, text: str }
     /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
