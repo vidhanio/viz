@@ -36,7 +36,23 @@ fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool, now: viz.ty
 
 /// Cuts the turn off for what is waiting, if anything is.
 fn Workspace.hurry(mut w: Workspace, i: u64) {
-    if w.live[i].lane.hurry() { w.live[i].commands.push(.Cancel) }
+    if w.live[i].lane.followup is .Some { w.live[i].cancel() }
+}
+
+/// Tells the turn to stop, as often as the owner says so. A harness that heard it before loses nothing by hearing it again, and
+/// one that didn't would otherwise go on for good.
+priv fn Live.cancel(mut live: Live) {
+    let _ = live.lane.stop()
+    if !live.commands.any({ command => command is .Cancel }) { live.commands.push(.Cancel) }
+}
+
+/// How the thread's turn stands with whoever wants it to stop, for the log. `None` if it has no turn.
+pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<str> {
+    let live = w.live[w.find(thread) ?? return .None]
+    let told = if live.lane.stopping { "told to stop" } else { "not told to stop" }
+    let waiting = if live.lane.followup is .Some { "a prompt waits" } else { "no prompt waits" }
+    let tools = if live.transcript.at_rest() { "no tool runs" } else { "a tool runs" }
+    .Some("turn ${live.turn}: $told, $waiting, $tools")
 }
 
 fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<str> needs { sql.Db } fails { sql.Error } {
@@ -47,7 +63,7 @@ fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Optio
 }
 
 fn Workspace.stop(mut w: Workspace, i: u64, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
-    if w.live[i].lane.stop() { w.live[i].commands.push(.Cancel) }
+    w.live[i].cancel()
     if w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
 }
 
