@@ -58,15 +58,18 @@ test "screen handles tiny resizes and multiline text without losing a draft" {
     }
 }
 
-test "screen gives a narrow terminal to the text alone, and a wide one some air" {
+test "screen gives text empty rows at any width, and empty sides only on a wide terminal" {
     let s = mark_screen("Hello there", 80)
     let app = tui.TestApp.new<Msg>(60, 20)
     let _ = app.draw() { v => draw(mut s, mut v) }
     let rows = [app.row(i) for i in 0..20u64]
-    assert rows.any({ row => row.starts_with("Hello there") }) && rows[18].starts_with("Ask anything") && !std.text.trim(rows[19]).is_empty()
+    let empty = [std.text.trim(row).is_empty() for row in rows]
+    assert rows.any({ row => row.starts_with("Hello there") })
+    // The box with a row above and below its text, a gap, and the status line on the last row.
+    assert rows[16].starts_with("Ask anything") && empty[15] && empty[17] && empty[18] && !empty[19]
     app.resize(100, 24)
     let _ = app.draw() { v => draw(mut s, mut v) }
-    assert app.contains("  Hello there") && std.text.trim(app.row(23)).is_empty()
+    assert app.contains("  Hello there") && std.text.trim(app.row(23)).is_empty() && std.text.trim(app.row(21)).is_empty() && !std.text.trim(app.row(22)).is_empty()
 }
 
 test "screen keeps keys to itself until ctrl+x asks for them" {

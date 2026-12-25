@@ -4,7 +4,7 @@ namespace viz.screen
 struct Timeline {
     lines: Vec<Line> = []
     width: u64 = 0
-    /// Cells left empty on each side. Without any, there are no empty rows around prompts either.
+    /// Cells left empty on each side.
     gutter: u64 = 2
     /// What is selected. Positions count the bytes of every row and one more for its end.
     marked: Option<ui.doc.Selection> = .None
@@ -181,10 +181,10 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
     for n in 0..s.model.turns.len() {
         let past = s.model.turns[n]
         if !t.lines.is_empty() { t.write("", .Body) }
-        if t.gutter > 0 { t.write("", .Prompt) }
+        t.write("", .Prompt)
         t.write(past.turn.prompt, .Prompt)
         if past.turn.source is .Some(source) { t.source(source, s.details) }
-        if t.gutter > 0 { t.write("", .Prompt) }
+        t.write("", .Prompt)
         t.write("", .Body)
         let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
         for place in 0..past.entries.len() {

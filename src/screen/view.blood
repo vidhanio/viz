@@ -13,7 +13,7 @@ fn window(at: u64, count: u64, size: u64) -> u64 {
     std.num.min(std.u64.saturating_sub(at, size / 2), std.u64.saturating_sub(count, size))
 }
 
-/// Below this many columns, as on a phone, everything goes right up to the edges.
+/// Below this many columns, as on a phone, text goes right up to the sides. The empty rows above and below it stay.
 priv const NARROW: u64 = 64
 
 /// Whether the session pane is all there is room for.
@@ -52,6 +52,9 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
 
 /// Rows the tabs take.
 priv const TABS: u64 = 1
+
+/// Empty rows above and below text, in the conversation and in the box.
+priv const AIR: u64 = 1
 
 /// Columns of the button for a new one.
 priv const PLUS: u64 = 3
@@ -92,12 +95,12 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     let answering = s.popup is .None && s.asking is .Some
     let lines = if answering && s.asking is .Some(open) { std.num.min(open.height(s.wrap_width), std.num.min(std.num.max(5u64, height / 2), height - 4)) }
         else { std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4)) }
-    // Empty rows around text, and under everything.
-    let air = if s.gutter == 0 { 0u64 } else { 1u64 }
-    let margin = if height >= 20 { air } else { 0u64 }
+    // Empty rows between the box and the status line, and under everything.
+    let gap = if height >= 12 { 1u64 } else { 0u64 }
+    let margin = if height >= 20 && s.gutter > 0 { 1u64 } else { 0u64 }
     let waiting = s.waiting(width - 2 * s.gutter - 6)
     // The status line lies under the box.
-    let room = height - lines - 1 - air * 2 - margin
+    let room = height - lines - 2 * AIR - gap - 1 - margin
     let held = std.num.min(waiting.len(), room)
     let space = room - held
     let (_, lead_rows) = lead_shape(s, width)
@@ -120,7 +123,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                     v.text_untrusted(folder, width: .Fill, height: cells(1), align: .Center, foreground: ink(v, .Faint))
                 }
             } else {
-                let above = if end - first < rows { air } else { 0u64 }
+                let above = if end - first < rows { AIR } else { 0u64 }
                 if above > 0 { blank(mut v) }
                 s.chat_pane = Pane { x: x + s.gutter, y: TABS + above, width: width - s.gutter, height: end - first, top: first }
                 let start = s.timeline.start_of(first)
@@ -150,8 +153,8 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     }
     if held > 0 { waiting_box(mut v, waiting[0..held], s.gutter) }
     let hint = s.box_hint()
-    let box = Pane { x: x + s.gutter, y: TABS + rows + n + held + air, width: width - s.gutter, height: lines }
-    v.col(width: .Fill, height: cells(lines + air * 2), padding: tui.Insets { top: air.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
+    let box = Pane { x: x + s.gutter, y: TABS + rows + n + held + AIR, width: width - s.gutter, height: lines }
+    v.col(width: .Fill, height: cells(lines + 2 * AIR), padding: tui.Insets { top: AIR.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
         if answering && s.asking is .Some(open) {
             v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
         } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint) }
@@ -160,6 +163,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             _ => Pane { top: s.composer_top, ..box }
         }
     }
+    if gap > 0 { blank(mut v) }
     v.col(width: .Fill, height: cells(1 + margin), padding: tui.Insets.x(s.gutter.to_u8())) { v =>
         match s.toast {
             .Some(.Bad(text)) => label(mut v, text, .Danger)
