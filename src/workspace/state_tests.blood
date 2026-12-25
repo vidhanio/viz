@@ -87,13 +87,8 @@ test "what is said meanwhile waits as one prompt until a tool batch settles" {
         w.heard(turn, tool("a", .Completed), at(20))?
         assert w.take_commands(turn, at(20)).is_empty()
         w.heard(turn, tool("b", .Failed), at(30))?
-        // Within the settle window a follow-on tool in the same batch cancels the pending steer.
-        assert w.take_commands(turn, at(100)).is_empty()
-        w.heard(turn, tool("c", .InProgress), at(120))?
-        assert w.take_commands(turn, at(600)).is_empty()
-        w.heard(turn, tool("c", .Completed), at(700))?
-        assert w.take_commands(turn, at(700 + SETTLE_MS - 1)).is_empty()
-        assert w.take_commands(turn, at(700 + SETTLE_MS)) == [.Cancel]
+        assert w.take_commands(turn, at(30 + SETTLE_MS - 1)).is_empty()
+        assert w.take_commands(turn, at(30 + SETTLE_MS)) == [.Cancel]
         w.ended(turn, .Cancelled, at(1200))?
         let next = started(w.take_starts())
         assert next != viz.types.TurnId.new(0) && viz.store.turns(thread, .None, 1)?[0].prompt == "two\n\nthree"
@@ -136,6 +131,22 @@ test "what waits can be taken back, and comes back when the turn is stopped" {
         assert w.take_commands(turn) == [.Cancel]
         w.ended(turn, .Cancelled, at(4))?
         assert w.take_starts().is_empty()
+    }
+}
+
+test "a prompt is passed over once by a model that starts its next tool at once" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "one", false)?
+        w.heard(turn, tool("a", .InProgress), at(10))?
+        let _ = send(mut w, thread, "two", false)?
+        w.heard(turn, tool("a", .Completed), at(20))?
+        w.heard(turn, tool("b", .InProgress), at(30))?
+        assert w.take_commands(turn, at(30)).is_empty()
+        // Even when the third tool is heard of together with the end of the second.
+        w.heard(turn, tool("b", .Completed), at(1000))?
+        w.heard(turn, tool("c", .InProgress), at(1000))?
+        assert w.take_commands(turn, at(1000)) == [.Cancel]
     }
 }
 

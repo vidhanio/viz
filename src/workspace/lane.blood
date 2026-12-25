@@ -12,6 +12,8 @@ pub struct Lane {
     followup: Option<str> = .None
     /// When the last tool finished and no other has started yet.
     rested_at: Option<viz.types.Moment> = .None
+    /// Another tool started before what waits could go in. That happens to it once.
+    passed_over: bool = false
     /// Told to stop, and not over yet.
     stopping: bool = false
 }
@@ -20,7 +22,10 @@ pub struct Lane {
 pub fn Lane.add(mut lane: Lane, more: str) { lane.followup = .Some(viz.protocol.joined(lane.followup, more)) }
 
 /// Takes back what is waiting. Once the turn is over, this is what to run.
-pub fn Lane.take_back(mut lane: Lane) -> Option<str> { lane.followup.take() }
+pub fn Lane.take_back(mut lane: Lane) -> Option<str> {
+    lane.passed_over = false
+    lane.followup.take()
+}
 
 /// Ends the turn. Returns whether it still has to be told.
 pub fn Lane.stop(mut lane: Lane) -> bool { !std.mem.replace(mut lane.stopping, true) }
@@ -29,11 +34,15 @@ pub fn Lane.stop(mut lane: Lane) -> bool { !std.mem.replace(mut lane.stopping, t
 pub fn Lane.hurry(mut lane: Lane) -> bool { lane.followup is .Some && lane.stop() }
 
 /// A tool is now running, so any settle window from an earlier tool is over.
-pub fn Lane.note_busy(mut lane: Lane) { lane.rested_at = .None }
+pub fn Lane.note_busy(mut lane: Lane) {
+    if lane.rested_at.take() is .Some && lane.followup is .Some { lane.passed_over = true }
+}
 
-/// No tool is running after a tool finished at `now`.
-pub fn Lane.note_rest(mut lane: Lane, now: viz.types.Moment) {
+/// No tool is running after a tool finished at `now`. Returns whether the turn should be stopped at once: a model that is quick
+/// to start its next tool would otherwise keep a message waiting until the turn ends.
+pub fn Lane.note_rest(mut lane: Lane, now: viz.types.Moment) -> bool {
     if lane.rested_at is .None { lane.rested_at = .Some(now) }
+    lane.passed_over && lane.hurry()
 }
 
 /// The model started speaking after tools finished: the tool batch is over, so steer now if anything waits.

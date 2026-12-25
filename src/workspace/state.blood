@@ -143,7 +143,10 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
     if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
     // ACP can't add to a running turn. Let a sequential tool batch settle, or steer on the first post-tool speech.
     match news {
-        .Tool { .. } | .Compaction { .. } => if w.live[i].transcript.at_rest() { w.live[i].lane.note_rest(now) } else { w.live[i].lane.note_busy() }
+        .Tool { .. } | .Compaction { .. } => {
+            if !w.live[i].transcript.at_rest() { w.live[i].lane.note_busy() }
+            else if w.live[i].lane.note_rest(now) { w.live[i].commands.push(.Cancel) }
+        }
         .Text(_) | .Thought(_) => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
         _ => {}
     }

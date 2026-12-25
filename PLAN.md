@@ -96,6 +96,6 @@ until someone decides, and a field that gets lost on the way fails.
 - **All Blood.** Strict client–server boundaries (server owns files/repos/blobs/sessions; clients stay thin).
 - **Live warm ACP sessions, no `usual` cache.** Delete stale caches instead of papering over cold starts.
 - **Generic ACP execution**; only the bridge (`src/bridge`) may know harnesses apart.
-- **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech); `Enter` again on an empty prompt / `--now` cuts immediately; `↑` recalls to composer.
+- **Steering:** Soft `Enter` waits for tools + 400ms settle window (or cancels on first post-tool speech; a tool that starts within the window passes it over only once); `Enter` again on an empty prompt / `--now` cuts immediately; `↑` recalls to composer.
 - **Several machines:** a way to run threads elsewhere and split work. Only daemons talk to each other, directly over the owner's `ssh`; no central hub.
 - **UI:** Threads by last use, two rows each, never grouped by project. No key reminders on screen: `Ctrl+X` lists every key. Below 64 columns no margins. One row per finished tool call + inline diff; `Ctrl+T` details, `Shift+Tab` effort; Base16/Stylix colours only; Herdr driven by TUI; no desktop notifications.

@@ -80,7 +80,7 @@ impl verify.Model<World, Act> for Lanes {
                 if lane.rested_at is .Some { next.wrong = .Some("busy tool kept settle window armed") }
                 false
             }
-            .Rest => { lane.note_rest(viz.types.Moment { ms: 100 }); false }
+            .Rest => lane.note_rest(viz.types.Moment { ms: 100 })
             .Speak => lane.spoke()
             .Settle => lane.settle_due(viz.types.Moment { ms: 100 + SETTLE_MS })
             .TakeBack | .Stop => {
