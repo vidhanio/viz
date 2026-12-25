@@ -16,8 +16,7 @@ pub fn mark_undone(thread: viz.types.ThreadId, first: viz.types.TurnId) needs { 
 
 /// The turn that the latest undo began with, if it can still be redone.
 pub fn redoable(thread: viz.types.ThreadId) -> Option<viz.types.TurnId> needs { sql.Db } fails { sql.Error } {
-    let next = sql.column<viz.types.TurnId>(sql"SELECT id FROM turns WHERE thread = $thread AND undone IS NOT NULL AND given_up = 0 ORDER BY id LIMIT 1")?
-    if next.is_empty() { .None } else { .Some(next[0]) }
+    sql"SELECT id FROM turns WHERE thread = $thread AND undone IS NOT NULL AND given_up = 0 ORDER BY id LIMIT 1".scalar_opt<viz.types.TurnId>()?
 }
 
 /// Shows the turns again that were undone from `first` on.

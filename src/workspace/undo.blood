@@ -28,6 +28,6 @@ fn Workspace.redo_turns(mut w: Workspace, id: viz.types.ThreadId) -> viz.protoco
 }
 
 priv fn Workspace.rewound(mut w: Workspace, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
-    w.updates.push(.Rewound { thread: id })
+    w.updates.push(.In { thread: id, event: .Rewound })
     w.thread_changed(id)?
 }

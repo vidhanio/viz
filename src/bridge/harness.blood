@@ -1,0 +1,121 @@
+/// One vocabulary for every harness.
+///
+/// Harnesses speak ACP, but none speaks all of it, and each leaves out something else. viz wants the same of all of them, so
+/// everything it wants is bridged here: `Harness` is the only thing that talks to an `acp.Client`, and what comes out of it
+/// looks the same whichever harness is behind it. Nothing outside this namespace may know what a harness lacks.
+///
+/// Each gap has a file of its own, which takes what ACP says if the harness says it, and makes the best of it if not:
+///
+/// | File                | ACP's own way                | Otherwise                                     |
+/// |---------------------|------------------------------|-----------------------------------------------|
+/// | `instructions`      | a system prompt              | above the first prompt                        |
+/// | `settings`          | config options               | modes                                         |
+/// | `tools`             | a tool's kind                | its name, input and title, and its exit code  |
+/// | `compaction`        | `compaction_update`          | a context that shrank                         |
+///
+/// A new gap is a new file and a row here. `Harness.receive` matches every event of ACP, so a new one can't go unnoticed.
+namespace viz.bridge
+
+/// What happens in a turn.
+@derive(Eq, Show)
+pub enum News {
+    Text(str)
+    Thought(str)
+    /// A tool call started or changed. This is all of it, as it is now.
+    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus }
+    /// The whole plan, as it is now.
+    Plan(Vec<acp.PlanStep>)
+    /// How full the context is, and what the session has cost.
+    Context(acp.Usage)
+    Compaction { id: acp.CompactionId, state: viz.transcript.Compaction }
+    /// What the turn that just ended took.
+    Took(acp.Tokens)
+    Permission { id: jsonrpc.Id, title: str, choices: Vec<acp.Choice> }
+    Form { id: jsonrpc.Id, message: str, schema: str }
+}
+
+/// What a harness says.
+@derive(Eq, Show)
+pub enum Said {
+    /// The session is open.
+    Opened(acp.SessionId)
+    /// What it offers, or what it is set to, changed.
+    Settings
+    News(News)
+    /// This tool is done and may have written files.
+    Wrote(acp.ToolCallId)
+    Ended { cancelled: bool }
+}
+
+pub struct Harness {
+    priv client: acp.Client
+    /// Where the agent works.
+    priv root: str
+    priv brief: Option<str>
+    priv room: Room = Room {}
+}
+
+/// Opens a session in `root`. `brief` is what the agent should know about where it runs.
+pub fn Harness.open(root: str, origin: acp.Origin, brief: Option<str>) -> Harness fails { acp.Error } {
+    Harness { client: acp.Client.new(root, origin.clone(), brief)?, root: root.clone(), brief: brief.clone() }
+}
+
+/// Everything to send it.
+pub fn Harness.take_output(mut h: Harness) -> std.bytes.Bytes { h.client.take_output() }
+
+/// Starts a turn. `opening` says that nothing was asked in the session yet.
+pub fn Harness.prompt(mut h: Harness, words: str, opening: bool) fails { acp.Error } {
+    let missing: Option<str> = if opening && !h.client.is_instructed() { h.brief.clone() } else { .None }
+    h.client.prompt(with_brief(words, missing))?
+}
+
+pub fn Harness.cancel(mut h: Harness) fails { acp.Error } { h.client.cancel()? }
+
+/// Answers a `Permission`. No choice declines it.
+pub fn Harness.choose(mut h: Harness, id: jsonrpc.Id, choice: Option<acp.ChoiceId>) { h.client.choose(id, choice) }
+
+/// Answers a `Form` with a JSON object. No content declines it.
+pub fn Harness.submit(mut h: Harness, id: jsonrpc.Id, content: Option<str>) { h.client.submit(id, content) }
+
+/// Everything there is to choose, set as it now is.
+pub fn Harness.settings(h: Harness) -> Vec<viz.settings.Setting> { settings_of(h.client.modes(), h.client.options()) }
+
+/// Whether it has yet to answer the last `set`. Another one has to wait.
+pub fn Harness.is_setting(h: Harness) -> bool { h.client.is_setting() }
+
+pub fn Harness.set(mut h: Harness, step: viz.settings.Step) fails { acp.Error } {
+    match step.control {
+        .Mode => h.client.set_mode(acp.ModeId.new(step.value))?
+        .Select => h.client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
+        .Switch => h.client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
+    }
+}
+
+/// Takes one line, and returns what it means, in order.
+pub fn Harness.receive(mut h: Harness, line: [u8]) -> Vec<Said> fails { acp.Error } {
+    let .Some(event) = h.client.receive(line)? else { return [] }
+    match event {
+        .Ready { session } => [.Opened(session.clone())]
+        .Settings => [.Settings]
+        .Text(text) => [.News(.Text(text.clone()))]
+        .Thought(text) => [.News(.Thought(text.clone()))]
+        .Tool(call) => {
+            let act = act_of(call, h.root)
+            let status = status_of(call, act)
+            let news = Said.News(.Tool { id: call.id.clone(), act, status })
+            if may_have_written(call) { [news, .Wrote(call.id.clone())] } else { [news] }
+        }
+        .Plan(steps) => [.News(.Plan(steps.clone()))]
+        .Usage(usage) => [Said.News(news.clone()) for news in h.room.now(usage)]
+        .Compaction(compaction) => [.News(h.room.compacting(compaction))]
+        .Permission { id, title, choices } => [.News(.Permission { id: id.clone(), title: title.clone(), choices: choices.clone() })]
+        .Form { id, message, schema } => [.News(.Form { id: id.clone(), message: message.clone(), schema: schema.clone() })]
+        .Ended { reason, took } => {
+            let end = Said.Ended { cancelled: reason is .Cancelled }
+            // Claude counts nothing for a turn that only compacts, which is no count at all.
+            if took is .Some(tokens) && tokens.total_tokens > 0 { [.News(.Took(tokens)), end] } else { [end] }
+        }
+        // Nothing shows these yet.
+        .Commands(_) | .Title(_) => []
+    }
+}

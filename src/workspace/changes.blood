@@ -10,5 +10,5 @@ fn Workspace.changes(w: Workspace, id: viz.types.ThreadId, turn: Option<viz.type
         if turn is .Some(one) { viz.git.changed_in(thread.cwd, id, one)? } else { viz.git.changed_since(thread.cwd, id, turns)? }
     } catch { e => return refused(e.message()) }
     let .Some(change) = found else { return refused("viz has no snapshots of that. It takes them around each turn, inside a Git repository") }
-    .Changes { change }
+    .Diff { change }
 }

@@ -5,9 +5,7 @@ namespace viz.workspace
 fn settle_all(offered: [viz.settings.Setting], old: [viz.settings.Pick], more: [viz.settings.Pick]) -> Vec<viz.settings.Pick>
     fails { viz.settings.NotOffered }
 {
-    let settled: Vec<viz.settings.Pick> = []
-    for pick in more { settled.push(viz.settings.settle(offered, pick)?) }
-    viz.settings.merge(old, settled)
+    viz.settings.merge(old, [viz.settings.settle(offered, pick)? for pick in more])
 }
 
 /// A harness's seat in a thread, or an empty one.
@@ -52,25 +50,22 @@ fn Workspace.learn(mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.
     w.thread_changed(id)?
 }
 
-/// What there is to choose from `harness` in the thread, or in a new one.
-fn Workspace.settings(w: Workspace, thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName>) -> Step needs { sql.Db } fails { sql.Error } {
-    let found: Option<viz.store.Thread> = if thread is .Some(id) { viz.store.thread(id)? } else { .None }
-    if thread is .Some(id) && found is .None { return .Answered(refused("there is no thread $id")) }
-    let wanted: Option<viz.types.HarnessName> = match (harness, found) {
-        (.Some(name), _) => .Some(name.clone())
-        (.None, .Some(t)) => .Some(t.harness.clone())
-        (.None, .None) => w.default_harness.clone()
-    }
-    let .Some(name) = wanted else { return .Answered(refused("say which harness")) }
+/// What there is to choose in a new thread on `harness`.
+fn Workspace.offers(w: Workspace, harness: Option<viz.types.HarnessName>) -> Step {
+    let .Some(name) = if harness is .Some { harness.clone() } else { w.default_harness.clone() } else { return .Answered(refused("say which harness")) }
     let config = w.harnesses.get(name) catch { std.NotFound {} => return .Answered(refused("no harness is called $name")) }
-    let .Some(t) = found else {
-        let place = viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .New }
-        return .Visit(Visit { place, picks: [], reason: .Look })
-    }
-    let seat = seat_in(t.id, name)?
+    .Visit(Visit { place: viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .New }, picks: [], reason: .Look })
+}
+
+/// What there is to choose in the thread, on its own harness or on `harness`.
+fn Workspace.settings(w: Workspace, id: viz.types.ThreadId, harness: Option<viz.types.HarnessName>) -> Step needs { sql.Db } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    let name = if harness is .Some(other) { other.clone() } else { thread.harness.clone() }
+    let config = w.harnesses.get(name) catch { std.NotFound {} => return .Answered(refused("no harness is called $name")) }
+    let seat = seat_in(id, name)?
     // It said so when its turn began, and has no time for questions now.
-    if w.find(t.id) is .Some && name == t.harness { return .Answered(.Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }) }
-    .Visit(Visit { place: w.place_in(t, name, config, seat), picks: seat.picks, reason: .Look })
+    if w.find(id) is .Some && name == thread.harness { return .Answered(.Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }) }
+    .Visit(Visit { place: w.place_in(thread, name, config, seat), picks: seat.picks, reason: .Look })
 }
 
 /// The session that was needed is ready, or isn't for a reason.
@@ -88,7 +83,7 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
             .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
         }
         .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
-        .Create { thread, wish } => w.make(wish, harness, .Some(Ready { thread, said: said.clone() }), now)?
+        .Create { thread, wish, key } => w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
     }
 }
 

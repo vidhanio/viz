@@ -88,6 +88,6 @@ priv fn shared(machine: viz.types.MachineName, room: str) -> Vec<str> {
 /// The last thing in `text`, which is where programs say what went wrong.
 fn last_line(text: str) -> str {
     let last = "it gave no reason"
-    for line in std.text.split(text, "\n") { if !std.text.trim(line).is_empty() { last = std.text.trim(line).clone() } }
+    for line in std.text.lines(text) { if !std.text.trim(line).is_empty() { last = std.text.trim(line).clone() } }
     last
 }

@@ -1,48 +1,13 @@
 #!/usr/bin/env bash
-# Build serially. Blood refuses two builds of a workspace at once.
-# tools/build DIR             always build viz and both fakes for the gate
-# tools/build DIR --preview   reuse unchanged viz and harness builds for tools/tui
+# tools/build DIR   build viz and the fake agent into DIR. What hasn't changed takes Blood no time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
-out=${1:?usage: tools/build DIR [--preview]}
-cache=.blood/preview
-targets=(viz.main:viz fake_agent.main:harness)
-if [ "${2:-}" = --preview ]; then
-  mkdir -p "$cache"
-  exec 9>"$cache/lock"
-  flock -n 9 || { echo "Waiting for another preview build…" >&2; flock 9; }
-else
-  targets+=(fake_discord.main:discord)
-fi
-
-# Include paths as well as contents so deleting or moving a module invalidates the build.
-fingerprint() {
-  {
-    command -v blood
-    blood --version
-    sha256sum tools/build workspace.blood package.blood package.lock flake.nix flake.lock
-    find "$@" -type f -name '*.blood' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
-  } | sha256sum
-}
-
-for pair in "${targets[@]}"; do
-  entry=${pair%:*}
-  name=${pair#*:}
-  if [ "${2:-}" = --preview ]; then
-    if [ "$name" = viz ]; then key=$(fingerprint src pkg); else key=$(fingerprint tools/fake-agent pkg/acp); fi
-    if [ -x "$cache/$name" ] && [ -f "$cache/$name.key" ] && [ "$key" = "$(<"$cache/$name.key")" ]; then
-      cp "$cache/$name" "$out/$name"
-      continue
-    fi
-    echo "Building $name… (this can take a minute)" >&2
-  fi
-  blood build "$entry" -o "$out/$name" >"$out/build" 2>&1 || { cat "$out/build" >&2; exit 1; }
-  if [ "${2:-}" = --preview ]; then
-    cp "$out/$name" "$cache/$name.new"
-    printf '%s\n' "$key" >"$cache/$name.key.new"
-    mv "$cache/$name.new" "$cache/$name"
-    mv "$cache/$name.key.new" "$cache/$name.key"
-  fi
+out=${1:?usage: tools/build DIR}
+# Blood refuses two builds of a workspace at once.
+mkdir -p .blood
+exec 9>.blood/build.lock
+flock 9
+for pair in viz.main:viz fake_agent.main:harness; do
+  log=$(blood build "${pair%:*}" -o "$out/${pair#*:}" 2>&1) || { echo "$log" >&2; exit 1; }
 done
-if [ -f "$out/build" ]; then rm "$out/build"; fi

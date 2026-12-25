@@ -7,8 +7,6 @@ struct Live {
     harness: viz.types.HarnessName
     bot: Option<viz.types.BotName>
     source: Option<viz.connector.Source>
-    /// Whether the bot has done anything anywhere but in viz.
-    reached_out: bool
     turn: viz.types.TurnId
     lane: Lane
     transcript: viz.transcript.Transcript
@@ -32,7 +30,7 @@ fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool, now: viz.ty
     lane.add(prompt)
     viz.store.save_followup(w.live[i].thread, lane.followup, now)?
     w.live[i].lane = lane
-    w.updates.push(.Followup { thread: w.live[i].thread, prompt: w.live[i].lane.followup.clone() })
+    w.updates.push(.In { thread: w.live[i].thread, event: .Followup { prompt: w.live[i].lane.followup.clone() } })
     if hurry || w.live[i].lane.settle_due(now) { w.hurry(i) }
 }
 
@@ -44,7 +42,7 @@ fn Workspace.hurry(mut w: Workspace, i: u64) {
 fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<str> needs { sql.Db } fails { sql.Error } {
     if w.live[i].lane.followup is .None { return .None }
     viz.store.save_followup(w.live[i].thread, .None, now)?
-    w.updates.push(.Followup { thread: w.live[i].thread, prompt: .None })
+    w.updates.push(.In { thread: w.live[i].thread, event: .Followup { prompt: .None } })
     w.live[i].lane.take_back()
 }
 
@@ -76,7 +74,7 @@ fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind
     let id = w.live[i].next_question
     w.live[i].next_question = id.next()
     w.live[i].questions.push(Asked { rpc: rpc.clone(), question: viz.protocol.Question { id, text: text.clone(), kind } })
-    w.updates.push(.Questions { thread: w.live[i].thread, questions: w.live[i].open_questions() })
+    w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: w.live[i].open_questions() } })
     w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
 }
 
@@ -99,7 +97,7 @@ fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.
         }
         let _ = w.live[i].questions.remove(n) ?? { return .Done }
         w.live[i].commands.push(command)
-        w.updates.push(.Questions { thread, questions: w.live[i].open_questions() })
+        w.updates.push(.In { thread, event: .Questions { questions: w.live[i].open_questions() } })
         return .Done
     }
     refused("that question was already answered")

@@ -30,8 +30,7 @@ fn wrap(text: str, caret: u64, width: u64, method: ui.tokens.WidthMethod = .Unic
         rows[last] = Row { next: limit + 1, ..rows[last] }
         from = limit + 1
     }
-    let row = rows.len() - 1
-    for i in 0..rows.len() { if caret < rows[i].next { row = i; break } }
+    let row = rows.find_index({ r => caret < r.next }) ?? rows.len() - 1
     let at = std.num.min(caret, rows[row].end)
     Wrapped { rows, row, col: ui.tokens.str_width_with(text[rows[row].start..at], method) }
 }
@@ -50,24 +49,20 @@ fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u6
 /// Replaces the draft with an older or newer prompt of this thread. The draft comes back after the newest.
 fn Screen.recall(mut s: Screen, older: bool) {
     let prompts = [past.turn.prompt.clone() for past in s.model.turns if past.turn.source is .None]
-    let at = s.recalled ?? prompts.len()
+    let at = if s.recalled is .Some(one) { one.at } else { prompts.len() }
     if older && at == 0 || !older && at >= prompts.len() { return }
-    if s.recalled is .None { s.unsent = s.editor.text() }
+    let draft = if s.recalled.take() is .Some(one) { one.draft } else { s.editor.text() }
     let next = if older { at - 1 } else { at + 1 }
-    if next == prompts.len() {
-        s.recalled = .None
-        s.editor.set_text(std.mem.take(mut s.unsent))
-    } else {
-        s.recalled = .Some(next)
-        s.editor.set_text(prompts[next].clone())
-    }
+    if next == prompts.len() { s.editor.set_text(draft); return }
+    s.recalled = .Some(Recalled { at: next, draft })
+    s.editor.set_text(prompts[next])
 }
 
 /// Puts `prompt` back in the box to be changed, before anything written since.
 fn Screen.bring_back(mut s: Screen, prompt: str) {
-    let draft = if s.mode == .Write { s.editor.text() } else { s.saved.clone() }
+    let draft = if s.popup is .Some(open) { open.draft.text() } else { s.editor.text() }
     let all = if std.text.trim(draft).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
-    if s.mode == .Write { s.editor.set_text(all) } else { s.saved = all }
+    if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: Editor.new(all) }) } else { s.editor.set_text(all) }
     s.recalled = .None
 }
 

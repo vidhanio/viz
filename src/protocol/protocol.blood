@@ -4,67 +4,83 @@ namespace viz.protocol
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
-    Harnesses
-    /// The same of another machine.
-    HarnessesOn { machine: viz.types.MachineName }
+    /// Something for one thread. It goes to the machine that the thread runs on.
+    To { thread: viz.types.ThreadId, ask: Ask }
     Threads
-    /// Works in `dir`, or in a new worktree of its repository on `branch`. `parent` is the thread that asked for it.
-    Create {
-        dir: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str, parent: Option<viz.types.ThreadId>,
-        @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [],
-    }
-    /// The same on another machine: in `dir` over there, or in its checkout of the repository that `from` is in here.
-    CreateOn {
-        machine: viz.types.MachineName, dir: Option<str>, from: str, branch: Option<str>, harness: Option<viz.types.HarnessName>, title: str,
-        parent: Option<viz.types.ThreadId>, @std.Json(omit_empty) picks: Vec<viz.settings.Pick> = [],
-    }
-    /// What one machine's viz asks of another's for `CreateOn`. The answer is as for `Create`.
-    Host { order: viz.away.Order }
-    Open { thread: viz.types.ThreadId }
-    /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
-    Send { thread: viz.types.ThreadId, prompt: str, hurry: bool }
-    /// Cuts the running turn off for what is waiting.
-    Hurry { thread: viz.types.ThreadId }
-    /// Takes back what is waiting.
-    Unsend { thread: viz.types.ThreadId }
-    /// Stops the running turn, and takes back what is waiting.
-    Stop { thread: viz.types.ThreadId }
-    /// Takes back the thread's last turn, or `from` and all that followed it, with what they did to files.
-    Undo { thread: viz.types.ThreadId, from: Option<viz.types.TurnId> }
-    /// Takes back the latest undo, unless there was a turn since.
-    Redo { thread: viz.types.ThreadId }
-    /// What `turn` did to files, or everything since the thread began.
-    Changes { thread: viz.types.ThreadId, turn: Option<viz.types.TurnId> }
-    /// Moves a thread to another harness, or changes what its harness is set to, from its next turn on.
-    Set { thread: viz.types.ThreadId, harness: Option<viz.types.HarnessName>, picks: Vec<viz.settings.Pick> }
-    /// What there is to choose in a thread, or in a new one on `harness`.
-    Settings { thread: Option<viz.types.ThreadId>, harness: Option<viz.types.HarnessName> }
-    /// What there is to choose in a new thread on another machine.
-    SettingsOn { machine: viz.types.MachineName, harness: Option<viz.types.HarnessName> }
-    /// Answers a question. No `answer` declines it.
-    Answer { thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str> }
-    Rename { thread: viz.types.ThreadId, title: str }
-    Archive { thread: viz.types.ThreadId, archived: bool }
-    Delete { thread: viz.types.ThreadId }
-    /// Gives the thread a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
-    Remind { thread: viz.types.ThreadId, when: str, prompt: str }
+    Create { wish: Wish }
+    /// What threads can run on, here or `on` another machine.
+    Harnesses { on: Option<viz.types.MachineName> = .None }
+    /// What there is to choose in a new thread on `harness`, here or `on` another machine.
+    Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
     Timers
     Forget { timer: viz.types.TimerId }
-    /// Gives another bot a message from the bot whose thread this is.
-    Message { thread: viz.types.ThreadId, bot: viz.types.BotName, text: str }
-    /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
-    Discord { thread: viz.types.ThreadId, action: viz.connector.discord.Action }
     /// Finds old turns by their words, on every machine.
     Search { query: str }
+    /// What one machine's viz asks of another's for `Create`. The answer is the same.
+    Host { order: viz.away.Order }
     /// What one machine's viz asks of another's for `Search`.
     SearchHere { query: str }
+}
+
+/// What can be asked of a thread.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Ask {
+    Show
+    /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
+    Send { prompt: str, hurry: bool = false }
+    /// Cuts the running turn off for what is waiting.
+    Hurry
+    /// Takes back what is waiting.
+    Unsend
+    /// Stops the running turn, and takes back what is waiting.
+    Stop
+    /// Takes back the last turn, or `from` and all that followed it, with what they did to files.
+    Undo { from: Option<viz.types.TurnId> = .None }
+    /// Takes back the latest undo, unless there was a turn since.
+    Redo
+    /// What `turn` did to files, or everything since the thread began.
+    Diff { turn: Option<viz.types.TurnId> = .None }
+    /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
+    Set { harness: Option<viz.types.HarnessName> = .None, picks: Vec<viz.settings.Pick> = [] }
+    /// What there is to choose, on its own harness or if it moved to `harness`.
+    Settings { harness: Option<viz.types.HarnessName> = .None }
+    /// Answers a question. No `answer` declines it.
+    Answer { question: viz.types.QuestionId, answer: Option<str> }
+    Rename { title: str }
+    Archive { archived: bool }
+    Delete
+    /// Gives it a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
+    Remind { when: str, prompt: str }
+    /// Gives another bot a message from the bot whose thread this is.
+    Message { bot: viz.types.BotName, text: str }
+    /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
+    Discord { action: viz.connector.discord.Action }
+}
+
+/// What is wanted of a new thread.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Wish {
+    /// The machine it runs on, if it isn't this one.
+    pub on: Option<viz.types.MachineName> = .None
+    /// The directory it was asked for in, on this machine. It works there, or in the other machine's checkout of the same repository.
+    pub from: str
+    /// Where it works instead: as seen from `from`, or a whole path on the other machine.
+    pub dir: Option<str> = .None
+    /// Works in a new worktree of the repository, on this branch.
+    pub branch: Option<str> = .None
+    pub harness: Option<viz.types.HarnessName> = .None
+    pub title: str
+    /// The thread that asked for it.
+    pub parent: Option<viz.types.ThreadId> = .None
+    pub picks: Vec<viz.settings.Pick> = []
 }
 
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Reply {
     /// What threads can run on: harnesses, and other `machines` by name. Of whichever machine was asked.
-    Harnesses { names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
+    Harnesses { harnesses: Vec<Harness>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
     /// Of this machine and every other one. Those of a `silent` machine are as they were last seen.
     Threads { threads: Vec<viz.store.Thread>, silent: Vec<viz.types.MachineName> }
@@ -72,13 +88,13 @@ pub enum Reply {
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
     /// `followup` is what waits for the running turn.
-    Opened { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str> }
+    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str> }
     /// This was waiting, and won't run now.
     Unsent { prompt: str }
     /// `prompt` is what the first of the undone turns was asked.
     Undone { prompt: str, restored: viz.git.Restored }
     Redone { prompt: str, restored: viz.git.Restored }
-    Changes { change: viz.change.Change }
+    Diff { change: viz.change.Change }
     Timers { timers: Vec<viz.store.Timer> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
@@ -89,40 +105,9 @@ pub enum Reply {
     Refused { why: str }
 }
 
-/// The thread a request is about, if it is about one.
-pub fn Request.thread(r: Request) -> Option<viz.types.ThreadId> {
-    match r {
-        .Open { thread } | .Send { thread, .. } | .Hurry { thread } | .Unsend { thread } | .Stop { thread } | .Undo { thread, .. } | .Redo { thread }
-        | .Changes { thread, .. } | .Set { thread, .. } | .Answer { thread, .. } | .Rename { thread, .. } | .Archive { thread, .. } | .Delete { thread }
-        | .Remind { thread, .. } | .Message { thread, .. } | .Discord { thread, .. } => .Some(thread)
-        .Settings { thread, .. } => thread
-        .Harnesses | .HarnessesOn { .. } | .SettingsOn { .. } | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => .None
-    }
-}
-
-/// The same request about the thread that goes by `thread` elsewhere.
-pub fn Request.about(r: Request, thread: viz.types.ThreadId) -> Request {
-    match r {
-        .Open { .. } => .Open { thread }
-        .Send { prompt, hurry, .. } => .Send { thread, prompt: prompt.clone(), hurry }
-        .Hurry { .. } => .Hurry { thread }
-        .Unsend { .. } => .Unsend { thread }
-        .Stop { .. } => .Stop { thread }
-        .Undo { from, .. } => .Undo { thread, from }
-        .Redo { .. } => .Redo { thread }
-        .Changes { turn, .. } => .Changes { thread, turn }
-        .Set { harness, picks, .. } => .Set { thread, harness: harness.clone(), picks: picks.clone() }
-        .Settings { harness, .. } => .Settings { thread: .Some(thread), harness: harness.clone() }
-        .Answer { question, answer, .. } => .Answer { thread, question, answer: answer.clone() }
-        .Rename { title, .. } => .Rename { thread, title: title.clone() }
-        .Archive { archived, .. } => .Archive { thread, archived }
-        .Delete { .. } => .Delete { thread }
-        .Remind { when, prompt, .. } => .Remind { thread, when: when.clone(), prompt: prompt.clone() }
-        .Message { bot, text, .. } => .Message { thread, bot: bot.clone(), text: text.clone() }
-        .Discord { action, .. } => .Discord { thread, action: action.clone() }
-        .Harnesses | .HarnessesOn { .. } | .SettingsOn { .. } | .Threads | .Create { .. } | .CreateOn { .. } | .Host { .. } | .Timers | .Forget { .. } | .Search { .. } | .SearchHere { .. } => r.clone()
-    }
-}
+/// A harness: what viz calls it, and what people do.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Harness { pub id: viz.types.HarnessName, pub name: str }
 
 /// Which protocol this program speaks. Any change to a message changes it, so programs that agree on it understand each other.
 pub fn dialect() -> str {
@@ -156,32 +141,30 @@ pub enum QuestionKind {
     Form { schema: str }
 }
 
-/// Something changed. Applying every update to an opened thread keeps it current.
+/// Something changed. Applying every update to a thread that was shown keeps it current.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "changed", rename_all: "snake_case")
 pub enum Update {
     Thread { thread: viz.store.Thread }
     Deleted { thread: viz.types.ThreadId }
-    Turn { thread: viz.types.ThreadId, turn: viz.store.Turn }
-    /// Turns were undone or redone. Open the thread again to see which are left.
-    Rewound { thread: viz.types.ThreadId }
-    /// The entry at `place` in the turn is now this.
-    Entry { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
-    /// The words at `place` go on with `more`, which begins `from` bytes in.
-    Grew { thread: viz.types.ThreadId, turn: viz.types.TurnId, place: u64, from: u64, more: str }
-    Questions { thread: viz.types.ThreadId, questions: Vec<Question> }
-    /// What waits for the running turn is now this.
-    Followup { thread: viz.types.ThreadId, prompt: Option<str> }
+    In { thread: viz.types.ThreadId, event: Event }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
     /// Another machine fell silent, or can be heard again. What its threads did meanwhile wasn't told, so look again.
     Machine { machine: viz.types.MachineName, silent: bool }
 }
 
-pub fn Update.thread(u: Update) -> Option<viz.types.ThreadId> {
-    match u {
-        .Thread { thread } => .Some(thread.id)
-        .Deleted { thread } | .Turn { thread, .. } | .Rewound { thread } | .Entry { thread, .. } | .Grew { thread, .. } | .Questions { thread, .. }
-        | .Followup { thread, .. } => .Some(thread)
-        .Did { .. } | .Machine { .. } => .None
-    }
+/// What happened in a thread.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Event {
+    Turn { turn: viz.store.Turn }
+    /// Turns were undone or redone. Ask for the thread again to see which are left.
+    Rewound
+    /// The entry at `place` in the turn is now this.
+    Entry { turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
+    /// The words at `place` go on with `more`, which begins `from` bytes in.
+    Grew { turn: viz.types.TurnId, place: u64, from: u64, more: str }
+    Questions { questions: Vec<Question> }
+    /// What waits for the running turn is now this.
+    Followup { prompt: Option<str> }
 }

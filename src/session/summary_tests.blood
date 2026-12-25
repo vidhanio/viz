@@ -1,0 +1,26 @@
+namespace viz.session
+
+test "tokens are counted as people do" {
+    assert [count(n) for n in [0u64, 840, 1000, 8200, 9960, 64_000, 199_600, 999_600, 1_000_000, 1_048_576, 1_250_000]]
+        == ["0", "840", "1k", "8.2k", "10k", "64k", "200k", "1M", "1M", "1M", "1.3M"]
+}
+
+priv fn past(move entries: Vec<viz.transcript.Entry>, over: bool) -> viz.protocol.PastTurn {
+    let ending: Option<viz.store.Ending> = if over { .Some(viz.store.Ending { how: .Cancelled, at: viz.types.Moment { ms: 2 } }) } else { .None }
+    viz.protocol.PastTurn { turn: viz.store.Turn { id: viz.types.TurnId.new(1), prompt: "/compact", source: .None, started_at: viz.types.Moment { ms: 1 }, ending }, entries }
+}
+
+priv fn filled(n: u64) -> viz.transcript.Entry { .Usage { context: acp.Usage { used: n, size: 200_000, cost: .None } } }
+
+priv fn compacted(move state: viz.transcript.Compaction) -> viz.transcript.Entry { .Compacted { id: acp.CompactionId.new("c"), state } }
+
+test "a compaction says what it took out, if anyone knows" {
+    let before = past([filled(180_000)], true)
+    assert compaction_text([before.clone(), past([compacted(.Done), filled(12_000), filled(50_000)], false)], 1, 0) == "Context compacted  180k → 12k"
+    assert compaction_text([before.clone(), past([compacted(.Done)], false)], 1, 0) == "Context compacted"
+    assert compaction_text([past([compacted(.Done), filled(12_000)], false)], 0, 0) == "Context compacted"
+    assert compaction_text([before.clone(), past([compacted(.Done), filled(180_000)], false)], 1, 0) == "Context compacted"
+    assert compaction_text([past([compacted(.Running)], false)], 0, 0) == "Compacting context…"
+    assert compaction_text([past([compacted(.Running)], true)], 0, 0) == "Compaction cut off"
+    assert compaction_text([past([compacted(.Failed { error: .Some("no room") })], true)], 0, 0) == "Compaction failed: no room"
+}

@@ -22,7 +22,7 @@ pub fn Origin.parse(url: str) -> Option<Origin> {
     // A port is about how to get there.
     let host = std.text.ascii_lower_str(std.text.split(named[named.len() - 1], ":")[0])
     let path = std.text.trim_matches(parts[1], "/")
-    let bare = if path.ends_with(".git") { path[..path.len() - 4].clone() } else { path.clone() }
+    let bare = path.strip_suffix(".git") ?? path.clone()
     if host.is_empty() || bare.is_empty() { return .None }
     .Some(Origin { text: "$host/$bare" })
 }

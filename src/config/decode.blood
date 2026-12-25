@@ -1,36 +1,24 @@
 /// TOML tables decoded as JSON by the derived spec types.
 namespace viz.config
 
-/// Rejects any key in `value`'s table outside `keys`, naming the full path.
-priv fn known(value: toml.Value, path: str, keys: [str]) fails { Error } {
-    let .Table { entries } = value else { return }
-    for entry in entries {
-        let ok = false
-        for key in keys { if key == entry.key { ok = true } }
-        if !ok {
-            let at = if path == "" { entry.key.clone() } else { "${path}.${entry.key}" }
-            fail Error { message: "${at}: unknown key" }
-        }
-    }
-}
-
 priv fn entries(move value: Option<toml.Value>, path: str) -> Vec<toml.Entry> fails { Error } {
     match move value {
         .None => []
-        .Some(v) => match move v {
-            toml.Value.Table { entries } => entries
-            _ => fail Error { message: "${path}: must be a table" }
-        }
+        .Some(.Table { entries }) => entries
+        .Some(_) => fail Error { message: "$path: must be a table" }
     }
 }
 
 priv fn decode<T: std.Json>(value: toml.Value, path: str) -> T fails { Error } {
     std.json.decode<T>(toml.encode_json(value, false)) catch {
+        // What `deny_unknown_fields` says.
+        std.json.Bad { field: .Some(key), expected: "a known field", .. } => {
+            fail Error { message: if path == "" { "$key: unknown key" } else { "$path.$key: unknown key" } }
+        }
         std.json.Bad { field, expected, found, .. } => {
-            let at = field ?? ""
-            let at = if at == "" { path.clone() } else { "${path}: ${at}" }
-            let found = std.text.replace("${found}", "Token.", "")
-            fail Error { message: "${at}: expected ${expected}, found ${found}" }
+            let place = field ?? ""
+            let at = if path == "" { place } else if place == "" { path.clone() } else { "$path: $place" }
+            fail Error { message: "$at: expected $expected, found ${"$found".replace("Token.", "")}" }
         }
     }
 }

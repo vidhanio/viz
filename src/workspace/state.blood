@@ -59,11 +59,13 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
         for place in std.mem.take(mut live.touched) {
             let (thread, turn) = (live.thread, live.turn)
             let from = if live.told.0 == place { live.told.1 } else { 0 }
-            let entry = live.transcript.entries()[place].clone()
-            let words = entry.spoken()
-            live.told = (place, words.len())
-            // A long answer would otherwise be sent whole for every few words.
-            w.updates.push(if from > 0 { .Grew { thread, turn, place, from, more: words[from..].clone() } } else { .Entry { thread, turn, place, entry } })
+            let entry = live.transcript.entries()[place]
+            live.told = (place, match entry { .Text { text } | .Thought { text } => text.len(), _ => 0 })
+            w.updates.push(.In { thread, event: match entry {
+                // A long answer would otherwise be sent whole for every few words.
+                .Text { text } | .Thought { text } if from > 0 => .Grew { turn, place, from, more: text[from..].clone() }
+                _ => .Entry { turn, place, entry: entry.clone() }
+            } })
         }
     }
     std.mem.take(mut w.updates)
@@ -83,8 +85,8 @@ pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: s
 /// Gives every due timer's prompt to its thread. Returns when the next one is due.
 pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<viz.types.Moment> needs { sql.Db } fails { sql.Error } {
     for timer in viz.store.timers()? {
-        if timer.due_at > now { return .Some(timer.due_at) }
-        let cron: Option<viz.timer.Cron> = if timer.repeat is .Some(repeat) { .Some(repeat.cron.clone()) } else { .None }
+        if timer.due_at > now { break }
+        let cron = timer.repeat.clone().map({ move repeat => repeat.cron })
         let wake = viz.timer.wake(timer.due_at, cron, w.zone, now)
         if wake.fire { w.fire(timer, now)? }
         match wake.next {
@@ -92,6 +94,7 @@ pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<
             .None => { let _ = viz.store.delete_timer(timer.id)? }
         }
     }
+    // One that repeats may be due again before any that wasn't due yet.
     let left = viz.store.timers()?
     if left.is_empty() { .None } else { .Some(left[0].due_at) }
 }
@@ -113,16 +116,16 @@ fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str, pro
 pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     match step {
         .Opened(session) => if w.find_turn(turn) is .Some(i) { viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)? }
-        .Heard(event) => w.heard(turn, event, now)?
+        .Heard(news) => w.heard(turn, news, now)?
         .Settled(settings) => w.settled(turn, settings)?
         .Wrote(tool) => if change is .Some(done) { w.changed(turn, .Some(tool.clone()), done)? }
     }
 }
 
 /// The harness running `turn` did something.
-pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Event, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridge.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
-    match event {
+    match news {
         // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
         .Permission { id, title, choices } => match acp.grant(choices) {
             .Some(choice) => w.live[i].commands.push(.Choose { id: id.clone(), choice: .Some(choice) })
@@ -131,7 +134,7 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Even
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
         _ => {}
     }
-    let .Some(place) = w.live[i].transcript.apply(event) else { return }
+    let .Some(place) = w.live[i].transcript.apply(news) else { return }
     if w.live[i].unsaved != .Some(place) { w.save_streamed(i)? }
     match w.live[i].transcript.entries()[place] {
         .Text { .. } | .Thought { .. } => w.live[i].unsaved = .Some(place)
@@ -139,8 +142,8 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, event: acp.Even
     }
     if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
     // ACP can't add to a running turn. Let a sequential tool batch settle, or steer on the first post-tool speech.
-    match event {
-        .Tool(_) => if w.live[i].transcript.at_rest() { w.live[i].lane.note_rest(now) } else { w.live[i].lane.note_busy() }
+    match news {
+        .Tool { .. } | .Compaction { .. } => if w.live[i].transcript.at_rest() { w.live[i].lane.note_rest(now) } else { w.live[i].lane.note_busy() }
         .Text(_) | .Thought(_) => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
         _ => {}
     }
@@ -153,6 +156,8 @@ pub fn Workspace.settled(mut w: Workspace, turn: viz.types.TurnId, settings: Vec
     let harness = w.live[i].harness.clone()
     let seat = seat_in(id, harness)?
     let picks = viz.settings.follow(seat.picks, seat.settings, settings)
+    // A session says this before every prompt.
+    if settings == seat.settings && picks == seat.picks { return }
     viz.store.save_settings(id, harness, settings, picks)?
     w.thread_changed(id)?
 }
@@ -177,9 +182,9 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     w.rest(i)
     let nudge = end is .Completed && w.live[i].left_hanging()
     if end is .Failed { error } { w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "Something went wrong: $error") }
-    if !w.live[i].questions.is_empty() { w.updates.push(.Questions { thread, questions: [] }) }
+    if !w.live[i].questions.is_empty() { w.updates.push(.In { thread, event: .Questions { questions: [] } }) }
     // It is first in the inbox now.
-    if w.live[i].lane.take_back() is .Some { w.updates.push(.Followup { thread, prompt: .None }) }
+    if w.live[i].lane.take_back() is .Some { w.updates.push(.In { thread, event: .Followup { prompt: .None } }) }
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge { viz.store.enqueue(thread, NUDGE, .Some(.Nudge), now)? }
@@ -198,7 +203,7 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
     let turn = prompt.start(thread, now) catch { viz.store.Busy {} => fail sql.Error.Busy, _ => ? }
     viz.store.end_turn(turn, .Failed { error: why.clone() }, now)?
     w.turn_changed(thread)?
-    let bot: Option<viz.types.BotName> = match viz.store.thread(thread)? { .Some(found) => found.bot.clone(), .None => .None }
+    let bot = viz.store.thread(thread)?.and_then({ move found => found.bot })
     w.tell_person(bot, prompt.source, "I couldn't start: $why")
 }
 
@@ -214,17 +219,11 @@ fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protoco
 
 fn refused(why: str) -> viz.protocol.Reply { .Refused { why: why.clone() } }
 
-fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> {
-    for i in 0..w.live.len() { if w.live[i].thread == thread { return .Some(i) } }
-    .None
-}
+fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> { w.live.find_index({ live => live.thread == thread }) }
 
-priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> {
-    for i in 0..w.live.len() { if w.live[i].turn == turn { return .Some(i) } }
-    .None
-}
+priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> { w.live.find_index({ live => live.turn == turn }) }
 
-fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let turns: Vec<viz.protocol.PastTurn> = []
     for turn in viz.store.turns(id, .None, 50)? {
@@ -238,7 +237,7 @@ fn Workspace.open(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply ne
         .Some(i) => (w.live[i].open_questions(), w.live[i].lane.followup.clone())
         .None => ([], .None)
     }
-    .Opened { thread, turns, questions, followup }
+    .Shown { thread, turns, questions, followup }
 }
 
 fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
@@ -257,7 +256,7 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
     // Harnesses clean up old sessions.
     let whole = if seat.session is .None { "" } else { catch_up(id, missed_turns(id, .None, turn)?) }
     w.live.push(Live {
-        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), reached_out: false, turn, lane: Lane {}, transcript: viz.transcript.Transcript.new(thread.cwd),
+        thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), turn, lane: Lane {}, transcript: viz.transcript.Transcript {},
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
     let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
@@ -277,6 +276,6 @@ fn Workspace.thread_changed(mut w: Workspace, id: viz.types.ThreadId) needs { sq
 
 /// Reports the thread's latest turn, and the thread, whose status follows it.
 priv fn Workspace.turn_changed(mut w: Workspace, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
-    for turn in viz.store.turns(id, .None, 1)? { w.updates.push(.Turn { thread: id, turn: turn.clone() }) }
+    for turn in viz.store.turns(id, .None, 1)? { w.updates.push(.In { thread: id, event: .Turn { turn: turn.clone() } }) }
     w.thread_changed(id)?
 }

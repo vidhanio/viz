@@ -1,8 +1,10 @@
 namespace viz.session
 
-/// The latest reported context and plan, plus tools used across the loaded turns.
+/// The latest reported context, cache and plan, plus tools used across the loaded turns.
 pub struct Summary {
     pub usage: Option<acp.Usage> = .None
+    /// How much of what the last turn read came from the cache, in percent.
+    pub cached: Option<u64> = .None
     pub plan: Vec<acp.PlanStep> = []
     pub tools: u64 = 0
 }
@@ -14,10 +16,52 @@ pub fn Model.summary(s: Model) -> Summary {
             match entry {
                 .Tool { .. } => summary.tools += 1
                 .Usage { context } => summary.usage = .Some(context.clone())
+                .Took { tokens } => summary.cached = tokens.cached()
                 .Plan { steps } => summary.plan = steps.clone()
                 _ => {}
             }
         }
     }
     summary
+}
+
+/// A number of tokens for people: `840`, `8.2k`, `200k`, `1M`.
+pub fn count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 9950 { return short(n, 1000, "k") }
+    if n < 999_500 { return "${(n + 500) / 1000}k" }
+    short(n, 1_000_000, "M")
+}
+
+/// With one digit after the point, unless that is 0.
+priv fn short(n: u64, unit: u64, name: str) -> str {
+    let tenths = (n + unit / 20) / (unit / 10)
+    if tenths % 10 == 0 { "${tenths / 10}$name" } else { "${tenths / 10}.${tenths % 10}$name" }
+}
+
+/// What to say of the compaction at `place` in `turns[turn]`. Its harness never says how much it took out, but how full the
+/// context was before and after.
+pub fn compaction_text(turns: [viz.protocol.PastTurn], turn: u64, place: u64) -> str {
+    let past = turns[turn]
+    let .Compacted { state, .. } = past.entries[place] else { return "" }
+    match state {
+        .Running if past.turn.ending is .None => "Compacting context…"
+        .Running | .Cancelled => "Compaction cut off"
+        .Failed { error } => "Compaction failed${if error is .Some(why) { ": $why" } else { "" }}"
+        .Done => {
+            let was: Option<u64> = .None
+            for one in turns[..turn] { if last_used(one.entries) is .Some(used) { was = .Some(used) } }
+            if last_used(past.entries[..place]) is .Some(used) { was = .Some(used) }
+            let now: Option<u64> = .None
+            for entry in past.entries[place + 1..] { if entry is .Usage { context } { now = .Some(context.used); break } }
+            // One that didn't shrink was reported too early to say anything.
+            if was is .Some(before) && now is .Some(after) && after < before { "Context compacted  ${count(before)} → ${count(after)}" } else { "Context compacted" }
+        }
+    }
+}
+
+priv fn last_used(entries: [viz.transcript.Entry]) -> Option<u64> {
+    let used: Option<u64> = .None
+    for entry in entries { if entry is .Usage { context } { used = .Some(context.used) } }
+    used
 }

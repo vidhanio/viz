@@ -41,7 +41,21 @@ pub struct Places {
     pub program: str
 }
 
-/// Serves clients until a signal stops it.
+/// Another daemon answers at the socket.
+@derive(Copy, Eq, Show)
+pub struct AlreadyServing {}
+
+/// Makes way for a daemon at `socket`. Call it before touching the database, which belongs to whoever serves.
+pub fn claim(socket: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, AlreadyServing } {
+    if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail AlreadyServing {}
+    }
+    // Nobody answers, so a socket here was left by a daemon that is gone.
+    if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
+}
+
+/// Serves clients until a signal stops it. `claim` its socket first.
 pub fn serve(places: Places, config: viz.config.Config)
     needs {
         http.Tls, viz.client.Ssh, sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
@@ -207,4 +221,4 @@ fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db
 }
 
 /// The bots people can reach outside viz.
-fn connected(config: viz.config.Config) -> Vec<viz.types.BotName> { [bot.name.clone() for bot in config.bots if !bot.connectors.is_empty()] }
+fn connected(config: viz.config.Config) -> Vec<viz.types.BotName> { [bot.name.clone() for bot in config.bots if bot.discord is .Some] }

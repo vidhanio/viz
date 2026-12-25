@@ -6,53 +6,61 @@ pub fn parse(text: str) -> File fails { Error } {
     let doc = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
     }
-    known(doc, "", ["default_harness", "machines", "harnesses", "bots"])?
-    let default_harness: Option<str> = match doc.get("default_harness") {
-        .Some(value) => .Some(decode<str>(value, "default_harness")?)
-        .None => .None
+    // Decoding all of it at once would only name the last key of what is wrong, so each table goes first, by its path.
+    for entry in entries(doc.get("harnesses"), "harnesses")? { check_harness(entry.key, entry.value)? }
+    for entry in entries(doc.get("bots"), "bots")? { check_bot(entry.key, entry.value)? }
+    let file: File = decode(doc, "")?
+    for i in 0..file.machines.len() {
+        let machine = file.machines[i]
+        check_name("machines", machine)?
+        if (file.machines[..i].any { earlier => earlier == machine }) { fail Error { message: "machines: $machine is there twice" } }
     }
-    let machines: Vec<str> = match doc.get("machines") {
-        .Some(value) => decode<Vec<str>>(value, "machines")?
-        .None => []
+    file.default_harness = resolve_default(file.default_harness, file.harnesses)?
+    for name in file.bots.keys() {
+        let spec = file.bots.get_str(name) ?? { continue }
+        spec.harness = harness_of(name, spec.harness, file)?
+        file.bots.insert(name.clone(), spec)
     }
-    for i in 0..machines.len() {
-        check_name("machines", machines[i])?
-        if (machines[..i].any { earlier => earlier == machines[i] }) { fail Error { message: "machines: ${machines[i]} is there twice" } }
-    }
-    let harnesses: Map<str, HarnessSpec> = Map.new()
-    for entry in move entries(doc.get("harnesses"), "harnesses")? {
-        let toml.Entry { key: name, value } = move entry
-        check_name("harnesses", name)?
-        let path = "harnesses.${name}"
-        known(value, path, ["command", "env"])?
-        check_env(value.get("env"), "${path}.env")?
-        let spec: HarnessSpec = decode(value, path)?
-        spec.check(path)?
-        harnesses.insert(name, spec)
-    }
-    let default_harness = resolve_default(default_harness, harnesses)?
-    let bots: Vec<BotSpec> = []
-    for entry in move entries(doc.get("bots"), "bots")? {
-        let toml.Entry { key: name, value } = move entry
-        check_name("bots", name)?
-        bots.push(parse_bot(value, name, default_harness, harnesses)?)
-    }
-    File { default_harness, machines, harnesses, bots }
+    file
 }
 
 priv fn check_name(kind: str, name: str) fails { Error } {
     if !viz.types.is_name(name) { fail Error { message: "${kind}.${name}: must be 1-64 characters from a-z, A-Z, 0-9, '-', '_', and not begin with '-'" } }
 }
 
-priv fn check_secret(value: toml.Value, path: str) fails { Error } {
-    known(value, path, ["file", "env"])?
-    let _: Secret = decode(value, path)?
+priv fn check_harness(name: str, value: toml.Value) fails { Error } {
+    check_name("harnesses", name)?
+    let path = "harnesses.$name"
+    for entry in entries(value.get("env"), "$path.env")? { let _: Secret = decode(entry.value, "$path.env.${entry.key}")? }
+    let spec: HarnessSpec = decode(value, path)?
+    spec.check(path)?
 }
 
-priv fn check_env(move value: Option<toml.Value>, path: str) fails { Error } {
-    let .Some(env) = value else { return }
-    let .Table { entries } = env else { return }
-    for entry in entries { check_secret(entry.value, "${path}.${entry.key}")? }
+priv fn check_bot(name: str, value: toml.Value) fails { Error } {
+    check_name("bots", name)?
+    let path = "bots.$name"
+    if value.get("instructions") is .Some(text) { let _: Instructions = decode(text, "$path.instructions")? }
+    if value.get("discord") is .Some(table) { check_discord(table, "$path.discord")? }
+    if value.get("schedule") is .Some(list) {
+        let .Array { items } = list else { fail Error { message: "$path.schedule: must be an array of tables" } }
+        for i in 0..items.len() { let _: Schedule = decode(items[i], "$path.schedule[$i]")? }
+    }
+    let spec: BotSpec = decode(value, path)?
+    spec.check(path)?
+}
+
+priv fn check_discord(table: toml.Value, path: str) fails { Error } {
+    if table.get("token") is .Some(token) { let _: Secret = decode(token, "$path.token")? }
+    // Says which id is bad, without showing the token.
+    for key in ["users", "channels"] {
+        let .Some(.Array { items }) = table.get(key) else { continue }
+        for item in items {
+            let .Str { v: text } = item else { continue }
+            let valid = if key == "users" { (try discord.UserId.from_str(text)) is .Ok } else { (try discord.ChannelId.from_str(text)) is .Ok }
+            if !valid { fail Error { message: "$path.$key: \"$text\" is not a Discord id" } }
+        }
+    }
+    let _: DiscordSpec = decode(table, path)?
 }
 
 priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> Option<str> fails { Error } {
@@ -63,73 +71,11 @@ priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> O
     .Some(name.clone())
 }
 
-priv fn parse_bot(value: toml.Value, name: str, default_harness: Option<str>, harnesses: Map<str, HarnessSpec>) -> BotSpec fails { Error } {
-    let path = "bots.${name}"
-    known(value, path, ["harness", "instructions", "discord", "schedule"])?
-    check_instructions(value.get("instructions"), "${path}.instructions")?
-    check_discord(value.get("discord"), "${path}.discord")?
-    check_schedule(value.get("schedule"), "${path}.schedule")?
-    let has_harness = value.get("harness") is .Some
-    let spec: BotSpec = decode(value, path)?
-    spec.name = name.clone()
-    if has_harness {
-        if !harnesses.contains_str(spec.harness) {
-            fail Error { message: "${path}.harness: undefined harness \"${spec.harness}\"" }
-        }
-    } else {
-        let .Some(fallback) = default_harness else {
-            fail Error { message: "${path}.harness: must be set when there is no default harness" }
-        }
-        spec.harness = fallback.clone()
+/// The harness a bot runs on, which is the default one if it names none.
+priv fn harness_of(bot: str, named: str, file: File) -> str fails { Error } {
+    if named.is_empty() {
+        return file.default_harness.clone() ?? fail Error { message: "bots.$bot.harness: must be set when there is no default harness" }
     }
-    spec.check(path)?
-    spec
-}
-
-priv fn check_instructions(move value: Option<toml.Value>, path: str) fails { Error } {
-    let .Some(v) = value else { return }
-    if v is toml.Value.Table { .. } { known(v, path, ["file"])? }
-    let _: Instructions = decode(v, path)?
-}
-
-priv fn check_discord(move value: Option<toml.Value>, path: str) fails { Error } {
-    let .Some(v) = value else { return }
-    known(v, path, ["token", "users", "channels", "gateway", "api"])?
-    match v.get("token") {
-        .Some(token) => check_secret(token, "${path}.token")?
-        .None => ()
-    }
-    let _: DiscordSpec = decode(v, path) catch {
-        error => {
-            // Include the bad id in the diagnostic without showing the token.
-            for key in ["users", "channels"] {
-                let .Some(.Array { items }) = v.get(key) else { continue }
-                for item in items {
-                    let .Str { v: text } = item else { continue }
-                    let valid = if key == "users" {
-                        (try discord.UserId.from_str(text)) is .Ok
-                    } else {
-                        (try discord.ChannelId.from_str(text)) is .Ok
-                    }
-                    if !valid { fail Error { message: "${path}.$key: \"$text\" is not a Discord id" } }
-                }
-            }
-            fail error
-        }
-    }
-}
-
-priv fn check_schedule(move value: Option<toml.Value>, path: str) fails { Error } {
-    let .Some(v) = value else { return }
-    let items: Vec<toml.Value> = match move v {
-        toml.Value.Array { items } => items
-        _ => fail Error { message: "${path}: must be an array of tables" }
-    }
-    let i: u64 = 0
-    for item in move items {
-        let at = "${path}[${i}]"
-        known(item, at, ["name", "cron", "prompt"])?
-        let _: Schedule = decode(item, at)?
-        i += 1
-    }
+    if !file.harnesses.contains_str(named) { fail Error { message: "bots.$bot.harness: undefined harness \"$named\"" } }
+    named.clone()
 }

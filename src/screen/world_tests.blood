@@ -25,7 +25,7 @@ priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
 /// A repository at `/repo`, and a config with one harness.
 fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
     std.sys.Fs.make_dir_all("/repo/.git")?
-    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
     viz.config.load("/config.toml", "/")?
 }
 
@@ -92,7 +92,7 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited"), std.sys.SystemStdio,
     } {
-        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/")?
@@ -143,7 +143,7 @@ priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.F
     if insist(.Threads)? is .Threads { threads } {
         for t in threads {
             said.push("[")
-            if insist(.Open { thread: t.id })? is .Opened { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
+            if insist(.To { thread: t.id, ask: .Show })? is .Shown { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
             said.push("]")
         }
     }
@@ -152,8 +152,10 @@ priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.F
     struck
 }
 
-test "screen sends every prompt exactly once, whichever call to the daemon fails" {
-    let n: u64 = 0
+test "screen sends every prompt exactly once, whichever call to the daemon fails" (seed: u64) {
+    // Eight seeds share one order of events and split its failures: between them they strike each call once.
+    let order = seed / 8
+    let n = seed % 8
     loop {
         let env = std.sys.EnvMap.from([])?
         let struck = provide {
@@ -161,12 +163,12 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
             viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
         } {
             std.sys.Fs.make_dir_all("/repo/.git")?
-            std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+            std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
             let config = viz.config.load("/config.toml", "/")?
-            provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+            provide { viz.daemon.Links.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
         }
         if !struck { break }
-        n += 1
+        n += 8
     }
     assert n > 20
 }
@@ -183,24 +185,28 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
             watch(mut s)
             say(mut s, "hello")
             watch(mut s)
-            assert_shows(mut s, ["Small · Low · mock"])
+            assert_shows(mut s, ["Mock Code · Small · Low · Build"])
             say(mut s, "/model")
             assert_shows(mut s, ["Choose model"])
             act(mut s, terminal.KEY_DOWN)
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            assert_shows(mut s, ["Large · Low · mock"])
+            assert_shows(mut s, ["Mock Code · Large · Low · Build"])
             act(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
             watch(mut s)
-            assert_shows(mut s, ["Large · High · mock"])
+            assert_shows(mut s, ["Mock Code · Large · High · Build"])
             say(mut s, "/mode")
             act(mut s, terminal.KEY_DOWN)
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            assert_shows(mut s, ["Plan  Large"])
+            assert_shows(mut s, ["Mock Code · Large · High · Plan"])
             say(mut s, "options")
             watch(mut s)
             assert_shows(mut s, ["model=large effort=high mode=plan"])
+            // A compaction says what it took out, and the line under the prompt how full the context is now.
+            say(mut s, "compact")
+            watch(mut s)
+            assert_shows(mut s, ["✓  Context compacted  180k → 12k", "7% / 200k", "14k / 200k", "Cached"])
         }
     }
 }
@@ -271,7 +277,7 @@ test "screen reviews what a thread changed, and sends the lines it quotes" (seed
             // While it is open, a turn that ends brings it up to date.
             say(mut s, "/diff")
             let id = s.model.active ?? fail std.NotFound {}
-            let _ = viz.client.Daemon.ask(.Send { thread: id, prompt: "run rm made", hurry: false })?
+            let _ = viz.client.Daemon.ask(.To { thread: id, ask: .Send { prompt: "run rm made" } })?
             watch(mut s)
             assert s.review is .Some(Review { change: viz.change.Change { files, .. }, .. }) && files.len() == 1
             act(mut s, terminal.KEY_ESCAPE)
@@ -319,13 +325,13 @@ test "screen starts a thread on another machine, and says where it is" {
     } {
         let _ = one_repo()?
         // It has other harnesses than this machine.
-        std.sys.write_text("/config.toml", "default_harness = \"theirs\"\n[harnesses.theirs]\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
+        std.sys.write_text("/config.toml", "default_harness = \"theirs\"\n[harnesses.theirs]\nname = \"Their Code\"\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
         let there = viz.config.load("/config.toml", "/")?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
         let laptop = viz.types.MachineName.new("laptop")
         provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
             // Someone worked on it there before.
-            let before: viz.protocol.Request = .Create { dir: "/repo", branch: .None, harness: .None, title: "before", parent: .None }
+            let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: "/repo", title: "before" } }
             assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
                 let _ = one_repo()?
@@ -342,15 +348,15 @@ test "screen starts a thread on another machine, and says where it is" {
                     act(mut s, terminal.KEY_DOWN)
                     act(mut s, terminal.KEY_ENTER)
                     // Laptop doesn't have what is used here, so what it prefers is taken.
-                    assert_shows(mut s, ["Small · Low · theirs on laptop"])
+                    assert_shows(mut s, ["Their Code on laptop · Small · Low · Build"])
                     say(mut s, "/harness")
                     assert_shows(mut s, ["Choose harness", "spare"])
-                    assert [item.title.clone() for item in s.items()] == ["theirs", "spare"]
+                    assert [item.title.clone() for item in s.items()] == ["Their Code", "spare"]
                     act(mut s, terminal.KEY_ESCAPE)
                     say(mut s, "/model")
                     act(mut s, terminal.KEY_DOWN)
                     act(mut s, terminal.KEY_ENTER)
-                    assert_shows(mut s, ["Large · Low · theirs on laptop"])
+                    assert_shows(mut s, ["Their Code on laptop · Large · Low · Build"])
                     say(mut s, "run echo hi > made")
                     watch(mut s)
                     assert_shows(mut s, ["made", "+1 −0", "+ hi", "Machine"])
@@ -359,13 +365,13 @@ test "screen starts a thread on another machine, and says where it is" {
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
                     act(mut s, terminal.KEY_ESCAPE)
                     assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
-                    assert_shows(mut s, ["○ before", "viz · laptop · theirs", "was completed", "laptop, offline"])
+                    assert_shows(mut s, ["○ before", "viz · laptop · Their Code", "was completed", "laptop, offline"])
                     // Back here there is only what is here.
                     say(mut s, "/machine")
                     act(mut s, terminal.KEY_ENTER)
-                    assert_shows(mut s, ["Small · Low · mock"])
+                    assert_shows(mut s, ["Mock Code · Small · Low · Build"])
                     say(mut s, "/harness")
-                    assert [item.title.clone() for item in s.items()] == ["mock"]
+                    assert [item.title.clone() for item in s.items()] == ["Mock Code"]
                 }
             }
         }

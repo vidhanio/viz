@@ -6,21 +6,6 @@ priv fn setting(key: str, current: str, values: Vec<str>) -> Setting {
 
 priv fn pick(key: str, value: str) -> Pick { Pick { key: key.clone(), value: value.clone() } }
 
-test "a report has one list whichever way a harness offers things" {
-    let modes = acp.Modes { current: acp.ModeId.new("ask"), available: [acp.Mode { id: acp.ModeId.new("ask"), name: "Ask", description: .None }] }
-    let options: Vec<acp.ConfigOption> = [
-        acp.ConfigOption {
-            id: acp.ConfigId.new("llm"), name: "LLM", description: .None, category: .Some(.Model),
-            kind: .Select { current: "a", options: .Grouped([acp.ConfigGroup { id: "g", name: "G", options: [acp.ConfigChoice { value: "a", name: "A", description: .None }] }]) },
-        },
-        acp.ConfigOption { id: acp.ConfigId.new("fast"), name: "Fast", description: .None, category: .None, kind: .Boolean { current: true } },
-    ]
-    let all = report(.Some(modes), options)
-    assert [s.key.clone() for s in all] == ["model", "fast", "mode"]
-    assert [s.current.clone() for s in all] == ["a", "true", "ask"]
-    assert [s.control for s in all] == [Control.Select, .Switch, .Mode]
-}
-
 test "a pick can be a name or the only part that fits" {
     let s = Setting { choices: [
         Choice { value: "ds/v4.1-flash", name: "Flash 4.1" }, Choice { value: "ds/v4.1-pro", name: "Pro 4.1" }, Choice { value: "pro", name: "Other" },

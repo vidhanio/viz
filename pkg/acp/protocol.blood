@@ -1,214 +1,21 @@
-/// The ACP values a client sees and sends, independent of JSON shapes.
+/// The ACP values a client sees and sends.
 namespace acp
 
 /// Why the agent stopped processing a prompt turn.
-@derive(Eq, Show)
-pub enum StopReason {
-    EndTurn,
-    MaxTokens,
-    MaxTurnRequests,
-    Refusal,
-    Cancelled,
-    Other(str),
-}
-
-/// The wire spelling of `reason`.
-pub fn StopReason.as_str(reason: StopReason) -> str {
-    match reason {
-        .EndTurn => "end_turn"
-        .MaxTokens => "max_tokens"
-        .MaxTurnRequests => "max_turn_requests"
-        .Refusal => "refusal"
-        .Cancelled => "cancelled"
-        .Other(name) => name.clone()
-    }
-}
-
-priv fn stop_reason_from(name: str) -> StopReason {
-    match name {
-        "end_turn" => .EndTurn
-        "max_tokens" => .MaxTokens
-        "max_turn_requests" => .MaxTurnRequests
-        "refusal" => .Refusal
-        "cancelled" => .Cancelled
-        _ => .Other(name.clone())
-    }
-}
-
-impl std.Json for StopReason {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put_str(mut out, mut at, StopReason.as_str(x))
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> StopReason fails { std.json.Bad } {
-        StopReason.from_json_at(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> StopReason fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        stop_reason_from(name)
-    }
-    fn absent() -> StopReason fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "StopReason", found: .Missing }
-    }
-}
+@derive(Eq, Show, Word)
+pub enum StopReason { EndTurn, MaxTokens, MaxTurnRequests, Refusal, Cancelled, Other(str) }
 
 /// What kind of action a tool performs.
-@derive(Eq, Show)
-pub enum ToolKind {
-    Read,
-    Edit,
-    Delete,
-    Move,
-    Search,
-    Execute,
-    Think,
-    Fetch,
-    SwitchMode,
-    Other(str),
-}
-
-/// The wire spelling of `kind`.
-pub fn ToolKind.as_str(kind: ToolKind) -> str {
-    match kind {
-        .Read => "read"
-        .Edit => "edit"
-        .Delete => "delete"
-        .Move => "move"
-        .Search => "search"
-        .Execute => "execute"
-        .Think => "think"
-        .Fetch => "fetch"
-        .SwitchMode => "switch_mode"
-        .Other(name) => name.clone()
-    }
-}
-
-priv fn tool_kind_from(name: str) -> ToolKind {
-    match name {
-        "read" => .Read
-        "edit" => .Edit
-        "delete" => .Delete
-        "move" => .Move
-        "search" => .Search
-        "execute" => .Execute
-        "think" => .Think
-        "fetch" => .Fetch
-        "switch_mode" => .SwitchMode
-        _ => .Other(name.clone())
-    }
-}
-
-impl std.Json for ToolKind {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put_str(mut out, mut at, ToolKind.as_str(x))
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> ToolKind fails { std.json.Bad } {
-        ToolKind.from_json_at(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ToolKind fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        tool_kind_from(name)
-    }
-    fn absent() -> ToolKind fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "ToolKind", found: .Missing }
-    }
-}
+@derive(Eq, Show, Word)
+pub enum ToolKind { Read, Edit, Delete, Move, Search, Execute, Think, Fetch, SwitchMode, Other(str) }
 
 /// How far a tool call has got.
-@derive(Eq, Show)
-pub enum ToolStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Failed,
-    Other(str),
-}
-
-/// The wire spelling of `status`.
-pub fn ToolStatus.as_str(status: ToolStatus) -> str {
-    match status {
-        .Pending => "pending"
-        .InProgress => "in_progress"
-        .Completed => "completed"
-        .Failed => "failed"
-        .Other(name) => name.clone()
-    }
-}
-
-priv fn tool_status_from(name: str) -> ToolStatus {
-    match name {
-        "pending" => .Pending
-        "in_progress" => .InProgress
-        "completed" => .Completed
-        "failed" => .Failed
-        _ => .Other(name.clone())
-    }
-}
-
-impl std.Json for ToolStatus {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put_str(mut out, mut at, ToolStatus.as_str(x))
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> ToolStatus fails { std.json.Bad } {
-        ToolStatus.from_json_at(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ToolStatus fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        tool_status_from(name)
-    }
-    fn absent() -> ToolStatus fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "ToolStatus", found: .Missing }
-    }
-}
+@derive(Eq, Show, Word)
+pub enum ToolStatus { Pending, InProgress, Completed, Failed, Other(str) }
 
 /// The broad purpose of a session configuration option.
-@derive(Eq, Show)
-pub enum ConfigCategory {
-    Mode,
-    Model,
-    ModelConfig,
-    Speed,
-    ThoughtLevel,
-    Other(str),
-}
-
-/// The wire spelling of `category`.
-pub fn ConfigCategory.as_str(category: ConfigCategory) -> str {
-    match category {
-        .Mode => "mode"
-        .Model => "model"
-        .ModelConfig => "model_config"
-        .Speed => "speed"
-        .ThoughtLevel => "thought_level"
-        .Other(name) => name.clone()
-    }
-}
-
-priv fn config_category_from(name: str) -> ConfigCategory {
-    match name {
-        "mode" => .Mode
-        "model" => .Model
-        "model_config" => .ModelConfig
-        "speed" => .Speed
-        "thought_level" => .ThoughtLevel
-        _ => .Other(name.clone())
-    }
-}
-
-impl std.Json for ConfigCategory {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put_str(mut out, mut at, ConfigCategory.as_str(x))
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> ConfigCategory fails { std.json.Bad } {
-        ConfigCategory.from_json_at(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ConfigCategory fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        config_category_from(name)
-    }
-    fn absent() -> ConfigCategory fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "ConfigCategory", found: .Missing }
-    }
-}
+@derive(Eq, Show, Word)
+pub enum ConfigCategory { Mode, Model, ModelConfig, Speed, ThoughtLevel, Other(str) }
 
 /// One content block sent in a prompt.
 @derive(Eq, Show, std.Json)
@@ -245,131 +52,36 @@ pub enum ConfigValue {
     Boolean(bool),
 }
 
-/// One variable set when a terminal authentication method runs.
-@derive(Eq, Show)
-pub struct EnvVariable {
-    pub name: str,
-    pub value: str,
-}
-
 /// One way the agent offers to authenticate.
-@derive(Eq, Show)
-pub enum AuthMethod {
-    Agent { id: AuthMethodId, name: str, description: Option<str> },
-    Terminal {
-        id: AuthMethodId,
-        name: str,
-        description: Option<str>,
-        args: Vec<str>,
-        env: Vec<EnvVariable>,
-    },
-}
-
-/// The identifier to pass to `authenticate`.
-pub fn AuthMethod.id(method: AuthMethod) -> AuthMethodId {
-    match method {
-        .Agent { id, .. } | .Terminal { id, .. } => id.clone()
-    }
-}
-
-/// The human-readable name of `method`.
-pub fn AuthMethod.name(method: AuthMethod) -> str {
-    match method {
-        .Agent { name, .. } | .Terminal { name, .. } => name.clone()
-    }
-}
-
-/// The optional description of `method`.
-pub fn AuthMethod.description(method: AuthMethod) -> Option<str> {
-    match method {
-        .Agent { description, .. } | .Terminal { description, .. } => description.clone()
-    }
+@derive(Eq, Show, std.Json)
+pub struct AuthMethod {
+    pub id: AuthMethodId
+    pub name: str
+    pub description: Option<str>
 }
 
 /// One entry of an agent's plan.
 @derive(std.Json, Eq, Show)
 pub struct PlanStep {
-    pub content: str,
-    pub status: PlanStatus,
+    pub content: str
+    pub status: PlanStatus
 }
 
 /// How far one plan step has got.
-@derive(Eq, Show)
-pub enum PlanStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Other(str),
-}
-
-/// The wire spelling of `status`.
-pub fn PlanStatus.as_str(status: PlanStatus) -> str {
-    match status {
-        .Pending => "pending"
-        .InProgress => "in_progress"
-        .Completed => "completed"
-        .Other(name) => name.clone()
-    }
-}
-
-priv fn plan_status_from(name: str) -> PlanStatus {
-    match name {
-        "pending" => .Pending
-        "in_progress" => .InProgress
-        "completed" => .Completed
-        _ => .Other(name.clone())
-    }
-}
-
-impl std.Json for PlanStatus {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        std.json.put_str(mut out, mut at, PlanStatus.as_str(x))
-    }
-    fn from_json(bytes: [u8], mut at: u64) -> PlanStatus fails { std.json.Bad } {
-        PlanStatus.from_json_at(bytes, mut at, 0u64)?
-    }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PlanStatus fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        plan_status_from(name)
-    }
-    fn absent() -> PlanStatus fails { std.json.Bad } {
-        fail std.json.Bad { at: 0u64, field: .None, expected: "PlanStatus", found: .Missing }
-    }
-}
+@derive(Eq, Show, Word)
+pub enum PlanStatus { Pending, InProgress, Completed, Other(str) }
 
 /// What picking a choice means for the request, and for ones like it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, Word)
 pub enum ChoiceKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Other }
-
-/// The wire spelling of `kind`.
-pub fn ChoiceKind.as_str(kind: ChoiceKind) -> str {
-    match kind {
-        .AllowOnce => "allow_once"
-        .AllowAlways => "allow_always"
-        .RejectOnce => "reject_once"
-        .RejectAlways => "reject_always"
-        .Other => "other"
-    }
-}
-
-impl std.Json for ChoiceKind {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
-    fn from_json(bytes: [u8], mut at: u64) -> ChoiceKind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ChoiceKind fails { std.json.Bad } {
-        let name: str = std.json.get_str(bytes, mut at)?
-        for kind in [ChoiceKind.AllowOnce, .AllowAlways, .RejectOnce, .RejectAlways] { if kind.as_str() == name { return kind } }
-        .Other
-    }
-    fn absent() -> ChoiceKind fails { std.json.Bad } { .Other }
-}
 
 /// One way to answer a permission request.
 @derive(std.Json, Eq, Show)
 pub struct Choice {
     @std.Json(rename: "optionId")
-    pub id: ChoiceId,
-    pub name: str,
-    pub kind: ChoiceKind = .Other,
+    pub id: ChoiceId
+    pub name: str
+    pub kind: ChoiceKind = .Other
 }
 
 /// Whether `id` names nothing, or a choice that allows the request.
@@ -392,10 +104,10 @@ pub fn grant(choices: [Choice]) -> Option<ChoiceId>
 }
 
 /// One file a tool call touched.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ToolLocation {
-    pub path: str,
-    pub line: Option<u32>,
+    pub path: str
+    pub line: Option<u32>
 }
 
 /// Content a tool call produced.
@@ -423,19 +135,20 @@ pub struct ToolCall {
 }
 
 /// One selectable value of a session configuration option.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ConfigChoice {
-    pub value: str,
-    pub name: str,
-    pub description: Option<str>,
+    pub value: str
+    pub name: str
+    pub description: Option<str>
 }
 
 /// A named group of configuration choices.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ConfigGroup {
-    pub id: str,
-    pub name: str,
-    pub options: Vec<ConfigChoice>,
+    @std.Json(rename: "group")
+    pub id: str
+    pub name: str
+    pub options: Vec<ConfigChoice>
 }
 
 /// The choices a select option offers, flat or grouped as the agent sent them.
@@ -463,18 +176,50 @@ pub struct ConfigOption {
 }
 
 /// One mode the agent can work in.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Mode {
-    pub id: ModeId,
-    pub name: str,
-    pub description: Option<str>,
+    pub id: ModeId
+    pub name: str
+    pub description: Option<str>
 }
 
 /// The agent's modes and which one is current.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Modes {
-    pub current: ModeId,
-    pub available: Vec<Mode>,
+    @std.Json(rename: "currentModeId")
+    pub current: ModeId
+    @std.Json(rename: "availableModes")
+    pub available: Vec<Mode>
+}
+
+/// How a compaction is going: the agent sums up the conversation so far, to make room for more.
+@derive(Eq, Show, Word)
+pub enum CompactionStatus { InProgress, Completed, Failed, Cancelled, Other(str) }
+
+@derive(Eq, Show, std.Json)
+pub struct Compaction {
+    @std.Json(rename: "compactionId")
+    pub id: CompactionId
+    pub status: CompactionStatus
+    /// Why it failed.
+    pub error: Option<str>
+}
+
+/// What a turn took. ACP has dropped this, and agents still send it. How `input` counts what was cached differs between them,
+/// so this keeps only what they agree on.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tokens {
+    pub total_tokens: u64
+    pub output_tokens: u64
+    pub cached_read_tokens: Option<u64>
+}
+
+/// How much of what the turn read came from the cache, in percent.
+pub fn Tokens.cached(t: Tokens) -> Option<u64> {
+    let read = std.u64.saturating_sub(t.total_tokens, t.output_tokens)
+    if read == 0 { return .None }
+    .Some(std.num.min(100, std.u64.saturating_mul(t.cached_read_tokens?, 100) / read))
 }
 
 /// Money or credits spent in a session.

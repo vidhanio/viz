@@ -63,7 +63,7 @@ fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.P
     let common = lines[2]
     if lines[1] == common { return .Some(lines[0].clone()) }
     // A linked worktree: its main repository holds the common directory, or is one if bare.
-    .Some(if common.ends_with("/.git") { common[0..common.len - 5].clone() } else { common.clone() })
+    .Some(common.strip_suffix("/.git") ?? common.clone())
 }
 
 /// Local branches, most recently committed first, with whether each is checked out anywhere.
@@ -125,8 +125,7 @@ pub fn remove_worktree(path: str) -> Removal needs { std.sys.Env, std.sys.Proces
 
 priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {
     let out: Vec<Branch> = []
-    for line in std.text.split(raw, "\n") {
-        if line.len == 0 { continue }
+    for line in std.text.lines(raw) {
         let fields = std.text.split(line, "\0")
         if fields.len() != 2 { fail Error.InvalidOutput { what: "git for-each-ref" } }
         out.push(Branch { name: fields[0].clone(), checked_out: fields[1].len > 0 })
@@ -169,27 +168,16 @@ fn run_git(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Outp
 
 priv fn is_exit_zero(status: std.sys.Exit) -> bool { status is .Code { code: 0 } }
 
+/// The words of `text`, as many whole ones as fit, joined by dashes.
 priv fn slug(text: str, fallback: str) -> str {
-    let out: str = ""
-    let i = 0
-    let n = text.len
-    while i < n {
-        while i < n && !std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
-        if i >= n { break }
-        let start = i
-        while i < n && std.text.is_ascii_alnum(text.byte(i)) { i += 1 }
-        let sep = if out.len > 0 { 1 } else { 0 }
-        if out.len + sep + i - start > SLUG_MAX { break }
-        if out.len > 0 { std.text.push_byte(mut out, '-') }
-        let j = start
-        while j < i {
-            let b = text.byte(j)
-            let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-            std.text.push_byte(mut out, lower & 127u8)
-            j += 1
-        }
+    let plain = [if std.text.is_ascii_alnum(b) { std.text.ascii_lower(b) } else { ' ' } for b in std.bytes.of_str(text)]
+    let out = ""
+    for word in std.text.split_whitespace(std.text.from_utf8_lossy(plain)) {
+        let more = if out.is_empty() { word.clone() } else { "-$word" }
+        if out.len() + more.len() > SLUG_MAX { break }
+        out.push(more)
     }
-    if out.len == 0 { fallback.clone() } else { out }
+    if out.is_empty() { fallback.clone() } else { out }
 }
 
 priv fn short_hash(value: str) -> str {

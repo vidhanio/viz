@@ -21,7 +21,6 @@ fn Workspace.message(mut w: Workspace, from: viz.types.ThreadId, to: viz.types.B
     }
     let .Some(hops) = viz.types.Hops.check(hops) else { return refused("you have been writing to each other for a while; wait for a person") }
     if w.find(from) is .Some(i) {
-        w.live[i].reached_out = true
         let place = w.live[i].transcript.note(.Told { bot: to.clone(), text: text.clone() })
         w.note(i, place)?
     }
@@ -38,7 +37,6 @@ fn Workspace.call(mut w: Workspace, thread: viz.types.ThreadId, action: viz.conn
     w.last_call = w.last_call.next()
     let call = w.last_call
     if w.find(thread) is .Some(i) {
-        if !(action is .Read { .. }) { w.live[i].reached_out = true }
         let place = w.live[i].transcript.note(.Discord { call, action: action.clone(), outcome: .None })
         w.note(i, place)?
     }
@@ -66,7 +64,7 @@ const NUDGE: str = "Someone wrote to you on Discord and you sent nothing back th
 
 /// Whether a person spoke to the bot on Discord and heard nothing back.
 fn Live.left_hanging(live: Live) -> bool {
-    !live.reached_out && live.source is .Some(source) && source.from_person() is .Some
+    !live.transcript.reached_out() && live.source is .Some(source) && source.from_person() is .Some
 }
 
 /// Lets a person on Discord know something the bot can't tell them itself.

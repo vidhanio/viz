@@ -77,7 +77,7 @@ priv fn run_screen(
         if rx_dirty { rt.mark_dirty() }
         if rx_quit { break }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
-        if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; s.timeline.dirty = true; rt.mark_dirty() }
+        if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; rt.mark_dirty() }
         let retry_dl = 0u64
         if rt.is_dirty() {
             let now = h.now()
@@ -187,8 +187,9 @@ fn write_outside(mut s: Screen) needs { Tty } {
 /// A screen that knows which harnesses there are.
 fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Error } {
     let s = Screen { dir: dir.clone() }
-    if viz.client.Daemon.ask(.Harnesses)? is .Harnesses { names, preferred, machines } {
-        s.names = names.clone()
+    if viz.client.Daemon.ask(.Harnesses {})? is .Harnesses { harnesses, preferred, machines } {
+        s.model.meet(harnesses)
+        s.harnesses = [one.id.clone() for one in harnesses]
         s.machines = machines.clone()
         s.preferred = preferred.clone()
     }

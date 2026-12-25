@@ -16,8 +16,8 @@ priv const ENTRY: u64 = 2
 
 fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     let nodes = viz.session.outline(s.model.threads)
-    let cursor = 0u64
-    for i in 0..nodes.len() { if s.model.current() == .Some(nodes[i].index) { cursor = i } }
+    let current = s.model.current()
+    let cursor = nodes.find_index({ node => current == .Some(node.index) }) ?? 0
     let count = std.num.min(nodes.len(), (height - 1) / ENTRY)
     let start = window(cursor, nodes.len(), count)
     v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
@@ -40,7 +40,7 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
                     label(mut v, thread.title, title, selected)
                     v.text(" ${viz.session.ago(thread.updated_at, s.now)}", foreground: ink(v, .Faint))
                 }
-                label(mut v, "  ${viz.session.about(thread)}", .Faint)
+                label(mut v, "  ${s.model.about(thread)}", .Faint)
             }
             v.on_click(.Pick(thread.id))
         }
@@ -58,39 +58,41 @@ priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
 }
 
 fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(if s.info_only { 0 } else { 2 }), background: v.theme.raised, clip: true) { v =>
+    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(if s.info_only() { 0 } else { 2 }), background: v.theme.raised, clip: true) { v =>
         label(mut v, "Session", .Quiet, true)
         blank(mut v)
+        let summary = s.model.summary()
         if s.model.current() is .Some(i) {
             let t = s.model.threads[i]
             let state = match t.status { .Some(status) => "$status", .None => "new" }
             let lost = s.model.lost_sight(t)
             stat(mut v, "Status", if lost { "was $state" } else { state })
-            stat(mut v, "Harness", "${t.harness}")
+            stat(mut v, "Harness", s.model.name_of(t.harness))
             if t.machine is .Some(machine) { stat(mut v, "Machine", if lost { "$machine, offline" } else { "$machine" }) }
             for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turns.len()}")
-            stat(mut v, "Tools", "${s.timeline.summary.tools}")
+            stat(mut v, "Tools", "${summary.tools}")
             blank(mut v)
             label(mut v, "Context", .Text, true)
             blank(mut v)
-            if s.timeline.summary.usage is .Some(u) && u.size > 0 {
+            if summary.usage is .Some(u) && u.size > 0 {
                 let permille = std.num.min(1000u64, std.u64.saturating_mul(u.used, 1000) / u.size)
                 v.progress(foreground: ink(v, if permille > 850 { .Danger } else { .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
-                stat(mut v, "${u.used} / ${u.size}", "${permille / 10}%")
+                stat(mut v, "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", "${permille / 10}%")
+                if summary.cached is .Some(percent) { stat(mut v, "Cached", "$percent%") }
                 if u.cost is .Some(cost) { stat(mut v, "Cost", "${cost.amount} ${cost.currency}") }
             } else { label(mut v, "Not reported", .Faint) }
-        } else if s.preferred is .Some(name) { stat(mut v, "Harness", "$name") }
+        } else if s.preferred is .Some(name) { stat(mut v, "Harness", s.model.name_of(name)) }
         blank(mut v)
         label(mut v, "Directory", .Text, true)
         let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
         v.text_untrusted(path, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-        if !s.timeline.summary.plan.is_empty() {
+        if !summary.plan.is_empty() {
             blank(mut v)
             label(mut v, "Plan", .Text, true)
             blank(mut v)
-            for step in s.timeline.summary.plan {
+            for step in summary.plan {
                 let (mark, meaning): (str, ui.tokens.Ink) = match step.status {
                     .Completed => ("✓", .Ok)
                     .InProgress => ("•", .Warn)

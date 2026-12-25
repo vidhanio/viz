@@ -1,0 +1,110 @@
+/// `@derive(acp.Word)` on an enum of words the protocol defines, each spelled like its arm: `InProgress` is `in_progress`.
+/// Agents may use words this client doesn't know. Those become `Other`, and are never refused.
+namespace acp
+
+@deriver(
+    acp.derive_word,
+    outputs: ["default", "fn {T}.as_str", "impl std.Json for {T}"],
+    uses: [std.Json, std.Vec, acp.word_to_json, acp.word_from_json, acp.word_from_json_at, acp.word_absent],
+)
+trait Word {
+    fn known() -> Vec<Self>
+    /// How the protocol spells it.
+    fn spell(word: Self) -> str
+    fn other(name: str) -> Self
+}
+
+fn word_to_json<T: Word>(word: T, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, T.spell(word)) }
+
+fn word_from_json<T: Word>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } {
+    let name = std.json.get_str(bytes, mut at)?
+    for word in move T.known() { if T.spell(word) == name { return word } }
+    T.other(name)
+}
+
+fn word_from_json_at<T: Word>(bytes: [u8], mut at: u64, _depth: u64) -> T fails { std.json.Bad } { word_from_json<T>(bytes, mut at)? }
+
+fn word_absent<T: Word>() -> T fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a word", found: .Missing } }
+
+@budget(max_steps: 500000)
+fn derive_word(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { word(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn word(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let me = std.meta.named_ty(mut b, s.target)
+    let known: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let other: Option<std.meta.Expr> = .None
+    // A type that the enum mentions is known already, and can't be added twice.
+    let text_ty: Option<std.meta.Ty> = .None
+    for v in s.variants() {
+        if v.name == "Other" {
+            let kept = !v.fields.is_empty()
+            let fields: Vec<std.meta.FieldInit> = []
+            let bound: Vec<std.meta.PatField> = []
+            let name = std.meta.param(mut b, 0)
+            if kept {
+                text_ty = .Some(v.fields[0].ty)
+                fields.push(std.meta.FieldInit { name: v.fields[0].name.clone(), value: quote { $name.clone() } })
+                bound.push(std.meta.PatField { name: v.fields[0].name.clone(), pat: std.meta.bind_pat(mut b, "name") })
+            }
+            let text = if kept { std.meta.local(mut b, "name") } else { std.meta.str_lit(mut b, "other") }
+            let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: bound })
+            arms.push(std.meta.arm(mut b, pat, quote { $text.clone() }))
+            other = .Some(if kept { std.meta.positional_variant(mut b, s.target, v.name, fields) } else { std.meta.enum_unit(mut b, s.target, v.name) })
+            continue
+        }
+        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "only `Other` holds anything" } }
+        known.push(std.meta.enum_unit(mut b, s.target, v.name))
+        let text = std.meta.str_lit(mut b, spelled(v.name))
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+        arms.push(std.meta.arm(mut b, pat, quote { $text.clone() }))
+    }
+    let .Some(unknown) = other else { fail std.meta.Refused { field: "", reason: "needs an `Other` for words this client doesn't know" } }
+    let given = std.meta.param(mut b, 0)
+    let spell = std.meta.match_expr(mut b, given, arms)
+    let str_ty = if text_ty is .Some(known) { known } else { std.meta.push_ty(mut b, .Str) }
+    let word = std.meta.param(mut b, 0)
+    let said = std.meta.trait_call(mut b, s.trait_def, "spell", [std.meta.read_arg(word)])
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [body("known", quote { [..$known] }), body("spell", spell), body("other", unknown)] },
+        .Fn {
+            name: "${std.meta.def_info(s, s.target).name}.as_str", return_type: str_ty, needs: [], overflow: .Default, body: said
+            params: [std.meta.ParamSig { name: "word", ty: me, convention: .Read, attrs: [], refined: .None }]
+        },
+        .Impl { trait_def: std.meta.declared_use(s, "std.Json")?, self_type: me, fns: [
+            body("to_json", call(mut b, s, me, "to_json", [.Read, .Inout, .Inout])?),
+            body("from_json", tried(mut b, s, me, "from_json", [.Read, .Inout])?),
+            body("from_json_at", tried(mut b, s, me, "from_json_at", [.Read, .Inout, .Read])?),
+            body("absent", tried(mut b, s, me, "absent", [])?),
+        ] },
+    ])
+}
+
+priv fn body(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+/// `acp.word_<name><me>(…)` with the derived function's own parameters.
+priv fn call(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, name: str, passing: Vec<std.meta.Convention>) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(s, "acp.word_$name")?
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..passing.len() { args.push(std.meta.CallArg { convention: passing[i], value: std.meta.param(mut b, i.to_u32()) }) }
+    std.meta.push_expr(mut b, .Call { callee, type_args: [me], has_member: false, member: "", args })
+}
+
+priv fn tried(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, name: str, passing: Vec<std.meta.Convention>) -> std.meta.Expr fails { std.meta.Refused } {
+    let value = call(mut b, s, me, name, passing)?
+    std.meta.push_expr(mut b, .Propagate { value })
+}
+
+/// `InProgress` as `in_progress`.
+priv fn spelled(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let upper = name.byte(i) >= 'A' && name.byte(i) <= 'Z'
+        if upper && i > 0 { out.push("_") }
+        out.push(std.text.lower(name[i..i + 1]))
+    }
+    out
+}

@@ -37,11 +37,11 @@ pub struct NewThread {
     pub started_as: Option<viz.types.StartKey> = .None
 }
 
-/// Blood's SQLite refuses a correlated subquery unless its own table has an alias.
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
         SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
-               a.machine, COALESCE(a.bot, t.bot) AS bot, COALESCE(a.shown, s.shown, '[]') AS settings,
+               a.machine, COALESCE(a.bot, t.bot) AS bot,
+               COALESCE(a.shown, CASE WHEN s.thread IS NOT NULL THEN json_object('settings', json(s.settings), 'picks', json(s.picks)) END, '[]') AS settings,
                COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
         FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness
              LEFT JOIN away a ON a.thread = t.id ${rest}
@@ -72,13 +72,10 @@ pub fn thread_started_as(key: viz.types.StartKey) -> Option<viz.types.ThreadId> 
 
 /// Records where `repo` here was cloned from. Returns the threads that this is news about.
 pub fn note_origin(repo: str, origin: Option<viz.git.Origin>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql"""
+    sql.column<viz.types.ThreadId>(sql"""
         UPDATE threads SET origin = $origin WHERE repo = $repo AND origin IS NOT $origin AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
-    """.query_as<Numbered>()?.map { row => row.id }
+    """)?
 }
-
-@derive(Copy, sql.Row)
-priv struct Numbered { id: viz.types.ThreadId }
 
 /// Where threads here last worked in a clone of `origin`.
 pub fn checkout_of(origin: viz.git.Origin) -> Option<str> needs { sql.Db } fails { sql.Error } {
@@ -90,14 +87,11 @@ pub fn checkout_of(origin: viz.git.Origin) -> Option<str> needs { sql.Db } fails
 
 /// The repositories threads worked in on this machine, latest first.
 pub fn repositories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql"""
+    sql.column<str>(sql"""
         SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL
         GROUP BY t.repo ORDER BY MAX(t.updated_at) DESC
-    """.query_as<Repository>()?.map { r => r.repo.clone() }
+    """)?
 }
-
-@derive(sql.Row)
-priv struct Repository { repo: str }
 
 /// Threads outside the archive, latest activity first.
 pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {

@@ -7,7 +7,7 @@ priv fn add_thread(title: str, now: i64) -> viz.types.ThreadId needs { sql.Db } 
 }
 
 test "each harness keeps its own session and settings in a thread" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let id = add_thread("a", 1)?
         let claude = viz.types.HarnessName.new("claude")
@@ -25,7 +25,7 @@ test "each harness keeps its own session and settings in a thread" {
 }
 
 test "a thread runs one turn at a time" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let b = add_thread("b", 1)?
@@ -40,7 +40,7 @@ test "a thread runs one turn at a time" {
 }
 
 test "a refused turn leaves the thread as it was" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let _ = start_turn(a, "one", .None, at(2))?
@@ -52,7 +52,7 @@ test "a refused turn leaves the thread as it was" {
 }
 
 test "a turn keeps its first ending" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let turn = start_turn(a, "one", .None, at(2))?
@@ -64,7 +64,7 @@ test "a turn keeps its first ending" {
 }
 
 test "restarting interrupts only what was running" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         end_turn(start_turn(a, "done", .None, at(2))?, .Completed, at(3))?
@@ -76,7 +76,7 @@ test "restarting interrupts only what was running" {
 }
 
 test "saving an entry twice keeps the second and its place" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 1, .Text { text: "after" })?
@@ -89,7 +89,7 @@ test "saving an entry twice keeps the second and its place" {
 }
 
 test "older turns page backwards" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         for prompt in ["1", "2", "3"] { end_turn(start_turn(a, prompt, .None, at(2))?, .Completed, at(3))? }
@@ -100,7 +100,7 @@ test "older turns page backwards" {
 }
 
 test "deleting a thread removes its words and frees its children" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let child = create_thread(NewThread { title: "c", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude"), parent: .Some(a) }, at(1))?
@@ -113,7 +113,7 @@ test "deleting a thread removes its words and frees its children" {
 }
 
 test "archived threads leave the list and come back with a new turn" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let b = add_thread("b", 2)?
@@ -125,7 +125,7 @@ test "archived threads leave the list and come back with a new turn" {
 }
 
 test "replacing an entry replaces its words in the index" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "go", .None, at(2))?
         save_entry(turn, 0, .Text { text: "old words" })?
@@ -139,7 +139,7 @@ test "replacing an entry replaces its words in the index" {
 }
 
 test "deleting a thread removes its prompts and entries from search" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let keep = add_thread("keep", 1)?
         let gone = add_thread("gone", 1)?
@@ -156,7 +156,7 @@ test "deleting a thread removes its prompts and entries from search" {
 }
 
 test "punctuation and unicode are words, never FTS syntax" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "or café 東京", .None, at(2))?
         save_entry(turn, 0, .Text { text: "café 東京 and \"quoted\" - dash * star" })?
@@ -175,7 +175,7 @@ test "punctuation and unicode are words, never FTS syntax" {
 }
 
 test "the last word matches as a prefix" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "remember the milk", .None, at(2))?
         save_entry(turn, 0, .Text { text: "milkshake" })?
@@ -188,7 +188,7 @@ test "the last word matches as a prefix" {
 }
 
 test "search returns the newest turns first" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let a = add_thread("a", 1)?
         let b = add_thread("b", 1)?
@@ -206,7 +206,7 @@ test "search returns the newest turns first" {
 }
 
 test "a turn appears once with a one-line snippet around its match" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let thread = add_thread("a", 1)?
         let turn = start_turn(thread, "apple prompt", .None, at(2))?
@@ -225,7 +225,7 @@ test "a turn appears once with a one-line snippet around its match" {
 }
 
 test "no query text makes search fail" (seed: u64) {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let turn = start_turn(add_thread("a", 1)?, "ordinary words", .None, at(2))?
         save_entry(turn, 0, .Text { text: "more words \" - * OR café 東京" })?
@@ -240,7 +240,7 @@ test "no query text makes search fail" (seed: u64) {
 }
 
 test "a queued message survives a busy start and can only be claimed once" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let id = add_thread("busy", 1)?
         let first = start_turn(id, "one", .None, at(2))?
@@ -258,7 +258,7 @@ test "a queued message survives a busy start and can only be claimed once" {
 }
 
 test "a restart keeps every queued prompt, in order and searchable, without replay" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let id = add_thread("busy", 1)?
         let _ = start_turn(id, "running", .None, at(2))?
@@ -276,7 +276,7 @@ test "a restart keeps every queued prompt, in order and searchable, without repl
 }
 
 test "tools stored by their harness's title are still there after an upgrade" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let before = [step.clone() for step in migrations() if step.version < 6]
         let _ = sql.migrate(before)?
         let thread = sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('a', '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
@@ -291,8 +291,19 @@ test "tools stored by their harness's title are still there after an upgrade" {
     }
 }
 
+test "a thread is listed with its settings after an upgrade that stops keeping how they are shown" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let before = [step.clone() for step in migrations() if step.version < 9]
+        let _ = sql.migrate(before)?
+        let id = add_thread("a", 1)?
+        let _ = sql"INSERT INTO seats (thread, harness, picks, shown) VALUES ($id, 'claude', '[{\"key\":\"model\",\"value\":\"big\"}]', '[{\"stale\":1}]')".exec()?
+        migrate()?
+        assert [s.value.clone() for s in (thread(id)? ?? fail std.NotFound {}).settings.all] == ["big"]
+    }
+}
+
 test "a thread on another machine is asked for, then there, and is listed as it was last seen" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let laptop = viz.types.MachineName.new("laptop")
         let order = viz.away.Order {
@@ -343,7 +354,7 @@ test "a thread on another machine is asked for, then there, and is listed as it 
 }
 
 test "threads learn where their repository was cloned from" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let id = create_thread(NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(1))?
         let origin = viz.git.Origin.parse("https://github.com/ava/r") ?? fail sql.Error.Decode
@@ -355,7 +366,7 @@ test "threads learn where their repository was cloned from" {
 }
 
 test "the same request never starts two threads" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let key = viz.types.StartKey.new("abc")
         let new = NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude"), started_as: .Some(key.clone()) }
@@ -367,7 +378,7 @@ test "the same request never starts two threads" {
 }
 
 test "a reserved number is for one thread only, and leaves nothing behind" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let kept = reserve_thread()?
         let wasted = reserve_thread()?
@@ -375,5 +386,51 @@ test "a reserved number is for one thread only, and leaves nothing behind" {
         assert kept != wasted && next != kept && next != wasted
         let id = create_thread(NewThread { id: .Some(kept), title: "kept", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(2))?
         assert id == kept && threads()?.len() == 2
+    }
+}
+
+/// Whether the database is sound, and how many turns ended in it with their words.
+priv fn found_whole() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if sql.column<str>(sql"PRAGMA integrity_check")? != ["ok"] || !sql.column<str>(sql"PRAGMA foreign_key_check")?.is_empty() { return .None }
+    let ended = sql"SELECT count(*) FROM turns WHERE status = 'completed'".scalar<i64>()?
+    let whole = sql"SELECT count(*) FROM turns JOIN entries ON turn = turns.id WHERE status = 'completed'".scalar<i64>()?
+    if ended == whole { .Some(ended) } else { .None }
+}
+
+test "wherever a crash cuts off the log, the database is sound and has every turn that ended before" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-crash")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        let at = viz.types.Moment { ms: 1 }
+        // How long the log was when each turn had ended.
+        let saved: Vec<u64> = []
+        let base: Vec<u8> = []
+        let log: Vec<u8> = []
+        provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
+            migrate()?
+            let thread = create_thread(NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at)?
+            saved.push(std.sys.Fs.read("$dir/viz.db-wal")?.len())
+            for _ in 0..4 {
+                let turn = start_turn(thread, "prompt", .None, at)?
+                save_entry(turn, 0, .Text { text: "some words" })?
+                end_turn(turn, .Completed, at)?
+                saved.push(std.sys.Fs.read("$dir/viz.db-wal")?.len())
+            }
+            base = std.sys.Fs.read("$dir/viz.db")?
+            log = std.sys.Fs.read("$dir/viz.db-wal")?
+        }
+        let cut = saved[0]
+        while cut <= log.len() {
+            std.sys.Fs.write("$dir/cut.db", base)?
+            std.sys.Fs.write("$dir/cut.db-wal", log[..cut].to_vec())?
+            let _ = try std.sys.Fs.remove("$dir/cut.db-shm")
+            let whole = provide { sql.sqlite.Open("$dir/cut.db", .{}) } { found_whole()? }
+            let due = [len for len in saved[1..] if len <= cut].len()
+            assert whole == .Some(due.to_i64())
+            // Never a page's length, so that cuts fall in the middle of things.
+            cut += 1337
+        }
+        assert saved.len() == 5 && saved[4] == log.len()
     }
 }

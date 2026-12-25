@@ -1,0 +1,65 @@
+namespace viz.bridge
+
+/// What a harness that does `order` says once it is open, one line at a time.
+priv fn hears(order: str) -> Vec<Said> fails { acp.Error } {
+    let h = Harness.open("/work", .New, .None)?
+    let script = acp.Script.new()
+    let out: Vec<Said> = []
+    let asked = false
+    // The handshake takes two rounds, and the prompt one more.
+    for _ in 0..4 {
+        for line in std.text.lines(std.text.from_utf8_lossy(h.take_output().view_of())) { let _ = script.receive(line) }
+        for line in std.text.lines(std.text.from_utf8_lossy(script.take_output().view_of())) {
+            for said in h.receive(line)? {
+                if said is .Opened(_) { h.prompt(order, true)?; asked = true } else if asked { out.push(said.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// What the owner reads of it.
+priv fn reads(order: str) -> Vec<str> fails { acp.Error } {
+    let t = viz.transcript.Transcript {}
+    for said in hears(order)? { if said is .News(news) { let _ = t.apply(news) } }
+    let turn = viz.store.Turn { id: viz.types.TurnId.new(1), prompt: order.clone(), source: .None, started_at: viz.types.Moment { ms: 1 }, ending: .None }
+    let turns = [viz.protocol.PastTurn { turn, entries: t.entries().to_vec() }]
+    let out: Vec<str> = []
+    for i in 0..turns[0].entries.len() {
+        match turns[0].entries[i] {
+            .Compacted { .. } => out.push(viz.session.compaction_text(turns, 0, i))
+            .Text { text } => out.push(text.clone())
+            .Took { tokens } => out.push("${tokens.cached() ?? 0}% cached")
+            _ => {}
+        }
+    }
+    out
+}
+
+test "a compaction reads the same whether the harness tells or it only shows" {
+    let story = ["Context compacted  180k → 12k", "Where were we?", "95% cached"]
+    assert reads("compact")? == story
+    assert reads("shrink")? == story
+}
+
+test "a turn that counts no tokens says nothing about them" {
+    assert reads("/compact")? == ["Context compacted  180k → 12k"]
+}
+
+priv fn usage(used: u64) -> acp.Usage { acp.Usage { used, size: 200_000, cost: .None } }
+
+test "a harness that speaks of compactions is taken at its word" {
+    let r = Room {}
+    let _ = r.now(usage(100_000))
+    assert r.now(usage(60_000)).len() == 1
+    assert r.now(usage(20_000)).len() == 2
+    // One that says nothing useful is no sign of anything.
+    assert r.now(usage(0)).len() == 1 && r.now(usage(20_000)).len() == 1
+    let _ = r.compacting(acp.Compaction { id: acp.CompactionId.new("c"), status: .InProgress, error: .None })
+    assert r.now(usage(1000)).len() == 1
+}
+
+test "an agent that takes no instructions reads them once, above its first prompt but never above a command" {
+    assert with_brief("go", .Some("You are in viz.")) == "<about_viz>\nYou are in viz.\n</about_viz>\n\ngo"
+    assert with_brief("/compact", .Some("You are in viz.")) == "/compact" && with_brief("go", .None) == "go"
+}

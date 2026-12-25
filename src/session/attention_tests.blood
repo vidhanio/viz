@@ -12,8 +12,8 @@ test "attention follows open threads and their children, and questions come firs
     assert s.attention() == .Working
     let child = viz.types.ThreadId.new(2)
     let q = viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "?", kind: .Form { schema: "{}" } }
-    let _ = s.update(.Questions { thread: child, questions: [q] })
+    let _ = s.update(.In { thread: child, event: .Questions { questions: [q] } })
     assert s.attention() == .Blocked && s.questions.is_empty()
-    let _ = s.update(.Questions { thread: child, questions: [] })
+    let _ = s.update(.In { thread: child, event: .Questions { questions: [] } })
     assert s.attention() == .Working
 }

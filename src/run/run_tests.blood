@@ -13,14 +13,15 @@ eval "$1"
 priv fn harness(script: str) -> Spec {
     let env: Map<str, std.Redacted<str>> = Map.new()
     env.insert("VIZ_TEST_SECRET", std.Redacted.new("hush"))
-    let config = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], env }
+    let config = viz.config.Harness { command: ["/bin/sh", "-c", HARNESS.clone(), "sh", script.clone()], idle_timeout: viz.timer.Span.minutes(15), env }
     Spec {
         place: Place { thread: .Some(viz.types.ThreadId.new(7)), harness: viz.types.HarnessName.new("sh"), config, cwd: "/", origin: .New }, prompt: "go",
     }
 }
 
-/// Runs `script` as a turn and collects what it said, cancelling as soon as it says `cancel_on`.
-priv fn play(script: str, cancel_on: str) -> (viz.store.End, Vec<str>)
+/// Runs `script` as a turn and collects what it said, cancelling as soon as it says `cancel_on`. For the session, time passes
+/// `pace` times as fast.
+priv fn play(script: str, cancel_on: str, pace: u64 = 1) -> (viz.store.End, Vec<str>)
     needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { acp.Error, std.sys.IoError }
 {
     let spec = harness(script)
@@ -29,12 +30,14 @@ priv fn play(script: str, cancel_on: str) -> (viz.store.End, Vec<str>)
     let process = Process.start(spec.place)?
     defer Process.stop(move process)
     let said: Vec<str> = []
+    let start = std.sys.Clock.now()
     loop {
-        if session.take_end(std.sys.Clock.now()) is .Some(end) { return (end, said) }
+        let now = start + (std.sys.Clock.now() - start) * pace
+        if session.take_end(now) is .Some(end) { return (end, said) }
         process.exchange(mut session)
         for step in session.take_steps() {
             if step is .Heard(.Text(text)) {
-                if text == cancel_on { session.order(.Cancel, std.sys.Clock.now()) }
+                if text == cancel_on { session.order(.Cancel, now) }
                 said.push(text.clone())
             }
         }
@@ -82,7 +85,7 @@ test "cancelling a running turn reaches the harness" {
 
 test "a harness that ignores being cancelled is killed" {
     provide { std.sys.Host } {
-        let (reason, said) = play(r#"say $$; while :; do sleep 0.05; say busy; done"#, "busy")?
+        let (reason, said) = play(r#"say $$; while :; do sleep 0.05; say busy; done"#, "busy", 50)?
         assert reason is .Cancelled
         assert is_gone_within(std.num.parse_u64(said[0])?, 100)
     }
@@ -144,7 +147,7 @@ test "a harness that can't be set as asked says why, and one that never answers 
         session.tune([pick("model", "huge")])
         assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .Some(why) && why.starts_with("no single model matches \"huge\"")
         let deaf = Session.open(harness("").place)?
-        assert deaf.get_ready(50, { mut _s => std.sys.Clock.sleep(std.time.nanos(10)) }) == .Some("the harness did not answer in time")
+        assert deaf.get_ready(50, { mut _s => std.sim.ClockCtrl.advance(10) }) == .Some("the harness did not answer in time")
     }
 }
 
@@ -179,5 +182,5 @@ test "an agent learns where it runs from its instructions, or else from its firs
     // Opened to be set up, but never asked anything.
     assert heard(seed, false, "hello", true, known)? == "echo: ${above}hello"
     assert heard(seed, false, "hello", false, lost)? == "echo: ${above}all of it, hello"
-    assert heard(seed, false, "/compact", true)? == "echo: /compact"
+    assert heard(seed, false, "/review", true)? == "echo: /review"
 }

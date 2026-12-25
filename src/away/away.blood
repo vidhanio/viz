@@ -57,18 +57,18 @@ impl viz.fault.Broken for Silence {
 pub fn Standing.owes(s: Standing) -> Option<viz.protocol.Request> {
     match s {
         .Asked { order } => .Some(.Host { order: order.clone() })
-        .Stopping { far } => .Some(.Stop { thread: far })
+        .Stopping { far } => .Some(.To { thread: far, ask: .Stop })
         .Asking { .. } | .There { .. } => .None
     }
 }
 
-/// `request` as that machine should hear it, and where the thread stands from before it is said. `None` if it can't be said yet.
-pub fn Standing.ask(s: Standing, request: viz.protocol.Request) -> Option<(viz.protocol.Request, Standing)> {
+/// `ask` as that machine should hear it, and where the thread stands from before it is said. `None` if it can't be said yet.
+pub fn Standing.ask(s: Standing, ask: viz.protocol.Ask) -> Option<(viz.protocol.Request, Standing)> {
     match s {
         .Asking { .. } | .Asked { .. } => .None
         // A stop that arrives late would cut these off too.
-        .Stopping { .. } if request is .Send { .. } | .Hurry { .. } => .None
-        .There { far } | .Stopping { far } => .Some((request.about(far), if request is .Stop { .. } { .Stopping { far } } else { s.clone() }))
+        .Stopping { .. } if ask is .Send { .. } | .Hurry => .None
+        .There { far } | .Stopping { far } => .Some((.To { thread: far, ask: ask.clone() }, if ask is .Stop { .Stopping { far } } else { s.clone() }))
     }
 }
 
@@ -76,8 +76,8 @@ pub fn Standing.ask(s: Standing, request: viz.protocol.Request) -> Option<(viz.p
 pub fn Standing.answered(s: Standing, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Option<Standing> {
     match (s, request) {
         (.Asking { .. } | .Asked { .. }, .Host { .. }) => if reply is .Created { thread } { .Some(.There { far: thread }) } else { .None }
-        (.Stopping { far }, .Stop { .. }) => .Some(.There { far })
-        (_, .Delete { .. }) if reply is .Done => .None
+        (.Stopping { far }, .To { ask: .Stop, .. }) => .Some(.There { far })
+        (_, .To { ask: .Delete, .. }) if reply is .Done => .None
         _ => .Some(s.clone())
     }
 }

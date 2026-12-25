@@ -48,3 +48,11 @@ pub struct AuthMethodId { priv raw: str }
 pub fn AuthMethodId.new(raw: str) -> AuthMethodId { AuthMethodId { raw: raw.clone() } }
 
 pub fn AuthMethodId.as_str(id: AuthMethodId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct CompactionId { priv raw: str }
+
+pub fn CompactionId.new(raw: str) -> CompactionId { CompactionId { raw: raw.clone() } }
+
+pub fn CompactionId.as_str(id: CompactionId) -> str { id.raw.clone() }

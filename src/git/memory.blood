@@ -18,18 +18,18 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
         try {
             if !std.sys.Fs.exists(from)? { fail std.sys.io(.NotFound, from) }
             match top_of(from)? { .Some(top) => .Some(owner_of(top)?), .None => .None }
-        } catch { e => fail unreadable(e) }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn origin(from: str) -> Option<Origin> fails { Error } {
         try {
             let .Some(top) = top_of(from)? else { return .None }
             let said = "${owner_of(top)?}/.git/origin"
-            if std.sys.Fs.exists(said)? { Origin.parse(std.sys.Fs.read_text(said)?) } else { .None }
-        } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, std.Malformed { .. } => .None }
+            if std.sys.Fs.exists(said)? { Origin.parse(read(said)?) } else { .None }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
         if branch.is_empty() || branch.starts_with("-") || branch.contains(" ") { fail Error.InvalidBranch }
-        let top = try { top_of(from)? } catch { e => fail unreadable(e) } ?? fail Error.OutsideRepository
+        let top = try { top_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) } ?? fail Error.OutsideRepository
         try {
             let root = owner_of(top)?
             let path = worktree_path(dir, root, branch)
@@ -37,21 +37,21 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
             for file in listing(root)?.files { write_in(path, file)? }
             write_in(path, Held { path: ".git", text: "gitdir: $root" })?
             Worktree { path, root }
-        } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
         try {
             match top_of(from)? { .Some(top) => .Some(Watch { top, index: "", thread }), .None => .None }
-        } catch { e => fail unreadable(e) }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn snapshot(w: Watch) -> Tree fails { Error } {
-        let now = try { listing(w.top)? } catch { e => fail unreadable(e) }
+        let now = try { listing(w.top)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
         held.with { mut k =>
             k.hold(now)
         }
     }
     fn compare(_w: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error } {
-        held.with_try { mut k => changes(k.find(from)?, k.find(to)?) }
+        held.with { mut k => changes(k.find(from)?, k.find(to)?) }
     }
     fn keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error } {
         held.with { mut k => k.refs.insert(ref_name(w.thread, stretch, edge), tree.id.clone()) }
@@ -60,15 +60,15 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
         held.with { mut k => k.named(ref_name(w.thread, stretch, edge)) }
     }
     fn plan(_w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
-        held.with_try { mut k => let files = k.goal(now, past)?; k.hold(files) }
+        held.with { mut k => let files = k.goal(now, past)?; k.hold(files) }
     }
     fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
-        let (old, new) = held.with_try { mut k => (k.find(now)?, k.find(goal)?) }
+        let (old, new) = held.with { mut k => (k.find(now)?, k.find(goal)?) }
         try {
             if listing(w.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
             for file in old.files { if new.text(file.path) is .None { std.sys.Fs.remove(std.path.join(w.top, file.path))? } }
             for file in new.files { if old.text(file.path) != .Some(file.text.clone()) { write_in(w.top, file)? } }
-        } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
         held.with { mut k => k.refs.retain { name, _id => !name.starts_with("refs/viz/$thread/") } }
@@ -80,16 +80,14 @@ priv fn nothing_kept() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { trees
 
 priv fn forget(move kept: std.sync.Mutex<Kept>) { let _ = std.sync.Mutex.into_inner(move kept) }
 
-priv fn unreadable(e: std.sys.IoError) -> Error { .Io { path: e.path.clone(), why: e.kind.message() } }
-
 priv fn Kept.hold(mut k: Kept, files: Listing) -> Tree {
-    for i in 0..k.trees.len() { if k.trees[i] == files { return Tree { id: "$i" } } }
+    if k.trees.find_index({ tree => tree == files }) is .Some(i) { return Tree { id: "$i" } }
     k.trees.push(files.clone())
     Tree { id: "${k.trees.len() - 1}" }
 }
 
 priv fn Kept.named(k: Kept, name: str) -> Option<Tree> {
-    if (try k.refs.get(name)) is .Ok(id) { .Some(Tree { id: id.clone() }) } else { .None }
+    (try k.refs.get(name)).ok().map({ move id => Tree { id } })
 }
 
 /// The files of `now` with `past` put back.
@@ -158,8 +156,7 @@ priv fn listing(top: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 priv fn Listing.text(l: Listing, path: str) -> Option<str> {
-    for file in l.files { if file.path == path { return .Some(file.text.clone()) } }
-    .None
+    l.files.find({ file => file.path == path }).map({ move file => file.text })
 }
 
 priv fn changes(old: Listing, new: Listing) -> viz.change.Change {

@@ -25,115 +25,64 @@ pub fn is_silent(text: str) -> bool {
 }
 
 /// Splits `text` into chunks of at most 2000 code points, closing and reopening a code fence a cut lands inside.
-pub fn split_message(text: str) -> Vec<Content> {
-    let out: Vec<Content> = []
-    let parts: Vec<(str, str, bool, str, str)> = split_parts(text)
-    for (chunk, _, dropped, _, _) in move parts {
-        if !dropped {
-            assert std.text.char_count(chunk) <= MESSAGE_LIMIT
-            out.push(Content { text: chunk })
-        }
-    }
-    out
-}
+pub fn split_message(text: str) -> Vec<Content> { [Content { text: part.chunk() } for part in split_parts(text) if !part.said.trim_view().is_empty()] }
 
-/// Each chunk with its original slice, dropped flag, and added fence prefix and suffix.
-priv fn split_parts(text: str) -> Vec<(str, str, bool, str, str)> {
-    let parts: Vec<(str, str, bool, str, str)> = []
-    let start: u64 = 0
-    let fence: Option<str> = .None
-    while start < text.len {
-        let prefix: str = match fence {
-            .Some(lang) => "```${lang}\n",
-            .None => "",
-        }
-        let prefix_len: u64 = std.text.char_count(prefix)
-        let at: u64 = start
-        let chars: u64 = 0
-        let fence_now: Option<str> = fence.clone()
-        let last_end: u64 = start
-        let last_fence: Option<str> = .None
-        let have_last: bool = false
-        let stopped: bool = false
-        while at < text.len && !stopped {
-            let at_line_start: bool = at == 0 || text.byte(at - 1u64) == 10u8
-            let handled_line: bool = false
-            if at_line_start && text.matches_at(at, "```") {
-                let nl: u64 = std.text.find_byte_in(text, at, text.len, 10u8)
-                let line_end: u64 = if nl < text.len { nl } else { text.len }
-                let next_at: u64 = if nl < text.len { nl + 1u64 } else { text.len }
-                let line_chars: u64 = std.text.char_count(text[at..next_at])
-                let opening_lang: str = std.text.trim(text[at + 3u64..line_end])
-                let opens: bool = fence_now is .None
-                let lang_chars: u64 = std.text.char_count(opening_lang)
-                let treat_fence: bool = !opens || (4u64 + lang_chars + 1u64 + 4u64 <= MESSAGE_LIMIT)
-                if treat_fence {
-                    let new_fence: Option<str> = if opens { .Some(opening_lang) } else { .None }
-                    let last_is_nl: bool = next_at > at && text.byte(next_at - 1u64) == 10u8
-                    let suffix: u64 = if new_fence is .Some && next_at < text.len {
-                        if last_is_nl { 3u64 } else { 4u64 }
-                    } else {
-                        0u64
-                    }
-                    if prefix_len + chars + line_chars + suffix <= MESSAGE_LIMIT {
-                        chars += line_chars
-                        at = next_at
-                        fence_now = new_fence
-                        if nl < text.len {
-                            last_end = at
-                            last_fence = fence_now.clone()
-                            have_last = true
-                        }
-                        handled_line = true
-                    } else if at > start || chars > 0 {
-                        stopped = true
-                        handled_line = true
-                    }
-                }
-            }
-            if !handled_line && !stopped {
-                let decoded: std.text.Decoded = std.text.decode_char(text, at)
-                let next_at: u64 = at + decoded.len
-                let ch_is_nl: bool = text.byte(at) == 10u8
-                let next_chars: u64 = chars + 1u64
-                let at_end: bool = next_at == text.len
-                let suffix: u64 = if fence_now is .Some && !at_end {
-                    if ch_is_nl { 3u64 } else { 4u64 }
-                } else {
-                    0u64
-                }
-                if prefix_len + next_chars + suffix <= MESSAGE_LIMIT {
-                    at = next_at
-                    chars = next_chars
-                    if ch_is_nl {
-                        last_end = at
-                        last_fence = fence_now.clone()
-                        have_last = true
-                    }
-                } else {
-                    stopped = true
-                }
-            }
-        }
-        let end: u64 = if stopped && have_last { last_end } else { at }
-        let end_fence: Option<str> = if stopped && have_last { last_fence } else { fence_now }
-        let final_end: u64 = end
-        if final_end == start && start < text.len {
-            let decoded: std.text.Decoded = std.text.decode_char(text, start)
-            final_end = start + decoded.len
-        }
-        let content: str = text[start..final_end].clone()
-        let last_is_nl: bool = final_end > start && text.byte(final_end - 1u64) == 10u8
-        let suffix: str = if end_fence is .Some && final_end < text.len {
-            if last_is_nl { "```" } else { "\n```" }
-        } else {
-            ""
-        }
-        let chunk: str = "${prefix}${content}${suffix}"
-        let dropped: bool = content.trim_view().len == 0
-        parts.push((chunk, content, dropped, prefix, suffix))
-        start = final_end
-        fence = end_fence
+/// A piece of a text, with what reopens a code fence before it and closes it after.
+struct Part { reopen: str, said: str, close: str }
+
+fn Part.chunk(p: Part) -> str ensures { r => r.char_count() <= MESSAGE_LIMIT } { "${p.reopen}${p.said}${p.close}" }
+
+/// A place in a text, and the language of the code fence that is open there.
+priv struct Place { at: u64, fence: Option<str> }
+
+priv fn split_parts(text: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let from = Place { at: 0, fence: .None }
+    while from.at < text.len() {
+        let reopen = if from.fence is .Some(language) { "```$language\n" } else { "" }
+        let to = from.reach(text, MESSAGE_LIMIT - reopen.char_count())
+        parts.push(Part { reopen, said: text[from.at..to.at].clone(), close: to.close(text).clone() })
+        from = to
     }
     parts
+}
+
+/// The furthest place `room` code points allow, at the end of a line if there is one.
+priv fn Place.reach(start: Place, text: str, room: u64) -> Place {
+    let here = start.clone()
+    let line_end: Option<Place> = .None
+    let used = 0u64
+    while here.at < text.len() {
+        let next = here.after_fence(text) ?? here.after_char(text)
+        let more = text[here.at..next.at].char_count()
+        if used + more + next.close(text).char_count() > room {
+            if here.at > start.at { return line_end ?? here }
+            // Nothing fits, not even a whole fence line. One character always goes, so that this ends.
+            next = here.after_char(text)
+            more = 1
+            if 1 + next.close(text).char_count() > room { return next }
+        }
+        used += more
+        here = next.clone()
+        if text.byte(here.at - 1) == '\n' { line_end = .Some(next) }
+    }
+    here
+}
+
+/// Past the line that opens or closes a fence, if one starts here. One whose language leaves no room for any code is only text.
+priv fn Place.after_fence(p: Place, text: str) -> Option<Place> {
+    if p.at > 0 && text.byte(p.at - 1) != '\n' || !text.matches_at(p.at, "```") { return .None }
+    let end = std.text.find_from(text, "\n", p.at) ?? text.len()
+    let at = std.num.min(end + 1, text.len())
+    if p.fence is .Some { return .Some(Place { at, fence: .None }) }
+    let language = std.text.trim(text[p.at + 3..end])
+    if language.char_count() + 9 > MESSAGE_LIMIT { return .None }
+    .Some(Place { at, fence: .Some(language) })
+}
+
+priv fn Place.after_char(p: Place, text: str) -> Place { Place { at: p.at + std.text.decode_char(text, p.at).len, fence: p.fence.clone() } }
+
+/// What closes the fence that is open here, unless the text ends here anyway.
+priv fn Place.close(p: Place, text: str) -> str {
+    if p.fence is .None || p.at == text.len() { "" } else if text.byte(p.at - 1) == '\n' { "```" } else { "\n```" }
 }

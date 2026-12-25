@@ -148,7 +148,7 @@ pub enum Cli {
         text: str
     }
     @cli.Command(help: "For bots: read, post and react on Discord")
-    Discord { cmd: DiscordCommand }
+    Discord { action: viz.connector.discord.Action }
     @cli.Command(help: "Print every change as it happens, as JSON")
     Watch
     @cli.Command(hidden: true, help: "Say where this computer's viz is, to one that came by ssh")
@@ -167,51 +167,6 @@ impl cli.Value for Whose {
     fn choices() -> Vec<str> { [] }
 }
 
-@derive(cli.Command)
-pub enum DiscordCommand {
-    @cli.Command(help: "Reply to a message")
-    Reply {
-        @cli.Command(positional: true, help: "The channel's id")
-        channel: discord.ChannelId
-        @cli.Command(positional: true, help: "The message's id")
-        message: discord.MessageId
-        @cli.Command(positional: true, help: "What to say")
-        text: str
-    }
-    @cli.Command(help: "Post in a channel")
-    Send {
-        @cli.Command(positional: true, help: "The channel's id")
-        channel: discord.ChannelId
-        @cli.Command(positional: true, help: "What to say")
-        text: str
-    }
-    @cli.Command(help: "React to a message")
-    React {
-        @cli.Command(positional: true, help: "The channel's id")
-        channel: discord.ChannelId
-        @cli.Command(positional: true, help: "The message's id")
-        message: discord.MessageId
-        @cli.Command(positional: true, help: "An emoji, or name:id for one of the server's")
-        emoji: discord.Emoji
-    }
-    @cli.Command(help: "Print a channel's latest messages, oldest first")
-    Read {
-        @cli.Command(value_name: "N", help: "How many, up to 100. 20 unless you say")
-        last: Option<u64>
-        @cli.Command(positional: true, help: "The channel's id")
-        channel: discord.ChannelId
-    }
-}
-
-fn DiscordCommand.action(c: DiscordCommand) -> viz.connector.discord.Action {
-    match c {
-        .Reply { channel, message, text } => .Reply { channel, message, text: text.clone() }
-        .Send { channel, text } => .Send { channel, text: text.clone() }
-        .React { channel, message, emoji } => .React { channel, message, emoji: emoji.clone() }
-        .Read { channel, last } => .Read { channel, last: last ?? 20 }
-    }
-}
-
 /// Where a command was typed.
 pub struct Here {
     pub dir: str
@@ -223,17 +178,29 @@ pub struct Here {
 pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
     .Some(match c {
         .Threads => .Threads
-        .New { harness, model, effort, mode, branch, on: .Some(machine), dir, title } => .CreateOn {
-            machine: machine.clone(), dir: dir.clone(), from: here.dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(),
+        .New { harness, model, effort, mode, branch, on, dir, title } => .Create { wish: viz.protocol.Wish {
+            on: on.clone(), from: here.dir.clone(), dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(),
             parent: here.thread, picks: picks(model, effort, mode),
+        } }
+        .Settings { harness, on, of } => match of {
+            .Some(.Thread(_)) if on is .Some => fail Refused { why: "a thread knows its machine, so leave out --on" }
+            .Some(.Thread(thread)) => .To { thread, ask: .Settings { harness: harness.clone() } }
+            .Some(.Harness(_)) if harness is .Some => fail Refused { why: "name one harness, not two" }
+            .Some(.Harness(name)) => .Settings { on: on.clone(), harness: .Some(name.clone()) }
+            .None => .Settings { on: on.clone(), harness: harness.clone() }
         }
-        .New { harness, model, effort, mode, branch, on: .None, dir, title } => .Create {
-            dir: if dir is .Some(path) { std.path.join(here.dir, path) } else { here.dir.clone() }, branch: branch.clone(), harness: harness.clone(),
-            title: title.clone(), parent: here.thread, picks: picks(model, effort, mode),
-        }
-        .Send { now, thread, prompt } => .Send { thread, prompt: prompt.clone(), hurry: now }
-        .Unsend { thread } => .Unsend { thread }
-        .Hurry { thread } => .Hurry { thread }
+        .Timers => .Timers
+        .Forget { timer } => .Forget { timer }
+        .Search { words } => .Search { query: std.text.join(words, " ") }
+        .Show { thread, .. } => .To { thread, ask: .Show }
+        .Send { now, thread, prompt } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
+        .Unsend { thread } => .To { thread, ask: .Unsend }
+        .Hurry { thread } => .To { thread, ask: .Hurry }
+        .Stop { thread } => .To { thread, ask: .Stop }
+        .Undo { thread, from } => .To { thread, ask: .Undo { from } }
+        .Redo { thread } => .To { thread, ask: .Redo }
+        .Diff { thread, turn } => .To { thread, ask: .Diff { turn } }
+        .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
         .Set { harness, model, effort, mode, option, thread } => {
             let chosen = picks(model, effort, mode)
             if option is .Some(text) {
@@ -241,31 +208,13 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
                 if parts.len() != 2 { fail Refused { why: "write --option as key=value" } }
                 chosen.push(viz.settings.Pick { key: parts[0].clone(), value: parts[1].clone() })
             }
-            .Set { thread, harness: harness.clone(), picks: chosen }
+            .To { thread, ask: .Set { harness: harness.clone(), picks: chosen } }
         }
-        .Settings { harness, on, of } => {
-            if of is .Some(.Thread(id)) {
-                if on is .Some { fail Refused { why: "a thread knows its machine, so leave out --on" } }
-                return .Some(.Settings { thread: .Some(id), harness: harness.clone() })
-            }
-            if of is .Some(_) && harness is .Some { fail Refused { why: "name one harness, not two" } }
-            let name: Option<viz.types.HarnessName> = if of is .Some(.Harness(name)) { .Some(name.clone()) } else { harness.clone() }
-            if on is .Some(machine) { .SettingsOn { machine: machine.clone(), harness: name } } else { .Settings { thread: .None, harness: name } }
+        .Remind { thread, when, prompt } => .To {
+            thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, ask: .Remind { when: when.clone(), prompt: prompt.clone() },
         }
-        .Stop { thread } => .Stop { thread }
-        .Undo { thread, from } => .Undo { thread, from }
-        .Redo { thread } => .Redo { thread }
-        .Diff { thread, turn } => .Changes { thread, turn }
-        .Answer { thread, question, answer } => .Answer { thread, question, answer: answer.clone() }
-        .Show { thread, .. } => .Open { thread }
-        .Remind { thread, when, prompt } => .Remind {
-            thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, when: when.clone(), prompt: prompt.clone(),
-        }
-        .Timers => .Timers
-        .Forget { timer } => .Forget { timer }
-        .Search { words } => .Search { query: std.text.join(words, " ") }
-        .Message { bot, text } => .Message { thread: here.bot()?, bot: bot.clone(), text: text.clone() }
-        .Discord { cmd } => .Discord { thread: here.bot()?, action: cmd.action() }
+        .Message { bot, text } => .To { thread: here.bot()?, ask: .Message { bot: bot.clone(), text: text.clone() } }
+        .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
         .Tui | .Serve | .Greet | .Wait { .. } | .Watch => return .None
     })
 }

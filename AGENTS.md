@@ -19,32 +19,38 @@ A persistent terminal workspace for coding agents, for one person. All Blood. [P
 - Make nonsense unwritable. Fields that only make sense together are one type (`Turn.ending`, `Timer.repeat`), flags that exclude
   each other are one enum (`Mode`, `Armed`), "nobody" is `None` and never 0 or `""`. Text is parsed where it enters: a bad cron
   line fails the config, a choice nobody offered fails `viz answer`. A row whose columns disagree fails to decode.
+- When a second thing looks almost like the first, change the first; don't add a twin. A field that every arm of an enum repeats
+  belongs around the enum (`Request.To { thread, ask }`), `XOn { machine }` beside `X` is one `X` with an optional machine, an enum
+  with one arm is that arm, and a flag that other fields already tell is a function of them. Fix it when you see it.
+- Harnesses differ, and only `src/bridge` may know how. `viz.bridge.Harness` is the one wrapper around `acp.Client`; what comes out of
+  it is `viz.bridge.News`, the same for every harness. When some harnesses say a thing as ACP has it and others don't, the
+  gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and a
+  test that both ways read the same. A name of a harness anywhere else is a mistake.
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Never touch `~/.local/state/viz` or a running viz.
 
 ## Dev loop
 
 - `blood check`, then `blood test -k TEXT` for one test. `--show-output` prints what a passing test wrote to stderr.
-- `tools/gate` before every commit; every line must say `ok`. `--deep` adds sanitizers, more seeds and the crash test; run it
+- `tools/gate` before every commit; every line must say `ok`. `--deep` adds sanitizers and more seeds; run it
   before merging anything with tasks, processes or storage in it.
 - Anything a client can see gets a scenario in `src/daemon/memory_tests.blood` or `src/screen/world_tests.blood`: a whole viz in
   memory, a few milliseconds each, with a seed for who acts first.
-- `tools/e2e` is for what only real processes show: the socket, signals, crashes, leftovers. `KEEP=1` keeps its log, database
-  and every update.
+- `src/daemon/serve_tests.blood` runs the real daemon in a test, in a second: its socket, signals, Git, database, and harnesses that are
+  processes. What only the installed program can show, like being killed, is in the `installCheckPhase` of `nix/viz.nix`.
 - `tools/tui --capture 140 34 C-p` prints a real terminal frame after sending keys to a private tmux session.
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
-  Standalone previews cache viz and the harness in `.blood/preview` by source and toolchain.
-  `tools/tui --check` in the gate uses the fresh `BUILT=DIR` binaries instead.
 - `tools/gate --deep` also asks the real Discord if `~/.config/viz-test` holds `ava.token`, `ben.token` and `channel` (or
   `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
 - A new test goes in Blood. Shell is only for what needs real processes, and then as short as it can be.
 - `tools/e2e-remote` runs two vizzes, one reaching the other through a private `sshd`.
-- `tools/crash` kills a process mid-write 60 times and checks the database with stock SQLite.
+- Tests run one after another, on one core, and most of a simulated story's time goes into opening its database. So don't tell a story twice:
+  a sweep over failures splits them among its eight seeds, as in `machines_tests.blood`. `--slowest 20` shows where the time goes.
 - `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
 - `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
-- When you check something by hand twice, make it a tool here.
+- When you check something by hand twice, make it a test. A script in `tools/` is for a real terminal or a real `ssh`.
 - Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
   `BUILT=DIR` hands the result to the end-to-end scripts. Two agents need two worktrees.
 
@@ -54,16 +60,15 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 
 | Stand-in | Use it for |
 |---|---|
-| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `run CMD`, `work CMD` |
+| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `compact`, `shrink`, `run CMD`, `work CMD` |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines. `src/daemon/machines_tests.blood` shows how |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
-| `tools/fake-agent` | The same script as a process, for `tools/e2e` |
+| `tools/fake-agent` | The same script as a process, for `tools/tui` and `tools/e2e-remote` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots. `src/daemon/discord_tests.blood` shows how. `pkg/discord/contract_tests.blood` holds it and the real one to the same promises; extend that first |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
-| `tools/fake-discord` | A Discord on localhost, only for `tools/e2e-discord`: logging in and reconnecting over real sockets |
 | `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |
 
 A failing seed prints a `blood test --replay` line that repeats it exactly.
@@ -77,6 +82,7 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 | `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
 | `viz.fault.Faulty` | A service | `Git.Faulty`, `Links.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
 | `viz.wire.Shape` | `Request`, `Reply`, `Update` | Everything a message can hold, as text. `viz.protocol.dialect()` is its hash: builds that differ refuse each other |
+| `acp.Word` | An enum of words ACP defines | `as_str` and JSON, each word spelled like its arm. Unknown ones become `Other` |
 | `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
 
 A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.
@@ -113,7 +119,7 @@ fails, and check each time that trying again works and loses nothing.
 |---|---|
 | Reading a patch | `diff.patch_rows`; `viz.git.Trail` tells what a turn changed |
 | Anything from Git | The `viz.git.Git` service, named by what viz wants and not by Git's commands |
-| What a tool call does, whichever harness made it | `viz.tool.act_of`. It is the only code that may know one harness from another: add names and input keys to its tables, and what the harness really sent to `act_tests.blood` |
+| What a tool call does, whichever harness made it | `src/bridge/tools.blood`: add names and input keys to its tables, and what the harness really sent to `tools_tests.blood` |
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |
@@ -125,11 +131,11 @@ fails, and check each time that trying again works and loses nothing.
 
 ## Pitfalls we hit
 
-Blood 0.0.19. Delete an entry once an upgrade fixes it.
+Blood 0.0.22. Delete an entry once an upgrade fixes it.
 
 **Files and packages**
 - A source file named `workspace.blood` or `package.blood` is taken for a manifest and silently skipped, errors and all.
-- A second `main` in one package is refused with `unsupported generics`. Give it its own package, like `tools/crash-writer`.
+- A second `main` in one package is refused with `unsupported generics`. Give it its own package, like `tools/fake-agent`.
 - `hands 'x' the capability 'Clock' it may not reach`: `x` needs `caps` in its own `package.blood`, not only on the `Dep`.
 - A direct dependency's capabilities go on its `Dep`; only indirect ones take a `Grant`.
 
@@ -160,7 +166,12 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
   writes can't keep state; take that from another service, as `Faulty` does from `Fate`.
 - A constructor for values known to be good uses `requires` (traps); `parse` is for text from outside (fails).
 
+- A derive that fails with `encode: malformed at N` built something the plan can't hold. A tuple arm needs
+  `std.meta.positional_variant`, and a type the target mentions already can't be pushed again.
+
 **Tasks**
+- A test can't run its stories side by side: a parallel closure may not provide a layer like `sql.sqlite.Memory`, nor `assert`.
+- A signal ends the process if any thread was started before `Signals.open`. Open it first.
 - `fork` only borrows, only `Shareable` values, and only from things that outlive the scope. Data made inside a loop can't
   enter a task: send it through a `Channel` the task already borrows.
 - Bare channels and wakers can be captured. A linear struct wrapping them was refused.
@@ -177,12 +188,12 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - A sweep over failures keeps one seed for all of them. With another seed each time the story changes, and calls are skipped.
 - A function that only `needs` a service can't fork a task that calls it, unless the service is `shareable`, and then all its
   layer needs must be too. Fork where the layer is provided.
+- A test that waits on a channel without `Tasks = std.tasks.PoolTasks` runs in Blood's simulator, and `--asan` and `--tsan` refuse it.
 - `wait_any` polls every millisecond when a descriptor is in the list. `Poller.waker` wakes a poller with no polling.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
 
 **Services, layers and `http`**
-- A layer keeps mutable state in a `std.sync.Mutex`, even a linear one: `with_try` for calls that can fail, and `into_inner`
-  in its `defer` (`src/git/memory.blood`).
+- A layer keeps mutable state in a `std.sync.Mutex`, even a linear one, with `into_inner` in its `defer` (`src/git/memory.blood`).
 - `cannot provide layer X in a non-entry function`: X needs a service provided in that same function. Provide that one from
   the test or `main` instead.
 - A `204` answer with a `Content-Length` is refused as malformed. The client is right.
@@ -204,8 +215,7 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 **SQLite**
 - A package cannot implement `sql.FromVal` for another package’s type (`orphan_impl`). Wrap it locally like
   `viz.store.Session` to keep the protocol package independent of SQL.
-- A correlated subquery needs an alias on its own table, and can refer to the outer row only once, or it fails with
-  `Error.Usage`. A join has no such limit. `check` can't see this; test every query.
+- `check` can't see a mistake in a query; test every one.
 - FTS5 `MATCH` takes only quoted words, `AND` and a trailing `*`; quote what people type. FTS tables can't be `UPDATE`d:
   delete and insert.
 - `bm25()` and `rank` don't work. Order search results by time.
@@ -224,10 +234,10 @@ Blood 0.0.19. Delete an entry once an upgrade fixes it.
 - The `preview` prompt in `acp.Script` emits a plan, tool, reply and context update.
 
 **Toolchain**
-- The flake follows `blood-nix/nixpkgs` to match the signed toolchain on Cachix. On Linux, blood-nix rebuilds
-  the standard library against the patched release compiler and supplies Clang and LLD.
-- After dependency changes, run `blood pkg lock`, set `depsHash = lib.fakeHash;` in `nix/viz.nix` and copy the hash
-  reported by `nix build`. Run `nix flake check` to verify the package and the installed daemon.
+- The flake builds with the Blood release that `package.lock` pins, from
+  [grisetio/blood-nix](https://github.com/grisetio/blood-nix), and reads the packages from the lock. To move to another release:
+  `nix flake update blood-nix`, `nix run github:grisetio/blood-nix -- pkg update`, then `nix flake check` for the package and the
+  installed daemon.
 
 ### Tests
 

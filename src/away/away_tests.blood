@@ -72,8 +72,8 @@ priv fn World.hear(mut w: World, request: viz.protocol.Request) -> viz.protocol.
             if w.started == 0 || heard != order() { w.started += 1 }
             .Created { thread: viz.types.ThreadId.new(FAR) }
         }
-        .Send { .. } => { w.working = true; .Done }
-        .Stop { .. } => {
+        .To { ask: .Send { .. }, .. } => { w.working = true; .Done }
+        .To { ask: .Stop, .. } => {
             if w.working && w.wanted { w.wrong = .Some("a stop cut off what was asked for after it") }
             w.working = false
             .Done
@@ -140,15 +140,15 @@ impl verify.Model<World, Act> for Machines {
             }
             .Send { fate } => {
                 let .Some(here) = w.here else { return .None }
-                let send: viz.protocol.Request = .Send { thread, prompt: "go", hurry: false }
+                let send: viz.protocol.Ask = .Send { prompt: "go" }
                 let talks_over = m.bug == .TalksOver && here is .Stopping { .. }
-                let (request, standing) = if talks_over { (send, here.clone()) } else { here.ask(send)? }
+                let (request, standing) = if talks_over { (viz.protocol.Request.To { thread, ask: send }, here.clone()) } else { here.ask(send)? }
                 if fate != .Unheard { next.wanted = true }
                 next.say(standing, request, fate, m.bug)
             }
             .Stop { fate } => {
                 let .Some(here) = w.here else { return .None }
-                let (request, standing) = here.ask(.Stop { thread })?
+                let (request, standing) = here.ask(.Stop)?
                 next.wanted = false
                 next.say(standing, request, fate, m.bug)
             }

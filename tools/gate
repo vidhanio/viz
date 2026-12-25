@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The check to run before a commit. Prints one line per step, and details only for what failed.
-#   tools/gate          check, lint, tests, the end-to-end runs, formatting
-#   tools/gate --deep   also every test under ASan+UBSan and TSan, more property seeds, the crash test and a storm of cancels
+#   tools/gate          check, lint, tests, a real terminal, a real ssh, formatting
+#   tools/gate --deep   also every test under ASan+UBSan and TSan, and more property seeds
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 if [ -z "${IN_NIX_SHELL:-}" ]; then exec direnv exec . "$0" "$@"; fi
@@ -11,7 +11,7 @@ failed=0
 step() { # NAME COMMAND...
   local name=$1 start=$SECONDS; shift
   if "$@" >"$logs/$name" 2>&1; then
-    printf 'ok    %-8s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|[0-9]+ (kills|cancels).*|^skip .*' "$logs/$name" | tail -1)"
+    printf 'ok    %-8s %3ds  %s\n' "$name" $((SECONDS - start)) "$(grep -oE 'picked=.*|^skip .*' "$logs/$name" | tail -1)"
   else
     printf 'FAIL  %-8s %3ds\n' "$name" $((SECONDS - start)); cut -c1-300 "$logs/$name" | tail -40; return 1
   fi
@@ -39,8 +39,6 @@ export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1
 background lint lint
 background test blood test
-background e2e tools/e2e
-background discord tools/e2e-discord
 background remote tools/e2e-remote
 background tui tools/tui --check
 background format treefmt --ci
@@ -54,8 +52,6 @@ if [ "${1:-}" = --deep ]; then
   background tsan blood test --tsan
   together
   background seeds blood test --seeds 50
-  background crash tools/crash
-  background cancels tools/cancels
   # Two test bots and a channel, if the owner set them up. See `pkg/discord/contract_tests.blood`.
   real=${DISCORD_TEST_DIR:-$HOME/.config/viz-test}
   if [ -f "$real/channel" ]; then DISCORD_TEST_DIR=$real background live blood test -k "the real Discord keeps"

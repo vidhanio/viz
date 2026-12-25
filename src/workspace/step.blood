@@ -35,7 +35,7 @@ enum Reason {
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
     /// This number is reserved for the thread.
-    Create { thread: viz.types.ThreadId, wish: Wish }
+    Create { thread: viz.types.ThreadId, wish: viz.protocol.Wish, key: Option<viz.types.StartKey> }
 }
 
 /// What a session that was visited says of itself.
@@ -49,54 +49,62 @@ pub struct NotOpened { pub why: str }
 pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz.types.StartKey, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    if w.relay(request)? is .Some(step) { return step }
     .Answered(match request {
-        .Create { dir, branch, harness, title, parent, picks } =>
-            return w.create(Wish { dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }, now)?
-        .CreateOn { machine, dir, from, branch, harness, title, parent, picks } => {
-            let wish = Wish { dir: from.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(), parent, picks: picks.clone() }
-            return w.send_away(machine, dir, wish, key, now)?
-        }
+        .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, now)? }
+        .Create { wish } => return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
         .Host { order } => return w.receive(order, now)?
-        .Set { thread, harness, picks } => return w.set(thread, harness, picks)?
-        .Settings { thread, harness } => return w.settings(thread, harness)?
-        .SettingsOn { machine, harness } => return browse(machine, .Settings { thread: .None, harness: harness.clone() })
-        .HarnessesOn { machine } => return browse(machine, .Harnesses)
+        .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
+        .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
+        .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
+        .Settings { on: .None, harness } => return w.offers(harness)
         .Search { query } => return w.hunt(query)?.next()
-        .Harnesses => .Harnesses { names: [name.clone() for name in w.harnesses.keys_view()], preferred: w.default_harness.clone(), machines: w.machines.clone() }
+        .SearchHere { query } => found_here(query)?
         .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
-        .Open { thread } => w.open(thread)?
-        .Send { thread, prompt, hurry } => {
+        .Timers => .Timers { timers: viz.store.timers()? }
+        .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
+    })
+}
+
+priv fn Workspace.named_harnesses(w: Workspace) -> Vec<viz.protocol.Harness> {
+    [viz.protocol.Harness { id: id.clone(), name: config.name.clone() ?? "$id" } for (id, config) in w.harnesses.entries()]
+}
+
+/// Does what is asked of a thread of this machine.
+priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: viz.protocol.Ask, now: viz.types.Moment) -> Step
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    .Answered(match ask {
+        .Set { harness, picks } => return w.set(thread, harness, picks)?
+        .Settings { harness } => return w.settings(thread, harness)?
+        .Show => w.show(thread)?
+        .Send { prompt, hurry } => {
             if w.find(thread) is .Some(i) { w.add(i, prompt, hurry, now)?; .Done } else { w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
         }
-        .Hurry { thread } => {
+        .Hurry => {
             if w.find(thread) is .Some(i) { w.hurry(i) }
             .Done
         }
-        .Unsend { thread } => {
+        .Unsend => {
             if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { refused("nothing is waiting") }
         }
-        .Stop { thread } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
-        .Answer { thread, question, answer } => w.answer(thread, question, answer)
-        .Undo { thread, from } => w.undo_turns(thread, from)?
-        .Redo { thread } => w.redo_turns(thread)?
-        .Changes { thread, turn } => w.changes(thread, turn)?
-        .Rename { thread, title } => {
+        .Stop => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
+        .Answer { question, answer } => w.answer(thread, question, answer)
+        .Undo { from } => w.undo_turns(thread, from)?
+        .Redo => w.redo_turns(thread)?
+        .Diff { turn } => w.changes(thread, turn)?
+        .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?
             .Done
         }
-        .Archive { thread, archived } => {
+        .Archive { archived } => {
             viz.store.archive_thread(thread, archived)?
             w.thread_changed(thread)?
             .Done
         }
-        .Delete { thread } => w.delete(thread)?
-        .Remind { thread, when, prompt } => w.remind(thread, when, prompt, now)?
-        .Timers => .Timers { timers: viz.store.timers()? }
-        .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
-        .Message { thread, bot, text } => w.message(thread, bot, text, now)?
-        .Discord { thread, action } => w.call(thread, action)?
-        .SearchHere { query } => found_here(query)?
+        .Delete => w.delete(thread)?
+        .Remind { when, prompt } => w.remind(thread, when, prompt, now)?
+        .Message { bot, text } => w.message(thread, bot, text, now)?
+        .Discord { action } => w.call(thread, action)?
     })
 }

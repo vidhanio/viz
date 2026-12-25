@@ -2,6 +2,7 @@
 namespace viz.run
 
 /// How far a session has come.
+@derive(Copy)
 priv enum Stage {
     Opening
     /// Bringing the harness to the owner's picks.
@@ -10,18 +11,15 @@ priv enum Stage {
     Working
     /// Told to stop, with until `kill_at` to do so.
     Stopping { kill_at: u64 }
-    Dead(viz.store.End)
+    Dead
 }
 
-/// What to ask once the harness is ready, and what if it lost the conversation. `first` if nothing was asked before.
-priv struct Ask { prompt: str, afresh: str, first: bool }
-
 pub struct Session {
-    priv client: acp.Client
-    priv brief: Option<str>
+    priv harness: viz.bridge.Harness
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
-    priv next: Option<Ask> = .None
+    /// What to run once the harness is ready.
+    priv next: Option<Spec> = .None
     priv id: Option<acp.SessionId> = .None
     priv resumed: Option<acp.SessionId>
     /// The harness opened another session than the one it was to resume.
@@ -34,8 +32,8 @@ pub struct Session {
 
 pub fn Session.open(place: Place) -> Session fails { acp.Error } {
     let resumed: Option<acp.SessionId> = if place.origin is .Resume(id) { .Some(id.clone()) } else { .None }
-    let client = acp.Client.new(place.cwd, place.origin.clone(), place.brief)?
-    Session { client, brief: place.brief.clone(), unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
+    let harness = viz.bridge.Harness.open(place.cwd, place.origin, place.brief)?
+    Session { harness, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
 }
 
 /// Brings the harness to `picks`, now or once it is open.
@@ -52,7 +50,7 @@ pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
     // What it said while nobody had asked it anything is no part of a turn.
     s.steps.clear()
     if s.id is .Some(id) { s.steps.push(.Opened(id.clone())) }
-    s.next = .Some(Ask { prompt: spec.prompt.clone(), afresh: spec.afresh.clone(), first: spec.first })
+    s.next = .Some(spec.clone())
     s.tune(spec.picks)
 }
 
@@ -64,23 +62,23 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
             .Opening | .Tuning => s.die(.Cancelled)
             .Working => {
                 s.stage = .Stopping { kill_at: now + PATIENCE_NS }
-                s.client.cancel() catch { e => s.break_off(why(e)) }
+                s.harness.cancel() catch { e => s.break_off(why(e)) }
             }
-            .Idle | .Stopping { .. } | .Dead(_) => {}
+            .Idle | .Stopping { .. } | .Dead => {}
         }
-        .Choose { id, choice } => s.client.choose(id, choice)
-        .Submit { id, content } => s.client.submit(id, content)
+        .Choose { id, choice } => s.harness.choose(id, choice)
+        .Submit { id, content } => s.harness.submit(id, content)
     }
 }
 
 /// Everything to send the agent.
-pub fn Session.take_output(mut s: Session) -> std.bytes.Bytes { s.client.take_output() }
+pub fn Session.take_output(mut s: Session) -> std.bytes.Bytes { s.harness.take_output() }
 
 /// Takes what the agent sent, however it was cut up.
 pub fn Session.receive(mut s: Session, bytes: [u8]) {
     s.unread.push_bytes(bytes)
     let at: u64 = 0
-    while !(s.stage is .Dead(_)) && line_end(s.unread, at) is .Some(end) {
+    while !(s.stage is .Dead) && line_end(s.unread, at) is .Some(end) {
         let line = s.unread.view_range(at, end).to_vec()
         at = end + 1
         s.read(line) catch { e => s.break_off(why(e)) }
@@ -105,12 +103,12 @@ pub fn Session.is_free(s: Session) -> bool { s.stage is .Opening | .Idle }
 
 pub fn Session.id(s: Session) -> Option<acp.SessionId> { s.id.clone() }
 
-pub fn Session.settings(s: Session) -> Vec<viz.settings.Setting> { viz.settings.report(s.client.modes(), s.client.options()) }
+pub fn Session.settings(s: Session) -> Vec<viz.settings.Setting> { s.harness.settings() }
 
 /// How the turn ended, once, if it has by `now`. The session can run another if it is idle.
 pub fn Session.take_end(mut s: Session, now: u64) -> Option<viz.store.End> {
     if s.stage is .Stopping { kill_at } && now >= kill_at { s.die(.Cancelled) }
-    std.mem.replace(mut s.ended, .None)
+    s.ended.take()
 }
 
 /// Exchanges bytes with the harness until it is ready or `until` has come. Returns why it isn't.
@@ -127,61 +125,43 @@ pub fn Session.get_ready(mut s: Session, until: u64, exchange: |mut Session| -> 
 
 /// The first ending counts.
 priv fn Session.die(mut s: Session, move end: viz.store.End) {
-    if s.stage is .Dead(_) { return }
-    s.ended = .Some(end.clone())
-    s.stage = .Dead(end)
+    if s.stage is .Dead { return }
+    s.ended = .Some(end)
+    s.stage = .Dead
 }
 
 priv fn Session.read(mut s: Session, line: [u8]) fails { acp.Error } {
-    if s.client.receive(line)? is .Some(event) {
-        match event {
-            .Ready { session, .. } if s.stage is .Opening => {
+    let in_turn = s.stage is .Working | .Stopping { .. }
+    for said in s.harness.receive(line)? {
+        match said {
+            .Opened(session) if s.stage is .Opening => {
                 s.id = .Some(session.clone())
                 s.lost = s.resumed is .Some(before) && before != session
                 s.steps.push(.Opened(session.clone()))
                 s.stage = .Tuning
             }
-            _ => s.steps.push(.Heard(event.clone()))
-        }
-        match event {
-            .Tool(call) if may_have_written(call) => s.steps.push(.Wrote(call.id.clone()))
-            .Config(_) | .Modes(_) if s.stage is .Working | .Stopping { .. } => s.steps.push(.Settled(s.settings()))
-            .Ended { reason } if s.stage is .Working | .Stopping { .. } => {
-                s.ended = .Some(if reason is .Cancelled { .Cancelled } else { .Completed })
+            .Opened(_) => {}
+            .News(news) => s.steps.push(.Heard(news.clone()))
+            .Wrote(tool) => s.steps.push(.Wrote(tool.clone()))
+            .Settings => if in_turn { s.steps.push(.Settled(s.settings())) }
+            .Ended { cancelled } => if in_turn {
+                s.ended = .Some(if cancelled { .Cancelled } else { .Completed })
                 s.stage = .Idle
             }
-            _ => {}
         }
     }
-    if s.stage is .Tuning && !s.client.is_setting() { s.advance()? }
+    if s.stage is .Tuning && !s.harness.is_setting() { s.advance()? }
 }
 
 /// Makes the next change to the harness, or gets to work once there are none left.
 priv fn Session.advance(mut s: Session) fails { acp.Error } {
     let now = s.settings()
     let step = s.tuner.next(now) catch { e => { s.break_off(e.message()); return } }
-    if step is .Some(change) { return s.set(change)? }
+    if step is .Some(change) { return s.harness.set(change)? }
     s.steps.push(.Settled(now))
     s.stage = .Idle
-    let .Some(ask) = std.mem.replace(mut s.next, .None) else { return }
-    s.client.prompt(s.words_for(ask))?
+    let .Some(spec) = s.next.take() else { return }
+    s.harness.prompt(if s.lost { spec.afresh } else { spec.prompt }, s.lost || spec.first)?
     s.lost = false
     s.stage = .Working
-}
-
-/// What to prompt for `ask`. An agent that takes no instructions from its client reads them above the first prompt instead,
-/// unless that is a command, which harnesses only see at the start.
-priv fn Session.words_for(s: Session, ask: Ask) -> str {
-    let words = if s.lost { ask.afresh.clone() } else { ask.prompt.clone() }
-    let .Some(brief) = s.brief else { return words }
-    if s.client.is_instructed() || !(s.lost || ask.first) || words.starts_with("/") { return words }
-    "<about_viz>\n$brief\n</about_viz>\n\n$words"
-}
-
-priv fn Session.set(mut s: Session, step: viz.settings.Step) fails { acp.Error } {
-    match step.control {
-        .Mode => s.client.set_mode(acp.ModeId.new(step.value))?
-        .Select => s.client.set_config_option(acp.ConfigId.new(step.id), .Value(step.value.clone()))?
-        .Switch => s.client.set_config_option(acp.ConfigId.new(step.id), .Boolean(step.value == "true"))?
-    }
 }

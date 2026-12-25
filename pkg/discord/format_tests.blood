@@ -134,22 +134,12 @@ test "property: chunks stay within the limit and joining loses only dropped blan
         let n: u64 = t.uint_span(0, 6000)
         let text: str = t.utf8(n)
         let parts = split_parts(text)
-        let content: Vec<str> = []
-        let chunks: Vec<str> = []
-        for (chunk, original, dropped, prefix, suffix) in move parts {
-            content.push(original.clone())
-            if dropped {
-                if original.trim().len != 0 { return false }
-            } else {
-                if std.text.char_count(chunk) > MESSAGE_LIMIT { return false }
-                if chunk != "${prefix}${original}${suffix}" { return false }
-                if prefix.len > 0 && !(prefix.starts_with("```") && prefix.ends_with("\n")) { return false }
-                if suffix.len > 0 && suffix != "```" && suffix != "\n```" { return false }
-                chunks.push(chunk)
-            }
+        for part in parts {
+            if part.chunk().char_count() > MESSAGE_LIMIT { return false }
+            if !part.reopen.is_empty() && !(part.reopen.starts_with("```") && part.reopen.ends_with("\n")) { return false }
         }
-        if std.text.join(content, "") != text { return false }
-        chunks_of(text) == chunks
+        if std.text.join([part.said.clone() for part in parts], "") != text { return false }
+        chunks_of(text) == [part.chunk() for part in parts if !part.said.trim().is_empty()]
     }
 }
 

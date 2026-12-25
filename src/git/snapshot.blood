@@ -166,7 +166,7 @@ priv fn Watch.each_of(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys
 
 fn Watch.forget(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let names = w.git(["for-each-ref", "--format=%(refname)", "refs/viz/${w.thread}/"])?.stdout
-    for name in std.text.split(names, "\n") { if !name.is_empty() { let _ = w.git(["update-ref", "-d", name.clone()])? } }
+    for name in std.text.lines(names) { let _ = w.git(["update-ref", "-d", name.clone()])? }
     if std.sys.Fs.exists(w.index)? { std.sys.Fs.remove(w.index)? }
 }
 

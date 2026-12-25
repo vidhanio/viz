@@ -9,10 +9,15 @@ test "herdr hears each change once and is let go at the end" {
     defer std.sync.Shared.release_mutex(move all)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
     defer std.sync.Channel.release(move changes)
-    let states: Vec<viz.session.Attention> = [.Working, .Working, .Blocked, .Idle]
-    for state in states { let _ = changes.send(state) }
-    changes.close()
-    provide { Recorded(all) } { follow(changes) }
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Recorded(all) } {
+        scope {
+            let follower = fork { follow(changes) }
+            let states: Vec<viz.session.Attention> = [.Working, .Working, .Blocked, .Idle]
+            for state in states { let _ = changes.send(state) }
+            changes.close()
+            std.tasks.Task.join_ok(move follower)
+        }
+    }
     assert all.with_mutex { mut a => a.clone() } == [
         Report.State { attention: .Working }, .State { attention: .Blocked }, .State { attention: .Idle }, .Release,
     ]

@@ -63,7 +63,7 @@ layer OpenDesk(
         state.with_mutex { mut s =>
             let out = s.workspace.begin(request, new_key(), now())?
             s.pass_on(config, mail, starts, server)
-            if request is .Remind { .. } { let _ = notes.send(.TimersChanged) }
+            if request is .To { ask: .Remind { .. }, .. } { let _ = notes.send(.TimersChanged) }
             out
         }
     }
@@ -150,9 +150,7 @@ priv fn State.pass_on(
     // Before anything else can start in a session that has to go.
     for thread in s.workspace.take_forgetful() { Pool.forget(thread) }
     for post in s.workspace.take_posts() {
-        for i in 0..config.bots.len() {
-            if config.bots[i].name == post.bot { let _ = mail[i].send(post.message.clone()) }
-        }
+        if config.bots.find_index({ bot => bot.name == post.bot }) is .Some(i) { let _ = mail[i].send(post.message.clone()) }
     }
     for start in s.workspace.take_starts() { let _ = starts.send(start.clone()) }
     s.tell_clients(server)

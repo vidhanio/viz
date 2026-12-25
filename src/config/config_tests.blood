@@ -32,17 +32,11 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 priv fn discord_token(bot: Bot) -> Option<str> {
-    if bot.connectors.is_empty() { return .None }
-    match bot.connectors[0] {
-        viz.connector.Config.Discord(d) => .Some(d.token.expose().to_owned())
-    }
+    if bot.discord is .Some(on) { .Some(on.token.expose().to_owned()) } else { .None }
 }
 
 priv fn discord_users(bot: Bot) -> Option<str> {
-    if bot.connectors.is_empty() { return .None }
-    match bot.connectors[0] {
-        viz.connector.Config.Discord(d) => .Some(std.text.join(["$id" for id in d.users], ","))
-    }
+    if bot.discord is .Some(on) { .Some(std.text.join(["$id" for id in on.users], ",")) } else { .None }
 }
 
 test "a full config parses into typed values" {
@@ -79,8 +73,7 @@ prompt = "Plan tomorrow"
     assert harness.env.get_str("ANTHROPIC_API_KEY")? == Secret.Env("ANTHROPIC_API_KEY")
     assert harness.env.get_str("EXTRA")? == Secret.File("~/extra")
     assert file.bots.len() == 1
-    let bot = file.bots.get(0)?
-    assert bot.name == "keeper"
+    let bot = file.bots.get_str("keeper")?
     assert bot.harness == "claude"
     assert bot.instructions == .Some(Instructions.File("~/keeper.md"))
     assert bot.schedule.len() == 2u64
@@ -101,7 +94,7 @@ command = ["solo"]
 [bots.keeper]
 "#)?
     assert file.default_harness == .Some("solo")
-    let bot = file.bots.get(0)?
+    let bot = file.bots.get_str("keeper")?
     assert bot.harness == "solo"
 }
 
@@ -117,7 +110,7 @@ command = ["two"]
 harness = "two"
 "#)?
     assert file.default_harness is .None
-    let bot = file.bots.get(0)?
+    let bot = file.bots.get_str("keeper")?
     assert bot.harness == "two"
 }
 
@@ -239,7 +232,7 @@ command = ["x"]
 [bots.b]
 instructions = "Be kind."
 "#)?
-    assert inline.bots[0].instructions == .Some(Instructions.Text("Be kind."))
+    assert inline.bots.get_str("b")?.instructions == .Some(Instructions.Text("Be kind."))
     let from_file = parse(r#"
 default_harness = "a"
 [harnesses.a]
@@ -247,7 +240,7 @@ command = ["x"]
 [bots.b]
 instructions = { file = "~/b.md" }
 "#)?
-    assert from_file.bots[0].instructions == .Some(Instructions.File("~/b.md"))
+    assert from_file.bots.get_str("b")?.instructions == .Some(Instructions.File("~/b.md"))
     let bad = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = 1\n")
     assert bad.contains("bots.b.instructions: expected str or { file = \"..\" }, found Number")
     let bad_file = parse_error("default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.b]\ninstructions = { file = 1 }\n")
@@ -256,7 +249,7 @@ instructions = { file = "~/b.md" }
 
 test "Discord users and channels must be ids" {
     let base = "default_harness = \"a\"\n[harnesses.a]\ncommand = [\"x\"]\n[bots.keeper.discord]\ntoken = { file = \"/t\" }\n"
-    let bot = parse("${base}users = [\"1\"]\n")?.bots.get(0)?
+    let bot = parse("${base}users = [\"1\"]\n")?.bots.get_str("keeper")?
     assert bot.discord.get()?.channels.is_empty()
     for bad in ["", "123456789012345678901", "12a"] {
         assert parse_error("${base}users = [\"$bad\"]\n") == "bots.keeper.discord.users: \"$bad\" is not a Discord id"
@@ -276,8 +269,8 @@ name = "morning"
 cron = "0 9 * * *"
 prompt = "go"
 "#)?
-    assert file.bots[0].schedule.len() == 1
-    assert file.bots[0].schedule[0].cron == viz.timer.Cron.parse("0 9 * * *")?
+    assert file.bots.get_str("keeper")?.schedule.len() == 1
+    assert file.bots.get_str("keeper")?.schedule[0].cron == viz.timer.Cron.parse("0 9 * * *")?
     let duplicate = parse_error(r#"
 default_harness = "a"
 [harnesses.a]
@@ -332,7 +325,7 @@ test "errors print one readable line" {
     assert owner == "bots.keeper.discord.users: \"abc\" is not a Discord id"
 }
 
-test "loading reads secrets, expands home paths and builds connectors" {
+test "loading reads secrets, expands home paths and puts bots on Discord" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/cfg")?
         std.sys.Fs.make_dir_all("/home/me")?
@@ -548,4 +541,26 @@ channels = ["7"]
         assert !message.contains(inline)
         assert message.contains("bots.keeper.discord.token: expected { file = \"..\" } or { env = \"..\" }, found Str")
     }
+}
+
+test "a harness can have a name for people" {
+    let file = parse("[harnesses.claude]\nname = \"Claude Code\"\ncommand = [\"claude-agent-acp\"]\n[harnesses.dsh]\ncommand = [\"dsh\"]\n")?
+    assert [spec.name.clone() ?? "-" for (_, spec) in file.harnesses.entries()] == ["Claude Code", "-"]
+    let why = try { let _ = parse("[harnesses.claude]\nname = \" \"\ncommand = [\"x\"]\n")?; "" } catch { Error { message } => message }
+    assert why == "harnesses.claude.name: must not be empty"
+}
+
+test "an idle session stays open for 15 minutes, or what the config says, or what it says for its harness" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let harnesses = "[harnesses.a]\ncommand = [\"a\"]\n[harnesses.b]\ncommand = [\"b\"]\nidle_timeout = \"1h\"\n"
+        put("/usual.toml", harnesses)?
+        put("/set.toml", "idle_timeout = \"5m\"\n$harnesses")?
+        for (path, a) in [("/usual.toml", "15m"), ("/set.toml", "5m")] {
+            let config = load(path, "/home/me")?
+            assert "${config.harnesses.get(viz.types.HarnessName.new("a"))?.idle_timeout}" == a
+            assert "${config.harnesses.get(viz.types.HarnessName.new("b"))?.idle_timeout}" == "1h"
+        }
+    }
+    assert parse_error("idle_timeout = \"0m\"\n") == "idle_timeout: expected a duration like 1h30m, found Str"
+    assert parse_error("[harnesses.a]\ncommand = [\"x\"]\nidle_timeout = 60\n").contains("harnesses.a: idle_timeout: expected")
 }

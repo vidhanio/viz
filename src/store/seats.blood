@@ -14,7 +14,8 @@ pub struct Seat {
 @derive(sql.Row)
 priv struct SeatRow { session: Option<str>, seen: Option<viz.types.TurnId>, settings: str, picks: str }
 
-priv fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
+/// What a column holds as JSON.
+fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
     std.json.decode<T>(text) catch { std.json.Bad { .. } => fail sql.Error.Decode }
 }
 
@@ -24,9 +25,8 @@ pub fn seat(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Optio
         FROM seats s LEFT JOIN turns u ON u.id = s.seen WHERE s.thread = $thread AND s.harness = $harness
     """.query_opt<SeatRow>()?
     let .Some(row) = found else { return .None }
-    let session: Option<acp.SessionId> = if row.session is .Some(raw) { .Some(acp.SessionId.new(raw)) } else { .None }
     .Some(Seat {
-        session, seen: row.seen
+        session: row.session.map({ move raw => acp.SessionId.new(raw) }), seen: row.seen
         settings: read<Vec<viz.settings.Setting>>(row.settings)?
         picks: read<Vec<viz.settings.Pick>>(row.picks)?
     })
@@ -37,10 +37,9 @@ pub fn save_settings(thread: viz.types.ThreadId, harness: viz.types.HarnessName,
 {
     let all = std.json.encode(settings.to_vec())
     let picked = std.json.encode(picks.to_vec())
-    let shown = std.json.encode(viz.settings.shown(settings, picks))
     let _ = sql"""
-        INSERT INTO seats (thread, harness, settings, picks, shown) VALUES ($thread, $harness, $all, $picked, $shown)
-        ON CONFLICT (thread, harness) DO UPDATE SET settings = excluded.settings, picks = excluded.picks, shown = excluded.shown
+        INSERT INTO seats (thread, harness, settings, picks) VALUES ($thread, $harness, $all, $picked)
+        ON CONFLICT (thread, harness) DO UPDATE SET settings = excluded.settings, picks = excluded.picks
     """.exec()?
 }
 
@@ -67,14 +66,21 @@ pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessN
     """.exec()?
 }
 
-/// The settings a list of threads shows, as JSON in its row.
+/// The settings a list of threads shows.
 @derive(Eq, Show, std.Json)
 @std.Json(transparent)
 pub struct Tuned { pub all: Vec<viz.settings.Shown> }
 
+/// A seat's own, as JSON in the row of its thread.
+@derive(std.Json)
+priv struct Seated { settings: Vec<viz.settings.Setting>, picks: Vec<viz.settings.Pick> }
+
+/// Another machine says what to show. For a thread here it follows from its seat.
 impl sql.FromVal for Tuned {
     fn from_val(v: sql.Val) -> Self fails { sql.Error } {
         let text: str = sql.FromVal.from_val(v)?
-        Tuned { all: read<Vec<viz.settings.Shown>>(text)? }
+        if text.starts_with("[") { return Tuned { all: read<Vec<viz.settings.Shown>>(text)? } }
+        let Seated { settings, picks } = read<Seated>(text)?
+        Tuned { all: viz.settings.shown(settings, picks) }
     }
 }

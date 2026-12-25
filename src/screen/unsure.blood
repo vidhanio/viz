@@ -16,13 +16,13 @@ enum Unsure {
 fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
     s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
     match request {
-        .Send { prompt, .. } => s.unsure = .Some(.Prompt { text: prompt.clone(), after: s.last_turn(), waiting: s.model.followup.clone() })
-        .Unsend { .. } | .Stop { .. } => if s.model.followup is .Some(text) {
+        .To { ask: .Send { prompt, .. }, .. } => s.unsure = .Some(.Prompt { text: prompt.clone(), after: s.last_turn(), waiting: s.model.followup.clone() })
+        .To { ask: .Unsend | .Stop, .. } => if s.model.followup is .Some(text) {
             s.unsure = .Some(.Followup { text: text.clone(), after: s.last_turn() })
         }
-        .Create { title, .. } | .CreateOn { title, .. } => s.unsure = .Some(.Thread { title: title.clone(), known: [t.id for t in s.model.threads] })
+        .Create { wish } => s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
         // Asking for these again does no harm.
-        .Threads | .Open { .. } | .Harnesses | .HarnessesOn { .. } | .Timers | .Settings { .. } | .SettingsOn { .. } | .Search { .. } | .Changes { .. } => return .Draw
+        .To { ask: .Show | .Diff { .. } | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
         _ => {}
     }
     .Ask(.Threads)
@@ -59,7 +59,6 @@ fn Screen.find_followup(mut s: Screen) {
 
 /// The thread that was made after all.
 fn Screen.find_thread(mut s: Screen) -> Option<viz.types.ThreadId> {
-    let .Some(.Thread { title, known }) = std.mem.replace(mut s.unsure, .None) else { return .None }
-    for t in s.model.threads { if t.title == title && !known.contains(t.id) { return .Some(t.id) } }
-    .None
+    let .Some(.Thread { title, known }) = s.unsure.take() else { return .None }
+    s.model.threads.find({ t => t.title == title && !known.contains(t.id) }).map({ move t => t.id })
 }

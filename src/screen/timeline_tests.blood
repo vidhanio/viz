@@ -146,7 +146,6 @@ test "screen emits OSC 8 hyperlinks for markdown, tables, wide labels, file link
     let md_text = "See [Blood](https://blood.dev), [日本語](https://jp.test/path), <https://auto.test>, [main.blood](file:///repo/src/main.blood#L10) and [bad](javascript:alert(1)).\n\n| Name | Link |\n|---|---|\n| docs | [Read the very long guide](https://docs.test/guide) |\n"
     let s = mark_screen(md_text, 70u64)
     s.osc8 = true
-    s.timeline.dirty = true
     let app = tui.TestApp.new<Msg>(100u16, 36u16)
     let out = draw_with_links(mut app, mut s)
     // OSC 8 hides the raw URL clutter on [Blood](https://blood.dev) and file links unless details are on.
@@ -168,7 +167,6 @@ test "screen emits OSC 8 hyperlinks for markdown, tables, wide labels, file link
 
     // Pressing Ctrl+T (details) shows the raw URL alongside the clickable label.
     s.details = true
-    s.timeline.dirty = true
     let details_out = draw_with_links(mut app, mut s)
     assert app.contains("Blood https://blood.dev")
     assert details_out.contains("\x1b]8;;https://blood.dev\x1b\\")

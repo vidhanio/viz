@@ -27,55 +27,59 @@ pub service Git {
 /// The `git` program. New worktrees go under `dir`.
 pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     fn root(from: str) -> Option<str> fails { Error } {
-        try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn origin(from: str) -> Option<Origin> fails { Error } {
-        try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
-        try { add_worktree(dir, from, branch)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { add_worktree(dir, from, branch)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
-        try { watch(from, thread)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { watch(from, thread)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn snapshot(w: Watch) -> Tree fails { Error } {
-        try { w.take()? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.take()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error } {
-        try { w.compare(from, to)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.compare(from, to)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error } {
-        try { w.keep(stretch, edge, tree)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.keep(stretch, edge, tree)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error } {
-        try { w.kept(stretch, edge)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.kept(stretch, edge)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
-        try { w.plan(now, past)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.plan(now, past)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
-        try { w.go(now, goal)? } catch { std.sys.IoError { kind, path } => fail Error.Io { path: path.clone(), why: kind.message() }, _ => ? }
+        try { w.go(now, goal)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(from: str, thread: viz.types.ThreadId) -> bool {
-        try { if watch(from, thread)? is .Some(w) { w.forget()? }; true } catch { std.sys.IoError { .. } | Error.Git { .. } | Error.OutsideRepository | Error.InvalidOutput { .. } | Error.Io { .. } => false, Error.BranchCheckedOut | Error.WorktreeExists | Error.InvalidBranch | Error.Edited { .. } => false }
+        let done: Option<()> = try { if watch(from, thread)? is .Some(w) { w.forget()? } }
+        done is .Some
     }
 }
 
+fn unreadable(kind: std.sys.IoKind, path: str) -> Error { .Io { path: path.clone(), why: kind.message() } }
+
 /// What a turn does to files, followed from its start. A snapshot that fails is logged and never costs the turn.
-pub struct Trail { priv turn: viz.types.TurnId, priv watch: Option<Watch>, priv last: Option<Tree> }
+pub struct Trail { priv turn: viz.types.TurnId, priv at: Option<Followed> = .None }
+
+/// The files a turn works on, and how they were last seen.
+priv struct Followed { watch: Watch, last: Tree }
 
 pub fn Trail.begin(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Trail needs { Git, std.Log } {
-    let trail = Trail { turn, watch: .None, last: .None }
-    trail.open(dir, thread) catch { e => { std.Log.warn("turn $turn has no snapshots: ${e.message()}"); trail.watch = .None } }
-    trail
+    let at = Followed.start(dir, thread, turn) catch { e => { std.Log.warn("turn $turn has no snapshots: ${e.message()}"); .None } }
+    Trail { turn, at }
 }
 
-priv fn Trail.open(mut t: Trail, dir: str, thread: viz.types.ThreadId) needs { Git } fails { Error } {
-    let .Some(watch) = Git.follow(dir, thread)? else { return }
-    let start = Git.snapshot(watch)?
-    Git.keep(watch, .Turn(t.turn), .Start, start)?
-    t.watch = .Some(watch)
-    t.last = .Some(start)
+priv fn Followed.start(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Option<Followed> needs { Git } fails { Error } {
+    let .Some(watch) = Git.follow(dir, thread)? else { return .None }
+    let last = Git.snapshot(watch)?
+    Git.keep(watch, .Turn(turn), .Start, last)?
+    .Some(Followed { watch, last })
 }
 
 /// What changed since this was last asked. `None` when nothing did, or when nobody can tell.
@@ -84,11 +88,11 @@ pub fn Trail.changed(mut t: Trail) -> Option<viz.change.Change> needs { Git, std
 }
 
 priv fn Trail.advance(mut t: Trail) -> Option<viz.change.Change> needs { Git } fails { Error } {
-    let (.Some(watch), .Some(last)) = (t.watch.clone(), t.last.clone()) else { return .None }
+    let .Some(Followed { watch, last }) = t.at.clone() else { return .None }
     let now = Git.snapshot(watch)?
     if now == last { return .None }
     Git.keep(watch, .Turn(t.turn), .End, now)?
     let change = Git.compare(watch, last, now)?
-    t.last = .Some(now)
+    t.at = .Some(Followed { watch, last: now })
     .Some(change)
 }

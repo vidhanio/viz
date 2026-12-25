@@ -71,30 +71,73 @@ impl std.Json for Cron {
     fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a cron line", found: .Missing } }
 }
 
+/// A length of time as people write it: `90s`, `10m`, `1h30m`, `3d`. Never zero.
+@derive(Copy, Eq)
+pub struct Span { priv ms: i64 }
+
+/// The units it is written in, longest first, and how many milliseconds each has.
+priv const UNITS: [(str, i64); 4] = [("d", 86_400_000), ("h", 3_600_000), ("m", 60_000), ("s", 1_000)]
+
+pub fn Span.parse(text: str) -> Span fails { Error } {
+    let ms = try { span_ms(text)? } catch {
+        std.Overflow {} => fail .Overflow
+        _ => ?
+    }
+    if ms == 0 { fail .Zero }
+    Span { ms }
+}
+
+pub fn Span.minutes(count: u32) -> Span requires count > 0 { Span { ms: count.to_i64() * 60_000 } }
+
+/// By the clock that `std.sys.Clock.now` reads.
+pub fn Span.ns(s: Span) -> u64 { std.u64.saturating_mul(s.ms.to_u64(), 1_000_000) }
+
+priv fn span_ms(text: str) -> i64 fails { Error, std.Overflow } {
+    if text.is_empty() { fail Error.Malformed }
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at, { b => std.text.is_ascii_digit(b) })
+        if end == at || end == text.len() { fail Error.Malformed }
+        let unit: i64 = 0
+        for (letter, ms) in UNITS { if text[end..].starts_with(letter) { unit = ms } }
+        if unit == 0 { fail Error.Malformed }
+        let count = std.num.parse_i64(text[at..end]) catch { std.Malformed { .. } => fail Error.Malformed, _ => ? }
+        total = total.checked_add(count.checked_mul(unit)?)?
+        at = end + 1
+    }
+    total
+}
+
+impl std.Show for Span {
+    fn show(x: Self, mut s: str) {
+        let left = x.ms
+        for (letter, unit) in UNITS {
+            if left >= unit { s.push("${left / unit}$letter"); left = left % unit }
+        }
+    }
+}
+impl std.Json for Span {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { "$x".to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Span.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Span.parse(text) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "a duration like 1h30m", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a duration", found: .Missing } }
+}
+
 /// The first occurrence strictly after `after`, in local time of `zone`.
 ///
 /// A skipped spring-forward local time fires once at the first instant after the gap; a repeated
 /// fall-back local time fires once at the first of its two instants.
 pub fn Cron.next(cron: Cron, zone: time.TimeZone, after: viz.types.Moment) -> Option<viz.types.Moment> {
-    let after_ns: Option<i64> = try {
-        .Some(after.ms.checked_mul(1_000_000)?)
-    } catch {
-        std.Overflow { .. } => if after.ms < 0 { .Some(std.i64.MIN) } else { .None },
-    }
-    let .Some(after_ns) = after_ns else { return .None }
-    let next_ns: Option<i64> = cron.rule.next_after_with_offset(
-        after_ns,
-        |utc_ns: i64| -> i32 {
-            let secs: i64 = std.i64.div_floor(utc_ns, 1_000_000_000)
-            zone.offset_at(secs).offset_secs
-        },
-        schedule.GapPolicy.ShiftForward,
-        schedule.FoldPolicy.First,
+    let next = cron.rule.next_after_with_offset(
+        after.ms.saturating_mul(1_000_000), { utc_ns => zone.offset_at(std.i64.div_floor(utc_ns, 1_000_000_000)).offset_secs },
+        schedule.GapPolicy.ShiftForward, schedule.FoldPolicy.First,
     )
-    match next_ns {
-        .Some(ns) => .Some(viz.types.Moment { ms: std.i64.div_floor(ns, 1_000_000) }),
-        .None => .None,
-    }
+    next.map { move ns => viz.types.Moment { ms: std.i64.div_floor(ns, 1_000_000) } }
 }
 
 /// When a one-shot reminder is due.
@@ -103,24 +146,27 @@ pub fn Cron.next(cron: Cron, zone: time.TimeZone, after: viz.types.Moment) -> Op
 /// local date-time in `zone` (`2027-01-05 09:00`, also with `T`). A skipped local time is an error;
 /// a repeated local time resolves to its first instant.
 pub fn parse_when(text: str, zone: time.TimeZone, now: viz.types.Moment) -> viz.types.Moment fails { Error } {
-    if text.len() == 0 { fail .Malformed }
     if text.starts_with("-") { fail .Negative }
-    if text.contains(":") || text.contains("-") {
-        let local_secs: i64 = parse_local_seconds(text)?
-        let offset_secs: i64 = match zone.resolve_local(local_secs) {
-            .Unique(info) => info.offset_secs.to_i64(),
-            .Ambiguous { earlier, .. } => earlier.offset_secs.to_i64(),
-            .Gap { .. } => fail .Skipped,
-        }
-        let utc_secs: i64 = sub_i64(local_secs, offset_secs)?
-        let due_ms: i64 = mul_i64(utc_secs, 1_000)?
-        if due_ms < now.ms { fail .Past }
-        if due_ms == now.ms { fail .Zero }
-        viz.types.Moment { ms: due_ms }
-    } else {
-        let delta_ms: i64 = parse_duration_ms(text)?
-        viz.types.Moment { ms: add_i64(now.ms, delta_ms)? }
+    let is_local = text.contains(":") || text.contains("-")
+    let due_ms = try { if is_local { local_ms(text, zone)? } else { now.ms.checked_add(Span.parse(text)?.ms)? } } catch {
+        std.Overflow {} => fail .Overflow
+        _ => ?
     }
+    if due_ms < now.ms { fail .Past }
+    if due_ms == now.ms { fail .Zero }
+    viz.types.Moment { ms: due_ms }
+}
+
+/// When a clock in `zone` shows `text`.
+priv fn local_ms(text: str, zone: time.TimeZone) -> i64 fails { Error } {
+    let shown = std.time.parse_rfc3339("${text.replace(" ", "T")}:00Z") catch { std.Malformed { .. } => fail .Malformed }
+    let local_secs = shown.ns / 1_000_000_000
+    let offset = match zone.resolve_local(local_secs) {
+        .Unique(info) => info.offset_secs
+        .Ambiguous { earlier, .. } => earlier.offset_secs
+        .Gap { .. } => fail .Skipped
+    }
+    (local_secs - offset.to_i64()) * 1_000
 }
 
 /// What to do with a due timer, and when it is due again, if ever.
@@ -166,105 +212,6 @@ priv fn cron_reason(kind: schedule.CronErrorKind) -> str {
 }
 
 priv fn cron_line(err: schedule.CronError) -> str {
-    let out: str = ""
-    out.push("cron ")
-    if err.field is .Expression {
-        out.push("expression: ")
-    } else {
-        out.push(cron_field_label(err.field))
-        out.push(" field: ")
-    }
-    out.push(cron_reason(err.kind))
-    out.push(" (at byte ")
-    out.push_u64(err.at)
-    out.push(")")
-    out
-}
-
-priv fn add_u64(a: u64, b: u64) -> u64 fails { Error } {
-    try { a.checked_add(b)? } catch { std.Overflow { .. } => fail .Overflow }
-}
-
-priv fn mul_u64(a: u64, b: u64) -> u64 fails { Error } {
-    try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail .Overflow }
-}
-
-priv fn add_i64(a: i64, b: i64) -> i64 fails { Error } {
-    try { a.checked_add(b)? } catch { std.Overflow { .. } => fail .Overflow }
-}
-
-priv fn sub_i64(a: i64, b: i64) -> i64 fails { Error } {
-    try { a.checked_sub(b)? } catch { std.Overflow { .. } => fail .Overflow }
-}
-
-priv fn mul_i64(a: i64, b: i64) -> i64 fails { Error } {
-    try { a.checked_mul(b)? } catch { std.Overflow { .. } => fail .Overflow }
-}
-
-priv fn parse_duration_ms(text: str) -> i64 fails { Error } {
-    let b: [u8] = text
-    let n: u64 = b.len
-    let total_ms: u64 = 0
-    let at: u64 = 0
-    let saw_segment: bool = false
-    while at < n {
-        if b[at] < '0' || b[at] > '9' { fail .Malformed }
-        let value: u64 = 0
-        while at < n && b[at] >= '0' && b[at] <= '9' {
-            let digit: u64 = (b[at] - '0').to_u64()
-            value = add_u64(mul_u64(value, 10)?, digit)?
-            at += 1
-        }
-        if at >= n { fail .Malformed }
-        let unit: u8 = b[at]
-        at += 1
-        let factor: u64 = match unit {
-            'd' => 86_400_000,
-            'h' => 3_600_000,
-            'm' => 60_000,
-            's' => 1_000,
-            _ => fail .Malformed,
-        }
-        total_ms = add_u64(total_ms, mul_u64(value, factor)?)?
-        saw_segment = true
-    }
-    if !saw_segment { fail .Malformed }
-    if total_ms == 0 { fail .Zero }
-    if total_ms > std.i64.MAX.to_u64() { fail .Overflow }
-    total_ms.to_i64()
-}
-
-priv fn two_digits(b: [u8], at: u64) -> Option<u64> {
-    if at + 2 > b.len { return .None }
-    let hi: u8 = b[at]
-    let lo: u8 = b[at + 1]
-    if hi < '0' || hi > '9' || lo < '0' || lo > '9' { return .None }
-    .Some((hi - '0').to_u64() * 10 + (lo - '0').to_u64())
-}
-
-priv fn parse_local_seconds(text: str) -> i64 fails { Error } {
-    let b: [u8] = text
-    if b.len != 16 { fail .Malformed }
-    if b[4] != '-' || b[7] != '-' || b[13] != ':' { fail .Malformed }
-    if b[10] != ' ' && b[10] != 'T' { fail .Malformed }
-    let .Some(y_hi) = two_digits(b, 0) else { fail .Malformed }
-    let .Some(y_lo) = two_digits(b, 2) else { fail .Malformed }
-    let .Some(month) = two_digits(b, 5) else { fail .Malformed }
-    let .Some(day) = two_digits(b, 8) else { fail .Malformed }
-    let .Some(hour) = two_digits(b, 11) else { fail .Malformed }
-    let .Some(minute) = two_digits(b, 14) else { fail .Malformed }
-    if month < 1 || month > 12 { fail .Malformed }
-    if day < 1 || day > 31 { fail .Malformed }
-    if hour > 23 || minute > 59 { fail .Malformed }
-    let year: i32 = (y_hi * 100 + y_lo).to_i32()
-    let date: std.time.Date = try {
-        std.time.date(year, std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
-    } catch {
-        std.Malformed { .. } => fail .Malformed,
-    }
-    let days: i64 = std.time.days_from_civil(date)
-    let day_secs: i64 = mul_i64(days, 86_400)?
-    let hour_secs: i64 = mul_i64(hour.to_i64(), 3_600)?
-    let minute_secs: i64 = mul_i64(minute.to_i64(), 60)?
-    add_i64(add_i64(day_secs, hour_secs)?, minute_secs)?
+    let place = if err.field is .Expression { "expression" } else { "${cron_field_label(err.field)} field" }
+    "cron $place: ${cron_reason(err.kind)} (at byte ${err.at})"
 }

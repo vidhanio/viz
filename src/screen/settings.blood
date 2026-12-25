@@ -2,9 +2,7 @@ namespace viz.screen
 
 /// Asks what there is to choose, in this thread or for a new one.
 fn Screen.ask_settings(s: Screen) -> Effect {
-    .Ask(if s.model.active is .Some(thread) { .Settings { thread: .Some(thread), harness: .None } }
-        else if s.machine is .Some(machine) { .SettingsOn { machine: machine.clone(), harness: s.preferred.clone() } }
-        else { .Settings { thread: .None, harness: s.preferred.clone() } })
+    .Ask(if s.model.active is .Some(thread) { .To { thread, ask: .Settings {} } } else { .Settings { on: s.machine.clone(), harness: s.preferred.clone() } })
 }
 
 /// The machine that this thread, or the one the next prompt creates, runs on. `None` is this one.
@@ -12,25 +10,21 @@ priv fn Screen.place(s: Screen) -> Option<viz.types.MachineName> {
     if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
 }
 
-/// Asks which harnesses `machine` has. Every machine has its own.
-fn harnesses_of(machine: Option<viz.types.MachineName>) -> Effect {
-    .Ask(if machine is .Some(name) { .HarnessesOn { machine: name.clone() } } else { .Harnesses })
-}
-
 /// Lets the owner choose from the harnesses there are where this runs.
 fn Screen.want_harness(mut s: Screen) -> Effect {
     s.wanted = .Some(.Harness)
-    harnesses_of(s.place())
+    .Ask(.Harnesses { on: s.place() })
 }
 
 /// `machine` has these harnesses. Unless they were wanted to choose from, it was chosen for the next thread.
-fn Screen.meet(mut s: Screen, machine: Option<viz.types.MachineName>, names: Vec<viz.types.HarnessName>, preferred: Option<viz.types.HarnessName>) -> Effect {
-    s.names = names.clone()
-    if std.mem.replace(mut s.wanted, .None) is .Some(.Harness) { return s.menu(.Harnesses) }
+fn Screen.meet(mut s: Screen, machine: Option<viz.types.MachineName>, harnesses: Vec<viz.protocol.Harness>, preferred: Option<viz.types.HarnessName>) -> Effect {
+    s.model.meet(harnesses)
+    s.harnesses = [one.id.clone() for one in harnesses]
+    if s.wanted.take() is .Some(.Harness) { return s.menu(.Harnesses) }
     s.machine = machine.clone()
     s.fresh = []
     s.offered = []
-    if !(s.preferred is .Some(name) && names.contains(name)) { s.preferred = preferred.clone() }
+    if !(s.preferred is .Some(name) && s.harnesses.contains(name)) { s.preferred = preferred.clone() }
     s.new_chat()
 }
 
@@ -41,11 +35,16 @@ fn Screen.want(mut s: Screen, move wanted: Wanted) -> Effect {
     s.ask_settings()
 }
 
-fn Screen.choose_value(mut s: Screen, key: str, at: u64) -> Effect {
-    let .Some(i) = viz.settings.find(s.offered, key) else { return .Draw }
-    let pick = viz.settings.Pick { key: key.clone(), value: s.offered[i].choices[at].value.clone() }
-    if s.model.active is .Some(thread) { return .Ask(.Set { thread, harness: .None, picks: [pick] }) }
-    s.fresh = viz.settings.merge(s.fresh, [pick])
+fn Screen.choose_harness(mut s: Screen, name: viz.types.HarnessName) -> Effect {
+    if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Set { harness: .Some(name.clone()) } }) }
+    s.preferred = .Some(name.clone())
+    s.fresh = []
+    s.ask_settings()
+}
+
+fn Screen.choose(mut s: Screen, pick: viz.settings.Pick) -> Effect {
+    if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Set { picks: [pick.clone()] } }) }
+    s.fresh = viz.settings.merge(s.fresh, [pick.clone()])
     .Draw
 }
 
@@ -56,17 +55,24 @@ fn Screen.set_to(s: Screen) -> Vec<viz.settings.Shown> {
     else { [] }
 }
 
-/// The line under the prompt: mode, model, effort and harness.
+/// The line under the prompt: how the agent is doing, what it runs on and how it is set, and how full its context is.
+/// `● Claude Code · Opus 5.6 · High · Build` and `42% / 200k`.
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
-    let harness = if s.model.current() is .Some(i) { "${s.model.threads[i].harness}" }
-        else if s.preferred is .Some(name) { "$name" } else { "Choose harness" }
-    let machine = s.place()
+    let (mark, meaning): (str, ui.tokens.Ink) = if s.model.current() is .Some(i) { sign(s, s.model.threads[i]) } else { ("•", .Faint) }
+    let harness = if s.model.current() is .Some(i) { s.model.name_of(s.model.threads[i].harness) }
+        else if s.preferred is .Some(name) { s.model.name_of(name) } else { "Choose harness" }
+    let parts: Vec<str> = [if s.place() is .Some(machine) { "$harness on $machine" } else { harness }]
     let set = s.set_to()
-    let parts: Vec<str> = []
-    for key in [viz.settings.MODEL, viz.settings.EFFORT] {
+    for key in [viz.settings.MODEL, viz.settings.EFFORT, viz.settings.MODE] {
         for one in set { if one.key == key { parts.push(one.name.clone()) } }
     }
-    parts.push(if machine is .Some(name) { "$harness on $name" } else { harness })
-    for one in set { if one.key == viz.settings.MODE { v.text_untrusted("${one.name}  ", foreground: ink(v, .Accent), bold: true) } }
+    v.text("$mark ", foreground: ink(v, meaning))
     label(mut v, std.text.join(parts, " · "), .Quiet)
+    if s.model.summary().usage is .Some(context) && context.size > 0 {
+        let percent = std.u64.saturating_mul(context.used, 100) / context.size
+        v.text(" $percent% / ${viz.session.count(context.size)}", foreground: ink(v, if percent >= NEARLY_FULL { .Danger } else { .Faint }))
+    }
 }
+
+/// Percent of its context an agent may use before that is worth a colour.
+priv const NEARLY_FULL: u64 = 85

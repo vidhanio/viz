@@ -1,0 +1,167 @@
+/// Harnesses name the same few tools and inputs in their own ways, so a call is recognised by its name, then by the kind ACP
+/// gives it. Add names and input keys to the tables here, and what the harness really sent to `tools_tests.blood`.
+namespace viz.bridge
+
+/// The tools harnesses have in common.
+@derive(Copy)
+priv enum Tool { Shell, Read, Write, Edit, Grep, Glob, Dir, Web, WebSearch }
+
+/// What `call` does, as far as it has said. `root` is where the agent works.
+fn act_of(call: acp.ToolCall, root: str) -> viz.tool.Act {
+    let given = Given.of(call, root)
+    // Some harnesses send a tool's name only as its title.
+    given.act(tool_named(call.name ?? call.title)) ?? from_title(call.title, root) ?? given.act(tool_like(call.kind))
+        ?? .Other { title: call.title.clone() }
+}
+
+/// How far `call`, which does `act`, has got. Some harnesses call a command completed whatever it returned; here one that returned an error failed.
+fn status_of(call: acp.ToolCall, act: viz.tool.Act) -> acp.ToolStatus {
+    if call.status is .Completed && act is .Run { .. } && returned(call) is .Some(code) && code != 0 { return .Failed }
+    call.status.clone()
+}
+
+priv fn returned(call: acp.ToolCall) -> Option<i64> {
+    if call.raw_output is .Some(raw) {
+        let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
+        if !doc.is_empty() {
+            let root = doc.root()
+            if root.get("exit_code") is .Some(code) { return code.as_i64() }
+            if root.get("metadata") is .Some(more) && more.get("exit") is .Some(code) { return code.as_i64() }
+        }
+    }
+    if call.content.is_empty() { return .None }
+    match call.content[call.content.len() - 1] {
+        .Text(text) if text.ends_with("]") => {
+            let last = std.text.rsplit_once(text[0..text.len() - 1], "\n[exit code: ") ?? return .None
+            .Some(std.num.parse_i64(last.after) ?? return .None)
+        }
+        _ => .None
+    }
+}
+
+priv fn tool_like(kind: acp.ToolKind) -> Option<Tool> {
+    match kind {
+        .Execute => .Some(.Shell)
+        .Read => .Some(.Read)
+        .Edit => .Some(.Edit)
+        .Search => .Some(.Grep)
+        .Fetch => .Some(.Web)
+        _ => .None
+    }
+}
+
+priv fn tool_named(name: str) -> Option<Tool> {
+    match plain(name) {
+        "bash" | "shell" | "powershell" | "runcommand" | "execcommand" => .Some(.Shell)
+        "read" | "readfile" | "viewfile" => .Some(.Read)
+        "write" | "writefile" | "writetofile" => .Some(.Write)
+        "edit" | "editfile" | "multiedit" | "notebookedit" | "applypatch" | "replacefilecontent" => .Some(.Edit)
+        "grep" | "grepsearch" => .Some(.Grep)
+        "glob" | "findbyname" => .Some(.Glob)
+        "ls" | "list" | "listdir" | "listdirectory" => .Some(.Dir)
+        "webfetch" | "readurlcontent" => .Some(.Web)
+        "websearch" | "searchweb" => .Some(.WebSearch)
+        _ => .None
+    }
+}
+
+/// `CommandLine`, `command_line` and `commandLine` are one word.
+priv fn plain(name: str) -> str { std.text.ascii_lower_str(name).replace("_", "").replace("-", "") }
+
+priv const COMMAND: [str; 3] = ["command", "commandline", "cmd"]
+priv const PATH: [str; 6] = ["filepath", "path", "absolutepath", "targetfile", "directorypath", "notebookpath"]
+priv const PLACE: [str; 3] = ["path", "searchpath", "searchdirectory"]
+priv const WORDS: [str; 2] = ["pattern", "query"]
+
+/// What a tool was given: the texts in its input, and the files the harness says it touches.
+priv struct Given { title: str, texts: Vec<(str, str)>, places: Vec<str>, root: str }
+
+priv fn Given.of(call: acp.ToolCall, root: str) -> Given {
+    let texts: Vec<(str, str)> = []
+    if call.raw_input is .Some(raw) {
+        let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
+        if !doc.is_empty() {
+            let fields = doc.root().fields()
+            while fields.next(doc.root()) is .Some(field) {
+                if field.value.as_str() is .Some(text) && !text.is_empty() { texts.push((plain(field.key_str()), text)) }
+            }
+        }
+    }
+    Given { title: call.title.clone(), texts, places: [within(place.path, root) for place in call.locations], root: root.clone() }
+}
+
+/// What `tool` does with this, if it is enough to say.
+priv fn Given.act(g: Given, tool: Option<Tool>) -> Option<viz.tool.Act> {
+    match tool? {
+        .Shell => g.command()
+        .Read => .Some(.Read { path: g.path()? })
+        .Write => .Some(.Write { path: g.path()? })
+        .Edit => .Some(.Edit { paths: if g.places.is_empty() { [g.path()?] } else { g.places.clone() } })
+        .Grep => .Some(.Search { words: g.text(WORDS)?, place: g.place() })
+        // Some harnesses give the pattern as the path.
+        .Glob => if g.text(WORDS) is .Some(pattern) { .Some(.Find { pattern, place: g.place() }) } else { .Some(.Find { pattern: g.path()? }) }
+        .Dir => .Some(.List { place: g.path() ?? "." })
+        .Web => .Some(.Fetch { url: g.text(["url"])? })
+        .WebSearch => .Some(.LookUp { query: g.text(["query"])? })
+    }
+}
+
+/// The first of `keys` that was given.
+priv fn Given.text(g: Given, keys: [str]) -> Option<str> {
+    for key in keys {
+        if g.texts.find({ given => given.0 == key }) is .Some((_, text)) { return .Some(text) }
+    }
+    .None
+}
+
+priv fn Given.path(g: Given) -> Option<str> {
+    if g.text(PATH) is .Some(path) { return .Some(within(path, g.root)) }
+    if g.places.is_empty() { .None } else { .Some(g.places[0].clone()) }
+}
+
+/// Where to look, unless that is everywhere.
+priv fn Given.place(g: Given) -> Option<str> {
+    let place = within(g.text(PLACE)?, g.root)
+    if place == "." { .None } else { .Some(place) }
+}
+
+/// A harness that wraps the command in a shell has the bare one as its title. Going where the agent already is says nothing.
+priv fn Given.command(g: Given) -> Option<viz.tool.Act> {
+    let whole = g.text(COMMAND)?
+    let wrapped = whole.contains("sh -lc ") && !g.title.is_empty() && !whole.starts_with(g.title)
+    let command = if wrapped { g.title.clone() } else { whole }
+    let start = "cd ${g.root} && "
+    .Some(.Run { command: if command.starts_with(start) { command[start.len()..].clone() } else { command } })
+}
+
+/// Codex says what it reads and searches only in words.
+priv fn from_title(title: str, root: str) -> Option<viz.tool.Act> {
+    if after(title, "Search for '") is .Some(rest) {
+        let parts = std.text.split(rest, "' in ")
+        if parts.len() != 2 { return .Some(.Search { words: unquoted(rest) }) }
+        return .Some(.Search { words: parts[0].clone(), place: .Some(within(parts[1], root)) })
+    }
+    if after(title, "List files in '") is .Some(rest) { return .Some(.List { place: within(unquoted(rest), root) }) }
+    if title == "List files" { return .Some(.List { place: "." }) }
+    if after(title, "Web search: ") is .Some(query) { return .Some(.LookUp { query }) }
+    if after(title, "Open page: ") is .Some(url) { return .Some(.Fetch { url }) }
+    .None
+}
+
+priv fn after(text: str, start: str) -> Option<str> {
+    (try text.strip_prefix(start)).ok()
+}
+
+priv fn unquoted(text: str) -> str { text.strip_suffix("'") ?? text.clone() }
+
+/// `path` as seen from `root`, if it is inside.
+priv fn within(path: str, root: str) -> str {
+    if path == root { return "." }
+    if after(path, "$root/") is .Some(rest) { return rest }
+    after(path, "./") ?? path.clone()
+}
+
+/// Whether a tool is done and could have changed files. Anything a harness calls by an unknown kind could.
+fn may_have_written(call: acp.ToolCall) -> bool {
+    call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
+}

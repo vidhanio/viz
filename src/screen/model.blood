@@ -3,10 +3,9 @@ namespace viz.screen
 
 enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str), Paste }
 
-/// What the prompt box is for. In all but `Write` it filters or completes something, and the draft waits in `saved`.
+/// What the prompt box filters or completes, when it isn't for writing.
 @derive(Eq, Show)
-enum Mode {
-    Write
+enum Menu {
     Commands
     Threads
     Harnesses
@@ -14,9 +13,15 @@ enum Mode {
     Machines
     /// Choices of the setting `key`.
     Values { key: str }
-    Results
+    Results { hits: Vec<viz.store.Hit> }
     Argument(Command)
 }
+
+/// An open menu has the prompt box. What was being written waits in `draft`.
+struct Popup { menu: Menu, draft: Editor }
+
+/// A prompt of the thread that is in the box again, and the draft it replaced.
+struct Recalled { at: u64, draft: str }
 
 /// What to do with what can be chosen once it is here.
 @derive(Eq, Show)
@@ -43,8 +48,8 @@ enum Toast { Good(str), Bad(str) }
 
 struct Screen {
     dir: str
-    /// Harnesses, as last asked.
-    names: Vec<viz.types.HarnessName> = []
+    /// What there is to choose from, as last asked.
+    harnesses: Vec<viz.types.HarnessName> = []
     preferred: Option<viz.types.HarnessName> = .None
     machines: Vec<viz.types.MachineName> = []
     /// Where the thread that the next prompt creates runs, if not here.
@@ -60,13 +65,9 @@ struct Screen {
     editing: bool = false
     /// Chosen for the thread that the next prompt creates.
     fresh: Vec<viz.settings.Pick> = []
-    hits: Vec<viz.store.Hit> = []
     editor: Editor = Editor.empty()
-    mode: Mode = .Write
-    saved: str = ""
-    /// Which of the thread's prompts is in the editor, and the draft it replaced.
-    recalled: Option<u64> = .None
-    unsent: str = ""
+    popup: Option<Popup> = .None
+    recalled: Option<Recalled> = .None
     /// What time it is, for saying how long ago things were.
     now: viz.types.Moment = viz.types.Moment { ms: 0 }
     /// Cells left empty on each side of text, set while drawing. A narrow terminal has none to spare.
@@ -86,7 +87,6 @@ struct Screen {
     left: bool = true
     show_info: Option<bool> = .None
     info_visible: bool = false
-    info_only: bool = false
     /// Shows thoughts, long titles, plans, links and long changes in full.
     details: bool = false
     /// Whether the terminal renders OSC 8 hyperlinks.
@@ -105,12 +105,12 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Offline => { s.offline = true; .Draw }
         .Refresh => { s.offline = false; .Ask(.Threads) }
         .Update(update) => match s.model.update(update) {
-            .Conversation if update is .Turn { turn, .. } && turn.ending is .Some && s.review is .Some => { s.timeline.dirty = true; s.review_again() }
+            .Conversation if update is .In { event: .Turn { turn }, .. } && turn.ending is .Some && s.review is .Some => { s.review_again() }
             .None => .None
             .Threads => .Draw
-            .Conversation => { s.timeline.dirty = true; s.sync_question(); s.find_prompt(); .Draw }
+            .Conversation => { s.sync_question(); s.find_prompt(); .Draw }
             .Reload => .Ask(.Threads)
-            .Reopen(id) => .Ask(.Open { thread: id })
+            .Reopen(thread) => .Ask(.To { thread, ask: .Show })
         }
         .Choose(i) => s.answer(.Pick(i))
         .New => s.new_chat()
@@ -140,7 +140,7 @@ fn Screen.reset_view(mut s: Screen) {
 
 fn Screen.pick(mut s: Screen, id: viz.types.ThreadId) -> Effect {
     s.switch_to(.Some(id))
-    .Ask(.Open { thread: id })
+    .Ask(.To { thread: id, ask: .Show })
 }
 
 fn Screen.new_chat(mut s: Screen) -> Effect {
@@ -162,9 +162,9 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 let first = [thread.id for thread in s.model.threads if !s.model.lost_sight(thread)]
                 return if first.is_empty() { s.new_chat() } else { s.pick(first[0]) }
             }
-            if s.model.active is .Some(thread) { return .Ask(.Open { thread }) }
+            if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Show }) }
         }
-        .Opened { thread, turns, questions, followup } => {
+        .Shown { thread, turns, questions, followup } => {
             s.model.opened(thread, turns, questions, followup)
             s.sync_question()
             s.find_prompt()
@@ -176,7 +176,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             // Keep the first prompt visible if sending it fails.
             s.model.created(thread)
             s.fresh = []
-            return .Ask(.Send { thread, prompt: s.editor.text(), hurry: false })
+            return .Ask(.To { thread, ask: .Send { prompt: s.editor.text() } })
         }
         .Hits { hits, silent } => {
             let missed = if silent.is_empty() { "" } else { "${std.text.join(["$machine" for machine in silent], ", ")} can't be searched now" }
@@ -184,59 +184,59 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 s.toast = .Some(.Bad(if missed.is_empty() { "No matches" } else { "No matches, but $missed" }))
                 return .Draw
             }
-            s.hits = hits.clone()
-            let shown = s.menu(.Results)
+            let shown = s.menu(.Results { hits: hits.clone() })
             if !missed.is_empty() { s.toast = .Some(.Bad(missed)) }
             return shown
         }
         .Unsent { prompt } => s.bring_back(prompt)
         .Done => {
             s.toast = .None
-            if s.mode is .Argument && request is .Rename {
+            if s.popup is .Some(Popup { menu: .Argument(_), .. }) && request is .To { ask: .Rename { .. }, .. } {
                 s.dismiss()
                 return .Draw
             }
-            if request is .Send { thread, .. } {
+            if request is .To { thread, ask: .Send { .. } } {
                 s.editor.clear()
                 s.recalled = .None
                 s.close_review()
                 s.scroll = 0
-                if s.model.index(thread) is .None { return .Ask(.Open { thread }) }
+                if s.model.index(thread) is .None { return .Ask(.To { thread, ask: .Show }) }
             }
             // A form keeps its own text, and the draft with it.
-            if request is .Answer { answer: .Some(_), .. } && s.asking is .None || request is .Rename { .. } {
+            if request is .To { ask: .Answer { answer: .Some(_), .. }, .. } && s.asking is .None || request is .To { ask: .Rename { .. }, .. } {
                 s.editor.clear()
             }
         }
-        .Changes { change } => if request is .Changes { thread, turn } { s.show_review(thread, turn, change) }
+        .Diff { change } => if request is .To { thread, ask: .Diff { turn } } { s.show_review(thread, turn, change) }
         .Undone { prompt, restored } => {
             // The prompt comes back to be said better, unless something else is being written.
-            if s.mode == .Write && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }
+            if s.popup is .None && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }
             s.toast = .Some(.Good("Undone: ${restored.summary()}"))
         }
         .Redone { prompt, restored } => {
-            if s.mode == .Write && s.editor.text() == prompt { s.editor.clear() }
+            if s.popup is .None && s.editor.text() == prompt { s.editor.clear() }
             s.toast = .Some(.Good("Redone: ${restored.summary()}"))
         }
         .Settings { harness, settings } => {
             s.offered = settings.clone()
-            let (key, stepping) = match std.mem.replace(mut s.wanted, .None) {
+            let (key, stepping) = match s.wanted.take() {
                 .Some(.Pick { key }) => (key, false)
                 .Some(.Step { key }) => (key, true)
                 .Some(.Harness) | .None => return .Draw
             }
             let .Some(i) = viz.settings.find(s.offered, key) else {
-                s.toast = .Some(.Bad(if settings.is_empty() { "$harness says what it offers once it runs. Send a prompt first" } else { "$harness has no $key to choose" }))
+                s.toast = .Some(.Bad(if settings.is_empty() { "${s.model.name_of(harness)} says what it offers once it runs. Send a prompt first" } else { "${s.model.name_of(harness)} has no $key to choose" }))
                 return .Draw
             }
             let setting = s.offered[i]
-            let at = 0u64
-            for n in 0..setting.choices.len() { if setting.choices[n].value == setting.current { at = n } }
-            if stepping && !setting.choices.is_empty() { return s.choose_value(key, (at + 1) % setting.choices.len()) }
+            let at = setting.choices.find_index({ c => c.value == setting.current }) ?? 0
+            if stepping && !setting.choices.is_empty() {
+                return s.choose(viz.settings.Pick { key, value: setting.choices[(at + 1) % setting.choices.len()].value.clone() })
+            }
             let _ = s.menu(.Values { key })
             s.cursor = at
         }
-        .Harnesses { names, preferred, .. } => return s.meet(if request is .HarnessesOn { machine } { .Some(machine.clone()) } else { .None }, names, preferred)
+        .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
         .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw

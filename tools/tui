@@ -23,10 +23,10 @@ cleanup() {
   if [ -n "${KEEP:-}" ]; then echo "kept $dir" >&2; else rm -rf "$dir"; fi
 }
 trap cleanup EXIT
-if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir" --preview; fi
+if [ -n "${BUILT:-}" ]; then cp "$BUILT"/{viz,harness} "$dir"; else tools/build "$dir"; fi
 if [ $# = 0 ]; then echo "Starting the private viz demo…" >&2; fi
 cd "$dir"
-printf '[harnesses.script]\ncommand = ["%s/harness"]\n' "$dir" >config.toml
+printf '[harnesses.script]\nname = "Demo Agent"\ncommand = ["%s/harness"]\n' "$dir" >config.toml
 if [ -n "$theme" ]; then cp "$theme" theme.toml; fi
 if [ "${1:-}" = --check ]; then
   # Every colour is base05 but the background, which no built-in palette has.
@@ -86,7 +86,7 @@ if ! mux capture-pane -ept app | grep -Fq '48;2;19;26;23'; then echo "theme.toml
 expect "All checks passed"
 expect "20%"
 expect "  • Check coverage"
-expect "site · script"
+expect "site · Demo Agent"
 # A drag over the conversation copies it. The terminal counts cells from 1.
 drag() { # TEXT
   local row line col

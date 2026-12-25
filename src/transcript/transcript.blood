@@ -4,7 +4,12 @@ namespace viz.transcript
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "kind", rename_all: "snake_case")
 pub enum Entry {
+    /// A turn keeps the latest, and the first one after a compaction.
     Usage { context: acp.Usage }
+    /// The agent summed up the conversation so far. How much smaller that made it is in the `Usage` around it.
+    Compacted { id: acp.CompactionId, state: Compaction }
+    /// What the whole turn took.
+    Took { tokens: acp.Tokens }
     Text { text: str }
     Thought { text: str }
     /// `changes` are to files, seen by comparing them before and after, so a script's edits count as much as an editor's.
@@ -17,6 +22,10 @@ pub enum Entry {
     /// A message to another bot.
     Told { bot: viz.types.BotName, text: str }
 }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Compaction { Running, Done, Cancelled, Failed { error: Option<str> } }
 
 /// What a tool does, on one line. Commands can be whole scripts, and paths can climb out of the directory step by step.
 pub fn short_title(act: viz.tool.Act) -> str {
@@ -44,73 +53,90 @@ pub fn Entry.words(entry: Entry) -> str {
         .Tool { act, .. } => act.title()
         .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
-        .Discord { .. } | .Usage { .. } | .Changed { .. } => ""
+        .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } => ""
     }
 }
 
 /// The entries of a running turn. An entry's index is its place in the turn and never changes.
-pub struct Transcript { root: str, entries: Vec<Entry> }
-
-/// `root` is where the agent works.
-pub fn Transcript.new(root: str) -> Transcript { Transcript { root: root.clone(), entries: [] } }
+pub struct Transcript { entries: Vec<Entry> = [] }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
-/// Whether no tool is running.
-pub fn Transcript.at_rest(t: Transcript) -> bool { !t.entries.any({ e => e is .Tool { status, .. } && !(status is .Completed | .Failed) }) }
+/// Whether nothing is running that a new prompt would cut off: a tool, or a compaction.
+pub fn Transcript.at_rest(t: Transcript) -> bool {
+    !t.entries.any({ e => e is .Tool { status, .. } && !(status is .Completed | .Failed) || e is .Compacted { state: .Running, .. } })
+}
+
+/// Whether the bot wrote to anyone through viz. Reading is not writing.
+pub fn Transcript.reached_out(t: Transcript) -> bool {
+    t.entries.any({ e => e is .Told { .. } || e is .Discord { action, .. } && !(action is .Read { .. }) })
+}
 
 /// Adds something the bot did through viz, and returns its place.
 pub fn Transcript.note(mut t: Transcript, entry: Entry) -> u64 { t.push(entry.clone()) }
 
 /// Records how a call went, and returns its place.
 pub fn Transcript.settle(mut t: Transcript, id: viz.types.CallId, how: viz.connector.Outcome) -> Option<u64> {
-    for i in 0..t.entries.len() {
-        if t.entries[i] is .Discord { call, action, .. } && call == id {
-            t.entries[i] = .Discord { call: id, action: action.clone(), outcome: .Some(how.clone()) }
-            return .Some(i)
-        }
-    }
-    .None
+    let at = t.entries.find_index({ e => e is .Discord { call, .. } && call == id }) ?? return .None
+    if t.entries[at] is .Discord { action, .. } { t.entries[at] = .Discord { call: id, action: action.clone(), outcome: .Some(how.clone()) } }
+    .Some(at)
 }
 
 /// Adds what a tool did to files, or what happened outside any, and returns its place.
 pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, change: viz.change.Change) -> u64 {
-    if tool is .Some(id) {
-        for i in 0..t.entries.len() {
-            if t.entries[i] is .Tool { id: known, act, status, changes } && known == id {
-                let all = changes.clone()
-                all.push(change.clone())
-                t.entries[i] = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: all }
-                return i
-            }
-        }
+    if tool is .Some(id) && t.tool_place(id) is .Some(at) && t.entries[at] is .Tool { act, status, changes, .. } {
+        let all = changes.clone()
+        all.push(change.clone())
+        t.entries[at] = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: all }
+        return at
     }
     t.push(.Changed { change: change.clone() })
 }
 
-/// Folds in one event and returns the index of the entry it added or changed.
-pub fn Transcript.apply(mut t: Transcript, event: acp.Event) -> Option<u64> {
-    match event {
-        .Text(more) => .Some(t.say(.Text { text: more.clone() }))
-        .Thought(more) => .Some(t.say(.Thought { text: more.clone() }))
-        .Tool(call) => .Some(t.update_tool(call.id, viz.tool.act_of(call, t.root), viz.tool.status_of(call)))
-        .Plan(steps) => .Some(t.replace_plan(steps.clone()))
-        .Usage(context) => {
-            for i in 0..t.entries.len() {
-                if t.entries[i] is .Usage { .. } {
-                    t.entries[i] = .Usage { context: context.clone() }
-                    return .Some(i)
-                }
-            }
-            .Some(t.push(.Usage { context: context.clone() }))
+/// Folds in some news and returns the index of the entry it added or changed.
+pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Option<u64> {
+    .Some(match news {
+        .Text(more) => t.say(.Text { text: more.clone() })
+        .Thought(more) => t.say(.Thought { text: more.clone() })
+        .Tool { id, act, status } => {
+            let place = t.tool_place(id)
+            let changes: Vec<viz.change.Change> = if place is .Some(at) && t.entries[at] is .Tool { changes, .. } { changes.clone() } else { [] }
+            t.put(place, .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes })
         }
-        .Ready { .. } | .Config(_) | .Modes(_) | .Commands(_) | .Title(_) | .Form { .. } | .Permission { .. } | .Ended { .. } => .None
+        // A harness resends its whole plan each time, so a turn keeps one.
+        .Plan(steps) => t.put(t.entries.find_index({ e => e is .Plan { .. } }), .Plan { steps: steps.clone() })
+        .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
+        .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
+        .Took(tokens) => t.push(.Took { tokens })
+        .Permission { .. } | .Form { .. } => return .None
+    })
+}
+
+/// The usage that a new one replaces, which is the latest. The first since a compaction stays, as it tells what that did.
+priv fn Transcript.old_usage(t: Transcript) -> Option<u64> {
+    let since: Vec<u64> = []
+    let kept: u64 = 0
+    for i in 0..t.entries.len() {
+        if t.entries[i] is .Compacted { .. } { since.clear(); kept = 1 }
+        if t.entries[i] is .Usage { .. } { since.push(i) }
     }
+    if since.len() > kept { .Some(since[since.len() - 1]) } else { .None }
 }
 
 priv fn Transcript.push(mut t: Transcript, move entry: Entry) -> u64 {
     t.entries.push(entry)
     t.entries.len() - 1
+}
+
+/// Replaces the entry at `place`, or adds one, and returns where it is.
+priv fn Transcript.put(mut t: Transcript, place: Option<u64>, move entry: Entry) -> u64 {
+    let .Some(at) = place else { return t.push(entry) }
+    t.entries[at] = entry
+    at
+}
+
+priv fn Transcript.tool_place(t: Transcript, id: acp.ToolCallId) -> Option<u64> {
+    t.entries.find_index({ e => e is .Tool { id: known, .. } && known == id })
 }
 
 /// Extends the last entry when it is the same kind of speech, otherwise starts a new one.
@@ -127,11 +153,6 @@ priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
     last
 }
 
-/// What an entry says, if it is speech and so can grow.
-pub fn Entry.spoken(e: Entry) -> str {
-    match e { .Text { text } | .Thought { text } => text.clone(), _ => "" }
-}
-
 /// Adds `more`, which begins `from` bytes into the entry's speech. What is there already isn't added twice. False if some of
 /// it is missing in between, or the entry isn't speech.
 pub fn Entry.grow(mut e: Entry, from: u64, more: str) -> bool {
@@ -142,30 +163,4 @@ pub fn Entry.grow(mut e: Entry, from: u64, more: str) -> bool {
     if from <= known && from + more.len() > known { text.push(more[known - from..]) }
     e = if thinking { .Thought { text } } else { .Text { text } }
     from <= known
-}
-
-priv fn Transcript.update_tool(mut t: Transcript, id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus) -> u64 {
-    for i in 0..t.entries.len() {
-        let changed: Option<Entry> = match t.entries[i] {
-            .Tool { id: known, changes, .. } if known == id =>
-                .Some(.Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: changes.clone() })
-            _ => .None
-        }
-        if changed is .Some(entry) {
-            t.entries[i] = entry.clone()
-            return i
-        }
-    }
-    t.push(.Tool { id: id.clone(), act: act.clone(), status: status.clone() })
-}
-
-/// A harness resends its whole plan each time, so a turn keeps one.
-priv fn Transcript.replace_plan(mut t: Transcript, move steps: Vec<acp.PlanStep>) -> u64 {
-    for i in 0..t.entries.len() {
-        if t.entries[i] is .Plan { .. } {
-            t.entries[i] = .Plan { steps }
-            return i
-        }
-    }
-    t.push(.Plan { steps })
 }

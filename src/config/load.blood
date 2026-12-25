@@ -4,168 +4,87 @@ namespace viz.config
 /// Reads `path` (a missing file is an empty config), resolves secrets and `~/` against `home`,
 /// and reads instruction files. A bot whose secret or instructions fail keeps its problem as text.
 pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let exists: bool = try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" }
+    let text = if (try std.sys.Fs.exists(path)) == .Ok(false) { "" } else { read(path)? }
+    let File { default_harness, idle_timeout, machines, harnesses, bots } = parse(text)?
+    Config {
+        default_harness: default_harness.map { move name => viz.types.HarnessName.new(name) },
+        machines: [viz.types.MachineName.new(name) for name in machines],
+        harnesses: resolve_harnesses(move harnesses, idle_timeout, home)?,
+        bots: resolve_bots(move bots, home),
     }
-    let text: str = if exists {
-        try {
-            std.sys.Fs.read_text(path)?
-        } catch {
-            std.sys.IoError { kind, path: reported } => fail Error { message: "${reported}: ${kind.message()}" }
-            std.Malformed { .. } => fail Error { message: "${path}: not valid UTF-8" }
-        }
-    } else {
-        ""
-    }
-    let file = parse(text)?
-    resolve_file(move file, home)?
 }
 
-priv fn resolve_file(move file: File, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let File { default_harness, machines, harnesses, bots } = move file
-    let harnesses = resolve_harnesses(move harnesses, home)?
-    let bots = resolve_bots(move bots, home)?
-    let default_harness: Option<viz.types.HarnessName> = match default_harness {
-        .Some(name) => .Some(harness_name(name, "default_harness")?)
-        .None => .None
+/// Reads a file, or says what is wrong with it.
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail Error { message: "$path: not valid UTF-8" }
     }
-    Config { default_harness, machines: [viz.types.MachineName.new(name) for name in machines], harnesses, bots }
 }
 
-priv fn resolve_harnesses(move specs: Map<str, HarnessSpec>, home: str) -> Map<viz.types.HarnessName, Harness> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+/// `idle` is for those that don't say how long they may be.
+priv fn resolve_harnesses(
+    move specs: Map<str, HarnessSpec>, idle: viz.timer.Span, home: str,
+) -> Map<viz.types.HarnessName, Harness> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let out: Map<viz.types.HarnessName, Harness> = Map.new()
     for (name, spec) in move specs.into_entries() {
-        let HarnessSpec { command, env } = move spec
-        let resolved_env: Map<str, std.Redacted<str>> = Map.new<str, std.Redacted<str>>()
+        let HarnessSpec { command, name: title, idle_timeout, env } = move spec
+        let resolved: Map<str, std.Redacted<str>> = Map.new()
         for (key, secret) in move env.into_entries() {
-            let location = "harnesses.${name}.env.${key}"
-            let value = resolve_secret(move secret, home, location)?
-            resolved_env.insert(key, value)
+            let value = resolve_secret(secret, home, "harnesses.$name.env.$key")?
+            resolved.insert(key, value)
         }
-        out.insert(harness_name(name, "harnesses.$name")?, Harness { command, env: resolved_env })
+        out.insert(viz.types.HarnessName.new(name), Harness { command, name: title, idle_timeout: idle_timeout ?? idle, env: resolved })
     }
     out
 }
 
-priv fn resolve_bots(move specs: Vec<BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let out: Vec<Bot> = Vec.with_capacity(specs.len())
-    for spec in move specs {
-        let BotSpec { name, harness, instructions, discord: on_discord, schedule } = move spec
+priv fn resolve_bots(move specs: Map<str, BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Bot> = []
+    for (name, spec) in move specs.into_entries() {
+        let BotSpec { harness, instructions, discord: on_discord, schedule } = move spec
         let problems: Vec<str> = []
-        let instructions: Option<str> = match move instructions {
+        let told: Option<str> = match instructions {
             .None => .None
-            .Some(spec) => {
-                let location = "bots.${name}.instructions"
-                try {
-                    .Some(resolve_instructions(move spec, home, location)?)
-                } catch {
-                    Error { message } => {
-                        problems.push(message)
-                        .None
-                    }
-                }
+            .Some(.Text(text)) => .Some(text.clone())
+            .Some(.File(file)) => try { .Some(read(expand_home(file, home))?) } catch {
+                Error { message } => { problems.push("bots.$name.instructions: $message"); .None }
             }
         }
-        let connectors: Vec<viz.connector.Config> = []
-        match move on_discord {
-            .None => ()
-            .Some(spec) => {
-                let DiscordSpec { token, users, channels, gateway, api } = move spec
-                let location = "bots.${name}.discord.token"
-                let token: Option<std.Redacted<str>> = try {
-                    .Some(resolve_secret(move token, home, location)?)
-                } catch {
-                    Error { message } => {
-                        problems.push(message)
-                        .None
-                    }
-                }
-                match move token {
-                    .Some(token) => connectors.push(viz.connector.Config.Discord(viz.connector.discord.Config {
-                        token, users, channels, gateway: gateway ?? discord.GATEWAY, api: api ?? discord.API,
-                    }))
-                    .None => ()
-                }
+        let service: Option<viz.connector.discord.Config> = match on_discord {
+            .None => .None
+            .Some(DiscordSpec { token, users, channels, gateway, api }) => try {
+                .Some(viz.connector.discord.Config {
+                    token: resolve_secret(token, home, "bots.$name.discord.token")?, users: users.clone(), channels: channels.clone(),
+                    gateway: gateway ?? discord.GATEWAY, api: api ?? discord.API,
+                })
+            } catch {
+                Error { message } => { problems.push(message); .None }
             }
         }
-        let problem: Option<str> = if problems.is_empty() {
-            .None
-        } else {
-            .Some(std.text.join(problems, "; "))
-        }
-        let harness = harness_name(harness, "bots.$name.harness")?
-        let bot = viz.types.BotName.parse(name) catch { viz.types.BadName {} => fail Error { message: "bots.$name: $NAME_RULE" } }
-        out.push(Bot { name: bot, harness, instructions, connectors, schedule, problem })
+        let problem: Option<str> = if problems.is_empty() { .None } else { .Some(std.text.join(problems, "; ")) }
+        out.push(Bot { name: viz.types.BotName.new(name), harness: viz.types.HarnessName.new(harness), instructions: told, discord: service, schedule, problem })
     }
     out
 }
 
-priv const NAME_RULE: str = "a name is made of letters, digits, - and _"
-
-priv fn harness_name(text: str, path: str) -> viz.types.HarnessName fails { Error } {
-    viz.types.HarnessName.parse(text) catch { viz.types.BadName {} => fail Error { message: "$path: $NAME_RULE" } }
-}
-
-priv fn resolve_instructions(move instructions: Instructions, home: str, location: str) -> str needs { std.sys.Fs } fails { Error } {
-    match move instructions {
-        .Text(text) => text
-        .File(raw) => {
-            let file_path = expand_home(raw, home)
-            try {
-                std.sys.Fs.read_text(file_path)?
-            } catch {
-                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" }
-                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" }
-            }
-        }
-    }
-}
-
-priv fn resolve_secret(move secret: Secret, home: str, location: str) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let raw: str = match move secret {
-        .File(raw_path) => {
-            let file_path = expand_home(raw_path, home)
-            try {
-                std.sys.Fs.read_text(file_path)?
-            } catch {
-                std.sys.IoError { kind, path: reported } => fail Error { message: "${location}: ${reported}: ${kind.message()}" }
-                std.Malformed { .. } => fail Error { message: "${location}: ${file_path}: not valid UTF-8" }
-            }
-        }
+priv fn resolve_secret(secret: Secret, home: str, location: str) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let raw = match secret {
+        .File(path) => read(expand_home(path, home)) catch { Error { message } => fail Error { message: "$location: $message" } }
         .Env(name) => {
-            let found: Option<str> = std.sys.Env.var_strict(name) catch {
-                std.Malformed { .. } => fail Error { message: "${location}: environment variable ${name} is not valid UTF-8" }
+            let found = std.sys.Env.var_strict(name) catch {
+                std.Malformed { .. } => fail Error { message: "$location: environment variable $name is not valid UTF-8" }
             }
-            match move found {
-                .Some(value) => value
-                .None => fail Error { message: "${location}: environment variable ${name} is not set" }
-            }
+            found ?? fail Error { message: "$location: environment variable $name is not set" }
         }
     }
-    let value = drop_one_newline(move raw)
-    if value.len == 0 {
-        fail Error { message: "${location}: secret is empty" }
-    }
+    // Editors end a file with one.
+    let value = raw.strip_suffix("\n") ?? raw
+    if value.is_empty() { fail Error { message: "$location: secret is empty" } }
     std.Redacted.new<str>(value)
 }
 
 priv fn expand_home(path: str, home: str) -> str {
-    if path.starts_with("~/") {
-        let rest: str = path[2..path.len()].clone()
-        std.path.join(home, rest)
-    } else {
-        path.clone()
-    }
-}
-
-/// Drops one trailing `\n`, keeping any others.
-priv fn drop_one_newline(move text: str) -> str {
-    if text.ends_with("\n") {
-        let cut: u64 = text.len() - 1
-        text[0..cut].clone()
-    } else {
-        text
-    }
+    let rest = path.strip_prefix("~/") ?? return path.clone()
+    std.path.join(home, rest)
 }

@@ -31,7 +31,12 @@ pub enum Event {
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Down, Open, Stopped }
+priv enum Phase {
+    Down
+    /// `awaiting_ack` once a heartbeat has gone out and nothing came back.
+    Open { interval_ns: u64, next_heartbeat: u64, awaiting_ack: bool }
+    Stopped
+}
 
 /// One gateway connection's protocol state, reusable across reconnects.
 pub struct Session {
@@ -39,9 +44,6 @@ pub struct Session {
     priv intents: Intents
     priv jitter: f64
     priv phase: Phase = .Down
-    priv interval_ns: u64 = 0
-    priv next_heartbeat: Option<u64> = .None
-    priv awaiting_ack: bool = false
     priv seq: Option<u64> = .None
     priv session_id: Option<str> = .None
     priv resume_url: Option<str> = .None
@@ -55,7 +57,7 @@ pub fn Session.new(token: std.Redacted<str>, intents: Intents, jitter: f64) -> S
 
 /// When the caller must next call `tick`, or none while no heartbeat is scheduled.
 pub fn Session.next_deadline(s: Session) -> Option<u64> {
-    if s.phase is .Open { s.next_heartbeat } else { .None }
+    if s.phase is .Open { next_heartbeat, .. } { .Some(next_heartbeat) } else { .None }
 }
 
 /// The URL to resume the current session at, when a session is resumable.
@@ -88,41 +90,22 @@ pub fn Session.receive(mut s: Session, frame: str, now: u64) -> Option<Event> {
 
 /// Advances the heartbeat clock to `now`, sending a heartbeat or reporting a dead connection.
 pub fn Session.tick(mut s: Session, now: u64) -> Option<Event> {
-    if !(s.phase is .Open) { return .None }
-    let deadline: u64 = match s.next_heartbeat {
-        .Some(d) => d,
-        .None => return .None,
-    }
-    if now < deadline { return .None }
-    if s.awaiting_ack { return reconnect(mut s, false, 0) }
-    let frame: str = heartbeat_frame(s)
-    s.out.push(frame)
-    s.awaiting_ack = true
-    s.next_heartbeat = .Some(deadline.saturating_add(s.interval_ns))
+    let .Open { interval_ns, next_heartbeat, awaiting_ack } = s.phase else { return .None }
+    if now < next_heartbeat { return .None }
+    if awaiting_ack { return reconnect(mut s, false, 0) }
+    s.out.push(heartbeat_frame(s))
+    s.phase = .Open { interval_ns, next_heartbeat: next_heartbeat.saturating_add(interval_ns), awaiting_ack: true }
     .None
 }
 
 /// Handles the peer closing the WebSocket with `code`, or none when it closed without a code.
 pub fn Session.closed(mut s: Session, code: Option<u16>) -> Option<Event> {
     if s.phase is .Stopped { return .None }
-    s.next_heartbeat = .None
-    s.awaiting_ack = false
-    match fatal_reason(code) {
-        .Some(reason) => {
-            s.phase = .Stopped
-            .Some(Event.Fatal { reason })
-        },
-        .None => {
-            s.phase = .Down
-            let fresh: bool = code is .Some(4007u16) | .Some(4009u16)
-            if fresh {
-                s.session_id = .None
-                s.seq = .None
-                s.resume_url = .None
-            }
-            .Some(Event.Reconnect { fresh, after_ms: 0 })
-        },
+    if fatal_reason(code) is .Some(reason) {
+        s.phase = .Stopped
+        return .Some(Event.Fatal { reason })
     }
+    reconnect(mut s, code is .Some(4007u16) | .Some(4009u16), 0)
 }
 
 @derive(std.Json)
@@ -181,10 +164,7 @@ priv fn identify_frame(s: Session) -> str {
 
 priv fn resume_frame(s: Session) -> str {
     let token: str = s.token.expose().to_owned()
-    let session_id: str = match s.session_id.clone() {
-        .Some(id) => id,
-        .None => "",
-    }
+    let session_id = s.session_id.clone() ?? ""
     std.json.encode<ResumeFrame>(ResumeFrame {
         op: 6
         d: ResumeData { token, session_id, seq: s.seq }
@@ -199,10 +179,7 @@ priv fn hello(mut s: Session, raw: str, now: u64) {
     let data: HelloData = try { std.json.decode<HelloData>(raw)? } catch { std.json.Bad { .. } => return }
     let interval_ns: u64 = data.heartbeat_interval.saturating_mul(1_000_000)
     let delay: u64 = (interval_ns.to_f64() * s.jitter).to_u64()
-    s.phase = .Open
-    s.interval_ns = interval_ns
-    s.awaiting_ack = false
-    s.next_heartbeat = .Some(now.saturating_add(delay))
+    s.phase = .Open { interval_ns, next_heartbeat: now.saturating_add(delay), awaiting_ack: false }
     let frame: str = match s.session_id {
         .Some(_) => resume_frame(s),
         .None => identify_frame(s),
@@ -233,15 +210,14 @@ priv fn ready(mut s: Session, raw: str) -> Option<Event> {
 }
 
 priv fn server_heartbeat(mut s: Session) -> Option<Event> {
-    if !(s.phase is .Open) { return .None }
-    let frame: str = heartbeat_frame(s)
-    s.out.push(frame)
-    s.awaiting_ack = true
+    let .Open { interval_ns, next_heartbeat, .. } = s.phase else { return .None }
+    s.out.push(heartbeat_frame(s))
+    s.phase = .Open { interval_ns, next_heartbeat, awaiting_ack: true }
     .None
 }
 
 priv fn ack(mut s: Session) -> Option<Event> {
-    if s.phase is .Open { s.awaiting_ack = false }
+    if s.phase is .Open { interval_ns, next_heartbeat, .. } { s.phase = .Open { interval_ns, next_heartbeat, awaiting_ack: false } }
     .None
 }
 
@@ -257,8 +233,6 @@ priv fn invalid_session(mut s: Session, raw: str) -> Option<Event> {
 
 priv fn reconnect(mut s: Session, fresh: bool, after_ms: u64) -> Option<Event> {
     s.phase = .Down
-    s.next_heartbeat = .None
-    s.awaiting_ack = false
     if fresh {
         s.session_id = .None
         s.seq = .None

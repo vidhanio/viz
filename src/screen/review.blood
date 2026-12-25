@@ -17,12 +17,12 @@ priv const TOP: u64 = 1_000_000_000
 /// Everything the thread changed, then only its last turn, then everything again.
 fn Screen.next_review(s: Screen, thread: viz.types.ThreadId) -> Effect {
     let whole = s.review is .Some(open) && open.turn is .None
-    .Ask(.Changes { thread, turn: if whole { s.last_turn() } else { .None } })
+    .Ask(.To { thread, ask: .Diff { turn: if whole { s.last_turn() } else { .None } } })
 }
 
 /// Asks again for what is shown, as it may have changed.
 fn Screen.review_again(s: Screen) -> Effect {
-    if s.review is .Some(open) { .Ask(.Changes { thread: open.thread, turn: open.turn }) } else { .Draw }
+    if s.review is .Some(open) { .Ask(.To { thread: open.thread, ask: .Diff { turn: open.turn } }) } else { .Draw }
 }
 
 fn Screen.show_review(mut s: Screen, thread: viz.types.ThreadId, turn: Option<viz.types.TurnId>, change: viz.change.Change) {
@@ -34,7 +34,6 @@ fn Screen.show_review(mut s: Screen, thread: viz.types.ThreadId, turn: Option<vi
     }
     let at: Option<Place> = if known && s.review is .Some(open) { open.at.clone() } else { .None }
     s.review = .Some(Review { thread, turn, change: change.clone(), at })
-    s.timeline.dirty = true
     if !known { s.scroll = TOP }
 }
 
@@ -42,7 +41,6 @@ fn Screen.close_review(mut s: Screen) {
     if s.review is .None { return }
     s.review = .None
     s.scroll = 0
-    s.timeline.dirty = true
 }
 
 fn Timeline.review(mut t: Timeline, open: Review) {
@@ -78,8 +76,7 @@ fn Screen.point_at(mut s: Screen, row: u64) {
 /// The first row showing `place`.
 priv fn Timeline.row_of(t: Timeline, place: Option<Place>) -> Option<u64> {
     if place is .None { return .None }
-    for i in 0..t.lines.len() { if t.lines[i].place == place { return .Some(i) } }
-    .None
+    t.lines.find_index({ line => line.place == place })
 }
 
 /// The first row in `from..to` that shows a line of a file.

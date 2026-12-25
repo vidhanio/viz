@@ -171,7 +171,7 @@ test "a bot whose Discord connection keeps breaking hears everything once, in or
 /// The prompts a bot got from people, in order, without where they came from.
 priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound, std.Malformed, std.Overflow } {
     let out: Vec<str> = []
-    if viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(bot(name)?)?) })? is .Opened { turns, .. } {
+    if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(bot(name)?)?), ask: .Show })? is .Shown { turns, .. } {
         for past in turns { if past.turn.source is .Some(.Discord { .. }) { out.push(past.turn.prompt.clone()) } }
     }
     out

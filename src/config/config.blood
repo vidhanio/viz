@@ -21,6 +21,7 @@ pub enum Secret {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SecretFields {
     @std.Json(omit_empty) file: Option<str> = .None
     @std.Json(omit_empty) env: Option<str> = .None
@@ -74,6 +75,7 @@ pub enum Instructions {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct InstructionFile {
     file: str
 }
@@ -111,6 +113,7 @@ impl std.Json for Instructions {
 
 /// One scheduled prompt for a bot.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct Schedule {
     pub name: str
     pub cron: viz.timer.Cron
@@ -124,6 +127,7 @@ pub fn Schedule.check(s: Schedule, path: str) fails { Error } {
 
 /// A Discord connector before its secret is read.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct DiscordSpec {
     pub token: Secret
     /// Ids of the people the bot listens to, and of the server channels it does so in. Both must match.
@@ -136,8 +140,13 @@ pub struct DiscordSpec {
 
 /// A harness before its secrets are read.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct HarnessSpec {
     pub command: Vec<str>
+    /// What people call it, as `Claude Code`.
+    pub name: Option<str> = .None
+    /// Instead of the one for all harnesses.
+    pub idle_timeout: Option<viz.timer.Span> = .None
     pub env: Map<str, Secret> = Map.new<str, Secret>()
 }
 
@@ -145,12 +154,14 @@ pub fn HarnessSpec.check(s: HarnessSpec, path: str) fails { Error } {
     if s.command.is_empty() {
         fail Error { message: "${path}.command: must be a non-empty array of strings" }
     }
+    if s.name is .Some(name) && std.text.trim(name).is_empty() { fail Error { message: "${path}.name: must not be empty" } }
 }
 
 /// A bot before its secrets and instructions are read.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct BotSpec {
-    pub name: str = ""
+    /// Empty for the default one, until the config is parsed.
     pub harness: str = ""
     pub instructions: Option<Instructions> = .None
     pub discord: Option<DiscordSpec> = .None
@@ -171,51 +182,41 @@ pub fn BotSpec.check(s: BotSpec, path: str) fails { Error } {
 
 /// What `parse` returns: the config with secrets and files still unread.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct File {
     pub default_harness: Option<str> = .None
+    /// How long a session nobody uses stays open, for harnesses that don't say.
+    pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
     pub machines: Vec<str> = []
-    pub harnesses: Map<str, HarnessSpec>
-    pub bots: Vec<BotSpec>
+    pub harnesses: Map<str, HarnessSpec> = Map.new<str, HarnessSpec>()
+    pub bots: Map<str, BotSpec> = Map.new<str, BotSpec>()
 }
 
 /// A harness ready to launch.
 pub struct Harness {
     pub command: Vec<str>
+    pub name: Option<str> = .None
+    /// How long a session nobody uses stays open.
+    pub idle_timeout: viz.timer.Span
     pub env: Map<str, std.Redacted<str>>
 }
 
 impl std.Show for Harness {
     fn show(x: Self, mut s: str) {
-        s.push("Harness { command: ${x.command}, env: ${x.env} }")
+        s.push("Harness { command: ${x.command}, name: ${x.name}, idle_timeout: ${x.idle_timeout}, env: ${x.env} }")
     }
 }
 
-/// A bot ready to run: secrets read, instructions loaded, connectors built.
+/// A bot ready to run: secrets read and instructions loaded.
+@derive(Show)
 pub struct Bot {
     pub name: viz.types.BotName
     pub harness: viz.types.HarnessName
     pub instructions: Option<str>
-    pub connectors: Vec<viz.connector.Config>
+    pub discord: Option<viz.connector.discord.Config>
     pub schedule: Vec<Schedule>
     /// Why this bot could not be fully loaded, if anything.
     pub problem: Option<str>
-}
-
-impl std.Show for Bot {
-    fn show(x: Self, mut s: str) {
-        s.push("Bot { name: ${x.name}, harness: ${x.harness}, instructions: ${x.instructions}, schedule: ${x.schedule}, problem: ${x.problem}, connectors: [")
-        let first = true
-        for connector in x.connectors {
-            if !first { s.push(", ") }
-            first = false
-            match connector {
-                viz.connector.Config.Discord(d) => {
-                    s.push("Discord { token: ${d.token}, users: ${d.users}, channels: ${d.channels} }")
-                }
-            }
-        }
-        s.push("] }")
-    }
 }
 
 /// The loaded config: everything resolved except what individual bots could not read.

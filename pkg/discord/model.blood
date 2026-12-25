@@ -28,8 +28,7 @@ pub struct Message {
 
 /// Whether the message tags `user` or replies to them, even with the reply's ping turned off.
 pub fn Message.is_for(m: Message, user: UserId) -> bool {
-    for mentioned in m.mentions { if mentioned.id == user { return true } }
-    if m.reply_to is .Some(replied) { replied.author.id == user } else { false }
+    m.mentions.any({ mentioned => mentioned.id == user }) || m.reply_to is .Some(replied) && replied.author.id == user
 }
 
 /// The text with `<@id>` written as `@name`.

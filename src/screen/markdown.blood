@@ -27,7 +27,7 @@ fn markdown(text: str, width: u64, links: LinkView = .Inline) -> Vec<Line> {
     let page = Page { width, links }
     md.parse_events(text, .Document) { batch, mut inlines => page.batch(batch, mut inlines) }
     if page.lines.is_empty() { page.lines.push(Line {}) }
-    page.lines.clone()
+    match move page { Page { lines, .. } => lines }
 }
 
 priv fn Page.batch(mut p: Page, batch: md.Batch, mut inlines: md.Inlines) {
@@ -86,7 +86,7 @@ fn Page.room(p: Page) -> u64 {
 /// Writes a line, wrapped, with what belongs in front of each row. `indent` is drawn after that, and not copied either.
 fn Page.put(mut p: Page, line: Line, indent: str = "") {
     for row in flow(line, std.u64.saturating_sub(p.room(), indent.len())) {
-        let first = std.mem.replace(mut p.lead, .None)
+        let first = p.lead.take()
         let out = Line { gap: row.gap.clone() }
         out.add(first ?? p.under, Face { dim: true })
         out.add(indent)
@@ -98,7 +98,7 @@ fn Page.put(mut p: Page, line: Line, indent: str = "") {
 }
 
 priv fn Page.code(mut p: Page, text: str) {
-    let body = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let body = text.strip_suffix("\n") ?? text.clone()
     let line = Line {}
     line.add(terminal.sanitize(body.replace("\t", "    ")), Face { dim: true })
     p.put(line, "  ")
@@ -119,7 +119,7 @@ priv struct OpenLink { start: u64, to: str }
 fn said(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false, links: LinkView = .Inline) -> Line {
     let r = Reading { face, links }
     if cell { inlines.parse_cell(text) { one => r.take(one) } } else { inlines.parse(text) { one => r.take(one) } }
-    r.line.clone()
+    match move r { Reading { line, .. } => line }
 }
 
 priv fn Reading.say(mut r: Reading, text: [u8], face: Face) {
@@ -156,7 +156,7 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
         }
         .EndLink => {
             r.leave()
-            let .Some(link) = std.mem.replace(mut r.link, .None) else { return }
+            let .Some(link) = r.link.take() else { return }
             let end = r.line.text.len()
             if safe_link(link.to) && end > link.start {
                 r.line.links.push(Link { start: link.start, end, url: link.to.clone() })

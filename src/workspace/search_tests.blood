@@ -28,7 +28,7 @@ priv fn said(times: [i64]) -> viz.types.ThreadId needs { sql.Db } fails { sql.Er
 }
 
 test "a search asks the machines that can be heard, names the others and keeps the newest of all" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
         viz.store.migrate()?
         let desktop = viz.types.MachineName.new("desktop")
         let w = Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc(), [], [laptop(), desktop.clone()])
@@ -47,7 +47,7 @@ test "a search asks the machines that can be heard, names the others and keeps t
 }
 
 test "what another machine found is under our numbers, even in a thread it archived before we knew it" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
         viz.store.migrate()?
         let w = Workspace.new(Map.new(), .Some(mock()), time.TimeZone.utc(), [], [laptop()])
         w.reunited(laptop(), [there(70, "listed")])?
@@ -64,7 +64,7 @@ test "what another machine found is under our numbers, even in a thread it archi
 }
 
 test "what is found here for another machine comes with its threads, once each" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
         viz.store.migrate()?
         let w = new_workspace()
         let thread = said([0, 1])?

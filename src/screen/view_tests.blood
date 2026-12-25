@@ -32,12 +32,12 @@ test "screen palette arguments preserve a draft through cancel and success" {
         let _ = press(mut s, 'p', terminal.MOD_CTRL)
         s.editor.set_text("rename")
         let _ = press(mut s, terminal.KEY_ENTER)
-        assert s.mode == .Argument(.Rename)
+        assert s.popup is .Some(open) && open.menu == .Argument(.Rename)
         s.editor.set_text("Title")
         if cancel { let _ = press(mut s, terminal.KEY_ESCAPE) }
         else {
             let effect = press(mut s, terminal.KEY_ENTER)
-            assert effect is .Ask(.Rename { thread, title }) && thread == id && title == "Title"
+            assert effect is .Ask(.To { thread, ask: .Rename { title } }) && thread == id && title == "Title"
             if effect is .Ask(request) { let _ = s.accept(request, .Done) }
         }
         assert s.editor.text() == "my draft"

@@ -1,0 +1,30 @@
+/// Some harnesses say when they sum up a conversation to make room for more. With the others, only the context shrinks.
+namespace viz.bridge
+
+/// What is known of the room in a session's context.
+@derive(Copy, Eq, Hash, Show)
+struct Room {
+    used: Option<u64> = .None
+    /// The harness speaks of compactions itself, so there is nothing left to notice.
+    tells: bool = false
+    noticed: u64 = 0
+}
+
+/// The harness says how a compaction is going.
+fn Room.compacting(mut r: Room, c: acp.Compaction) -> News {
+    r.tells = true
+    .Compaction { id: c.id.clone(), state: match c.status {
+        .Completed => .Done
+        .Cancelled => .Cancelled
+        .Failed => .Failed { error: c.error.clone() }
+        .InProgress | .Other(_) => .Running
+    } }
+}
+
+/// The harness says how full the context is. Nothing but a compaction takes more than half out of it.
+fn Room.now(mut r: Room, usage: acp.Usage) -> Vec<News> {
+    let before = std.mem.replace(mut r.used, .Some(usage.used)) ?? 0
+    if r.tells || usage.used == 0 || usage.used >= before / 2 { return [.Context(usage.clone())] }
+    r.noticed += 1
+    [.Compaction { id: acp.CompactionId.new("noticed-${r.noticed}"), state: .Done }, .Context(usage.clone())]
+}

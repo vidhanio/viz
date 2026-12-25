@@ -56,7 +56,18 @@ enum Command {
     Quit
 }
 
-struct Item { title: str, hint: str = "", command: Option<Command> = .None, index: u64 = 0 }
+/// A row of a menu.
+struct Item { title: str, hint: str = "", choice: Choice }
+
+/// What choosing a row does.
+enum Choice {
+    Run(Command)
+    Open(viz.types.ThreadId)
+    Harness(viz.types.HarnessName)
+    /// `None` is this machine.
+    Machine(Option<viz.types.MachineName>)
+    Set(viz.settings.Pick)
+}
 
 struct Bind {
     name: str
@@ -92,7 +103,7 @@ fn letter(key: u32) -> str {
 }
 
 fn palette() -> Vec<Item> {
-    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", command: .Some(b.command) } for b in Command.binds()]
+    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
 }
 
 /// The key after Ctrl+X. One that means nothing is dropped.
@@ -107,7 +118,7 @@ fn Screen.lead(mut s: Screen, ev: terminal.Event) -> Effect {
 
 /// Leaves a picker, then empties the prompt, then quits.
 fn Screen.clear_or_quit(mut s: Screen) -> Effect {
-    if s.mode != .Write { s.dismiss(); return .Draw }
+    if s.popup is .Some { s.dismiss(); return .Draw }
     if s.asking is .Some || s.editor.text().is_empty() { return .Quit }
     s.editor.clear()
     s.recalled = .None

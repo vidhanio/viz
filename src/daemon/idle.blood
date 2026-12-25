@@ -5,8 +5,6 @@ namespace viz.daemon
 /// The one unused for longest goes first.
 priv const MOST_IDLE: u64 = 8
 
-priv const LONGEST_IDLE_NS: u64 = 15 * 60 * 1_000_000_000
-
 /// A session, and the `link` that reaches its harness.
 struct Kept<L> { place: viz.run.Place, session: viz.run.Session, link: L, since: u64 }
 
@@ -30,7 +28,7 @@ fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept
 /// Keeps `one`, which has just been used. Returns those it takes the place of.
 fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
     let place = one.place.clone()
-    let gone = s.remove_if({ thread, harness, _since => thread == place.thread && harness == place.harness })
+    let gone = s.remove_if({ old, _since => old.thread == place.thread && old.harness == place.harness })
     while s.kept.len() >= MOST_IDLE {
         let oldest = 0u64
         for i in 1..s.kept.len() { if s.kept[i].since < s.kept[oldest].since { oldest = i } }
@@ -42,21 +40,21 @@ fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
 
 /// The sessions that `thread` has talked in.
 fn Shelf.of_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
-    s.remove_if({ whose, _harness, _since => whose == .Some(thread) })
+    s.remove_if({ place, _since => place.thread == .Some(thread) })
 }
 
-/// Those that nobody has used for too long.
+/// Those that nobody has used for as long as their harness allows.
 fn Shelf.expired<L: ?Discard>(mut s: Shelf<L>, now: u64) -> Vec<Kept<L>> {
-    s.remove_if({ _thread, _harness, since => now >= since + LONGEST_IDLE_NS })
+    s.remove_if({ place, since => std.u64.saturating_sub(now, since) >= place.config.idle_timeout.ns() })
 }
 
 priv fn Shelf.remove_if<L: ?Discard>(
-    mut s: Shelf<L>, gone: |Option<viz.types.ThreadId>, viz.types.HarnessName, u64| -> bool from { gone },
+    mut s: Shelf<L>, gone: |viz.run.Place, u64| -> bool from { gone },
 ) -> Vec<Kept<L>> {
     let out: Vec<Kept<L>> = []
     let i: u64 = 0
     while i < s.kept.len() {
-        if gone(s.kept[i].place.thread, s.kept[i].place.harness, s.kept[i].since) {
+        if gone(s.kept[i].place, s.kept[i].since) {
             if (try s.kept.swap_remove(i)) is .Ok(one) { out.push(move one) }
         } else { i += 1 }
     }

@@ -77,9 +77,7 @@ pub fn files_of(changes: [Change]) -> Vec<File> {
     let all: Vec<File> = []
     for change in changes {
         for file in change.files {
-            let known: Option<u64> = .None
-            for i in 0..all.len() { if all[i].path == file.path { known = .Some(i) } }
-            if known is .Some(i) {
+            if all.find_index({ one => one.path == file.path }) is .Some(i) {
                 all[i].added = std.u64.saturating_add(all[i].added, file.added)
                 all[i].removed = std.u64.saturating_add(all[i].removed, file.removed)
                 all[i].binary = all[i].binary || file.binary

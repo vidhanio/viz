@@ -11,12 +11,12 @@ priv fn working() -> Screen {
 
 test "screen stops an agent only on a second esc in a row" {
     let s = working()
-    let stop: Effect = .Ask(.Stop { thread: viz.types.ThreadId.new(3) })
+    let stop: Effect = .Ask(.To { thread: viz.types.ThreadId.new(3), ask: .Stop })
     assert press(mut s, terminal.KEY_ESCAPE) is .Draw
     let _ = press(mut s, 'a')
     assert press(mut s, terminal.KEY_ESCAPE) is .Draw
     let second = press(mut s, terminal.KEY_ESCAPE)
-    assert second is .Ask(.Stop { .. }) && stop is .Ask(_)
+    assert second is .Ask(.To { ask: .Stop, .. }) && stop is .Ask(_)
 }
 
 test "screen ctrl+c empties the prompt before it quits" {
@@ -24,10 +24,23 @@ test "screen ctrl+c empties the prompt before it quits" {
     s.editor.set_text("draft")
     let _ = s.menu(.Commands)
     assert press(mut s, 'c', terminal.MOD_CTRL) is .Draw
-    assert s.mode == .Write && s.editor.text() == "draft"
+    assert s.popup is .None && s.editor.text() == "draft"
     assert press(mut s, 'c', terminal.MOD_CTRL) is .Draw
     assert s.editor.text().is_empty()
     assert press(mut s, 'c', terminal.MOD_CTRL) is .Quit
+}
+
+test "screen a closed menu gives the draft back with its caret and its undo history" {
+    let s = Screen { dir: "/sample" }
+    for c in "draft".chars() { let _ = press(mut s, c) }
+    let _ = press(mut s, terminal.KEY_LEFT)
+    let caret = s.editor.caret()
+    let _ = s.menu(.Commands)
+    let _ = press(mut s, 'z')
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.popup is .None && s.editor.text() == "draft" && s.editor.caret() == caret && caret == 4
+    let _ = press(mut s, 'z', terminal.MOD_CTRL)
+    assert s.editor.text() != "draft"
 }
 
 test "screen every key after ctrl+x runs its own command, and none types" {

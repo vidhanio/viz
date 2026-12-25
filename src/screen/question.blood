@@ -50,7 +50,7 @@ priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
     a.editor = editor_for(a.form)
     let .Some(json) = done else { return .Draw }
     let answer = if a.bare { a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone() } else { json }
-    .Ask(.Answer { thread: a.thread, question: a.question, answer: .Some(answer) })
+    .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: .Some(answer) } })
 }
 
 /// Picks by position, as a click or a digit does. A single choice needs no Enter after it.
@@ -64,7 +64,7 @@ priv fn Asking.pick(mut a: Asking, at: u64) -> Effect fails { viz.session.Missin
 
 priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.session.Missing } {
     let count = a.form.fields.len()
-    if code == terminal.KEY_ESCAPE { return .Ask(.Answer { thread: a.thread, question: a.question, answer: .None }) }
+    if code == terminal.KEY_ESCAPE { return .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: .None } }) }
     if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 { return a.accept()? }
     if code == terminal.KEY_TAB && count > 0 {
         a.go((a.form.at + if (mods & terminal.MOD_SHIFT) != 0 { count - 1 } else { 1 }) % count)
@@ -82,17 +82,13 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.s
 }
 
 /// What a person did to the open question.
-@derive(Eq, Show)
-enum Answering { Press { code: u32, mods: u8 }, Pick(u64), Paste(str) }
+@derive(Copy, Eq, Show)
+enum Answering { Press { code: u32, mods: u8 }, Pick(u64) }
 
 priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session.Missing } {
     match did {
         .Press { code, mods } => a.press(code, mods)?
         .Pick(at) => a.pick(at)?
-        .Paste(text) => {
-            if a.typing() { let _ = a.editor.paste(text); a.typed() }
-            .Draw
-        }
     }
 }
 

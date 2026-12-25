@@ -119,9 +119,7 @@ priv fn Field.preset(mut f: Field, value: std.json.DocNode) {
         else if value.as_i64() is .Some(n) { f.text = "$n"; [] }
         else if value.as_f64() is .Some(n) { f.text = "$n"; [] }
         else { [] }
-    let chosen: Vec<u64> = []
-    for i in 0..f.picks.len() { if wanted.contains(f.picks[i].json) { chosen.push(i) } }
-    f.chosen = chosen
+    f.chosen = [i for i in 0..f.picks.len() if wanted.contains(f.picks[i].json)]
 }
 
 /// The field's answer as JSON, or `None` when it was left out.

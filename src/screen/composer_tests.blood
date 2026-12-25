@@ -88,16 +88,16 @@ test "screen enter waits for the running tool, ctrl+enter does not, and up bring
     for mods in [0u8, terminal.MOD_CTRL] {
         s.editor.set_text("look left")
         let effect = s.key(.Key { code: terminal.KEY_ENTER, mods, kind: terminal.KEY_PRESS }, [])
-        assert effect is .Ask(.Send { hurry, prompt, .. }) && hurry == (mods != 0) && prompt == "look left"
+        assert effect is .Ask(.To { ask: .Send { hurry, prompt }, .. }) && hurry == (mods != 0) && prompt == "look left"
     }
     s.editor.clear()
     // With nothing written there is nothing to send, unless something waits.
     assert s.key(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, []) is .None
-    let _ = s.receive(.Update(.Followup { thread: id, prompt: .Some("look left") }))
-    assert s.key(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, []) is .Ask(.Hurry { .. })
+    let _ = s.receive(.Update(.In { thread: id, event: .Followup { prompt: .Some("look left") } }))
+    assert s.key(.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, []) is .Ask(.To { ask: .Hurry, .. })
     s.editor.set_text("and up")
     s.editor.go(0, false)
-    assert s.key(.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }, []) is .Ask(.Unsend { .. })
-    let _ = s.accept(.Unsend { thread: id }, .Unsent { prompt: "look left" })
+    assert s.key(.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }, []) is .Ask(.To { ask: .Unsend, .. })
+    let _ = s.accept(.To { thread: id, ask: .Unsend }, .Unsent { prompt: "look left" })
     assert s.editor.text() == "look left\n\nand up"
 }

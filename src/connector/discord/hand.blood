@@ -5,20 +5,19 @@ priv const TYPING_INTERVAL_NS: u64 = 8_000_000_000
 /// Does what a bot asks for on Discord.
 pub struct Hand {
     priv config: Config
-    /// Channels it may act in, and the server each is on.
-    priv allowed: Map<discord.ChannelId, Option<discord.GuildId>> = Map.new()
-    priv typing: TypingSet
+    /// Channels it shows as typing in, and when to say so again.
+    priv typing: Map<discord.ChannelId, u64> = Map.new()
 }
 
-pub fn Hand.new(config: Config) -> Hand { Hand { config: config.clone(), typing: TypingSet.new() } }
+pub fn Hand.new(config: Config) -> Hand { Hand { config: config.clone() } }
 
 /// Does one thing, and returns how it went if anyone waits to hear.
 pub fn Hand.take(mut h: Hand, order: viz.connector.Outgoing, crew: Crew) -> Option<viz.connector.Note> needs { discord.Client, std.sys.Clock } {
     match order {
-        .Typing { channel } => TypingSet.start(mut h.typing, channel, std.sys.Clock.now())
-        .Idle { channel } => TypingSet.stop(mut h.typing, channel)
+        .Typing { channel } => h.typing.insert(channel, std.sys.Clock.now())
+        .Idle { channel } => { let _ = h.typing.remove(channel) }
         .Do(call) => {
-            let outcome = try { carry_out(h.config, crew, mut h.allowed, call.action)? } catch {
+            let outcome = try { carry_out(h.config, crew, call.action)? } catch {
                 Refused { why } => failed(why)
                 discord.Error.InvalidResponse => failed("Discord's answer made no sense")
                 discord.Error.Refused { status, .. } => failed("Discord refused: HTTP $status")
@@ -30,96 +29,38 @@ pub fn Hand.take(mut h: Hand, order: viz.connector.Outgoing, crew: Crew) -> Opti
     .None
 }
 
-/// Shows the bot as typing wherever it still is. Returns when to do so again.
-pub fn Hand.keep_typing(mut h: Hand) -> Option<u64> needs { discord.Client, std.sys.Clock } {
-    for channel in TypingSet.take_due(mut h.typing, std.sys.Clock.now()) {
+/// Shows the bot as typing wherever it still is. Returns when to do so again, which is never if that is nowhere.
+pub fn Hand.keep_typing(mut h: Hand) -> u64 needs { discord.Client, std.sys.Clock } {
+    for channel in take_due(mut h.typing, std.sys.Clock.now()) {
         // It only looks nice; the next one may work.
         if (try discord.Client.trigger_typing(channel)) is .Err { continue }
     }
-    TypingSet.next_due(h.typing)
+    let next = std.u64.MAX
+    for at in h.typing.values_view() { next = std.num.min(next, at) }
+    next
+}
+
+/// Where to show the bot as typing at `now`. The same places are due again later.
+fn take_due(mut typing: Map<discord.ChannelId, u64>, now: u64) -> Vec<discord.ChannelId> {
+    let due: Vec<discord.ChannelId> = []
+    typing.for_each_mut { channel, mut at => if at <= now { due.push(channel); at = now.saturating_add(TYPING_INTERVAL_NS) } }
+    due
 }
 
 /// The note that a call went like this, if anyone waits to hear.
 fn answer(call: viz.connector.Call, outcome: viz.connector.Outcome) -> Option<viz.connector.Note> {
-    if call.id is .Some(id) { .Some(.Did { call: id, outcome: outcome.clone() }) } else { .None }
-}
-
-@derive(Copy, Eq)
-priv struct TypingEntry {
-    channel: discord.ChannelId
-    next_ns: u64
-}
-
-@derive(Eq)
-priv struct TypingSet {
-    entries: Vec<TypingEntry>
-}
-
-/// Creates an empty typing schedule.
-pub fn TypingSet.new() -> TypingSet {
-    TypingSet { entries: [] }
-}
-
-/// Makes `channel` due for typing now.
-pub fn TypingSet.start(mut s: TypingSet, channel: discord.ChannelId, now: u64) {
-    for i in 0..s.entries.len() {
-        if s.entries[i].channel == channel {
-            s.entries[i].next_ns = now
-            return
-        }
-    }
-    s.entries.push(TypingEntry { channel, next_ns: now })
-}
-
-/// Stops typing for `channel`.
-pub fn TypingSet.stop(mut s: TypingSet, channel: discord.ChannelId) {
-    for i in 0..s.entries.len() {
-        if s.entries[i].channel == channel {
-            let _ = s.entries.remove_copy(i) ?? TypingEntry { channel, next_ns: 0 }
-            return
-        }
-    }
-}
-
-/// When the next typing POST is due.
-pub fn TypingSet.next_due(s: TypingSet) -> Option<u64> {
-    let due: Option<u64> = .None
-    for entry in s.entries {
-        match due {
-            .None => due = .Some(entry.next_ns),
-            .Some(d) => if entry.next_ns < d { due = .Some(entry.next_ns) },
-        }
-    }
-    due
-}
-
-/// Returns channels due for a typing POST and schedules the next one 8 seconds later.
-pub fn TypingSet.take_due(mut s: TypingSet, now: u64) -> Vec<discord.ChannelId> {
-    let due: Vec<discord.ChannelId> = []
-    for i in 0..s.entries.len() {
-        if s.entries[i].next_ns <= now {
-            due.push(s.entries[i].channel)
-            s.entries[i].next_ns = now.saturating_add(TYPING_INTERVAL_NS)
-        }
-    }
-    due
+    call.id.map { move id => .Did { call: id, outcome: outcome.clone() } }
 }
 
 fn failed(why: str) -> viz.connector.Outcome { viz.connector.Outcome { ok: false, text: why.clone(), link: .None } }
 
 priv struct Refused { why: str }
 
-priv fn carry_out(config: Config, crew: Crew,
-    mut allowed: Map<discord.ChannelId, Option<discord.GuildId>>, action: Action) -> viz.connector.Outcome
+priv fn carry_out(config: Config, crew: Crew, action: Action) -> viz.connector.Outcome
     needs { discord.Client }
     fails { discord.Error, Refused }
 {
-    let destination = action.channel()
-    if !allowed.contains(destination) {
-        let guild = check_channel(config, destination)?
-        allowed.insert(destination, guild)
-    }
-    let guild = allowed.get(destination) ?? .None
+    let guild = check_channel(config, action.channel())?
     match action {
         .Send { channel, text } => say(crew, guild, channel, text, .None)?
         .Reply { channel, message, text } => say(crew, guild, channel, text, .Some(message))?
@@ -136,7 +77,7 @@ priv fn carry_out(config: Config, crew: Crew,
     }
 }
 
-/// A bot acts where it may listen: in its allowed channels, and in direct messages.
+/// The server `channel` is on, if any. A bot acts where it may listen: in its allowed channels, and in direct messages.
 priv fn check_channel(config: Config, channel: discord.ChannelId) -> Option<discord.GuildId>
     needs { discord.Client }
     fails { discord.Error, Refused }

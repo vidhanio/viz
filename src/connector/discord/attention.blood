@@ -22,8 +22,7 @@ fn Attention.notice(mut a: Attention, message: discord.Message, me: discord.User
     if message.guild_id is .Some && !config.channels.contains(channel) { return .None }
     let recent = a.channels.get(channel) ?? []
     let near = recent.len() - std.num.min(NEARBY, recent.len())
-    let spoke_nearby = false
-    for one in recent[near..] { if one is .Me { spoke_nearby = true } }
+    let spoke_nearby = recent[near..].any({ one => one is .Me })
     let only_bots = recent.len() >= CHATTER_LIMIT && !recent.contains(.Person)
     recent.push(speaker)
     if recent.len() > CHATTER_LIMIT { let _ = recent.remove(0) ?? .Me }

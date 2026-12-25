@@ -36,7 +36,7 @@ pub fn main() -> u8 {
             viz.client.Error.Foreign => report("the daemon speaks another protocol; update viz here or there, and restart it")
             viz.command.Refused { why } => report(why)
             viz.config.Error { message } => report("config: $message")
-            AlreadyServing {} => report("another viz is serving this directory")
+            viz.daemon.AlreadyServing {} => report("another viz is serving this directory")
             e => report("database: $e")
         }
     }
@@ -100,23 +100,15 @@ priv fn own_thread() -> Option<viz.types.ThreadId> needs { std.sys.Env } {
     .Some(viz.types.ThreadId.new(raw))
 }
 
-@derive(Copy, Show)
-priv struct AlreadyServing {}
-
 priv fn serve(program: str, dir: str, socket: str)
     needs {
         http.Tls, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
         std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     }
-    fails { sql.Error, std.sys.IoError, viz.config.Error, AlreadyServing }
+    fails { sql.Error, std.sys.IoError, viz.config.Error, viz.daemon.AlreadyServing }
 {
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
-    if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
-        std.sys.Net.close_quiet(move fd)
-        fail AlreadyServing {}
-    }
-    // Nobody answers, so a socket here was left by a daemon that is gone.
-    if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
+    viz.daemon.claim(socket)?
     let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
     provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
         viz.store.migrate()?

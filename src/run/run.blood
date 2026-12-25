@@ -38,7 +38,7 @@ pub struct Spec {
 pub enum Step {
     /// The turn runs in this session.
     Opened(acp.SessionId)
-    Heard(acp.Event)
+    Heard(viz.bridge.News)
     /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
     Settled(Vec<viz.settings.Setting>)
     /// This tool is done and may have written files.
@@ -48,11 +48,6 @@ pub enum Step {
 /// How long a harness told to stop may take before it is killed.
 pub const PATIENCE_NS: u64 = 10_000_000_000
 
-/// Whether a tool is done and could have changed files. Anything a harness calls by an unknown kind could.
-fn may_have_written(call: acp.ToolCall) -> bool {
-    call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
-}
-
 /// What went wrong with a harness, for its owner.
 pub fn why(e: acp.Error) -> str {
     match e {
@@ -60,15 +55,12 @@ pub fn why(e: acp.Error) -> str {
         .Protocol { message } => "the harness broke the protocol: $message"
         .Busy => "the harness was still busy"
         .ImageUnsupported => "the harness doesn't accept images"
-        .AuthRequired { methods } => "the harness needs you to log in: ${std.text.join([m.name() for m in methods], ", ")}"
+        .AuthRequired { methods } => "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}"
     }
 }
 
 /// Where the line starting at `from` ends, once all of it has arrived.
 fn line_end(input: std.bytes.Bytes, from: u64) -> Option<u64> {
-    let all = input.view_of()
-    for i in from..all.len() {
-        if all[i] == '\n' { return .Some(i) }
-    }
-    .None
+    let at = std.bytes.find_byte(input.view_of(), from, input.len(), '\n')
+    if at < input.len() { .Some(at) } else { .None }
 }

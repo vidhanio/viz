@@ -57,9 +57,8 @@ pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: viz.timer.Cron,
 
 /// Every timer, soonest first.
 pub fn timers() -> Vec<Timer> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<Timer> = []
-    for row in sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<TimerRow>()? { out.push(timer_of(row)?) }
-    out
+    let rows = sql"SELECT id, thread, due_at, name, cron, prompt FROM timers ORDER BY due_at, id".query_as<TimerRow>()?
+    [timer_of(row)? for row in rows]
 }
 
 pub fn move_timer(id: viz.types.TimerId, due_at: viz.types.Moment) needs { sql.Db } fails { sql.Error } {

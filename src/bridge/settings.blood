@@ -1,0 +1,49 @@
+/// Harnesses offer what there is to choose as config options, as modes, or as both. Here it is one list, with the same keys for all.
+namespace viz.bridge
+
+/// Everything the harness offers, from both of the ways it can say so.
+fn settings_of(modes: Option<acp.Modes>, options: [acp.ConfigOption]) -> Vec<viz.settings.Setting> {
+    let out: Vec<viz.settings.Setting> = []
+    for option in options {
+        let id = option.id.as_str()
+        let common = key_of(option.category, id)
+        let key = if out.any({ s => s.key == common }) { id.clone() } else { common }
+        match option.kind {
+            .Select { current, options: offered } => out.push(viz.settings.Setting { key, name: option.name.clone(), current: current.clone(), choices: flat(offered), id, control: .Select })
+            .Boolean { current } => out.push(viz.settings.Setting {
+                key, name: option.name.clone(), current: "$current", id, control: .Switch
+                choices: [viz.settings.Choice { value: "true", name: "On" }, viz.settings.Choice { value: "false", name: "Off" }]
+            })
+        }
+    }
+    // A harness that has both keeps its modes only for older clients.
+    if modes is .Some(all) && !out.any({ s => s.key == viz.settings.MODE }) {
+        out.push(viz.settings.Setting {
+            key: viz.settings.MODE.clone(), name: "Mode", current: all.current.as_str(), id: "", control: .Mode
+            choices: [viz.settings.Choice { value: m.id.as_str(), name: m.name.clone(), hint: m.description.clone() } for m in all.available]
+        })
+    }
+    out
+}
+
+priv fn key_of(category: Option<acp.ConfigCategory>, id: str) -> str {
+    match category {
+        .Some(.Model) => viz.settings.MODEL.clone()
+        .Some(.ThoughtLevel) => viz.settings.EFFORT.clone()
+        .Some(.Mode) => viz.settings.MODE.clone()
+        _ => id.clone()
+    }
+}
+
+priv fn flat(choices: acp.ConfigChoices) -> Vec<viz.settings.Choice> {
+    match choices {
+        .Ungrouped(all) => [choice(c) for c in all]
+        .Grouped(groups) => {
+            let out: Vec<viz.settings.Choice> = []
+            for group in groups { for c in group.options { out.push(choice(c)) } }
+            out
+        }
+    }
+}
+
+priv fn choice(c: acp.ConfigChoice) -> viz.settings.Choice { viz.settings.Choice { value: c.value.clone(), name: c.name.clone(), hint: c.description.clone() } }

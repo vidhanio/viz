@@ -105,10 +105,6 @@ fn defuse(text: str) -> str {
 
 /// Whether a word with no other slash starts at `at`. One with more is a path.
 priv fn is_command(text: str, at: u64) -> bool {
-    let end = at
-    while end < text.len() && !std.text.is_ascii_space(text.byte(end)) {
-        if text.byte(end) == '/' { return false }
-        end += 1
-    }
-    end > at
+    let end = text.skip_bytes(at, { b => !std.text.is_ascii_space(b) })
+    end > at && !text[at..end].contains("/")
 }

@@ -80,13 +80,11 @@ test "screen ctrl+c copies a selection before it empties the prompt, and a selec
     let at = seen(app, "brave")
     let _ = sweep(mut s, at, right(at, 4))
     s.model.turns[0].entries.push(.Text { text: "and more" })
-    s.timeline.dirty = true
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert s.timeline.selected() == "brave"
     assert copied(press(mut s, 'c', terminal.MOD_CTRL)) == "brave" && s.editor.text() == "draft"
     let _ = sweep(mut s, seen(app, "brave"), right(seen(app, "brave"), 4))
     s.model.turns[0].entries[0] = .Text { text: "Something else" }
-    s.timeline.dirty = true
     let _ = app.draw() { v => draw(mut s, mut v) }
     assert s.timeline.marked is .None
 }
@@ -145,7 +143,7 @@ test "screen mouse works in the field of a question" {
     let _ = s.pick(thread)
     s.editor.set_text("my draft")
     let schema = r#"{"properties":{"name":{"type":"string","title":"What name?","description":"Any will do"}}}"#
-    let _ = s.receive(.Update(.Questions { thread, questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: .Form { schema } }] }))
+    let _ = s.receive(.Update(.In { thread, event: .Questions { questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: .Form { schema } }] } }))
     let typed: Vec<u32> = ['a', 'b', ' ', 'c', 'd']
     for c in typed { let _ = press(mut s, c) }
     let app = shown_at(mut s, 100, 30)

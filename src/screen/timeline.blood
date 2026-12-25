@@ -1,4 +1,4 @@
-/// Rows are measured in terminal cells. Reuse them while the composer or a picker is changing.
+/// The conversation as rows, measured in terminal cells. Every frame writes them anew; what stays is for the mouse and the selection.
 namespace viz.screen
 
 struct Timeline {
@@ -6,8 +6,6 @@ struct Timeline {
     width: u64 = 0
     /// Cells left empty on each side. Without any, there are no empty rows around prompts either.
     gutter: u64 = 2
-    dirty: bool = true
-    summary: viz.session.Summary = viz.session.Summary {}
     /// What is selected. Positions count the bytes of every row and one more for its end.
     marked: Option<ui.doc.Selection> = .None
 }
@@ -128,7 +126,8 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
         .Plan { steps } => {
             if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
         }
-        .Usage { .. } => {}
+        // `write_turns` says these, as it takes the turns around them.
+        .Compacted { .. } | .Usage { .. } | .Took { .. } => {}
         .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
         .Discord { action, outcome, .. } => {
             let label = match action {
@@ -156,7 +155,7 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
 
 /// What a thought is about: its first line, without its markup.
 priv fn headline(thought: str) -> str {
-    for line in std.text.split(thought, "\n") {
+    for line in std.text.lines(thought) {
         let words = std.text.trim(line.replace("*", "").replace("#", "").replace("`", ""))
         if !words.is_empty() { return words }
     }
@@ -164,8 +163,7 @@ priv fn headline(thought: str) -> str {
 }
 
 fn Screen.measure(mut s: Screen, width: u64) {
-    if !s.timeline.dirty && s.timeline.width == width && s.timeline.gutter == s.gutter { return }
-    let t = Timeline { width, gutter: s.gutter, dirty: false, summary: s.model.summary() }
+    let t = Timeline { width, gutter: s.gutter }
     if s.review is .Some(open) { t.review(open) } else { s.write_turns(mut t) }
     if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
         s.scroll += t.lines.len() - s.timeline.lines.len()
@@ -180,7 +178,8 @@ fn Screen.measure(mut s: Screen, width: u64) {
 }
 
 priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
-    for past in s.model.turns {
+    for n in 0..s.model.turns.len() {
+        let past = s.model.turns[n]
         if !t.lines.is_empty() { t.write("", .Body) }
         if t.gutter > 0 { t.write("", .Prompt) }
         t.write(past.turn.prompt, .Prompt)
@@ -188,7 +187,14 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
         if t.gutter > 0 { t.write("", .Prompt) }
         t.write("", .Body)
         let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
-        for entry in past.entries { t.entry(entry, s.details, links) }
+        for place in 0..past.entries.len() {
+            let entry = past.entries[place]
+            t.entry(entry, s.details, links)
+            if entry is .Compacted { state, .. } {
+                let mark = match state { .Done => "✓", .Failed { .. } => "×", _ => "•" }
+                t.write_row("$mark  ${viz.session.compaction_text(s.model.turns, n, place)}", if state is .Failed { .. } { .Bad } else { .Aside })
+            }
+        }
         match past.turn.ending {
             .None | .Some(viz.store.Ending { how: .Completed, .. }) => {}
             .Some(viz.store.Ending { how: .Failed { error }, .. }) => t.write(error, .Bad)

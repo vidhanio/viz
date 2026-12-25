@@ -45,7 +45,7 @@ test "a new session shakes hands, opens and becomes ready" {
     assert open.contains("\"method\":\"session/new\"")
     assert open.contains("\"cwd\":\"/work\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)?
-        == .Some(.Ready { session: SessionId.new("s1"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("s1") })
 }
 
 test "resuming loads the session and hides the replayed history" {
@@ -55,7 +55,7 @@ test "resuming loads the session and hides the replayed history" {
     let replay = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before"}}}}"#
     assert feed(mut c, replay)? == .None
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?
-        == .Some(.Ready { session: SessionId.new("old"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("old") })
 }
 
 test "loading keeps live option and command updates and hides only replayed history" {
@@ -65,17 +65,13 @@ test "loading keeps live option and command updates and hides only replayed hist
     let replay = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed history"}}}}"#
     assert feed(mut c, replay)? == .None
     let options_update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"deep","options":[{"value":"deep","name":"Deep"}]},{"id":"future","name":"Future","type":"radio","value":"x"}]}}}"#
-    let config = feed(mut c, options_update)?
-    let .Some(.Config(list)) = config else { fail Error.Protocol { message: "expected config" } }
-    assert list.len() == 1 && list[0].id == ConfigId.new("model")
+    assert feed(mut c, options_update)? == .Some(.Settings) && [o.id.as_str() for o in c.options()] == ["model"]
     let commands_update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"deploy","description":"Deploy fixture"}]}}}"#
     assert feed(mut c, commands_update)? == .Some(.Commands([
         AvailableCommand { name: "deploy", description: "Deploy fixture", hint: .None },
     ]))
-    let ready = feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?
-    let .Some(.Ready { session, modes, options }) = ready else { fail Error.Protocol { message: "expected ready" } }
-    assert session == SessionId.new("old") && modes is .None && options.len() == 1
-    assert options[0].id == ConfigId.new("model")
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)? == .Some(.Ready { session: SessionId.new("old") })
+    assert c.modes() is .None && [o.id.as_str() for o in c.options()] == ["model"]
 }
 
 test "resuming prefers session/resume when the agent advertises it" {
@@ -86,7 +82,7 @@ test "resuming prefers session/resume when the agent advertises it" {
     assert resume.contains("\"sessionId\":\"old\"")
     assert resume.contains("\"cwd\":\"/work\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}"#)?
-        == .Some(.Ready { session: SessionId.new("old"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("old") })
 }
 
 test "a refused resume falls back to loading" {
@@ -96,7 +92,7 @@ test "a refused resume falls back to loading" {
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"resume failed"}}"#)? == .None
     assert sent(mut c).contains("\"method\":\"session/load\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)?
-        == .Some(.Ready { session: SessionId.new("old"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("old") })
 }
 
 test "a harness that lost a session gets a new one, and says so" {
@@ -106,7 +102,7 @@ test "a harness that lost a session gets a new one, and says so" {
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"no such session"}}"#)? == .None
     assert sent(mut c).contains("\"method\":\"session/new\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#)?
-        == .Some(.Ready { session: SessionId.new("s2"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("s2") })
 }
 
 test "an agent without restore capabilities opens a new session for a resume" {
@@ -114,7 +110,7 @@ test "an agent without restore capabilities opens a new session for a resume" {
     let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}"#)?
     assert sent(mut c).contains("\"method\":\"session/new\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"new","configOptions":[]}}"#)?
-        == .Some(.Ready { session: SessionId.new("new"), modes: .None, options: [] })
+        == .Some(.Ready { session: SessionId.new("new") })
 }
 
 test "a turn streams text and ends" {
@@ -189,10 +185,9 @@ test "a session opens with modes and grouped configuration options" {
     let result = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan","description":"Plan first"}]},"configOptions":[{"id":"mode","name":"Access","description":"Who decides","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"full","name":"Full access","description":"All"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"echo","options":[{"group":"fast","name":"Fast","options":[{"value":"echo","name":"Echo"}]},{"group":"deep","name":"Deep","options":[{"value":"deep","name":"Deep"}]}]},{"id":"speed","name":"Speed","category":"speed","type":"select","currentValue":"standard","options":[{"value":"standard","name":"Standard"}]},{"id":"verbose","name":"Verbose","type":"boolean","currentValue":false},{"id":"custom","name":"Custom","category":"_mine","type":"boolean","currentValue":true}]}}"#
     let c = Client.new("/work", .New)?
     let _ = feed(mut c, INITIALIZED)?
-    let ready = feed(mut c, result)?
-    let .Some(.Ready { session, modes, options }) = ready else { fail Error.Protocol { message: "expected ready" } }
-    assert session == SessionId.new("s1")
-    let .Some(state) = modes else { fail Error.Protocol { message: "expected modes" } }
+    assert feed(mut c, result)? == .Some(.Ready { session: SessionId.new("s1") })
+    let options = c.options()
+    let .Some(state) = c.modes() else { fail Error.Protocol { message: "expected modes" } }
     assert state.current == ModeId.new("default") && state.available.len() == 2
     assert state.available[1].description == .Some("Plan first")
     assert options.len() == 5
@@ -237,8 +232,8 @@ test "a session opens with modes and grouped configuration options" {
 test "configuration option updates and setting one carry the full current list" {
     let c = idle()?
     let update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"deep","options":[{"value":"echo","name":"Echo"},{"value":"deep","name":"Deep"}]},{"id":"verbose","name":"Verbose","type":"boolean","currentValue":true}]}}}"#
-    let got = feed(mut c, update)?
-    let .Some(.Config(options)) = got else { fail Error.Protocol { message: "expected config" } }
+    assert feed(mut c, update)? == .Some(.Settings)
+    let options = c.options()
     assert options.len() == 2
     assert options[0].id == ConfigId.new("model") && options[0].kind == ConfigKind.Select {
         current: "deep"
@@ -256,8 +251,8 @@ test "configuration option updates and setting one carry the full current list" 
     assert sent_value.contains("\"value\":\"echo\"")
     assert !sent_value.contains("\"type\":")
     let answer = r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"echo","options":[{"value":"echo","name":"Echo"}]},{"id":"verbose","name":"Verbose","type":"boolean","currentValue":false}]}}"#
-    let changed = feed(mut c, answer)?
-    let .Some(.Config(list)) = changed else { fail Error.Protocol { message: "expected config" } }
+    assert feed(mut c, answer)? == .Some(.Settings)
+    let list = c.options()
     assert list.len() == 2 && list[1].kind == ConfigKind.Boolean { current: false }
 
     c.set_config_option(ConfigId.new("verbose"), .Boolean(true))?
@@ -265,7 +260,7 @@ test "configuration option updates and setting one carry the full current list" 
     assert sent_bool.contains("\"configId\":\"verbose\"")
     assert sent_bool.contains("\"type\":\"boolean\"") && sent_bool.contains("\"value\":true")
     let answer_bool = r#"{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"verbose","name":"Verbose","type":"boolean","currentValue":true}]}}"#
-    assert feed(mut c, answer_bool)? is .Some(.Config(_))
+    assert feed(mut c, answer_bool)? == .Some(.Settings)
 }
 
 test "configuration and mode changes are handled while a prompt is in flight" {
@@ -276,17 +271,17 @@ test "configuration and mode changes are handled while a prompt is in flight" {
     c.set_mode(ModeId.new("plan"))?
     assert sent(mut c).contains("\"method\":\"session/set_mode\"")
     let mode_answer = r#"{"jsonrpc":"2.0","id":4,"result":{}}"#
-    let switched = feed(mut c, mode_answer)?
-    let .Some(.Modes(state)) = switched else { fail Error.Protocol { message: "expected modes" } }
+    assert feed(mut c, mode_answer)? == .Some(.Settings)
+    let .Some(state) = c.modes() else { fail Error.Protocol { message: "expected modes" } }
     assert state.current == ModeId.new("plan") && state.available.len() == 2
 
     c.set_config_option(ConfigId.new("verbose"), .Boolean(true))?
     let config_answer = r#"{"jsonrpc":"2.0","id":5,"result":{"configOptions":[{"id":"verbose","name":"Verbose","type":"boolean","currentValue":true}]}}"#
-    assert feed(mut c, config_answer)? is .Some(.Config(_))
+    assert feed(mut c, config_answer)? == .Some(.Settings)
 
     let update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"default"}}}"#
-    let changed = feed(mut c, update)?
-    let .Some(.Modes(state)) = changed else { fail Error.Protocol { message: "expected modes" } }
+    assert feed(mut c, update)? == .Some(.Settings)
+    let .Some(state) = c.modes() else { fail Error.Protocol { message: "expected modes" } }
     assert state.current == ModeId.new("default") && state.available.len() == 2
 
     let ended = feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)?
@@ -408,16 +403,8 @@ test "auth required lists the agent's methods and authenticate retries opening" 
     match required {
         .Some(methods) => {
             assert methods.len() == 2u64
-            assert methods[0].id() == AuthMethodId.new("key") && methods[0].name() == "API key"
-            assert methods[0].description() == .Some("Paste a key")
-            assert methods[1].id() == AuthMethodId.new("tui") && methods[1].name() == "Terminal login"
-            match methods[1] {
-                .Terminal { args, env, .. } => {
-                    assert args == ["auth", "--interactive"]
-                    assert env == [EnvVariable { name: "TERM", value: "xterm" }]
-                }
-                .Agent { .. } => assert false
-            }
+            assert methods[0] == AuthMethod { id: AuthMethodId.new("key"), name: "API key", description: .Some("Paste a key") }
+            assert methods[1].id == AuthMethodId.new("tui") && methods[1].name == "Terminal login"
         }
         .None => assert false
     }
@@ -428,25 +415,7 @@ test "auth required lists the agent's methods and authenticate retries opening" 
     let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)?
     assert sent(mut c).contains("\"method\":\"session/new\"")
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s2","configOptions":[]}}"#)?
-        == .Some(.Ready { session: SessionId.new("s2"), modes: .None, options: [] })
-}
-
-test "malformed terminal auth methods are dropped like the schema does" {
-    let raw = r#"[{"type":"terminal","id":"bad-args","name":"Log in","args":["auth","--port",8123]},{"type":"terminal","id":"bad-env","name":"Log in","env":{"AUTH_MODE":"device","DEBUG":1}},{"type":"terminal","id":"null-config","name":"Log in","args":null,"env":null},{"id":"agent","name":"Agent login"}]"#
-    let methods = auth_methods_of(raw)?
-    assert methods.len() == 2u64
-    assert methods[0].id() == AuthMethodId.new("null-config") && methods[0].name() == "Log in"
-    assert methods[1].id() == AuthMethodId.new("agent") && methods[1].name() == "Agent login"
-    match methods[0] {
-        .Terminal { args, env, .. } => {
-            assert args.len() == 0u64 && env.len() == 0u64
-        }
-        .Agent { .. } => assert false
-    }
-    match methods[1] {
-        .Agent { description, .. } => assert description is .None
-        .Terminal { .. } => assert false
-    }
+        == .Some(.Ready { session: SessionId.new("s2") })
 }
 
 test "a form reaches the owner and is answered once" {

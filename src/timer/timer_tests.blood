@@ -206,19 +206,6 @@ test "a cron line that no date matches is refused" {
     for line in ["0 0 30 2 *", "0 0 31 4 *"] { assert (try Cron.parse(line)) is .Err }
 }
 
-/// A SimClock-backed clock that counts wall reads.
-priv layer WaitProbeClock(reads: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock {
-    fn now() -> u64 { std.tasks.fiber_now() }
-    fn wall() -> std.time.Timestamp {
-        let _ = reads.with(|r: std.sync.Atomic<u64>| -> u64 {
-            std.sync.Atomic.fetch_add<u64>(r, 1u64, std.sync.Ordering.Relaxed)
-        })
-        std.time.Timestamp { ns: std.num.min<u64>(std.tasks.fiber_now(), std.i64.MAX.to_u64()).to_i64() }
-    }
-    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
-    fn sleep(d: std.time.Duration) { if d.ns > 0 { std.tasks.fiber_sleep(d.ns.to_u64()) } }
-}
-
 @overflow(wrap)
 priv fn next_seed(x: u64) -> u64 {
     x * 6364136223846793005u64 + 1442695040888963407u64
@@ -275,4 +262,10 @@ test "a seeded cron next is strictly after the instant with no firing minute bet
             }
         }
     }
+}
+
+test "a length of time reads back as it is written" {
+    for text in ["90s", "1h30m", "3d", "1d2h3m4s"] { assert "${Span.parse("${Span.parse(text)?}")?}" == "${Span.parse(text)?}" }
+    assert "${Span.parse("90s")?}" == "1m30s" && Span.parse("1h30m")? == Span.minutes(90) && Span.minutes(1).ns() == 60_000_000_000
+    for text in ["", "5", "m", "-5m", "1 h", "0s", "99999999999999999999d"] { assert (try Span.parse(text)) is .Err }
 }

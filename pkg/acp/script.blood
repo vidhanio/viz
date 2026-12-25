@@ -3,6 +3,9 @@
 ///
 /// The last line of a prompt, without a leading `@name`, picks what happens:
 ///   preview        emits a sample plan, tool call, Markdown and context report
+///   compact        compacts its context and says so
+///   shrink         compacts its context, and only reports a smaller one
+///   /compact       only compacts, and counts no tokens for it, as Claude does
 ///   ask            asks which colour, in a form, and repeats the answer
 ///   survey         asks for one, several, typed and yes-or-no answers in one form
 ///   choose         asks for permission, and repeats the choice
@@ -193,6 +196,21 @@ priv fn Script.act(mut s: Script, text: str) -> Effect {
             s.update(r#"{"sessionUpdate":"usage_update","used":12800,"size":64000,"cost":{"amount":0.08,"currency":"USD"}}"#)
             s.end("end_turn")
         }
+        "compact" | "shrink" | "/compact" => {
+            s.update(r#"{"sessionUpdate":"usage_update","used":180000,"size":200000}"#)
+            if order != "shrink" {
+                s.update(r#"{"sessionUpdate":"compaction_update","compactionId":"c1","status":"in_progress"}"#)
+                s.update(r#"{"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed"}"#)
+            }
+            s.update(r#"{"sessionUpdate":"usage_update","used":12000,"size":200000}"#)
+            if order == "/compact" {
+                s.end("end_turn", r#","usage":{"totalTokens":0,"inputTokens":0,"outputTokens":0,"cachedReadTokens":0}"#)
+            } else {
+                s.say("Where were we?")
+                s.update(r#"{"sessionUpdate":"usage_update","used":14000,"size":200000}"#)
+                s.end("end_turn", r#","usage":{"totalTokens":195000,"inputTokens":5000,"outputTokens":5000,"cachedReadTokens":180500}"#)
+            }
+        }
         "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
         "survey" => s.request("elicitation/create", r#""mode":"form","message":"How should I set up the store?","requestedSchema":{"type":"object","properties":{"store":{"type":"string","title":"Which database?","oneOf":[{"const":"sqlite","title":"SQLite","description":"One file, no server to run"},{"const":"postgres","title":"Postgres","description":"Shared between machines"}]},"extras":{"type":"array","title":"What else should it have?","items":{"type":"string","enum":["search","backups","metrics"],"enumNames":["Full-text search","Nightly backups","Metrics"]}},"name":{"type":"string","title":"What should it be called?"},"seed":{"type":"boolean","title":"Fill it with sample data?"}},"required":["store","name"]}"#)
         "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
@@ -298,9 +316,10 @@ priv fn Script.say(mut s: Script, text: str) {
     s.update("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
 }
 
-priv fn Script.end(mut s: Script, reason: str) {
+/// `more` is what else the answer says.
+priv fn Script.end(mut s: Script, reason: str, more: str = "") {
     let id = std.mem.take(mut s.turn) ?? { return }
-    s.reply(id, "{\"stopReason\":\"$reason\"}")
+    s.reply(id, "{\"stopReason\":\"$reason\"$more}")
 }
 
 priv fn Script.reply(mut s: Script, id: jsonrpc.Id, result: str) {

@@ -14,11 +14,11 @@ pub fn run(typed: Cli, here: Here)
             let reply = wait(thread)?
             for line in if brief { brief_lines(reply)? } else { lines(reply)? } { print(line)? }
         }
-        .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.Open { thread })?)? { print(line)? }
+        .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show })?)? { print(line)? }
         .Watch => watch()?
         _ => {
             let .Some(request) = typed.request(here)? else { return }
-            if request is .Discord { .. } { print(call(request)?)? }
+            if request is .To { ask: .Discord { .. }, .. } { print(call(request)?)? }
             else { for line in lines(viz.client.Daemon.ask(request)?)? { print(line)? } }
         }
     }
@@ -38,19 +38,15 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             for hit in hits { out.push("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}") }
             out
         }
-        .Timers { timers } => {
-            let out: Vec<str> = []
-            for t in timers { out.push("${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}") }
-            out
-        }
+        .Timers { timers } => ["${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}" for t in timers]
         .Unsent { prompt } => [prompt.clone()]
-        .Opened { turns, questions, followup, .. } => {
-            let out = [turn_text(past) for past in turns]
+        .Shown { turns, questions, followup, .. } => {
+            let out = [turn_text(turns, i) for i in 0..turns.len()]
             for question in questions { out.push(question_text(question)) }
             if followup is .Some(prompt) { out.push("*waiting:* $prompt") }
             out
         }
-        .Changes { change } => patch_lines(change)
+        .Diff { change } => patch_lines(change)
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Refused { why } => fail Refused { why: why.clone() }
         .Harnesses { .. } | .Found { .. } | .Done | .Calling { .. } => []
@@ -81,18 +77,18 @@ priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
     let seen: std.Result<viz.protocol.Reply, viz.client.Error> = .Err(.Down)
     viz.client.Daemon.listen() { news =>
         if !concerns(news, thread) { return true }
-        seen = try viz.client.Daemon.ask(.Open { thread })
+        seen = try viz.client.Daemon.ask(.To { thread, ask: .Show })
         match seen {
-            .Ok(.Opened { turns, questions, .. }) =>
+            .Ok(.Shown { turns, questions, .. }) =>
                 questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.ending is .None
             _ => false
         }
     }?
     let reply = seen?
-    if reply is .Opened { thread: t, turns, questions, followup } {
+    if reply is .Shown { thread: t, turns, questions, followup } {
         let last = turns.clone()
         if last.len() > 1 { last = [last[last.len() - 1].clone()] }
-        reply = .Opened { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone() }
+        reply = .Shown { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone() }
     }
     reply
 }
@@ -101,7 +97,7 @@ priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
 fn brief_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
     match reply {
         .Refused { why } => fail Refused { why: why.clone() }
-        .Opened { turns, questions, .. } => {
+        .Shown { turns, questions, .. } => {
             let out: Vec<str> = if turns.is_empty() { ["nothing yet"] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
             for question in questions { out.push(question_text(question)) }
             out
@@ -135,7 +131,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
 priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     match news {
         .Behind | .Changed(.Machine { silent: false, .. }) => true
-        .Changed(.Turn { thread, .. }) | .Changed(.Questions { thread, .. }) | .Changed(.Deleted { thread }) | .Changed(.Rewound { thread }) => thread == id
+        .Changed(.Deleted { thread }) | .Changed(.In { thread, event: .Turn { .. } | .Questions { .. } | .Rewound }) => thread == id
         _ => false
     }
 }
@@ -180,15 +176,19 @@ priv fn watch() needs { viz.client.Daemon, std.sys.Stdio } fails { viz.client.Er
     }?
 }
 
-fn turn_text(past: viz.protocol.PastTurn) -> str {
+/// `turns[n]`, for people.
+fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
+    let past = turns[n]
     let parts: Vec<str> = ["> ${past.turn.prompt.replace("\n", "\n> ")}", "*turn ${past.turn.id}*"]
     if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
-    for entry in past.entries {
+    for place in 0..past.entries.len() {
+        let entry = past.entries[place]
         parts.push(match entry {
-            .Usage { .. } => continue
+            .Usage { .. } | .Took { .. } => continue
+            .Compacted { .. } => "- ${viz.session.compaction_text(turns, n, place)}"
             .Text { text } => text.clone()
             .Thought { text } => {
-                let shown = ["*${std.text.trim(line)}*" for line in std.text.split(text, "\n") if !std.text.trim(line).is_empty()]
+                let shown = ["*${std.text.trim(line)}*" for line in std.text.lines(text) if !std.text.trim(line).is_empty()]
                 if shown.is_empty() { continue }
                 std.text.join(shown, "\n")
             }

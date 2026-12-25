@@ -13,14 +13,9 @@ pub struct Color { priv rgb: u32 }
 pub struct BadColor {}
 
 pub fn Color.parse(text: str) -> Color fails { BadColor } {
-    let digits = text.strip_prefix("#") ?? text
-    if digits.len() != 6 { fail BadColor {} }
-    let rgb = 0u32
-    for i in 0..digits.len() {
-        let .Some(nibble) = std.enc.hex_nibble(digits.byte(i)) else { fail BadColor {} }
-        rgb = rgb * 16 + nibble.to_u32()
-    }
-    Color { rgb }
+    let bytes = std.enc.hex_decode_vec(text.strip_prefix("#") ?? text) catch { std.Malformed { .. } => fail BadColor {} }
+    if bytes.len() != 3 { fail BadColor {} }
+    Color { rgb: bytes[0].to_u32() << 16 | bytes[1].to_u32() << 8 | bytes[2].to_u32() }
 }
 
 pub fn Color.rgb(c: Color) -> u32 { c.rgb }
@@ -32,11 +27,7 @@ pub fn Color.lightness(c: Color) -> u32 ensures { r => r <= 255 } {
 
 impl std.Show for Color {
     fn show(x: Self, mut s: str) {
-        s.push("#")
-        for shift in [20u32, 16, 12, 8, 4, 0] {
-            let digit = ((x.rgb >> shift) & 0xf).to_u64()
-            s.push("0123456789abcdef"[digit..digit + 1])
-        }
+        s.push("#${std.enc.hex_str([((x.rgb >> shift) & 0xff).to_u8() for shift in [16u32, 8, 0]])}")
     }
 }
 

@@ -30,32 +30,16 @@ priv fn pump(mut c: Client, mut s: Script) -> Vec<Event> fails { Error } {
     events
 }
 
-priv fn open_with(move origin: Origin) -> (Client, Script, Vec<ConfigOption>) fails { Error } {
+priv fn open_with(move origin: Origin) -> (Client, Script) fails { Error } {
     let c = Client.new("/work", move origin)?
     let s = Script.new()
-    let events = pump(mut c, mut s)?
-    let options = ready_options(events)?
-    (c, s, options)
+    assert pump(mut c, mut s)?.any({ e => e is .Ready { .. } })
+    (c, s)
 }
 
-priv fn ready_options(move events: Vec<Event>) -> Vec<ConfigOption> fails { Error } {
-    for event in move events {
-        match event {
-            .Ready { options, .. } => return options,
-            _ => ()
-        }
-    }
-    fail Error.Protocol { message: "expected a ready session" }
-}
-
-priv fn config_of(move events: Vec<Event>) -> Vec<ConfigOption> fails { Error } {
-    for event in move events {
-        match event {
-            .Config(options) => return options,
-            _ => ()
-        }
-    }
-    fail Error.Protocol { message: "expected config options" }
+/// What each option is set to: model, effort and mode.
+priv fn currents(c: Client) -> Vec<str> {
+    [if o.kind is .Select { current, .. } { current.clone() } else { "a switch" } for o in c.options()]
 }
 
 priv fn texts_of(move events: Vec<Event>) -> Vec<str> {
@@ -70,7 +54,8 @@ priv fn texts_of(move events: Vec<Event>) -> Vec<str> {
 }
 
 test "the scripted agent opens with model, effort and mode options" {
-    let (_c, _s, options) = open_with(.New)?
+    let (c, _) = open_with(.New)?
+    let options = c.options()
     assert options.len() == 3
     assert options[0].id == ConfigId.new("model")
     assert options[0].name == "Model"
@@ -106,39 +91,25 @@ test "the scripted agent opens with model, effort and mode options" {
 }
 
 test "a scripted session stores a changed option and reports it" {
-    let (c, s, _) = open_with(.New)?
+    let (c, s) = open_with(.New)?
     c.set_config_option(ConfigId.new("effort"), .Value("high"))?
-    let options = config_of(pump(mut c, mut s)?)?
-    assert options.len() == 3
-    match options[1].kind.clone() {
-        .Select { current, .. } => assert current == "high"
-        .Boolean { .. } => assert false
-    }
+    assert pump(mut c, mut s)? == [.Settings] && currents(c) == ["small", "high", "build"]
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=small effort=high mode=build"]
 }
 
 test "setting the model resets effort to low" {
-    let (c, s, _) = open_with(.New)?
+    let (c, s) = open_with(.New)?
     c.set_config_option(ConfigId.new("effort"), .Value("high"))?
-    let _ = config_of(pump(mut c, mut s)?)?
+    let _ = pump(mut c, mut s)?
     c.set_config_option(ConfigId.new("model"), .Value("large"))?
-    let options = config_of(pump(mut c, mut s)?)?
-    assert options.len() == 3
-    match options[0].kind.clone() {
-        .Select { current, .. } => assert current == "large"
-        .Boolean { .. } => assert false
-    }
-    match options[1].kind.clone() {
-        .Select { current, .. } => assert current == "low"
-        .Boolean { .. } => assert false
-    }
+    assert pump(mut c, mut s)? == [.Settings] && currents(c) == ["large", "low", "build"]
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=large effort=low mode=build"]
 }
 
 test "a refused config change leaves the client usable" {
-    let (c, s, _) = open_with(.New)?
+    let (c, s) = open_with(.New)?
     let refused_option = try {
         c.set_config_option(ConfigId.new("bogus"), .Value("x"))?
         let _ = pump(mut c, mut s)?
@@ -160,49 +131,20 @@ test "a refused config change leaves the client usable" {
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=build"]
     c.set_config_option(ConfigId.new("mode"), .Value("plan"))?
-    let options = config_of(pump(mut c, mut s)?)?
-    match options[2].kind.clone() {
-        .Select { current, .. } => assert current == "plan"
-        .Boolean { .. } => assert false
-    }
+    assert pump(mut c, mut s)? == [.Settings] && currents(c) == ["small", "low", "plan"]
 }
 
 test "replan switches mode and announces the configuration update" {
-    let (c, s, _) = open_with(.New)?
+    let (c, s) = open_with(.New)?
     c.prompt("replan")?
-    let events = pump(mut c, mut s)?
-    let saw_config = false
-    let saw_end = false
-    for event in move events {
-        match event {
-            .Config(options) => {
-                saw_config = true
-                assert options.len() == 3
-                match options[2].kind.clone() {
-                    .Select { current, .. } => assert current == "plan"
-                    .Boolean { .. } => assert false
-                }
-            }
-            .Ended { reason } => {
-                saw_end = true
-                assert reason == .EndTurn
-            }
-            _ => ()
-        }
-    }
-    assert saw_config && saw_end
+    assert pump(mut c, mut s)? == [.Settings, .Ended { reason: .EndTurn }] && currents(c) == ["small", "low", "plan"]
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=plan"]
 }
 
 test "loading the scripted session returns its options" {
-    let (c, s, options) = open_with(.Resume(SessionId.new("old")))?
-    assert options.len() == 3
-    assert options[0].id == ConfigId.new("model")
-    match options[0].kind.clone() {
-        .Select { current, .. } => assert current == "small"
-        .Boolean { .. } => assert false
-    }
+    let (c, s) = open_with(.Resume(SessionId.new("old")))?
+    assert currents(c) == ["small", "low", "build"]
     c.prompt("options")?
     assert texts_of(pump(mut c, mut s)?) == ["model=small effort=low mode=build"]
 }

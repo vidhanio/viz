@@ -66,11 +66,8 @@ priv fn plan(bot: viz.config.Bot, thread: viz.types.ThreadId, zone: time.TimeZon
 priv fn drop_old_schedules(config: viz.config.Config, threads: [viz.types.ThreadId]) needs { sql.Db } fails { sql.Error } {
     for timer in viz.store.timers()? {
         let .Some(repeat) = timer.repeat else { continue }
-        let kept = false
-        for i in 0..threads.len() {
-            if threads[i] != timer.thread { continue }
-            for entry in config.bots[i].schedule { if entry.name == repeat.name && entry.cron == repeat.cron { kept = true } }
-        }
+        let kept = threads.find_index({ thread => thread == timer.thread }) is .Some(i)
+            && config.bots[i].schedule.any({ entry => entry.name == repeat.name && entry.cron == repeat.cron })
         if !kept { let _ = viz.store.delete_timer(timer.id)? }
     }
 }
@@ -84,13 +81,7 @@ priv fn connect_bot(
         std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
     }
 {
-    for connector in bot.connectors {
-        match connector {
-            .Discord(discord) => {
-                let _ = viz.connector.discord.run(bot.name, discord, crew, mail, notes)
-            }
-        }
-    }
+    if bot.discord is .Some(config) { let _ = viz.connector.discord.run(bot.name, config, crew, mail, notes) }
 }
 
 /// This computer's time zone, or UTC if it can't be read.

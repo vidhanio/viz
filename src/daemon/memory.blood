@@ -11,7 +11,7 @@ priv const HORIZON_MS: i64 = 3_600_000
 
 /// A turn being played, and the scripted agent it is with.
 priv struct Playing {
-    start: viz.workspace.Start
+    turn: viz.types.TurnId
     trail: viz.git.Trail
     with: Kept<viz.run.Scripted>
     /// What the agent's command waits for.
@@ -182,16 +182,9 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
 priv fn members_of(config: viz.config.Config) -> Vec<Member> needs { discord.Town, std.Log } {
     let out: Vec<Member> = []
     for bot in config.bots {
-        for connector in bot.connectors {
-            match connector {
-                .Discord(on) => {
-                    let .Some(id) = discord.Town.log_in(on.token) else { std.Log.error("Discord doesn't know the bot ${bot.name}"); continue }
-                    out.push(Member {
-                        bot: bot.name.clone(), id, ear: viz.connector.discord.Ear.new(bot.name, on), hand: viz.connector.discord.Hand.new(on),
-                    })
-                }
-            }
-        }
+        let .Some(on) = bot.discord else { continue }
+        let .Some(id) = discord.Town.log_in(on.token) else { std.Log.error("Discord doesn't know the bot ${bot.name}"); continue }
+        out.push(Member { bot: bot.name.clone(), id, ear: viz.connector.discord.Ear.new(bot.name, on), hand: viz.connector.discord.Hand.new(on) })
     }
     out
 }
@@ -209,7 +202,7 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
             .Err(viz.workspace.NotOpened { why }) => { w.workspace.ended(start.turn, .Failed { error: why }, now())?; continue }
         }
         with.session.run(start.spec)
-        w.playing.push(Playing { start: start.clone(), trail: viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn), with })
+        w.playing.push(Playing { turn: start.turn, trail: viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn), with })
     }
     if !w.playing.is_empty() {
         let first = w.rng.below(w.playing.len())
@@ -217,9 +210,9 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
         let over: Vec<viz.types.TurnId> = []
         for i in 0..all.len() {
             let at = (first + i) % all.len()
-            if w.play(mut all[at])? { over.push(all[at].start.turn) }
+            if w.play(mut all[at])? { over.push(all[at].turn) }
         }
-        for p in move all { if over.contains(p.start.turn) { w.keep(p.with) } else { w.playing.push(move p) } }
+        for p in move all { if over.contains(p.turn) { w.keep(p.with) } else { w.playing.push(move p) } }
     }
     let chatting = w.chat()?
     let elsewhere = w.hear_neighbours()?
@@ -237,11 +230,11 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
 priv fn World.play(mut w: World, mut p: Playing) -> bool
     needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
 {
-    let id = p.start.turn
+    let id = p.turn
     let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, now()), { mut s => p.with.link.exchange(mut s) },
         { step, change => w.workspace.follow(id, step, change, now())? })
     if p.with.link.take_command() is .Some(command) {
-        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.start.spec.place.cwd, command)) }
+        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command)) }
     }
     let .Some(how) = end else { return false }
     wrap_up(mut w.workspace, id, how, p.trail.changed())?
@@ -252,7 +245,7 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
 priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
     needs { Links, sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
 {
-    let here = viz.command.Here { dir: p.start.spec.place.cwd.clone(), thread: .Some(p.start.thread) }
+    let here = viz.command.Here { dir: p.with.place.cwd.clone(), thread: p.with.place.thread }
     let printed = try {
         let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
         let .Some(request) = typed.request(here)? else { p.with.link.ran("viz: not in this shell"); return }
@@ -272,7 +265,7 @@ priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
 /// Lets each bot do or hear one thing on Discord, or dawdle. False once nothing is left to do or hear.
 priv fn World.chat(mut w: World) -> bool needs { discord.Town, sql.Db, std.sys.Clock } fails { sql.Error } {
     for post in w.workspace.take_posts() {
-        for i in 0..w.members.len() { if w.members[i].bot == post.bot { w.members[i].mail.push(post.message.clone()) } }
+        if w.members.find_index({ member => member.bot == post.bot }) is .Some(i) { w.members[i].mail.push(post.message.clone()) }
     }
     let busy = false
     for i in 0..w.members.len() {

@@ -5,9 +5,8 @@ Use the terminal UI and CLI against the same daemon. [PLAN.md](PLAN.md) covers t
 
 ## Try it
 
-On Linux, `nix build` produces `result/bin/viz`. The flake offers the
-[blood-nix](https://github.com/polyvariant/blood-nix) Cachix cache for the compiler. Accept the flake's
-cache settings when prompted to use it. In the dev shell you can also run
+On Linux, `nix build` produces `result/bin/viz`, with the compiler from
+[blood-nix](https://github.com/grisetio/blood-nix). In the dev shell you can also run
 `blood build viz.main -o ./viz`. This example assumes `dsh` is installed and configured for ACP.
 
 ```sh
@@ -73,7 +72,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 
 What you send while an agent works waits until no tool is running, so nothing is cut off halfway. More messages join the one that
 waits. ACP can't add to a running turn, so viz then stops it and carries on in the same session with your message. Stopping the
-agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash. The session pane shows context and cost when the agent reports them.
+agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash. The session pane shows context, cost and how much came from the prompt cache when the agent reports them. When its context is compacted, the conversation says so: `Context compacted  180k → 12k`.
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically,
 and below 64 columns text goes right up to the edges. Ctrl+X lists every key.
 
@@ -108,7 +107,8 @@ repository's files, or to files Git ignores, isn't undone.
 
 ## Models and harnesses
 
-The line under the prompt shows what the next turn runs with. A choice is kept for the thread, takes effect with its next
+The line under the prompt shows how the agent is doing, what the next turn runs with, and how much of its context is used:
+`● Claude Code · Opus 5.6 · High · Build` and `42% / 200k`. A choice is kept for the thread, takes effect with its next
 turn, and is where new threads start. viz learns what a harness offers when it first runs.
 
 ```sh
@@ -121,6 +121,20 @@ viz set "$id" --harness codex                      # carries on there
 A thread can move between harnesses. Each keeps its own session, and the next prompt tells it what was said without it:
 the first request, then the latest turns that fit in 48 KB. Tool calls aren't included; the agent can run `viz show`.
 A bot's `harness` is only where it starts.
+
+An agent that nobody is using stays running for 15 minutes, so that the next prompt starts at once. After that its session is
+picked up again from where it was. `idle_timeout` changes that, for every harness or for one:
+
+```toml
+idle_timeout = "10m"
+
+[harnesses.claude]
+name = "Claude Code"
+command = ["claude-agent-acp"]
+idle_timeout = "1h"
+```
+
+At most eight wait like that. When there are more, the one unused for longest goes first.
 
 ## Other machines
 
@@ -222,7 +236,10 @@ Import `inputs.viz.homeModules.default` in your home configuration.
 ```nix
 programs.viz = {
   enable = true;
-  settings.harnesses.dsh.command = [ "dsh" "--profile" "acp" ];
+  settings.harnesses.dsh = {
+    name = "DeepSeek Harness"; # what viz shows; without it, `dsh`
+    command = [ "dsh" "--profile" "acp" ];
+  };
 };
 ```
 
@@ -236,12 +253,10 @@ Use top-level `settings.harnesses` with an argument list for each command. Start
 ## Preview and test
 
 `tools/tui` opens a private workspace with a scripted agent and sample conversations.
-The first launch builds viz and the agent. Later launches reuse unchanged binaries and start with fresh data.
+It builds viz and the agent if they changed, and starts with fresh data.
 `tools/tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
 or set `ANSI=1` for colour. `tools/tui --check` exercises the real terminal in a private tmux session.
 
 
-Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers, more seeds, crash tests and
-cancellation stress. `tools/e2e-discord` starts a local Discord, a real daemon and two scripted agents.
+Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers and more seeds.
 It needs no credentials. `tools/gate --deep` also asks the real Discord if you give it two test bots; see `AGENTS.md`. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
-`tools/deepseek /absolute/path/to/viz` uses two paid DeepSeek turns to check session resume across a daemon restart.

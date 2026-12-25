@@ -1,5 +1,6 @@
 namespace viz.connector.discord
 
+@derive(Show)
 pub struct Config {
     pub token: std.Redacted<str>
     /// The ids of the people the bot listens to.

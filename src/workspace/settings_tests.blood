@@ -12,7 +12,7 @@ fn model(current: str) -> Vec<viz.settings.Setting> {
 priv fn create(mut w: Workspace, parent: Option<viz.types.ThreadId>, picks: Vec<viz.settings.Pick>) -> viz.protocol.Reply
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    w.handle(.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent, picks: picks.clone() }, at(5))?
+    w.handle(.Create { wish: viz.protocol.Wish { from: "/r", title: "t", parent, picks: picks.clone() } }, at(5))?
 }
 
 priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.Error } {
@@ -23,7 +23,7 @@ priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.
 priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session: str, answer: str) -> viz.run.Spec
     needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
 {
-    let _ = w.handle(.Send { thread, prompt: prompt.clone(), hurry: false }, at(2))?
+    let _ = w.handle(.To { thread, ask: .Send { prompt: prompt.clone() } }, at(2))?
     let starts = w.take_starts()
     let start = starts.remove(0) ?? { fail std.NotFound {} }
     w.follow(start.turn, .Opened(acp.SessionId.new(session)), .None)?
@@ -34,17 +34,17 @@ priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session:
 }
 
 test "a thread takes its conversation to another harness, and back to the session it left" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let claude = viz.types.HarnessName.new("claude")
         let codex = viz.types.HarnessName.new("codex")
         assert work(mut w, thread, "first", "c1", "one")?.prompt == "first"
-        assert w.handle(.Set { thread, harness: .Some(codex), picks: [] }, at(4))? is .Done
+        assert w.handle(.To { thread, ask: .Set { harness: .Some(codex) } }, at(4))? is .Done
         let moved = work(mut w, thread, "second", "x1", "two")?
         assert moved.place.origin is .New && moved.place.config.command == ["codex-acp"]
         assert moved.prompt.contains("User: first\nAgent: one") && moved.prompt.ends_with("second")
         assert work(mut w, thread, "third", "x1", "three")?.prompt == "third"
-        let _ = w.handle(.Set { thread, harness: .Some(claude), picks: [] }, at(4))?
+        let _ = w.handle(.To { thread, ask: .Set { harness: .Some(claude) } }, at(4))?
         let back = work(mut w, thread, "fourth", "c1", "four")?
         assert back.place.origin == .Resume(acp.SessionId.new("c1"))
         assert !back.prompt.contains("first") && back.prompt.contains("Agent: two") && back.prompt.contains("Agent: three")
@@ -53,11 +53,11 @@ test "a thread takes its conversation to another harness, and back to the sessio
 }
 
 test "a pick is checked, kept for the next turn, and inherited only by children" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
-        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "huge")] }, at(4))? is .Refused { .. }
-        assert w.handle(.Set { thread, harness: .None, picks: [pick("model", "larg")] }, at(4))? is .Done
+        assert w.handle(.To { thread, ask: .Set { harness: .None, picks: [pick("model", "huge")] } }, at(4))? is .Refused { .. }
+        assert w.handle(.To { thread, ask: .Set { harness: .None, picks: [pick("model", "larg")] } }, at(4))? is .Done
         assert chosen(thread)? == ["large"]
         assert work(mut w, thread, "second", "c1", "two")?.picks == [pick("model", "large")]
         // A child inherits its parent's seat, and its own pick stays its own.
@@ -70,21 +70,21 @@ test "a pick is checked, kept for the next turn, and inherited only by children"
 }
 
 test "looking at what another harness offers changes nothing in the thread" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let codex = viz.types.HarnessName.new("codex")
         let before = viz.store.thread(thread)?
-        let seen = w.handle(.Settings { thread: .Some(thread), harness: .Some(codex.clone()) }, at(4))?
+        let seen = w.handle(.To { thread: thread, ask: .Settings { harness: .Some(codex.clone()) } }, at(4))?
         assert seen is .Settings { harness, settings } && harness == codex && settings.len() == 1
         assert (viz.store.thread(thread)? ?? fail std.NotFound {}).harness == (before ?? fail std.NotFound {}).harness
     }
 }
 
 test "a session opened by looking knows nothing of the conversation, unless it is the one that had it" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
-        let look = viz.protocol.Request.Settings { thread: .Some(thread), harness: .None }
+        let look = viz.protocol.Request.To { thread: thread, ask: .Settings {} }
         let _ = w.handle(look, at(4))?
         assert work(mut w, thread, "second", "c1", "two")?.prompt == "second"
 
@@ -96,7 +96,7 @@ test "a session opened by looking knows nothing of the conversation, unless it i
 }
 
 test "an agent is told its own thread's number from the start, and what is new to a session is known" {
-    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let first = work(mut w, thread, "first", "c1", "one")?
         assert first.first && first.place.brief is .Some(brief) && brief.contains("as thread $thread.")
@@ -104,7 +104,7 @@ test "an agent is told its own thread's number from the start, and what is new t
         assert !second.first && second.place.brief == first.place.brief
 
         // A harness that is asked before there is a thread hears the number that the thread then gets.
-        let wish = viz.protocol.Request.Create { dir: "/r", branch: .None, harness: .None, title: "t", parent: .None, picks: [pick("model", "large")] }
+        let wish = viz.protocol.Request.Create { wish: viz.protocol.Wish { from: "/r", title: "t", picks: [pick("model", "large")] } }
         let .Visit(visit) = w.begin(wish, viz.types.StartKey.new("unused"), at(4))? else { assert false; return }
         let made = w.opened(visit, .Ok(offering(visit)), at(4))?
         let .Created { thread: tuned } = made else { assert false; return }

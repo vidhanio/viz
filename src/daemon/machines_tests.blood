@@ -68,11 +68,11 @@ test "a thread on another machine is used like any other, and does its work ther
                     // It worked in that repository, so nobody has to say where it is again.
                     let other = sh("new --on laptop other")?
                     let known = viz.types.ThreadId.new(std.num.parse_i64(other)?)
-                    assert viz.client.Daemon.ask(.Rename { thread: known, title: "a better name" })? == .Done
+                    assert viz.client.Daemon.ask(.To { thread: known, ask: .Rename { title: "a better name" } })? == .Done
                     settle()
                     assert [thread.title.clone() for thread in listed_there()?] == ["a better name", "slow"]
                     assert sh("threads")?.contains("a better name")
-                    assert viz.client.Daemon.ask(.Delete { thread: known })? == .Done
+                    assert viz.client.Daemon.ask(.To { thread: known, ask: .Delete })? == .Done
                     assert listed_there()?.len() == 1 && !sh("threads")?.contains("a better name")
                     assert sh("new --on laptop --harness spare odd")? == "viz: no harness is called spare"
                 }
@@ -127,8 +127,8 @@ test "what runs on another machine is listed here too, with its children and bot
         // It lists threads of a third machine, which are for it to tell us about and not ours to list.
         let there = furnish(DESKTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { dir: "/repo", branch: .None, harness: .None, title: "theirs", parent: .None })? else { assert false; return }
-            let _ = Links.ask(laptop(), .Send { thread: theirs, prompt: "run viz new helper", hurry: false })?
+            let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { wish: viz.protocol.Wish { from: "/repo", title: "theirs" } })? else { assert false; return }
+            let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz new helper" } })?
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
@@ -146,7 +146,7 @@ test "what runs on another machine is listed here too, with its children and bot
                     assert listed.contains("$id\tcompleted\tmock@laptop\ttheirs\t-\t")
                     let _ = sh("send $id hello")?
                     assert sh("wait $id")?.contains("echo: hello")
-                    assert viz.client.Daemon.ask(.Archive { thread: known.id, archived: true })? == .Done
+                    assert viz.client.Daemon.ask(.To { thread: known.id, ask: .Archive { archived: true } })? == .Done
                     settle()
                     assert !sh("threads")?.contains("theirs") && listed_there()?.len() == 2
                     // It is archived, but not forgotten.
@@ -217,9 +217,11 @@ priv fn look(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Erro
 }
 
 test "work on another machine starts, stops and arrives once, whichever call to it fails" (seed: u64) {
+    // Eight seeds share one order of events and split its failures: each has one kind of call, and every fourth chance of it to
+    // fail. Between them they strike each once.
+    let order = seed / 8
     let call = if seed % 2 == 0 { "Links.ask" } else { "Links.listen" }
-    // The seed stays, so that each failure strikes the same story one call later.
-    let n: u64 = 0
+    let n = seed / 2 % 4
     loop {
         let env = std.sys.EnvMap.from([])?
         let struck = provide {
@@ -227,16 +229,16 @@ test "work on another machine starts, stops and arrives once, whichever call to 
             viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
         } {
             let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, seed) } {
+            provide { Links.InMemory(laptop(), there, order) } {
                 provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
                     let here = furnish(HERE)?
-                    provide { InMemory(here, seed + 1) } { works_away()? }
+                    provide { InMemory(here, order + 1) } { works_away()? }
                 }
             }
             viz.fault.Fate.struck()
         }
         if !struck { break }
-        n += 1
+        n += 4
     }
     assert n > 12
 }

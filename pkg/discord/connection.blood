@@ -99,20 +99,11 @@ priv fn dial_config(url: str) -> http.WsDialConfig {
 
 /// Uses the gateway's resume URL, adding the gateway query when the resume URL has none.
 priv fn resume_endpoint(resume_url: Option<str>, base: str) -> str {
-    let stored: Option<str> = resume_url.clone()
-    let .Some(resume) = stored else { return base.clone() }
-    let has_query: Option<u64> = std.text.find_sub_in(resume, 0u64, resume.len, "?")
-    if has_query is .Some { return resume }
-    let base_q: Option<u64> = std.text.find_sub_in(base, 0u64, base.len, "?")
-    let .Some(at) = base_q else { return resume }
-    let query: str = base[at + 1u64..base.len].clone()
-    let resolved: std.Result<std.url.Url, std.Malformed> = try {
-        std.Result<std.url.Url, std.Malformed>.Ok(std.url.resolve(resume, "?${query}")?)
-    } catch { err => std.Result<std.url.Url, std.Malformed>.Err(err) }
-    match resolved {
-        .Ok(u) => u.href(),
-        .Err(_) => resume,
-    }
+    let .Some(resume) = resume_url else { return base.clone() }
+    if resume.contains("?") { return resume.clone() }
+    let at = std.text.find(base, "?") ?? { return resume.clone() }
+    let resolved = std.url.resolve(resume, base[at..]) catch { std.Malformed { .. } => return resume.clone() }
+    resolved.href()
 }
 
 priv fn pump(

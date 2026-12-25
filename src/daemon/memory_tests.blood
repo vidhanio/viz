@@ -42,8 +42,8 @@ fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
 
 /// How each of a thread's turns went.
 priv fn statuses(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
-    match viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?) })? {
-        .Opened { turns, .. } => std.text.join(["${past.turn.status()}" for past in turns], " ")
+    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? {
+        .Shown { turns, .. } => std.text.join(["${past.turn.status()}" for past in turns], " ")
         _ => "not a thread"
     }
 }
@@ -315,7 +315,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
             let _ = sh("stop $id")?
             settle()
             let recorded: Vec<str> = []
-            if viz.client.Daemon.ask(.Open { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?) })? is .Opened { turns, .. } {
+            if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? is .Shown { turns, .. } {
                 for entry in turns[0].entries { if entry is .Changed { change } { for file in change.files { recorded.push(file.path.clone()) } } }
             }
             assert recorded == ["late"]

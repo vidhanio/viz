@@ -125,6 +125,9 @@ CREATE UNIQUE INDEX threads_started_as ON threads(started_as);
 ALTER TABLE threads ADD COLUMN origin TEXT;
 "#
 
+/// What a list shows of a seat's settings follows from the settings and picks beside it.
+priv const DROP_SHOWN: str = "ALTER TABLE seats DROP COLUMN shown;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -140,5 +143,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 6, name: "acts", up: ACTS.clone() },
         sql.Migration { version: 7, name: "drop_usual", up: DROP_USUAL.clone() },
         sql.Migration { version: 8, name: "away", up: AWAY.clone() },
+        sql.Migration { version: 9, name: "drop_shown", up: DROP_SHOWN.clone() },
     ]
 }

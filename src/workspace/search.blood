@@ -24,7 +24,7 @@ fn Workspace.hunt(w: Workspace, query: str) -> Hunt needs { sql.Db } fails { sql
 
 /// Asks the next machine, or answers with the newest of what all of them found.
 fn Hunt.next(move h: Hunt) -> Step {
-    if (try h.left.remove(0)) is .Ok(machine) {
+    if h.left.try_remove(0) is .Some(machine) {
         return .Ask(Errand { machine: machine.clone(), request: .SearchHere { query: h.query.clone() }, purpose: .Search(h) })
     }
     h.hits.sort_by { a, b => b.started_at.ms.cmp(a.started_at.ms) }

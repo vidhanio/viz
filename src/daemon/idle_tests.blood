@@ -3,7 +3,7 @@ namespace viz.daemon
 priv fn place(thread: Option<i64>, origin: acp.Origin, cwd: str = "/r", harness: str = "mock") -> viz.run.Place {
     let whose: Option<viz.types.ThreadId> = if thread is .Some(id) { .Some(viz.types.ThreadId.new(id)) } else { .None }
     viz.run.Place {
-        thread: whose, harness: viz.types.HarnessName.new(harness), config: viz.config.Harness { command: ["mock"], env: Map.new() }, cwd: cwd.clone(), origin: origin.clone(),
+        thread: whose, harness: viz.types.HarnessName.new(harness), config: viz.config.Harness { command: ["mock"], idle_timeout: viz.timer.Span.minutes(15), env: Map.new() }, cwd: cwd.clone(), origin: origin.clone(),
     }
 }
 
@@ -41,6 +41,14 @@ test "what a thread forgot, what is old and what is too many comes off the shelf
     assert [one.link.clone() for one in shelf.put(used("new", .Some(0), 20)?)] == ["s0"]
     assert [one.link.clone() for one in shelf.put(used("more", .Some(99), 21)?)] == ["s7"]
     assert [one.link.clone() for one in shelf.of_thread(viz.types.ThreadId.new(1))] == ["s1"]
-    assert shelf.expired(20 + LONGEST_IDLE_NS - 1).len() == 5
+    assert shelf.expired(20 + viz.timer.Span.minutes(15).ns() - 1).len() == 5
     assert [one.link.clone() for one in shelf.kept] == ["new", "more"]
+}
+
+test "a session stays for as long as its harness allows" {
+    let patient = used("patient", .Some(1))?
+    patient.place.config.idle_timeout = viz.timer.Span.minutes(60)
+    let shelf = Shelf<str> { kept: [patient, used("usual", .Some(2))?] }
+    assert [one.link.clone() for one in shelf.expired(viz.timer.Span.minutes(59).ns())] == ["usual"]
+    assert [one.link.clone() for one in shelf.expired(viz.timer.Span.minutes(60).ns())] == ["patient"]
 }

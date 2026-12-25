@@ -10,8 +10,7 @@ pub struct Crew { pub bots: Vec<(viz.types.BotName, discord.UserId)> = [] }
 
 /// Remembers a bot that logged in.
 pub fn Crew.join(mut c: Crew, name: viz.types.BotName, id: discord.UserId) {
-    for bot in c.bots { if bot.1 == id { return } }
-    c.bots.push((name.clone(), id))
+    if !c.bots.any({ bot => bot.1 == id }) { c.bots.push((name.clone(), id)) }
 }
 
 fn Crew.ids(c: Crew) -> Vec<discord.UserId> { [bot.1 for bot in c.bots] }
@@ -55,8 +54,7 @@ priv fn work(
 ) needs { discord.Client, std.sys.Clock } {
     let hand = Hand.new(config)
     while !stop.load(std.sync.Ordering.Acquire) {
-        let again = hand.keep_typing() ?? std.u64.MAX
-        let wait = std.num.min(std.u64.saturating_sub(again, std.sys.Clock.now()), WAIT_SLICE_NS)
+        let wait = std.num.min(std.u64.saturating_sub(hand.keep_typing(), std.sys.Clock.now()), WAIT_SLICE_NS)
         match outgoing.recv_timeout(wait) {
             .Ok(order) => if hand.take(order, known(crew)) is .Some(note) { let _ = notes.send(note.clone()) }
             .Err(.Timeout) => {}

@@ -12,11 +12,11 @@ priv fn asked(kind: viz.protocol.QuestionKind) -> Screen {
     let thread = viz.types.ThreadId.new(3)
     let _ = s.pick(thread)
     s.editor.set_text("my draft")
-    let _ = s.receive(.Update(.Questions { thread, questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: kind.clone() }] }))
+    let _ = s.receive(.Update(.In { thread, event: .Questions { questions: [viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Setup?", kind: kind.clone() }] } }))
     s
 }
 
-priv fn answered(effect: Effect) -> Option<str> { if effect is .Ask(.Answer { answer, .. }) { answer.clone() } else { .None } }
+priv fn answered(effect: Effect) -> Option<str> { if effect is .Ask(.To { ask: .Answer { answer, .. }, .. }) { answer.clone() } else { .None } }
 
 test "screen question walks a form with the keyboard and keeps the draft" {
     let s = asked(.Form { schema: SCHEMA })
@@ -33,7 +33,7 @@ test "screen question walks a form with the keyboard and keeps the draft" {
     let sent = hit(mut s, terminal.KEY_ENTER)
     assert answered(sent) == .Some(r#"{"store":"pg","name":"a1 b"}"#)
     if sent is .Ask(request) { let _ = s.accept(request, .Done) }
-    let _ = s.receive(.Update(.Questions { thread: viz.types.ThreadId.new(3), questions: [] }))
+    let _ = s.receive(.Update(.In { thread: viz.types.ThreadId.new(3), event: .Questions { questions: [] } }))
     assert s.asking is .None && s.editor.text() == "my draft"
 }
 
@@ -43,7 +43,7 @@ test "screen question answers a bare choice with its id, by key or click" {
     let _ = hit(mut s, terminal.KEY_DOWN)
     assert answered(hit(mut s, terminal.KEY_ENTER)) == .Some("c")
     assert answered(s.receive(.Choose(0))) == .Some("t")
-    assert hit(mut s, terminal.KEY_ESCAPE) is .Ask(.Answer { answer: .None, .. })
+    assert hit(mut s, terminal.KEY_ESCAPE) is .Ask(.To { ask: .Answer { answer: .None, .. }, .. })
 }
 
 test "screen question fits every size, and one it can't show is still answered as JSON" {

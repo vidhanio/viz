@@ -1,35 +1,17 @@
 namespace viz.store
 
 /// Where a turn stands. An interrupted one was cut off by the daemon stopping.
-@derive(Copy, Eq, std.Json)
+@derive(Copy, Eq, std.Enum, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Status { Running, Completed, Cancelled, Failed, Interrupted }
 
-impl std.Show for Status {
-    fn show(x: Self, mut s: str) {
-        s.push(match x {
-            .Running => "running"
-            .Completed => "completed"
-            .Cancelled => "cancelled"
-            .Failed => "failed"
-            .Interrupted => "interrupted"
-        })
-    }
-}
-
+impl std.Show for Status { fn show(x: Self, mut s: str) { s.push(std.Name.name(x)) } }
 impl sql.ToVal for Status { fn to_val(v: Self) -> sql.Val fails { sql.Error } { "$v".to_val()? } }
 impl sql.Param for Status { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
 impl sql.FromVal for Status {
     fn from_val(v: sql.Val) -> Self fails { sql.Error } {
         let text: str = sql.FromVal.from_val(v)?
-        match text {
-            "running" => .Running
-            "completed" => .Completed
-            "cancelled" => .Cancelled
-            "failed" => .Failed
-            "interrupted" => .Interrupted
-            _ => fail sql.Error.Decode
-        }
+        std.FromName.from_name<Status>(text) ?? fail sql.Error.Decode
     }
 }
 
@@ -81,11 +63,7 @@ priv struct TurnRow {
 }
 
 priv fn source_of(raw: Option<str>) -> Option<viz.connector.Source> fails { sql.Error } {
-    let source: Option<viz.connector.Source> = .None
-    if raw is .Some(json) {
-        source = .Some(try { std.json.decode<viz.connector.Source>(json)? } catch { std.json.Bad { .. } => fail sql.Error.Decode })
-    }
-    source
+    if raw is .Some(json) { .Some(read<viz.connector.Source>(json)?) } else { .None }
 }
 
 /// Refuses a row whose columns contradict one another.
@@ -225,9 +203,7 @@ pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit
         WHERE thread = $thread AND id < $upto AND undone IS NULL ORDER BY id DESC LIMIT $limit
     """.query_as<TurnRow>()?
     page.reverse()
-    let out: Vec<Turn> = []
-    for row in page { out.push(turn_of(row)?) }
-    out
+    [turn_of(row)? for row in page]
 }
 
 /// Stores the entry at `place` in a turn, replacing what was there.
@@ -247,9 +223,5 @@ pub fn save_entry(turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entr
 
 pub fn entries(turn: viz.types.TurnId) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {
     let bodies = sql.column<str>(sql"SELECT body FROM entries WHERE turn = $turn ORDER BY place")?
-    let out: Vec<viz.transcript.Entry> = []
-    for body in bodies {
-        out.push(try { std.json.decode<viz.transcript.Entry>(body)? } catch { std.json.Bad { .. } => fail sql.Error.Decode })
-    }
-    out
+    [read<viz.transcript.Entry>(body)? for body in bodies]
 }

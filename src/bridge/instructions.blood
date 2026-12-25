@@ -1,0 +1,9 @@
+/// Some agents take instructions from their client. The others read them above the first prompt.
+namespace viz.bridge
+
+/// `words` with a `brief` that the agent wasn't given any other way. A command stays as it is, as harnesses only see one at the start.
+fn with_brief(words: str, brief: Option<str>) -> str {
+    let .Some(text) = brief else { return words.clone() }
+    if words.starts_with("/") { return words.clone() }
+    "<about_viz>\n$text\n</about_viz>\n\n$words"
+}

@@ -77,9 +77,7 @@ pub fn Seen.new() -> Seen {
 
 /// Records `id` if new, keeping the last 256 message ids.
 pub fn Seen.accept(mut s: Seen, id: discord.MessageId) -> bool {
-    for seen in s.ids {
-        if seen == id { return false }
-    }
+    if s.ids.contains(id) { return false }
     if s.ids.len() < SEEN_CAPACITY {
         s.ids.push(id)
     } else {

@@ -57,8 +57,3 @@ pub enum Note {
     /// The next timer may be due sooner than before.
     TimersChanged
 }
-
-/// One configured service. A new service is a new variant.
-pub enum Config {
-    Discord(viz.connector.discord.Config)
-}

@@ -1,10 +1,10 @@
 namespace viz.transcript
 
-priv fn fold(events: [acp.Event]) -> (Vec<u64>, Vec<Entry>) {
-    let t = Transcript.new("/work")
+priv fn fold(news: [viz.bridge.News]) -> (Vec<u64>, Vec<Entry>) {
+    let t = Transcript {}
     let touched: Vec<u64> = []
-    for event in events {
-        if t.apply(event) is .Some(i) { touched.push(i) }
+    for one in news {
+        if t.apply(one) is .Some(i) { touched.push(i) }
     }
     (touched, t.entries().to_vec())
 }
@@ -15,25 +15,15 @@ test "streamed text becomes one entry until something interrupts it" {
     assert entries == [.Text { text: "ab" }, .Thought { text: "hm" }, .Text { text: "c" }]
 }
 
-priv fn tool(id: acp.ToolCallId, title: str, move status: acp.ToolStatus) -> acp.Event {
-    .Tool(acp.ToolCall {
-        id: id.clone()
-        title: title.clone()
-        name: .None
-        kind: .Execute
-        status
-        content: []
-        locations: []
-        raw_input: .None
-        raw_output: .None
-    })
+priv fn tool(id: str, move status: acp.ToolStatus) -> viz.bridge.News {
+    .Tool { id: acp.ToolCallId.new(id), act: .Other { title: "Read a file" }, status }
 }
 
 test "a tool event replaces the entry it started" {
     let (touched, entries) = fold([
-        tool(acp.ToolCallId.new("1"), "Read a file", .Pending),
+        tool("1", .Pending),
         .Text("meanwhile"),
-        tool(acp.ToolCallId.new("1"), "Read a file", .Completed),
+        tool("1", .Completed),
     ])
     assert touched == [0, 1, 0]
     assert entries[0] == .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read a file" }, status: .Completed }
@@ -46,8 +36,17 @@ test "a turn keeps only the latest plan" {
     assert entries[0] == .Plan { steps: [] }
 }
 
-test "questions and endings leave no entry" {
-    let (touched, _) = fold([.Ready { session: acp.SessionId.new("s"), modes: .None, options: [] }, .Ended { reason: .EndTurn }])
+priv fn used(n: u64) -> viz.bridge.News { .Context(acp.Usage { used: n, size: 100, cost: .None }) }
+
+test "a turn keeps its latest usage, and the first one after every compaction" {
+    let id = acp.CompactionId.new("c")
+    let (_, entries) = fold([used(10), used(90), .Compaction { id: id.clone(), state: .Running }, .Compaction { id: id.clone(), state: .Done }, used(5), used(20), used(30)])
+    let seen = [context.used for entry in entries if entry is .Usage { context }]
+    assert seen == [90, 5, 30] && entries.len() == 4 && entries[1] == .Compacted { id, state: .Done }
+}
+
+test "questions leave no entry" {
+    let (touched, _) = fold([.Form { id: .Int(1), message: "Which?", schema: "{}" }, .Permission { id: .Int(2), title: "May I?", choices: [] }])
     assert touched.is_empty()
 }
 

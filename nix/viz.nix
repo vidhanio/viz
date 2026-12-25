@@ -1,16 +1,14 @@
 {
   lib,
-  buildBloodApplication,
+  buildBloodPackage,
   git,
   makeWrapper,
   tzdata,
 }:
-buildBloodApplication {
+buildBloodPackage {
   pname = "viz";
   version = "0.2.0";
   entry = "viz.main";
-  bloodBuildFlags = [ "--release" ];
-  depsHash = "sha256-cVpcFQac2s5dTJCr432KmvWrYE84ecV6wC3WdYbjr/o=";
 
   src = lib.fileset.toSource {
     root = ../.;
@@ -27,8 +25,9 @@ buildBloodApplication {
   nativeBuildInputs = [ makeWrapper ];
   nativeCheckInputs = [ git ];
 
-  # Blood's time package looks in /usr/share/zoneinfo and the sandbox has no system zones.
-  postPatch = ''
+  # Blood's time package looks in /usr/share/zoneinfo and the sandbox has no system zones. Not in `postPatch`, or any
+  # change to the source would fetch the packages again.
+  preCheck = ''
     substituteInPlace src/timer/timer_tests.blood \
       --replace-fail /etc/zoneinfo ${tzdata}/share/zoneinfo
   '';
@@ -43,15 +42,25 @@ buildBloodApplication {
     export VIZ_DIR="$TMPDIR/try"
     mkdir -m 700 "$VIZ_DIR"
     printf '[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_DIR/config.toml"
-    "$out/bin/viz" serve &
-    daemon=$!
+    viz=$out/bin/viz
+    serve() {
+      "$viz" serve &
+      daemon=$!
+      for i in {1..100}; do
+        if "$viz" threads; then return; fi
+        sleep 0.05
+      done
+      return 1
+    }
     trap 'kill "$daemon" 2>/dev/null || true' EXIT
-    for i in {1..100}; do
-      if [ -S "$VIZ_DIR/viz.sock" ]; then break; fi
-      sleep 0.05
-    done
-    "$out/bin/viz" new smoke
-    "$out/bin/viz" threads | grep -w smoke
+    serve
+    "$viz" new smoke
+    if "$viz" serve; then exit 1; fi
+    kill -KILL "$daemon"
+    wait "$daemon" || true
+    if "$viz" threads; then exit 1; fi
+    serve
+    "$viz" threads | grep -w smoke
     kill "$daemon"
     wait "$daemon"
     trap - EXIT

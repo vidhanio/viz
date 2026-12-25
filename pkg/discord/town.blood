@@ -56,38 +56,34 @@ pub fn Scene.add_direct(mut t: Scene, id: ChannelId, person: UserId, bot: UserId
 
 /// Connects the bot that owns `token`. `None` if nobody does.
 priv fn Scene.log_in(mut t: Scene, token: std.Redacted<str>) -> Option<UserId> {
-    for account in t.accounts {
-        if account.token != token.expose() { continue }
-        let id = account.id
-        t.lines.retain { line => line.bot != id }
-        t.lines.push(Line { bot: id, unread: [.Ready { me: id }] })
-        return .Some(id)
-    }
-    .None
+    let .Some(at) = t.accounts.find_index({ account => account.token == token.expose() }) else { return .None }
+    let id = t.accounts[at].id
+    t.lines.retain { line => line.bot != id }
+    t.lines.push(Line { bot: id, unread: [.Ready { me: id }] })
+    .Some(id)
 }
 
 /// Cuts a bot's connection, which comes back.
 priv fn Scene.cut(mut t: Scene, bot: UserId, back: Return) {
-    for i in 0..t.lines.len() {
-        if t.lines[i].bot != bot { continue }
-        match back {
-            .Fresh => t.lines[i].unread = [.Ready { me: bot }]
-            .Resumed => {
-                let missed = std.mem.take(mut t.lines[i].unread)
-                if t.lines[i].last is .Some(again) { t.lines[i].unread.push(.MessageCreate(again.clone())) }
-                t.lines[i].unread.push(.Resumed)
-                for event in missed { t.lines[i].unread.push(event.clone()) }
-            }
+    let .Some(i) = t.line_of(bot) else { return }
+    match back {
+        .Fresh => t.lines[i].unread = [.Ready { me: bot }]
+        .Resumed => {
+            let missed = std.mem.take(mut t.lines[i].unread)
+            if t.lines[i].last is .Some(again) { t.lines[i].unread.push(.MessageCreate(again.clone())) }
+            t.lines[i].unread.push(.Resumed)
+            t.lines[i].unread.append_move(move missed)
         }
     }
 }
 
+priv fn Scene.line_of(t: Scene, bot: UserId) -> Option<u64> { t.lines.find_index({ line => line.bot == bot }) }
+
 /// The next thing Discord tells `bot`.
 priv fn Scene.next(mut t: Scene, bot: UserId) -> Option<Event> {
-    let mine = [i for i in 0..t.lines.len() if t.lines[i].bot == bot]
-    if mine.is_empty() || t.lines[mine[0]].unread.is_empty() { return .None }
-    let event = t.lines[mine[0]].unread.remove(0) ?? return .None
-    if event is .MessageCreate(message) { t.lines[mine[0]].last = .Some(message.clone()) }
+    let i = t.line_of(bot)?
+    let event = t.lines[i].unread.try_remove(0)?
+    if event is .MessageCreate(message) { t.lines[i].last = .Some(message.clone()) }
     .Some(event)
 }
 
@@ -116,8 +112,7 @@ priv fn Scene.say(mut t: Scene, by: UserId, channel: ChannelId, text: str, reply
 priv fn Scene.take_deeds(mut t: Scene) -> Vec<Deed> { std.mem.take(mut t.deeds) }
 
 priv fn Scene.user(t: Scene, id: UserId) -> User {
-    for user in t.users { if user.id == id { return user.clone() } }
-    User { id, name: "someone", bot: false }
+    t.users.find({ user => user.id == id }) ?? User { id, name: "someone", bot: false }
 }
 
 priv fn Scene.channel(t: Scene, id: ChannelId) -> Channel fails { Error } {
@@ -125,14 +120,14 @@ priv fn Scene.channel(t: Scene, id: ChannelId) -> Channel fails { Error } {
 }
 
 priv fn Scene.message(t: Scene, channel: ChannelId, id: MessageId) -> Message fails { Error } {
-    for message in t.messages { if message.id == id && message.channel_id == channel { return message.clone() } }
-    fail .Refused { status: 404, code: .Some(10008), message: .Some("Unknown Message") }
+    t.messages.find({ message => message.id == id && message.channel_id == channel })
+        ?? fail .Refused { status: 404, code: .Some(10008), message: .Some("Unknown Message") }
 }
 
 /// The channel as Discord describes it to `me`, who isn't among the recipients.
 priv fn Scene.describe(t: Scene, id: ChannelId, me: UserId) -> Channel fails { Error } {
     let found = t.channel(id)?
-    found.recipients = [one for one in found.recipients if one != me]
+    found.recipients.retain { one => one != me }
     found
 }
 

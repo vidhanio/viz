@@ -29,23 +29,16 @@ test "dedup remembers the last 256 message ids" {
     assert Seen.accept(mut seen, second)
 }
 
-test "typing starts now, repeats every eight seconds, and stops on reply" {
-    let set: TypingSet = TypingSet.new()
-    let a: discord.ChannelId = discord.ChannelId.from_str("1")?
-    let b: discord.ChannelId = discord.ChannelId.from_str("2")?
-    TypingSet.start(mut set, a, 100)
-    assert TypingSet.next_due(set) == .Some(100)
-    assert TypingSet.take_due(mut set, 100) == [a]
-    assert TypingSet.take_due(mut set, 100) == []
-    assert TypingSet.next_due(set) == .Some(100 + 8_000_000_000u64)
-    TypingSet.start(mut set, b, 200)
-    assert TypingSet.next_due(set) == .Some(200)
-    assert TypingSet.take_due(mut set, 200) == [b]
-    assert TypingSet.next_due(set) == .Some(100 + 8_000_000_000u64)
-    assert TypingSet.take_due(mut set, 100 + 8_000_000_000u64) == [a]
-    TypingSet.stop(mut set, a)
-    TypingSet.stop(mut set, b)
-    assert TypingSet.next_due(set) == .None
+test "typing starts now and repeats every eight seconds" {
+    let a = discord.ChannelId.from_str("1")?
+    let b = discord.ChannelId.from_str("2")?
+    let typing: Map<discord.ChannelId, u64> = Map.new()
+    typing.insert(a, 100)
+    assert take_due(mut typing, 100) == [a]
+    assert take_due(mut typing, 100) == []
+    typing.insert(b, 200)
+    assert take_due(mut typing, 200) == [b]
+    assert take_due(mut typing, 100 + 8_000_000_000) == [a]
 }
 
 test "actions keep ids and emoji as checked strings" {

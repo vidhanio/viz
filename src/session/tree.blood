@@ -39,10 +39,10 @@ pub fn outline(threads: [viz.store.Thread]) -> Vec<Node> {
     out
 }
 
-/// Where a thread works and with what, in few words: `viz · laptop · claude`.
-pub fn about(thread: viz.store.Thread) -> str {
+/// Where a thread works and with what, in few words: `viz · laptop · Claude Code`.
+pub fn Model.about(s: Model, thread: viz.store.Thread) -> str {
     let project = if thread.origin is .Some(origin) { last_part(origin.name()) } else { last_part(thread.repo) }
-    let harness = "${thread.harness}"
+    let harness = s.name_of(thread.harness)
     std.text.join(if thread.machine is .Some(machine) { [project, "$machine", harness] } else { [project, harness] }, " · ")
 }
 

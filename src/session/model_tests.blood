@@ -30,8 +30,8 @@ test "session lists threads by last use, and a family where the latest of it wou
 
 test "session says in few words where a thread works, and how long ago" {
     let cloned = viz.store.Thread { origin: viz.git.Origin.parse("git@github.com:ava/viz.git"), ..thread(1) }
-    assert about(cloned) == "viz · example"
-    assert about(viz.store.Thread { repo: "/work/site", machine: .Some(viz.types.MachineName.new("laptop")), ..thread(2) }) == "site · laptop · example"
+    assert Model {}.about(cloned) == "viz · example"
+    assert Model {}.about(viz.store.Thread { repo: "/work/site", machine: .Some(viz.types.MachineName.new("laptop")), ..thread(2) }) == "site · laptop · example"
     let minute: i64 = 60_000
     for (past, said) in [(0i64, "now"), (59_999, "now"), (-5 * minute, "now"), (minute, "1m"), (90 * minute, "1h"), (23 * 60 * minute, "23h"), (50 * 60 * minute, "2d")] {
         assert ago(viz.types.Moment { ms: 0 - past }, viz.types.Moment { ms: 0 }) == said
@@ -78,24 +78,24 @@ test "session ignores another thread's updates and late snapshots, reopens after
         started_at: viz.types.Moment { ms: 0 }, ending: .None,
     }
     let _ = s.select(.Some(a.id), "")
-    assert s.update(.Turn { thread: b.id, turn: turn.clone() }) == .None
+    assert s.update(.In { thread: b.id, event: .Turn { turn: turn.clone() } }) == .None
     s.opened(b, [viz.protocol.PastTurn { turn: turn.clone(), entries: [] }], [], .None)
     assert s.turns.is_empty()
-    assert s.update(.Turn { thread: a.id, turn: turn.clone() }) == .Conversation
+    assert s.update(.In { thread: a.id, event: .Turn { turn: turn.clone() } }) == .Conversation
     let entry = viz.transcript.Entry.Text { text: "answer" }
-    assert s.update(.Entry { thread: a.id, turn: id, place: 1, entry: entry.clone() }) == .Reopen(a.id)
+    assert s.update(.In { thread: a.id, event: .Entry { turn: id, place: 1, entry: entry.clone() } }) == .Reopen(a.id)
     assert s.turns[0].entries.is_empty()
     for _ in 0..2 {
-        assert s.update(.Entry { thread: a.id, turn: id, place: 0, entry: entry.clone() }) == .Conversation
+        assert s.update(.In { thread: a.id, event: .Entry { turn: id, place: 0, entry: entry.clone() } }) == .Conversation
     }
     assert s.turns[0].entries == [entry]
     // A snapshot can be ahead of what is still on its way.
     for (from, more, whole) in [(6u64, " is", "answer is"), (6, " is", "answer is"), (0, "answer", "answer is"), (7, "is 4", "answer is 4")] {
-        assert s.update(.Grew { thread: a.id, turn: id, place: 0, from, more: more.clone() }) == .Conversation
+        assert s.update(.In { thread: a.id, event: .Grew { turn: id, place: 0, from, more: more.clone() } }) == .Conversation
         assert s.turns[0].entries == [viz.transcript.Entry.Text { text: whole.clone() }]
     }
-    assert s.update(.Grew { thread: a.id, turn: id, place: 0, from: 99, more: "lost" }) == .Reopen(a.id)
+    assert s.update(.In { thread: a.id, event: .Grew { turn: id, place: 0, from: 99, more: "lost" } }) == .Reopen(a.id)
     let usage = acp.Usage { size: 2000, used: 100, cost: .None }
-    let _ = s.update(.Entry { thread: a.id, turn: id, place: 1, entry: .Usage { context: usage.clone() } })
+    let _ = s.update(.In { thread: a.id, event: .Entry { turn: id, place: 1, entry: .Usage { context: usage.clone() } } })
     assert s.summary().usage == .Some(usage)
 }

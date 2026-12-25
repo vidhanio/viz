@@ -16,16 +16,18 @@ fn window(at: u64, count: u64, size: u64) -> u64 {
 /// Below this many columns, as on a phone, everything goes right up to the edges.
 priv const NARROW: u64 = 64
 
+/// Whether the session pane is all there is room for.
+fn Screen.info_only(s: Screen) -> bool { s.info_visible && s.gutter == 0 }
+
 fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", .Faint); return }
     s.info_visible = s.show_info ?? (width >= if s.left { 108 } else { 84 })
-    s.info_only = s.info_visible && width < NARROW
     s.gutter = if width < NARROW { 0 } else { 2 }
     s.chat_pane = Pane {}
     s.prompt_pane = Pane {}
-    if s.info_only {
+    if s.info_only() {
         s.measure(width)
         session(s, mut v, width)
         return
@@ -87,13 +89,14 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     s.wrap_width = width - 2 * s.gutter - 1
     s.width_method = v.width_method
     let wrapped = wrap(s.editor.text(), s.editor.caret(), s.wrap_width, s.width_method)
-    let answering = s.mode == .Write && s.asking is .Some
+    let answering = s.popup is .None && s.asking is .Some
     let lines = if answering && s.asking is .Some(open) { std.num.min(open.height(s.wrap_width), std.num.min(std.num.max(5u64, height / 2), height - 4)) }
         else { std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4)) }
     // Empty rows around text, and under everything.
     let air = if s.gutter == 0 { 0u64 } else { 1u64 }
     let margin = if height >= 20 { air } else { 0u64 }
     let waiting = s.waiting(width - 2 * s.gutter - 6)
+    // The status line lies under the box.
     let room = height - lines - 1 - air * 2 - margin
     let held = std.num.min(waiting.len(), room)
     let space = room - held
@@ -146,7 +149,36 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         }
     }
     if held > 0 { waiting_box(mut v, waiting[0..held], s.gutter) }
-    let hint = match s.mode {
+    let hint = s.box_hint()
+    let box = Pane { x: x + s.gutter, y: TABS + rows + n + held + air, width: width - s.gutter, height: lines }
+    v.col(width: .Fill, height: cells(lines + air * 2), padding: tui.Insets { top: air.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
+        if answering && s.asking is .Some(open) {
+            v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
+        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint) }
+        s.prompt_pane = match s.asking {
+            .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
+            _ => Pane { top: s.composer_top, ..box }
+        }
+    }
+    v.col(width: .Fill, height: cells(1 + margin), padding: tui.Insets.x(s.gutter.to_u8())) { v =>
+        match s.toast {
+            .Some(.Bad(text)) => label(mut v, text, .Danger)
+            .Some(.Good(text)) => label(mut v, text, .Ok)
+            .None => v.row(width: .Fill, height: cells(1)) { v =>
+                agent_line(s, mut v)
+                if s.notice(items.is_empty()) is .Some((text, meaning)) { v.text("  $text", foreground: ink(v, meaning)) }
+            }
+        }
+    }
+}
+
+/// What an empty prompt box is for.
+priv fn Screen.box_hint(s: Screen) -> str {
+    let .Some(open) = s.popup else {
+        if s.model.questions.is_empty() { return "Ask anything…" }
+        return if s.model.questions[0].kind is .Choice { .. } { "Choice ID" } else { "Answer as JSON" }
+    }
+    match open.menu {
         .Argument(.Search) => "Search saved conversations"
         .Argument(.Rename) => "New title"
         .Argument(_) => ""
@@ -155,29 +187,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
         .Harnesses => "Choose harness"
         .Machines => "Choose machine"
         .Values { key } => "Choose $key"
-        .Results => "Search results"
-        .Write => if !s.model.questions.is_empty() {
-            if s.model.questions[0].kind is .Choice { .. } { "Choice ID" } else { "Answer as JSON" }
-        } else { "Ask anything…" }
-    }
-    let box = Pane { x: x + s.gutter, y: TABS + rows + n + held + air, width: width - s.gutter, height: lines }
-    v.col(width: .Fill, height: cells(lines + 1 + air * 2 + margin), padding: tui.Insets { top: air.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
-        if answering && s.asking is .Some(open) {
-            v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
-        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint) }
-        s.prompt_pane = match s.asking {
-            .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
-            _ => Pane { top: s.composer_top, ..box }
-        }
-        if air > 0 { blank(mut v) }
-        match s.toast {
-            .Some(.Bad(text)) => label(mut v, text, .Danger)
-            .Some(.Good(text)) => label(mut v, text, .Ok)
-            .None => v.row(width: .Fill, height: cells(1)) { v =>
-                agent_line(s, mut v)
-                if s.notice(items.is_empty()) is .Some((text, meaning)) { v.text(text, foreground: ink(v, meaning)) }
-            }
-        }
+        .Results { .. } => "Search results"
     }
 }
 
@@ -185,7 +195,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 priv fn Screen.notice(s: Screen, nothing_fits: bool) -> Option<(str, ui.tokens.Ink)> {
     if s.offline { .Some(("Offline", .Danger)) }
     else if s.armed is .Some(.Stop) && s.busy() { .Some(("esc again to stop", .Warn)) }
-    else if nothing_fits && !(s.mode is .Write | .Argument(_)) { .Some(("No matches", .Faint)) }
+    else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_)) { .Some(("No matches", .Faint)) }
     else if s.scroll > 0 && s.review is .None { .Some(("↓ Latest", .Faint)) }
     else { .None }
 }

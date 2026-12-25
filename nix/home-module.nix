@@ -38,7 +38,11 @@ in
       example = lib.literalExpression ''
         {
           default_harness = "dsh";
-          harnesses.dsh.command = [ "dsh" "--profile" "acp" ];
+          harnesses.dsh = {
+            name = "DeepSeek Harness";
+            command = [ "dsh" "--profile" "acp" ];
+            idle_timeout = "1h";
+          };
         }
       '';
       description = ''

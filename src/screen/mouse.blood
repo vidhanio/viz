@@ -47,7 +47,7 @@ fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_n
 }
 
 priv fn Screen.grab(mut s: Screen, cell: Cell, extend: bool, now_ns: u64) {
-    let marked = std.mem.replace(mut s.timeline.marked, .None)
+    let marked = s.timeline.marked.take()
     let side: Side = if s.chat_pane.holds(cell) { .Chat } else if s.prompt_pane.holds(cell) { .Prompt } else { s.clicked = .None; return }
     if side is .Chat { s.point_at(s.chat_pane.row(cell, s.timeline.lines.len())) }
     let again = s.clicked is .Some(last) && last.cell == cell && now_ns - last.at_ns <= DOUBLE_CLICK_NS
@@ -119,4 +119,4 @@ fn Screen.with_editor<T>(mut s: Screen, act: (mut Editor) -> T) -> T {
     act(mut s.editor)
 }
 
-fn Screen.typing_answer(s: Screen) -> bool { s.mode == .Write && s.asking is .Some(open) && open.typing() }
+fn Screen.typing_answer(s: Screen) -> bool { s.popup is .None && s.asking is .Some(open) && open.typing() }

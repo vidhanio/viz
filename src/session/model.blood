@@ -15,15 +15,22 @@ pub struct Model {
     /// Threads known to have an open question.
     pub waiting: Vec<viz.types.ThreadId> = []
     drafts: Vec<Draft> = []
+    /// What people call the harnesses heard of so far.
+    names: Map<viz.types.HarnessName, str> = Map.new()
 }
 
 @derive(Copy, Eq, Show)
 pub enum Change { None, Threads, Conversation, Reload, Reopen(viz.types.ThreadId) }
 
-pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> {
-    for i in 0..s.threads.len() { if s.threads[i].id == id { return .Some(i) } }
-    .None
+/// Learns what people call these. This machine's own name for a harness is learnt first, and stays.
+pub fn Model.meet(mut s: Model, harnesses: [viz.protocol.Harness]) {
+    for one in harnesses { if !s.names.contains(one.id) { s.names.insert(one.id.clone(), one.name.clone()) } }
 }
+
+/// What people call the harness.
+pub fn Model.name_of(s: Model, harness: viz.types.HarnessName) -> str { s.names.get(harness) ?? "$harness" }
+
+pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> { s.threads.find_index({ t => t.id == id }) }
 
 /// Whether nobody knows how `thread` is doing now.
 pub fn Model.lost_sight(s: Model, thread: viz.store.Thread) -> bool { thread.machine is .Some(machine) && s.silent.contains(machine) }
@@ -44,6 +51,8 @@ priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {
     if open { s.waiting.push(id) }
 }
 
+priv fn Model.place_of(s: Model, turn: viz.types.TurnId) -> Option<u64> { s.turns.find_index({ past => past.turn.id == turn }) }
+
 priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
     if s.index(thread.id) is .Some(i) { s.threads[i] = thread.clone() }
     else { s.threads.push(thread.clone()) }
@@ -51,52 +60,46 @@ priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
 
 pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
     match change {
-        .Deleted { .. } => return .Reload
+        .Deleted { .. } => .Reload
         .Machine { machine, silent } => {
             s.silent.retain { one => one != machine }
             if !silent { return .Reload }
             s.silent.push(machine.clone())
-            return .Threads
+            .Threads
         }
-        .Rewound { thread } => return if s.active == .Some(thread) { .Reopen(thread) } else { .None }
         .Thread { thread } => {
             if thread.archived { return .Reload }
             s.upsert(thread)
-            return .Threads
+            .Threads
         }
-        .Questions { thread, questions } => {
-            s.note_questions(thread, !questions.is_empty())
-            if s.active != .Some(thread) { return .Threads }
-            s.questions = questions.clone()
+        .In { thread, event } => {
+            if event is .Questions { questions } { s.note_questions(thread, !questions.is_empty()) }
+            if s.active == .Some(thread) { s.follow(thread, event) } else if event is .Questions { .. } { .Threads } else { .None }
         }
-        .Followup { thread, prompt } if s.active == .Some(thread) => s.followup = prompt.clone()
-        .Turn { thread, turn } if s.active == .Some(thread) => {
-            for i in 0..s.turns.len() {
-                if s.turns[i].turn.id == turn.id {
-                    s.turns[i].turn = turn.clone()
-                    return .Conversation
-                }
-            }
-            s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] })
+        .Did { .. } => .None
+    }
+}
+
+/// Something happened in the open thread. What doesn't fit on what is known of it means that something was missed.
+priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protocol.Event) -> Change {
+    match event {
+        .Rewound => return .Reopen(thread)
+        .Questions { questions } => s.questions = questions.clone()
+        .Followup { prompt } => s.followup = prompt.clone()
+        .Turn { turn } => {
+            if s.place_of(turn.id) is .Some(i) { s.turns[i].turn = turn.clone() }
+            else { s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] }) }
         }
-        .Entry { thread, turn, place, entry } if s.active == .Some(thread) => {
-            for i in 0..s.turns.len() {
-                if s.turns[i].turn.id != turn { continue }
-                let count = s.turns[i].entries.len()
-                if place > count { return .Reopen(thread) }
-                if place == count { s.turns[i].entries.push(entry.clone()) }
-                else { s.turns[i].entries[place] = entry.clone() }
-                return .Conversation
-            }
-            return .Reopen(thread)
+        .Entry { turn, place, entry } => {
+            let .Some(i) = s.place_of(turn) else { return .Reopen(thread) }
+            let count = s.turns[i].entries.len()
+            if place > count { return .Reopen(thread) }
+            if place == count { s.turns[i].entries.push(entry.clone()) } else { s.turns[i].entries[place] = entry.clone() }
         }
-        .Grew { thread, turn, place, from, more } if s.active == .Some(thread) => {
-            for past in mut s.turns {
-                if past.turn.id == turn { return if place < past.entries.len() && past.entries[place].grow(from, more) { .Conversation } else { .Reopen(thread) } }
-            }
-            return .Reopen(thread)
+        .Grew { turn, place, from, more } => {
+            let .Some(i) = s.place_of(turn) else { return .Reopen(thread) }
+            if place >= s.turns[i].entries.len() || !s.turns[i].entries[place].grow(from, more) { return .Reopen(thread) }
         }
-        _ => return .None
     }
     .Conversation
 }
