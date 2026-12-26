@@ -156,3 +156,11 @@ pub fn Tuner.next(mut t: Tuner, now: [Setting]) -> Option<Step> fails { NotOffer
     }
     .None
 }
+
+pub fn picks(model: Option<str>, effort: Option<str>, mode: Option<str>) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for (key, value) in [(MODEL, model.clone()), (EFFORT, effort.clone()), (MODE, mode.clone())] {
+        if value is .Some(text) { out.push(Pick { key: key.clone(), value: text.clone() }) }
+    }
+    out
+}

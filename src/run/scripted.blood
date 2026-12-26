@@ -8,6 +8,7 @@ pub struct Scripted {
     priv unread: std.bytes.Bytes
     priv arriving: std.bytes.Bytes
     priv gone: bool
+    priv stderr: str = ""
     priv wanted: Option<str> = .None
     priv rng: std.rand.Rng
 }
@@ -26,11 +27,12 @@ pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
         a.unread.clear()
         a.arriving.clear()
         a.gone = false
+        a.stderr = ""
         a.wanted = .None
     }
     a.take(session.take_output())
     if a.arriving.len() == 0 {
-        if a.gone { session.hung_up() }
+        if a.gone { session.hung_up(a.stderr) }
         return
     }
     let size = a.rng.below(a.arriving.len() + 1)
@@ -56,7 +58,7 @@ priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) {
     let at: u64 = 0
     while !a.gone && line_end(a.unread, at) is .Some(end) {
         match a.script.receive(a.unread.view_range(at, end)) {
-            .Exit => a.gone = true
+            .Exit { stderr } => { a.gone = true; a.stderr = stderr.clone() }
             .Run { command } => a.wanted = .Some(command.clone())
             .Improvise { prompt } => a.script.reply(improvised(prompt))
             .Nothing => {}

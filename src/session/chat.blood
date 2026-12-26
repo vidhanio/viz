@@ -30,7 +30,7 @@ pub fn Model.chat(s: Model) -> Vec<Remark> {
         match past.turn.ending {
             .None => if past.turn.source is .None && s.questions.is_empty() { out.push(.Typing) }
             .Some(ending) => match ending.how {
-                .Failed { error } => out.push(.Trouble { text: error.clone() })
+                .Failed { .. } => if ending.how.owner_error() is .Some(error) { out.push(.Trouble { text: error }) }
                 .Interrupted => out.push(.Trouble { text: "Interrupted" })
                 .Completed => if n > 0 && past.turn.source is .Some(.Nudge) && s.turns[n - 1].turn.source is .None && !past.entries.any({ e => e is .Said { .. } }) {
                     out.push(.Elsewhere { text: "No reply" })

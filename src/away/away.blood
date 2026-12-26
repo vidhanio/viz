@@ -13,7 +13,8 @@ pub struct Order {
     pub key: viz.types.StartKey
     pub site: Site
     pub worktree: Option<viz.git.NewWorktree> = .None
-    pub harness: viz.types.HarnessName
+    pub harness: Option<viz.types.HarnessName>
+    pub preset: Option<viz.types.PresetName> = .None
     pub title: str
     pub title_locked: bool = true
     pub picks: Vec<viz.settings.Pick>
@@ -37,7 +38,7 @@ pub enum Standing {
     Asked { order: Order }
     There { far: viz.types.ThreadId }
     /// It was stopped here, and hasn't heard of it yet.
-    Stopping { far: viz.types.ThreadId }
+    Stopping { far: viz.types.ThreadId, tree: bool }
 }
 
 /// Why another machine didn't answer.
@@ -58,7 +59,7 @@ impl viz.fault.Broken for Silence {
 pub fn Standing.owes(s: Standing) -> Option<viz.protocol.Request> {
     match s {
         .Asked { order } => .Some(.Host { order: order.clone() })
-        .Stopping { far } => .Some(.To { thread: far, ask: .Stop })
+        .Stopping { far, tree } => .Some(.To { thread: far, ask: .Stop { tree } })
         .Asking { .. } | .There { .. } => .None
     }
 }
@@ -69,7 +70,10 @@ pub fn Standing.ask(s: Standing, ask: viz.protocol.Ask) -> Option<(viz.protocol.
         .Asking { .. } | .Asked { .. } => .None
         // A stop that arrives late would cut these off too.
         .Stopping { .. } if ask is .Send { .. } | .Hurry => .None
-        .There { far } | .Stopping { far } => .Some((.To { thread: far, ask: ask.clone() }, if ask is .Stop { .Stopping { far } } else { s.clone() }))
+        .There { far } | .Stopping { far, .. } => {
+            let next = if ask is .Stop { tree } { Standing.Stopping { far, tree: tree || s is .Stopping { tree: true, .. } } } else { s.clone() }
+            .Some((.To { thread: far, ask: ask.clone() }, next))
+        }
     }
 }
 
@@ -77,7 +81,7 @@ pub fn Standing.ask(s: Standing, ask: viz.protocol.Ask) -> Option<(viz.protocol.
 pub fn Standing.answered(s: Standing, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Option<Standing> {
     match (s, request) {
         (.Asking { .. } | .Asked { .. }, .Host { .. }) => if reply is .Created { thread } { .Some(.There { far: thread }) } else { .None }
-        (.Stopping { far }, .To { ask: .Stop, .. }) => .Some(.There { far })
+        (.Stopping { far, tree }, .To { ask: .Stop { tree: stopped }, .. }) if !tree || stopped => .Some(.There { far })
         (_, .To { ask: .Delete, .. }) if reply is .Done => .None
         _ => .Some(s.clone())
     }

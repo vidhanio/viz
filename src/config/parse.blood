@@ -8,6 +8,10 @@ pub fn parse(text: str) -> File fails { Error } {
     }
     // Decoding all of it at once would only name the last key of what is wrong, so each table goes first, by its path.
     for entry in entries(doc.get("harnesses"), "harnesses")? { check_harness(entry.key, entry.value)? }
+    for entry in entries(doc.get("presets"), "presets")? {
+        check_name("presets", entry.key)?
+        let _: Preset = decode(entry.value, "presets.${entry.key}")?
+    }
     for entry in entries(doc.get("bots"), "bots")? { check_bot(entry.key, entry.value)? }
     let file: File = decode(doc, "")?
     if file.worktree_setup is .Some(command) && (command.is_empty() || command[0].is_empty()) {

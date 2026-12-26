@@ -1,0 +1,53 @@
+namespace viz.workspace
+
+/// Stop local turns together, then ask each remote branch's owner. Keep the drafts even if a machine goes away.
+@derive(Eq, Show)
+struct StopTree {
+    left: Vec<viz.types.ThreadId> = []
+    drafts: Vec<(viz.types.ThreadId, viz.protocol.Written)> = []
+    problems: Vec<str> = []
+}
+
+fn Workspace.stop_tree(mut w: Workspace, root: viz.types.ThreadId, now: viz.types.Moment) -> Step needs { sql.Db } fails { sql.Error } {
+    if viz.store.thread(root)? is .None { return .Answered(refused("there is no thread $root")) }
+    if w.on_its_way(root)? is .Some(why) { return .Answered(refused(why)) }
+    let tree = StopTree {}
+    for thread in viz.store.family(root)? {
+        if w.find(thread) is .Some(i) { tree.collect(thread, w.stop(i, now)?) }
+        else if viz.store.away(thread)? is .Some { tree.left.push(thread) }
+    }
+    tree.next()?
+}
+
+fn StopTree.collect(mut tree: StopTree, thread: viz.types.ThreadId, reply: viz.protocol.Reply) {
+    match reply {
+        .Unsent { prompt } => tree.drafts.push((thread, prompt.clone()))
+        .Refused { why } => tree.problems.push("thread $thread: $why")
+        _ => {}
+    }
+}
+
+fn StopTree.next(move tree: StopTree) -> Step needs { sql.Db } fails { sql.Error } {
+    while tree.left.try_remove(0) is .Some(thread) {
+        let .Some(away) = viz.store.away(thread)? else { continue }
+        let step = relay(away, .Stop { tree: true }, .Some(tree.clone()))?
+        if step is .Answered(reply) { tree.collect(thread, reply); continue }
+        return step
+    }
+    if !tree.problems.is_empty() {
+        for (thread, prompt) in tree.drafts { tree.problems.push("=== thread $thread ===\n${prompt.text}") }
+        return .Answered(refused(std.text.join(tree.problems, "\n")))
+    }
+    if tree.drafts.is_empty() { return .Answered(.Done) }
+    let text = ""
+    let anchors: Vec<viz.protocol.Anchor> = []
+    for i in 0..tree.drafts.len() {
+        let (thread, prompt) = tree.drafts[i]
+        if i > 0 { text.push("\n") }
+        text.push("=== thread $thread ===\n")
+        let offset = text.len()
+        for a in prompt.anchors { anchors.push(a.after(offset)) }
+        text.push(prompt.text)
+    }
+    .Answered(.Unsent { prompt: viz.protocol.Written { text, anchors } })
+}

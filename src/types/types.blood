@@ -29,6 +29,9 @@ pub struct BotName { priv text: str }
 @derive(Eq, Hash, Name)
 pub struct HarnessName { priv text: str }
 
+@derive(Eq, Hash, Name)
+pub struct PresetName { priv text: str }
+
 /// Another computer with a viz, by the name the owner's `ssh` knows it under.
 @derive(Eq, Hash, Name)
 pub struct MachineName { priv text: str }

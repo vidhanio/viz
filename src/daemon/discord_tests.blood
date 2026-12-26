@@ -237,6 +237,26 @@ priv fn live_discord_e2e(dir: str)
     }
 }
 
+test "a bot harness crash keeps stderr diagnostics out of Discord while viz show displays them sanitized" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
+    } {
+        let config = settings_from(BOTS)?
+        provide { Links.None, InMemory(config, 1) } {
+            let asked = say(VEE, DIRECT, "crash \u{1b}[31mSECRET_API_KEY=sk-test-99999\u{1b}[0m")?
+            settle()
+            let posted = deeds()
+            assert posted == ["$AVA in $DIRECT to $asked: Something went wrong: the harness exited before finishing"]
+            for line in posted { assert !line.contains("SECRET_API_KEY") && !line.contains("sk-test-99999") }
+            let shown = sh("show ${bot("ava")?}")?
+            assert shown.contains("the harness exited before finishing: SECRET_API_KEY=sk-test-99999")
+            assert !shown.contains("\u{1b}[")
+        }
+    }
+}
+
 test "the real Discord keeps the promises a town makes" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
         let dir = std.sys.Env.var_strict("DISCORD_TEST_DIR")?

@@ -35,8 +35,8 @@ namespace acp
 @derive(Eq, Show)
 pub enum Effect {
     Nothing
-    /// Exit without another word.
-    Exit
+    /// Exit without another word, optionally printing `stderr`.
+    Exit { stderr: str = "" }
     /// Run this, then call `Script.ran` with what it printed.
     Run { command: str }
     /// This prompt isn't in the script. Call `Script.reply` with what the agent says to it.
@@ -177,6 +177,7 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         if at > 0 { order = order[at + 1..].clone() }
     }
     a.tireless = order.starts_with("work ")
+    if order.starts_with("crash ") { return ([], .Exit { stderr: std.text.trim(order[6..]) }) }
     if a.tireless || order.starts_with("run ") {
         return ([.Tool { id: "run", title: "Run a command", kind: .Execute, status: .InProgress }], .Run { command: std.text.trim(order[4..]) })
     }
@@ -221,7 +222,7 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
         "wait-cancel" => []
         "hang" => { a.deaf = true; [] }
-        "crash" => return ([], .Exit)
+        "crash" => return ([], .Exit {})
         _ => return ([], .Improvise { prompt: text.clone() })
     }
     (beats, .Nothing)

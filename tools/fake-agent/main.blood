@@ -22,7 +22,7 @@ priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fail
     while input.next_line()? is .Some(line) {
         match script.receive(std.bytes.of_str(line)) {
             .Nothing => {}
-            .Exit => return 3
+            .Exit { stderr } => { if !stderr.is_empty() { std.sys.Stdio.eprintln(stderr) }; return 3 }
             .Run { command } => script.ran(output_of(command))
             .Improvise { prompt } => script.reply("echo: $prompt")
         }

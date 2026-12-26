@@ -24,21 +24,22 @@ fn catch_up(thread: viz.types.ThreadId, turns: [viz.protocol.PastTurn]) -> str {
     if n == 0 { return "" }
     let parts: Vec<Option<str>> = [Option<str>.None for _ in 0..n]
     let latest = said_in(turns[n - 1])
-    let left = std.u64.saturating_sub(HANDOFF, latest.len())
+    // Leave room for the introduction, a gap and the closing tag.
+    let left = HANDOFF - 512 - latest.len() - 1
     parts[n - 1] = .Some(latest)
     if n > 1 {
         let whole = said_in(turns[0])
         // Even when the answer doesn't fit, what the owner wanted does.
-        let first = if whole.len() <= left / 2 { whole } else { "User: ${cut(turns[0].turn.prompt, HANDOFF / 8)}\n" }
-        left = std.u64.saturating_sub(left, first.len())
+        let first = if whole.len() <= left / 2 { whole } else { "User: ${cut(defuse(turns[0].turn.prompt), HANDOFF / 8)}\n" }
+        left = std.u64.saturating_sub(left, first.len() + 1)
         parts[0] = .Some(first)
     }
     let i = n - 1
     while i > 1 {
         i -= 1
         let said = said_in(turns[i])
-        if said.len() > left { break }
-        left -= said.len()
+        if said.len() >= left { break }
+        left -= said.len() + 1
         parts[i] = .Some(said)
     }
     let body = ""
@@ -66,8 +67,15 @@ fn catch_up(thread: viz.types.ThreadId, turns: [viz.protocol.PastTurn]) -> str {
 /// A turn as text, never more than half of what a handoff holds.
 priv fn said_in(past: viz.protocol.PastTurn) -> str {
     let said = ""
+    let commands = ""
+    let changes: Vec<viz.change.Change> = []
     for entry in past.entries {
         match entry {
+            .Tool { act, status, changes: edits, .. } => {
+                if act is .Run { command } { commands.push("Command (${status.as_str()}): $command\n") }
+                changes.append_cloned(edits)
+            }
+            .Changed { change } => changes.push(change.clone())
             .Text { text } if !entry.is_blank() => said.push("Agent: $text\n")
             .Said { text } => said.push("Agent, to its owner: $text\n")
             .Told { bot, text } => said.push("Agent, to the bot $bot: $text\n")
@@ -75,7 +83,13 @@ priv fn said_in(past: viz.protocol.PastTurn) -> str {
             _ => {}
         }
     }
-    defuse("User: ${cut(past.turn.prompt, HANDOFF / 8)}\n${cut(said, HANDOFF / 4)}")
+    let files = viz.change.files_of(changes)
+    let changed = if files.is_empty() { "" } else {
+        "Changed (${files.len()}): ${std.text.join([viz.change.describe([file.clone()]) for file in files], ", ")}\n"
+    }
+    let prompt = cut(defuse(past.turn.prompt), HANDOFF / 8)
+    let work = "${cut(defuse(commands), HANDOFF / 16)}${cut(defuse(changed), HANDOFF / 16)}"
+    "User: $prompt\n$work${cut(defuse(said), HANDOFF / 4)}"
 }
 
 /// Keeps both ends of a text that is too long: how it began, and where it got to.

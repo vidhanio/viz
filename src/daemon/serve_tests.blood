@@ -21,6 +21,10 @@ while read -r line; do
       [ -z "$(ls -A)" ] && said=Drafted || said="Among files"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$said"
       answer "$id" '{"stopReason":"end_turn"}';;
+    *noisy*) printf 'discard me%131072s\n  missing API key  \n' '' >&2; exit 7;;
+    *warn-then-ok*) printf 'turn-1-stale-warning\n' >&2; answer "$id" '{"stopReason":"end_turn"}';;
+    *crash-quiet*) exit 7;;
+    *late-stderr*) exec 1>&-; sleep 0.03; printf 'late-stderr-line\n' >&2; exit 7;;
     *'"session/prompt"'*) answer "$id" '{"stopReason":"end_turn"}';;
   esac
 done
@@ -719,7 +723,7 @@ priv fn sets_up(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, 
 
     // An order that comes again while it is carried out starts nothing else. Whoever sent it asks once more.
     let order = viz.away.Order {
-        key: viz.types.StartKey.new("again"), site: .Directory { path: "$dir/work" }, worktree: .Some(viz.git.NewWorktree {}), harness: viz.types.HarnessName.new("sh"), title: "Twice", picks: [],
+        key: viz.types.StartKey.new("again"), site: .Directory { path: "$dir/work" }, worktree: .Some(viz.git.NewWorktree {}), harness: .Some(viz.types.HarnessName.new("sh")), title: "Twice", picks: [],
     }
     let first = scope {
         let several = [fork { try viz.client.Daemon.ask(.Host { order: order.clone() }) } for _ in 0u64..3]
@@ -802,7 +806,7 @@ priv fn works(dir: str) -> Vec<str>
     for i in 0i64..40 {
         let thread = starts(dir, "linger")?
         std.sys.Clock.sleep(std.time.millis(i % 8))
-        let _ = viz.client.Daemon.ask(.To { thread, ask: .Stop })?
+        let _ = viz.client.Daemon.ask(.To { thread, ask: .Stop {} })?
         let how = went(thread, "cancelled")?
         if how != "cancelled" { out.push("stopped, but $how") }
     }
@@ -833,6 +837,29 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move numbers)
     let landed = lands(dir)?
     out.append_move(move landed)
+    let noisy = starts(dir, "noisy")?
+    out.push(went(noisy, "failed")?)
+    if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show })? is .Shown { turns, .. } {
+        for past in turns {
+            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+        }
+    }
+    let warm = starts(dir, "warn-then-ok")?
+    let _ = went(warm, "completed")?
+    let _ = viz.client.Daemon.ask(.To { thread: warm, ask: .Send { prompt: "crash-quiet" } })?
+    out.push(went(warm, "completed failed")?)
+    if viz.client.Daemon.ask(.To { thread: warm, ask: .Show })? is .Shown { turns, .. } {
+        for past in turns {
+            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+        }
+    }
+    let late = starts(dir, "late-stderr")?
+    let _ = went(late, "failed")?
+    if viz.client.Daemon.ask(.To { thread: late, ask: .Show })? is .Shown { turns, .. } {
+        for past in turns {
+            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+        }
+    }
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
@@ -952,6 +979,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                     seen = std.tasks.Task.join_ok(move client)
                 }
                 let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", "attached: completed completed, but that is over 20 MiB, the most viz attaches", std.text.join(["running" for _ in 0..12], " "),
+                    "failed", "the harness exited before finishing: missing API key", "completed failed", "the harness exited before finishing", "the harness exited before finishing: late-stderr-line",
                     "another daemon: taken", "another protocol: 426", "nonsense: 422", "trees: 200 422", "a blob too big: 413"] }
                 if seen is .Err(e) { std.sys.Stdio.eprintln("client: $e, server: $ended") }
                 let found = seen?
@@ -961,6 +989,8 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 let told = std.text.join(viz.journal.read(dir, .Some(viz.types.ThreadId.new(20)), 50)?, "\n")
                 let parts = ["turn  started", "asked to stop", "told_before=false", "turn  telling the harness to stop", "turn  stopped", "harness=sh"]
                 assert [part.clone() for part in parts if !told.contains(part)] == []
+                let all_logs = std.text.join(viz.journal.read(dir, .None, 500)?, "\n")
+                assert !all_logs.contains("missing API key") && !all_logs.contains("late-stderr-line") && !all_logs.contains("turn-1-stale-warning")
                 if !again { lose_power(dir)? }
                 assert ended is .Some && agents_left(dir)? == 0 && open_files()? == before
             }

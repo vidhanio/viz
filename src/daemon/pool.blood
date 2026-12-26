@@ -154,7 +154,7 @@ fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64
         let now = std.sys.Clock.now()
         match session.take_end(now) {
             .Some(.Completed) => break
-            .Some(.Failed { error }) => fail viz.workspace.NotOpened { why: error }
+            .Some(end) if end is .Failed { .. } => fail viz.workspace.NotOpened { why: end.owner_error() ?? "" }
             .Some(_) => fail viz.workspace.NotOpened { why: "the harness stopped" }
             .None => if now >= until { fail viz.workspace.NotOpened { why: "the harness took too long" } }
         }

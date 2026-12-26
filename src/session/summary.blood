@@ -38,6 +38,16 @@ pub fn Model.summary(s: Model) -> Summary {
     summary
 }
 
+/// Rounds summed float costs cleanly so IEEE-754 noise never displays.
+pub fn cost_amount(amount: f64) -> str {
+    if !std.f64.is_finite(amount) { return "$amount" }
+    let rounded = std.f64.round(amount * 1_000_000.0) / 1_000_000.0
+    "$rounded"
+}
+
+/// The totals reported across a tree, keeping currencies separate.
+pub fn tree_cost(costs: viz.store.Costs) -> str { std.text.join(["${cost_amount(cost.amount)} ${cost.currency}" for cost in costs.tree], " + ") }
+
 /// A number of tokens for people: `840`, `8.2k`, `200k`, `1M`.
 pub fn count(n: u64) -> str {
     if n < 1000 { return "$n" }

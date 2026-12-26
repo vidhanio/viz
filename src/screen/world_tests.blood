@@ -1700,3 +1700,80 @@ test "screen styles live Markdown in the composer, continues lists and quotes, a
         }
     }
 }
+
+test "screen cycles through waiting questions with Ctrl+X j" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert_shows(mut s, ["No pending questions"])
+            say(mut s, "ask")
+            watch(mut s)
+            let one = s.model.active
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "survey")
+            watch(mut s)
+            let two = s.model.active
+            assert one != two
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == one
+            assert_shows(mut s, ["Which colour?"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == two
+            assert_shows(mut s, ["How should I set up the store?"])
+
+            // A newly connected client sees preexisting waiting questions immediately on Ctrl+X j, and keeps them after reconnect.
+            let .Created { thread: idle_id } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Idle", from: "/repo" } })? else { fail std.NotFound {} }
+            let _ = viz.client.Daemon.ask(.To { thread: idle_id, ask: .Send { prompt: "hello" } })?
+            watch(mut s)
+            let fresh = begin("/repo")?
+            watch(mut fresh)
+            assert fresh.model.active == .Some(idle_id)
+            assert_shows(mut fresh, ["?"])
+            act(mut fresh, 'x', terminal.MOD_CTRL)
+            act(mut fresh, 'j')
+            assert fresh.model.active == one || fresh.model.active == two
+            let jumped = fresh.model.active
+            // Simulated reconnect (.Behind reloads .Threads) rebuilds waiting from the authoritative list.
+            fresh.model.waiting.clear()
+            let _ = dispatch(mut fresh, fresh.receive(.Refresh))
+            assert fresh.model.waiting.len() == 2
+            act(mut fresh, 'x', terminal.MOD_CTRL)
+            act(mut fresh, 'j')
+            assert fresh.model.active != jumped && (fresh.model.active == one || fresh.model.active == two)
+        }
+    }
+}
+
+test "screen shows the cost of a child beside its parent's own session cost" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "preview")
+            watch(mut s)
+            assert_shows(mut s, ["0.08 USD"])
+            assert_hides(mut s, ["Tree cost"])
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Child", from: "/repo", parent: s.model.active } })? else { fail std.NotFound {} }
+            for _ in 0..2 {
+                let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "preview" } })?
+                watch(mut s)
+                assert_shows(mut s, ["0.08 USD", "Tree cost", "0.16 USD"])
+            }
+        }
+    }
+}

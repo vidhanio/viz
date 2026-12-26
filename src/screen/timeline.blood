@@ -248,7 +248,7 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
         }
         match past.turn.ending {
             .None | .Some(viz.store.Ending { how: .Completed, .. }) => {}
-            .Some(viz.store.Ending { how: .Failed { error }, .. }) => t.write(error, .Bad)
+            .Some(viz.store.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { t.write(error, .Bad) }
             .Some(ending) => t.write("${ending.how.status()}", .Aside)
         }
     }

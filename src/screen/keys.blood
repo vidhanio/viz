@@ -30,6 +30,8 @@ enum Command {
     Editor
     @Bound(hint: "Copy the last reply", after: "y")
     Copy
+    @Bound(hint: "Next waiting question", after: "j")
+    NextQuestion
     @Bound(hint: "Stop turn", after: "x")
     Stop
     @Bound(hint: "Undo last turn", after: "u")

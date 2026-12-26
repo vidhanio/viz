@@ -11,6 +11,7 @@ fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName]) -> s
     You can have other agents work for you:
     - `viz new "title"` makes a thread in this directory and prints its number. `--branch NAME` gives it a worktree of its own$away.
     - `viz send ID "what to do"` starts it, `viz wait ID --brief` waits for its answer, and `viz diff ID` shows what it changed.
+    - `viz wait ID... --any` waits for the first answer or question. `viz stop --tree ID` stops a thread and its descendants.
 
     Only do so when it helps or you are asked to. `viz --help` lists everything else.
     """

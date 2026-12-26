@@ -52,8 +52,9 @@ pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol
 }
 
 priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {
-    s.waiting.retain { known => known != id }
-    if open { s.waiting.push(id) }
+    if s.index(id) is .Some(i) { s.threads[i].waiting = open }
+    if !open { s.waiting.retain { known => known != id } }
+    else if !s.waiting.contains(id) { s.waiting.push(id) }
 }
 
 /// Notes that the running turn was told to stop. It may take its harness a while.
@@ -73,6 +74,7 @@ priv fn Model.place_of(s: Model, turn: viz.types.TurnId) -> Option<u64> { s.turn
 priv fn Model.upsert(mut s: Model, thread: viz.store.Thread) {
     if s.index(thread.id) is .Some(i) { s.threads[i] = thread.clone() }
     else { s.threads.push(thread.clone()) }
+    s.note_questions(thread.id, thread.waiting)
 }
 
 pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {

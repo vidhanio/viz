@@ -23,6 +23,8 @@ pub struct Session {
     priv version: acp.ProtocolVersion
     /// The harness is to be started again, to be talked to in another version.
     priv redial: bool = false
+    /// A warm session is starting a fresh turn, so any earlier stderr on its process should be cleared.
+    priv fresh_turn: bool = false
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     /// What to run once the harness is ready.
@@ -46,6 +48,9 @@ pub fn Session.open(place: Place, version: acp.ProtocolVersion = .V2) -> Session
 /// Whether the harness has to be started again before anything else is sent or read. True once each time.
 fn Session.take_redial(mut s: Session) -> bool { std.mem.replace(mut s.redial, false) }
 
+/// Whether a warm pooled session is starting a new turn. True once per turn.
+fn Session.take_fresh_turn(mut s: Session) -> bool { std.mem.replace(mut s.fresh_turn, false) }
+
 /// What the harness speaks, as far as is known: until it has opened a session this is only what was tried last.
 pub fn Session.version(s: Session) -> acp.ProtocolVersion { s.version }
 
@@ -60,6 +65,8 @@ pub fn Session.tune(mut s: Session, picks: [viz.settings.Pick]) requires s.is_fr
 
 /// Runs a turn, now or once the harness is ready. It gets its prompt from `feed`.
 pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
+    // On a warm pooled session, clear any stderr left over from earlier turns before starting a new one.
+    if s.stage is .Idle { s.fresh_turn = true }
     // What it said while nobody had asked it anything is no part of a turn, but what it can be asked still holds.
     s.steps.retain { step => step is .Commands(_) }
     if s.id is .Some(id) { s.steps.push(.Opened(id.clone())) }
@@ -110,8 +117,13 @@ priv fn Session.downgrade(mut s: Session) {
     s.redial = true
 }
 
+pub const HUNG_UP: str = "the harness exited before finishing"
+
 /// The agent is gone. A turn that hadn't ended failed.
-pub fn Session.hung_up(mut s: Session) { s.break_off("the harness exited before finishing") }
+pub fn Session.hung_up(mut s: Session, stderr: str = "") {
+    let detail: Option<str> = if stderr.is_empty() { .None } else { .Some(stderr.clone()) }
+    s.die(.Failed { error: HUNG_UP.clone(), detail })
+}
 
 /// The agent can't be talked to any more, because of `why`.
 pub fn Session.break_off(mut s: Session, why: str) { s.die(.Failed { error: why.clone() }) }
@@ -155,7 +167,7 @@ pub fn Session.take_end(mut s: Session, now: u64) -> Option<viz.store.End> {
 pub fn Session.get_ready(mut s: Session, until: u64, exchange: |mut Session| -> ()) -> Option<str> needs { std.sys.Clock } {
     while !s.is_idle() {
         let now = std.sys.Clock.now()
-        if s.take_end(now) is .Some(end) { return .Some(if end is .Failed { error } { error.clone() } else { "the harness stopped" }) }
+        if s.take_end(now) is .Some(end) { return .Some(end.owner_error() ?? "the harness stopped") }
         if now >= until { return .Some("the harness did not answer in time") }
         exchange(mut s)
     }

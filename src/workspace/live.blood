@@ -20,6 +20,8 @@ struct Live {
     /// Not yet passed to the harness.
     commands: Vec<viz.run.Command>
     next_question: viz.types.QuestionId
+    /// Last cost reported on this turn, so `.Context` only broadcasts `.Thread` updates when cost changes.
+    reported_cost: Option<acp.Cost> = .None
 }
 
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
