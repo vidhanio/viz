@@ -91,7 +91,7 @@ pub fn serve(places: Places, config: viz.config.Config)
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.All } {
         viz.workspace.settle_threads(config.machines)?
         let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS } })?
         defer handle.release()

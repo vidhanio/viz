@@ -1,0 +1,193 @@
+/// One layer per subscription provider (Claude, Codex, OpenCode Go), composed behind `Limits.All` with a 5-minute cache.
+namespace viz.limits
+
+priv const CACHE_NS: u64 = 300_000_000_000
+priv const CLAUDE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+priv const CODEX_URL: str = "https://chatgpt.com/backend-api/wham/usage"
+priv const OPENCODE_URL: str = "https://opencode.ai/inference/go/v1/usage"
+
+priv struct Cache {
+    fetched_ns: u64 = 0
+    populated: bool = false
+    quotas: Vec<Quota> = []
+}
+
+priv fn new_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> {
+    std.sync.Shared.new_mutex(Cache {})
+}
+
+/// Claude subscription limits via `~/.claude/.credentials.json` and Anthropic's OAuth usage endpoint.
+pub layer Limits.Claude: Limits
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    fn current() -> Vec<Quota> {
+        if probe_claude() is .Some(q) { [q] } else { [] }
+    }
+}
+
+/// Codex ChatGPT subscription limits via `~/.codex/auth.json` and ChatGPT's usage endpoint.
+pub layer Limits.Codex: Limits
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    fn current() -> Vec<Quota> {
+        if probe_codex() is .Some(q) { [q] } else { [] }
+    }
+}
+
+/// OpenCode Go subscription limits via `$XDG_DATA_HOME/opencode/auth.json`.
+pub layer Limits.OpenCode: Limits
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    fn current() -> Vec<Quota> {
+        if probe_opencode() is .Some(q) { [q] } else { [] }
+    }
+}
+
+/// All configured subscription providers, cached for five minutes so clients never hammer provider APIs.
+pub layer Limits.All: Limits
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = new_cache()
+
+    fn current() -> Vec<Quota> {
+        let now_ns = std.sys.Clock.now()
+        let cached: Option<Vec<Quota>> = cache.with_mutex { c =>
+            if c.populated && std.u64.saturating_sub(now_ns, c.fetched_ns) < CACHE_NS { .Some(c.quotas.clone()) } else { Option.None }
+        }
+        if cached is .Some(list) { return list }
+        let out: Vec<Quota> = []
+        provide { Limits.Claude } { for q in Limits.current() { out.push(q.clone()) } }
+        provide { Limits.Codex } { for q in Limits.current() { out.push(q.clone()) } }
+        provide { Limits.OpenCode } { for q in Limits.current() { out.push(q.clone()) } }
+        cache.with_mutex { mut c =>
+            c.fetched_ns = std.sys.Clock.now()
+            c.populated = true
+            c.quotas = out.clone()
+        }
+        out
+    }
+}
+
+priv fn now_moment() -> viz.types.Moment needs { std.sys.Clock } {
+    viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(raw) { (try std.json.Value.parse(raw)).ok() } else { .None }
+}
+
+priv fn get_json(url: str, token: std.Redacted<str>, extra: [(str, str)]) -> Option<std.json.Value>
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let auth = std.text.with_capacity(7 + token.expose().len)
+    auth.push("Bearer ")
+    auth.push(token.expose())
+    defer std.text.zeroize(mut auth)
+    let req = http.ClientRequest.get(url).with_header("Authorization", auth) catch {
+        e => { viz.journal.write(.Warn, .Daemon, "subscription usage request invalid", [log.OwnedField.str("why", "$e")]); return .None }
+    }
+    for (k, v) in extra {
+        req = req.with_header(k, v) catch {
+            e => { viz.journal.write(.Warn, .Daemon, "subscription usage header invalid", [log.OwnedField.str("why", "$e")]); return .None }
+        }
+    }
+    provide { http.ClientFetch(http.ClientFetchConfig.default()), http.DnsLookup } {
+        let resp = http.Client.execute(req) catch {
+            e => { viz.journal.write(.Warn, .Daemon, "subscription usage fetch failed", [log.OwnedField.str("why", e.describe())]); return .None }
+        }
+        if !resp.is_ok() { return .None }
+        let body = std.bytes.to_str(resp.body.view_of()) catch {
+            std.Malformed { .. } => { viz.journal.write(.Warn, .Daemon, "subscription usage response was not UTF-8"); return .None }
+        }
+        (try std.json.Value.parse(body)).ok()
+    }
+}
+
+priv fn percent_u8(v: f64) -> Option<u8> {
+    if !std.f64.is_finite(v) || v < 0.0 { return .None }
+    let clamped = std.f64.min(100.0, v)
+    .Some((clamped + 0.5).to_u64().to_u8())
+}
+
+priv fn parse_reset_val(v: std.json.Value) -> Option<viz.types.Moment> {
+    if v.as_i64() is .Some(n) && n > 0 {
+        // Epoch seconds vs milliseconds.
+        let ms = if n < 10_000_000_000 { n * 1000 } else { n }
+        return .Some(viz.types.Moment { ms })
+    }
+    if v.as_str() is .Some(s) {
+        let trimmed = std.text.trim(s)
+        if (try std.time.parse_rfc3339(trimmed)) is .Ok(ts) && ts.ns > 0 {
+            return .Some(viz.types.Moment { ms: ts.ns / 1_000_000 })
+        }
+    }
+    .None
+}
+
+priv fn parse_window(obj: std.json.Value) -> Option<Window> {
+    let pct: Option<u8> = .None
+    for key in ["utilization", "used_percent", "usedPercent", "used_percentage", "percent"] {
+        if pct is .None && obj.get_view(key) is .Some(v) && v.as_f64() is .Some(n) {
+            pct = percent_u8(n)
+        }
+    }
+    let .Some(used_percent) = pct else { return .None }
+    let resets_at: Option<viz.types.Moment> = .None
+    for key in ["resets_at", "resetsAt", "reset_at", "reset_time", "resetTime"] {
+        if resets_at is .None && obj.get_view(key) is .Some(v) {
+            resets_at = parse_reset_val(v.clone())
+        }
+    }
+    .Some(Window { used_percent, resets_at })
+}
+
+priv fn probe_claude() -> Option<Quota>
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let dir = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${std.sys.home_dir() ?? return .None}/.claude"
+    let creds = read_json("$dir/.credentials.json")?
+    let oauth = creds.get_view("claudeAiOauth")?
+    let token_str = oauth.get_view("accessToken")?.as_str()?
+    if token_str.is_empty() { return .None }
+    let root = get_json(CLAUDE_URL, std.Redacted.new(token_str), [("anthropic-beta", "oauth-2025-04-20")])?
+    let five_hour: Option<Window> = if root.get_view("five_hour") is .Some(w) { parse_window(w.clone()) } else { .None }
+    let weekly: Option<Window> = if root.get_view("seven_day") is .Some(w) { parse_window(w.clone()) } else { .None }
+    if five_hour is .None && weekly is .None { return .None }
+    .Some(Quota { provider: "claude", five_hour, weekly, updated_at: now_moment() })
+}
+
+priv fn probe_codex() -> Option<Quota>
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let dir = std.sys.Env.var_non_empty("CODEX_HOME") ?? "${std.sys.home_dir() ?? return .None}/.codex"
+    let creds = read_json("$dir/auth.json")?
+    let tokens = creds.get_view("tokens")?
+    let token_str = tokens.get_view("access_token")?.as_str()?
+    if token_str.is_empty() { return .None }
+    let headers: Vec<(str, str)> = []
+    if tokens.get_view("account_id") is .Some(a) && a.as_str() is .Some(acct) && !acct.is_empty() {
+        headers.push(("ChatGPT-Account-Id", acct))
+    }
+    let root = get_json(CODEX_URL, std.Redacted.new(token_str), headers)?
+    let rl = root.get_view("rate_limit") ?? root.get_view("rate_limits")?
+    let five_hour: Option<Window> = if rl.get_view("primary_window") is .Some(w) { parse_window(w.clone()) } else { .None }
+    let weekly: Option<Window> = if rl.get_view("secondary_window") is .Some(w) { parse_window(w.clone()) } else { .None }
+    if five_hour is .None && weekly is .None { return .None }
+    .Some(Quota { provider: "codex", five_hour, weekly, updated_at: now_moment() })
+}
+
+priv fn probe_opencode() -> Option<Quota>
+    needs { std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let base = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${std.sys.home_dir() ?? return .None}/.local/share"
+    let creds = read_json("$base/opencode/auth.json")?
+    let go = creds.get_view("opencode-go")?
+    let token_str = go.get_view("key")?.as_str()?
+    if token_str.is_empty() { return .None }
+    let root = get_json(OPENCODE_URL, std.Redacted.new(token_str), [])?
+    let five_hour: Option<Window> = if root.get_view("five_hour") is .Some(w) { parse_window(w.clone()) } else { .None }
+    let weekly: Option<Window> = if root.get_view("weekly") is .Some(w) { parse_window(w.clone()) } else if root.get_view("seven_day") is .Some(w) { parse_window(w.clone()) } else { .None }
+    if five_hour is .None && weekly is .None { return .None }
+    .Some(Quota { provider: "opencode", five_hour, weekly, updated_at: now_moment() })
+}

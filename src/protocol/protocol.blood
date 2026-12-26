@@ -17,6 +17,8 @@ pub enum Request {
     BranchesHere { site: viz.away.Site }
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
+    /// Subscription usage limits across providers, as reported by them.
+    Limits
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
     Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
     /// What is planned, on every machine.
@@ -186,6 +188,7 @@ pub enum Reply {
     Found { hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread> }
     /// The call was passed on.
     Calling { call: viz.types.CallId }
+    Limits { quotas: Vec<viz.limits.Quota> }
     Refused { why: str }
 }
 

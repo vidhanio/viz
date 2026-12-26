@@ -602,7 +602,7 @@ test "a branch moves between real repositories with its commits, and staged and 
         } {
             provide { viz.forge.Forge.None, viz.blobs.Blobs.Memory, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
                 provide { sql.sqlite.Memory, viz.blobs.Blobs.Memory, viz.git.Git.Program("$dir/here", .None) } {
-                    provide { InMemory(config, 2) } {
+                    provide { viz.limits.Limits.None, InMemory(config, 2) } {
                         let id = sh("new --dir $dir/near traveller")?
                         let _ = sh("send $id hello")?
                         settle()

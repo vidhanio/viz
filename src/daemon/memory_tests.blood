@@ -69,7 +69,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let root = sh("new lead")?
             let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
             let one = sh("new --branch one first", .Some(parent))?
@@ -104,7 +104,7 @@ test "a busy thread keeps a prompt until its tool is done, or cuts itself off fo
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send $id 'hello there'")? == "" && sh("wait $id")?.contains("echo: hello there")
             assert sh("send $id wait-cancel")? == ""
@@ -141,7 +141,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new models")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -173,7 +173,7 @@ test "undone turns are forgotten until redone, with what they did to files" (see
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("undo $id")? == "viz: there is nothing to undo"
             for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
@@ -212,7 +212,7 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
-            provide { Links.None, InMemory(config, seed) } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
                 let id = ""
                 while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
                 for prompt in ["'run echo hi > made'", "'good morning'"] {
@@ -234,7 +234,7 @@ test "a search finds old turns by their words and ignores what isn't one" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, InMemory(config, 1) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
             let id = sh("new 'from the shell'")?
             let _ = sh("send $id 'remember the milk'")?
             settle()
@@ -251,7 +251,7 @@ test "a permission is granted without asking" (seed: u64) {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id choose")?
             assert sh("wait $id")?.contains("selected") && statuses(id)? == "completed"
@@ -266,7 +266,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, InMemory(config, 1) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
             // It reads about viz there, so it isn't told twice.
@@ -298,7 +298,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     } {
         let config = settings(seed)?
         let ids: Vec<str> = []
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             for _ in 0..12 { ids.push(sh("new t")?) }
             ids.push(bot("relay")?)
             for id in ids { let _ = sh("send $id wait-cancel")? }
@@ -307,7 +307,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
             let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
             assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
         }
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
             let _ = sh("send ${ids[0]} 'back again'")?
             settle()
@@ -324,7 +324,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id hang")?
             settle()
@@ -348,7 +348,7 @@ test "redo brings back what was last undone, never a branch that was given up" (
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
                 let printed = sh(order)?
@@ -372,7 +372,7 @@ test "a thread whose harness lost the session carries on with what was said" (se
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -393,7 +393,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
             let offered = sh("settings mock")?
             assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")
@@ -429,7 +429,7 @@ test "threads never share a session, whoever else asks their harness something" 
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let first = sh("new --effort high first")?
             let _ = sh("send $first options")?
             settle()
@@ -450,7 +450,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
     } {
         let config = settings(seed)?
         let id = ""
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             id = sh("new t")?
             assert callable(id)? == ""
             let _ = sh("send $id plans")?
@@ -475,7 +475,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
             assert callable(id)? == ""
         }
         // Commands are only known again once the harness ran. Plans were stored.
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             assert callable(id)? == "" && sh("show $id")?.contains("*plan in docs/plan.md*")
             let _ = sh("send $id hello")?
             settle()
@@ -501,7 +501,7 @@ test "a harness title names only a thread whose title nobody chose, in either ve
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
-            provide { Links.None, InMemory(config, 1) } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
                 // The TUI's prompt snippet is only a first guess.
                 let thread = match viz.client.Daemon.ask(.Create {
                     wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false },
@@ -544,7 +544,7 @@ test "a notice reaches clients and is no part of the thread, in either version" 
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
-            provide { Links.None, InMemory(config, 1) } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
                 let id = sh("new t")?
                 let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
                 let _ = sh("send $id notice")?
@@ -582,7 +582,7 @@ test "new worktrees start at their chosen base with only the edits requested" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, InMemory(config, 1) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
             let here = sh("new here")?
             works_through(here, ["echo old > file", "git commit Begin", "git switch release", "echo release > version", "git commit Release",
                 "git switch main", "echo edited > file", "echo half > loose"])?
@@ -618,7 +618,7 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
     } {
         let config = settings(seed)?
         std.sys.write_text("/repo/old", "one\n")?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             // Before the first commit everything is new.
             assert patched(sh("diff --uncommitted $id")?) == "old" && sh("diff --branch $id")? == sh("diff --uncommitted $id")?
@@ -683,7 +683,7 @@ test "what is attached reaches the agent in the order it was written, in either 
         std.sys.Fs.write("/repo/again.png", png)?
         std.sys.write_text("/repo/my notes.txt", "remember")?
         std.sys.write_text("/repo/src/screen.blood", "")?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send --attach shot.png --attach 'my notes.txt' --attach /repo/again.png $id look")? == ""
             let shown = sh("wait $id")?
@@ -732,7 +732,7 @@ test "a harness that takes no images gets links to them" (seed: u64) {
         let config = settings_from(CONFIG.replace(r#"["mock"]"#, if seed % 2 == 0 { r#"["mock", "--blind"]"# } else { r#"["mock", "--v1", "--blind"]"# }))?
         let png = picture(4, [30, 200, 30, 255])?
         std.sys.Fs.write("/repo/shot.png", png)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send --attach shot.png $id look")? == ""
             assert sh("wait $id")?.contains("[link image file://${viz.blobs.Blobs.path(viz.blobs.Digest.of(png))}]")
@@ -754,7 +754,7 @@ test "nothing too big or unknown is attached" {
         big.push(0)
         std.sys.Fs.write("/repo/over", big)?
         std.sys.write_text("/repo/c", "one more")?
-        provide { Links.None, InMemory(config, 0) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
             let id = sh("new t")?
             assert sh("send --attach over $id look")? == "viz: /repo/over is over 20 MiB, the most viz attaches"
             assert (try viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: big, mime: "" })) is .Err(.Refused { .. })
@@ -781,7 +781,7 @@ test "git failing while someone looks says so, and looking again works" (seed: u
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
-            provide { Links.None, InMemory(config, seed) } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
                 let id = sh("new t")?
                 std.sys.write_text("/repo/made", "hi\n")?
                 let failed = 0u64
@@ -820,7 +820,7 @@ test "chosen files are committed, pushed and pulled, and everything else stays a
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("commit -m 'Say so' $id")? == "viz: name the files to commit, or say --all if there are any"
             assert sh("commit -m 'Say so' $id one nowhere")? == "viz: there is nothing to commit in nowhere"
@@ -863,7 +863,7 @@ test "a commit is refused when the folder isn't as it was seen, when a hook obje
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let before = seen_now(id)?
             std.sys.write_text("/repo/two", "edited since\n")?
@@ -909,7 +909,7 @@ test "a harness writes a commit message, and the thread never hears of it" (seed
     } {
         let config = settings(seed)?
         let _ = half_done()?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id hello")?
             settle()
@@ -942,7 +942,7 @@ test "a commit, a push and a pull lose nothing wherever git fails, and trying ag
                 let config = settings(seed / 8)?
                 let repo = half_done()?
                 provide { viz.git.Git.Faulty } {
-                    provide { Links.None, InMemory(config, seed) } {
+                    provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
                         let id = sh("new t")?
                         if id.starts_with("viz: ") { id = sh("new t")? }
                         // Each is tried until the folder says that it is done. That takes one more try at most.
@@ -982,7 +982,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         let repo = half_done()?
         let seen = ""
         let id = ""
-        provide { Links.None, InMemory(config, 1) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
             id = sh("new t")?
             seen = seen_now(id)?
             assert sh("commit --all -m Done $id")?.len() == 40 && sh("push $id")? == ""
@@ -990,7 +990,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
         // The commit was there, and viz went before it could say so.
         viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Commit { paths: ["one", "two", "new"], message: "Done" })?
-        provide { Links.None, InMemory(config, 2) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 2) } {
             assert viz.store.deeds()?.is_empty() && sh("checkout $id")?.contains("\tDone\n") && sh("checkout $id")?.contains("next\tNothing")
             repo.push_elsewhere("one", "theirs\n", viz.types.Moment { ms: 1 })?
             assert sh("checkout --fetch $id")?.contains("next\tPull 1 commit")
@@ -998,7 +998,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         }
         viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Pull)?
         std.sys.write_text("/repo/one", "theirs\n")?
-        provide { Links.None, InMemory(config, 3) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 3) } {
             assert viz.store.deeds()?.is_empty() && std.sys.Fs.read_text("/repo/one")? == "one, changed\n"
             assert sh("checkout $id")?.contains("next\tPull 1 commit") && sh("pull $id")? == "" && std.sys.Fs.read_text("/repo/one")? == "theirs\n"
         }
@@ -1014,7 +1014,7 @@ test "files are found by some letters of their path, where a thread works or any
         let config = settings()?
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood", "src/screen/view.blood"] { std.sys.write_text("/repo/$path", "")? }
-        provide { Links.None, InMemory(config, 0) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
             assert std.text.lines(sh("files")?).len() == 4
             assert sh("files edit")? == "src/screen/editor.blood"
             assert std.text.lines(sh("files scrblood")?) == ["src/screen/view.blood", "src/screen/editor.blood"]
@@ -1046,6 +1046,7 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
         .Create { wish } if wish.worktree is .Some(new) && new.branch is .None => .ByCli("new --worktree title")
         .Create { .. } => .ByCli("new --as flash --harness mock --model large --effort high --mode plan --branch work --base main --copy-uncommitted --on laptop --dir /repo title")
         .Harnesses { .. } => .ByCli("harnesses --on laptop")
+        .Limits => .ByCli("limits")
         .Settings { .. } => .ByCli("settings --on laptop mock")
         .Timers => .ByCli("timers")
         .Forget { .. } => .ByCli("forget --on laptop 1")
@@ -1130,6 +1131,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
             ],
         } },
         .Harnesses { on: .Some(laptop.clone()) },
+        .Limits,
         .Settings { on: .Some(laptop.clone()), harness: .Some(mock.clone()) },
         .Timers,
         .Forget { timer: viz.types.TimerId.new(1), on: .Some(laptop.clone()) },
@@ -1208,7 +1210,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
-        provide { Links.None, InMemory(config, 1) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
             let harnesses = sh("harnesses")?
             assert harnesses.contains("mock\tmock\tdefault") && harnesses.contains("spare\tspare")
             let id = sh("new Original")?
@@ -1235,7 +1237,7 @@ test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty b
         std.sys.write_text("/repo/other", "stay\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let main_t = sh("new main")?
             // 1. Squash land on a linked worktree.
             let sq = sh("new --branch feat/squash 'Squash work'")?
@@ -1332,7 +1334,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
                 let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
                 let wt = ""
                 let wt_dir = ""
-                provide { Links.None, InMemory(config, seed) } {
+                provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
                     wt = sh("new --branch feat/fault Fault")?
                     let wt_id = viz.types.ThreadId.new(std.num.parse_i64(wt)?)
                     let .Shown { thread: wt_thread, .. } = viz.client.Daemon.ask(.To { thread: wt_id, ask: .Show })? else { assert false; return }
@@ -1342,7 +1344,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
                     let _ = wt_repo.commit("Add file", viz.types.Moment { ms: 1 })?
                 }
                 provide { viz.git.Git.Faulty } {
-                    provide { Links.None, InMemory(config, seed + 1) } {
+                    provide { Links.None, viz.limits.Limits.None, InMemory(config, seed + 1) } {
                         // Retry land until main has the landed file.
                         let tries = 0u64
                         while !std.sys.Fs.exists("/repo/added")? {
@@ -1382,7 +1384,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let id = sh("new --branch fix/pr 'PR work'")?
             works_through(id, ["echo ok > ready", "git commit Ready for PR"])?
 
@@ -1415,7 +1417,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
         }
         // Forge.None refuses `viz pr` cleanly and never breaks `viz checkout`.
         provide { viz.forge.Forge.None } {
-            provide { Links.None, InMemory(config, seed + 1) } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed + 1) } {
                 let id = sh("new --branch fix/nogh 'No gh'")?
                 works_through(id, ["echo x > x", "git commit Add x"])?
                 assert sh("checkout $id")?.contains("branch\tfix/nogh")
@@ -1443,7 +1445,7 @@ model = "large"
 effort = "high"
 mode = "plan"
 "#)?
-        provide { Links.None, InMemory(config, 0) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
             assert sh("new --as missing oops")? == "viz: unknown preset missing"
             let one = sh("new --as flash fast")?
             let two = sh("new --as flash --harness mock --model small --mode build other")?
@@ -1466,7 +1468,7 @@ test "a tree reports each session once and stopping it returns all waiting promp
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, InMemory(config, 0) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
             let root = sh("new root")?
             let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
             let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
@@ -1488,6 +1490,35 @@ test "a tree reports each session once and stopping it returns all waiting promp
             settle()
             assert statuses(root)? == "completed cancelled" && statuses(child)? == "completed cancelled"
             assert statuses(leaf)? == "completed completed cancelled" && statuses(other)? == "running"
+        }
+    }
+}
+
+test "subscription usage limits report only what providers say and never guess missing windows" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        let quotas: Vec<viz.limits.Quota> = [
+            viz.limits.Quota {
+                provider: "claude",
+                five_hour: .Some(viz.limits.Window { used_percent: 42 }),
+                weekly: .Some(viz.limits.Window { used_percent: 18 }),
+                updated_at: viz.types.Moment { ms: 1000 },
+            },
+            viz.limits.Quota {
+                provider: "codex",
+                five_hour: .Some(viz.limits.Window { used_percent: 88 }),
+                weekly: .None,
+                updated_at: viz.types.Moment { ms: 1000 },
+            },
+        ]
+        provide { Links.None, viz.limits.Limits.Memory(quotas), InMemory(config, 1) } {
+            let out = sh("limits")?
+            assert out.contains("claude\t5h:42%\t7d:18%")
+            assert out.contains("codex\t5h:88%\t7d:-")
         }
     }
 }

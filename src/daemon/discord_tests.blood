@@ -84,7 +84,7 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             let hello = say(VEE, DIRECT, "hello ava")?
             settle()
             assert shows("ava", "hello ava")? && shows("ava", "$hello")? && !shows("ben", "hello")?
@@ -119,7 +119,7 @@ test "bots on Discord talk to each other, and join in only where they just spoke
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             settle()
             let asked = say(VEE, GENERAL, "<@$AVA> run viz discord send $GENERAL 'morning @ben'")?
             settle()
@@ -147,7 +147,7 @@ test "a bot whose Discord connection keeps breaking hears everything once, in or
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
-        provide { Links.None, InMemory(config, seed) } {
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
             settle()
             let rng = std.rand.seeded(seed)
             let expected: Vec<str> = []

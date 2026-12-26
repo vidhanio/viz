@@ -67,12 +67,13 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
 
 /// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
 fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
-    needs { Desk, Links, Pool, viz.blobs.Blobs, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Desk, Links, Pool, viz.blobs.Blobs, std.Log, viz.forge.Forge, viz.git.Git, viz.limits.Limits } fails { sql.Error, viz.away.Silence }
 {
     let step = Desk.begin(request)?
     loop {
         step = match step {
             .Answered(reply) => return reply
+            .CheckLimits => return .Limits { quotas: viz.limits.Limits.current() }
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => {
                 let outcome = try run_errand(errand)

@@ -97,7 +97,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "run echo hi > made")
@@ -151,7 +151,7 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
     } {
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/")?
             watch(mut s)
             write(mut s, "one two")
@@ -185,7 +185,7 @@ test "screen shows a bot's thread as a chat, and all of it when asked for detail
     } {
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/")?
             watch(mut s)
             let ava = s.model.threads.find_index({ t => t.title == "ava" }) ?? 0
@@ -256,7 +256,7 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
                 viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
             } {
                 let config = one_repo()?
-                provide { viz.daemon.Links.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+                provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
             }
             if !struck { break }
             n += 8
@@ -272,7 +272,7 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -310,7 +310,7 @@ test "screen walks through a form with the keyboard, and the agent hears every a
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "survey")
@@ -357,7 +357,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             lead(mut s, 'g')
@@ -457,7 +457,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             for prompt in ["run echo a > made", "run echo one > old"] { say(mut s, prompt); watch(mut s) }
@@ -584,7 +584,7 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/old", "half\n")?
         std.sys.write_text("/repo/loose", "new\n")?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "/worktree")
@@ -622,7 +622,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             // A thread in a worktree of its own begins with the whole branch.
             let wish = viz.protocol.Wish { from: "/repo", title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
             let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
@@ -687,7 +687,7 @@ test "screen keeps a draft for each tab, and renames a thread without losing it"
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "first one")
@@ -732,7 +732,7 @@ test "screen starts a thread on another machine, and says where it is" {
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
                 let here = viz.config.load("/config.toml", "/")?
-                provide { viz.daemon.InMemory(here, 2) } {
+                provide { viz.limits.Limits.None, viz.daemon.InMemory(here, 2) } {
                     let s = begin("/repo")?
                     watch(mut s)
                     // What was started there is listed here, beside what is started here.
@@ -793,7 +793,7 @@ test "screen picks one of another machine's repositories, and moves a thread the
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
                 let here = viz.config.load("/config.toml", "/")?
-                provide { viz.daemon.InMemory(here, 2) } {
+                provide { viz.limits.Limits.None, viz.daemon.InMemory(here, 2) } {
                     let s = begin("/repo")?
                     watch(mut s)
                     say(mut s, "/machine")
@@ -851,7 +851,7 @@ test "screen calls an agent's commands, follows its plans, and sends its owner t
             std.sys.write_text("/config.toml", std.sys.Fs.read_text("/config.toml")?.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#))?
             config = viz.config.load("/config.toml", "/")?
         }
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -910,7 +910,7 @@ test "screen takes its harness's title until the owner names the thread, and sho
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = one_repo_of(v1)?
-            provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
                 let s = begin("/repo")?
                 watch(mut s)
                 // The prompt is only a first title for a new thread.
@@ -948,7 +948,7 @@ test "screen can archive and delete threads, and moves on to the next one" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "first thread")
@@ -988,7 +988,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
         std.sys.write_text("/repo/shared", "base\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             // 1. Linked worktree: draft & open PR via `r`, see PR + checks in top line and sidebar, then squash land via `m` and clear via `g`.
             let wish1 = viz.protocol.Wish { from: "/repo", title: "Login fix", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) }
             let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: wish1 })? else { fail std.NotFound {} }
@@ -1093,7 +1093,7 @@ test "screen offers files after an @, and keeps the one picked whole" (seed: u64
         let config = one_repo_of(seed % 2 == 0)?
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood"] { std.sys.write_text("/repo/$path", "")? }
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "look at @")
@@ -1159,7 +1159,7 @@ test "screen pastes a picture into the prompt, and shows it in the conversation"
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", red), std.sys.SystemStdio,
     } {
         let config = one_repo_of(seed % 2 == 0)?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "what is ")
@@ -1206,7 +1206,7 @@ test "screen asks a terminal that can for its clipboard, whatever pieces the ans
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             s.clipboard.works = true
@@ -1272,7 +1272,7 @@ test "screen styles live Markdown in the composer, continues lists and quotes, a
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
 
@@ -1389,7 +1389,7 @@ test "screen cycles through waiting questions with Ctrl+X j" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             act(mut s, 'x', terminal.MOD_CTRL)
@@ -1422,7 +1422,7 @@ test "screen shows the cost of a child beside its parent's own session cost" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "preview")
@@ -1435,6 +1435,36 @@ test "screen shows the cost of a child beside its parent's own session cost" {
                 watch(mut s)
                 assert_shows(mut s, ["0.08 USD", "Tree cost", "0.16 USD"])
             }
+        }
+    }
+}
+
+test "screen shows 5-hour and weekly subscription usage limits in the bottom-left sidebar" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        let quotas: Vec<viz.limits.Quota> = [
+            viz.limits.Quota {
+                provider: "claude",
+                five_hour: .Some(viz.limits.Window { used_percent: 42 }),
+                weekly: .Some(viz.limits.Window { used_percent: 18 }),
+                updated_at: viz.types.Moment { ms: 1000 },
+            },
+            viz.limits.Quota {
+                provider: "codex",
+                five_hour: .Some(viz.limits.Window { used_percent: 90 }),
+                weekly: .None,
+                updated_at: viz.types.Moment { ms: 1000 },
+            },
+        ]
+        provide { viz.daemon.Links.None, viz.limits.Limits.Memory(quotas), viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            assert_shows(mut s, ["Limits", "claude", "5h 42%", "7d 18%", "codex", "5h 90%"])
+            assert_hides(mut s, ["7d 0%"])
         }
     }
 }

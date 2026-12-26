@@ -75,7 +75,7 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
   a turn's are added up, and nothing else is. Look at it again once it is stable.
 - **Not worth taking from T3 Code:** compacting idle threads by itself, countdowns to when a cache expires, and reading harnesses' own
   history files.
-- **Subscription usage limits:** 5-hour and weekly limits in the bottom-left, behind one Blood service (one layer per provider, fake for tests).
+- **Subscription usage limits:** Done — 5-hour and weekly limits in the bottom-left behind `viz.limits.Limits` (one layer per provider, `Limits.Memory` for tests, `viz limits` CLI).
 
 ### 7. Polish
 - **Screen cleanup & comfort:** Expandable tool output; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.

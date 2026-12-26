@@ -17,6 +17,8 @@ pub enum Step {
     Propose(PrOrder)
     /// Have Git ask the remote what is new, and begin on `request` whether it could or not.
     Fetch { watch: viz.git.Watch, request: viz.protocol.Request }
+    /// Ask the configured subscription providers for their current usage limits.
+    CheckLimits
     /// It was asked, but the answer was lost, and nobody can know whether it was done.
     Unknown
 }
@@ -84,6 +86,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .ReceiveMove { parcel } => w.take_in(parcel, now)?
         .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
         .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
+        .Limits => return .CheckLimits
         .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
         .Settings { on: .None, harness } => return w.offers(harness)
         .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })

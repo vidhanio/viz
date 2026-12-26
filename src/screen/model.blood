@@ -330,6 +330,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.finding = .Some(Finding { paths: paths.clone(), ..open.clone() })
             s.cursor = 0
         }
+        .Limits { quotas } => s.model.quotas = quotas.clone()
         .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw

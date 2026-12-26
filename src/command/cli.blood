@@ -36,6 +36,8 @@ pub enum Cli {
         @cli.Command(value_name: "MACHINE", help: "List branches in another machine's checkout")
         on: Option<viz.types.MachineName>
     }
+    @cli.Command(help: "Print reported 5-hour and weekly subscription usage limits")
+    Limits
     @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
         @cli.Command(long: "as", value_name: "PRESET", help: "Start with this preset on the machine that runs the thread")
@@ -385,6 +387,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Threads => .Threads
         .Harnesses { on } => .Harnesses { on: on.clone() }
         .Branches { on, dir } => .Branches { from: here.dir.clone(), on: on.clone(), dir: dir.clone() }
+        .Limits => .Limits
         .New { preset, harness, model, effort, mode, worktree, branch, base, copy_uncommitted, on, dir, title } => .Create { wish: viz.protocol.Wish {
             on: on.clone(), from: here.dir.clone(), dir: dir.clone(), harness: harness.clone(), title: title.clone(),
             worktree: if worktree || branch is .Some {
