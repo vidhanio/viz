@@ -163,7 +163,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     v.col(width: .Fill, height: cells(lines + 2 * AIR), padding: tui.Insets { top: AIR.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
         if answering && s.asking is .Some(open) {
             v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
-        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint, s.in_panel()) }
+        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint, draft(s.editor.text()), s.in_panel()) }
         s.prompt_pane = match s.asking {
             .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
             _ => Pane { top: s.composer_top, ..box }

@@ -68,6 +68,28 @@ priv fn assert_hides(mut s: Screen, words: [str]) needs { std.test.Asserts, std.
         assert !app.contains(word) }
 }
 
+/// The last SGR sequence before the first `word` in the captured frame.
+priv fn sgr_before(app: tui.TestApp<Msg>, word: str) -> str {
+    let ansi = app.ansi_str()
+    let at = std.text.find(ansi, word) ?? 0
+    let bytes: [u8] = ansi
+    let i = at
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 27u8 && i + 1 < bytes.len && bytes[i + 1] == 91u8 {
+            let j = i + 2
+            while j < bytes.len && (bytes[j] < 64u8 || bytes[j] > 126u8) { j += 1 }
+            if j < bytes.len && bytes[j] == 109u8 { return ansi[i..j + 1].clone() }
+        }
+    }
+    ""
+}
+
+/// Whether the SGR before `word` carries `part`.
+priv fn styled(app: tui.TestApp<Msg>, word: str, part: str) -> bool {
+    sgr_before(app, word).contains(part)
+}
+
 test "screen follows a conversation from the first prompt through an edit, a question and steering" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
@@ -1241,4 +1263,121 @@ priv fn hears(mut s: Screen, answer: str) needs { Tty, viz.client.Daemon, std.te
         at += 7
     }
     assert partial.is_empty()
+}
+
+test "screen styles live Markdown in the composer, continues lists and quotes, and sends the exact draft" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+
+            // Shift+Enter and Alt+Enter continue lists and quotes at the caret.
+            write(mut s, "- first")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "- first\n- "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "- first\n"
+            s.editor.clear()
+            write(mut s, "1. one")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+            assert s.editor.text() == "1. one\n2. "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+            assert s.editor.text() == "1. one\n"
+            s.editor.clear()
+            write(mut s, "> note")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> note\n> "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> note\n"
+            s.editor.clear()
+            write(mut s, "  - indented")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "  - indented\n  - "
+            s.editor.clear()
+            write(mut s, "> > nested")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> > nested\n> > "
+
+            // Nothing is continued inside a fenced code block.
+            s.editor.clear()
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "- inside")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "```\n- inside\n"
+            s.editor.clear()
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "> inside")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "```\n> inside\n"
+
+            // Markdown is painted with semantic styles: faint delimiters, accents, code and quotes.
+            s.editor.clear()
+            let md = "# Heading with a long tailword that definitely wraps around the prompt width\n**Bold** *Italic* `code` and words that make this line long enough to wrap too\n```\nfenced\n```\n- item\n1. first\n> quote"
+            write(mut s, "# Heading with a long tailword that definitely wraps around the prompt width")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "**Bold** *Italic* `code` and words that make this line long enough to wrap too")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "fenced")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "- item")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            write(mut s, "1. first")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            write(mut s, "> quote")
+            assert s.editor.text() == md
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let _ = app.draw() { v => draw(mut s, mut v) }
+            assert app.contains("Heading") && app.contains("tailword") && app.contains("Bold") && app.contains("Italic")
+            assert app.contains("fenced") && app.contains("item") && app.contains("first") && app.contains("quote")
+            let faint = "38;2;115;120;127"
+            assert styled(app, "# ", faint) && !styled(app, "# ", "1;")
+            assert styled(app, "Heading", "1;") && styled(app, "Heading", "38;2;232;96;91")
+            assert styled(app, "**", faint) && styled(app, "Bold", "1;") && styled(app, "Bold", "38;2;222;226;231")
+            assert styled(app, "*", faint) && styled(app, "Italic", "3;")
+            assert styled(app, "`", faint) && styled(app, "code", "38;2;147;186;237") && styled(app, "code", "48;2;8;11;15")
+            assert styled(app, "```", faint) && styled(app, "```", "48;2;8;11;15")
+            assert styled(app, "fenced", "38;2;147;186;237") && styled(app, "fenced", "48;2;8;11;15")
+            assert styled(app, "- ", faint) && styled(app, "1. ", faint)
+            assert styled(app, "> ", faint) && styled(app, "quote", "38;2;154;159;166")
+
+            // Selecting all across wrapped Markdown highlights cleanly over syntax spans, and cuts and pastes exactly.
+            act(mut s, 'a', terminal.MOD_CTRL)
+            let picked = tui.TestApp.new<Msg>(140, 40)
+            let _ = picked.draw() { v => draw(mut s, mut v) }
+            assert styled(picked, "width", "48;2;35;41;48") && styled(picked, "width", "38;2;222;226;231")
+            assert !styled(picked, "width", "232;96;91")
+            assert !picked.ansi_str().contains("48;2;8;11;15")
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert Tty.paste() == .Some(md.clone()) && s.editor.is_empty()
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.editor.text() == md
+
+            // Plain Enter sends the composed Markdown exactly to the daemon.
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.editor.is_empty()
+            let id = s.model.active ?? fail std.NotFound {}
+            if viz.client.Daemon.ask(.To { thread: id, ask: .Show })? is .Shown { turns, .. } {
+                assert turns[turns.len() - 1].turn.prompt == md
+            } else {
+                assert false
+            }
+        }
+    }
 }

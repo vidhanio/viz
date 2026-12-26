@@ -219,7 +219,12 @@ fn Editor.press(mut e: Editor, code: u32, mods: u8) -> bool {
     if code == terminal.KEY_END { e.go(if ctrl { text.len() } else { end }, shift); return false }
     if code == terminal.KEY_BACKSPACE { return if from < to { e.insert("") } else { e.replace(before, caret, "") } }
     if code == terminal.KEY_DELETE { return if from < to { e.insert("") } else { e.replace(caret, after, "") } }
-    if code == terminal.KEY_ENTER || code == 10 || ctrl && letter_of(code) == 'j' { return !e.one_line && e.insert("\n") }
+    if code == terminal.KEY_ENTER || code == 10 || ctrl && letter_of(code) == 'j' {
+        if e.one_line { return false }
+        if from < to { return e.insert("\n") }
+        let next = draft_newline(text, caret)
+        return e.replace(next.from, caret, next.text)
+    }
     if ctrl {
         match letter_of(code) {
             'a' => { e.picked = ui.doc.Selection { anchor: 0, caret: text.len() } }
