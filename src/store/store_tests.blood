@@ -285,10 +285,33 @@ test "a thread is listed with its settings after an upgrade that stops keeping h
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let before = [step.clone() for step in migrations() if step.version < 9]
         let _ = sql.migrate(before)?
-        let id = add_thread("a", 1)?
+        let id = sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('a', '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
         let _ = sql"INSERT INTO seats (thread, harness, picks, shown) VALUES ($id, 'claude', '[{\"key\":\"model\",\"value\":\"big\"}]', '[{\"stale\":1}]')".exec()?
         migrate()?
         assert [s.value.clone() for s in (thread(id)? ?? fail std.NotFound {}).settings.all] == ["big"]
+    }
+}
+
+test "only an unlocked thread takes the title its harness chose, and a manual rename locks it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let before = [step.clone() for step in migrations() if step.version < 10]
+        let _ = sql.migrate(before)?
+        let old = sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('named', '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
+        migrate()?
+        // Threads from before the column keep the name their owner gave them.
+        assert !auto_rename_thread(old, "chosen")?
+        assert (thread(old)? ?? fail std.NotFound {}).title == "named"
+        let free = create_thread(NewThread { title: "first", title_locked: false, repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(2))?
+        assert !auto_rename_thread(free, "first")?
+        assert auto_rename_thread(free, "chosen")?
+        assert !auto_rename_thread(free, "chosen")?
+        assert (thread(free)? ?? fail std.NotFound {}).title == "chosen"
+        rename_thread(free, "mine")?
+        assert !auto_rename_thread(free, "again")?
+        assert (thread(free)? ?? fail std.NotFound {}).title == "mine"
+        let locked = create_thread(NewThread { title: "explicit", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("claude") }, at(2))?
+        assert !auto_rename_thread(locked, "harness")?
+        assert (thread(locked)? ?? fail std.NotFound {}).title == "explicit"
     }
 }
 

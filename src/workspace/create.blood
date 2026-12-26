@@ -39,7 +39,8 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
     let dir = dir_of(wish)
     let at = place(dir, wish.branch) catch { e => return refused("$dir: ${e.message()}") }
     let id = viz.store.create_thread(viz.store.NewThread {
-        id: if ready is .Some(all) { .Some(all.thread) } else { .None }, title: wish.title.clone(), repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent: wish.parent, started_as: key.clone(),
+        id: if ready is .Some(all) { .Some(all.thread) } else { .None }, title: wish.title.clone(), title_locked: wish.title_locked,
+        repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent: wish.parent, started_as: key.clone(),
     }, now)?
     if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
         for sibling in viz.store.note_origin(at.root, origin)? { if sibling != id { w.thread_changed(sibling)? } }

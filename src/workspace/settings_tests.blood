@@ -21,7 +21,7 @@ priv fn chosen(id: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.
 
 /// Runs a whole turn as a harness that offers two models, and returns what it was started with.
 priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session: str, answer: str) -> viz.run.Spec
-    needs { sql.Db, viz.git.Git } fails { sql.Error, std.NotFound }
+    needs { sql.Db, viz.git.Git, std.Log } fails { sql.Error, std.NotFound }
 {
     let _ = w.handle(.To { thread, ask: .Send { prompt: prompt.clone() } }, at(2))?
     let starts = w.take_starts()
@@ -34,7 +34,7 @@ priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session:
 }
 
 test "a thread takes its conversation to another harness, and back to the session it left" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let claude = viz.types.HarnessName.new("claude")
         let codex = viz.types.HarnessName.new("codex")
@@ -53,7 +53,7 @@ test "a thread takes its conversation to another harness, and back to the sessio
 }
 
 test "a pick is checked, kept for the next turn, and inherited only by children" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
         assert w.handle(.To { thread, ask: .Set { harness: .None, picks: [pick("model", "huge")] } }, at(4))? is .Refused { .. }
@@ -70,7 +70,7 @@ test "a pick is checked, kept for the next turn, and inherited only by children"
 }
 
 test "looking at what another harness offers changes nothing in the thread" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let codex = viz.types.HarnessName.new("codex")
         let before = viz.store.thread(thread)?
@@ -81,7 +81,7 @@ test "looking at what another harness offers changes nothing in the thread" {
 }
 
 test "a session opened by looking knows nothing of the conversation, unless it is the one that had it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let _ = work(mut w, thread, "first", "c1", "one")?
         let look = viz.protocol.Request.To { thread: thread, ask: .Settings {} }
@@ -96,7 +96,7 @@ test "a session opened by looking knows nothing of the conversation, unless it i
 }
 
 test "an agent is told its own thread's number from the start, and what is new to a session is known" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let first = work(mut w, thread, "first", "c1", "one")?
         assert first.first && first.place.brief is .Some(brief) && brief.contains("as thread $thread.")

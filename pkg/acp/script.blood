@@ -19,6 +19,8 @@
 ///   visit          asks its owner to go to a page, and repeats whether they did
 ///   visited        the same, and hears from the page itself that they were there
 ///   announce       sends a notice, and gives the session a title
+///   notice         only sends a notice
+///   title          only gives the session a title
 ///   break          fails, and says why
 ///   terminal       runs something in a terminal that returns 2. Only v2 has those; in v1 the tool says it itself
 ///   wait-cancel    runs until it is cancelled
@@ -175,6 +177,8 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "visit" => [.Url { id: "page", message: "Sign in to the forge", url: "https://forge.test/login" }]
         "visited" => [.Url { id: "page", message: "Sign in to the forge", url: "https://forge.test/login" }, .Visited { id: "page" }]
         "announce" => [.Notice { severity: .Warning, title: "The disk is nearly full" }, .Title("Tidying up"), done]
+        "notice" => [.Notice { severity: .Warning, title: "The disk is nearly full" }, done]
+        "title" => [.Title("Tidying up"), done]
         "break" => [.Say("Wait."), .Fail { why: "the model is gone" }]
         "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
         "wait-cancel" => []

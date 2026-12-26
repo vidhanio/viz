@@ -63,7 +63,7 @@ priv fn reads(order: str) -> Vec<str> fails { acp.Error } {
 }
 
 test "a harness says the same whichever version of ACP it speaks" {
-    for order in ["hello", "preview", "compact", "shrink", "/compact", "ask", "survey", "choose", "options", "brief", "replan", "announce", "plans", "unplan", "teach", "forget", "visit", "visited", "terminal", "run jq", "work jq", "wait-cancel", "hang"] {
+    for order in ["hello", "preview", "compact", "shrink", "/compact", "ask", "survey", "choose", "options", "brief", "replan", "announce", "plans", "unplan", "teach", "forget", "visit", "visited", "notice", "title", "terminal", "run jq", "work jq", "wait-cancel", "hang"] {
         let (old, new) = (hears(order, .V1)?, hears(order, .V2)?)
         assert "$order: $old" == "$order: $new"
         assert !new.is_empty() && new[0] == .State(.Running)
@@ -593,4 +593,54 @@ test "a harness may send its owner to a page, and hearing that they were there e
             assert sent(mut h).contains(action)
         }
     }
+}
+
+test "a session title is trimmed and fitted, and one that says nothing is ignored" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, _, _) = opened(version)?
+        assert tells(mut h, r#"{"sessionUpdate":"session_info_update","title":"  New\n title  "}"#, "scripted")? == [.News(.Title("New title"))]
+        for quiet in [
+            r#"{"sessionUpdate":"session_info_update","title":"   \n"}"#,
+            r#"{"sessionUpdate":"session_info_update","title":null}"#,
+            r#"{"sessionUpdate":"session_info_update","updatedAt":"now"}"#,
+        ] {
+            assert tells(mut h, quiet, "scripted")?.is_empty()
+        }
+        let long = "x".repeat(100)
+        assert tells(mut h, "{\"sessionUpdate\":\"session_info_update\",\"title\":\"$long\"}", "scripted")? == [.News(.Title("${"x".repeat(TITLE_MAX)}…"))]
+    }
+}
+
+test "a notice keeps its severity, title and description in either version" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, _, _) = opened(version)?
+        assert tells(mut h, r#"{"sessionUpdate":"notice","severity":"warning","title":"Disk","description":"98% full"}"#, "scripted")?
+            == [.News(.Notice { severity: .Warning, title: "Disk", description: .Some("98% full") })]
+        assert tells(mut h, r#"{"sessionUpdate":"notice","severity":"error","title":"Broke"}"#, "scripted")?
+            == [.News(.Notice { severity: .Error, title: "Broke", description: .None })]
+    }
+}
+
+test "a harness that takes titles is told the owner's, and one that doesn't is left alone" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, p, _) = opened(version)?
+        h.set_title("New")
+        assert method_of(mut h) == "session/set_title"
+        // The title it took is already known here.
+        assert h.receive(r#"{"jsonrpc":"2.0","id":3,"result":{"title":"New"}}"#)?.is_empty()
+        // A refusal is no reason to give up on the session.
+        h.set_title("Again")
+        assert method_of(mut h) == "session/set_title"
+        assert h.receive(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"no"}}"#)?.is_empty()
+        let _ = h.prompt("hello", true)?
+        assert written(settle(mut h, mut p)?) == ["echo: hello"]
+    }
+    let old = by_hand(.V1, .New, r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{}}}"#)?
+    let _ = method_of(mut old)
+    old.set_title("New")
+    assert method_of(mut old) == "none"
+    let new = by_hand(.V2, .New, r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let _ = method_of(mut new)
+    new.set_title("New")
+    assert sent(mut new) == ""
 }

@@ -128,6 +128,9 @@ ALTER TABLE threads ADD COLUMN origin TEXT;
 /// What a list shows of a seat's settings follows from the settings and picks beside it.
 priv const DROP_SHOWN: str = "ALTER TABLE seats DROP COLUMN shown;"
 
+/// A title given by its owner stays; one a harness chose may change until then.
+priv const TITLE_LOCKED: str = "ALTER TABLE threads ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 1;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -144,5 +147,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 7, name: "drop_usual", up: DROP_USUAL.clone() },
         sql.Migration { version: 8, name: "away", up: AWAY.clone() },
         sql.Migration { version: 9, name: "drop_shown", up: DROP_SHOWN.clone() },
+        sql.Migration { version: 10, name: "title_locked", up: TITLE_LOCKED.clone() },
     ]
 }

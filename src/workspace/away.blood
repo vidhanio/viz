@@ -19,8 +19,11 @@ fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, wish: v
     let harness = match w.harness_for(wish)? { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
     let site = match site_on(machine, wish) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
     let place = wish.dir ?? wish.from
-    let order = viz.away.Order { key: key.clone(), site, branch: wish.branch.clone(), harness: harness.clone(), title: wish.title.clone(), picks: wish.picks.clone() }
-    let new = viz.store.NewThread { title: wish.title.clone(), repo: place.clone(), cwd: place.clone(), parent: wish.parent, harness }
+    let order = viz.away.Order {
+        key: key.clone(), site, branch: wish.branch.clone(), harness: harness.clone(), title: wish.title.clone(), title_locked: wish.title_locked,
+        picks: wish.picks.clone(),
+    }
+    let new = viz.store.NewThread { title: wish.title.clone(), title_locked: wish.title_locked, repo: place.clone(), cwd: place.clone(), parent: wish.parent, harness }
     let thread = viz.store.create_away(new, machine, order, now)?
     .Ask(Errand { machine: machine.clone(), request: .Host { order }, purpose: .Relay { thread } })
 }
@@ -52,7 +55,10 @@ fn Workspace.receive(mut w: Workspace, order: viz.away.Order, now: viz.types.Mom
             repo
         }
     }
-    let wish = viz.protocol.Wish { from: dir, branch: order.branch.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), picks: order.picks.clone() }
+    let wish = viz.protocol.Wish {
+        from: dir, branch: order.branch.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), title_locked: order.title_locked,
+        picks: order.picks.clone(),
+    }
     w.create(wish, .Some(order.key.clone()), now)?
 }
 

@@ -474,3 +474,74 @@ priv fn callable(id: str) -> str needs { viz.client.Daemon } fails { viz.client.
         _ => "not a thread"
     }
 }
+
+test "a harness title names only a thread whose title nobody chose, in either version" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        for v1 in [false, true] {
+            viz.store.wipe_for_tests()?
+            let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
+            provide { Links.None, InMemory(config, 1) } {
+                // The TUI's prompt snippet is only a first guess.
+                let thread = match viz.client.Daemon.ask(.Create {
+                    wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false },
+                })? {
+                    .Created { thread } => thread,
+                    _ => fail std.NotFound {}
+                }
+                let _ = sh("send $thread title")?
+                settle()
+                assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Tidying up"
+
+                // An explicit name stays.
+                let explicit = sh("new 'Explicit title'")?
+                let _ = sh("send $explicit title")?
+                settle()
+                let explicit_id = viz.types.ThreadId.new(std.num.parse_i64(explicit)?)
+                assert (viz.store.thread(explicit_id)? ?? fail std.NotFound {}).title == "Explicit title"
+
+                // Renaming a running thread locks it, and a later title doesn't replace it.
+                let live = sh("new Before")?
+                let live_id = viz.types.ThreadId.new(std.num.parse_i64(live)?)
+                let _ = sh("send $live wait-cancel")?
+                assert viz.client.Daemon.ask(.To { thread: live_id, ask: .Rename { title: "Manual" } })? == .Done
+                let _ = sh("stop $live")?
+                settle()
+                let _ = sh("send $live title")?
+                settle()
+                assert (viz.store.thread(live_id)? ?? fail std.NotFound {}).title == "Manual"
+            }
+        }
+    }
+}
+
+test "a notice reaches clients and is no part of the thread, in either version" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        for v1 in [false, true] {
+            viz.store.wipe_for_tests()?
+            let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
+            provide { Links.None, InMemory(config, 1) } {
+                let id = sh("new t")?
+                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let _ = sh("send $id notice")?
+                let seen: Vec<viz.protocol.Update> = []
+                let _ = try viz.client.Daemon.listen() { news =>
+                    if news is .Changed(update) { seen.push(update.clone()) }
+                    true
+                }
+                assert seen.any({ update => update is .In { thread: found, event: .Notice { severity: .Warning, title, .. } } && found == thread && title == "The disk is nearly full" })
+                assert !seen.any({ update => update is .In { event: .Entry { .. }, .. } })
+                let turns = viz.store.turns(thread, .None, 10)?
+                assert turns.len() == 1 && viz.store.entries(turns[0].id)?.is_empty()
+                assert !sh("show $id")?.contains("The disk is nearly full")
+            }
+        }
+    }
+}

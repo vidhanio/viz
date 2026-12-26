@@ -80,6 +80,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
         }
         .Choose { id, choice } => s.hear(s.harness.choose(id, choice))
         .Submit { id, answer } => s.hear(s.harness.submit(id, answer))
+        .SetTitle { title } => s.hear(s.harness.set_title(title))
     }
 }
 

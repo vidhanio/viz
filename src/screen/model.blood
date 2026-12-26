@@ -106,13 +106,22 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
     match msg {
         .Offline => { s.offline = true; .Draw }
         .Refresh => { s.offline = false; .Ask(.Threads) }
-        .Update(update) => match s.model.update(update) {
-            .Conversation if update is .In { event: .Turn { turn }, .. } && turn.ending is .Some && s.review is .Some => { s.review_again() }
-            .None => .None
-            .Threads => .Draw
-            .Conversation => { s.sync_question(); s.find_prompt(); .Draw }
-            .Reload => .Ask(.Threads)
-            .Reopen(thread) => .Ask(.To { thread, ask: .Show })
+        .Update(update) => {
+            if update is .In { thread, event: .Notice { severity, title, description } } {
+                if s.model.active != .Some(thread) { return .None }
+                let more = if description is .Some(words) { std.text.trim(words) } else { "" }
+                let text = if more.is_empty() { title.clone() } else { "$title: $more" }
+                s.toast = .Some(match severity { .Error | .Warning => .Bad(text), .Info | .Other(_) => .Good(text) })
+                return .Draw
+            }
+            match s.model.update(update) {
+                .Conversation if update is .In { event: .Turn { turn }, .. } && turn.ending is .Some && s.review is .Some => { s.review_again() }
+                .None => .None
+                .Threads => .Draw
+                .Conversation => { s.sync_question(); s.find_prompt(); .Draw }
+                .Reload => .Ask(.Threads)
+                .Reopen(thread) => .Ask(.To { thread, ask: .Show })
+            }
         }
         .Choose(i) => s.answer(.Pick(i))
         .New => s.new_chat()

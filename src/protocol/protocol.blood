@@ -73,6 +73,8 @@ pub struct Wish {
     pub branch: Option<str> = .None
     pub harness: Option<viz.types.HarnessName> = .None
     pub title: str
+    /// Whether the title was chosen explicitly, and no harness may replace it.
+    pub title_locked: bool = true
     /// The thread that asked for it.
     pub parent: Option<viz.types.ThreadId> = .None
     pub picks: Vec<viz.settings.Pick> = []
@@ -164,6 +166,8 @@ pub enum Event {
     Turn { turn: viz.store.Turn }
     /// Turns were undone or redone. Ask for the thread again to see which are left.
     Rewound
+    /// Something the harness wants the owner to know now. It is no part of the conversation.
+    Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
     /// The entry at `place` in the turn is now this.
     Entry { turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry }
     /// The words at `place` go on with `more`, which begins `from` bytes in.

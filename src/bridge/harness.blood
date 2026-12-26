@@ -80,6 +80,10 @@ pub enum News {
     PlanRemoved(acp.PlanId)
     /// How full the context is, and what the session has cost.
     Context(acp.Usage)
+    /// A title the harness chose for its session.
+    Title(str)
+    /// Something the owner should know now. It is no part of the conversation.
+    Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
     Compaction { id: acp.CompactionId, state: viz.transcript.Compaction }
     /// What the turn that is about to end took.
     Took(acp.Tokens)
@@ -185,6 +189,14 @@ pub fn Harness.set(mut h: Harness, step: viz.settings.Step) fails { acp.Error } 
     done?
 }
 
+/// Tells the harness what the owner named its session, if it takes a title.
+pub fn Harness.set_title(mut h: Harness, title: str) -> Vec<Said> {
+    if !h.capabilities().titles { return [] }
+    let done: Result<(), acp.Error> = h.on({ mut c => try c.set_title(title.clone()) }, { mut c => try c.set_title(title.clone()) })
+    let _ = done
+    []
+}
+
 /// Takes one line, and returns what it means, in order.
 pub fn Harness.receive(mut h: Harness, line: [u8]) -> Vec<Said> fails { acp.Error } {
     let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try c.receive(line) }, { mut c => try c.receive(line) })
@@ -231,4 +243,21 @@ fn value_of(step: viz.settings.Step) -> acp.ConfigValue { if step.control is .Sw
 /// Whether a question comes from the session viz talks in, or belongs to a request that viz made.
 fn is_ours(scope: acp.ElicitationScope, session: Option<acp.SessionId>, waits: jsonrpc.Id -> bool) -> bool {
     match scope { .Session { session: asking, .. } => session == .Some(asking.clone()), .Request(request) => waits(request) }
+}
+
+/// A title fits its list, on one line.
+const TITLE_MAX: u64 = 80
+
+/// A title the harness chose, unless it is empty.
+fn title_news(update: acp.SessionInfoUpdate) -> Vec<News> {
+    let .Set(title) = update.title else { return [] }
+    let joined = std.text.join(std.text.split_whitespace(title), " ")
+    if joined.is_empty() { return [] }
+    if std.text.char_count(joined) <= TITLE_MAX { return [.Title(joined)] }
+    [.Title("${joined[0..std.text.floor_char_boundary(joined, TITLE_MAX)]}…")]
+}
+
+/// A notice the harness sent.
+fn notice_news(notice: acp.Notice) -> News {
+    .Notice { severity: notice.severity.clone(), title: notice.title.clone(), description: notice.description.clone() }
 }

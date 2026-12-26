@@ -90,7 +90,7 @@ test "an agent that only speaks v1 is started again and asked in v1, with everyt
     session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\nnonsense\nnon")
     assert session.version() == .V1 && session.take_redial() && !session.take_redial()
     let asked = all_of(session.take_output())
-    assert asked.contains(r#""method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"viz","#)
+    assert asked.contains(r#""method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}},"notices":{}},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"viz","#)
     assert std.text.lines(asked).len() == 1 && session.take_end(0) is .None
 
     // The new one takes it from there.
@@ -144,4 +144,28 @@ test "an old session that is at work runs a new turn to its own end" {
     session.receive(is_now("running"))
     session.receive(is_now("idle"))
     assert session.take_end(0) == .Some(.Completed)
+}
+
+test "an owner's title goes to a harness that takes one, in either version" (seed: u64) {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let session = Session.open(harness("").place, version)?
+        let agent = Scripted.new(seed, true, version)
+        session.tune([])
+        for _ in 0..1000 {
+            agent.exchange(mut session)
+            if session.is_idle() { break }
+        }
+        assert session.is_idle()
+        let _ = session.take_steps()
+        let _ = session.take_output()
+        session.order(.SetTitle { title: "Manual" }, 0)
+        let sent = all_of(session.take_output())
+        assert sent.contains(r#""method":"session/set_title""#) && sent.contains(r#""title":"Manual""#)
+        // Its answer changes nothing else.
+        for _ in 0..100 {
+            agent.exchange(mut session)
+            if agent.is_silent() { break }
+        }
+        assert session.take_steps().is_empty() && session.is_idle()
+    }
 }

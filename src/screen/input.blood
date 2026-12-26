@@ -174,7 +174,9 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     }
     if s.preferred is .None { return s.want_harness() }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
-    .Ask(.Create { wish: viz.protocol.Wish { on: s.machine.clone(), from: s.dir.clone(), harness: s.preferred.clone(), title, picks: s.fresh.clone() } })
+    .Ask(.Create { wish: viz.protocol.Wish {
+        on: s.machine.clone(), from: s.dir.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
+    } })
 }
 
 /// Sends what is in the box to the open thread, as it is.

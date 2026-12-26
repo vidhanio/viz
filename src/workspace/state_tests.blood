@@ -51,7 +51,7 @@ priv fn send(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, hurry: b
 priv fn started(starts: [Start]) -> viz.types.TurnId { if starts.is_empty() { viz.types.TurnId.new(0) } else { starts[0].turn } }
 
 test "a hurried prompt starts only once the running turn has ended" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let first = send(mut w, thread, "one", false)?
         let _ = w.handle(.To { thread, ask: .Send { prompt: "two", hurry: true } }, at(3))?
@@ -73,7 +73,7 @@ priv fn tool(id: str, move status: acp.ToolStatus) -> viz.bridge.News {
 priv fn choice(id: str, kind: acp.ChoiceKind) -> acp.Choice { acp.Choice { id: acp.ChoiceId.new(id), name: id.clone(), kind } }
 
 test "what is said meanwhile waits as one prompt until a tool batch settles" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         w.heard(turn, tool("a", .InProgress), at(10))?
@@ -102,7 +102,7 @@ test "what is said meanwhile waits as one prompt until a tool batch settles" {
 }
 
 test "neither what waits nor what was heard is lost when viz closes or dies" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         for prompt in ["two", "three"] { let _ = send(mut w, thread, prompt, false)? }
@@ -117,7 +117,7 @@ test "neither what waits nor what was heard is lost when viz closes or dies" {
 }
 
 test "what waits can be taken back, and comes back when the turn is stopped" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         assert w.handle(.To { thread, ask: .Unsend }, at(3))? is .Refused { .. }
@@ -135,7 +135,7 @@ test "what waits can be taken back, and comes back when the turn is stopped" {
 }
 
 test "a prompt is passed over once by a model that starts its next tool at once" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         w.heard(turn, tool("a", .InProgress), at(10))?
@@ -151,7 +151,7 @@ test "a prompt is passed over once by a model that starts its next tool at once"
 }
 
 test "a turn that didn't hear it was to stop is told again each time the owner asks" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         assert w.standing(thread) == .Some(Standing { turn, told: false, prompt_waits: false, tool_runs: false })
@@ -171,7 +171,7 @@ test "a turn that didn't hear it was to stop is told again each time the owner a
 }
 
 test "streamed words show while a turn runs and are all kept when it ends" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Text { text: "hel" })?
@@ -199,7 +199,7 @@ test "streamed words show while a turn runs and are all kept when it ends" {
 }
 
 test "clients hear a streamed entry once per round, and then only what it added" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         let _ = w.take_updates()
@@ -214,7 +214,7 @@ test "clients hear a streamed entry once per round, and then only what it added"
 }
 
 test "a permission is answered once, by viz or by its owner" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Permission { id: .Int(7), title: "Tea or coffee?", description: .None, choices: [choice("tea", .AllowOnce), choice("coffee", .AllowOnce)] })?
@@ -235,7 +235,7 @@ test "a permission is answered once, by viz or by its owner" {
 }
 
 test "the next turn resumes the harness's session" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         w.follow(turn, .Opened(acp.SessionId.new("abc")), .None)?
@@ -250,7 +250,7 @@ test "the next turn resumes the harness's session" {
 }
 
 test "a running thread can't be deleted" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         assert w.handle(.To { thread, ask: .Delete }, at(3))? is .Refused { .. }
@@ -261,7 +261,7 @@ test "a running thread can't be deleted" {
 }
 
 test "a thread can ask for a branch of its own" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, _) = begin()?
         let made = w.handle(.Create { wish: viz.protocol.Wish { from: "/r", branch: .Some("fix"), title: "t" } }, at(2))?
         let id = match made { .Created { thread } => thread, _ => viz.types.ThreadId.new(0) }
@@ -276,7 +276,7 @@ test "a thread can ask for a branch of its own" {
 }
 
 test "a thread can only work for one that exists" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, parent) = begin()?
         let .Created { thread } = w.handle(child_of(parent), at(2))? else { assert false; return }
         assert (viz.store.thread(thread)? ?? fail std.NotFound {}).parent == .Some(parent)
@@ -289,7 +289,7 @@ priv fn child_of(parent: viz.types.ThreadId) -> viz.protocol.Request {
 }
 
 test "a form takes a JSON object, and stays open for one" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         w.heard(turn, .Form { id: .Int(7), message: "Which?", schema: "{}" })?
@@ -302,7 +302,7 @@ test "a form takes a JSON object, and stays open for one" {
 }
 
 test "what is said while the context is compacted doesn't cut that off" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "one", false)?
         let id = acp.CompactionId.new("c")
@@ -317,7 +317,7 @@ test "what is said while the context is compacted doesn't cut that off" {
 }
 
 test "usage updates replace one another and survive the end of a turn" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "show usage", false)?
         let usage = acp.Usage { used: 20, size: 100, cost: .None }
@@ -330,7 +330,7 @@ test "usage updates replace one another and survive the end of a turn" {
 }
 
 test "clients hear a message whole again when it says something else" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         let _ = w.take_updates()
@@ -350,7 +350,7 @@ test "clients hear a message whole again when it says something else" {
 }
 
 test "a question the agent withdraws is gone, and so is an answer on its way to it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         let _ = w.take_updates()
@@ -379,7 +379,7 @@ test "a question the agent withdraws is gone, and so is an answer on its way to 
 }
 
 test "a page to go to is accepted, declined, or done without a word" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         let page = acp.ElicitationId.new("page")
@@ -413,7 +413,7 @@ priv fn commands_shown(mut w: Workspace, thread: viz.types.ThreadId) -> Vec<str>
 }
 
 test "a thread keeps what each of its harnesses can be called to do, also between turns" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let turn = send(mut w, thread, "go", false)?
         let _ = w.take_updates()
@@ -443,7 +443,7 @@ test "a thread keeps what each of its harnesses can be called to do, also betwee
 }
 
 test "a plan can be dropped turns after it was made, and one nobody knows says nothing" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
         let (w, thread) = begin()?
         let plan = acp.PlanId.new("p")
         let first = send(mut w, thread, "one", false)?
@@ -455,5 +455,79 @@ test "a plan can be dropped turns after it was made, and one nobody knows says n
         w.ended(second, .Completed, at(4))?
         assert viz.store.entries(second)? == [.Plan { id: .Some(plan.clone()), plan: .Items([]) }]
         assert viz.store.entries(first)? == [.Plan { id: .Some(plan), plan: .Markdown { content: "Go", path: .None } }]
+    }
+}
+
+test "an unlocked thread takes its harness's title until its owner names it" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        prepare()?
+        let w = Workspace.new(harnesses(), .Some(viz.types.HarnessName.new("claude")), time.TimeZone.utc())
+        let .Created { thread } = w.handle(.Create { wish: viz.protocol.Wish { from: "/r", title: "first prompt", title_locked: false } }, at(1))? else {
+            assert false
+            return
+        }
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        w.heard(turn, .Title("Chosen by harness"), at(2))?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Chosen by harness"
+        assert w.take_updates() == [.Thread { thread: viz.store.thread(thread)? ?? fail std.NotFound {} }]
+        assert viz.store.entries(turn)?.is_empty()
+        // A later title replaces it until the owner decides.
+        w.heard(turn, .Title("Better"), at(3))?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Better"
+        assert w.handle(.To { thread, ask: .Rename { title: "Mine" } }, at(4))? == .Done
+        let _ = w.take_updates()
+        let _ = w.take_commands(turn)
+        w.heard(turn, .Title("Harness again"), at(5))?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Mine"
+        assert w.take_updates().is_empty() && viz.store.entries(turn)?.is_empty()
+    }
+}
+
+test "a thread named explicitly keeps its title when its harness gives one" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let .Created { thread: named } = w.handle(.Create { wish: viz.protocol.Wish { from: "/r", title: "Explicit" } }, at(1))? else {
+            assert false
+            return
+        }
+        for (which, title) in [(thread, "t"), (named, "Explicit")] {
+            let turn = send(mut w, which, "go", false)?
+            let _ = w.take_updates()
+            w.heard(turn, .Title("Harness title"), at(2))?
+            assert (viz.store.thread(which)? ?? fail std.NotFound {}).title == title
+            assert w.take_updates().is_empty()
+        }
+    }
+}
+
+test "renaming a running thread locks its title and tells its harness" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        assert w.handle(.To { thread, ask: .Rename { title: "Manual" } }, at(2))? == .Done
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Manual"
+        assert w.take_commands(turn) == [.SetTitle { title: "Manual" }]
+        assert w.take_updates().any({ u => u is .Thread { thread: found } && found.title == "Manual" })
+        w.heard(turn, .Title("Harness"), at(3))?
+        assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Manual"
+    }
+}
+
+test "a notice reaches clients without becoming part of the turn" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        w.heard(turn, .Notice { severity: .Warning, title: "Disk", description: .Some("98% full") }, at(2))?
+        assert w.take_updates() == [.In { thread, event: .Notice { severity: .Warning, title: "Disk", description: .Some("98% full") } }]
+        assert viz.store.entries(turn)?.is_empty()
+        w.ended(turn, .Completed, at(3))?
+        assert viz.store.entries(turn)?.is_empty()
+        match w.handle(.To { thread, ask: .Show }, at(4))? {
+            .Shown { turns, .. } => assert turns[0].entries.is_empty()
+            _ => assert false
+        }
     }
 }

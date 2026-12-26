@@ -114,7 +114,7 @@ fn Workspace.remind(mut w: Workspace, thread: viz.types.ThreadId, when: str, pro
 }
 
 /// Something happened in `turn`. `change` is what it did to files, if anything.
-pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db, std.Log } fails { sql.Error } {
     match step {
         .Opened(session) => if w.find_turn(turn) is .Some(i) { viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)? }
         .Heard(news) => w.heard(turn, news, now)?
@@ -125,8 +125,9 @@ pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.
 }
 
 /// The harness running `turn` did something.
-pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridge.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridge.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db, std.Log } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
+    let thread = w.live[i].thread
     match news {
         // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
         .Permission { id, title, description, choices } => match acp.grant(choices) {
@@ -137,6 +138,16 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
         .Url { id, elicitation_id, message, url } => w.ask(i, id, message, .Url { url: url.clone(), elicitation_id: elicitation_id.clone() })
         .ElicitationComplete(page) => w.visited(i, page)
         .Withdrawn(id) => w.withdraw(i, id)
+        .Title(title) => {
+            if viz.store.auto_rename_thread(thread, title)? { w.thread_changed(thread)? }
+            return
+        }
+        .Notice { severity, title, description } => {
+            let level: std.log.Level = match severity { .Error | .Warning => .Warn, .Info | .Other(_) => .Info }
+            viz.journal.write(level, .Turn, "the harness sent a notice", [log.OwnedField.str("severity", severity.as_str())])
+            w.updates.push(.In { thread, event: .Notice { severity: severity.clone(), title: title.clone(), description: description.clone() } })
+            return
+        }
         _ => {}
     }
     let places: Vec<u64> = if news is .PlanRemoved(id) && w.is_older(i, id)? { [w.live[i].transcript.note(.Plan { id: .Some(id.clone()), plan: .Items([]) })] }

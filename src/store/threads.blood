@@ -28,6 +28,8 @@ pub struct NewThread {
     /// Its number, if one was reserved.
     pub id: Option<viz.types.ThreadId> = .None
     pub title: str
+    /// Whether its title was chosen explicitly, and no harness may replace it.
+    pub title_locked: bool = true
     pub repo: str
     pub cwd: str
     pub harness: viz.types.HarnessName
@@ -50,8 +52,8 @@ priv fn select_threads(rest: sql.Query) -> sql.Query {
 
 pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     sql"""
-        INSERT INTO threads (id, title, repo, cwd, harness, parent, bot, started_as, updated_at)
-        VALUES (${new.id}, ${new.title}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
+        INSERT INTO threads (id, title, title_locked, repo, cwd, harness, parent, bot, started_as, updated_at)
+        VALUES (${new.id}, ${new.title}, ${new.title_locked}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
         RETURNING id
     """.scalar<viz.types.ThreadId>()?
 }
@@ -112,7 +114,12 @@ pub fn change_harness(id: viz.types.ThreadId, harness: viz.types.HarnessName) ne
 }
 
 pub fn rename_thread(id: viz.types.ThreadId, title: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE threads SET title = $title WHERE id = $id".exec()?
+    let _ = sql"UPDATE threads SET title = $title, title_locked = 1 WHERE id = $id".exec()?
+}
+
+/// Takes the title a harness chose, if the owner hasn't named the thread.
+pub fn auto_rename_thread(id: viz.types.ThreadId, title: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE threads SET title = $title WHERE id = $id AND title_locked = 0 AND title <> $title".exec()? > 0
 }
 
 pub fn archive_thread(id: viz.types.ThreadId, archived: bool) needs { sql.Db } fails { sql.Error } {

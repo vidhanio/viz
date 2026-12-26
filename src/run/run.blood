@@ -8,6 +8,7 @@ pub enum Command {
     Cancel
     Choose { id: jsonrpc.Id, choice: Option<acp.ChoiceId> }
     Submit { id: jsonrpc.Id, answer: acp.ElicitationAnswer }
+    SetTitle { title: str }
 }
 
 /// The session to talk in: a new one, or one a harness still has.

@@ -95,6 +95,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?
+            if w.find(thread) is .Some(i) { w.live[i].commands.push(.SetTitle { title: title.clone() }) }
             .Done
         }
         .Archive { archived } => {

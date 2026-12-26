@@ -31,7 +31,7 @@ fn V1Conn.open(root: str, origin: Origin, brief: Option<str>) -> V1Conn fails { 
     let client = acp.v1.Client.new()
     let yes: Option<acp.Marker> = .Some(acp.Marker {})
     let able = acp.v1.ClientCapabilities {
-        session: .Some(acp.v1.ClientSession { compaction: yes, config_options: .Some(acp.v1.ConfigToggles { boolean: yes }) })
+        session: .Some(acp.v1.ClientSession { compaction: yes, config_options: .Some(acp.v1.ConfigToggles { boolean: yes }), notices: yes })
         plan: yes
         elicitation: .Some(acp.v1.Elicitations { form: yes, url: yes })
     }
@@ -107,6 +107,11 @@ fn V1Conn.set(mut c: V1Conn, step: viz.settings.Step) fails { acp.Error } {
         return
     }
     c.setting = .Some(c.client.set_config_option(session, acp.ConfigId.new(step.id), value_of(step))?)
+}
+
+fn V1Conn.set_title(mut c: V1Conn, title: str) fails { acp.Error } {
+    let .Some(session) = c.session else { return }
+    let _ = c.client.set_title(session, title)?
 }
 
 fn V1Conn.receive(mut c: V1Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
@@ -209,6 +214,7 @@ priv fn V1Conn.opened(mut c: V1Conn, offers: acp.v1.Offers) -> Vec<Said> {
 
 /// Makes up for a refusal, if anything can.
 priv fn V1Conn.refused(mut c: V1Conn, e: acp.Error) -> Vec<Said> fails { acp.Error } {
+    if e is .Refused { method: "session/set_title", .. } { return [] }
     if e is .Refused { request, method, code, .. } {
         // Loading it opens the same session, so that is worth a try whatever was wrong. Starting anew forgets it.
         let loads = c.client.agent() is .Some(agent) && agent.capabilities.load_session
@@ -264,10 +270,12 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
         .ConfigOptionUpdate(options) => { c.options = as_v2(options); [.Settings] }
         .UsageUpdate(usage) => [Said.News(news.clone()) for news in c.room.now(usage)]
         .CompactionUpdate(change) => [.News(c.room.compacting(change.compaction_id, change.status, if change.error is .Set(why) { .Some(why.clone()) } else { .None }))]
+        .SessionInfoUpdate(info) => [Said.News(news.clone()) for news in title_news(info)]
+        .Notice(notice) => [.News(notice_news(notice))]
         // viz knows what it asked, and never asked for this draft: the answer to the prompt has what the turn took.
         .UserMessageChunk(_) | .TokenUsage(_) => []
         // Nothing shows these yet.
-        .PlanUpdate(.Other(_)) | .SessionInfoUpdate(_) | .Notice(_) | .CompactionSummaryChunk(_) | .SubagentUpdate(_)
+        .PlanUpdate(.Other(_)) | .CompactionSummaryChunk(_) | .SubagentUpdate(_)
             | .SessionMessage(_) | .SessionMessageChunk(_) | .Other { .. } => []
     }
 }

@@ -29,6 +29,14 @@ fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std
     viz.config.load("/config.toml", "/")?
 }
 
+/// The same repository, with a harness of either ACP version.
+fn one_repo_of(v1: bool) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    let command = if v1 { r#"["mock", "--v1"]"# } else { r#"["mock"]"# }
+    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = $command\n")?
+    viz.config.load("/config.toml", "/")?
+}
+
 priv fn assert_shows(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
     let app = tui.TestApp.new<Msg>(140, 40)
     let _ = app.draw() { v => draw(mut s, mut v) }
@@ -480,6 +488,53 @@ test "screen calls an agent's commands, follows its plans, and sends its owner t
             say(mut s, "visited")
             watch(mut s)
             assert s.asking is .None && s.model.questions.is_empty() && s.model.turns[s.model.turns.len() - 1].turn.ending is .Some
+        }
+    }
+}
+
+test "screen takes its harness's title until the owner names the thread, and shows notices as toasts" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        for v1 in [false, true] {
+            viz.store.wipe_for_tests()?
+            let config = one_repo_of(v1)?
+            provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+                let s = begin("/repo")?
+                watch(mut s)
+                // The prompt is only a first title for a new thread.
+                say(mut s, "first prompt")
+                watch(mut s)
+                let id = s.model.active ?? fail std.NotFound {}
+                let at = s.model.index(id) ?? fail std.NotFound {}
+                assert s.model.threads[at].title == "first prompt"
+                say(mut s, "title")
+                watch(mut s)
+                assert s.model.threads[at].title == "Tidying up"
+                // Once the owner renames it, the harness's title no longer counts.
+                say(mut s, "/rename Mine")
+                watch(mut s)
+                assert s.model.threads[at].title == "Mine"
+                say(mut s, "title")
+                watch(mut s)
+                assert s.model.threads[at].title == "Mine"
+                // A notice is a toast, not part of the conversation.
+                say(mut s, "notice")
+                watch(mut s)
+                assert s.toast == .Some(.Bad("The disk is nearly full"))
+                let turn = s.model.turns[s.model.turns.len() - 1].turn.id
+                assert viz.store.entries(turn)?.is_empty()
+                // Its description follows it, and Info is good news.
+                let _ = s.receive(.Update(.In { thread: id, event: .Notice { severity: .Info, title: "Heads up", description: .Some("Half done") } }))
+                assert s.toast == .Some(.Good("Heads up: Half done"))
+                let _ = s.receive(.Update(.In { thread: id, event: .Notice { severity: .Error, title: "Broke", description: .None } }))
+                assert s.toast == .Some(.Bad("Broke"))
+                // Another thread's notice is not for this one.
+                let _ = s.receive(.Update(.In { thread: viz.types.ThreadId.new(999), event: .Notice { severity: .Info, title: "Elsewhere", description: .None } }))
+                assert s.toast == .Some(.Bad("Broke"))
+            }
         }
     }
 }

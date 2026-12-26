@@ -14,6 +14,8 @@ pub struct Script {
     priv tells: bool = false
     /// The client takes several plans, and not only one of steps.
     priv plans: bool = false
+    /// The client takes notices.
+    priv notices: bool = false
 }
 
 pub fn Script.new(takes_instructions: bool = true) -> Script { Script { actor: acp.Actor.new(takes_instructions) } }
@@ -51,6 +53,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             let asked = std.json.decode<Initialize>(request.params ?? "{}") ?? Initialize {}
             s.tells = asked.client_capabilities.session is .Some(able) && able.compaction is .Some(_)
             s.plans = asked.client_capabilities.plan is .Some(_)
+            s.notices = asked.client_capabilities.session is .Some(able) && able.notices is .Some(_)
             let instructed = if s.actor.takes_instructions { r#""systemPrompt":{},"# } else { "" }
             s.actor.reply(request.id, "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"scripted\",\"version\":\"1\"},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{$instructed\"delete\":{},\"options\":{},\"title\":{},\"close\":{}},\"auth\":{\"status\":{},\"logout\":{}}},\"authMethods\":[]}")
         }
@@ -119,8 +122,7 @@ priv fn Script.play(mut s: Script, beat: acp.Beat) {
         .Usage(usage) => s.actor.update("{\"sessionUpdate\":\"usage_update\",${acp.members(usage)}}")
         .Compaction(status) => if s.tells { s.actor.update("{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c1\",\"status\":\"${status.as_str()}\"}") }
         .Options => s.actor.update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${s.actor.options("id")}}")
-        // Only a client that takes notices gets any, and this one never asks who does.
-        .Notice { .. } => {}
+        .Notice { severity, title } => if s.notices { s.actor.update("{\"sessionUpdate\":\"notice\",\"severity\":\"${severity.as_str()}\",\"title\":\"$title\"}") }
         .Title(title) => s.actor.update("{\"sessionUpdate\":\"session_info_update\",\"title\":\"$title\"}")
         .Form { message, schema } => s.actor.request("elicitation/create", "\"mode\":\"form\",\"message\":\"$message\",\"requestedSchema\":$schema")
         .Url { id, message, url } => s.actor.request("elicitation/create", "\"mode\":\"url\",\"message\":\"$message\",\"elicitationId\":\"$id\",\"url\":\"$url\"")

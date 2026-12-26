@@ -86,6 +86,11 @@ fn V2Conn.set(mut c: V2Conn, step: viz.settings.Step) fails { acp.Error } {
     c.setting = .Some(c.client.set_config_option(session, acp.ConfigId.new(step.id), value_of(step))?)
 }
 
+fn V2Conn.set_title(mut c: V2Conn, title: str) fails { acp.Error } {
+    let .Some(session) = c.session else { return }
+    let _ = c.client.set_title(session, title)?
+}
+
 fn V2Conn.receive(mut c: V2Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
     let heard = c.client.receive(line) catch { e => return c.refused(e)? }
     let .Some(event) = heard else { return [] }
@@ -185,6 +190,7 @@ priv fn V2Conn.start(mut c: V2Conn) fails { acp.Error } {
 
 /// Makes up for a refusal, if anything can.
 priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Error } {
+    if e is .Refused { method: "session/set_title", .. } { return [] }
     if e is .Refused { request, code, .. } {
         if code == acp.NOT_FOUND && c.resuming == .Some(request.clone()) {
             c.resuming = .None
@@ -265,13 +271,15 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
             c.took = .Some(if c.took is .Some(before) { before.plus(more.usage) } else { more.usage.clone() })
             []
         }
+        .SessionInfoUpdate(info) => [Said.News(news.clone()) for news in title_news(info)]
+        .Notice(notice) => [.News(notice_news(notice))]
         // viz knows what it asked, but not yet that it was heard.
         .UserMessage(message) => { c.added(message.message_id); [] }
         .UserMessageChunk(chunk) => { c.added(chunk.message_id); [] }
         // viz has the history, and never asks for it.
         .ReplayComplete => []
         // Nothing shows these yet.
-        .PlanUpdate(.Other(_)) | .TerminalOutputChunk(_) | .SessionInfoUpdate(_) | .Notice(_) | .SubagentUpdate(_)
+        .PlanUpdate(.Other(_)) | .TerminalOutputChunk(_) | .SubagentUpdate(_)
             | .SessionMessage(_) | .SessionMessageChunk(_) | .CursorUpdate(_) | .Other { .. } => []
     }
 }
