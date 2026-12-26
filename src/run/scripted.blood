@@ -36,6 +36,7 @@ pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
     let size = a.rng.below(a.arriving.len() + 1)
     session.receive(a.arriving.view_range(0, size))
     a.arriving.consume(size)
+    if !session.redial { a.take(session.take_output()) }
 }
 
 /// Whether nothing more comes from the agent until it is told something.

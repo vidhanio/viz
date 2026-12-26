@@ -34,8 +34,6 @@ pub enum Answer {
     TitleSet(str)
     Closed
     Deleted
-    ToolCallCancelled
-    TerminalCancelled
     Prompted(Prompted)
     Authenticated
     LoggedOut
@@ -46,7 +44,7 @@ pub enum Answer {
 @derive(Eq)
 priv enum Sent {
     Initialize, New, Load, Resume, List, Options, SetConfigOption, SetMode, SetTitle, Close, Delete, Prompt(acp.SessionId)
-    CancelToolCall, CancelTerminal, Authenticate, Logout, AuthStatus
+    Authenticate, Logout, AuthStatus
 }
 
 priv fn Sent.method(sent: Sent) -> str {
@@ -63,8 +61,6 @@ priv fn Sent.method(sent: Sent) -> str {
         .Close => "session/close"
         .Delete => "session/delete"
         .Prompt(_) => "session/prompt"
-        .CancelToolCall => "tool_call/cancel"
-        .CancelTerminal => "terminal/cancel"
         .Authenticate => "authenticate"
         .Logout => "logout"
         .AuthStatus => "auth/status"
@@ -129,16 +125,6 @@ pub fn Client.cancel(mut c: Client, session: acp.SessionId) -> Vec<jsonrpc.Id> f
     if c.agent is .None { fail .Busy }
     c.rpc.notify("session/cancel", acp.OfSession { session_id: session.clone() })?
     c.rpc.drop_questions(session)
-}
-
-/// Asks the agent to stop one tool call, which has to offer that in its `capabilities`.
-pub fn Client.cancel_tool_call(mut c: Client, session: acp.SessionId, tool: acp.ToolCallId) -> jsonrpc.Id fails { acp.Error } {
-    c.ask(OfToolCall { session_id: session.clone(), tool_call_id: tool.clone() }, .CancelToolCall)?
-}
-
-/// Asks the agent to stop one terminal, which has to offer that in its `capabilities`.
-pub fn Client.cancel_terminal(mut c: Client, session: acp.SessionId, terminal: acp.TerminalId) -> jsonrpc.Id fails { acp.Error } {
-    c.ask(OfTerminal { session_id: session.clone(), terminal_id: terminal.clone() }, .CancelTerminal)?
 }
 
 pub fn Client.authenticate(mut c: Client, method: acp.AuthMethodId) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.OfMethod { method_id: method.clone() }, .Authenticate)? }
@@ -214,8 +200,6 @@ priv fn Client.settle(mut c: Client, sent: Sent, result: str) -> Answer fails { 
         .Close => .Closed
         .Delete => .Deleted
         .Prompt(_) => .Prompted(acp.read<Prompted>(result)?)
-        .CancelToolCall => .ToolCallCancelled
-        .CancelTerminal => .TerminalCancelled
         .Authenticate => .Authenticated
         .Logout => .LoggedOut
         .AuthStatus => .AuthStatus(acp.read<acp.AuthStatus>(result)?)

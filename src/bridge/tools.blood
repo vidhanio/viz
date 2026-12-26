@@ -9,7 +9,7 @@ struct Call {
     name: Option<str> = .None
     kind: acp.ToolKind = .Other("other")
     status: acp.ToolStatus = .Pending
-    /// The last thing it made, if that is text.
+    /// The text it made, the latest `OUTPUT_LIMIT` of it. Nothing else that it makes takes that back.
     words: Option<str> = .None
     paths: Vec<str> = []
     raw_input: Option<str> = .None
@@ -30,6 +30,18 @@ enum Exit {
     Killed
     /// It is over, and that is all it said.
     Untold
+}
+
+/// It made some more text.
+fn Call.wrote_text(mut call: Call, text: str) {
+    let all = call.words.take() ?? ""
+    all.push(text)
+    if all.len() > OUTPUT_LIMIT {
+        let from = all.len() - OUTPUT_LIMIT
+        while !std.text.is_char_boundary(all, from) { from += 1 }
+        all = all[from..].clone()
+    }
+    call.words = .Some(all)
 }
 
 /// What to say of `call` as it is now. `root` is where the agent works.

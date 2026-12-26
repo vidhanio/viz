@@ -83,7 +83,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             s.state(if s.busy { "running" } else { "idle" })
             s.actor.reply(request.id, "{${s.offers()}}")
         }
-        "session/options" => s.actor.reply(request.id, "{${s.offers()}}")
+        "session/options" => if told.session_id.is_empty() || here { s.actor.reply(request.id, "{${s.offers()}}") } else { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session") }
         "session/set_config_option" => match s.actor.set(told.config_id, told.value) {
             .Some(why) => s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why)
             .None => s.actor.reply(request.id, "{\"configOptions\":${s.actor.options("configId")}}")

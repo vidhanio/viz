@@ -1,10 +1,51 @@
 /// Child sessions that an agent announced, and what viz knows of each. A session nobody announced is not one of them.
 namespace viz.bridge
 
-/// What is known of one child session of a turn.
-struct Subagent {
-    /// The latest update about it, all of it as the agent last sent it.
-    update: acp.SubagentUpdate
+/// The child sessions of one connection.
+struct Family {
+    /// Each child, with all that was said of it so far.
+    children: Map<acp.SessionId, acp.SubagentUpdate> = Map.new()
+    /// Whom each message in viz's own session is from, or to. A chunk doesn't repeat it.
+    others: Map<acp.MessageId, acp.SessionId> = Map.new()
+}
+
+fn Family.has(f: Family, session: acp.SessionId) -> bool { f.children.contains(session) }
+
+/// A child session began, or changed. Tells all of it, as it is now.
+fn Family.announced(mut f: Family, change: acp.SubagentUpdate) -> Vec<Said> {
+    let all = f.children.remove(change.session_id) ?? acp.SubagentUpdate { session_id: change.session_id.clone() }
+    all.title.then(change.title.clone())
+    all.description.then(change.description.clone())
+    all.capabilities.then(change.capabilities)
+    all.state.then(change.state.clone())
+    all.cwd.then(change.cwd.clone())
+    all.additional_directories.then(change.additional_directories.clone())
+    if !(change.meta is .Keep) {
+        let known: Option<acp.Meta> = if all.meta is .Set(meta) { .Some(meta.clone()) } else { .None }
+        acp.Meta.patch(mut known, change.meta)
+        all.meta = if known is .Some(meta) { .Set(meta.clone()) } else { .Clear }
+    }
+    f.children.insert(change.session_id.clone(), all.clone())
+    [.News(.Subagent(all))]
+}
+
+/// A message in viz's own session, `own`, from another one or to it.
+fn Family.message(mut f: Family, own: acp.SessionId, message: acp.SessionMessage) -> Vec<Said> {
+    for end in [message.sender_session_id.clone(), message.recipient_session_id.clone()] {
+        if end is .Set(other) && other != own { f.others.insert(message.message_id.clone(), other.clone()); break }
+    }
+    let content: Vec<acp.Open<acp.ContentBlock>> = if message.content is .Set(blocks) { blocks.clone() } else { [] }
+    child_message(f.other(own, message.message_id), message.message_id, text_of(content))
+}
+
+/// More of such a message.
+fn Family.message_chunk(f: Family, own: acp.SessionId, chunk: acp.SessionMessageChunk) -> Vec<Said> {
+    child_message(f.other(own, chunk.message_id), chunk.message_id, text_of([chunk.content.clone()]))
+}
+
+/// Who is at the other end of a message in `own`. That is `own` itself as long as the agent doesn't say.
+priv fn Family.other(f: Family, own: acp.SessionId, message: acp.MessageId) -> acp.SessionId {
+    f.others.get(message) ?? own.clone()
 }
 
 /// A message from an announced child session, or a chunk more of one. `message_id` is the one the agent gave.

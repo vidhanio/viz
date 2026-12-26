@@ -31,7 +31,7 @@ fn Workspace.handle(mut w: Workspace, request: viz.protocol.Request, now: viz.ty
 
 /// A session with a harness that offers two models.
 fn offering(visit: Visit) -> Opened {
-    let session = match visit.place.origin { .Resume(id) => id.clone(), .New | .Inspect => acp.SessionId.new("new") }
+    let session = match visit.place.origin { .Resume(id) | .Inspect { session: .Some(id) } => id.clone(), .New | .Inspect { .. } => acp.SessionId.new("new") }
     Opened { session: .Some(session), settings: model("small") }
 }
 

@@ -20,8 +20,10 @@
 /// | a permission has a title        | the title of its tool call                                                 |
 /// | a lost session is `-32002`      | many other codes and words                                                 |
 /// | the agent withdraws a question  | cancelling a turn withdraws all that it asked                              |
-/// | `session/options`, `close`,     | options are opt-in in v1; close is opt-in in v1, always there in v2;       |
-/// | `delete`, per-item cancel       | a tool or terminal says whether it may be cancelled                        |
+/// | `session/options`, `close`,     | options are opt-in in v1; close is opt-in in v1, always there in v2        |
+/// | `delete`                        |                                                                            |
+/// | a tool or terminal that may be  | nothing; only a whole turn can be cancelled                                |
+/// | cancelled by itself says so     |                                                                            |
 /// | subagent updates                | v1 says that the client takes them; v2 always does                         |
 ///
 /// The other gaps are in harnesses of either version. Each has a file of its own, which takes what ACP says if the harness says
@@ -39,9 +41,19 @@
 /// A new gap is a new row here. Both connections match every update of their version, so a new one can't go unnoticed.
 namespace viz.bridge
 
-/// The session to talk in. `Inspect` asks what a harness offers without making a session when it has `session/options`.
+/// The session to talk in.
 @derive(Eq, Show)
-pub enum Origin { New, Resume(acp.SessionId), Inspect }
+pub enum Origin {
+    New
+    Resume(acp.SessionId)
+    /// Only asks what the harness offers, in `session` if there is one. That opens none if the harness has `session/options`.
+    Inspect { session: Option<acp.SessionId> = .None }
+}
+
+/// The old session it is about.
+pub fn Origin.session(o: Origin) -> Option<acp.SessionId> {
+    match o { .New => .None, .Resume(id) => .Some(id.clone()), .Inspect { session } => session.clone() }
+}
 
 /// What a harness is doing.
 @derive(Copy, Eq, Show)
@@ -89,9 +101,9 @@ pub enum News {
     Plan { id: acp.PlanId, plan: viz.transcript.Plan }
     /// This plan was dropped, if there was one.
     PlanRemoved(acp.PlanId)
-    /// A child session began, or changed.
+    /// A child session began, or changed. This is all of it, as it is now.
     Subagent(acp.SubagentUpdate)
-    /// A message to or from a child session that was announced.
+    /// A message to or from another session: in a child that was announced, or in viz's own.
     SubagentMessage { session: acp.SessionId, message_id: acp.MessageId, text: str }
     /// How full the context is, and what the session has cost.
     Context(acp.Usage)
@@ -189,7 +201,8 @@ pub fn Harness.delete_session(mut h: Harness, session: acp.SessionId) -> bool {
 /// Whether a close was sent and its answer hasn't come yet.
 pub fn Harness.is_closing(h: Harness) -> bool { match h.conn { .V2(c) => c.closing, .V1(c) => c.closing } }
 
-/// Asks the harness to stop one tool call, when that call says it may be cancelled. Returns whether it was sent.
+/// Asks the harness to stop one tool call, when that call says it may be cancelled. Returns whether it was sent. If the call is
+/// over by then, nothing comes of it.
 pub fn Harness.cancel_tool(mut h: Harness, id: acp.ToolCallId) -> bool {
     h.on({ mut c => c.cancel_tool(id.clone()) }, { mut c => c.cancel_tool(id) })
 }
@@ -236,6 +249,9 @@ pub fn Harness.settings(h: Harness) -> Vec<viz.settings.Setting> { match h.conn 
 /// What the owner can call it to do, as it last said.
 pub fn Harness.commands(h: Harness) -> Vec<acp.AvailableCommand> { match h.conn { .V2(c) => c.commands.clone(), .V1(c) => c.commands.clone() } }
 
+/// Whether an old or a new session is being opened. What it says of its options until then may change once more.
+pub fn Harness.is_opening(h: Harness) -> bool { match h.conn { .V2(c) => c.resuming is .Some(_), .V1(c) => c.opening is .Some(_) } }
+
 /// Whether it has yet to answer the last `set`. Another one has to wait.
 pub fn Harness.is_setting(h: Harness) -> bool { match h.conn { .V2(c) => c.setting is .Some(_), .V1(c) => c.setting is .Some(_) } }
 
@@ -244,13 +260,12 @@ pub fn Harness.set(mut h: Harness, step: viz.settings.Step) fails { acp.Error } 
     done?
 }
 
-/// Tells the harness what the owner named its session, if it takes a title.
-pub fn Harness.set_title(mut h: Harness, title: str) -> Vec<Said> {
-    if !h.capabilities().titles { return [] }
-    let done: Result<(), acp.Error> = h.on({ mut c => try c.set_title(title.clone()) }, { mut c => try c.set_title(title.clone()) })
-    let _ = done
-    []
-}
+/// Tells the harness what the owner named its session, now or once that is open, if it takes a title. Whatever it answers, the
+/// session goes on.
+pub fn Harness.set_title(mut h: Harness, title: str) { h.on({ mut c => c.set_title(title) }, { mut c => c.set_title(title) }) }
+
+/// The title it is to be told once the session is open.
+pub fn Harness.pending_title(h: Harness) -> Option<str> { match h.conn { .V2(c) => c.pending_title.clone(), .V1(c) => c.pending_title.clone() } }
 
 /// Takes one line, and returns what it means, in order.
 pub fn Harness.receive(mut h: Harness, line: [u8]) -> Vec<Said> fails { acp.Error } {
@@ -315,6 +330,13 @@ fn this_client() -> acp.Implementation { acp.Implementation { name: "viz", versi
 /// Whether asking the agent something worked. A request that couldn't be sent is just not sent.
 fn did_send(what: Result<jsonrpc.Id, acp.Error>) -> bool {
     match what { .Ok(_) => true, .Err(_) => false }
+}
+
+/// Remembers a request that nothing depends on. Returns whether it was sent.
+fn ask_favour(mut favours: Vec<jsonrpc.Id>, what: Result<jsonrpc.Id, acp.Error>) -> bool {
+    let .Ok(id) = what else { return false }
+    favours.push(id.clone())
+    true
 }
 
 /// What to choose for an option, as ACP has it.

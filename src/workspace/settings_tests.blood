@@ -89,6 +89,8 @@ test "a session opened by looking knows nothing of the conversation, unless it i
         assert work(mut w, thread, "second", "c1", "two")?.prompt == "second"
 
         let .Visit(visit) = w.begin(look, viz.types.StartKey.new("unused"), at(5))? else { assert false; return }
+        // It isn't opened for that.
+        assert visit.place.origin == .Inspect { session: .Some(acp.SessionId.new("c1")) }
         let _ = w.opened(visit, .Ok(Opened { session: .Some(acp.SessionId.new("c2")), settings: model("small") }), at(5))?
         let third = work(mut w, thread, "third", "c2", "three")?
         assert third.place.origin == .Resume(acp.SessionId.new("c2")) && third.prompt.contains("User: first") && third.prompt.contains("Agent: two")

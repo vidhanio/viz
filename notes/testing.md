@@ -39,6 +39,8 @@ Read this before writing or changing a test, or when the gate says something odd
 - A test that takes `(seed: u64)` is a seeded test, the only kind `blood test --seeds N` runs; it runs once per seed.
 - Under `--asan`, any test with real `PoolTasks` reports one 73,728-byte leak per worker. That is Blood's pool, which
   `tools/gate --deep` suppresses by name; it needs `llvm-symbolizer`.
+- `nix develop` makes a `TMPDIR` of its own, and `blood test` long names in it: too long for the daemon's socket in `serve_tests`, where
+  `serve` fails with `File name too long` and the client only sees `Down`. Run `nix develop -c env TMPDIR=/tmp tools/gate`.
 - Try real agents outside `/tmp`: DeepSeek's sandbox hides it, and with it viz's socket and program.
 
 ## Fakes

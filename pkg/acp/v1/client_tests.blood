@@ -90,10 +90,6 @@ test "each method is one request, as the schema spells it" {
     assert params(mut c, "session/close") == r#"{"sessionId":"s1"}"#
     let _ = c.delete_session(here())?
     assert params(mut c, "session/delete") == r#"{"sessionId":"s1"}"#
-    let _ = c.cancel_tool_call(here(), acp.ToolCallId.new("t"))?
-    assert params(mut c, "tool_call/cancel") == r#"{"sessionId":"s1","toolCallId":"t"}"#
-    let _ = c.cancel_terminal(here(), acp.TerminalId.new("t"))?
-    assert params(mut c, "terminal/cancel") == r#"{"sessionId":"s1","terminalId":"t"}"#
     let _ = c.list_sessions(acp.ListSessions { cwd: .Some("/work") })?
     assert params(mut c, "session/list") == r#"{"cwd":"/work"}"#
     let _ = c.authenticate(acp.AuthMethodId.new("key"))?

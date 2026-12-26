@@ -12,6 +12,10 @@ struct V1Conn {
     opening: Option<Opening> = .None
     /// The change of an option or a mode that it has yet to answer.
     setting: Option<jsonrpc.Id> = .None
+    /// What it asked for and can do without: a title.
+    favours: Vec<jsonrpc.Id> = []
+    /// The title the owner gave before the session was open.
+    pending_title: Option<str> = .None
     /// A close it sent and has yet to hear of.
     closing: bool = false
     /// The mode it was asked to go to. The answer doesn't repeat it.
@@ -24,8 +28,7 @@ struct V1Conn {
     /// What it asked in this turn and still waits for.
     asks: Vec<jsonrpc.Id> = []
     calls: Map<acp.ToolCallId, Call> = Map.new()
-    /// Child sessions the agent announced on this connection.
-    children: Map<acp.SessionId, Subagent> = Map.new()
+    family: Family = Family {}
     room: Room = Room {}
 }
 
@@ -118,9 +121,10 @@ fn V1Conn.set(mut c: V1Conn, step: viz.settings.Step) fails { acp.Error } {
     c.setting = .Some(c.client.set_config_option(session, acp.ConfigId.new(step.id), value_of(step))?)
 }
 
-fn V1Conn.set_title(mut c: V1Conn, title: str) fails { acp.Error } {
-    let .Some(session) = c.session else { return }
-    let _ = c.client.set_title(session, title)?
+fn V1Conn.set_title(mut c: V1Conn, title: str) {
+    if c.session is .Some(session) && c.opening is .None {
+        if c.capabilities().titles { let _ = ask_favour(mut c.favours, try c.client.set_title(session, title)) }
+    } else { c.pending_title = .Some(title.clone()) }
 }
 
 fn V1Conn.close(mut c: V1Conn) -> bool {
@@ -136,16 +140,10 @@ fn V1Conn.delete(mut c: V1Conn, session: acp.SessionId) -> bool {
     did_send(try c.client.delete_session(session))
 }
 
-fn V1Conn.cancel_tool(mut c: V1Conn, id: acp.ToolCallId) -> bool {
-    let .Some(call) = c.calls.get_view(id) else { return false }
-    if !call.cancel { return false }
-    let .Some(session) = c.session else { return false }
-    did_send(try c.client.cancel_tool_call(session, id))
-}
+/// v1 can only cancel a whole turn.
+fn V1Conn.cancel_tool(mut c: V1Conn, id: acp.ToolCallId) -> bool { false }
 
-fn V1Conn.cancel_terminal(mut c: V1Conn, id: acp.TerminalId) -> bool {
-    false
-}
+fn V1Conn.cancel_terminal(mut c: V1Conn, id: acp.TerminalId) -> bool { false }
 
 fn V1Conn.call_text(c: V1Conn, id: acp.ToolCallId) -> Option<str> {
     let .Some(call) = c.calls.get_view(id) else { return .None }
@@ -153,14 +151,16 @@ fn V1Conn.call_text(c: V1Conn, id: acp.ToolCallId) -> Option<str> {
 }
 
 fn V1Conn.receive(mut c: V1Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
-    let heard = c.client.receive(line) catch { e => return c.refused(e)? }
-    let .Some(event) = heard else { return [] }
+    let heard = try c.client.receive(line)
+    // A line that answers a favour changes nothing, whether it is a refusal of any kind or nonsense.
+    if c.favours.find_index({ id => !c.client.is_waiting(id) }) is .Some(i) { let _ = c.favours.try_remove(i); return [] }
+    let event = match heard { .Ok(.Some(one)) => one, .Ok(.None) => return [], .Err(e) => return c.refused(e)? }
     match event {
         .Answered { answer, .. } => c.answered(answer)?
         // Sessions of helpers say things too, on the same connection.
         .Update { session, update } => if c.session == .Some(session.clone()) {
             c.updated(update)
-        } else if c.children.contains(session.clone()) {
+        } else if c.family.has(session) {
             c.child(session, update)
         } else { [] }
         .Permission { id, permission } => {
@@ -195,18 +195,20 @@ priv fn V1Conn.answered(mut c: V1Conn, answer: acp.v1.Answer) -> Vec<Said> fails
     match answer {
         .Initialized(agent) => {
             match c.origin {
-                .Inspect => if agent.capabilities.session_capabilities.options is .Some(_) {
+                .Inspect { session } if agent.capabilities.session_capabilities.options is .Some(_) => {
                     c.opening = .Some(.Inspecting)
-                    let _ = c.client.session_options(acp.SessionOptions { cwd: c.root.clone(), session_id: .None })?
-                } else { c.reopen(.Starting)? }
-                .Resume(_) => c.reopen(if agent.capabilities.session_capabilities.resume is .Some(_) { .Resuming } else { .Loading })?
-                .New => c.reopen(.Starting)?
+                    let _ = c.client.session_options(acp.SessionOptions { cwd: c.root.clone(), session_id: session.clone() })?
+                }
+                _ => c.reopen(.Resuming)?
             }
             []
         }
         .Created(made) => {
             c.session = .Some(made.session_id.clone())
-            c.opened(made.offers)
+            let said = c.opened(made.offers)
+            // Those of a session it takes the place of are gone, and it names its own only after this.
+            said.push(.Commands(c.commands.clone()))
+            said
         }
         .Loaded(offers) | .Resumed(offers) => c.opened(offers)
         .ConfigSet(options) => {
@@ -230,18 +232,19 @@ priv fn V1Conn.answered(mut c: V1Conn, answer: acp.v1.Answer) -> Vec<Said> fails
             c.rest(if end.usage is .Some(.Known(tokens)) { .Some(tokens) } else { .None }, end.stop_reason is .Cancelled)
         }
         // Nothing asks for these yet.
-        .Sessions(_) | .TitleSet(_) | .Deleted | .ToolCallCancelled | .TerminalCancelled | .Authenticated | .LoggedOut | .AuthStatus(_) => []
+        .Sessions(_) | .TitleSet(_) | .Deleted | .Authenticated | .LoggedOut | .AuthStatus(_) => []
     }
 }
 
-/// Opens the session: resumes the old one if the harness can, or else loads it, or else starts a new one.
+/// Opens the session, from `how` on: resumes the old one if there is one and the harness can, or else loads it, or else starts a
+/// new one.
 priv fn V1Conn.reopen(mut c: V1Conn, how: Opening) fails { acp.Error } {
     let agent = c.client.agent() ?? fail acp.Error.Busy
     let system_prompt = instructions(c.brief, agent.capabilities.session_capabilities.system_prompt is .Some(_))
     let cwd = c.root.clone()
-    if c.origin is .Resume(old) && how is .Resuming | .Loading {
+    if c.origin.session() is .Some(old) && how is .Resuming | .Loading {
         c.session = .Some(old.clone())
-        if how is .Resuming {
+        if how is .Resuming && agent.capabilities.session_capabilities.resume is .Some(_) {
             c.opening = .Some(.Resuming)
             let _ = c.client.resume_session(acp.v1.ResumeSession { session_id: old.clone(), cwd, system_prompt, config_options: c.initial_options() })?
             return
@@ -271,17 +274,19 @@ priv fn V1Conn.opened(mut c: V1Conn, offers: acp.v1.Offers) -> Vec<Said> {
     c.opening = .None
     if offers.modes is .Some(modes) { c.modes = .Some(modes.clone()) }
     if offers.config_options is .Some(options) { c.options = as_v2(options) }
+    if c.pending_title.take() is .Some(title) { c.set_title(title) }
     if c.session is .Some(session) { [.Opened(session.clone())] } else { [] }
 }
 
 /// Makes up for a refusal, if anything can.
 priv fn V1Conn.refused(mut c: V1Conn, e: acp.Error) -> Vec<Said> fails { acp.Error } {
-    if e is .Refused { method: "session/set_title", .. } { return [] }
     if e is .Refused { request, method, code, .. } {
+        // It may still open the session it has no options to tell of, or say that it is lost.
+        if c.opening is .Some(.Inspecting) && c.origin.session() is .Some(_) { c.reopen(.Resuming)?; return [] }
         // Loading it opens the same session, so that is worth a try whatever was wrong. Starting anew forgets it.
         let loads = c.client.agent() is .Some(agent) && agent.capabilities.load_session
         if c.opening is .Some(.Resuming) && loads && code != acp.REQUEST_CANCELLED { c.reopen(.Loading)?; return [] }
-        if c.opening is .Some(.Resuming) | .Some(.Loading) && is_lost(e) { c.reopen(.Starting)?; return [] }
+        if c.opening is .Some(.Resuming) | .Some(.Loading) && c.session is .Some(old) && is_lost(e, old) { c.reopen(.Starting)?; return [] }
         if method == "session/prompt" {
             if code == acp.REQUEST_CANCELLED { return c.rest(.None, true) }
             c.prompting = false
@@ -318,8 +323,8 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
             if text.is_empty() { [] } else { [.News(.Thought { id: chunk.message_id.clone(), text })] }
         }
         .ToolCall(call) => {
-            let acp.v1.ToolCall { tool_call_id, title, name, kind, status, content, locations, raw_input, raw_output, capabilities } = call.clone()
-            c.merge(acp.v1.ToolCallUpdate { tool_call_id, title: .Some(title), name, kind, status, content, locations, raw_input, raw_output, capabilities })
+            let acp.v1.ToolCall { tool_call_id, title, name, kind, status, content, locations, raw_input, raw_output } = call.clone()
+            c.merge(acp.v1.ToolCallUpdate { tool_call_id, title: .Some(title), name, kind, status, content, locations, raw_input, raw_output })
         }
         .ToolCallUpdate(change) => c.merge(change)
         .Plan(steps) => [.News(.Plan { id: acp.PlanId.new("default"), plan: .Items(acp.Open.known(steps.clone())) })]
@@ -329,7 +334,9 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
             c.commands = [command(one) for one in acp.Open.known(all.clone())]
             [.Commands(c.commands.clone())]
         }
-        .SubagentUpdate(change) => c.announced(change)
+        .SubagentUpdate(change) => c.family.announced(change)
+        .SessionMessage(message) => if c.session is .Some(own) { c.family.message(own, message) } else { [] }
+        .SessionMessageChunk(chunk) => if c.session is .Some(own) { c.family.message_chunk(own, chunk) } else { [] }
         .CurrentModeUpdate(mode) => { c.now_in(mode); [.Settings] }
         .ConfigOptionUpdate(options) => { c.options = as_v2(options); [.Settings] }
         .UsageUpdate(usage) => [Said.News(news.clone()) for news in c.room.now(usage)]
@@ -339,24 +346,14 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
         // viz knows what it asked, and never asked for this draft: the answer to the prompt has what the turn took.
         .UserMessageChunk(_) | .TokenUsage(_) => []
         // Nothing shows these yet.
-        .PlanUpdate(.Other(_)) | .CompactionSummaryChunk(_)
-            | .SessionMessage(_) | .SessionMessageChunk(_) | .Other { .. } => []
+        .PlanUpdate(.Other(_)) | .CompactionSummaryChunk(_) | .Other { .. } => []
     }
-}
-
-/// A child session began, or changed.
-priv fn V1Conn.announced(mut c: V1Conn, change: acp.SubagentUpdate) -> Vec<Said> {
-    let id = change.session_id.clone()
-    let old = c.children.remove(id.clone()) ?? Subagent { update: change.clone() }
-    old.update = change.clone()
-    c.children.insert(id, old)
-    [.News(.Subagent(change.clone()))]
 }
 
 /// Something an announced child session said.
 priv fn V1Conn.child(mut c: V1Conn, session: acp.SessionId, update: acp.v1.SessionUpdate) -> Vec<Said> {
     match update {
-        .SubagentUpdate(change) => c.announced(change),
+        .SubagentUpdate(change) => c.family.announced(change),
         .SessionMessage(message) => {
             let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
             child_message(session, message.message_id, text)
@@ -380,21 +377,38 @@ priv fn V1Conn.merge(mut c: V1Conn, change: acp.v1.ToolCallUpdate) -> Vec<Said> 
     if change.locations is .Some(places) { call.paths = [place.path.clone() for place in acp.Open.known(places.clone())] }
     if change.raw_input is .Some(raw) { call.raw_input = .Some(raw.text.clone()) }
     if change.raw_output is .Some(raw) { call.raw_output = .Some(raw.text.clone()) }
-    if change.capabilities is .Some(controls) { call.cancel = controls.cancel is .Some(_) }
     if change.content is .Some(content) {
-        call.words = if !content.is_empty() && content[content.len() - 1] is .Known(.Content { content: .Known(.Text { text, .. }) }) { .Some(text.clone()) } else { .None }
+        call.words = .None
+        for one in content { if one is .Known(.Content { content: .Known(.Text { text, .. }) }) { call.wrote_text(text) } }
     }
     let said = call.told(c.root)
     c.calls.insert(change.tool_call_id.clone(), call)
     said
 }
 
-/// Whether a refusal says that the harness no longer has the session. Few use the code that is for that. dsh, opencode and pi call the
-/// id an invalid parameter; the others were fine if a new session takes them. omp only says it in words.
-priv fn is_lost(e: acp.Error) -> bool {
+/// Whether a refusal says that the harness no longer has the session `old`. Few use the code that is for that. dsh, opencode and pi
+/// call the id an invalid parameter, which options and instructions can be too, and omp has an internal error, so the words decide.
+priv fn is_lost(e: acp.Error, old: acp.SessionId) -> bool {
     let .Refused { code, message, data, .. } = e else { return false }
-    code == acp.NOT_FOUND || code == jsonrpc.ERR_METHOD_NOT_FOUND || code == jsonrpc.ERR_INVALID_PARAMS
-        || std.text.ascii_lower_str("$message ${data ?? ""}").contains("session not found")
+    if code == acp.NOT_FOUND || code == jsonrpc.ERR_METHOD_NOT_FOUND { return true }
+    // An id counts as the word for one, wherever it stands.
+    let said = " ${words("$message ${data ?? ""}")} ".replace(" ${words(old.as_str())} ", " id ")
+    for (long, short) in [(" sessionid ", " session id "), (" with id ", " id "), (" id id ", " id ")] { said = said.replace(long, short) }
+    let bare = said.replace(" session id ", " session ")
+    LOST.any({ phrase => said.contains(" $phrase ") || bare.contains(" $phrase ") }) || bare.ends_with(" unknown session ")
+}
+
+/// How harnesses say that a session is gone. "unknown session" alone may go on with "option".
+priv const LOST: [str; 9] = [
+    "unknown session id", "invalid session id", "no such session", "session not found", "session was not found", "session does not exist"
+    "session is not resumable", "session is unknown", "session is missing"
+]
+
+/// The words of `text` in lower case, with one space between them and nothing else.
+priv fn words(text: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(text).chars() { if std.text.is_alphanumeric(c) { out.push_char(c) } else { out.push(" ") } }
+    std.text.join(std.text.split_whitespace(out), " ")
 }
 
 priv fn command(c: acp.v1.AvailableCommand) -> acp.AvailableCommand {

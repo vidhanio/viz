@@ -132,9 +132,11 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         if s.popup is .None { s.editor.clear() }
         s.dismiss()
         if item.choice is .Call(c) {
-            // One that takes something waits for it to be typed.
-            s.editor.set_text(if c.hint is .Some { "/${c.name} " } else { "/${c.name}" })
-            return if c.hint is .Some { .Draw } else { s.send(hurry) }
+            if c.hint is .None { s.editor.set_text("/${c.name}"); return s.send(hurry) }
+            // One that takes something waits for it to be typed. Where viz has a command of that name, a second slash tells them apart.
+            let ours = Command.binds().any({ bind => bind.name == c.name })
+            s.editor.set_text(if ours { "//${c.name} " } else { "/${c.name} " })
+            return .Draw
         }
         return match item.choice {
             .Run(cmd) => s.run_command(cmd, "")

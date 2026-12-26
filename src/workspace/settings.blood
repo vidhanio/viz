@@ -56,7 +56,7 @@ fn Workspace.learn(mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.
 fn Workspace.offers(w: Workspace, harness: Option<viz.types.HarnessName>) -> Step {
     let .Some(name) = if harness is .Some { harness.clone() } else { w.default_harness.clone() } else { return .Answered(refused("say which harness")) }
     let config = w.harnesses.get(name) catch { std.NotFound {} => return .Answered(refused("no harness is called $name")) }
-    .Visit(Visit { place: viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .Inspect }, picks: [], reason: .Look })
+    .Visit(Visit { place: viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .Inspect {} }, picks: [], reason: .Look })
 }
 
 /// What there is to choose in the thread, on its own harness or on `harness`.
@@ -67,7 +67,10 @@ fn Workspace.settings(w: Workspace, id: viz.types.ThreadId, harness: Option<viz.
     let seat = seat_in(id, name)?
     // It said so when its turn began, and has no time for questions now.
     if w.find(id) is .Some && name == thread.harness { return .Answered(.Settings { harness: name, settings: viz.settings.tuned(seat.settings, seat.picks) }) }
-    .Visit(Visit { place: w.place_in(thread, name, config, seat), picks: seat.picks, reason: .Look })
+    let place = w.place_in(thread, name, config, seat)
+    // An old session needn't be opened just to look at it.
+    if seat.session is .Some(session) { place.origin = .Inspect { session: .Some(session.clone()) } }
+    .Visit(Visit { place, picks: seat.picks, reason: .Look })
 }
 
 /// The session that was needed is ready, or isn't for a reason.

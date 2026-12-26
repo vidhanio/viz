@@ -23,7 +23,7 @@ priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Proce
 }
 
 /// Sends what the session has to say, then waits a moment for an answer and hands it over. Starts the harness again if that is
-/// what the session needs.
+/// what the session needs. What the session has to say to that is sent as well: after its last turn for now nobody may ask again.
 pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Process } {
     let more = std.bytes.Bytes.new()
     let got = try {
@@ -33,7 +33,13 @@ pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Pr
     } catch {
         std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { session.break_off("$path: ${kind.message()}") }; return }
     }
-    if got > 0 { session.receive(more.view_of()) } else { session.hung_up() }
+    if got == 0 { session.hung_up(); return }
+    session.receive(more.view_of())
+    // One that is to be started again has nothing to say to this harness.
+    if session.redial { return }
+    p.child.write_all(session.take_output().view_of()) catch {
+        std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { session.break_off("$path: ${kind.message()}") } }
+    }
 }
 
 pub fn Process.stop(move p: Process) needs { std.sys.Process } {

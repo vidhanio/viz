@@ -153,9 +153,10 @@ test "an owner's title goes to a harness that takes one, in either version" (see
         session.tune([])
         for _ in 0..1000 {
             agent.exchange(mut session)
-            if session.is_idle() { break }
+            // What it tells right after it opened is still on its way.
+            if session.is_idle() && agent.is_silent() { break }
         }
-        assert session.is_idle()
+        assert session.is_idle() && agent.is_silent()
         let _ = session.take_steps()
         let _ = session.take_output()
         session.order(.SetTitle { title: "Manual" }, 0)
@@ -168,4 +169,33 @@ test "an owner's title goes to a harness that takes one, in either version" (see
         }
         assert session.take_steps().is_empty() && session.is_idle()
     }
+}
+
+test "a title given before there is a session is told once there is one, also to an agent that is started again in v1" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let session = Session.open(harness("").place)?
+        session.tune([])
+        session.order(.SetTitle { title: "Early" }, 0)
+        let script = acp.Script.new(version)
+        let told: Vec<str> = []
+        for _ in 0..10 {
+            if session.take_redial() { script = acp.Script.new(version) }
+            for line in std.text.lines(all_of(session.take_output())) {
+                if line.contains("session/set_title") { told.push(line.clone()) }
+                let _ = script.receive(line)
+            }
+            session.receive(script.take_output().view_of())
+        }
+        assert session.is_idle() && session.version() == version && told.len() == 1 && told[0].contains(r#""title":"Early""#)
+    }
+}
+
+test "what breaks after a turn has ended doesn't change how it did" {
+    let spec = harness("")
+    let session = Session.open(spec.place, .V1)?
+    session.run(spec)
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+    session.break_off("the pipe is gone")
+    // But the session is of no more use.
+    assert session.take_end(0) == .Some(.Completed) && !session.is_idle()
 }

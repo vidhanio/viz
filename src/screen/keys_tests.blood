@@ -92,6 +92,18 @@ test "screen lists the agent's commands after its own, and says whose they are" 
     assert !s.items().any({ item => item.title == "/review" })
 }
 
+test "screen asks the agent for a command that viz has too, once it was picked and what it takes was typed" {
+    let s = called()
+    let commands: Vec<acp.AvailableCommand> = [acp.AvailableCommand { name: "copy", description: "Another copy", hint: .Some("what") }]
+    let _ = s.receive(.Update(.In { thread: viz.types.ThreadId.new(3), event: .Commands { commands } }))
+    s.editor.set_text("/copy")
+    // Below viz's own.
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert press(mut s, terminal.KEY_ENTER) is .Draw && s.editor.text() == "//copy "
+    for c in "src".chars() { let _ = press(mut s, c) }
+    assert prompted(press(mut s, terminal.KEY_ENTER)) == .Some("/copy src")
+}
+
 test "screen sends an agent's command, or waits for what it takes" {
     let s = called()
     s.editor.set_text("/compac")

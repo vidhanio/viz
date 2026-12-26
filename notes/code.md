@@ -47,10 +47,14 @@ agent. It never turns one version into the other, and what to do after a refusal
   which writes them the same way. v1 mostly can't clear.
 - A v2 prompt is answered once it is part of the conversation. The turn ends with an idle state after that, and only if the session
   was working: agents repeat states, stop reasons and all. A session may be at work on something older when the prompt is sent, so a
-  rest only counts if the work began since, or the prompt was added during it. A prompt refused with `-32800` never got in: its turn
+  rest only counts if the work began since, or the prompt was added during it: before that rest, not after. `unknown` is no work, so
+  only a message of the user shows that a prompt was added during it. A prompt refused with `-32800` never got in: its turn
   ends at once, or once the work that goes on without it does.
 - Ids of requests come back, so a question that was withdrawn has to be gone everywhere (`News.Withdrawn`). What another session or an
   old request asks is cancelled in the bridge.
+- What viz can do without is a favour (`favours` in `v1` and `v2`): a title, or that one tool stops. Whatever the answer is, it is dropped.
+- Whoever only looks at a thread's settings asks `session/options` about its old session (`Origin.Inspect`), and opens it only if the
+  harness can't tell.
 - A lost session is replaced by a new one, any other refusal is an error. v2 has one code for lost; for v1, `is_lost` in
   `src/bridge/v1.blood` has what real harnesses say.
 - A connection can't change its version. Asked for v2, a harness of v1 answers with 1, and the client fails with `DowngradeToV1`. The

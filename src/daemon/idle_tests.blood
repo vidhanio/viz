@@ -29,6 +29,16 @@ test "nobody is handed a session that another thread has talked in" {
     assert got(mut shelf, place(.Some(1), again("a"))) == "a" && shelf.kept.is_empty()
 }
 
+test "whoever looks at an old session gets it if it is at hand, and leaves it there" {
+    let shelf = Shelf<str> { kept: [used("a", .Some(1))?] }
+    let look: viz.bridge.Origin = .Inspect { session: .Some(acp.SessionId.new("a")) }
+    assert got(mut shelf, place(.Some(1), .Inspect {})) == "none" && got(mut shelf, place(.Some(2), look)) == "none"
+    let .Some(found) = shelf.take(place(.Some(1), look)) else { assert false; return }
+    assert found.link == "a" && !only_looked(place(.Some(1), look), found.session) && only_looked(place(.Some(1), .Inspect {}), found.session)
+    // One that was only asked has no session to leave.
+    assert only_looked(place(.Some(1), look), viz.run.Session.open(place(.Some(1), look))?)
+}
+
 test "a session opened just to look is only there for looking, as its agent was told of no thread" {
     let shelf = Shelf<str> { kept: [used("a", .None)?] }
     assert got(mut shelf, place(.Some(2), .New)) == "none" && got(mut shelf, place(.Some(2), again("a"))) == "none"

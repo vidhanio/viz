@@ -37,9 +37,8 @@ pub struct Session {
 
 /// `version` is what the harness is known to speak. One of v2 that turns out to speak only v1 is started again.
 pub fn Session.open(place: Place, version: acp.ProtocolVersion = .V2) -> Session fails { acp.Error } {
-    let resumed: Option<acp.SessionId> = if place.origin is .Resume(id) { .Some(id.clone()) } else { .None }
     let harness = viz.bridge.Harness.open(place.cwd, place.origin, place.brief, version)?
-    Session { harness, place: place.clone(), version, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
+    Session { harness, place: place.clone(), version, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed: place.origin.session() }
 }
 
 /// Whether the harness has to be started again before anything else is sent or read. True once each time.
@@ -80,7 +79,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
         }
         .Choose { id, choice } => s.hear(s.harness.choose(id, choice))
         .Submit { id, answer } => s.hear(s.harness.submit(id, answer))
-        .SetTitle { title } => s.hear(s.harness.set_title(title))
+        .SetTitle { title } => s.harness.set_title(title)
     }
 }
 
@@ -102,7 +101,9 @@ pub fn Session.receive(mut s: Session, bytes: [u8]) {
 
 /// Begins again in v1, with the same wishes. ACP can't change the version of a connection.
 priv fn Session.downgrade(mut s: Session) {
+    let title = s.harness.pending_title()
     s.harness = viz.bridge.Harness.open(s.place.cwd, s.place.origin, s.place.brief, .V1) catch { e => { s.break_off(why(e)); return } }
+    if title is .Some(given) { s.harness.set_title(given) }
     s.version = .V1
     s.redial = true
 }
@@ -162,7 +163,7 @@ pub fn Session.get_ready(mut s: Session, until: u64, exchange: |mut Session| -> 
 /// The first ending counts.
 priv fn Session.die(mut s: Session, move end: viz.store.End) {
     if s.stage is .Dead { return }
-    s.ended = .Some(end)
+    if s.ended is .None { s.ended = .Some(end) }
     s.stage = .Dead
 }
 
@@ -185,7 +186,11 @@ priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
             .News(news) => s.steps.push(.Heard(news.clone()))
             .Wrote(tool) => s.steps.push(.Wrote(tool.clone()))
             .Commands(commands) => s.steps.push(.Commands(commands.clone()))
-            .Settings => if s.stage is .Opening && s.place.origin is .Inspect { s.stage = .Tuning } else if in_turn { s.steps.push(.Settled(s.settings())) }
+            .Settings => if s.stage is .Opening && s.place.origin is .Inspect { .. } && !s.harness.is_opening() {
+                // It told without a session, so there is nothing to set.
+                s.tuner = viz.settings.Tuner.new([])
+                s.stage = .Tuning
+            } else if in_turn { s.steps.push(.Settled(s.settings())) }
             .State(.Idle { cancelled }) => if in_turn {
                 s.ended = .Some(if cancelled { .Cancelled } else { .Completed })
                 s.stage = .Idle

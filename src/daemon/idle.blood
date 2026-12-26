@@ -33,11 +33,17 @@ fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept
             // A thread that starts anew wants nothing that was said in an old session.
             .New => place.thread is .None
             .Resume(id) => s.kept[i].session.id() == .Some(id.clone())
-            .Inspect => false
+            // The session is at hand, so it can tell.
+            .Inspect { session } => session is .Some(id) && s.kept[i].session.id() == .Some(id.clone())
         }
         if right { return (try s.kept.swap_remove(i)).ok() }
     }
     .None
+}
+
+/// Whether nothing is left to do with `session`, which was opened to look: it is no old one, or there is none.
+fn only_looked(place: viz.run.Place, session: viz.run.Session) -> bool {
+    place.origin is .Inspect { session: asked } && (asked is .None || session.id() is .None)
 }
 
 /// Keeps `one`, which has just been used. Returns those it takes the place of.

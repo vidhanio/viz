@@ -1,8 +1,8 @@
 /// What viz keeps of a terminal an agent of v2 runs, and how it reads its output.
 namespace viz.bridge
 
-/// Only the latest bytes of a terminal's output are kept.
-const TERMINAL_OUTPUT_LIMIT: u64 = 65_536
+/// Only the latest bytes of what a terminal or a tool put out are kept.
+const OUTPUT_LIMIT: u64 = 65_536
 
 /// What is known of one of the agent's terminals.
 struct Terminal {

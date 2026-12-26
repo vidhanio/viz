@@ -26,6 +26,9 @@ pub fn Patch.over<T>(move p: Patch<T>, mut place: T, move reset: T) {
     match move p { .Keep => {}, .Clear => place = reset, .Set(value) => place = value }
 }
 
+/// Puts `newer` on top of an older patch, so that applying the result does what applying both would.
+pub fn Patch.then<T>(mut older: Patch<T>, move newer: Patch<T>) { if !(newer is .Keep) { older = newer } }
+
 impl<T: std.Json> std.Json for Patch<T> {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         match x { .Set(value) => T.to_json(value, mut out, mut at), .Clear => std.json.put(mut out, mut at, "null"), .Keep => {} }

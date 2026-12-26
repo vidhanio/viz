@@ -99,7 +99,10 @@ test "a session opens, resumes or is replaced the same way in either version, an
         let (_, _, fresh) = opened(version)?
         let (h, _, known) = opened(version, .Resume(id.clone()))?
         let (_, _, lost) = opened(version, .Resume(acp.SessionId.new("gone")))?
-        assert fresh == [.Opened(id.clone()), .Commands(h.commands())] && known == fresh && lost == fresh
+        assert known == [.Opened(id.clone()), .Commands(h.commands())]
+        // A new one of v1 names its commands only after it is open. Until then those of a lost one don't stand either.
+        let anew: Vec<Said> = if version is .V1 { [.Opened(id.clone()), .Commands([]), .Commands(h.commands())] } else { known }
+        assert fresh == anew && lost == anew
         assert ["${c.name}: ${c.hint ?? "-"}" for c in h.commands()] == ["compact: -", "review: where to look"]
         assert [s.key.clone() for s in h.settings()] == ["model", "effort", "mode"]
     }
@@ -152,7 +155,7 @@ test "a v1 harness resumes, or else loads, or else starts anew" {
     assert method_of(mut h) == "session/resume"
     assert h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}"#)? == [] && method_of(mut h) == "session/load"
     assert h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"no"}}"#)? == [] && method_of(mut h) == "session/new"
-    assert h.receive(r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s2"}}"#)? == [.Opened(acp.SessionId.new("s2"))]
+    assert h.receive(r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s2"}}"#)? == [.Opened(acp.SessionId.new("s2")), .Commands([])]
     let h = by_hand(.V1, old, r#"{"protocolVersion":1}"#)?
     assert method_of(mut h) == "session/new"
 }
@@ -183,6 +186,20 @@ test "a v1 session is only replaced once its harness says that it is gone" {
     ] {
         assert after_refusal(loads, gone)? == "session/new" && after_refusal(resumes, gone)? == "session/new"
         assert after_refusal(both, gone)? == "session/load"
+    }
+    for gone in ["Unknown session: old", "unknown session", "No such session", "Session old does not exist", "session old was not found", "Session ID 'old' not found", "Session with ID old not found"] {
+        assert after_refusal(loads, "{\"code\":-32602,\"message\":\"$gone\"}")? == "session/new"
+    }
+    // What else it is opened with can be wrong too, and then the conversation isn't lost.
+    for wrong in [
+        r#"{"code":-32602,"message":"Invalid params"}"#,
+        r#"{"code":-32602,"message":"Invalid params","data":{"sessionId":"old","configId":"model","error":"unknown value"}}"#,
+        r#"{"code":-32602,"message":"unknown config option: bogus"}"#,
+        r#"{"code":-32602,"message":"Unknown session config option: bogus"}"#,
+        r#"{"code":-32602,"message":"Invalid session configuration: model not found"}"#,
+        r#"{"code":-32602,"message":"it doesn't take such instructions"}"#,
+    ] {
+        assert after_refusal(loads, wrong)? == "session/load -32602" && after_refusal(resumes, wrong)? == "session/resume -32602"
     }
     let broken = r#"{"code":-32603,"message":"Failed to read session old; retry, or load it with session/load"}"#
     assert after_refusal(loads, broken)? == "session/load -32603" && after_refusal(resumes, broken)? == "session/resume -32603"
@@ -669,17 +686,17 @@ test "inspection asks session/options when offered, and opens a session otherwis
         } else {
             r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"options":{}}}}"#
         }
-        let h = by_hand(version, .Inspect, able)?
+        let h = by_hand(version, .Inspect {}, able)?
         assert method_of(mut h) == "session/options"
         let offers = if version is .V1 {
             r#"{"configOptions":[{"type":"select","id":"model","name":"Model","category":"model","currentValue":"alt","options":[{"value":"alt","name":"Alt"}]}]}"#
         } else {
             r#"{"configOptions":[{"type":"select","configId":"model","name":"Model","category":"model","currentValue":"alt","options":[{"value":"alt","name":"Alt"}]}]}"#
         }
-        assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$offers}")? == [.Settings]
+        assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$offers}")? == [.Settings] && h.commands().is_empty()
         assert h.settings().len() == 1 && h.settings()[0].key == "model" && h.settings()[0].current == "alt"
 
-        let h = by_hand(version, .Inspect, bare_agent(version))?
+        let h = by_hand(version, .Inspect {}, bare_agent(version))?
         assert method_of(mut h) == "session/new"
         let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
         assert h.capabilities().options == false
@@ -840,8 +857,8 @@ test "a tool or terminal is cancelled only when it says it can be, in either ver
     let old = at_work(.V1)?
     let _ = tells(mut old, r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","capabilities":{"cancel":{}}}"#)?
     let _ = old.take_output()
-    assert old.cancel_tool(acp.ToolCallId.new("t")) && std.text.from_utf8_lossy(old.take_output().view_of()).contains(r#""method":"tool_call/cancel""#)
-    assert !old.cancel_terminal(acp.TerminalId.new("x"))
+    // v1 has no such thing, whatever a harness says.
+    assert !old.cancel_tool(tid) && !old.cancel_terminal(terminal) && sent(mut old) == ""
 }
 
 test "an announced child session is followed, and an unannounced one stays out" {
@@ -859,3 +876,193 @@ test "an announced child session is followed, and an unannounced one stays out" 
         assert tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"alien","title":"No"}"#, "alien")? == []
     }
 }
+
+test "a v2 rest from something older doesn't end a turn, even once the prompt is taken" {
+    let echo = r#"{"sessionUpdate":"user_message","messageId":"m","content":[]}"#
+    // Nothing says that the prompt was part of what the harness lost sight of.
+    let h = prompted()?
+    assert tells(mut h, UNKNOWN)? == [.State(.Unknown)] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    // Unless it was added during that, whichever is told first. Another message is no sign of it.
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert tells(mut h, echo)? == [] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, echo)? == [] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, r#"{"sessionUpdate":"user_message","messageId":"other","content":[]}"#)? == [] && tells(mut h, IDLE)? == []
+
+    // Added after the older work had ended, so that was not its end.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt("go", false)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, echo)? == [] && h.receive(RECEIPT)? == []
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == DONE
+    // The rest after it was added is, though an older one was held already.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt("go", false)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, echo)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, STOPPED)? == []
+    assert h.receive(RECEIPT)? == CANCELLED
+    // Taken while the older work went on.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt("go", false)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+}
+
+/// A harness of `version` that takes titles, before it has answered to the request that opens its session.
+priv fn titled(version: acp.ProtocolVersion, origin: Origin = .New) -> Harness fails { acp.Error } {
+    let agent = if version is .V1 {
+        r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"title":{},"resume":{}}}}"#
+    } else {
+        r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"title":{}}}}"#
+    }
+    let h = by_hand(version, origin, agent)?
+    let _ = h.take_output()
+    h
+}
+
+test "whatever a harness answers to a title, its turn goes on" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        for answer in [
+            r#""error":{"code":-32000,"message":"Authentication required"}"#, r#""error":{"code":-32603,"message":"no"}"#,
+            r#""error":{"code":-32002,"message":"gone"}"#, r#""result":{}"#, r#""result":null"#,
+        ] {
+            let h = titled(version)?
+            let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+            let _ = h.prompt("go", true)?
+            h.set_title("New")
+            assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":4,$answer}")? == []
+            // The prompt still counts, and so does its refusal.
+            let failed = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}"#)?; false } catch { acp.Error.AuthRequired { .. } => true, _ => ? }
+            assert failed
+        }
+    }
+}
+
+test "a title given before the session is open is told once it is, and only the last one" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        for origin in [Origin.New, .Resume(acp.SessionId.new("s"))] {
+            let h = titled(version, origin)?
+            h.set_title("First")
+            h.set_title("Last")
+            assert sent(mut h) == "" && h.pending_title() == .Some("Last")
+            let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+            let out = sent(mut h)
+            assert out.contains(r#""method":"session/set_title","params":{"sessionId":"s","title":"Last"}"#) && !out.contains("First") && h.pending_title() is .None
+        }
+        // Nor does it matter that nothing was known of the harness yet. One that takes none is left alone.
+        let h = Harness.open("/work", .New, .None, version)?
+        h.set_title("New")
+        let _ = h.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${bare_agent(version)}}")?
+        let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+        assert !sent(mut h).contains("set_title")
+    }
+}
+
+test "what is over can't be cancelled, and a cancel that came too late changes nothing" {
+    let tool = acp.ToolCallId.new("t")
+    let terminal = acp.TerminalId.new("x")
+    let too_late = r#""error":{"code":-32602,"message":"it is over"}"#
+    for status in ["completed", "failed", "cancelled"] {
+        let h = prompted()?
+        let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","kind":"execute","status":"in_progress","capabilities":{"cancel":{}}}"#)?
+        assert h.cancel_tool(tool) && sent(mut h).contains("tool_call/cancel")
+        let _ = tells(mut h, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"status\":\"$status\"}")?
+        assert !h.cancel_tool(tool) && sent(mut h) == ""
+        assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":4,$too_late}")? == []
+        assert tells(mut h, RUNNING)? == [.State(.Running)] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    }
+    let h = prompted()?
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","capabilities":{"cancel":{}}}"#)?
+    assert h.cancel_terminal(terminal) && sent(mut h).contains("terminal/cancel") && exits(mut h, r#"{"exitCode":0}"#)? == []
+    assert !h.cancel_terminal(terminal) && sent(mut h) == ""
+    // It doesn't matter that it says so again.
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","capabilities":{"cancel":{}}}"#)?
+    assert !h.cancel_terminal(terminal) && h.receive("{\"jsonrpc\":\"2.0\",\"id\":4,$too_late}")? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+}
+
+test "a tool's text is the same whether it comes whole or in parts, and only the latest of it is kept" {
+    let id = acp.ToolCallId.new("t")
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let a = r#"{"type":"content","content":{"type":"text","text":"a"}}"#
+        let b = r#"{"type":"content","content":{"type":"text","text":"b"}}"#
+        let diff = r#"{"type":"diff","path":"x","newText":"y"}"#
+        for (content, made) in [("$a,$b", "ab"), ("$a,$b,$diff", "ab"), ("$a,$diff,$b", "ab"), ("$a,{\"type\":\"terminal\",\"terminalId\":\"x\"}", "a"), (b, "b")] {
+            let _ = tells(mut h, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"content\":[$content]}")?
+            assert h.tool_output(id) == .Some(made.clone())
+        }
+        let long = "é".repeat(OUTPUT_LIMIT)
+        let _ = tells(mut h, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t\",\"content\":[$a,{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"${long}z\"}}]}")?
+        let kept = h.tool_output(id) ?? ""
+        assert kept.len() <= OUTPUT_LIMIT && kept.len() > OUTPUT_LIMIT - 4 && kept.starts_with("é") && kept.ends_with("éz")
+        let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","content":[]}"#)?
+        assert h.tool_output(id) is .None
+    }
+    let h = prompted()?
+    for part in [r#"{"type":"content","content":{"type":"text","text":"a"}}"#, r#"{"type":"diff","path":"x","changes":[]}"#, r#"{"type":"terminal","terminalId":"x"}"#, r#"{"type":"content","content":{"type":"text","text":"b"}}"#] {
+        let _ = tells(mut h, "{\"sessionUpdate\":\"tool_call_content_chunk\",\"toolCallId\":\"t\",\"content\":$part}")?
+    }
+    assert h.tool_output(id) == .Some("ab")
+}
+
+test "looking at a v2 harness also learns what it can be called to do" {
+    let h = by_hand(.V2, .Inspect {}, r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"options":{}}}}"#)?
+    let go = acp.AvailableCommand { name: "go", description: "Goes" }
+    assert h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[],"availableCommands":[{"type":"command","name":"go","description":"Goes"}]}}"#)? == [.Settings, .Commands([go.clone()])]
+    assert h.commands() == [go]
+}
+
+test "an old session is asked for its options without being opened, unless its harness can't tell" {
+    let old = Origin.Inspect { session: .Some(acp.SessionId.new("old")) }
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let able = if version is .V1 {
+            r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{},"resume":{}}}}"#
+        } else {
+            r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"options":{}}}}"#
+        }
+        let h = by_hand(version, old, able)?
+        assert sent(mut h).contains(r#""method":"session/options","params":{"cwd":"/work","sessionId":"old"}"#) && !h.close()
+        assert h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}"#)? == [.Settings] && !h.is_opening()
+
+        // One that refuses may still open it, and says there if it is lost.
+        let h = by_hand(version, old, able)?
+        let _ = h.take_output()
+        assert h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"no"}}"#)? == [] && method_of(mut h) == "session/resume" && h.is_opening()
+        assert h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"gone"}}"#)? == [] && method_of(mut h) == "session/new"
+
+        let bare = if version is .V1 { r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"# } else { bare_agent(version) }
+        let h = by_hand(version, old, bare)?
+        assert method_of(mut h) == "session/resume"
+    }
+}
+
+test "a child session keeps what was said of it, and changes only in what is said now" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let _ = tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"child","title":"Helper","description":"Helps","cwd":"/work","state":{"state":"running"},"_meta":{"a":1,"b":2}}"#)?
+        let said = tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"child","description":null,"_meta":{"a":null}}"#)?
+        let .News(.Subagent(all)) = said[0] else { assert false; return }
+        assert said.len() == 1 && all.title == .Set("Helper") && all.description is .Clear && all.cwd == .Set("/work") && all.state is .Set(now) && now.state is .Running
+        assert all.meta is .Set(meta) && meta.keys.len() == 1 && meta.keys.contains("b")
+    }
+}
+
+test "what other sessions write to viz's own is passed on, with who it is from" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let from = tells(mut h, r#"{"sessionUpdate":"session_message","messageId":"m1","senderSessionId":"child","recipientSessionId":"s","content":[{"type":"text","text":"done"}]}"#)?
+        assert from == [letter("child", "m1", "done")]
+        let to = tells(mut h, r#"{"sessionUpdate":"session_message","messageId":"m2","senderSessionId":"s","recipientSessionId":"child"}"#)?
+        assert to == [] && tells(mut h, r#"{"sessionUpdate":"session_message_chunk","messageId":"m2","content":{"type":"text","text":"go"}}"#)? == [letter("child", "m2", "go")]
+        // Nobody said whose this is.
+        assert tells(mut h, r#"{"sessionUpdate":"session_message_chunk","messageId":"m3","content":{"type":"text","text":"hm"}}"#)? == [letter("s", "m3", "hm")]
+    }
+}
+
+priv fn letter(other: str, id: str, text: str) -> Said { .News(.SubagentMessage { session: acp.SessionId.new(other), message_id: acp.MessageId.new(id), text: text.clone() }) }

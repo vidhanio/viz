@@ -49,10 +49,9 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Proces
     }
     fn keep(move kept: Kept<viz.run.Process>) { keep_on(shelf, move kept) }
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened } {
-        let inspecting = visit.place.origin is viz.bridge.Origin.Inspect
         let Kept { place, session, link, since } = open_on(shelf, visit.place)?
         let outcome = try prepare(mut session, visit.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })
-        if inspecting { end(Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
+        if only_looked(place, session) { end(Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
         outcome?
     }
     fn forget(thread: viz.types.ThreadId) {

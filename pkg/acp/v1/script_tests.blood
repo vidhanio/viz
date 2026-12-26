@@ -150,8 +150,4 @@ test "a scripted v1 session takes its initial options and answers lifecycle requ
     assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Closed, .. } })
     let _ = c.delete_session(stage())?
     assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Deleted, .. } })
-    let _ = c.cancel_tool_call(stage(), acp.ToolCallId.new("t"))?
-    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .ToolCallCancelled, .. } })
-    let _ = c.cancel_terminal(stage(), acp.TerminalId.new("t"))?
-    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .TerminalCancelled, .. } })
 }
