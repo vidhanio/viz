@@ -17,10 +17,10 @@ fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, wish: v
 {
     // Both machines may have a default, and whoever asks here means this one's.
     let harness = match w.harness_for(wish)? { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
-    let site = match site_on(machine, wish) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
+    let site = match site_on(machine, wish.from, wish.dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
     let place = wish.dir ?? wish.from
     let order = viz.away.Order {
-        key: key.clone(), site, branch: wish.branch.clone(), harness: harness.clone(), title: wish.title.clone(), title_locked: wish.title_locked,
+        key: key.clone(), site, worktree: wish.worktree.clone(), harness: harness.clone(), title: wish.title.clone(), title_locked: wish.title_locked,
         picks: wish.picks.clone(),
     }
     let new = viz.store.NewThread { title: wish.title.clone(), title_locked: wish.title_locked, repo: place.clone(), cwd: place.clone(), parent: wish.parent, harness }
@@ -34,29 +34,34 @@ fn browse(machine: viz.types.MachineName, move request: viz.protocol.Request) ->
 }
 
 /// Where on `machine` the thread should work.
-priv fn site_on(machine: viz.types.MachineName, wish: viz.protocol.Wish) -> std.Result<viz.away.Site, str> needs { viz.git.Git } {
-    if wish.dir is .Some(path) {
+fn site_on(machine: viz.types.MachineName, from: str, dir: Option<str>) -> std.Result<viz.away.Site, str> needs { viz.git.Git } {
+    if dir is .Some(path) {
         return if std.path.is_abs(path) { .Ok(.Directory { path: path.clone() }) } else { .Err("$path: say the whole path, as it is on $machine") }
     }
-    let found = viz.git.Git.origin(wish.from) catch { e => return .Err("${wish.from}: ${e.message()}") }
-    let .Some(origin) = found else { return .Err("${wish.from} wasn't cloned from anywhere, so say which directory on $machine with --dir") }
+    let found = viz.git.Git.origin(from) catch { e => return .Err("${from}: ${e.message()}") }
+    let .Some(origin) = found else { return .Err("${from} wasn't cloned from anywhere, so say which directory on $machine with --dir") }
     .Ok(.Checkout { origin })
+}
+
+/// Resolves a remote order or branch listing against this machine's known checkouts.
+fn directory(site: viz.away.Site) -> std.Result<str, str> needs { sql.Db } fails { sql.Error } {
+    match site {
+        .Directory { path } => .Ok(path.clone())
+        .Checkout { origin } => {
+            let .Some(repo) = viz.store.checkout_of(origin)? else {
+                return .Err("no thread there has worked in ${origin.name()} yet, so say which directory with --dir")
+            }
+            .Ok(repo)
+        }
+    }
 }
 
 /// Does what another machine ordered.
 fn Workspace.receive(mut w: Workspace, order: viz.away.Order, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if viz.store.thread_started_as(order.key)? is .Some(thread) { return .Answered(.Created { thread }) }
-    let dir = match order.site {
-        .Directory { path } => path.clone()
-        .Checkout { origin } => {
-            let .Some(repo) = viz.store.checkout_of(origin)? else {
-                return .Answered(refused("no thread there has worked in ${origin.name()} yet, so say which directory with --dir"))
-            }
-            repo
-        }
-    }
+    let dir = match directory(order.site)? { .Ok(path) => path, .Err(why) => return .Answered(refused(why)) }
     let wish = viz.protocol.Wish {
-        from: dir, branch: order.branch.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), title_locked: order.title_locked,
+        from: dir, worktree: order.worktree.clone(), harness: .Some(order.harness.clone()), title: order.title.clone(), title_locked: order.title_locked,
         picks: order.picks.clone(),
     }
     w.create(wish, .Some(order.key.clone()), now)?

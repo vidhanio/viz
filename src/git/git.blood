@@ -5,9 +5,20 @@ namespace viz.git
 @derive(Eq, Show)
 pub struct Branch { pub name: viz.types.BranchName, pub checked_out: bool }
 
-/// A linked worktree created for a branch.
+/// Where a thread works, in the repository at `root`.
 @derive(Eq, Show)
-pub struct Worktree { pub path: str, pub root: str }
+pub struct Worktree {
+    pub path: str, pub root: str,
+    /// The branch that was made along with it, and goes with it if it is dropped.
+    new_branch: Option<viz.types.BranchName> = .None,
+}
+
+/// The checkout that is around `dir` already.
+pub fn here(dir: str) -> Worktree needs { Git } fails { Error } { Worktree { root: Git.root(dir)? ?? dir.clone(), path: dir.clone() } }
+
+/// What to run in each new worktree, and for how long at most. The owner's config says so, never a repository.
+@derive(Eq, Show)
+pub struct Setup { pub command: Vec<str>, pub limit: viz.timer.Span }
 
 /// What happened when a worktree was removed.
 @derive(Eq, Show)
@@ -96,30 +107,121 @@ fn worktree_path(state_dir: str, repo_root: str, branch: viz.types.BranchName) -
     std.path.join(std.path.join(std.path.join(state_dir, "worktrees"), repo), branch_dir)
 }
 
-/// Adds a worktree for `branch`, checking out an existing free branch or creating it from HEAD.
-fn add_worktree(state_dir: str, dir: str, branch: viz.types.BranchName) -> Worktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let root = if main_root(dir)? is .Some(root) { root } else { fail Error.OutsideRepository }
-    let path = worktree_path(state_dir, root, branch)
-    if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
-    let exists = false
-    let taken = false
-    for item in branches(dir)? {
-        if item.name == branch {
-            exists = true
-            taken = item.checked_out
-        }
+/// A missing branch asks for a fresh name based on the title.
+@derive(Eq, Hash, Show, std.Json)
+pub struct NewWorktree {
+    pub branch: Option<viz.types.BranchName> = .None
+    pub base: Option<viz.types.BranchName> = .None
+    pub copy_uncommitted: bool = false
+}
+
+pub fn branch_from_title(title: str) -> viz.types.BranchName {
+    viz.types.BranchName.new(slug(title, WORKTREE_FALLBACK))
+}
+
+/// An explicit name may reuse a free branch. A title must never pick up somebody else's work.
+fn NewWorktree.choose(new: NewWorktree, title: str, local: Vec<Branch>) -> (viz.types.BranchName, bool) fails { Error } {
+    if new.base is .Some(base) && !local.any({ b => b.name == base }) {
+        fail Error.Git { stderr: "no local branch called $base" }
     }
-    if taken { fail Error.BranchCheckedOut }
-    let args: Vec<str> = ["worktree", "add"]
-    if !exists {
-        args.push("-b")
-        args.push("$branch")
+    if new.branch is .Some(name) {
+        let .Some(i) = local.find_index({ b => b.name == name }) else { return (name.clone(), false) }
+        if local[i].checked_out { fail Error.BranchCheckedOut }
+        if new.base is .Some { fail Error.Git { stderr: "$name already exists, so leave out --base" } }
+        return (name.clone(), true)
     }
-    args.push("--")
-    args.push(path.clone())
-    args.push(if exists { "$branch" } else { "HEAD" })
-    let _ = run_git(dir, args)?
-    Worktree { path, root }
+    let first = branch_from_title(title)
+    let name = first.clone()
+    let n = 1u64
+    while (local.any { b => b.name == name || "${b.name}".starts_with("$name/") }) {
+        n += 1
+        name = viz.types.BranchName.new("$first-$n")
+    }
+    (name, false)
+}
+
+/// Makes the worktree, or leaves nothing behind. Others may be at it at the same time, so its folder and its branch are each claimed
+/// in one step that only one of them can take, and only what was claimed here is ever removed.
+fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str, setup: Option<Setup>) -> Worktree
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let root = main_root(dir)? ?? fail Error.OutsideRepository
+    let local = branches(dir)?
+    let (branch, exists) = new.choose(title, local)?
+    let base = if exists || new.base is .Some { new.base.clone() } else { branch_of(dir)? }
+    let start = if exists { "refs/heads/$branch" } else if new.base is .Some(name) { "refs/heads/$name" } else { "HEAD" }
+    let from = commit_at(dir, start)? ?? fail Error.Git { stderr: "there is no commit to begin from" }
+    let edits: Option<CopyPlan> = if new.copy_uncommitted { .Some(copied_tree(dir, from)?) } else { .None }
+    loop {
+        let path = worktree_path(state_dir, root, branch)
+        let begun = Worktree { path: path.clone(), root: root.clone() }
+        if claim_folder(path)? {
+            if exists { finish(begun, branch, base, edits, setup)?; return begun }
+            let made: Option<std.sys.Output> = try run_git(root, ["branch", "--", "$branch", "$from"])
+            if made is .Some(_) {
+                let whole = Worktree { new_branch: .Some(branch.clone()), ..begun }
+                finish(whole, branch, base, edits, setup)?
+                return whole
+            }
+            std.sys.Fs.remove_tree(path)?
+            // Unless somebody took the name meanwhile, asking again tells why not.
+            if new.branch is .Some || !branches(dir)?.any({ b => b.name == branch }) { let _ = run_git(root, ["branch", "--", "$branch", "$from"])? }
+        } else if new.branch is .Some { fail Error.WorktreeExists }
+        // Somebody has that name by now. A title gets the next one.
+        local.push(Branch { name: branch.clone(), checked_out: true })
+        branch = new.choose(title, local)?.0
+    }
+}
+
+/// Makes the folder at `path`. False if there is one.
+priv fn claim_folder(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    try { std.sys.Fs.create_dir_mode(path, 0o777)?; true } catch { std.sys.IoError { kind: .Exists, .. } => false, _ => ? }
+}
+
+/// Fills a worktree whose folder and branch are there, or drops it.
+priv fn finish(w: Worktree, branch: viz.types.BranchName, base: Option<viz.types.BranchName>, edits: Option<CopyPlan>, setup: Option<Setup>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error }
+{
+    try {
+        let _ = run_git(w.root, ["worktree", "add", "--quiet", "--", w.path.clone(), "$branch"])?
+        if base is .Some(name) { let _ = run_git(w.path, ["config", "--local", "branch.$branch.gh-merge-base", "$name"])? }
+        if edits is .Some(copy) { copy.apply(w.path)? }
+        if setup is .Some(wanted) { set_up(w.path, wanted)? }
+    } catch {
+        std.sys.IoError { kind, path } => abandon(w, unreadable(kind, path))?
+        e => abandon(w, e)?
+    }
+}
+
+/// Drops a worktree because of `why`, and fails with that.
+priv fn abandon(w: Worktree, why: Error) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let gone: Option<()> = try drop_worktree(w)
+    if gone is .Some { fail why.clone() }
+    fail Error.Git { stderr: "${why.message()}. The worktree at ${w.path} is only half made, and couldn't be taken away" }
+}
+
+/// Takes away a worktree that nobody worked in, with the branch that was made for it.
+fn drop_worktree(w: Worktree) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    // Git doesn't know of one that it never got to.
+    let _known: Option<std.sys.Output> = try run_git(w.root, ["worktree", "remove", "--force", "--", w.path.clone()])
+    if std.sys.Fs.exists(w.path)? { std.sys.Fs.remove_tree(w.path)? }
+    if w.new_branch is .Some(name) { let _ = run_git(w.root, ["branch", "-D", "--quiet", "--", "$name"])? }
+}
+
+priv fn set_up(path: str, setup: Setup) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    let cmd = std.sys.argv_command(setup.command)
+    cmd.cwd = path.clone()
+    let ran = watched(cmd, setup.limit.ns() / 1_000_000, { _pid => .None }) catch {
+        std.sys.IoError { kind, .. } => fail Error.Git { stderr: "worktree_setup: ${kind.message()}" }
+    }
+    let what = match ran {
+        .Over { exit, .. } if is_exit_zero(exit) => return
+        .Over { exit: .Code { code }, printed } => { let said = std.text.trim(printed); "exited with code $code${if said.is_empty() { "" } else { ": $said" }}" }
+        .Over { .. } => "was interrupted"
+        .Stopped { why } => "didn't finish: $why"
+    }
+    fail Error.Git { stderr: "worktree_setup $what" }
 }
 
 /// Removes a clean worktree and keeps a dirty one; never deletes the branch.

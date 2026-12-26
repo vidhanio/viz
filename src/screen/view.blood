@@ -199,6 +199,9 @@ priv fn Screen.box_hint(s: Screen) -> str {
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
         .Machines => "Choose machine"
+        .Worktrees => "Where to work"
+        .Bases(_) => "Choose base branch"
+        .Edits(_) => "Uncommitted work"
         .Values { key } => "Choose $key"
         .Results { .. } => "Search results"
     }

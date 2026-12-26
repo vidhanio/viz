@@ -74,15 +74,15 @@ fn Workspace.settings(w: Workspace, id: viz.types.ThreadId, harness: Option<viz.
 }
 
 /// The session that was needed is ready, or isn't for a reason.
-pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Opened, NotOpened>, now: viz.types.Moment) -> viz.protocol.Reply
+pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Opened, NotOpened>, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    let said = match outcome { .Ok(said) => said, .Err(NotOpened { why }) => return refused(why) }
+    let said = match outcome { .Ok(said) => said, .Err(NotOpened { why }) => return .Answered(refused(why)) }
     let harness = visit.place.harness
-    match visit.reason {
+    .Answered(match visit.reason {
         .Look => {
             if visit.place.thread is .Some(id) {
-                if !settle_in(id, harness, said)? { return refused("there is no thread $id") }
+                if !settle_in(id, harness, said)? { return .Answered(refused("there is no thread $id")) }
                 w.learn(id, harness, said.settings, seat_in(id, harness)?.picks)?
             }
             .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
@@ -92,8 +92,13 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
             if message.is_empty() { refused("$harness had nothing to say") } else { .Drafted { message } }
         }
         .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
-        .Create { thread, wish, key } => w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
-    }
+        .Create { thread, wish, key } => {
+            let next = w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
+            // The session was opened for a thread that there won't be.
+            if next is .Answered(.Refused { .. }) { w.forgetful.push(thread) }
+            return next
+        }
+    })
 }
 
 /// Keeps the session that was opened for a thread. False if the thread was deleted meanwhile.

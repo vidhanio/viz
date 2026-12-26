@@ -79,7 +79,8 @@ Every request is decided in `src/workspace`. `begin` returns the answer, or the 
 session ready (`src/workspace/step.blood`). A new request is a new arm there, never a branch in a daemon.
 
 What is slow and has to do with a folder is a step too, done outside the daemon's lock: `Step.Act` commits, pushes or pulls, `Step.Fetch` asks
-the remote. A `viz.git.Deed` is in the table `deeds` from before it starts until its result is known, and nothing else starts in its folder
+the remote, and `Step.MakeWorktree` copies files and runs the owner's `worktree_setup`. A worktree is claimed in single steps, so many can be
+made at once, and `house` takes it away again unless a thread lives in it afterwards. A `viz.git.Deed` is in the table `deeds` from before it starts until its result is known, and nothing else starts in its folder
 meanwhile, nor is its thread deleted. `Workspace.taken` says whether a checkout is free, for deeds, undo and redo alike. It compares
 checkouts as Git finds them, never paths (`src/workspace/deed.blood`). After a crash `Git.mend` tidies up what the table still has. In the terminal such requests are
 errands (`src/screen/commit.blood`), so that keys never wait for them. `Visit.prompt` asks a harness something in a session of its own, which

@@ -9,6 +9,8 @@ pub struct Workspace {
     live: Vec<Live>
     /// What is being done to folders. No turn runs in one of those.
     chores: Vec<Chore>
+    /// Orders whose worktrees are being made.
+    building: Vec<viz.types.StartKey>
     /// When the remotes of checkouts were last asked what is new.
     fetched: Map<str, viz.types.Moment>
     callable: Vec<Callable>
@@ -40,7 +42,7 @@ pub fn Workspace.new(
     on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
 ) -> Workspace {
     Workspace {
-        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], chores: [], fetched: Map.new(), callable: [], starts: [],
+        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], chores: [], building: [], fetched: Map.new(), callable: [], starts: [],
         posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }

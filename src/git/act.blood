@@ -32,12 +32,12 @@ pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> n
 }
 
 /// Whether the files that `w` follows are around `dir`, as far as their paths tell.
-pub fn Watch.holds(w: Watch, dir: str) -> bool { dir == w.top || dir.starts_with("${w.top}/") }
+pub fn Watch.holds(w: Watch, dir: str) -> bool { dir == w.disk.top || dir.starts_with("${w.disk.top}/") }
 
 /// Whether both follow the same checkout.
-pub fn Watch.beside(w: Watch, other: Watch) -> bool { w.top == other.top }
+pub fn Watch.beside(w: Watch, other: Watch) -> bool { w.disk.top == other.disk.top }
 
-pub fn Watch.place(w: Watch) -> str { w.top.clone() }
+pub fn Watch.place(w: Watch) -> str { w.disk.top.clone() }
 
 /// What `paths` would bring into a commit that is made as things are in `seen`, and the latest commits, to write its message by.
 pub fn proposal(watch: Watch, seen: Seen, paths: Vec<str>) -> (viz.change.Change, Vec<CommitInfo>) needs { Git } fails { Error } {
@@ -87,11 +87,11 @@ fn Checkout.may_pull(c: Checkout, seen: Seen) fails { Error } {
 fn Watch.commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
-    w.checkout()?.may_commit(seen, paths)?
+    w.disk.checkout()?.may_commit(seen, paths)?
     // Git only commits files it has heard of. This tells it their names and stages nothing in them.
-    let unknown = set_of(std.text.split(run_git(w.top, ["ls-files", "--others", "--exclude-standard", "-z"])?.stdout, "\0"))
+    let unknown = set_of(std.text.split(run_git(w.disk.top, ["ls-files", "--others", "--exclude-standard", "-z"])?.stdout, "\0"))
     let fresh = [path.clone() for path in paths if unknown.contains(path)]
-    let room = w.room()?
+    let room = w.disk.room()?
     defer std.r#test.TempDir.close_quiet(move room)
     let list = listed(room, paths)?
     w.own(fresh, ["add", "--intent-to-add"])?
@@ -102,11 +102,11 @@ fn Watch.commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.type
             fail e
         }
     }
-    commit_at(w.top, "HEAD")? ?? fail Error.InvalidOutput { what: "git commit" }
+    commit_at(w.disk.top, "HEAD")? ?? fail Error.InvalidOutput { what: "git commit" }
 }
 
 fn Watch.push(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let c = w.checkout()?
+    let c = w.disk.checkout()?
     c.may_push(seen)?
     let (.Some(branch), .Some(remote)) = (seen.branch.clone(), w.remote()?) else { fail Error.NotNow { why: .NoRemote } }
     let args: Vec<str> = ["push", "--quiet"]
@@ -116,7 +116,7 @@ fn Watch.push(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.
         // Someone else was first. Fetching tells by how much.
         Error.Git { stderr } if stderr.contains("[rejected]") => {
             w.fetch()?
-            w.checkout()?.may_push(seen)?
+            w.disk.checkout()?.may_push(seen)?
             fail Error.Git { stderr }
         }
         _ => ?
@@ -125,9 +125,9 @@ fn Watch.push(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.
 
 fn Watch.pull(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     w.fetch()?
-    w.checkout()?.may_pull(seen)?
+    w.disk.checkout()?.may_pull(seen)?
     let .Some(branch) = seen.branch else { return }
-    let .Some(theirs) = followed_by(w.top, branch)? else { return }
+    let .Some(theirs) = followed_by(w.disk.top, branch)? else { return }
     w.heavy(["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--", theirs], PULL_MS) catch {
         e => {
             let _mended: Option<()> = try w.mend(seen, .Pull)
@@ -138,21 +138,21 @@ fn Watch.pull(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.
 
 fn Watch.fetch(w: Watch) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let .Some(remote) = w.remote()? else { return }
-    let cmd = command(w.top, ["fetch", "--quiet", "--no-write-fetch-head", "--", "$remote"])
+    let cmd = command(w.disk.top, ["fetch", "--quiet", "--no-write-fetch-head", "--", "$remote"])
     cmd.timeout_ns = FETCH_MS * 1_000_000
     let output = std.sys.Process.run_status(cmd)?
     if !is_exit_zero(output.status) { fail Error.Git { stderr: std.text.trim(output.stderr) } }
 }
 
 priv fn Watch.remote(w: Watch) -> Option<Remote> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    if branch_of(w.top)? is .Some(branch) { remote_of(w.top, branch)? } else { .None }
+    if branch_of(w.disk.top)? is .Some(branch) { remote_of(w.disk.top, branch)? } else { .None }
 }
 
 fn Watch.mend(w: Watch, seen: Seen, deed: Deed) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     // A worktree that is gone took everything along.
-    if !std.sys.Fs.exists(w.top)? { return }
+    if !std.sys.Fs.exists(w.disk.top)? { return }
     w.free()?
-    let made = commit_at(w.top, "HEAD")? != seen.head
+    let made = commit_at(w.disk.top, "HEAD")? != seen.head
     match deed {
         .Commit { paths, .. } => w.settle(paths, made)?
         // The branch moves last, so if it hasn't, some files may be ahead of it.
@@ -164,53 +164,53 @@ fn Watch.mend(w: Watch, seen: Seen, deed: Deed) needs { std.sys.Clock, std.sys.E
 /// Puts back the files that a pull got to. Those edited since are not as on the remote, and stay.
 priv fn Watch.step_back(w: Watch, seen: Seen) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let .Some(branch) = seen.branch else { return }
-    let .Some(theirs) = followed_by(w.top, branch)? else { return }
+    let .Some(theirs) = followed_by(w.disk.top, branch)? else { return }
     // Without the commit nobody can tell what came from it. No commit isn't one without files.
-    let .Some(tip) = commit_at(w.top, theirs)? else { return }
-    let goal = w.files_of(.Some(tip))?
-    let now = w.take()?
+    let .Some(tip) = commit_at(w.disk.top, theirs)? else { return }
+    let goal = w.disk.files_of(.Some(tip))?
+    let now = w.disk.take()?
     let other = set_of(w.apart(now, goal)?)
     let paths = [path.clone() for path in w.apart(seen.tree, now)? if !other.contains(path)]
-    if !paths.is_empty() { w.go(now, w.plan(now, [Past { tree: seen.tree.clone(), paths: paths.clone() }])?)? }
+    if !paths.is_empty() { w.disk.go(now, w.disk.plan(now, [Past { tree: seen.tree.clone(), paths: paths.clone() }])?)? }
     // The index may be ahead too. What isn't as on the remote there was staged by the owner.
-    let own = set_of(w.staged(goal)?)
+    let own = set_of(w.disk.staged(goal)?)
     w.unstage([path.clone() for path in w.apart(seen.tree, goal)? if !own.contains(path)])?
 }
 
 /// Paths that differ between two trees.
 priv fn Watch.apart(w: Watch, a: Tree, b: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    [path.clone() for path in std.text.split(w.diff(["--name-only", "-z", a.id.clone(), b.id.clone(), "--"])?, "\0") if !path.is_empty()]
+    [path.clone() for path in std.text.split(w.disk.diff(["--name-only", "-z", a.id.clone(), b.id.clone(), "--"])?, "\0") if !path.is_empty()]
 }
 
 /// Has the owner's index agree with the last commit about those of `paths` that it only knows by name, and if a commit was `made` about
 /// those that are as in it.
 priv fn Watch.settle(w: Watch, paths: Vec<str>, made: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let changed = set_of(w.apart(w.files_of(commit_at(w.top, "HEAD")?)?, w.now()?)?)
-    let named = set_of(std.text.split(run_git(w.top, ["diff", "--name-only", "--diff-filter=A", "-z"])?.stdout, "\0"))
+    let changed = set_of(w.apart(w.disk.files_of(commit_at(w.disk.top, "HEAD")?)?, w.disk.now()?)?)
+    let named = set_of(std.text.split(run_git(w.disk.top, ["diff", "--name-only", "--diff-filter=A", "-z"])?.stdout, "\0"))
     w.unstage([path.clone() for path in paths if named.contains(path) || made && !changed.contains(path)])?
 }
 
 /// Paths that the owner's index has otherwise than `than` does. What it only knows by name is not in it.
-fn Watch.staged(w: Watch, than: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.staged(w: Index, than: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let said = run_git(w.top, ["diff-index", "--cached", "--ita-invisible-in-index", "--name-only", "-z", than.id.clone(), "--"])?.stdout
     [path.clone() for path in std.text.split(said, "\0") if !path.is_empty()]
 }
 
 /// Has the owner's index hold `paths` as in the last commit, or not at all if there is none to go back to.
 priv fn Watch.unstage(w: Watch, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let any = commit_at(w.top, "HEAD")? is .Some(_)
+    let any = commit_at(w.disk.top, "HEAD")? is .Some(_)
     w.own(paths, if any { ["reset", "--quiet"] } else { ["rm", "--cached", "--force", "--quiet", "--ignore-unmatch"] })?
 }
 
 /// Runs a command on `paths` in the owner's index.
 priv fn Watch.own(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if paths.is_empty() { return }
-    let room = w.room()?
+    let room = w.disk.room()?
     defer std.r#test.TempDir.close_quiet(move room)
     let list = listed(room, paths)?
     let all = args.clone()
     all.append_move(["--pathspec-from-file=$list", "--pathspec-file-nul"])
-    let _ = run_git(w.top, all)?
+    let _ = run_git(w.disk.top, all)?
 }
 
 /// Writes `paths` down for Git. `--literal-pathspecs` would do the same, but hooks inherit it.
@@ -225,36 +225,58 @@ priv fn listed(room: std.r#test.TempDir, paths: Vec<str>) -> str needs { std.sys
 priv fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
-    std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
-    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    std.sys.Fs.make_dir_all(std.path.parent(w.disk.index) ?? ".")?
     // Git writes down beside each lock whose it is, for `free`. Older ones take no notice.
     let all: Vec<str> = ["-c", "core.lockfilePid=true"]
     all.append_move(args.clone())
-    let child = std.sys.spawn_io(command(w.top, all), std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+    let ran = watched(command(w.disk.top, all), limit_ms) { pid =>
+        try { std.sys.Fs.write_atomic(w.pid_file(), pid)?; .None } catch { std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}") }
+    }?
+    match ran {
+        .Stopped { why } => { w.free()?; fail Error.Git { stderr: "git didn't finish: $why" } }
+        .Over { exit, printed } => {
+            std.sys.Fs.remove(w.pid_file())?
+            if !is_exit_zero(exit) { fail Error.Git { stderr: complaint(printed) } }
+        }
+    }
+}
+
+/// How a command ended.
+enum Ran {
+    /// By itself. `printed` is the end of what it and all it started had to say.
+    Over { exit: std.sys.Exit, printed: str }
+    /// It was made to.
+    Stopped { why: str }
+}
+
+/// Runs someone's command, which may print and take as much as it likes. It is stopped after `limit_ms` or once viz closes, with all it
+/// started, or if `begun` finds a reason to when it hears the process id.
+@inline
+fn watched(cmd: std.sys.Command, limit_ms: u64, begun: |str| -> Option<str>) -> Ran needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
     child.close_stdin()
     let pid = "${child.pid()}"
     let printed = std.bytes.Bytes.new()
-    let why: Option<str> = try { std.sys.Fs.write_atomic(w.pid_file(), pid)?; .None } catch { std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}") }
+    let why: Option<str> = begun(pid)
     let status: Option<std.sys.Exit> = .None
     while why is .None && status is .None {
-        // A hook may leave something running that still holds the pipe, so its end alone doesn't tell.
+        // It may leave something running that still holds the pipe, so its end alone doesn't tell.
         let got: Option<u64> = try child.read_stdout_within(mut printed, READ_SLICE_NS)
         if printed.len() > 2 * PRINTED_MAX { printed.consume(printed.len() - PRINTED_MAX) }
         if got is .Some(0) { status = (try child.wait_within(READ_SLICE_NS)).ok() ?? .None }
         else if got is .None { status = (try child.try_wait()).ok() ?? .None }
-        if std.tasks.scope_cancelled() { why = .Some("viz closed before git was done") }
-        else if std.sys.Clock.now() > until { why = .Some("git took too long, and was stopped") }
+        if std.tasks.scope_cancelled() { why = .Some("viz closed before it was done") }
+        else if std.sys.Clock.now() > until { why = .Some("it took too long, and was stopped") }
     }
     let .Some(exit) = status else {
         let stopped = (try end_group(pid)) is .Ok(_) && (try child.wait_within(STOP_MS * 1_000_000)) is .Ok(.Some(_))
         std.sys.IoChild.abort(move child)
-        w.free()?
-        let reason = why ?? "git was stopped"
-        fail Error.Git { stderr: if stopped { reason } else { "$reason. It had to be killed" } }
+        let reason = why ?? "it was stopped"
+        return .Stopped { why: if stopped { reason } else { "$reason. It had to be killed" } }
     }
     std.sys.IoChild.abort(move child)
-    std.sys.Fs.remove(w.pid_file())?
-    if !is_exit_zero(exit) { fail Error.Git { stderr: complaint(std.text.from_utf8_lossy(printed.view_of())) } }
+    .Over { exit, printed: std.text.from_utf8_lossy(printed.view_of()) }
 }
 
 /// Asks a process and all it started to stop, on which Git takes its locks along.
@@ -268,7 +290,7 @@ priv fn complaint(printed: str) -> str {
     if said.is_empty() { "a hook refused without saying why" } else { said }
 }
 
-priv fn Watch.pid_file(w: Watch) -> str { "${w.index}.pid" }
+priv fn Watch.pid_file(w: Watch) -> str { "${w.disk.index}.pid" }
 
 /// Stops the `git` that was noted, if it outlived viz, and takes away the locks it held. The owner's own `git` may hold one too, and that
 /// one stays.
@@ -294,7 +316,7 @@ priv fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std
 priv fn Watch.locks_of(w: Watch, pid: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let args: Vec<str> = ["rev-parse", "--path-format=absolute"]
     for name in ["next-index-$pid.lock", "next-index-$pid~pid.lock", "index.lock", "index~pid.lock"] { args.append_move(["--git-path", name.clone()]) }
-    let locks = std.text.lines(run_git(w.top, args)?.stdout)
+    let locks = std.text.lines(run_git(w.disk.top, args)?.stdout)
     if locks.len() != 4 { fail Error.InvalidOutput { what: "git rev-parse" } }
     let its = if std.sys.Fs.exists(locks[3])? {
         std.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(locks[3], 64)?.view_of())) == "pid $pid"
@@ -306,5 +328,5 @@ priv fn Watch.locks_of(w: Watch, pid: str) -> Vec<str> needs { std.sys.Env, std.
 priv fn Watch.runs(w: Watch, pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("ps")
     for arg in ["-o", "args=", "-p", pid.clone()] { std.sys.arg(mut cmd, arg) }
-    std.sys.Process.run_status(cmd)?.stdout.contains("git -C ${w.top} ")
+    std.sys.Process.run_status(cmd)?.stdout.contains("git -C ${w.disk.top} ")
 }

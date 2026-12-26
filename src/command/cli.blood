@@ -15,6 +15,13 @@ pub enum Cli {
         @cli.Command(value_name: "MACHINE", help: "List harnesses on another machine from the config")
         on: Option<viz.types.MachineName>
     }
+    @cli.Command(help: "List local branches to start a worktree from")
+    Branches {
+        @cli.Command(value_name: "PATH", help: "List branches in PATH instead of here. With --on, the whole path over there")
+        dir: Option<str>
+        @cli.Command(value_name: "MACHINE", help: "List branches in another machine's checkout")
+        on: Option<viz.types.MachineName>
+    }
     @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
         @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
@@ -25,6 +32,12 @@ pub enum Cli {
         effort: Option<str>
         @cli.Command(value_name: "TEXT", help: "The mode to work in")
         mode: Option<str>
+        @cli.Command(help: "Start a new worktree with a branch named after the title")
+        worktree: bool
+        @cli.Command(value_name: "BRANCH", help: "Start the new branch from BRANCH instead of HEAD")
+        base: Option<viz.types.BranchName>
+        @cli.Command(help: "Copy uncommitted work from that machine's checkout to the new worktree")
+        copy_uncommitted: bool
         @cli.Command(value_name: "BRANCH", help: "Work in a new worktree on BRANCH")
         branch: Option<viz.types.BranchName>
         @cli.Command(value_name: "MACHINE", help: "Work on another machine from the config, in its checkout of this repository")
@@ -298,8 +311,14 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
     .Some(match c {
         .Threads => .Threads
         .Harnesses { on } => .Harnesses { on: on.clone() }
-        .New { harness, model, effort, mode, branch, on, dir, title } => .Create { wish: viz.protocol.Wish {
-            on: on.clone(), from: here.dir.clone(), dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(),
+        .Branches { on, dir } => .Branches { from: here.dir.clone(), on: on.clone(), dir: dir.clone() }
+        .New { harness, model, effort, mode, worktree, branch, base, copy_uncommitted, on, dir, title } => .Create { wish: viz.protocol.Wish {
+            on: on.clone(), from: here.dir.clone(), dir: dir.clone(), harness: harness.clone(), title: title.clone(),
+            worktree: if worktree || branch is .Some {
+                .Some(viz.git.NewWorktree { branch: branch.clone(), base: base.clone(), copy_uncommitted })
+            } else if base is .Some || copy_uncommitted {
+                fail Refused { why: "--base and --copy-uncommitted need --worktree or --branch" }
+            } else { .None },
             parent: here.thread, picks: picks(model, effort, mode),
         } }
         .Settings { harness, on, of } => match of {

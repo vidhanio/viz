@@ -27,6 +27,19 @@ priv fn Screen.choices(s: Screen, menu: Menu) -> Vec<Item> {
         .Commands => palette()
         .Threads => [s.thread_item(node.index) for node in viz.session.outline(s.model.threads)]
         .Harnesses => [Item { title: s.model.name_of(id), hint: "$id", choice: .Harness(id.clone()) } for id in s.harnesses]
+        .Worktrees => [
+            Item { title: "Here", choice: .Worktree(.None) },
+            Item { title: "New worktree", hint: "Name the branch after the title", choice: .NewWorktree },
+        ]
+        .Bases(names) => {
+            let all = [Item { title: "Current checkout", hint: "HEAD", choice: .Base(.None) }]
+            for name in names { all.push(Item { title: "$name", choice: .Base(.Some(name.clone())) }) }
+            all
+        }
+        .Edits(base) => [Item {
+            title: if copy { "Copy uncommitted work" } else { "Start clean" }
+            choice: .Worktree(.Some(viz.git.NewWorktree { base: base.clone(), copy_uncommitted: copy }))
+        } for copy in [false, true]]
         .Machines => {
             let all = [Item { title: "This machine", choice: .Machine(.None) }]
             for name in s.machines { all.push(Item { title: "$name", hint: if s.model.silent.contains(name) { "offline" } else { "" }, choice: .Machine(.Some(name.clone())) }) }
@@ -90,6 +103,7 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Harness => return s.want_harness()
         .Machine if s.machines.is_empty() => s.toast = .Some(.Bad("No other machines in the config"))
         .Machine => return s.menu(.Machines)
+        .Worktree => { s.switch_to(.None); return s.menu(.Worktrees) }
         .Model => return s.want(.Pick { key: viz.settings.MODEL.clone() })
         .Effort => return s.want(.Pick { key: viz.settings.EFFORT.clone() })
         .Mode => return s.want(.Pick { key: viz.settings.MODE.clone() })
@@ -149,6 +163,9 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
             .Call(_) => .None
             .Open(thread) => s.pick(thread)
             .Harness(name) => s.choose_harness(name)
+            .NewWorktree => .Ask(.Branches { from: s.dir.clone(), on: s.machine.clone() })
+            .Base(base) => s.menu(.Edits(base.clone()))
+            .Worktree(new) => { s.worktree = new.clone(); .Draw }
             .Machine(name) => .Ask(.Harnesses { on: name.clone() })
             .Set(pick) => s.choose(pick)
         }
@@ -183,7 +200,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     if s.preferred is .None { return s.want_harness() }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
     .Ask(.Create { wish: viz.protocol.Wish {
-        on: s.machine.clone(), from: s.dir.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
+        on: s.machine.clone(), from: s.dir.clone(), worktree: s.worktree.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
     } })
 }
 

@@ -14,7 +14,8 @@ service Desk {
     /// The workspace's own: how a request is answered, step by step.
     fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error }
     fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error }
-    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.protocol.Reply fails { sql.Error }
+    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.workspace.Step fails { sql.Error }
+    fn worktree_made(plot: viz.workspace.Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>) -> viz.workspace.Housed fails { sql.Error }
     fn acted(chore: viz.workspace.Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
@@ -77,9 +78,16 @@ layer OpenDesk(
             out
         }
     }
-    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.protocol.Reply fails { sql.Error } {
+    fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
             let out = s.workspace.opened(visit, outcome, now())?
+            s.pass_on(config, mail, starts, server)
+            out
+        }
+    }
+    fn worktree_made(plot: viz.workspace.Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>) -> viz.workspace.Housed fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.worktree_made(plot, outcome, now())?
             s.pass_on(config, mail, starts, server)
             out
         }

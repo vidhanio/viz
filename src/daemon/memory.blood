@@ -108,8 +108,9 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             .Fetch(enquiry) => .Answered(w.workspace.enquired(enquiry, fetch(enquiry.watch), now())?)
             .Visit(visit) => {
                 let outcome = try w.visit(visit)
-                .Answered(w.workspace.opened(visit, outcome, now())?)
+                w.workspace.opened(visit, outcome, now())?
             }
+            .MakeWorktree(plot) => .Answered(house(plot) { made => try w.workspace.worktree_made(plot, made, now()) }?)
         }
     }
     for thread in w.workspace.take_forgetful() { let _ = w.idle.of_thread(thread) }

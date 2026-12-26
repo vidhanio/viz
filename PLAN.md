@@ -37,7 +37,7 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 ## Roadmap (what's next)
 
 ### 0. Git panel
-Looking, committing and pushing are built. Next: worktrees from the workspace, then merge and clean up worktrees from it: [PLAN-GIT.md](PLAN-GIT.md).
+Looking, committing, pushing and starting worktrees are built. Next: merge and clean up worktrees from it: [PLAN-GIT.md](PLAN-GIT.md).
 
 ### 1. Several machines, continued
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:

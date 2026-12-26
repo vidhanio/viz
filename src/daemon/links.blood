@@ -68,9 +68,23 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
             }
             .Act(chore) => return Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
             .Fetch(enquiry) => return Desk.enquired(enquiry, fetch(enquiry.watch))?
-            .Visit(visit) => return Desk.opened(visit, try Pool.visit(visit))?
+            .Visit(visit) => Desk.opened(visit, try Pool.visit(visit))?
+            .MakeWorktree(plot) => return house(plot) { made => try Desk.worktree_made(plot, made) }?
         }
     }
+}
+
+/// Makes a worktree, and tells `made` about it. Unless a thread lives in it then, for whatever reason, it is taken away again.
+@inline
+fn house(plot: viz.workspace.Plot, made: |std.Result<viz.git.Worktree, viz.git.Error>| -> std.Result<viz.workspace.Housed, sql.Error>) -> viz.protocol.Reply
+    needs { std.Log, viz.git.Git } fails { sql.Error }
+{
+    let place = try viz.git.Git.add_worktree(plot.dir, plot.worktree, plot.title())
+    let housed = made(place)
+    if place is .Ok(at) && !(housed is .Ok(answer) && answer.lives) {
+        if (try viz.git.Git.drop_worktree(at)) is .Err(e) { viz.journal.write(.Error, .Git, "a worktree nobody works in is left", [log.OwnedField.str("path", at.path), log.OwnedField.str("why", e.message())]) }
+    }
+    housed?.reply?
 }
 
 /// Asks a remote what is new. False if it didn't answer.

@@ -95,7 +95,9 @@ priv fn pace(request: viz.protocol.Request) -> Pace {
             .Show | .Send { .. } | .Hurry | .Unsend | .Stop | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete
                 | .Remind { .. } | .Say { .. } | .Message { .. } | .Discord { .. } => .Default
         }
-        .Create { .. } | .Host { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } => .Moving
+        // A new worktree is set up by a command of the owner's.
+        .Create { .. } | .Host { .. } => .Slow
+        .Branches { .. } | .BranchesHere { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } => .Moving
         .Threads | .Timers | .Forget { .. } | .SearchHere { .. } => .Default
     }
 }

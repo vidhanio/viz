@@ -142,6 +142,12 @@ CREATE TABLE deeds (
 ) STRICT;
 "#
 
+/// Orders still waiting for another machine used to carry only a branch.
+priv const WORKTREES: str = r#"
+UPDATE away SET asked = json_set(json_remove(asked, '$.branch'), '$.worktree', json_object('branch', json_extract(asked, '$.branch')))
+WHERE json_type(asked, '$.branch') = 'text';
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -176,5 +182,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 10, name: "title_locked", up: TITLE_LOCKED.clone() },
         sql.Migration { version: 11, name: "branch", up: BRANCH.clone() },
         sql.Migration { version: 12, name: "deeds", up: DEEDS.clone() },
+        sql.Migration { version: 13, name: "worktrees", up: WORKTREES.clone() },
     ]
 }

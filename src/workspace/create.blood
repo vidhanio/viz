@@ -9,51 +9,99 @@ fn Workspace.harness_for(w: Workspace, wish: viz.protocol.Wish) -> std.Result<vi
 }
 
 /// Where on this machine the thread is to work.
-priv fn dir_of(wish: viz.protocol.Wish) -> str { if wish.dir is .Some(path) { std.path.join(wish.from, path) } else { wish.from.clone() } }
+fn dir_of(from: str, dir: Option<str>) -> str { if dir is .Some(path) { std.path.join(from, path) } else { from.clone() } }
 
 /// Starts a thread here. `key` is the order it is started by, if that came from another machine. Only a harness can tell whether it
 /// offers what was picked, so it is asked before there is a thread.
 fn Workspace.create(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let harness = match w.harness_for(wish)? { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
     let config = w.harnesses.get(harness) catch { std.NotFound {} => return .Answered(refused("no harness is called $harness")) }
-    if wish.picks.is_empty() { return .Answered(w.make(wish, key, harness, .None, now)?) }
+    if wish.picks.is_empty() { return w.make(wish, key, harness, .None, now)? }
     // The agent's process starts now, and has to know whose it is.
     let thread = viz.store.reserve_thread()?
-    let place = viz.run.Place { thread: .Some(thread), harness, config, cwd: dir_of(wish), origin: .New, brief: .Some(about_viz(thread, w.machines)) }
+    let place = viz.run.Place { thread: .Some(thread), harness, config, cwd: dir_of(wish.from, wish.dir), origin: .New, brief: .Some(about_viz(thread, w.machines)) }
     .Visit(Visit { place, picks: wish.picks.clone(), reason: .Create { thread, wish: wish.clone(), key: key.clone() } })
 }
 
 /// The number reserved for a thread, and the session its harness opened for it.
 struct Ready { thread: viz.types.ThreadId, said: Opened }
 
-/// Makes the thread, which is `ready` if its harness was asked first.
-fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, harness: viz.types.HarnessName, ready: Option<Ready>, now: viz.types.Moment) -> viz.protocol.Reply
+/// A thread that is wanted, and where it was asked for. Everything about it is settled but the worktree it is to work in.
+pub struct Plot { pub dir: str, pub worktree: viz.git.NewWorktree, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, harness: viz.types.HarnessName, ready: Option<Ready> }
+
+pub fn Plot.title(p: Plot) -> str { p.wish.title.clone() }
+
+/// What came of a worktree. If nobody `lives` in it, it has to go. Someone may even if the `reply` failed.
+pub struct Housed { pub reply: std.Result<viz.protocol.Reply, sql.Error>, pub lives: bool }
+
+/// Makes the thread, which is `ready` if its harness was asked first. A worktree has to be made for it before.
+fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, harness: viz.types.HarnessName, ready: Option<Ready>, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    // The same order may have come again while the harness was asked.
-    if key is .Some(given) && viz.store.thread_started_as(given)? is .Some(thread) { return .Created { thread } }
-    // Agents hand on what they work with. Other threads start from what the harness is set to by itself.
+    if key is .Some(given) {
+        // The same order may have come again while the harness was asked.
+        if viz.store.thread_started_as(given)? is .Some(thread) { return .Answered(.Created { thread }) }
+        // Or while its worktree is made. What will come of that can't be told yet.
+        if w.building.contains(given) { return .Unknown }
+    }
+    let dir = dir_of(wish.from, wish.dir)
+    if wish.worktree is .Some(worktree) {
+        // Nothing is made for a wish that can't be granted.
+        if seat_for(wish, harness, ready)? is .Err(why) { return .Answered(refused(why)) }
+        if key is .Some(given) { w.building.push(given.clone()) }
+        return .MakeWorktree(Plot { dir, worktree: worktree.clone(), wish: wish.clone(), key: key.clone(), harness: harness.clone(), ready: ready.clone() })
+    }
+    let at = viz.git.here(dir) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
+    .Answered(match enter(wish, key, harness, ready, at, now)? {
+        .Ok(id) => w.settle_down(id, wish, harness, ready, at)?
+        .Err(why) => refused(why)
+    })
+}
+
+/// The worktree for a thread was made, or wasn't.
+pub fn Workspace.worktree_made(mut w: Workspace, plot: Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>, now: viz.types.Moment) -> Housed needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    w.building.retain { key => plot.key != .Some(key.clone()) }
+    // The session that told what the harness offers began in the old folder, and can't move.
+    if plot.ready is .Some(all) { w.forgetful.push(all.thread) }
+    match outcome {
+        .Err(e) => Housed { reply: .Ok(refused("${plot.dir}: ${e.message()}")), lives: false }
+        .Ok(at) => match enter(plot.wish, plot.key, plot.harness, plot.ready, at, now)? {
+            .Ok(id) => Housed { reply: try w.settle_down(id, plot.wish, plot.harness, plot.ready, at), lives: true }
+            .Err(why) => Housed { reply: .Ok(refused(why)), lives: false }
+        }
+    }
+}
+
+/// What the harness of a new thread is set to, unless it doesn't offer that. Agents hand on what they work with. Other threads start
+/// from what the harness is set to by itself.
+priv fn seat_for(wish: viz.protocol.Wish, harness: viz.types.HarnessName, ready: Option<Ready>) -> std.Result<viz.store.Seat, str> needs { sql.Db } fails { sql.Error } {
     let seat = if wish.parent is .Some(id) { seat_in(id, harness)? } else { viz.store.Seat {} }
     let settings = if ready is .Some(all) { all.said.settings.clone() } else { seat.settings }
-    let picks = settle_all(settings, seat.picks, wish.picks) catch { e => return refused(e.message()) }
-    let dir = dir_of(wish)
-    let at = place(dir, wish.branch) catch { e => return refused("$dir: ${e.message()}") }
-    let id = viz.store.create_thread(viz.store.NewThread {
+    let picks = settle_all(settings, seat.picks, wish.picks) catch { e => return .Err(e.message()) }
+    .Ok(viz.store.Seat { settings, picks })
+}
+
+/// Writes down the thread, which works in `at`, or says why there can't be one.
+priv fn enter(wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, harness: viz.types.HarnessName, ready: Option<Ready>, at: viz.git.Worktree, now: viz.types.Moment) -> std.Result<viz.types.ThreadId, str>
+    needs { sql.Db } fails { sql.Error }
+{
+    if seat_for(wish, harness, ready)? is .Err(why) { return .Err(why) }
+    .Ok(viz.store.create_thread(viz.store.NewThread {
         id: if ready is .Some(all) { .Some(all.thread) } else { .None }, title: wish.title.clone(), title_locked: wish.title_locked,
         repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent: wish.parent, started_as: key.clone(),
-    }, now)?
+    }, now)?)
+}
+
+/// Finds out what there is to know about a thread that is new.
+priv fn Workspace.settle_down(mut w: Workspace, id: viz.types.ThreadId, wish: viz.protocol.Wish, harness: viz.types.HarnessName, ready: Option<Ready>, at: viz.git.Worktree) -> viz.protocol.Reply
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    let seat = match seat_for(wish, harness, ready)? { .Ok(seat) => seat, .Err(why) => return refused(why) }
     if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
         for sibling in viz.store.note_origin(at.root, origin)? { if sibling != id { w.thread_changed(sibling)? } }
     }
     w.note_branch(at.path)?
-    w.learn(id, harness, settings, picks)?
-    // A session can't move to the worktree that was only made now.
-    if ready is .Some(all) && all.said.session is .Some(session) && at.path == dir { viz.store.save_warm_session(id, harness, session)? }
+    w.learn(id, harness, seat.settings, seat.picks)?
+    if ready is .Some(all) && all.said.session is .Some(session) && wish.worktree is .None { viz.store.save_warm_session(id, harness, session)? }
     .Created { thread: id }
-}
-
-/// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
-priv fn place(dir: str, branch: Option<viz.types.BranchName>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
-    if branch is .Some(name) { return viz.git.Git.add_worktree(dir, name)? }
-    viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() }
 }

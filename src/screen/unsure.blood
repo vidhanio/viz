@@ -24,7 +24,7 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
         // The folder tells what came of it, and the message is still there.
         .To { ask, .. } if is_deed(ask) => { s.panel.stale = true; return .Draw }
         // Asking for these again does no harm.
-        .To { ask: .Show | .Look { .. } | .Checkout { .. } | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
+        .To { ask: .Show | .Look { .. } | .Checkout { .. } | .Settings { .. }, .. } | .Threads | .Branches { .. } | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
         _ => {}
     }
     .Ask(.Threads)

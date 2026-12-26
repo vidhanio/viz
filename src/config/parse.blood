@@ -10,6 +10,9 @@ pub fn parse(text: str) -> File fails { Error } {
     for entry in entries(doc.get("harnesses"), "harnesses")? { check_harness(entry.key, entry.value)? }
     for entry in entries(doc.get("bots"), "bots")? { check_bot(entry.key, entry.value)? }
     let file: File = decode(doc, "")?
+    if file.worktree_setup is .Some(command) && (command.is_empty() || command[0].is_empty()) {
+        fail Error { message: "worktree_setup: expected a command and its arguments" }
+    }
     for i in 0..file.machines.len() {
         let machine = file.machines[i]
         check_name("machines", machine)?
