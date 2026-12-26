@@ -78,9 +78,17 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
             assert sh("send $one 'run echo hi > made'")? == ""
             assert sh("send $two crash")? == ""
             assert sh("send $three ask")? == ""
+            let all = sh("wait $one $two $three")?
+            assert all.contains("=== thread $one: first ===") && all.contains("made  +1 −0")
+            assert all.contains("=== thread $two: second ===") && all.contains("the harness exited before finishing")
+            assert all.contains("=== thread $three: third ===") && all.contains("? 1: ")
             assert sh("wait $one")?.contains("- Run a command (completed, made  +1 −0)")
             assert sh("wait $two")?.contains("**Failed:** the harness exited before finishing")
             assert sh("wait $three")?.contains("? 1: ")
+            let _ = sh("send $one wait-cancel")?
+            let ready = sh("wait $one $three --any --brief")?
+            assert ready.starts_with("=== thread $three: third ===") && ready.contains("? 1: ") && !ready.contains("thread $one:")
+            let _ = sh("stop $one")?
             assert sh("answer $three 1 teal")? == "viz: a form's answer is a JSON object"
             assert sh("answer $three 1 '{\"color\":\"teal\"}'")? == ""
             assert sh("wait $three")?.contains("teal")
@@ -143,11 +151,17 @@ test "a thread works as it was set, and takes its words to another harness" (see
             let _ = sh("send $id options")?
             settle()
             assert sh("show $id")?.contains("model=large effort=high mode=build")
+            let _ = sh("send $id terminal")?
+            settle()
+            let _ = sh("send $id 'run echo hi > made'")?
+            settle()
             assert sh("set $id --harness spare")? == ""
             let _ = sh("send $id 'what did I say?'")?
             settle()
             let shown = sh("show $id")?
             assert shown.contains("echo: <earlier_conversation>") && shown.contains("User: good morning")
+            let handoff = sh("show $id --brief")?
+            assert handoff.contains("Command (failed): make") && handoff.contains("Changed (1): made  +1 −0")
         }
     }
 }
@@ -1030,7 +1044,7 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
         .BranchesHere { .. } => .Internal("daemon-to-daemon base branch listing")
         .Create { wish } if !wish.title_locked => .Internal("the terminal workspace takes its title from the first prompt")
         .Create { wish } if wish.worktree is .Some(new) && new.branch is .None => .ByCli("new --worktree title")
-        .Create { .. } => .ByCli("new --harness mock --model large --effort high --mode plan --branch work --base main --copy-uncommitted --on laptop --dir /repo title")
+        .Create { .. } => .ByCli("new --as flash --harness mock --model large --effort high --mode plan --branch work --base main --copy-uncommitted --on laptop --dir /repo title")
         .Harnesses { .. } => .ByCli("harnesses --on laptop")
         .Settings { .. } => .ByCli("settings --on laptop mock")
         .Timers => .ByCli("timers")
@@ -1053,7 +1067,7 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
         .Files { .. } => .ByCli("files --thread 1 screen")
         .Hurry => .ByCli("hurry 1")
         .Unsend => .ByCli("unsend 1")
-        .Stop => .ByCli("stop 1")
+        .Stop { tree } => .ByCli(if tree { "stop --tree 1" } else { "stop 1" })
         .Undo { .. } => .ByCli("undo --from 2 1")
         .Redo => .ByCli("redo 1")
         .Look { view } => .ByCli(match view {
@@ -1108,7 +1122,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Threads,
         .Create { wish: viz.protocol.Wish {
             on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), worktree: .Some(worktree.clone()),
-            harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
+            preset: .Some(viz.types.PresetName.new("flash")), harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
             picks: [
                 viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
                 viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },
@@ -1130,7 +1144,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Files { dir: "/repo", query: "screen" },
         .Host { order: viz.away.Order {
             key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, worktree: .Some(worktree),
-            harness: mock.clone(), title: "t", picks: [],
+            harness: .Some(mock.clone()), title: "t", picks: [],
         } },
         .SearchHere { query: "q" },
         .To { thread, ask: .Show },
@@ -1138,7 +1152,8 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Files { query: "screen" } },
         .To { thread, ask: .Hurry },
         .To { thread, ask: .Unsend },
-        .To { thread, ask: .Stop },
+        .To { thread, ask: .Stop {} },
+        .To { thread, ask: .Stop { tree: true } },
         .To { thread, ask: .Undo { from: .Some(turn) } },
         .To { thread, ask: .Redo },
         .To { thread, ask: .Look { view: .Thread } },
@@ -1406,6 +1421,73 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
                 assert sh("checkout $id")?.contains("branch\tfix/nogh")
                 assert sh("pr --title 'No gh' $id")? == "viz: pull requests need the GitHub CLI (gh)"
             }
+        }
+    }
+}
+
+test "a preset tunes a new thread and explicit choices override it" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings_from(r#"
+default_harness = "mock"
+[harnesses.mock]
+command = ["mock"]
+[harnesses.spare]
+command = ["spare", "--v1"]
+[presets.flash]
+harness = "spare"
+model = "large"
+effort = "high"
+mode = "plan"
+"#)?
+        provide { Links.None, InMemory(config, 0) } {
+            assert sh("new --as missing oops")? == "viz: unknown preset missing"
+            let one = sh("new --as flash fast")?
+            let two = sh("new --as flash --harness mock --model small --mode build other")?
+            assert sh("threads")?.contains("$one\tnew\tspare\tfast")
+            assert sh("threads")?.contains("$two\tnew\tmock\tother")
+            let _ = sh("send $one options")?
+            let _ = sh("send $two options")?
+            let first = sh("wait $one $two --any")?
+            assert first.contains("model=") && first.contains("thread $one:") != first.contains("thread $two:")
+            let all = sh("wait $one $two --brief")?
+            assert all.contains("model=large effort=high mode=plan") && all.contains("model=small effort=high mode=build")
+        }
+    }
+}
+
+test "a tree reports each session once and stopping it returns all waiting prompts" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, InMemory(config, 0) } {
+            let root = sh("new root")?
+            let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
+            let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
+            let other = sh("new other")?
+            for id in [root.clone(), child.clone(), leaf.clone(), leaf.clone()] {
+                let _ = sh("send $id preview")?
+                let result = sh("wait $id")?
+                assert !result.contains("Tree cost")
+            }
+            assert sh("show $root")?.contains("Cost: 0.08 USD · Tree cost: 0.24 USD")
+            assert sh("threads")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
+            assert !sh("show $leaf")?.contains("Tree cost")
+            for id in [root.clone(), child.clone(), leaf.clone(), other.clone()] { let _ = sh("send $id wait-cancel")? }
+            settle()
+            let _ = sh("send $child draft")?
+            let _ = sh("send $leaf another")?
+            let back = sh("stop --tree $root")?
+            assert back.contains("=== thread $child ===\ndraft") && back.contains("=== thread $leaf ===\nanother")
+            settle()
+            assert statuses(root)? == "completed cancelled" && statuses(child)? == "completed cancelled"
+            assert statuses(leaf)? == "completed completed cancelled" && statuses(other)? == "running"
         }
     }
 }

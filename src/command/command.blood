@@ -15,9 +15,12 @@ pub fn run(typed: Cli, here: Here)
             for path in attach { said.attach(upload(std.path.join(here.dir, path))?) }
             for line in lines(viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: said.text, hurry: now, anchors: said.anchors } })?)? { print(line)? }
         }
-        .Wait { brief, thread } => {
-            let reply = wait(thread)?
-            for line in if brief { brief_lines(reply)? } else { lines(reply)? } { print(line)? }
+        .Wait { brief, threads, any } => {
+            if threads.is_empty() { fail Refused { why: "give at least one thread id" } }
+            for reply in wait(threads, any)? {
+                if threads.len() > 1 && reply is .Shown { thread, .. } { print("=== thread ${thread.id}: ${thread.title} ===")? }
+                for line in if brief { brief_lines(reply)? } else { lines(reply, true)? } { print(line)? }
+            }
         }
         .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show })?)? { print(line)? }
         .Watch => watch()?
@@ -59,7 +62,7 @@ priv fn upload(path: str) -> viz.protocol.Target needs { viz.client.Daemon, std.
 }
 
 /// A reply as what a shell prints. What is only done prints nothing.
-pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+pub fn lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
         .Threads { threads, silent } => [thread_line(t, t.machine is .Some(machine) && silent.contains(machine)) for t in threads]
         .Branches { names } => ["$name" for name in names]
@@ -84,10 +87,14 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             out
         }
         .Unsent { prompt } => [prompt.text.clone()]
-        .Shown { turns, questions, followup, .. } => {
+        .Shown { thread, turns, questions, followup, .. } => {
             let out = [turn_text(turns, i) for i in 0..turns.len()]
             for question in questions { out.push(question_text(question)) }
             if followup is .Some(prompt) { out.push("*waiting:* ${prompt.text}") }
+            if !waiting {
+                let costs = cost_line(thread.costs)
+                if !costs.is_empty() { out.push(costs) }
+            }
             out
         }
         .Diff { change } => patch_lines(change)
@@ -121,7 +128,16 @@ priv fn thread_line(t: viz.store.Thread, lost: bool) -> str {
     let status = if lost { "offline" } else if t.status is .Some(status) { "$status" } else { "new" }
     let harness = if t.machine is .Some(machine) { "${t.harness}@$machine" } else { "${t.harness}" }
     let parent = if t.parent is .Some(id) { "$id" } else { "-" }
-    "${t.id}\t$status\t$harness\t${t.title}\t$parent\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}"
+    let costs = cost_line(t.costs)
+    let suffix = if costs.is_empty() { "" } else { "\t$costs" }
+    "${t.id}\t$status\t$harness\t${t.title}\t$parent\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}$suffix"
+}
+
+priv fn cost_line(costs: viz.store.Costs) -> str {
+    let parts: Vec<str> = []
+    if costs.own is .Some(cost) { parts.push("Cost: ${cost.amount} ${cost.currency}") }
+    if !costs.tree.is_empty() { parts.push("Tree cost: ${viz.session.tree_cost(costs)}") }
+    std.text.join(parts, " · ")
 }
 
 /// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
@@ -146,27 +162,33 @@ priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } 
     out
 }
 
-/// Waits until the thread needs something: its turn has ended, or it asked a question. Returns that turn.
-priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
-    needs { viz.client.Daemon } fails { viz.client.Error }
-{
-    let seen: std.Result<viz.protocol.Reply, viz.client.Error> = .Err(.Down)
+/// One subscription covers the whole set. Keep the first ready turn even if another starts while its peers finish.
+priv fn wait(threads: [viz.types.ThreadId], any: bool) -> Vec<viz.protocol.Reply> needs { viz.client.Daemon } fails { viz.client.Error } {
+    let ready: Map<viz.types.ThreadId, viz.protocol.Reply> = Map.new()
+    let problem: Option<viz.client.Error> = .None
     viz.client.Daemon.listen() { news =>
-        if !concerns(news, thread) { return true }
-        seen = try viz.client.Daemon.ask(.To { thread, ask: .Show })
-        match seen {
-            .Ok(.Shown { turns, questions, .. }) =>
-                questions.is_empty() && !turns.is_empty() && turns[turns.len() - 1].turn.ending is .None
-            _ => false
+        for id in threads {
+            if ready.contains(id) || !concerns(news, id) { continue }
+            let reply = viz.client.Daemon.ask(.To { thread: id, ask: .Show }) catch { e => { problem = .Some(e); return false } }
+            let .Shown { thread, turns, questions, followup, commands } = reply else {
+                ready.insert(id, reply.clone())
+                return false
+            }
+            let last: Vec<viz.protocol.PastTurn> = []
+            if !turns.is_empty() {
+                let turn = turns[turns.len() - 1]
+                if questions.is_empty() && turn.turn.ending is .None { continue }
+                last.push(turn.clone())
+            }
+            ready.insert(id, .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone() })
+            if any { return false }
         }
+        threads.any({ id => !ready.contains(id) })
     }?
-    let reply = seen?
-    if reply is .Shown { thread: t, turns, questions, followup, commands } {
-        let last = turns.clone()
-        if last.len() > 1 { last = [last[last.len() - 1].clone()] }
-        reply = .Shown { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone() }
-    }
-    reply
+    if problem is .Some(e) { fail e }
+    let out: Vec<viz.protocol.Reply> = []
+    for id in threads { if ready.remove(id) is .Some(reply) { out.push(reply.clone()) } }
+    out
 }
 
 /// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.

@@ -53,7 +53,7 @@ pub enum Ask {
     /// Takes back what is waiting.
     Unsend
     /// Stops the running turn, and takes back what is waiting.
-    Stop
+    Stop { tree: bool = false }
     /// Takes back the last turn, or `from` and all that followed it, with what they did to files.
     Undo { from: Option<viz.types.TurnId> = .None }
     /// Takes back the latest undo, unless there was a turn since.
@@ -136,6 +136,7 @@ pub struct Wish {
     pub dir: Option<str> = .None
     pub worktree: Option<viz.git.NewWorktree> = .None
     pub harness: Option<viz.types.HarnessName> = .None
+    pub preset: Option<viz.types.PresetName> = .None
     pub title: str
     /// Whether the title was chosen explicitly, and no harness may replace it.
     pub title_locked: bool = true

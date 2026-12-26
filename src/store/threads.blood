@@ -26,6 +26,7 @@ pub struct Thread {
     pub updated_at: viz.types.Moment
     /// Status of the latest turn; `.None` before the first.
     pub status: Option<Status>
+    pub costs: Costs = Costs {}
 }
 
 pub struct NewThread {
@@ -46,6 +47,7 @@ pub struct NewThread {
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
         SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.branch, t.pr, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
+               COALESCE(a.costs, '{}') AS costs,
                a.machine, COALESCE(a.bot, t.bot) AS bot,
                COALESCE(a.shown, CASE WHEN s.thread IS NOT NULL THEN json_object('settings', json(s.settings), 'picks', json(s.picks)) END, '[]') AS settings,
                COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
@@ -127,11 +129,21 @@ pub fn repositories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 
 /// Threads outside the archive, latest activity first.
 pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<Thread>()?
+    let listed = select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<Thread>()?
+    for t in mut listed { t.report_costs()? }
+    listed
 }
 
 pub fn thread(id: viz.types.ThreadId) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
     select_threads(sql"WHERE t.id = $id").query_opt<Thread>()?
+}
+
+/// The same thread as it appears to clients, including reported costs.
+pub fn listed(id: viz.types.ThreadId) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = thread(id)? else { return .None }
+    let shown = t.clone()
+    shown.report_costs()?
+    .Some(shown)
 }
 
 pub fn bot_thread(bot: viz.types.BotName) -> Option<Thread> needs { sql.Db } fails { sql.Error } {

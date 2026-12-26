@@ -1,0 +1,60 @@
+namespace viz.store
+
+/// Include archived children. Each remote branch is its owner's responsibility.
+pub fn family(root: viz.types.ThreadId) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<viz.types.ThreadId> = [root]
+    let i = 0u64
+    while i < ids.len() {
+        let parent = ids[i]
+        let children = sql.column<viz.types.ThreadId>(sql"""
+            SELECT id FROM threads WHERE parent = $parent AND $parent NOT IN (SELECT thread FROM away)
+        """)?
+        for child in children { if !ids.contains(child) { ids.push(child) } }
+        i += 1
+    }
+    ids
+}
+
+/// Only the latest context report per thread counts. Each currency keeps its own total.
+@derive(Eq, Show, std.Json)
+pub struct Costs {
+    pub own: Option<acp.Cost> = .None
+    pub tree: Vec<acp.Cost> = []
+}
+
+impl sql.FromVal for Costs {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } { read<Costs>(sql.FromVal.from_val(v)?)? }
+}
+
+/// A local report is the last usage, even across compactions.
+priv fn report(id: viz.types.ThreadId) -> Costs needs { sql.Db } fails { sql.Error } {
+    let body = sql"""
+        SELECT e.body FROM turns u JOIN entries e ON e.turn = u.id
+        WHERE u.thread = $id AND u.undone IS NULL AND json_extract(e.body, '$$.kind') = 'usage'
+        ORDER BY u.id DESC, e.place DESC LIMIT 1
+    """.scalar_opt<str>()?
+    if body is .Some(text) && read<viz.transcript.Entry>(text)? is .Usage { context } { return Costs { own: context.cost.clone() } }
+    Costs {}
+}
+
+fn Thread.report_costs(mut t: Thread) needs { sql.Db } fails { sql.Error } {
+    if t.machine is .Some { return }
+    let ids = family(t.id)?
+    t.costs = report(t.id)?
+    if ids.len() == 1 { return }
+    if t.costs.own is .Some(own) { t.costs.add(own) }
+    // A remote report already covers the whole branch.
+    for id in ids[1..] {
+        let remote = sql"SELECT costs FROM away WHERE thread = $id AND costs IS NOT NULL".scalar_opt<str>()?
+        let costs = if remote is .Some(text) { read<Costs>(text)? } else { report(id)? }
+        if !costs.tree.is_empty() { for cost in costs.tree { t.costs.add(cost) } }
+        else if costs.own is .Some(cost) { t.costs.add(cost) }
+    }
+}
+
+priv fn Costs.add(mut c: Costs, cost: acp.Cost) {
+    if cost.amount == 0.0 { return }
+    if c.tree.find_index({ other => other.currency == cost.currency }) is .Some(i) {
+        c.tree[i].amount += cost.amount
+    } else { c.tree.push(cost.clone()) }
+}

@@ -188,7 +188,7 @@ priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs
         .Completed => viz.journal.write(.Info, .Turn, "completed", [log.OwnedField.uint("ms", ms)])
         .Cancelled => viz.journal.write(.Info, .Turn, "stopped", [log.OwnedField.uint("ms", ms)])
         .Interrupted => viz.journal.write(.Warn, .Turn, "interrupted", [log.OwnedField.uint("ms", ms)])
-        .Failed { error } => viz.journal.write(.Warn, .Turn, "failed", [log.OwnedField.uint("ms", ms), log.OwnedField.str("why", error)])
+        .Failed { error } => viz.journal.write(.Warn, .Turn, "failed", [log.OwnedField.uint("ms", ms), log.OwnedField.str("why", if error.starts_with(viz.run.HUNG_UP) { viz.run.HUNG_UP } else { error })])
     }
     // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
     Desk.ended(start.turn, end, trail.changed()) catch { e => viz.journal.write(.Error, .Turn, "its ending wasn't saved", [log.OwnedField.str("why", "$e")]) }

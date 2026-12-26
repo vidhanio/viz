@@ -38,6 +38,8 @@ pub enum Cli {
     }
     @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
+        @cli.Command(long: "as", value_name: "PRESET", help: "Start with this preset on the machine that runs the thread")
+        preset: Option<viz.types.PresetName>
         @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
         harness: Option<viz.types.HarnessName>
         @cli.Command(value_name: "TEXT", help: "Its name, or enough of it. See viz settings")
@@ -93,6 +95,8 @@ pub enum Cli {
     }
     @cli.Command(help: "Stop a thread's running turn, and print what was waiting for it")
     Stop {
+        @cli.Command(help: "Stop its descendants too")
+        tree: bool
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -230,12 +234,14 @@ pub enum Cli {
         @cli.Command(positional: true, help: "A thread's id, or a harness")
         of: Option<Whose>
     }
-    @cli.Command(help: "Wait until a thread's turn ends or it asks a question, then print that turn")
+    @cli.Command(help: "Wait for each thread to finish its turn or ask a question, then print those turns")
     Wait {
         @cli.Command(help: "Print only its last words, and how much it did")
         brief: bool
-        @cli.Command(positional: true, help: "The thread's id")
-        thread: viz.types.ThreadId
+        @cli.Command(help: "Return as soon as one thread finishes or asks a question")
+        any: bool
+        @cli.Command(positional: true, value_name: "ID", help: "One or more thread ids")
+        threads: Vec<viz.types.ThreadId>
     }
     @cli.Command(help: "Answer a thread's question. No answer declines it")
     Answer {
@@ -379,14 +385,14 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Threads => .Threads
         .Harnesses { on } => .Harnesses { on: on.clone() }
         .Branches { on, dir } => .Branches { from: here.dir.clone(), on: on.clone(), dir: dir.clone() }
-        .New { harness, model, effort, mode, worktree, branch, base, copy_uncommitted, on, dir, title } => .Create { wish: viz.protocol.Wish {
+        .New { preset, harness, model, effort, mode, worktree, branch, base, copy_uncommitted, on, dir, title } => .Create { wish: viz.protocol.Wish {
             on: on.clone(), from: here.dir.clone(), dir: dir.clone(), harness: harness.clone(), title: title.clone(),
             worktree: if worktree || branch is .Some {
                 .Some(viz.git.NewWorktree { branch: branch.clone(), base: base.clone(), copy_uncommitted })
             } else if base is .Some || copy_uncommitted {
                 fail Refused { why: "--base and --copy-uncommitted need --worktree or --branch" }
             } else { .None },
-            parent: here.thread, picks: picks(model, effort, mode),
+            parent: here.thread, preset: preset.clone(), picks: viz.settings.picks(model, effort, mode),
         } }
         .Settings { harness, on, of } => match of {
             .Some(.Thread(_)) if on is .Some => fail Refused { why: "a thread knows its machine, so leave out --on" }
@@ -414,7 +420,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Send { now, thread, prompt, .. } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
         .Unsend { thread } => .To { thread, ask: .Unsend }
         .Hurry { thread } => .To { thread, ask: .Hurry }
-        .Stop { thread } => .To { thread, ask: .Stop }
+        .Stop { thread, tree } => .To { thread, ask: .Stop { tree } }
         .Undo { thread, from } => .To { thread, ask: .Undo { from } }
         .Redo { thread } => .To { thread, ask: .Redo }
         .Diff { uncommitted, branch, commit, turn, thread } => .To { thread, ask: .Look { view: view(uncommitted, branch, commit, turn)? } }
@@ -433,7 +439,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .DraftPr { seen, thread } => .To { thread, ask: .DraftPr { seen: seen.clone() } }
         .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
         .Set { harness, model, effort, mode, option, thread } => {
-            let chosen = picks(model, effort, mode)
+            let chosen = viz.settings.picks(model, effort, mode)
             if option is .Some(text) {
                 let parts = std.text.splitn(text, "=", 2)
                 if parts.len() != 2 { fail Refused { why: "write --option as key=value" } }
@@ -452,7 +458,6 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
 }
 
 priv fn Here.bot(h: Here) -> viz.types.ThreadId fails { Refused } { h.thread ?? fail Refused { why: "only bots can do this" } }
-
 priv fn looked(seen: Option<viz.git.Seen>) -> viz.git.Seen fails { Refused } { seen.clone() ?? fail Refused { why: "that is not in a Git repository" } }
 
 priv fn named(files: Vec<str>) -> Vec<str> fails { Refused } {
@@ -468,12 +473,4 @@ priv fn view(uncommitted: bool, branch: bool, commit: Option<viz.types.CommitId>
     if turn is .Some(id) { asked.push(.Turn { turn: id }) }
     if asked.len() > 1 { fail Refused { why: "choose one of --uncommitted, --branch, --commit and --turn" } }
     if asked.is_empty() { .Thread } else { asked[0].clone() }
-}
-
-priv fn picks(model: Option<str>, effort: Option<str>, mode: Option<str>) -> Vec<viz.settings.Pick> {
-    let out: Vec<viz.settings.Pick> = []
-    for (key, value) in [(viz.settings.MODEL, model.clone()), (viz.settings.EFFORT, effort.clone()), (viz.settings.MODE, mode.clone())] {
-        if value is .Some(text) { out.push(viz.settings.Pick { key: key.clone(), value: text.clone() }) }
-    }
-    out
 }

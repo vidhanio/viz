@@ -591,7 +591,7 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
             assert_shows(mut s, ["Here", "New worktree"])
             say(mut s, "Here")
             write(mut s, "Fix login retry")
-            lead(mut s, 'j')
+            lead(mut s, 'v')
             say(mut s, "New worktree")
             assert_shows(mut s, ["Current checkout", "main"])
             say(mut s, "main")
@@ -1377,6 +1377,63 @@ test "screen styles live Markdown in the composer, continues lists and quotes, a
                 assert turns[turns.len() - 1].turn.prompt == md
             } else {
                 assert false
+            }
+        }
+    }
+}
+
+test "screen cycles through waiting questions with Ctrl+X j" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert_shows(mut s, ["No pending questions"])
+            say(mut s, "ask")
+            watch(mut s)
+            let one = s.model.active
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "survey")
+            watch(mut s)
+            let two = s.model.active
+            assert one != two
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == one
+            assert_shows(mut s, ["Which colour?"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == two
+            assert_shows(mut s, ["How should I set up the store?"])
+        }
+    }
+}
+
+test "screen shows the cost of a child beside its parent's own session cost" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "preview")
+            watch(mut s)
+            assert_shows(mut s, ["0.08 USD"])
+            assert_hides(mut s, ["Tree cost"])
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Child", from: "/repo", parent: s.model.active } })? else { fail std.NotFound {} }
+            for _ in 0..2 {
+                let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "preview" } })?
+                watch(mut s)
+                assert_shows(mut s, ["0.08 USD", "Tree cost", "0.16 USD"])
             }
         }
     }

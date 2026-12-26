@@ -91,7 +91,7 @@ fn found_here(query: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Err
     let threads: Vec<viz.store.Thread> = []
     for hit in hits {
         if threads.any({ one => one.id == hit.thread }) { continue }
-        if viz.store.thread(hit.thread)? is .Some(thread) { threads.push(thread.clone()) }
+        if viz.store.listed(hit.thread)? is .Some(thread) { threads.push(thread.clone()) }
     }
     .Found { hits, threads }
 }

@@ -14,6 +14,8 @@ priv const LAPTOP: str = r#"
 default_harness = "mock"
 [harnesses.mock]
 command = ["mock"]
+[presets.fast]
+model = "large"
 "#
 
 priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
@@ -163,11 +165,21 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let lead = sh("new lead")?
-                    let _ = sh("send $lead 'run viz new --on laptop --dir /repo helper'")?
+                    let _ = sh("send $lead 'run viz new --on laptop --dir /repo --as fast helper'")?
                     settle()
                     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     let helpers = [thread.clone() for thread in threads if thread.title == "helper"]
                     assert helpers.len() == 1 && helpers[0].machine == .Some(laptop()) && helpers[0].parent is .Some(_)
+                    let helper = helpers[0].id
+                    assert sh("settings $helper")?.contains("model\tlarge")
+                    let _ = sh("send $helper preview")?
+                    settle()
+                    assert sh("show $lead")?.contains("Tree cost: 0.08 USD")
+                    let _ = sh("send $helper wait-cancel")?
+                    settle()
+                    assert sh("stop --tree $lead")? == ""
+                    settle()
+                    assert statuses("$helper")? == "completed cancelled"
                 }
             }
         }
@@ -245,7 +257,7 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.sys.Fs
     }
     settle()
     give(id, "wait-cancel", .Running, "running")?
-    let stopped = sh("stop $id")?
+    let stopped = sh("stop --tree $id")?
     assert stopped == "" || stopped.contains("tells it to stop as soon as it can")
     until(id, .Cancelled)
     assert look(id)? == "cancelled"

@@ -46,7 +46,7 @@ priv struct State {
 }
 
 priv fn State.shared(config: viz.config.Config, dir: str, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
-    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines, dir)
+    let workspace = viz.workspace.Workspace.new(config, zone, connected(config), dir)
     std.sync.Shared.new_mutex(State { workspace, sent: 0, told_at: 0 })
 }
 
@@ -177,7 +177,7 @@ layer OpenDesk(
 /// Logs that a running thread, which stood like this, was asked to stop or make way, as nothing else tells why one didn't.
 priv fn note_ask(thread: viz.types.ThreadId, ask: viz.protocol.Ask, standing: viz.workspace.Standing) needs { std.Log } {
     let asked = match ask {
-        .Stop => "asked to stop"
+        .Stop { .. } => "asked to stop"
         .Hurry | .Send { hurry: true, .. } => "asked to make way now"
         .Send { .. } => "asked to make way after its tool"
         _ => return

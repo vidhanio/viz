@@ -115,6 +115,12 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Previous => return if s.model.neighbor(true) is .Some(id) { s.pick(id) } else { .Draw }
         .Close => return if s.model.close_tab() is .Some(id) { s.pick(id) } else { s.new_chat() }
         .New => return s.new_chat()
+        .NextQuestion => {
+            let waiting = s.model.waiting
+            if waiting.is_empty() { s.toast = .Some(.Bad("No pending questions")); return .Draw }
+            let next = if waiting.find_index({ id => s.model.active == .Some(id) }) is .Some(i) { (i + 1) % waiting.len() } else { 0 }
+            return s.pick(waiting[next])
+        }
         .Switch => return s.menu(.Threads)
         .Harness => return s.want_harness()
         .Move | .Machine if s.machines.is_empty() => s.toast = .Some(.Bad("No other machines in the config"))
@@ -141,7 +147,7 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
                 return s.menu(.DeleteWorktree { thread })
             }
             return .Ask(.To { thread, ask: match cmd {
-                .Stop => .Stop
+                .Stop => .Stop {}
                 .Undo => .Undo {}
                 .Redo => .Redo
                 .Rename => .Rename { title: argument.clone() }

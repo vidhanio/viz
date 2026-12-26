@@ -110,8 +110,9 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
                 v.progress(foreground: ink(v, if permille > 850 { .Danger } else { .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
                 stat(mut v, "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", "${permille / 10}%")
                 if summary.cached is .Some(percent) { stat(mut v, "Cached", "$percent%") }
-                if u.cost is .Some(cost) { stat(mut v, "Cost", "${cost.amount} ${cost.currency}") }
             } else { label(mut v, "Not reported", .Faint) }
+            if t.costs.own is .Some(cost) { stat(mut v, "Cost", "${cost.amount} ${cost.currency}") }
+            if !t.costs.tree.is_empty() { stat(mut v, "Tree cost", viz.session.tree_cost(t.costs)) }
         } else if s.preferred is .Some(name) { stat(mut v, "Harness", s.model.name_of(name)) }
         blank(mut v)
         label(mut v, "Directory", .Text, true)

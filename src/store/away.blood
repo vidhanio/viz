@@ -9,7 +9,7 @@ pub struct Away {
 }
 
 @derive(sql.Row)
-priv struct AwayRow { thread: viz.types.ThreadId, machine: viz.types.MachineName, standing: str, asked: Option<str>, far: Option<viz.types.ThreadId> }
+priv struct AwayRow { thread: viz.types.ThreadId, machine: viz.types.MachineName, standing: str, stop_tree: bool, asked: Option<str>, far: Option<viz.types.ThreadId> }
 
 priv fn AwayRow.read(row: AwayRow) -> Away fails { sql.Error } {
     let standing: viz.away.Standing = match (row.asked, row.far) {
@@ -17,7 +17,7 @@ priv fn AwayRow.read(row: AwayRow) -> Away fails { sql.Error } {
             let order = std.json.decode<viz.away.Order>(asked) catch { _ => fail sql.Error.Decode }
             if row.standing == "asking" { .Asking { order } } else { .Asked { order } }
         }
-        (.None, .Some(far)) => if row.standing == "stopping" { .Stopping { far } } else { .There { far } }
+        (.None, .Some(far)) => if row.standing == "stopping" { .Stopping { far, tree: row.stop_tree } } else { .There { far } }
         _ => fail sql.Error.Decode
     }
     Away { thread: row.thread, machine: row.machine.clone(), standing }
@@ -34,19 +34,19 @@ pub fn create_away(new: NewThread, machine: viz.types.MachineName, order: viz.aw
 }
 
 pub fn away(thread: viz.types.ThreadId) -> Option<Away> needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT thread, machine, standing, asked, far FROM away WHERE thread = $thread".query_opt<AwayRow>()?
+    let found = sql"SELECT thread, machine, standing, stop_tree, asked, far FROM away WHERE thread = $thread".query_opt<AwayRow>()?
     if found is .Some(row) { .Some(row.read()?) } else { .None }
 }
 
 /// Every thread that belongs to `machine`.
 pub fn all_away(machine: viz.types.MachineName) -> Vec<Away> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT thread, machine, standing, asked, far FROM away WHERE machine = $machine ORDER BY thread".query_as<AwayRow>()?
+    let rows = sql"SELECT thread, machine, standing, stop_tree, asked, far FROM away WHERE machine = $machine ORDER BY thread".query_as<AwayRow>()?
     [row.read()? for row in rows]
 }
 
 /// Every thread whose machine isn't simply running it.
 pub fn unsettled_away() -> Vec<Away> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT thread, machine, standing, asked, far FROM away WHERE standing <> 'there' ORDER BY thread".query_as<AwayRow>()?
+    let rows = sql"SELECT thread, machine, standing, stop_tree, asked, far FROM away WHERE standing <> 'there' ORDER BY thread".query_as<AwayRow>()?
     [row.read()? for row in rows]
 }
 
@@ -61,15 +61,16 @@ pub fn stand(thread: viz.types.ThreadId, standing: viz.away.Standing) needs { sq
         .Asking { order } => ("asking", .Some(std.json.encode(order)), .None)
         .Asked { order } => ("asked", .Some(std.json.encode(order)), .None)
         .There { far } => ("there", .None, .Some(far))
-        .Stopping { far } => ("stopping", .None, .Some(far))
+        .Stopping { far, .. } => ("stopping", .None, .Some(far))
     }
-    let _ = sql"UPDATE away SET standing = $name, asked = $asked, far = $far WHERE thread = $thread".exec()?
+    let tree = standing is .Stopping { tree: true, .. }
+    let _ = sql"UPDATE away SET standing = $name, stop_tree = $tree, asked = $asked, far = $far WHERE thread = $thread".exec()?
 }
 
 /// Whoever waited for answers from other machines is gone.
 pub fn restart_away() needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE moves SET retry = 1".exec()?
-    for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? { stand(row.thread, row.read()?.standing.after_restart())? }
+    for row in sql"SELECT thread, machine, standing, stop_tree, asked, far FROM away".query_as<AwayRow>()? { stand(row.thread, row.read()?.standing.after_restart())? }
 }
 
 /// Lists `there`, a thread of `machine` that is new to us.
@@ -85,7 +86,8 @@ pub fn adopt_away(machine: viz.types.MachineName, there: Thread) -> viz.types.Th
 pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, there: Thread) needs { sql.Db } fails { sql.Error } {
     let shown = std.json.encode(there.settings)
     let parent: Option<viz.types.ThreadId> = if there.parent is .Some(far) { thread_there(machine, far)? } else { .None }
-    let _ = sql"UPDATE away SET status = ${there.status}, shown = $shown, bot = ${there.bot} WHERE thread = $thread".exec()?
+    let costs = std.json.encode(there.costs)
+    let _ = sql"UPDATE away SET costs = $costs, status = ${there.status}, shown = $shown, bot = ${there.bot} WHERE thread = $thread".exec()?
     let _ = sql"""
         UPDATE threads SET title = ${there.title}, repo = ${there.repo}, cwd = ${there.cwd}, origin = ${there.origin}, branch = ${there.branch}, pr = ${there.pr}, harness = ${there.harness},
             parent = COALESCE($parent, parent), archived = ${there.archived}, updated_at = ${there.updated_at}
@@ -95,7 +97,7 @@ pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, the
 
 /// Forgets the threads of every machine but `known`. They go on over there. One on its way to such a machine stays here.
 pub fn keep_machines(known: Vec<viz.types.MachineName>) needs { sql.Db } fails { sql.Error } {
-    for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? {
+    for row in sql"SELECT thread, machine, standing, stop_tree, asked, far FROM away".query_as<AwayRow>()? {
         if !known.contains(row.machine) { delete_thread(row.thread)? }
     }
     for machine in sql.column<viz.types.MachineName>(sql"SELECT DISTINCT machine FROM moves")? {

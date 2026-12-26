@@ -17,7 +17,7 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
     s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
     match request {
         .To { ask: .Send { prompt, .. }, .. } => s.unsure = .Some(.Prompt { text: prompt.clone(), after: s.last_turn(), waiting: s.model.followup.clone() })
-        .To { ask: .Unsend | .Stop, .. } => if s.model.followup is .Some(said) {
+        .To { ask: .Unsend | .Stop { .. }, .. } => if s.model.followup is .Some(said) {
             s.unsure = .Some(.Followup { said: said.clone(), after: s.last_turn() })
         }
         .Create { wish } => s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
