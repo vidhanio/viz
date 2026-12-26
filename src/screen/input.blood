@@ -96,13 +96,15 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Info => s.show_info = .Some(!s.info_visible)
         .Details => s.details = !s.details
         .Now if argument.is_empty() => return s.submit(true)
-        .Stop | .Rename | .Now | .Unsend | .Decline | .Undo | .Redo | .Diff => {
+        .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo | .Diff => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             return .Ask(.To { thread, ask: match cmd {
                 .Stop => .Stop
                 .Undo => .Undo {}
                 .Redo => .Redo
                 .Rename => .Rename { title: argument.clone() }
+                .Archive => .Archive { archived: true }
+                .Delete => .Delete
                 .Now => .Send { prompt: argument.clone(), hurry: true }
                 .Unsend => .Unsend
                 .Diff => return s.next_review(thread)

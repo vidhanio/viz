@@ -203,6 +203,9 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Unsent { prompt } => s.bring_back(prompt)
         .Done => {
             s.toast = .None
+            if request is .To { ask: .Archive { archived: true } | .Delete, .. } {
+                return .Ask(.Threads)
+            }
             if s.popup is .Some(Popup { menu: .Argument(_), .. }) && request is .To { ask: .Rename { .. }, .. } {
                 s.dismiss()
                 return .Draw
