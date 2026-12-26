@@ -223,7 +223,7 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 }
 
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
-    if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
+    if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop { .. } | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
     if request is .To { thread, ask } && is_deed(ask) { return s.did(thread, ask, reply) }
     match reply {
         .Refused { why } => {

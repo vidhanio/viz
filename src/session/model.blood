@@ -52,8 +52,8 @@ pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol
 }
 
 priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {
-    s.waiting.retain { known => known != id }
-    if open { s.waiting.push(id) }
+    if !open { s.waiting.retain { known => known != id } }
+    else if !s.waiting.contains(id) { s.waiting.push(id) }
 }
 
 /// Notes that the running turn was told to stop. It may take its harness a while.

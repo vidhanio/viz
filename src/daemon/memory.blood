@@ -221,7 +221,7 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
         std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
         e => std.Log.error("the world has no database: $e")
     }
-    let workspace = viz.workspace.Workspace.new(config.harnesses, config.default_harness, zone, connected(config), config.machines)
+    let workspace = viz.workspace.Workspace.new(config, zone, connected(config))
     std.sync.Shared.new_mutex(World {
         workspace, idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(), members: members_of(config), rng: std.rand.seeded(seed),
     })

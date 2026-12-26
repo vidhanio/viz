@@ -157,6 +157,17 @@ pub fn HarnessSpec.check(s: HarnessSpec, path: str) fails { Error } {
     if s.name is .Some(name) && std.text.trim(name).is_empty() { fail Error { message: "${path}.name: must not be empty" } }
 }
 
+/// Defaults for a new thread, checked against the selected harness when it opens.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Preset {
+    pub harness: Option<viz.types.HarnessName> = .None
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    pub mode: Option<str> = .None
+    pub options: Map<str, str> = Map.new<str, str>()
+}
+
 /// A bot before its secrets and instructions are read.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -190,6 +201,7 @@ pub struct File {
     pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
     pub machines: Vec<str> = []
     pub harnesses: Map<str, HarnessSpec> = Map.new<str, HarnessSpec>()
+    pub presets: Map<str, Preset> = Map.new<str, Preset>()
     pub bots: Map<str, BotSpec> = Map.new<str, BotSpec>()
 }
 
@@ -227,6 +239,7 @@ pub struct Config {
     pub machines: Vec<viz.types.MachineName>
     pub worktree_setup: Option<Vec<str>> = .None
     pub default_harness: Option<viz.types.HarnessName>
+    pub presets: Map<viz.types.PresetName, Preset> = Map.new<viz.types.PresetName, Preset>()
     pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>
 }

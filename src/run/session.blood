@@ -111,8 +111,14 @@ priv fn Session.downgrade(mut s: Session) {
     s.redial = true
 }
 
+pub const HUNG_UP: str = "the harness exited before finishing"
+
 /// The agent is gone. A turn that hadn't ended failed.
-pub fn Session.hung_up(mut s: Session) { s.break_off("the harness exited before finishing") }
+pub fn Session.hung_up(mut s: Session, stderr: str = "") {
+    let reason = HUNG_UP.clone()
+    if !stderr.is_empty() { reason.push(": $stderr") }
+    s.break_off(reason)
+}
 
 /// The agent can't be talked to any more, because of `why`.
 pub fn Session.break_off(mut s: Session, why: str) { s.die(.Failed { error: why.clone() }) }

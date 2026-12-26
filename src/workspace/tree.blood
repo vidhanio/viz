@@ -1,0 +1,42 @@
+namespace viz.workspace
+
+/// Stop local turns together, then ask each remote branch's owner. Keep the drafts even if a machine goes away.
+@derive(Eq, Show)
+struct StopTree {
+    left: Vec<viz.types.ThreadId> = []
+    drafts: Vec<str> = []
+    problems: Vec<str> = []
+}
+
+fn Workspace.stop_tree(mut w: Workspace, root: viz.types.ThreadId, now: viz.types.Moment) -> Step needs { sql.Db } fails { sql.Error } {
+    let tree = StopTree {}
+    if viz.store.thread(root)? is .None { return .Answered(refused("there is no thread $root")) }
+    for thread in viz.store.family(root)? {
+        if w.find(thread) is .Some(i) { tree.collect(thread, w.stop(i, now)?) }
+        else if viz.store.away(thread)? is .Some { tree.left.push(thread) }
+    }
+    tree.next()?
+}
+
+fn StopTree.collect(mut tree: StopTree, thread: viz.types.ThreadId, reply: viz.protocol.Reply) {
+    match reply {
+        .Unsent { prompt } => tree.drafts.push("=== thread $thread ===\n${prompt.text}")
+        .Refused { why } => tree.problems.push("thread $thread: $why")
+        _ => {}
+    }
+}
+
+fn StopTree.next(move tree: StopTree) -> Step needs { sql.Db } fails { sql.Error } {
+    while tree.left.try_remove(0) is .Some(thread) {
+        let .Some(away) = viz.store.away(thread)? else { continue }
+        let step = relay(away, .Stop { tree: true }, .Some(tree.clone()))?
+        if step is .Answered(reply) { tree.collect(thread, reply); continue }
+        return step
+    }
+    if !tree.problems.is_empty() {
+        tree.problems.append_move(tree.drafts)
+        return .Answered(refused(std.text.join(tree.problems, "\n")))
+    }
+    if tree.drafts.is_empty() { return .Answered(.Done) }
+    .Answered(.Unsent { prompt: viz.protocol.Written.plain(std.text.join(tree.drafts, "\n")) })
+}

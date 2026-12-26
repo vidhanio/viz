@@ -17,6 +17,7 @@ while read -r line; do
     *'commit message only'*)
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Drafted"}}}}\n'
       answer "$id" '{"stopReason":"end_turn"}';;
+    *noisy*) printf 'discard me%131072s\n  missing API key  \n' '' >&2; exit 7;;
     *'"session/prompt"'*) answer "$id" '{"stopReason":"end_turn"}';;
   esac
 done
@@ -426,7 +427,7 @@ priv fn works(dir: str) -> Vec<str>
     for i in 0i64..40 {
         let thread = starts(dir, "linger")?
         std.sys.Clock.sleep(std.time.millis(i % 8))
-        let _ = viz.client.Daemon.ask(.To { thread, ask: .Stop })?
+        let _ = viz.client.Daemon.ask(.To { thread, ask: .Stop {} })?
         let how = went(thread, "cancelled")?
         if how != "cancelled" { out.push("stopped, but $how") }
     }
@@ -436,6 +437,13 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move wrong)
     let landed = lands(dir)?
     out.append_move(move landed)
+    let noisy = starts(dir, "noisy")?
+    out.push(went(noisy, "failed")?)
+    if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show })? is .Shown { turns, .. } {
+        for past in turns {
+            if past.turn.ending is .Some(viz.store.Ending { how: .Failed { error }, .. }) { out.push(error.clone()) }
+        }
+    }
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
@@ -538,7 +546,7 @@ if test -f loose; then cp loose ready; fi
                     seen = std.tasks.Task.join_ok(move client)
                 }
                 let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", "attached: completed completed, but that is over 20 MiB, the most viz attaches", std.text.join(["running" for _ in 0..12], " "),
-                    "another daemon: taken", "another protocol: 426", "nonsense: 422", "a blob too big: 413"] }
+                    "failed", "the harness exited before finishing: missing API key", "another daemon: taken", "another protocol: 426", "nonsense: 422", "a blob too big: 413"] }
                 let found = seen?
                 for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
                 assert found == want

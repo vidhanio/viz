@@ -45,4 +45,5 @@ pub fn Model.replace_threads(mut s: Model, threads: [viz.store.Thread], silent: 
     s.threads = threads.to_vec()
     s.silent = silent.to_vec()
     s.tabs = [id for id in s.tabs if s.index(id) is .Some]
+    s.waiting = [id for id in s.waiting if s.index(id) is .Some]
 }

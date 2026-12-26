@@ -3,6 +3,7 @@ namespace viz.workspace
 /// Every running turn, and the rules for what clients may ask of them. It does no process or socket work itself: it leaves
 /// turns to start, commands for running turns, updates for clients, and threads whose idle sessions have to go.
 pub struct Workspace {
+    presets: Map<viz.types.PresetName, viz.config.Preset>
     harnesses: Map<viz.types.HarnessName, viz.config.Harness>
     default_harness: Option<viz.types.HarnessName>
     zone: time.TimeZone
@@ -35,13 +36,11 @@ pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoin
 /// A turn to run.
 pub struct Start { pub thread: viz.types.ThreadId, pub turn: viz.types.TurnId, pub spec: viz.run.Spec }
 
-pub fn Workspace.new(
-    harnesses: Map<viz.types.HarnessName, viz.config.Harness>, default_harness: Option<viz.types.HarnessName>, zone: time.TimeZone,
-    on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
-) -> Workspace {
+pub fn Workspace.new(config: viz.config.Config, zone: time.TimeZone, on_discord: Vec<viz.types.BotName>, home: str = "/") -> Workspace {
     Workspace {
-        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], chores: [], fetched: Map.new(), callable: [], starts: [],
-        posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
+        presets: config.presets.clone(), harnesses: config.harnesses.clone(), default_harness: config.default_harness.clone(), zone: zone.clone(),
+        live: [], chores: [], fetched: Map.new(), callable: [], starts: [], posts: [], on_discord: on_discord.clone(), machines: config.machines.clone(), silent: config.machines.clone(),
+        last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }
 
@@ -170,6 +169,7 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
     if news is .Rewritten { .. } && places.contains(w.live[i].told.0) { w.live[i].told.1 = 0 }
     // ACP can't add to a running turn. Let a sequential tool batch settle, or steer on the first post-tool speech.
     match news {
+        .Context(_) => w.thread_changed(thread)?
         .Tool { .. } | .Compaction { .. } => {
             if !w.live[i].transcript.at_rest() { w.live[i].lane.note_busy() }
             else if w.live[i].lane.note_rest(now) { w.live[i].commands.push(.Cancel) }
@@ -272,7 +272,7 @@ fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> { w.
 priv const SHOWN: u64 = 50
 
 fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
-    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
+    let .Some(thread) = viz.store.listed(id)? else { return refused("there is no thread $id") }
     let turns: Vec<viz.protocol.PastTurn> = []
     for turn in viz.store.turns(id, .None, SHOWN)? {
         let entries = match w.find_turn(turn.id) {
@@ -320,7 +320,15 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
 }
 
 fn Workspace.thread_changed(mut w: Workspace, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
-    if viz.store.thread(id)? is .Some(thread) { w.updates.push(.Thread { thread: thread.clone() }) }
+    // A child can change the cost shown on every ancestor, even when the owner is looking at another thread.
+    let visited: Vec<viz.types.ThreadId> = []
+    let next = Option.Some(id)
+    while next is .Some(current) && !visited.contains(current) {
+        visited.push(current)
+        let .Some(thread) = viz.store.listed(current)? else { break }
+        next = thread.parent
+        w.updates.push(.Thread { thread: thread.clone() })
+    }
 }
 
 /// Reports the thread's latest turn, and the thread, whose status follows it.

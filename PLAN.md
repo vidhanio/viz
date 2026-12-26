@@ -54,10 +54,10 @@ What was built is under **Attachments** above. Left, as use shows the need:
   machine that works on it.
 - **Sweeping blobs** that no turn attaches any more. They are kept for good now.
 
-### 4. Orchestration
-- **Handoffs:** include commands and changed files when a thread changes harness.
-- **Multi-thread orchestration:** `viz wait ID... --any`, presets (`viz new --as flash`), stopping a whole tree, a key that jumps to the next thread with a question, cost per tree.
-- **Diagnostics:** Capture and attach a harness's stderr when it exits abnormally instead of only `"the harness exited before finishing"`.
+### 4. Orchestration (done)
+- [x] **Handoffs:** include commands and changed files when a thread changes harness.
+- [x] **Multi-thread orchestration:** `viz wait ID... --any`, presets (`viz new --as flash`), stopping a whole tree, a key that jumps to the next thread with a question, cost per tree.
+- [x] **Diagnostics:** Capture and attach a harness's stderr when it exits abnormally instead of only `"the harness exited before finishing"`.
 
 ### 5. Usage limits
 Context, cost, cached tokens and compactions are shown, from what ACP says. What each harness says was checked on 2026-12-24 against

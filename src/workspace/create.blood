@@ -2,8 +2,7 @@
 namespace viz.workspace
 
 /// The harness that `wish` means, unless something is wrong with the wish.
-fn Workspace.harness_for(w: Workspace, wish: viz.protocol.Wish) -> std.Result<viz.types.HarnessName, str> needs { sql.Db } fails { sql.Error } {
-    if wish.parent is .Some(id) && viz.store.thread(id)? is .None { return .Err("there is no thread $id to work for") }
+fn Workspace.harness_for(w: Workspace, wish: viz.protocol.Wish) -> std.Result<viz.types.HarnessName, str> {
     let .Some(harness) = if wish.harness is .Some { wish.harness.clone() } else { w.default_harness.clone() } else { return .Err("say which harness to use, or set default_harness") }
     .Ok(harness)
 }
@@ -13,8 +12,16 @@ fn dir_of(from: str, dir: Option<str>) -> str { if dir is .Some(path) { std.path
 
 /// Starts a thread here. `key` is the order it is started by, if that came from another machine. Only a harness can tell whether it
 /// offers what was picked, so it is asked before there is a thread.
-fn Workspace.create(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
-    let harness = match w.harness_for(wish)? { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
+fn Workspace.create(mut w: Workspace, requested: viz.protocol.Wish, key: Option<viz.types.StartKey>, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let wish = requested.clone()
+    if wish.preset.take() is .Some(name) {
+        let .Some(preset) = w.presets.get_view(name) else { return .Answered(refused("unknown preset $name")) }
+        if wish.harness is .None { wish.harness = preset.harness.clone() }
+        let options = [viz.settings.Pick { key: k.clone(), value: v.clone() } for (k, v) in preset.options.entries()]
+        let defaults = viz.settings.merge(options, viz.settings.picks(preset.model, preset.effort, preset.mode))
+        wish.picks = viz.settings.merge(defaults, wish.picks)
+    }
+    let harness = match w.harness_for(wish) { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
     let config = w.harnesses.get(harness) catch { std.NotFound {} => return .Answered(refused("no harness is called $harness")) }
     if wish.picks.is_empty() { return .Answered(w.make(wish, key, harness, .None, now)?) }
     // The agent's process starts now, and has to know whose it is.

@@ -56,6 +56,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Move to another harness, or start with one | `/harness` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
 | Switch agent | Ctrl+X L, type a name, then Enter |
+| Next thread with an open question | Ctrl+X J |
 | Next, previous, close tab | Tab, Ctrl+X P, Ctrl+W |
 | Write in `$VISUAL` or `$EDITOR`, copy the last reply | Ctrl+X E, Ctrl+X Y |
 | Attach a file of the repository | `@` and some letters of its path, then ↑ ↓ and Enter. Esc leaves it as text |
@@ -204,9 +205,25 @@ viz set "$id" --model pro                          # any part of a name that fit
 viz set "$id" --harness codex                      # carries on there
 ```
 
-A thread can move between harnesses. Each keeps its own session, and the next prompt tells it what was said without it:
-the first request, then the latest turns that fit in 48 KB. Tool calls aren't included; the agent can run `viz show`.
-A bot's `harness` is only where it starts.
+A thread can move between harnesses. Each keeps its own session. The handoff includes the first request and as many recent
+turns as fit in 48 KB, with command outcomes and changed files. A bot's `harness` is only where it starts.
+
+A preset supplies defaults for `viz new --as flash "Small fix"`. Set any of these fields in the config on the machine
+that will run the thread. An explicit flag such as `--effort high` overrides that field. Use `options` for other keys
+listed by `viz settings`.
+
+```toml
+[presets.flash]
+harness = "dsh"
+model = "flash"
+effort = "low"
+mode = "build"
+```
+
+Use `viz wait 12 14 --brief` to see both results once each turn ends or asks a question. Add `--any` for the first one.
+`viz stop --tree 12` stops the thread and its descendants and prints queued follow-ups by thread.
+The session pane, `viz show` and `viz threads` show reported costs. The tree total uses each thread’s latest context report
+once, skips missing costs and keeps currencies separate.
 
 An agent that nobody is using stays running for 15 minutes, so that the next prompt starts at once. After that its session is
 picked up again from where it was. `idle_timeout` changes that, for every harness or for one:

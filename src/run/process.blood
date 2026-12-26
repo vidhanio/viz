@@ -4,9 +4,12 @@ namespace viz.run
 /// commands cannot share one wait.
 priv const READ_SLICE_NS: u64 = 20_000_000
 
+priv const STDERR_BYTES: u64 = 4096
+
 /// A harness process of its own. Nothing it started outlives `stop`.
 pub linear struct Process {
     priv child: std.sys.IoChild
+    priv stderr: std.bytes.Bytes = std.bytes.Bytes.new()
     /// What it was started with.
     priv command: std.sys.Command
 }
@@ -19,7 +22,7 @@ pub fn Process.start(place: Place) -> Process needs { std.sys.Env, std.sys.Proce
 }
 
 priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+    std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
 }
 
 /// Sends what the session has to say, then waits a moment for an answer and hands it over. Starts the harness again if that is
@@ -27,18 +30,44 @@ priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Proce
 pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Process } {
     let more = std.bytes.Bytes.new()
     let got = try {
-        if session.take_redial() { std.sys.IoChild.abort(std.mem.replace(mut p.child, spawn(p.command)?)) }
+        if session.take_redial() {
+            std.sys.IoChild.abort(std.mem.replace(mut p.child, spawn(p.command)?))
+            p.stderr.clear()
+        }
         p.child.write_all(session.take_output().view_of())?
         p.child.read_stdout_within(mut more, READ_SLICE_NS)?
     } catch {
-        std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { session.break_off("$path: ${kind.message()}") }; return }
+        e => { p.failed(mut session, e); return }
     }
-    if got == 0 { session.hung_up(); return }
+    p.drain_errors()
+    if got == 0 { session.hung_up(p.diagnostic()); return }
     session.receive(more.view_of())
     // One that is to be started again has nothing to say to this harness.
     if session.redial { return }
-    p.child.write_all(session.take_output().view_of()) catch {
-        std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { session.break_off("$path: ${kind.message()}") } }
+    p.child.write_all(session.take_output().view_of()) catch { e => p.failed(mut session, e) }
+}
+
+/// IoChild drains both pipes during reads and writes. Collect what it buffered even on a stdout timeout.
+/// Limit polls per exchange so a harness writing continuously cannot starve cancellation.
+priv fn Process.drain_errors(mut p: Process) {
+    for _ in 0..16 {
+        let more = std.bytes.Bytes.new()
+        let n = p.child.read_stderr_within(mut more, 0) ?? break
+        if n == 0 { break }
+        let from = std.u64.saturating_sub(more.len(), STDERR_BYTES)
+        p.stderr.push_bytes(more.view_of()[from..])
+        if p.stderr.len() > STDERR_BYTES { p.stderr.consume(p.stderr.len() - STDERR_BYTES) }
+    }
+}
+
+priv fn Process.diagnostic(p: Process) -> str { std.text.trim(std.text.from_utf8_lossy(p.stderr.view_of())) }
+
+priv fn Process.failed(mut p: Process, mut session: Session, error: std.sys.IoError) {
+    p.drain_errors()
+    match error.kind {
+        .TimedOut => {}
+        .BrokenPipe => session.hung_up(p.diagnostic())
+        _ => session.break_off("${error.path}: ${error.kind.message()}")
     }
 }
 

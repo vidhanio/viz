@@ -28,7 +28,7 @@ pub struct Errand { pub machine: viz.types.MachineName, pub request: viz.protoco
 @derive(Eq, Show)
 enum Purpose {
     /// It is about this thread of ours, which is over there.
-    Relay { thread: viz.types.ThreadId }
+    Relay { thread: viz.types.ThreadId, stopping: Option<StopTree> = .None }
     /// Someone wants to know what it offers.
     Browse
     /// A thread of ours is to go there. `first` as long as it can't have got it.
@@ -70,7 +70,10 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
 {
     .Answered(match request {
         .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, key, now)? }
-        .Create { wish } => return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
+        .Create { wish } => {
+            if wish.parent is .Some(id) && viz.store.thread(id)? is .None { return .Answered(refused("there is no thread $id to work for")) }
+            return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
+        }
         .Branches { from, on: .Some(machine), dir } => match site_on(machine, from, dir) {
             .Ok(site) => return browse(machine, .BranchesHere { site })
             .Err(why) => refused(why)
@@ -128,7 +131,8 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Unsend => {
             if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { refused("nothing is waiting") }
         }
-        .Stop => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
+        .Stop { tree: true } => return w.stop_tree(thread, now)?,
+        .Stop { tree: false } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
         .Answer { question, answer } => w.answer(thread, question, answer)
         .Undo { from } => w.undo_turns(thread, from)?
         .Redo => w.redo_turns(thread)?

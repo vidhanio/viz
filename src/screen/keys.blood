@@ -24,12 +24,14 @@ enum Command {
     Repo
     @Bound(hint: "Move thread to another machine")
     Move
-    @Bound(hint: "Choose worktree", after: "j")
+    @Bound(hint: "Choose worktree", after: "v")
     Worktree
     @Bound(hint: "Write in your editor", after: "e")
     Editor
     @Bound(hint: "Copy the last reply", after: "y")
     Copy
+    @Bound(hint: "Next waiting question", after: "j")
+    NextQuestion
     @Bound(hint: "Stop turn", after: "x")
     Stop
     @Bound(hint: "Undo last turn", after: "u")
