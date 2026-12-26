@@ -19,7 +19,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
   images and links in the order they were written, and `@file` and pasted pictures are pills that go as a whole. Clients never read the
   repository: `Files` asks the daemon, here or on the machine where the thread will run. What a prompt or a moving thread attaches goes to
   its machine first, as this machine's store has it and not as a client said. Pictures show in the conversation with Kitty's graphics, or as half blocks.
-- **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
+- **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting, and a live Markdown prompt composer with list/quote continuation.
 
 ## Now
 
@@ -54,9 +54,6 @@ What was built is under **Attachments** above. Left, as use shows the need:
 - **Pictures of a thread on another machine:** what was attached there shows as words here, since blobs only travel with a prompt or a
   thread to the machine that works on it.
 - **Sweeping blobs** that no turn attaches any more. They are kept for good now.
-
-### 3. Lean Live Markdown Composer
-- Pure `src/screen/draft.blood` (~250 LOC over `md.parse_events` + `v.input_span`): dim Markdown delimiters, style headings/bold/italic/code/fences and inline `@file`/attachment pills, and smart list/quote continuation on newline.
 
 ### 4. Orchestration
 - **Handoffs:** include commands and changed files when a thread changes harness.

@@ -159,7 +159,7 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
     if a.typing() {
         let wrapped = wrap(field.text, a.editor.caret(), width, v.width_method)
         let hint = if field.kind is .Text { "Type an answer" } else { "Type a number" }
-        text_box(mut v, "answer", a.editor, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" })
+        text_box(mut v, "answer", a.editor, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" }, [])
         return
     }
     let extra = std.num.min(hint_rows(field, width), rows - 1)
