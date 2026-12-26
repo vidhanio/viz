@@ -1,0 +1,41 @@
+/// Subscription usage limits: 5-hour and weekly windows reported by providers.
+/// Never adds up usage or guesses at a missing number.
+namespace viz.limits
+
+/// One reported rate-limit window (e.g. 5-hour or weekly).
+@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+pub struct Window {
+    /// Percentage used (0..=100), exactly as reported by the provider.
+    pub used_percent: u8
+    /// When this window resets, if the provider reported it.
+    @std.Json(omit_empty)
+    pub resets_at: Option<viz.types.Moment> = .None
+}
+
+/// Subscription usage limits for one provider.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Quota {
+    pub provider: str
+    @std.Json(omit_empty)
+    pub five_hour: Option<Window> = .None
+    @std.Json(omit_empty)
+    pub weekly: Option<Window> = .None
+    pub updated_at: viz.types.Moment
+}
+
+/// One Blood service behind which provider layers and test fakes sit.
+pub service Limits {
+    /// Current reported subscription limits across available providers.
+    /// Providers without credentials or whose API fails are omitted, never guessed.
+    fn current() -> Vec<Quota>
+}
+
+/// Reports no subscription limits.
+pub layer Limits.None: Limits {
+    fn current() -> Vec<Quota> { [] }
+}
+
+/// Reports fixed subscription limits, for E2E tests.
+pub layer Limits.Memory(quotas: Vec<Quota>): Limits {
+    fn current() -> Vec<Quota> { quotas.clone() }
+}

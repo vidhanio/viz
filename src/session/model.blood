@@ -21,6 +21,8 @@ pub struct Model {
     drafts: Vec<Draft> = []
     /// What people call the harnesses heard of so far.
     names: Map<viz.types.HarnessName, str> = Map.new()
+    /// Subscription usage limits reported by the daemon.
+    pub quotas: Vec<viz.limits.Quota> = []
 }
 
 @derive(Copy, Eq, Show)

@@ -118,9 +118,16 @@ pub fn lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
             for h in harnesses
         ]
+        .Limits { quotas } => [quota_line(q) for q in quotas]
         .Refused { why } => fail Refused { why: why.clone() }
         .Found { .. } | .Done | .Calling { .. } => []
     }
+}
+
+priv fn quota_line(q: viz.limits.Quota) -> str {
+    let five = if q.five_hour is .Some(w) { "5h:${w.used_percent}%" } else { "5h:-" }
+    let week = if q.weekly is .Some(w) { "7d:${w.used_percent}%" } else { "7d:-" }
+    "${q.provider}\t$five\t$week"
 }
 
 /// A thread in the list. If its machine was `lost`, nobody knows how it is doing.

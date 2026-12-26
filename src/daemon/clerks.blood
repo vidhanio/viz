@@ -45,7 +45,7 @@ fn have_done(jobs: std.sync.Channel<Job>, move wish: Wish) -> Option<Answer> {
 
 /// Answers clients, one after another, until the daemon closes. One clerk may wait for a harness or another machine while the
 /// others go on.
-fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, std.Log } {
+fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.limits.Limits, std.Log } {
     loop {
         let taken = try jobs.recv()
         let .Ok(job) = move taken else { return }
@@ -57,7 +57,7 @@ fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) need
     }
 }
 
-priv fn fulfil(wish: Wish, owing: std.sync.Channel<()>) -> Answer needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, std.Log } {
+priv fn fulfil(wish: Wish, owing: std.sync.Channel<()>) -> Answer needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.limits.Limits, std.Log } {
     try {
         match wish {
             .Ask(request) => .Reply(attend(request, owing)?)

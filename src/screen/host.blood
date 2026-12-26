@@ -248,6 +248,9 @@ fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Erro
         s.machines = machines.clone()
         s.preferred = preferred.clone()
     }
+    if (try viz.client.Daemon.ask(.Limits)) is .Ok(.Limits { quotas }) {
+        s.model.quotas = quotas.clone()
+    }
     s
 }
 

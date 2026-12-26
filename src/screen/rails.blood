@@ -18,7 +18,11 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     let nodes = viz.session.outline(s.model.threads)
     let current = s.model.current()
     let cursor = nodes.find_index({ node => current == .Some(node.index) }) ?? 0
-    let count = std.num.min(nodes.len(), (height - 1) / ENTRY)
+    let limits_rows = if !s.model.quotas.is_empty() && height >= 8 {
+        std.num.min(s.model.quotas.len() + 2, height / 3)
+    } else { 0u64 }
+    let list_height = std.u64.saturating_sub(height, 1 + limits_rows)
+    let count = std.num.min(nodes.len(), list_height / ENTRY)
     let start = window(cursor, nodes.len(), count)
     v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
         v.row_keyed("new", width: .Fill, height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
@@ -26,23 +30,53 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
             v.text("+", foreground: ink(v, .Accent), bold: true)
         }
         v.on_click(.New)
-        for i in start..start + count {
-            let node = nodes[i]
-            let thread = s.model.threads[node.index]
-            let selected = s.model.active == .Some(thread.id)
-            let indent = std.num.min(node.depth, 4u64) * 2
-            let (mark, meaning) = sign(s, thread)
-            let title: ui.tokens.Ink = if selected { .Text } else if s.model.lost_sight(thread) { .Faint } else { .Quiet }
-            v.col_keyed("agent-$i", width: .Fill, height: cells(ENTRY), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
-                background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
-                v.row(width: .Fill, height: cells(1)) { v =>
-                    v.text("$mark ", foreground: ink(v, meaning))
-                    label(mut v, thread.title, title, selected)
-                    v.text(" ${viz.session.ago(thread.updated_at, s.now)}", foreground: ink(v, .Faint))
+        v.col(width: .Fill, height: .Fill, clip: true) { v =>
+            for i in start..start + count {
+                let node = nodes[i]
+                let thread = s.model.threads[node.index]
+                let selected = s.model.active == .Some(thread.id)
+                let indent = std.num.min(node.depth, 4u64) * 2
+                let (mark, meaning) = sign(s, thread)
+                let title: ui.tokens.Ink = if selected { .Text } else if s.model.lost_sight(thread) { .Faint } else { .Quiet }
+                v.col_keyed("agent-$i", width: .Fill, height: cells(ENTRY), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
+                    background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+                    v.row(width: .Fill, height: cells(1)) { v =>
+                        v.text("$mark ", foreground: ink(v, meaning))
+                        label(mut v, thread.title, title, selected)
+                        v.text(" ${viz.session.ago(thread.updated_at, s.now)}", foreground: ink(v, .Faint))
+                    }
+                    label(mut v, "  ${s.model.about(thread)}", .Faint)
                 }
-                label(mut v, "  ${s.model.about(thread)}", .Faint)
+                v.on_click(.Pick(thread.id))
             }
-            v.on_click(.Pick(thread.id))
+        }
+        if limits_rows > 0 { limits_box(s.model.quotas, mut v, limits_rows) }
+    }
+}
+
+priv fn limit_ink(used: u8) -> ui.tokens.Ink {
+    if used >= 85 { .Danger } else if used >= 70 { .Warn } else { .Quiet }
+}
+
+priv fn limits_box(quotas: [viz.limits.Quota], mut v: tui.View<Msg>, max_rows: u64) {
+    let shown = std.num.min(quotas.len(), std.u64.saturating_sub(max_rows, 2))
+    if shown == 0 { return }
+    v.col(width: .Fill, height: cells(shown + 2), padding: tui.Insets.x(1), background: v.theme.raised) { v =>
+        blank(mut v)
+        label(mut v, "Limits", .Faint, true)
+        for i in 0..shown {
+            let q = quotas[i]
+            v.row(width: .Fill, height: cells(1)) { v =>
+                label(mut v, q.provider, .Quiet)
+                if q.five_hour is .Some(w) {
+                    v.text(" 5h ", foreground: ink(v, .Faint))
+                    v.text("${w.used_percent}%", foreground: ink(v, limit_ink(w.used_percent)))
+                }
+                if q.weekly is .Some(w) {
+                    v.text(" 7d ", foreground: ink(v, .Faint))
+                    v.text("${w.used_percent}%", foreground: ink(v, limit_ink(w.used_percent)))
+                }
+            }
         }
     }
 }
