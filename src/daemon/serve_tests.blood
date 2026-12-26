@@ -1,14 +1,16 @@
 /// The daemon as `viz serve` runs it: a real socket, database and Git, harnesses that are processes, and signals.
 namespace viz.daemon
 
-/// Answers every prompt, except that it lingers over one that says so until it is cancelled. Writes down who it is.
+/// Answers every prompt, except that it lingers over one that says so until it is cancelled. Writes down who it is, and
+/// every prompt with an image.
 priv const AGENT: str = r#"
 echo $$ >>pids
 answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
 while read -r line; do
   id=${line#*'"id":'}; id=${id%%[,\}]*}
+  case $line in *'"image"'*) printf '%s\n' "$line" >>seen;; esac
   case $line in
-    *'"initialize"'*) answer "$id" '{"protocolVersion":1}';;
+    *'"initialize"'*) answer "$id" '{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}';;
     *'"session/new"'*) answer "$id" '{"sessionId":"s"}';;
     *'"session/cancel"'*) answer "$asked" '{"stopReason":"cancelled"}';;
     *linger*) asked=$id;;
@@ -390,12 +392,12 @@ priv fn went(thread: viz.types.ThreadId, want: str) -> str needs { viz.client.Da
     if behind == 1 { seen } else { "missed updates" }
 }
 
-/// The status a request in `dialect` is answered with.
-priv fn status_of(dir: str, dialect: str, body: str) -> u16
+/// The status a request to `path` in `dialect` is answered with.
+priv fn status_of(dir: str, dialect: str, body: str, path: str = "ask") -> u16
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
 {
     let way = std.sys.Unix.connect("$dir/viz.sock") catch { _ => fail viz.client.Error.Down }
-    let request = http.ClientRequest.post("http://viz/ask").with_json_body(body).with_header(viz.client.DIALECT, dialect) catch { _ => assert false }
+    let request = http.ClientRequest.post("http://viz/$path").with_json_body(body).with_header(viz.client.DIALECT, dialect) catch { _ => assert false }
     let stream = http.HttpStream.open_fd(move way, request, http.StreamConfig.default()) catch { _ => fail viz.client.Error.Lost }
     defer http.HttpStream.close(move stream)
     stream.status()
@@ -415,7 +417,10 @@ priv fn works(dir: str) -> Vec<str>
     needs { http.Tls, viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { viz.client.Error }
 {
     arrive()
-    let out: Vec<str> = [went(starts(dir, "hello")?, "completed")?]
+    let first = starts(dir, "hello")?
+    let out: Vec<str> = [went(first, "completed")?]
+    let attached: Option<str> = try attaches(dir, first)
+    out.push(attached ?? "attaching failed")
     let many = [starts(dir, "linger")? for _ in 0..12]
     out.push(std.text.join([went(thread, "running")? for thread in many], " "))
     for i in 0i64..40 {
@@ -434,6 +439,7 @@ priv fn works(dir: str) -> Vec<str>
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
+    out.push("a blob too big: ${status_of(dir, viz.protocol.dialect(), std.text.repeat(" ", viz.blobs.MAX_BYTES + 1), "blobs")?}")
     out
 }
 
@@ -446,6 +452,35 @@ priv fn leaves(dir: str, again: bool) -> Vec<str>
     let odd = cut_short(dir)?
     out.append_move(move odd)
     out
+}
+
+/// Sends `thread` a picture and a file of many megabytes, and says what became of them.
+priv fn attaches(dir: str, thread: viz.types.ThreadId) -> str
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error, std.sys.IoError, cli.Usage, std.Malformed, image.Error }
+{
+    let png = picture(8, [200, 30, 30, 255])?
+    let big: Vec<u8> = Vec.filled(viz.blobs.MAX_BYTES, 7u8)
+    std.sys.Fs.write("$dir/shot.png", png)?
+    std.sys.Fs.write("$dir/big.bin", big)?
+    let said = sh("send --attach $dir/shot.png --attach $dir/big.bin $thread look")?
+    if !said.is_empty() { return said }
+    let how = went(thread, "completed completed")?
+    let seen = std.sys.Fs.read_text("$dir/seen")?
+    for bytes in [png.clone(), big.clone()] {
+        let digest = viz.blobs.Digest.of(bytes)
+        let hex = "$digest"
+        let path = "$dir/blobs/sha256/${hex[..2]}/$hex"
+        if std.sys.Fs.read(path)? != bytes { return "$path is something else" }
+        if !(viz.client.Daemon.get_blob(digest)? is .Some(blob) && blob.bytes == bytes) { return "$digest came back as something else" }
+        if !seen.contains(path) { return "the agent never heard of $path" }
+    }
+    if !seen.contains(std.enc.base64_str(png, .Standard)) { return "the agent never got the picture" }
+    if viz.client.Daemon.get_blob(viz.blobs.Digest.of("nothing"))? is .Some(_) { return "something from nothing" }
+    big.push(7)
+    match try viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: big, mime: "" }) {
+        .Err(.Refused { why }) => "attached: $how, but $why"
+        _ => "took one that is too big"
+    }
 }
 
 /// What it sees when the daemon was stopped meanwhile, and started again.
@@ -502,8 +537,8 @@ if test -f loose; then cp loose ready; fi
                     ended = try serve(places, config)
                     seen = std.tasks.Task.join_ok(move client)
                 }
-                let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
-                    "another daemon: taken", "another protocol: 426", "nonsense: 422"] }
+                let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", "attached: completed completed, but that is over 20 MiB, the most viz attaches", std.text.join(["running" for _ in 0..12], " "),
+                    "another daemon: taken", "another protocol: 426", "nonsense: 422", "a blob too big: 413"] }
                 let found = seen?
                 for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
                 assert found == want
@@ -557,8 +592,8 @@ test "a branch moves between real repositories with its commits, and staged and 
             std.sim.SimClockStore(), std.sim.SimClock, std.Log.Null, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
             sql.sqlite.Memory, viz.git.Git.Program("$dir/there", .Some(["sh", "$dir/setup"])),
         } {
-            provide { viz.forge.Forge.None, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
-                provide { sql.sqlite.Memory, viz.git.Git.Program("$dir/here", .None) } {
+            provide { viz.forge.Forge.None, viz.blobs.Blobs.Memory, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
+                provide { sql.sqlite.Memory, viz.blobs.Blobs.Memory, viz.git.Git.Program("$dir/here", .None) } {
                     provide { InMemory(config, 2) } {
                         let id = sh("new --dir $dir/near traveller")?
                         let _ = sh("send $id hello")?

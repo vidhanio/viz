@@ -63,12 +63,23 @@ pub enum Cli {
     }
     @cli.Command(help: "Give a thread a prompt. A working agent gets it after the tool it is running, with whatever else waits")
     Send {
+        @cli.Command(value_name: "PATH", help: "Attach a file, up to 20 MiB. Can be given more than once")
+        attach: Vec<str>
         @cli.Command(help: "Cut off what it is doing instead of waiting")
         now: bool
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
         @cli.Command(positional: true, help: "What to ask")
         prompt: str
+    }
+    @cli.Command(help: "List the files whose paths fit a query, best first. Ignored files aren't among them")
+    Files {
+        @cli.Command(value_name: "PATH", help: "Look in PATH instead of here")
+        dir: Option<str>
+        @cli.Command(value_name: "ID", help: "Look where this thread works, on whichever machine that is")
+        thread: Option<viz.types.ThreadId>
+        @cli.Command(positional: true, help: "Some letters of the path, in order")
+        query: Option<str>
     }
     @cli.Command(help: "Take back what is waiting for a working agent, and print it")
     Unsend {
@@ -393,7 +404,14 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }
         .Archive { undo, thread } => .To { thread, ask: .Archive { archived: !undo } }
         .Delete { thread } => .To { thread, ask: .Delete }
-        .Send { now, thread, prompt } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
+        // Its files have to be uploaded first.
+        .Send { attach, .. } if !attach.is_empty() => return .None
+        .Files { dir, thread, query } => match thread {
+            .Some(_) if dir is .Some => fail Refused { why: "a thread knows where it works, so leave out --dir" }
+            .Some(id) => .To { thread: id, ask: .Files { query: query.clone() ?? "" } }
+            .None => .Files { dir: if dir is .Some(path) { std.path.join(here.dir, path) } else { here.dir.clone() }, query: query.clone() ?? "" }
+        }
+        .Send { now, thread, prompt, .. } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
         .Unsend { thread } => .To { thread, ask: .Unsend }
         .Hurry { thread } => .To { thread, ask: .Hurry }
         .Stop { thread } => .To { thread, ask: .Stop }

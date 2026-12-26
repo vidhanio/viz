@@ -1,7 +1,14 @@
 /// A client is a pure value. Only the host sends its requests.
 namespace viz.screen
 
-enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str), Paste }
+enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Edit, Copy(str)
+    /// Read the clipboard through the terminal if it lets viz, or else as `PasteHere` does.
+    Paste
+    /// Read the clipboard of the desktop viz runs on.
+    PasteHere
+    /// Upload this and put it in the prompt.
+    Attach(viz.blobs.Blob)
+}
 
 /// What the prompt box filters or completes, when it isn't for writing.
 @derive(Eq, Show)
@@ -34,7 +41,16 @@ enum Menu {
 struct Popup { menu: Menu, draft: Editor }
 
 /// A prompt of the thread that is in the box again, and the draft it replaced.
-struct Recalled { at: u64, draft: str }
+struct Recalled { at: u64, draft: viz.protocol.Written }
+
+/// A file being named in the prompt, from `@` at `at`, and those that fit.
+struct Finding {
+    at: u64
+    query: str
+    paths: Vec<str> = []
+    /// The owner doesn't want to pick one.
+    declined: bool = false
+}
 
 /// What to do with what can be chosen once it is here.
 @derive(Eq, Show)
@@ -84,6 +100,11 @@ struct Screen {
     editor: Editor = Editor.empty()
     popup: Option<Popup> = .None
     recalled: Option<Recalled> = .None
+    finding: Option<Finding> = .None
+    pictures: Pictures = Pictures {}
+    clipboard: Clipboard = Clipboard {}
+    /// Commands for the terminal itself, to go out before the next frame.
+    outbox: Vec<str> = []
     /// What time it is, for saying how long ago things were.
     now: viz.types.Moment = viz.types.Moment { ms: 0 }
     /// Cells left empty on each side of text, set while drawing. A narrow terminal has none to spare.
@@ -130,7 +151,7 @@ struct Screen {
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
     match msg {
         .Offline => { s.offline = true; .Draw }
-        .Refresh => { s.offline = false; .Ask(.Threads) }
+        .Refresh => { s.offline = false; s.pictures.broken.clear(); .Ask(.Threads) }
         .Update(update) => {
             if update is .In { thread, event: .Notice { severity, title, description } } {
                 if s.model.active != .Some(thread) { return .None }
@@ -173,14 +194,15 @@ priv fn may_touch_files(update: viz.protocol.Update) -> bool {
 fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
     s.dismiss()
     if s.model.active == next { return }
-    let draft = s.model.select(next, s.editor.text())
-    s.editor = Editor.new(draft)
+    let draft = s.model.select(next, s.editor.written())
+    s.editor = Editor.of(draft)
     s.reset_view()
 }
 
 fn Screen.reset_view(mut s: Screen) {
     s.scroll = 0
     s.recalled = .None
+    s.finding = .None
     s.asking = .None
     s.held = .None
     s.unsure = .None
@@ -237,7 +259,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.model.created(thread)
             s.worktree = .None
             s.fresh = []
-            return .Ask(.To { thread, ask: .Send { prompt: s.editor.text() } })
+            return s.send(false)
         }
         .Hits { hits, silent } => {
             let missed = if silent.is_empty() { "" } else { "${std.text.join(["$machine" for machine in silent], ", ")} can't be searched now" }
@@ -274,11 +296,11 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Diff { change } => if request is .To { thread, ask: .Look { view } } { s.saw_change(thread, view, change) }
         .Undone { prompt, restored } => {
             // The prompt comes back to be said better, unless something else is being written.
-            if s.popup is .None && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }
+            if s.popup is .None && s.editor.text().is_empty() { s.editor.load(prompt) }
             s.toast = .Some(.Good("Undone: ${restored.summary()}"))
         }
         .Redone { prompt, restored } => {
-            if s.popup is .None && s.editor.text() == prompt { s.editor.clear() }
+            if s.popup is .None && s.editor.text() == prompt.text { s.editor.clear() }
             s.toast = .Some(.Good("Redone: ${restored.summary()}"))
         }
         .Settings { harness, settings } => {
@@ -303,6 +325,11 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Repos { repos } => return s.menu(.Repos(repos.clone()))
         .Branches { names } => return s.menu(.Bases(names.clone()))
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
+        // Only the last question is still of interest, and nothing else is asked before it is answered.
+        .Files { paths } => if s.finding is .Some(open) {
+            s.finding = .Some(Finding { paths: paths.clone(), ..open.clone() })
+            s.cursor = 0
+        }
         .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw

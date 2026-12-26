@@ -1,0 +1,57 @@
+/// What a terminal answers that is too long for the decoder, which drops the text of all it doesn't know: parts of a clipboard,
+/// and whether it has graphics. It is taken out of the input before the decoder sees it.
+namespace viz.screen
+
+priv const CLIPBOARD_REPLY: str = "\u{1b}]5522;"
+priv const GRAPHICS_REPLY: str = "\u{1b}_G"
+
+/// No part of a clipboard is longer. Whatever is wasn't meant for viz.
+priv const LONGEST: u64 = 65_536
+
+enum Answer { Clipboard(str), Graphics(str) }
+
+/// Takes the answers out of `input`. One that hasn't all arrived waits in `partial` for the rest.
+fn take_answers(mut input: std.bytes.Bytes, mut partial: std.bytes.Bytes) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    if partial.is_empty() && std.bytes.find_byte(input.view_of(), 0, input.len(), 27u8) == input.len() { return out }
+    partial.push_bytes(input.view_of())
+    let all = std.mem.replace(mut partial, std.bytes.Bytes.new())
+    input.clear()
+    let bytes = all.view_of()
+    let at = 0u64
+    while at < bytes.len {
+        let start = std.bytes.find_byte(bytes, at, bytes.len, 27u8)
+        input.push_bytes(bytes[at..start])
+        if start == bytes.len { break }
+        at = start
+        let intro = if begins(bytes[start..], CLIPBOARD_REPLY) { CLIPBOARD_REPLY.len } else if begins(bytes[start..], GRAPHICS_REPLY) { GRAPHICS_REPLY.len } else { 0 }
+        // A lone Esc is a key.
+        if intro == 0 || bytes.len - start == 1 { input.push_byte(27u8); at += 1; continue }
+        let .Some((end, next)) = ending(bytes, start + 1) else {
+            if bytes.len - start <= LONGEST { partial.push_bytes(bytes[start..]) }
+            break
+        }
+        if start + intro <= end {
+            let body = std.text.from_utf8_lossy(bytes[start + intro..end])
+            out.push(if intro == CLIPBOARD_REPLY.len { .Clipboard(body) } else { .Graphics(body) })
+        }
+        at = next
+    }
+    out
+}
+
+/// Whether `bytes` go on as `intro` does, as far as either goes.
+priv fn begins(bytes: [u8], intro: str) -> bool {
+    let want: [u8] = intro
+    let n = std.num.min(bytes.len, want.len)
+    std.bytes.eq(bytes[..n], want[..n])
+}
+
+/// Where a string that began before `from` ends, and what comes after its terminator: `ESC \`, or BEL.
+priv fn ending(bytes: [u8], from: u64) -> Option<(u64, u64)> {
+    for i in from..bytes.len {
+        if bytes[i] == 7 { return .Some((i, i + 1)) }
+        if bytes[i] == 27 && i + 1 < bytes.len { return .Some((i, if bytes[i + 1] == 92 { i + 2 } else { i })) }
+    }
+    .None
+}

@@ -28,9 +28,11 @@ pub struct Spec {
     pub place: Place
     /// What to set the harness to first.
     pub picks: Vec<viz.settings.Pick> = []
-    pub prompt: str
-    /// What to ask instead when the harness no longer has the session.
-    pub afresh: str = ""
+    pub prompt: viz.protocol.Written
+    /// What was said while the harness wasn't there, to be told above the prompt.
+    pub missed: str = ""
+    /// The same for a harness that no longer has the session: everything that was said.
+    pub whole: str = ""
     /// Nothing was asked in the session so far.
     pub first: bool = false
 }

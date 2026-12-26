@@ -2,6 +2,7 @@ namespace viz.screen
 
 /// The rows of the open menu that fit what was typed, or of the commands while one is typed into the prompt.
 fn Screen.items(s: Screen) -> Vec<Item> {
+    if s.finding is .Some(open) { return if open.declined { [] } else { [Item { title: path.clone(), choice: .File(path.clone()) } for path in open.paths] } }
     let text = s.editor.text()
     let query = text.clone()
     let options: Vec<Item> = []
@@ -146,7 +147,6 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
                 .Rename => .Rename { title: argument.clone() }
                 .Archive => .Archive { archived: true }
                 .Delete => .Delete
-                .Now => .Send { prompt: argument.clone(), hurry: true }
                 .Unsend => .Unsend
                 _ => {
                     if s.model.questions.is_empty() { s.toast = .Some(.Bad("No pending question")); return .Draw }
@@ -173,6 +173,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     if s.popup is .Some || !items.is_empty() {
         if s.cursor >= items.len() { return .Draw }
         let item = items[s.cursor]
+        if item.choice is .File(path) { s.attach(.File { path: path.clone() }); return .Draw }
         if s.popup is .None { s.editor.clear() }
         s.dismiss()
         if item.choice is .Call(c) {
@@ -184,7 +185,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         }
         return match item.choice {
             .Run(cmd) => s.run_command(cmd, "")
-            .Call(_) => .None
+            .Call(_) | .File(_) => .None
             .Open(thread) => s.pick(thread)
             .Harness(name) => s.choose_harness(name)
             .NewWorktree => .Ask(.Branches { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone() })
@@ -212,7 +213,11 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
             if bind.name == prompt[1..space] {
                 let cmd = bind.command
                 let arg = std.text.trim(prompt[space..])
-                if arg.is_empty() || cmd != .Rename && cmd != .Now { s.editor.clear() }
+                if cmd == .Now && !arg.is_empty() {
+                    s.editor.drop_first(space + 1)
+                    return s.submit(true)
+                }
+                if arg.is_empty() || cmd != .Rename { s.editor.clear() }
                 return s.run_command(cmd, arg)
             }
         }
@@ -221,7 +226,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         s.toast = .Some(.Bad("Unknown command"))
         return .Draw
     }
-    if prompt.starts_with("//") { s.editor.set_text(prompt[1..].clone()) }
+    if prompt.starts_with("//") { s.editor.drop_first(1) }
     if s.model.active is .Some(thread) {
         if !s.model.questions.is_empty() {
             let q = s.model.questions[0]
@@ -237,17 +242,50 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
 }
 
 /// Sends what is in the box to the open thread, as it is.
-priv fn Screen.send(s: Screen, hurry: bool) -> Effect {
+fn Screen.send(s: Screen, hurry: bool) -> Effect {
     let .Some(thread) = s.model.active else { return .None }
-    .Ask(.To { thread, ask: .Send { prompt: s.editor.text(), hurry } })
+    let said = s.editor.written()
+    .Ask(.To { thread, ask: .Send { prompt: said.text, hurry, anchors: said.anchors } })
 }
 
 fn Screen.busy(s: Screen) -> bool {
     if s.model.current() is .Some(i) { s.model.threads[i].status == .Some(.Running) } else { false }
 }
 
+/// Attaches `target` where the caret is, or in place of what named it.
+fn Screen.attach(mut s: Screen, target: viz.protocol.Target) {
+    let (from, to) = ends(s.editor.picked)
+    if s.finding.take() is .Some(open) && target is .File { .. } { from = open.at }
+    s.editor.attach(from, to, target)
+    s.cursor = 0
+    s.recalled = .None
+}
+
+/// Asks which files fit what is being named, if that changed. A recalled prompt names nothing until it is edited.
+priv fn Screen.look_up(mut s: Screen) -> Effect {
+    let named: Option<(u64, str)> = if s.popup is .None && s.asking is .None && s.recalled is .None { s.editor.mention() } else { .None }
+    let .Some((at, query)) = named else { s.finding = .None; return .Draw }
+    let before = s.finding.take() ?? Finding { at, query: "" }
+    let same = before.at == at
+    let asked = same && before.query == query && !before.paths.is_empty()
+    let declined = same && before.declined
+    s.finding = .Some(Finding { at, query: query.clone(), paths: before.paths, declined })
+    if asked || declined { return .Draw }
+    .Ask(if s.model.active is .Some(thread) { .To { thread, ask: .Files { query } } } else { .Files { dir: s.dir.clone(), query } })
+}
+
 /// Takes one event from the terminal. `now_ns` only ever tells a double click from two.
 fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> Effect {
+    if ev is .Mode { mode, value } {
+        if mode == CLIPBOARD_MODE { s.clipboard.works = value != 0 && value != 4 }
+        return .None
+    }
+    let next = s.press(ev, rx, now_ns)
+    if next is .Draw { s.look_up() } else { next }
+}
+
+/// What an event does, but for finding the file it may name.
+priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -> Effect {
     if ev is .Mouse { kind, button, col, row, mods, .. } {
         return s.mouse(kind, button, Cell { col: col.to_u64(), row: row.to_u64() }, mods, now_ns)
     }
@@ -307,6 +345,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     if code == terminal.KEY_ESCAPE {
         if !marked.is_empty() {}
         else if s.popup is .Some { s.dismiss() }
+        else if s.finding is .Some(open) && !open.declined && !open.paths.is_empty() { s.finding = .Some(Finding { declined: true, ..open.clone() }) }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
         else if s.scroll > 0 { s.scroll = 0 }
         else if s.busy() {

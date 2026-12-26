@@ -15,7 +15,7 @@ pub struct Script {
     priv taken: Map<str, str>
 }
 
-pub fn Script.new(takes_instructions: bool = true) -> Script { Script { actor: acp.Actor.new(takes_instructions), taken: Map.new() } }
+pub fn Script.new(skills: acp.Skills = .{}) -> Script { Script { actor: acp.Actor.new(skills), taken: Map.new() } }
 
 /// Everything to send, one message to a line.
 pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { s.actor.take_output() }
@@ -63,8 +63,9 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
                 s.actor.out.push_byte('\n')
                 return .Nothing
             }
-            let instructed = if s.actor.takes_instructions { r#","systemPrompt":{}"# } else { "" }
-            s.actor.reply(request.id, "{\"protocolVersion\":2,\"info\":{\"name\":\"scripted\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{},\"delete\":{},\"options\":{},\"title\":{}$instructed},\"auth\":{\"status\":{}}}}")
+            let instructed = if s.actor.skills.instructions { r#","systemPrompt":{}"# } else { "" }
+            let seen = if s.actor.skills.images { r#""image":{}"# } else { "" }
+            s.actor.reply(request.id, "{\"protocolVersion\":2,\"info\":{\"name\":\"scripted\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{$seen},\"delete\":{},\"options\":{},\"title\":{}$instructed},\"auth\":{\"status\":{}}}}")
         }
         "session/new" => {
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }

@@ -38,7 +38,7 @@ pub fn main() -> u8 {
             viz.client.Error.Confused { why } => report("the daemon's answer made no sense: $why")
             viz.client.Error.Unreachable { why } => report("couldn't get to $why")
             viz.client.Error.Foreign => report("the daemon speaks another protocol; update viz here or there, and restart it")
-            viz.command.Refused { why } => report(why)
+            viz.client.Error.Refused { why } | viz.command.Refused { why } => report(why)
             viz.config.Error { message } => report("config: $message")
             viz.daemon.AlreadyServing {} => report("another viz is serving this directory")
             e => report("database: $e")
@@ -49,7 +49,7 @@ pub fn main() -> u8 {
 /// Opens the terminal workspace, for threads in `dir`. The owner's theme is in `data`.
 priv fn tui(dir: str, data: str) -> u8
     needs {
-        viz.client.Daemon, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        viz.client.Daemon, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks,
         terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
     }
     fails { viz.client.Error }

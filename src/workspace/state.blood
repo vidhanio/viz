@@ -85,7 +85,7 @@ pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: s
         viz.store.enqueue(thread, prompt, source, now)?
         return
     }
-    w.dispatch(thread, viz.store.Prompt.new(prompt, source), now)?
+    w.dispatch(thread, viz.store.Prompt.new(viz.protocol.Written.plain(prompt), source), now)?
 }
 
 /// Gives every due timer's prompt to its thread. Returns when the next one is due.
@@ -281,7 +281,7 @@ fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply ne
         }
         turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries })
     }
-    let (questions, followup): (Vec<viz.protocol.Question>, Option<str>) = match w.find(id) {
+    let (questions, followup): (Vec<viz.protocol.Question>, Option<viz.protocol.Written>) = match w.find(id) {
         .Some(i) => (w.live[i].open_questions(), w.live[i].lane.followup.clone())
         .None => ([], .None)
     }
@@ -294,7 +294,6 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let harness = w.harnesses.get(thread.harness) catch { std.NotFound {} => return refused("no harness is called ${thread.harness}") }
     if w.deed_in(thread.cwd) is .Some(why) { return refused(why) }
-    let prompt = incoming.text
     let source = incoming.source
     let turn = try { incoming.start(id, now)? } catch {
         viz.store.Busy {} => return refused("the thread is busy")
@@ -308,9 +307,10 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
         thread: id, harness: thread.harness.clone(), bot: thread.bot.clone(), source: source.clone(), turn, lane: Lane {}, transcript: viz.transcript.Transcript {},
         unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [], next_question: viz.types.QuestionId.new(1),
     })
-    let told = if source is .Some(s) { s.introduce(prompt) } else { prompt.clone() }
+    // Only what is typed in viz can have something attached, and that needs no introduction.
+    let prompt = if source is .Some(s) { viz.protocol.Written.plain(s.introduce(incoming.said.text)) } else { incoming.said.clone() }
     w.starts.push(Start {
-        thread: id, turn, spec: viz.run.Spec { place: w.place_in(thread, thread.harness, harness, seat), prompt: "$missed$told", afresh: "$whole$told", picks: seat.picks.clone(), first: seat.seen is .None },
+        thread: id, turn, spec: viz.run.Spec { place: w.place_in(thread, thread.harness, harness, seat), prompt, missed, whole, picks: seat.picks.clone(), first: seat.seen is .None },
     })
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })

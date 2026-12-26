@@ -21,7 +21,7 @@ enum Msg {
 
 /// Opens the terminal workspace with `palette`. The screen never touches the filesystem.
 pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> u8
-    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.tasks.Tasks, viz.client.Daemon }
+    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random, std.tasks.Tasks, viz.client.Daemon }
     fails { viz.client.Error }
 {
     let s = begin(dir)?
@@ -29,6 +29,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
     let cfg = tui.RunConfig { title: "viz" }
     let caps = terminal.caps_from_env()
     s.osc8 = caps.osc8
+    if (try std.sys.Random.bytes(16)) is .Ok(bytes) { s.clipboard.password = std.enc.hex_str(bytes) }
     let messages = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
@@ -71,7 +72,7 @@ priv const SETTLE_RETRY_NS: u64 = 16_000_000
 priv const MINUTE_NS: u64 = 60_000_000_000
 
 /// Runs one terminal session until quit or `$EDITOR` handoff, using `render_with_canvas` so OSC 8 links
-/// (and later Kitty graphics / clipboard replies) stay first-class on the real host.
+/// stay first-class on the real host. What else is told to the terminal goes out between frames, from `Screen.outbox`.
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
@@ -86,6 +87,12 @@ priv fn run_screen(
     }
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
+    let partial = std.bytes.Bytes.new()
+    // A screen that opens again has forgotten all pictures.
+    s.pictures = Pictures {}
+    s.outbox = ask_graphics()
+    // Not past a multiplexer, which would keep the answers to itself.
+    if !h.write(std.bytes.of_str("\u{1b}[?${CLIPBOARD_MODE}$$p")) { return terminal.Host.close(move h) }
     let quit = false
     let status = 0i32
     while !quit && h.is_tty() {
@@ -95,6 +102,8 @@ priv fn run_screen(
         for request in std.mem.take(mut s.errands) { let _ = errands.send(request.clone()) }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
         if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; rt.mark_dirty() }
+        s.send_pictures()
+        if !s.outbox.is_empty() && !tell(mut h, std.mem.take(mut s.outbox), rt.caps.mux) { status = 1; break }
         let retry_dl = 0u64
         if rt.is_dirty() {
             let now = h.now()
@@ -103,12 +112,25 @@ priv fn run_screen(
             if !rt.flush(mut h) { status = 1; break }
             if rt.is_dirty() { retry_dl = h.now() + SETTLE_RETRY_NS }
         }
+        // One between two frames, so that keys never wait for all of them.
+        let more_pictures = s.load_picture()
+        if more_pictures { rt.mark_dirty() }
         // What was `now` is `1m` ago a minute later.
         let deadline = rt.keys.wait_deadline(if retry_dl > 0 { retry_dl } else { h.now() + MINUTE_NS })
         rt.compact_rx()
-        let ready = rt.poll_host(mut h, wake, if more_rx { 1u64 } else { deadline }, mut scratch)
+        let ready = rt.poll_host(mut h, wake, if more_rx || more_pictures { 1u64 } else { deadline }, mut scratch)
         if ready < 0 { status = 1; break }
         if ready == 0 { rt.mark_dirty() }
+        // Within a paste, or another string, these are only text.
+        if rt.keys.cursor.mode is .Key {
+            for answer in take_answers(mut rt.rx, mut partial) {
+                let effect = match answer {
+                    .Clipboard(body) => s.pasted(body)
+                    .Graphics(body) => s.hear_graphics(body, rt.caps.color is .Truecolor && rt.caps.kind is .Kitty | .Ghostty | .Libghostty)
+                }
+                if dispatch(mut s, effect) is .Redraw { rt.mark_dirty() }
+            }
+        }
         let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
         let ev_now = h.now()
         let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || ev_now >= rt.keys.deadline)
@@ -134,8 +156,17 @@ priv fn run_screen(
             }
         }
     }
+    s.drop_pictures({ _digest => true })
+    if !s.outbox.is_empty() { let _ = tell(mut h, std.mem.take(mut s.outbox), rt.caps.mux) }
     let hc = terminal.Host.close(move h)
     if hc != 0 { hc } else { status }
+}
+
+/// Tells the terminal something that isn't a frame, past a multiplexer if there is one.
+priv fn tell(mut h: terminal.Host, commands: Vec<str>, mux: terminal.Mux) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let out = std.bytes.Bytes.new()
+    for command in commands { terminal.write_passthrough(mut out, std.bytes.of_str(command), mux) }
+    h.write(out.view_of())
 }
 
 /// Lays out, paints, stamps OSC 8 hyperlinks onto the grid, and encodes the frame delta.
@@ -205,7 +236,7 @@ priv fn is_ctrl_c(ev: terminal.Event) -> bool {
 
 /// Hands the prompt to the owner's editor and takes back what they made of it.
 fn write_outside(mut s: Screen) needs { Tty } {
-    if Tty.edit(s.editor.text()) is .Some(text) { s.editor.set_text(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
+    if Tty.edit(s.editor.text()) is .Some(text) { s.editor.rewrite(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
 }
 
 /// A screen that knows which harnesses there are.
@@ -232,7 +263,7 @@ priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
                 true
             }?
         } catch {
-            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused { .. } | viz.client.Error.Unreachable { .. } | viz.client.Error.Foreign => {
+            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused { .. } | viz.client.Error.Unreachable { .. } | viz.client.Error.Refused { .. } | viz.client.Error.Foreign => {
                 let _ = messages.send(.Offline)
                 let _ = waker.wake()
             }
@@ -264,7 +295,7 @@ fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Resu
         .Err(.Lost) => s.lost(request)
         .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
         .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
-        .Err(.Confused { why }) | .Err(.Unreachable { why }) => s.accept(request, .Refused { why: why.clone() })
+        .Err(.Confused { why }) | .Err(.Unreachable { why }) | .Err(.Refused { why }) => s.accept(request, .Refused { why: why.clone() })
     }
 }
 
@@ -290,6 +321,20 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                 return .Redraw
             }
             .Paste => {
+                let .Some(request) = s.clipboard.ask() else { next = .PasteHere; continue }
+                s.outbox.push(request)
+                return .Redraw
+            }
+            .Attach(blob) => {
+                match try viz.client.Daemon.put_blob(blob) {
+                    .Ok(meta) => s.attach(.Blob { digest: meta.digest, mime: meta.mime, name: meta.name })
+                    .Err(.Refused { why }) => s.toast = .Some(.Bad(why))
+                    .Err(_) => s.toast = .Some(.Bad("Couldn't upload that. Is the daemon running?"))
+                }
+                return .Redraw
+            }
+            .PasteHere => {
+                if s.popup is .None && s.asking is .None && Tty.paste_image() is .Some(blob) { next = .Attach(blob); continue }
                 if Tty.paste() is .Some(text) { s.paste(text) } else { s.toast = .Some(.Bad("Couldn't read the clipboard. Try your terminal's own paste key")) }
                 return .Redraw
             }

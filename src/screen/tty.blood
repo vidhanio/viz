@@ -8,6 +8,8 @@ pub service Tty {
     fn copy(text: str) -> bool
     /// What is on the clipboard. Terminals don't let programs read it, so this asks the desktop viz runs on.
     fn paste() -> Option<str>
+    /// The picture on it, if there is one.
+    fn paste_image() -> Option<viz.blobs.Blob>
 }
 
 /// Works through `/dev/tty`, as the standard streams of what `Process` runs are captured.
@@ -23,8 +25,13 @@ pub layer Tty.Device: Tty needs { std.sys.Env, std.sys.Process } {
         done is .Some
     }
     fn paste() -> Option<str> {
-        let text: Option<str> = try pasted()
+        let text: Option<str> = try printed(PASTE)
         text
+    }
+    fn paste_image() -> Option<viz.blobs.Blob> {
+        let encoded: Option<str> = try printed(PASTE_IMAGE)
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(encoded?, .Standard)
+        picture_of(bytes?)
     }
 }
 
@@ -36,8 +43,16 @@ ${VISUAL:-${EDITOR:-vi}} "$f" </dev/tty >/dev/tty 2>/dev/tty && cat "$f"
 
 priv const PASTE: str = "wl-paste -n 2>/dev/null || xclip -o -selection clipboard 2>/dev/null || pbpaste"
 
-priv fn pasted() -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let reader = std.sys.argv_command(["sh", "-c", PASTE.clone()])
+/// Pictures are bytes, and what a program prints has to be text.
+priv const PASTE_IMAGE: str = r#"
+for t in png jpeg webp; do
+  f=$({ wl-paste -t image/$t || xclip -o -selection clipboard -t image/$t; } 2>/dev/null | base64 | tr -d '\n')
+  if [ -n "$f" ]; then printf %s "$f"; exit; fi
+done
+"#
+
+priv fn printed(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let reader = std.sys.argv_command(["sh", "-c", script.clone()])
     reader.stdout = .Capture
     std.sys.Process.run(reader)?.stdout.clone()
 }
@@ -50,13 +65,20 @@ priv fn edited(text: str) -> str needs { std.sys.Process } fails { std.sys.IoErr
     if text.ends_with("\n") { after } else { after.strip_suffix("\n") ?? after }
 }
 
-/// A clipboard in memory, for tests. The editor adds `pen` to what it is given, and fails with nothing to add.
-pub layer Tty.Memory(pen: str): Tty {
-    let board: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+/// What a clipboard holds.
+priv struct Board { text: str = "", picture: Vec<u8> = [] }
+
+/// A clipboard in memory, for tests, with a `picture` on it until something is copied. The editor adds `pen` to what it is
+/// given, and fails with nothing to add.
+pub layer Tty.Memory(pen: str, picture: Vec<u8>): Tty {
+    let board: std.sync.Mutex<Board> = holding(picture)
     defer wipe(move board)
     fn edit(text: str) -> Option<str> { if pen.is_empty() { .None } else { .Some("$text$pen") } }
-    fn copy(text: str) -> bool { board.with { mut b => b = text.clone() }; true }
-    fn paste() -> Option<str> { board.with { mut b => .Some(b.clone()) } }
+    fn copy(text: str) -> bool { board.with { mut b => b = Board { text: text.clone() } }; true }
+    fn paste() -> Option<str> { board.with { mut b => .Some(b.text.clone()) } }
+    fn paste_image() -> Option<viz.blobs.Blob> { board.with { mut b => picture_of(b.picture) } }
 }
 
-priv fn wipe(move board: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move board) }
+priv fn holding(picture: Vec<u8>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { picture: picture.clone() }) }
+
+priv fn wipe(move board: std.sync.Mutex<Board>) { let _ = std.sync.Mutex.into_inner(move board) }

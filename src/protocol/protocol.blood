@@ -26,6 +26,8 @@ pub enum Request {
     /// The repositories threads worked in, here or `on` another machine.
     Repos { on: Option<viz.types.MachineName> = .None }
     Forget { timer: viz.types.TimerId, on: Option<viz.types.MachineName> = .None }
+    /// Files under `dir` whose paths fit `query`, best first. For a thread there is `Ask.Files`.
+    Files { dir: str, query: str }
     /// Finds old turns by their words, on every machine.
     Search { query: str }
     /// What one machine's viz asks of another's for `Create`. The answer is the same.
@@ -44,7 +46,8 @@ pub enum Ask {
     /// Has it carry on `to` another machine, in `dir` over there or in that machine's checkout of the same repository.
     Move { to: viz.types.MachineName, dir: Option<str> = .None }
     /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
-    Send { prompt: str, hurry: bool = false }
+    /// What `anchors` attach has to be there already: a client uploads it first.
+    Send { prompt: str, hurry: bool = false, anchors: Vec<Anchor> = [] }
     /// Cuts the running turn off for what is waiting.
     Hurry
     /// Takes back what is waiting.
@@ -78,6 +81,8 @@ pub enum Ask {
     DraftMessage { seen: viz.git.Seen, paths: Vec<str> }
     /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
     Set { harness: Option<viz.types.HarnessName> = .None, picks: Vec<viz.settings.Pick> = [] }
+    /// Files under where it works whose paths fit `query`, best first.
+    Files { query: str }
     /// What there is to choose, on its own harness or if it moved to `harness`.
     Settings { harness: Option<viz.types.HarnessName> = .None }
     /// Answers a question. No `answer` declines it.
@@ -152,12 +157,12 @@ pub enum Reply {
     Created { thread: viz.types.ThreadId }
     Branches { names: Vec<viz.types.BranchName> }
     /// `followup` is what waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
-    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str>, commands: Vec<acp.AvailableCommand> = [] }
+    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<Written>, commands: Vec<acp.AvailableCommand> = [] }
     /// This was waiting, and won't run now.
-    Unsent { prompt: str }
+    Unsent { prompt: Written }
     /// `prompt` is what the first of the undone turns was asked.
-    Undone { prompt: str, restored: viz.git.Restored }
-    Redone { prompt: str, restored: viz.git.Restored }
+    Undone { prompt: Written, restored: viz.git.Restored }
+    Redone { prompt: Written, restored: viz.git.Restored }
     /// The answer to `Look`.
     Diff { change: viz.change.Change }
     Checkout { checkout: viz.git.Checkout }
@@ -172,6 +177,8 @@ pub enum Reply {
     Repos { repos: Vec<Repo> }
     /// Soonest first. `silent` machines couldn't be asked.
     Timers { timers: Vec<Scheduled>, silent: Vec<viz.types.MachineName> }
+    /// As seen from the directory that was asked about.
+    Files { paths: Vec<str> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
     /// The answer to `SearchHere`, with the threads that `hits` are in.
@@ -189,16 +196,6 @@ pub struct Harness { pub id: viz.types.HarnessName, pub name: str }
 pub fn dialect() -> str {
     let all = "${viz.wire.Shape.shape<Request>()} ${viz.wire.Shape.shape<Reply>()} ${viz.wire.Shape.shape<Update>()}"
     "${std.hash.fnv1a(all)}"
-}
-
-/// What is waiting, with `more` said after it: one prompt, a paragraph each.
-pub fn joined(waiting: Option<str>, more: str) -> str ensures { r => includes(r, more) } {
-    if waiting is .Some(first) { "$first\n\n$more" } else { more.clone() }
-}
-
-/// Whether `said` is the last of what `prompt` was joined from.
-pub fn includes(prompt: str, said: str) -> bool {
-    prompt == said || prompt.ends_with(said) && prompt[..prompt.len() - said.len()].ends_with("\n\n")
 }
 
 @derive(Eq, Show, std.Json)
@@ -248,7 +245,7 @@ pub enum Event {
     Grew { turn: viz.types.TurnId, place: u64, from: u64, more: str }
     Questions { questions: Vec<Question> }
     /// What waits for the running turn is now this.
-    Followup { prompt: Option<str> }
+    Followup { prompt: Option<Written> }
     /// The thread's harness can now be called to do these, and nothing else.
     Commands { commands: Vec<acp.AvailableCommand> }
 }

@@ -1,0 +1,73 @@
+namespace viz.protocol
+
+/// A place in a prompt that stands for something attached. People see the words from `start` to `end`; an agent gets the
+/// `target` itself in their place.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Anchor { pub start: u64, pub end: u64, pub target: Target }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Target {
+    /// A file of the thread's checkout, as seen from the directory it works in.
+    File { path: str }
+    Blob { digest: viz.blobs.Digest, mime: str, name: Option<str> = .None }
+}
+
+/// What someone wrote: words, with things attached here and there.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Written { pub text: str, pub anchors: Vec<Anchor> = [] }
+
+pub fn Written.plain(text: str) -> Written { Written { text: text.clone() } }
+
+/// Whether every anchor stands for some of the text, one after another.
+pub fn Written.is_sound(w: Written) -> bool {
+    let from = 0u64
+    for a in w.anchors {
+        if a.start < from || a.end <= a.start || a.end > w.text.len() { return false }
+        if w.text.floor_char_boundary(a.start) != a.start || w.text.floor_char_boundary(a.end) != a.end { return false }
+        from = a.end
+    }
+    true
+}
+
+/// What it attaches from the daemon's keep, each once.
+pub fn Written.digests(w: Written) -> Vec<viz.blobs.Digest> {
+    let all: Vec<viz.blobs.Digest> = []
+    for a in w.anchors { if a.target is .Blob { digest, .. } && !all.contains(digest) { all.push(digest.clone()) } }
+    all
+}
+
+/// What people see where something is attached.
+pub fn Target.label(t: Target) -> str {
+    match t {
+        .File { path } => "@$path"
+        .Blob { name: .Some(name), .. } => "[${name.replace("\n", " ")}]"
+        .Blob { mime, .. } => if viz.blobs.is_picture(mime) { "[image]" } else { "[attachment]" }
+    }
+}
+
+/// Attaches `target` after all that is written.
+pub fn Written.attach(mut w: Written, target: Target) {
+    if !w.text.is_empty() { w.text.push(" ") }
+    let start = w.text.len()
+    w.text.push(target.label())
+    w.anchors.push(Anchor { start, end: w.text.len(), target: target.clone() })
+}
+
+/// The same thing attached somewhere further on.
+pub fn Anchor.after(a: Anchor, bytes: u64) -> Anchor { Anchor { start: a.start + bytes, end: a.end + bytes, target: a.target.clone() } }
+
+/// What is waiting, with `more` said after it: one prompt, a paragraph each.
+pub fn joined(waiting: Option<Written>, more: Written) -> Written ensures { r => includes(r.text, more.text) } {
+    let .Some(first) = waiting else { return more.clone() }
+    let text = "${first.text}\n\n"
+    let anchors = first.anchors.clone()
+    for a in more.anchors { anchors.push(a.after(text.len())) }
+    text.push(more.text)
+    Written { text, anchors }
+}
+
+/// Whether `said` is the last of what `prompt` was joined from.
+pub fn includes(prompt: str, said: str) -> bool {
+    prompt == said || prompt.ends_with(said) && prompt[..prompt.len() - said.len()].ends_with("\n\n")
+}

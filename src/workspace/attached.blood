@@ -1,0 +1,27 @@
+/// What prompts attach: files of a checkout, and blobs that a client uploaded.
+namespace viz.workspace
+
+/// How many files are offered at once. Whoever wants another one types more of its path.
+priv const OFFERED: u64 = 50
+
+/// Paths under `dir` that fit `query`, best first.
+fn files_in(dir: str, query: str) -> viz.protocol.Reply needs { viz.git.Git } {
+    let paths = viz.git.Git.list_files(dir) catch { e => return refused(e.message()) }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    .Files { paths: [paths[hit.index].clone() for hit in matcher.rank_lines(query, paths, OFFERED, .Fuzzy)] }
+}
+
+/// What someone wrote with what they attach to it, or why that can't be.
+priv fn settle_anchors(text: str, anchors: Vec<viz.protocol.Anchor>) -> std.Result<viz.protocol.Written, str> needs { sql.Db } fails { sql.Error } {
+    let said = viz.protocol.Written { text: text.clone(), anchors: anchors.clone() }
+    if !said.is_sound() { return .Err("an attachment isn't where the prompt says") }
+    let total: i64 = 0
+    for digest in said.digests() {
+        let .Some(meta) = viz.store.blob(digest)? else { return .Err("nothing was uploaded as $digest") }
+        total += meta.size
+        // Its sender may have it wrong, and agents are told.
+        for a in mut said.anchors { if a.target is .Blob { digest: one, name, .. } && one == digest { a.target = .Blob { digest: digest.clone(), mime: meta.mime.clone(), name: name.clone() } } }
+    }
+    if total > viz.blobs.MAX_PROMPT_BYTES.to_i64() { return .Err("a prompt can have ${viz.blobs.MAX_PROMPT_BYTES >> 20} MiB attached to it, and this is more") }
+    .Ok(said)
+}

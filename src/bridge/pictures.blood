@@ -1,0 +1,11 @@
+/// Pictures for a harness that takes none in a prompt.
+namespace viz.bridge
+
+/// `blocks` with a link to the file of each picture in its place: an agent may have a tool to look at it, or can at least say
+/// that it can't.
+fn linked(blocks: Vec<acp.ContentBlock>) -> Vec<acp.ContentBlock> {
+    [match block {
+        .Image { mime_type, uri: .Some(uri), .. } => .ResourceLink { name: "image", uri: uri.clone(), mime_type: .Some(mime_type.clone()) }
+        _ => block.clone()
+    } for block in blocks]
+}

@@ -4,6 +4,8 @@ namespace viz.daemon
 @derive(viz.fault.Faulty)
 service Links {
     fn ask(machine: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence }
+    /// Gives it something that a prompt for it attaches.
+    fn put_blob(machine: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence }
     /// Passes on what happens there until `on` returns false or the machine is lost.
     fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence }
 }
@@ -16,6 +18,10 @@ layer Links.Ssh(machines: Vec<viz.types.MachineName>, room: str): Links
         if !machines.contains(machine) { fail unknown(machine) }
         ask_there(machine, room, request) catch { e => fail silence(machine, e) }
     }
+    fn put_blob(machine: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } {
+        if !machines.contains(machine) { fail unknown(machine) }
+        put_there(machine, room, blob) catch { e => fail silence(machine, e) }
+    }
     fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
         listen_there(machine, room, on) catch { e => fail silence(machine, e) }
     }
@@ -24,6 +30,7 @@ layer Links.Ssh(machines: Vec<viz.types.MachineName>, room: str): Links
 /// For a machine on its own.
 layer Links.None: Links {
     fn ask(machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail unknown(machine) }
+    fn put_blob(machine: viz.types.MachineName, _blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } { fail unknown(machine) }
     fn listen(machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail unknown(machine) }
 }
 
@@ -33,6 +40,12 @@ priv fn ask_there(machine: viz.types.MachineName, room: str, request: viz.protoc
     needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
 {
     provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.ask(request)? }
+}
+
+priv fn put_there(machine: viz.types.MachineName, room: str, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta
+    needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
+{
+    provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.put_blob(blob)? }
 }
 
 priv fn listen_there(machine: viz.types.MachineName, room: str, on: |viz.client.News| -> bool)
@@ -46,7 +59,7 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
     match error {
         .Down => .Unheard { why: "viz isn't running on $machine" }
         .Foreign => .Unheard { why: "viz on $machine is another version. Update it, or this one" }
-        .Unreachable { why } => .Unheard { why: why.clone() }
+        .Unreachable { why } | .Refused { why } => .Unheard { why: why.clone() }
         // Whatever it said, it was asked.
         .Lost | .Confused { .. } => .Lost
     }
@@ -54,7 +67,7 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
 
 /// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
 fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
-    needs { Desk, Links, Pool, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Desk, Links, Pool, viz.blobs.Blobs, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     let step = Desk.begin(request)?
     loop {
@@ -62,7 +75,7 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
             .Answered(reply) => return reply
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => {
-                let outcome = try Links.ask(errand.machine, errand.request)
+                let outcome = try run_errand(errand)
                 if outcome is .Err(_) { let _ = owing.send(()) }
                 Desk.hear_back(errand, outcome)?
             }
@@ -95,6 +108,24 @@ fn run_propose(order: viz.workspace.PrOrder) -> std.Result<viz.forge.PullRequest
 /// Asks a remote what is new. Without an answer, what was known of it still holds.
 fn fetch(watch: viz.git.Watch) needs { std.Log, viz.git.Git } {
     viz.git.Git.fetch(watch) catch { e => viz.journal.write(.Info, .Git, "couldn't fetch", [log.OwnedField.str("why", e.message())]) }
+}
+
+/// Asks another machine, once it has everything that a prompt for it attaches.
+fn run_errand(errand: viz.workspace.Errand) -> viz.protocol.Reply needs { Links, viz.blobs.Blobs } fails { viz.away.Silence } {
+    if errand.request is .To { ask: .Send { anchors, .. }, .. } {
+        for a in anchors {
+            let .Blob { digest, mime, name } = a.target else { continue }
+            // One that isn't here may be there. That machine will tell.
+            let held = viz.blobs.Blobs.get(digest) catch { std.sys.IoError { kind, path } => fail viz.away.Silence.Unheard { why: "$path: ${kind.message()}" } }
+            let .Some(bytes) = held else { continue }
+            // Nothing was asked yet, so a lost answer costs nothing.
+            let _ = Links.put_blob(errand.machine, viz.blobs.Blob { bytes, mime: mime.clone(), name: name.clone() }) catch {
+                viz.away.Silence.Lost => fail viz.away.Silence.Unheard { why: "${errand.machine} didn't take ${a.target.label()}" }
+                _ => ?
+            }
+        }
+    }
+    Links.ask(errand.machine, errand.request)?
 }
 
 /// How long to leave a silent machine alone: a second, then twice as long each time, up to a minute.

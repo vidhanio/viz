@@ -162,6 +162,21 @@ CREATE TABLE moves (
 ) STRICT;
 "#
 
+/// What is attached to prompts. The bytes are files, under their digest.
+priv const BLOBS: str = r#"
+CREATE TABLE blobs (
+    digest     TEXT PRIMARY KEY,
+    mime       TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    name       TEXT,
+    width      INTEGER,
+    height     INTEGER,
+    created_at INTEGER NOT NULL
+) STRICT;
+ALTER TABLE turns ADD COLUMN anchors TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE inbox ADD COLUMN anchors TEXT NOT NULL DEFAULT '[]';
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -199,5 +214,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 13, name: "worktrees", up: WORKTREES.clone() },
         sql.Migration { version: 14, name: "pr", up: PR.clone() },
         sql.Migration { version: 15, name: "moves", up: MOVES.clone() },
+        sql.Migration { version: 16, name: "blobs", up: BLOBS.clone() },
     ]
 }

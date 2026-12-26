@@ -87,6 +87,8 @@ enum Choice {
     Set(viz.settings.Pick)
     DeleteOnly(viz.types.ThreadId)
     DeleteAndClear(viz.types.ThreadId)
+    /// Attaches a file to the prompt, where it is being named.
+    File(str)
 }
 
 struct Bind {

@@ -1,0 +1,171 @@
+/// Pictures in the conversation. A terminal with Kitty's graphics gets the picture itself, and any other one half blocks: two
+/// pixels to a cell, one above the other.
+namespace viz.screen
+
+/// The most cells one takes.
+priv const PICTURE_COLS: u64 = 48
+priv const PICTURE_ROWS: u64 = 12
+
+/// How many pixels a cell stands for. They vary, but a cell is about twice as high as it is wide everywhere.
+priv const CELL_WIDTH: u64 = 8
+priv const CELL_HEIGHT: u64 = 16
+
+/// How much finer than half blocks a picture is sent to a terminal that can show it.
+priv const DETAIL: u64 = 2
+
+/// The most base64 that fits one of Kitty's commands.
+priv const CHUNK: u64 = 4096
+
+/// Kitty reads the row and the column that a cell shows from these marks above it, in this order.
+priv const MARKS: [u32; 48] = [
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597, 0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+]
+
+/// Asks whether the terminal has Kitty's graphics, and whether it can put them in the place of text. Only newer ones know
+/// the second question.
+fn ask_graphics() -> Vec<str> { ["\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\", "\u{1b}_Ga=q,i=32,e=T,U=1\u{1b}\\"] }
+
+struct Pictures {
+    /// The terminal shows pictures itself.
+    kitty: bool = false
+    loaded: Vec<Picture> = []
+    /// Those that can't be had or shown.
+    broken: Vec<viz.blobs.Digest> = []
+}
+
+struct Picture {
+    digest: viz.blobs.Digest
+    cols: u64
+    /// Two pixels for each cell.
+    small: image.Image
+    /// For a terminal that shows it itself, until it has it.
+    unsent: Option<Vec<u8>>
+}
+
+fn Pictures.find(p: Pictures, digest: viz.blobs.Digest) -> Option<Picture> { p.loaded.find({ one => one.digest == digest }) }
+
+/// `bytes` as something to attach, if they are a picture that models take.
+fn picture_of(bytes: Vec<u8>) -> Option<viz.blobs.Blob> {
+    let header = image.probe(bytes, image.Caps.default())?
+    let mime = header.format.mime()
+    if viz.blobs.is_picture(mime) { .Some(viz.blobs.Blob { bytes: bytes.clone(), mime: mime.clone() }) } else { .None }
+}
+
+/// Fetches the next picture that the open thread shows, latest first, and forgets those of other threads. False if there was
+/// nothing to do.
+fn Screen.load_picture(mut s: Screen) -> bool needs { viz.client.Daemon } {
+    let wanted: Vec<viz.blobs.Digest> = []
+    let n = s.model.turns.len()
+    while n > 0 {
+        n -= 1
+        for a in s.model.turns[n].turn.anchors { if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) && !wanted.contains(digest) { wanted.push(digest.clone()) } }
+    }
+    s.drop_pictures({ digest => !wanted.contains(digest) })
+    let next = wanted.find({ digest => s.pictures.find(digest) is .None && !s.pictures.broken.contains(digest) })
+    let .Some(digest) = next else { return false }
+    let made: Option<Picture> = try {
+        let blob = viz.client.Daemon.get_blob(digest)? ?? fail std.NotFound {}
+        drawn(digest, blob.bytes, s.pictures.kitty)?
+    }
+    if made is .Some(picture) { s.pictures.loaded.push(picture) } else { s.pictures.broken.push(digest) }
+    true
+}
+
+/// Forgets pictures, and has the terminal forget them.
+fn Screen.drop_pictures(mut s: Screen, which: |viz.blobs.Digest| -> bool) {
+    let left: Vec<Picture> = []
+    for picture in std.mem.take(mut s.pictures.loaded) {
+        if !which(picture.digest) { left.push(picture.clone()) }
+        else if picture.unsent is .None && s.pictures.kitty { s.outbox.push("\u{1b}_Ga=d,d=I,i=${picture.id()},q=2\u{1b}\\") }
+    }
+    s.pictures.loaded = left
+}
+
+/// Hears what the terminal says of `ask_graphics`. `known` is one that has cells for pictures but may be too old to say so.
+fn Screen.hear_graphics(mut s: Screen, body: str, known: bool) -> Effect {
+    let able = body.starts_with("i=31;OK") && known || body.starts_with("i=32") && body.contains("U=1")
+    if !able || s.pictures.kitty { return .None }
+    s.pictures = Pictures { kitty: true }
+    .Draw
+}
+
+/// What to tell the terminal before it can show what is on the screen, once for each picture.
+fn Screen.send_pictures(mut s: Screen) {
+    for picture in mut s.pictures.loaded {
+        if picture.unsent.take() is .Some(png) { sent(mut s.outbox, picture.id(), picture.cols, picture.rows(), png) }
+    }
+}
+
+/// The commands that hand the terminal a picture, each as long as it may be.
+priv fn sent(mut out: Vec<str>, id: u32, cols: u64, rows: u64, png: Vec<u8>) {
+    let data = std.enc.base64_str(png, .Standard)
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + CHUNK, data.len())
+        let head = if at == 0 { "a=T,U=1,i=$id,c=$cols,r=$rows,f=100,q=2," } else { "" }
+        out.push("\u{1b}_G${head}m=${if end < data.len() { 1u8 } else { 0u8 }};${data[at..end]}\u{1b}\\")
+        at = end
+    }
+}
+
+/// Scales a picture to the cells it gets. One that is small stays so.
+priv fn drawn(digest: viz.blobs.Digest, bytes: Vec<u8>, kitty: bool) -> Picture fails { image.Error } {
+    let full = image.decode(bytes, image.Caps.default())?
+    let (w, h) = (full.w.to_u64(), full.h.to_u64())
+    // Whichever side is further over its share decides: `w / most_w` against `h / most_h`.
+    let (most_w, most_h) = (PICTURE_COLS * CELL_WIDTH, PICTURE_ROWS * CELL_HEIGHT)
+    let (part, whole) = if w <= most_w && h <= most_h { (1u64, 1u64) } else if w * most_h >= h * most_w { (most_w, w) } else { (most_h, h) }
+    let cols = in_cells(w * part, whole * CELL_WIDTH)
+    let rows = in_cells(h * part, whole * CELL_HEIGHT)
+    let small = image.resize(full, cols.to_u32(), (2 * rows).to_u32())?
+    let unsent: Option<Vec<u8>> = if kitty {
+        let (fine_w, fine_h) = (cols * CELL_WIDTH * DETAIL, rows * CELL_HEIGHT * DETAIL)
+        .Some(image.png_encode(if w <= fine_w && h <= fine_h { full } else { image.resize(full, fine_w.to_u32(), fine_h.to_u32())? })?)
+    } else { .None }
+    Picture { digest: digest.clone(), cols, small, unsent }
+}
+
+/// `a / b` to the nearest whole cell, and never none.
+priv fn in_cells(a: u64, b: u64) -> u64 { std.num.max(1u64, (a + b / 2) / b) }
+
+fn Picture.rows(p: Picture) -> u64 { p.small.h.to_u64() / 2 }
+
+/// What the terminal calls it. It has to fit a colour, and the same picture always gets the same.
+priv fn Picture.id(p: Picture) -> u32 {
+    let hex = "${p.digest}"
+    let id = 0u32
+    for i in 0..6 { id = id * 16 + std.enc.HEX_VALUES[hex.byte(i).to_u64()].to_u32() }
+    std.num.max(id, 1u32)
+}
+
+/// Draws one row of cells on `ground`.
+fn Picture.paint(p: Picture, mut v: tui.View<Msg>, row: u64, kitty: bool, ground: tui.Color) {
+    if kitty {
+        let cells = ""
+        for col in 0..p.cols {
+            cells.push("\u{10EEEE}")
+            for mark in [MARKS[row], MARKS[col]] { if std.text.Char.check(mark) is .Some(c) { cells.push_char(c) } }
+        }
+        v.span(cells, foreground: tui.Color.hex(p.id()), background: ground)
+        return
+    }
+    let (top, bottom) = (ground, ground)
+    let run = ""
+    for col in 0..p.cols {
+        let (above, below) = (p.pixel(col, 2 * row, ground), p.pixel(col, 2 * row + 1, ground))
+        if !run.is_empty() && (above != top || below != bottom) { v.span(run, foreground: top, background: bottom); run = "" }
+        top = above
+        bottom = below
+        run.push("▀")
+    }
+    v.span(run, foreground: top, background: bottom)
+}
+
+/// The colour of a pixel, as far as it covers `ground`.
+priv fn Picture.pixel(p: Picture, x: u64, y: u64, ground: tui.Color) -> tui.Color {
+    let at = 4 * (y * p.small.w.to_u64() + x)
+    let colour = tui.Color.rgb(p.small.pixels[at], p.small.pixels[at + 1], p.small.pixels[at + 2])
+    if p.small.pixels[at + 3] == 255 { colour } else { tui.Color.tint(ground, colour, p.small.pixels[at + 3]) }
+}

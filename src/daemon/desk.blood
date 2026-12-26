@@ -22,6 +22,9 @@ service Desk {
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
     fn lost(machine: viz.types.MachineName)
     fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error }
+    /// Notes a blob whose bytes are safe.
+    fn keep(meta: viz.blobs.BlobMeta) fails { sql.Error }
+    fn kept(digest: viz.blobs.Digest) -> Option<viz.blobs.BlobMeta> fails { sql.Error }
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
     /// Waits for a turn to run. `None` once the daemon is closing.
@@ -127,6 +130,8 @@ layer OpenDesk(
         }
     }
     fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error } { state.with_mutex { mut s => s.workspace.owed()? } }
+    fn keep(meta: viz.blobs.BlobMeta) fails { sql.Error } { state.with_mutex { mut _s => viz.store.save_blob(meta, now())? } }
+    fn kept(digest: viz.blobs.Digest) -> Option<viz.blobs.BlobMeta> fails { sql.Error } { state.with_mutex { mut _s => viz.store.blob(digest)? } }
     fn tend() -> bool fails { sql.Error } {
         Pool.reap()
         let due = state.with_mutex { mut s =>

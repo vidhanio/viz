@@ -25,7 +25,7 @@ struct Live {
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 
 /// Says something more to a working agent.
-fn Workspace.add(mut w: Workspace, i: u64, prompt: str, hurry: bool, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+fn Workspace.add(mut w: Workspace, i: u64, prompt: viz.protocol.Written, hurry: bool, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     let lane = w.live[i].lane.clone()
     lane.add(prompt)
     viz.store.save_followup(w.live[i].thread, lane.followup, now)?
@@ -62,7 +62,7 @@ pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<St
     .Some(Standing { turn: live.turn, told: live.lane.stopping, prompt_waits: live.lane.followup is .Some, tool_runs: !live.transcript.at_rest() })
 }
 
-fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<str> needs { sql.Db } fails { sql.Error } {
+fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<viz.protocol.Written> needs { sql.Db } fails { sql.Error } {
     if w.live[i].lane.followup is .None { return .None }
     viz.store.save_followup(w.live[i].thread, .None, now)?
     w.updates.push(.In { thread: w.live[i].thread, event: .Followup { prompt: .None } })

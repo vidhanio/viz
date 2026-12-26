@@ -14,6 +14,10 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Enter` again cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
 - **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, a Git panel beside the conversation (`Ctrl+X G`, `viz diff`, `viz checkout`) that shows the branch, uncommitted work, a commit, the thread or its last turn, with `Tab` line-quoting. It commits ticked files, drafts commit messages, pushes, pulls, starts threads in managed worktrees, lands branches (squashing by default or keeping commits after a `git merge-tree` dry-run), cleans up merged worktrees and branches (`viz land`, `viz clear`), and opens/displays GitHub pull requests with status checks (`viz pr`, `viz draft-pr`). And selective `undo` / `redo`.
 - **Threads on other machines:** every thread of every linked machine is in one list, the latest used first. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
+- **Attachments:** Files and pictures are blobs the daemon keeps by SHA-256 (`src/blobs`, 20 MiB each, 40 MiB a prompt), uploaded and
+  fetched over `/blobs` and never by path. A prompt is text with anchors into it (`viz.protocol.Written`), so an agent gets words,
+  images and links in the order they were written, and `@file` and pasted pictures are pills that go as a whole. Clients never read the
+  repository: `Files` asks the daemon. Pictures show in the conversation with Kitty's graphics, or as half blocks.
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
 ## Now
@@ -44,12 +48,11 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 - [x] **Reminders:** `viz timers` over every machine, and `viz forget --on NAME`.
 - **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
-### 2. Attachments, `@file`, Kitty Paste & Inline Images
-- **Server-owned content-addressed blobs:** `viz.blobs.Blobs` (`VIZ_DIR/blobs/sha256/<shard>/<hex>` + SQLite `blobs` table, 20 MiB/blob, 40 MiB/prompt). Out-of-band upload/fetch by SHA-256 digest (ready for cross-environment blob transfer & client caching by digest, never by signed URL).
-- **In-message pills & `@file`:** `Anchor { start, end, target }` embedded alongside `prompt: str` for `Blob` and `File` refs; atomic deletion & cursor snapping in `Editor`; server-side `Request.Files` via `viz.git.Git.files` + `fuzzy` ranking (zero client repo access); ordered `acp.ContentBlock` (`Text`, `Image`, `ResourceLink`) + `viz send --attach`.
-- **Kitty protocols (on our custom host loop):**
-  - **OSC 5522 clipboard paste:** Intercept OSC 5522 replies directly on `Host.read` before `step_host_bytes` (works over SSH), falling back to `wl-paste`/`xclip`/`pbpaste`.
-  - **Kitty graphics output:** Decode/size with Blood's `image` package, render via Kitty Unicode placeholders (`U+10EEEE` on `rt.grid` + `terminal.write_passthrough`), with halfblock fallback for non-Kitty terminals.
+### 2. Attachments, `@file`, Kitty paste and inline images (done)
+What was built is under **Attachments** above. Left, as use shows the need:
+- **Pictures of a thread on another machine:** what was attached there shows as words here, since blobs only travel with a prompt to the
+  machine that works on it.
+- **Sweeping blobs** that no turn attaches any more. They are kept for good now.
 
 ### 3. Lean Live Markdown Composer
 - Pure `src/screen/draft.blood` (~250 LOC over `md.parse_events` + `v.input_span`): dim Markdown delimiters, style headings/bold/italic/code/fences and inline `@file`/attachment pills, and smart list/quote continuation on newline.

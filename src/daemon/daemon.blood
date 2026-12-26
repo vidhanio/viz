@@ -91,7 +91,7 @@ pub fn serve(places: Places, config: viz.config.Config)
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, OpenPool } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool } {
         viz.workspace.settle_threads(config.machines)?
         let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS } })?
         defer handle.release()
@@ -133,7 +133,11 @@ pub fn serve(places: Places, config: viz.config.Config)
 
 priv fn new_workers() -> http.WorkerPool needs { std.tasks.Tasks } {
     // Only more than the computer can run are refused.
-    http.WorkerPool.new(http.WorkerConfig { workers: std.num.min(CLERKS, http.WorkerPool.max_workers()) }) catch { _ => assert false }
+    http.WorkerPool.new(http.WorkerConfig {
+        workers: std.num.min(CLERKS, http.WorkerPool.max_workers()),
+        // A blob and its headers.
+        max_response_bytes: viz.blobs.MAX_BYTES + 65_536,
+    }) catch { _ => assert false }
 }
 
 priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
@@ -164,7 +168,7 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
+priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
         let context = viz.journal.about(start.thread, start.turn, start.spec.place.harness)
         provide { log.With(move context) } { run_turn(start) }
@@ -172,7 +176,7 @@ priv fn run_turns() needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std
     }
 }
 
-priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
+priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
     let began = std.sys.Clock.now()
     viz.journal.write(.Info, .Turn, "started")
     let trail = viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn)
@@ -192,11 +196,12 @@ priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.git.Git, st
 
 /// Moves bytes between a session and its harness until the turn ends.
 priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.End
-    needs { Desk, Pool, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } fails { sql.Error }
+    needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } fails { sql.Error }
 {
+    let blocks = start.spec.blocks() catch { std.sys.IoError { kind, path } => return .Failed { error: "$path: ${kind.message()}" } }
     let Kept { place, session, link, since } = Pool.open(start.spec.place) catch { viz.workspace.NotOpened { why } => return .Failed { error: why } }
     defer Pool.keep(Kept { place, session, link, since })
-    session.run(start.spec)
+    session.run(start.spec, blocks)
     loop {
         if std.tasks.scope_cancelled() { session.hung_up() }
         if beat(mut session, mut trail, Desk.commands(start.turn), { mut s => link.exchange(mut s) }, { step, change => Desk.follow(start.turn, step, change)? }) is .Some(end) {

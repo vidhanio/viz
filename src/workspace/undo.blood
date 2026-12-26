@@ -14,7 +14,7 @@ fn Workspace.undo_turns(mut w: Workspace, id: viz.types.ThreadId, from: Option<v
     viz.store.mark_undone(id, turns[0].id)?
     w.forgetful.push(id)
     w.rewound(id)?
-    .Undone { prompt: turns[0].prompt.clone(), restored }
+    .Undone { prompt: turns[0].asked(), restored }
 }
 
 fn Workspace.redo_turns(mut w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
@@ -26,7 +26,7 @@ fn Workspace.redo_turns(mut w: Workspace, id: viz.types.ThreadId) -> viz.protoco
     viz.store.mark_redone(id, first)?
     w.rewound(id)?
     let turns = viz.store.turns_since(id, .Some(first))?
-    .Redone { prompt: if turns.is_empty() { "" } else { turns[0].prompt.clone() }, restored }
+    .Redone { prompt: if turns.is_empty() { viz.protocol.Written.plain("") } else { turns[0].asked() }, restored }
 }
 
 priv fn Workspace.rewound(mut w: Workspace, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {

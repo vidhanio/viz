@@ -69,9 +69,10 @@ pub fn import_thread(p: viz.protocol.Parcel, at: viz.git.Worktree, now: viz.type
             let status = end.how.status()
             let error: Option<str> = if end.how is .Failed { error: why } { .Some(why.clone()) } else { .None }
             let source: Option<str> = if t.source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
+            let anchors = std.json.encode(t.anchors)
             let turn = tx.scalar<viz.types.TurnId>(sql"""
-                INSERT INTO turns (thread, status, prompt, source, started_at, ended_at, error)
-                VALUES ($thread, $status, ${t.prompt}, $source, ${t.started_at}, ${end.at}, $error) RETURNING id
+                INSERT INTO turns (thread, status, prompt, anchors, source, started_at, ended_at, error)
+                VALUES ($thread, $status, ${t.prompt}, $anchors, $source, ${t.started_at}, ${end.at}, $error) RETURNING id
             """)?
             let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, ${t.prompt})")?
             for place in 0..past.entries.len() {

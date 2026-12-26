@@ -72,6 +72,25 @@ priv fn Timeline.write_row(mut t: Timeline, text: str, ink: Ink) {
     t.lines.push(Line { text: ui.tokens.fit(std.text.replace(terminal.sanitize(text), "\n", " "), t.room(), .Right), ink })
 }
 
+/// Writes what someone asked, with their pictures under it.
+priv fn Timeline.asked(mut t: Timeline, said: viz.protocol.Written, pictures: Pictures) {
+    let line = Line { ink: .Prompt }
+    let from = 0u64
+    for a in said.anchors {
+        line.add(terminal.sanitize(said.text[from..a.start].clone()))
+        line.add(terminal.sanitize(said.text[a.start..a.end].clone()), Face { pill: true })
+        from = a.end
+    }
+    line.add(terminal.sanitize(said.text[from..].clone()))
+    let rows = flow(line, t.room())
+    t.lines.append_move(move rows)
+    for digest in said.digests() {
+        let .Some(picture) = pictures.find(digest) else { continue }
+        t.write("", .Prompt)
+        for row in 0..picture.rows() { t.lines.push(Line { ink: .Prompt, gap: .Some(""), art: .Some(Art { digest: digest.clone(), row }) }) }
+    }
+}
+
 priv fn Timeline.write_link(mut t: Timeline, text: str, url: str, ink: Ink) {
     let line = Line { ink }
     let clean = terminal.sanitize(text)
@@ -199,7 +218,7 @@ priv fn Screen.write_chat(s: Screen, mut t: Timeline) {
         if !t.lines.is_empty() && !(dim && aside) { t.write("", .Body) }
         dim = aside
         match remark {
-            .Asked { text } => { t.write("", .Prompt); t.write(text, .Prompt); t.write("", .Prompt) }
+            .Asked { said } => { t.write("", .Prompt); t.asked(said, s.pictures); t.write("", .Prompt) }
             .Said { text } => t.markdown(text, links)
             .Elsewhere { text } => t.write_row(text, .Aside)
             .Trouble { text } => t.write(text, .Bad)
@@ -214,7 +233,7 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
         let past = s.model.turns[n]
         if !t.lines.is_empty() { t.write("", .Body) }
         t.write("", .Prompt)
-        t.write(past.turn.prompt, .Prompt)
+        t.asked(past.turn.asked(), s.pictures)
         if past.turn.source is .Some(source) { t.source(source, s.details) }
         t.write("", .Prompt)
         t.write("", .Body)

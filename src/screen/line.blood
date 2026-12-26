@@ -12,6 +12,8 @@ struct Face {
     underline: bool = false
     strike: bool = false
     code: bool = false
+    /// It stands for something attached.
+    pill: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -42,7 +44,13 @@ struct Line {
     gap: Option<str> = .None
     /// What this shows of a file.
     place: Option<Place> = .None
+    /// What this shows of a picture, in place of text.
+    art: Option<Art> = .None
 }
+
+/// One row of cells of a picture.
+@derive(Eq, Show)
+struct Art { digest: viz.blobs.Digest, row: u64 }
 
 /// Whether `url` may be placed in an OSC 8 hyperlink: web, mailto and file links, never script schemes.
 fn safe_link(url: str) -> bool {

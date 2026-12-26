@@ -1,0 +1,65 @@
+/// Reading the clipboard through the terminal, which works however far away viz runs. Kitty's OSC 5522 tells pictures from
+/// text; OSC 52 can't, and most terminals don't answer it.
+namespace viz.screen
+
+/// The terminal says whether it knows OSC 5522 when asked for this mode.
+const CLIPBOARD_MODE: u32 = 5522
+
+/// What to ask for, the best first.
+priv const WANTED: str = "image/png image/jpeg image/webp text/plain"
+
+struct Clipboard {
+    /// The terminal said that it can.
+    works: bool = false
+    /// Lets the owner allow it once for as long as viz is open. Whoever knows it may read as well.
+    password: str = ""
+    /// What came so far of an answer.
+    reading: Option<Incoming> = .None
+}
+
+/// The one kind of content that is kept of an answer.
+priv struct Incoming { mime: str = "", bytes: Vec<u8> = [] }
+
+/// What to tell the terminal to get what is on its clipboard. `None` if it can't, or never answered the last time.
+fn Clipboard.ask(mut c: Clipboard) -> Option<str> {
+    if !c.works || c.reading.take() is .Some { return .None }
+    c.reading = .Some(Incoming {})
+    let leave = if c.password.is_empty() { "" } else { ":name=${coded("viz")}:pw=${coded(c.password)}" }
+    .Some("\u{1b}]5522;type=read$leave;${coded(WANTED)}\u{1b}\\")
+}
+
+priv fn coded(text: str) -> str { std.enc.base64_str(text, .Standard) }
+
+/// Takes one part of an answer, `body` being what is between `OSC 5522 ;` and its end.
+fn Screen.pasted(mut s: Screen, body: str) -> Effect {
+    let .Some(reading) = s.clipboard.reading.take() else { return .None }
+    let parts = std.text.splitn(body, ";", 2)
+    let (status, mime) = ("", "")
+    for field in std.text.split(parts[0], ":") {
+        if field.starts_with("status=") { status = field["status=".len..].clone() }
+        if field.starts_with("mime=") { mime = std.text.from_utf8_lossy(std.enc.base64_decode_vec(field["mime=".len..], .Standard) ?? []) }
+    }
+    match status {
+        "OK" => {}
+        "DATA" => {
+            if reading.mime.is_empty() || rank(mime) < rank(reading.mime) { reading = Incoming { mime: mime.clone() } }
+            // One over the limit is refused when it is uploaded. No more of it is needed for that.
+            if mime == reading.mime && parts.len() == 2 && reading.bytes.len() <= viz.blobs.MAX_BYTES {
+                reading.bytes.append_move(std.enc.base64_decode_vec(parts[1], .Standard) ?? [])
+            }
+        }
+        "DONE" => {
+            if picture_of(reading.bytes) is .Some(blob) { return .Attach(blob) }
+            if reading.bytes.is_empty() { return .PasteHere }
+            s.paste(std.text.from_utf8_lossy(reading.bytes))
+            return .Draw
+        }
+        // The owner or the terminal said no.
+        _ => return .PasteHere
+    }
+    s.clipboard.reading = .Some(reading)
+    .None
+}
+
+/// Where a kind of content stands among those wanted.
+priv fn rank(mime: str) -> u64 { std.text.split(WANTED, " ").find_index({ one => one == mime }) ?? WANTED.len() }

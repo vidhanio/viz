@@ -1,0 +1,117 @@
+/// What people attach to prompts: bytes the daemon keeps once, under their SHA-256, however often they are attached.
+namespace viz.blobs
+
+/// The most one attachment may weigh.
+pub const MAX_BYTES: u64 = 20_971_520
+/// The most that all attachments of one prompt may weigh together.
+pub const MAX_PROMPT_BYTES: u64 = 41_943_040
+
+/// The SHA-256 of a blob, as 64 lowercase hex digits. It is how a blob is called everywhere.
+@derive(Eq, Hash)
+pub struct Digest { priv hex: str }
+
+@derive(Copy, Eq, Show)
+pub struct BadDigest {}
+
+pub fn Digest.of(bytes: [u8]) -> Digest { Digest { hex: std.enc.hex_32(std.crypto.sha256(bytes)) } }
+
+pub fn Digest.parse(text: str) -> Digest fails { BadDigest } {
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { fail BadDigest {} }
+    Digest { hex: text.clone() }
+}
+
+impl std.Show for Digest { fn show(x: Self, mut s: str) { s.push(x.hex) } }
+impl sql.ToVal for Digest { fn to_val(v: Self) -> sql.Val fails { sql.Error } { v.hex.to_val()? } }
+impl sql.Param for Digest { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for Digest {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let hex: str = sql.FromVal.from_val(v)?
+        Digest.parse(hex) catch { BadDigest {} => fail sql.Error.Decode }
+    }
+}
+impl std.Json for Digest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { x.hex.to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Digest.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let hex: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Digest.parse(hex) catch { BadDigest {} => fail std.json.Bad { at: start, field: .None, expected: "a SHA-256 in hex", found: .Str } }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a SHA-256 in hex", found: .Missing } }
+}
+
+/// Something to attach, or that was.
+@derive(Eq)
+pub struct Blob {
+    pub bytes: Vec<u8>
+    pub mime: str
+    /// What it was called where it came from.
+    pub name: Option<str> = .None
+}
+
+/// What is known of a blob without reading it. Only images have a `width` and a `height`.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct BlobMeta {
+    pub digest: Digest
+    pub mime: str
+    pub size: i64
+    pub name: Option<str>
+    pub width: Option<i64>
+    pub height: Option<i64>
+}
+
+/// What the bytes say of themselves goes before what their sender does, so whatever is called an image is one.
+pub fn Blob.meta(blob: Blob) -> BlobMeta {
+    let seen = image.probe(blob.bytes, image.Caps.default())
+    let mime = match seen {
+        .Some(header) => header.format.mime().clone()
+        .None if blob.mime.is_empty() || blob.mime.starts_with("image/") => "application/octet-stream"
+        .None => blob.mime.clone()
+    }
+    BlobMeta {
+        digest: Digest.of(blob.bytes), mime, size: blob.bytes.len().to_i64(), name: blob.name.clone(),
+        width: seen.map({ move header => header.w.to_i64() }), height: seen.map({ move header => header.h.to_i64() }),
+    }
+}
+
+/// Whether models take images of this kind.
+pub fn is_picture(mime: str) -> bool { mime is "image/png" | "image/jpeg" | "image/gif" | "image/webp" }
+
+/// Where the bytes are. What is known of them besides is in the database.
+pub service Blobs {
+    fn put(digest: Digest, bytes: [u8]) fails { std.sys.IoError }
+    fn get(digest: Digest) -> Option<Vec<u8>> fails { std.sys.IoError }
+    /// The file an agent can read it from.
+    fn path(digest: Digest) -> str
+}
+
+/// As files under `dir`, which are never changed once they are there.
+pub layer Blobs.Disk(dir: str): Blobs needs { std.sys.Fs } {
+    fn put(digest: Digest, bytes: [u8]) fails { std.sys.IoError } {
+        let path = path_under(dir, digest)
+        if std.sys.Fs.exists(path)? { return }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
+    fn get(digest: Digest) -> Option<Vec<u8>> fails { std.sys.IoError } {
+        let path = path_under(dir, digest)
+        if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?.into_vec()) } else { .None }
+    }
+    fn path(digest: Digest) -> str { path_under(dir, digest) }
+}
+
+/// For tests. Nobody can read the files it speaks of.
+pub layer Blobs.Memory: Blobs {
+    let held: std.sync.Mutex<Map<str, Vec<u8>>> = nothing_held()
+    defer forget(move held)
+    fn put(digest: Digest, bytes: [u8]) fails { std.sys.IoError } { held.with { mut all => all.insert(digest.hex.clone(), bytes.to_vec()) } }
+    fn get(digest: Digest) -> Option<Vec<u8>> fails { std.sys.IoError } { held.with { mut all => (try all.get(digest.hex)).ok() } }
+    fn path(digest: Digest) -> str { path_under("/blobs", digest) }
+}
+
+priv fn nothing_held() -> std.sync.Mutex<Map<str, Vec<u8>>> { std.sync.Mutex.new(Map.new()) }
+
+priv fn forget(move held: std.sync.Mutex<Map<str, Vec<u8>>>) { let _ = std.sync.Mutex.into_inner(move held) }
+
+/// A directory for every two first digits, as some file systems are slow with thousands of files in one.
+priv fn path_under(dir: str, digest: Digest) -> str { "$dir/sha256/${digest.hex[..2]}/${digest.hex}" }

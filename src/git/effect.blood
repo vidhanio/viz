@@ -7,6 +7,8 @@ pub service Git {
     fn root(dir: str) -> Option<str> fails { Error }
     /// Where the repository around `dir` was cloned from. `None` if it wasn't.
     fn origin(dir: str) -> Option<Origin> fails { Error }
+    /// Every file under `dir` that isn't ignored, as seen from there. None outside Git.
+    fn list_files(dir: str) -> Vec<str> fails { Error }
     /// Local branches that can serve as bases.
     fn branches(dir: str) -> Vec<viz.types.BranchName> fails { Error }
     /// A worktree on an explicit branch, or a fresh branch named after the title.
@@ -61,6 +63,9 @@ pub layer Git.Program(dir: str, setup: Option<Vec<str>>): Git needs { std.sys.Cl
     }
     fn origin(from: str) -> Option<Origin> fails { Error } {
         try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn list_files(from: str) -> Vec<str> fails { Error } {
+        try { files_under(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn branches(from: str) -> Vec<viz.types.BranchName> fails { Error } {
         try { [b.name.clone() for b in branches(from)?] } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }

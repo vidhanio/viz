@@ -27,12 +27,12 @@ fn settings_from(text: str) -> viz.config.Config needs { std.sys.Env, std.sys.Fs
 
 /// Types `viz` and `line` in `/repo`, and returns what it printed, or its complaint.
 fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
-    needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed }
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed }
 {
     let typed = cli.parse<viz.command.Cli>(words(line))?
     provide { std.sys.Stdio.Capture } {
         try { viz.command.run(typed, viz.command.Here { dir: "/repo", thread })? } catch {
-            viz.command.Refused { why } => return "viz: $why"
+            viz.command.Refused { why } | viz.client.Error.Refused { why } => return "viz: $why"
             viz.client.Error.Down => return "viz: down"
             viz.client.Error.Lost => return "viz: lost"
             viz.client.Error.Confused { why } | viz.client.Error.Unreachable { why } => return "viz: $why"
@@ -66,7 +66,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -93,7 +93,7 @@ test "a busy thread keeps a prompt until its tool is done, or cuts itself off fo
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -130,7 +130,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -156,7 +156,7 @@ test "undone turns are forgotten until redone, with what they did to files" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -194,7 +194,7 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
@@ -217,7 +217,7 @@ test "a search finds old turns by their words and ignores what isn't one" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -234,7 +234,7 @@ test "a permission is granted without asking" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -249,7 +249,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -280,7 +280,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let ids: Vec<str> = []
@@ -307,7 +307,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -331,7 +331,7 @@ test "redo brings back what was last undone, never a branch that was given up" (
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -355,7 +355,7 @@ test "a thread whose harness lost the session carries on with what was said" (se
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -376,7 +376,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -412,7 +412,7 @@ test "threads never share a session, whoever else asks their harness something" 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -432,7 +432,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let id = ""
@@ -482,7 +482,7 @@ test "a harness title names only a thread whose title nobody chose, in either ve
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
@@ -525,7 +525,7 @@ test "a notice reaches clients and is no part of the thread, in either version" 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
@@ -550,7 +550,7 @@ test "a notice reaches clients and is no part of the thread, in either version" 
 }
 
 /// Has an agent of thread `id` run each command, a turn each.
-priv fn works_through(id: str, commands: [str]) needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed } {
+priv fn works_through(id: str, commands: [str]) needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed } {
     for command in commands { let _ = sh("send $id 'run $command'")?; settle() }
 }
 
@@ -565,7 +565,7 @@ test "new worktrees start at their chosen base with only the edits requested" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -600,7 +600,7 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         std.sys.write_text("/repo/old", "one\n")?
@@ -649,11 +649,121 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
     }
 }
 
+/// A picture of one colour, as PNG. Two pixels wide for each one in height.
+fn picture(high: u32, colour: [u8; 4]) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..2 * high * high { for part in colour { pixels.push(part) } }
+    image.png_encode(image.Image { w: 2 * high, h: high, pixels })?
+}
+
+test "what is attached reaches the agent in the order it was written, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let png = picture(4, [200, 30, 30, 255])?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.write("/repo/shot.png", png)?
+        std.sys.Fs.write("/repo/again.png", png)?
+        std.sys.write_text("/repo/my notes.txt", "remember")?
+        std.sys.write_text("/repo/src/screen.blood", "")?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("send --attach shot.png --attach 'my notes.txt' --attach /repo/again.png $id look")? == ""
+            let shown = sh("wait $id")?
+            let notes = viz.blobs.Digest.of("remember")
+            let image = "[image image/png, ${png.len()} bytes]"
+            assert shown.contains("look [shot.png] [my notes.txt] [again.png]")
+            assert shown.contains("echo: look") && shown.contains("$image\n[link my notes.txt file://${viz.blobs.Blobs.path(notes)}]\n$image")
+            // The same picture twice is kept once.
+            assert sql"SELECT count(*) FROM blobs".scalar<i64>()? == 2
+            let kept = viz.client.Daemon.get_blob(viz.blobs.Digest.of(png))? ?? fail std.NotFound {}
+            assert kept.bytes == png && kept.mime == "image/png"
+            assert viz.client.Daemon.get_blob(viz.blobs.Digest.of("nothing"))? is .None
+
+            // Words around what is attached stay around it.
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let prompt = "compare @src/screen.blood with [it] please"
+            let anchors: Vec<viz.protocol.Anchor> = [
+                viz.protocol.Anchor { start: 8, end: 25, target: .File { path: "src/screen.blood" } },
+                viz.protocol.Anchor { start: 31, end: 35, target: .Blob { digest: viz.blobs.Digest.of(png), mime: "text/plain" } },
+            ]
+            assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt, anchors: anchors.clone() } })? == .Done
+            assert sh("wait $id")?.contains("echo: compare \n[link src/screen.blood file:///repo/src/screen.blood]\n with \n$image\n please")
+            let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread, ask: .Show })? else { fail std.NotFound {} }
+            assert turns[1].turn.anchors[0] == anchors[0]
+            assert turns[1].turn.anchors[1].target is .Blob { mime: "image/png", .. }
+
+            // A prompt that waits, one that joins it and one that was undone keep theirs.
+            assert sh("send $id wait-cancel")? == ""
+            assert sh("send --attach shot.png $id one")? == "" && sh("send --attach shot.png $id two")? == ""
+            assert sh("stop $id")? == "one [shot.png]\n\ntwo [shot.png]"
+            settle()
+            assert sh("send --attach shot.png $id 'run echo hi > made'")? == ""
+            let _ = sh("wait $id")?
+            let .Undone { prompt: back, .. } = viz.client.Daemon.ask(.To { thread, ask: .Undo {} })? else { fail std.NotFound {} }
+            assert back.text == "run echo hi > made [shot.png]" && back.digests() == [viz.blobs.Digest.of(png)]
+        }
+    }
+}
+
+test "a harness that takes no images gets links to them" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings_from(CONFIG.replace(r#"["mock"]"#, if seed % 2 == 0 { r#"["mock", "--blind"]"# } else { r#"["mock", "--v1", "--blind"]"# }))?
+        let png = picture(4, [30, 200, 30, 255])?
+        std.sys.Fs.write("/repo/shot.png", png)?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("send --attach shot.png $id look")? == ""
+            assert sh("wait $id")?.contains("[link image file://${viz.blobs.Blobs.path(viz.blobs.Digest.of(png))}]")
+        }
+    }
+}
+
+test "nothing too big or unknown is attached" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        let big: Vec<u8> = Vec.filled(viz.blobs.MAX_BYTES, 0u8)
+        std.sys.Fs.write("/repo/a", big)?
+        big[0] = 1
+        std.sys.Fs.write("/repo/b", big)?
+        big.push(0)
+        std.sys.Fs.write("/repo/over", big)?
+        std.sys.write_text("/repo/c", "one more")?
+        provide { Links.None, InMemory(config, 0) } {
+            let id = sh("new t")?
+            assert sh("send --attach over $id look")? == "viz: /repo/over is over 20 MiB, the most viz attaches"
+            assert (try viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: big, mime: "" })) is .Err(.Refused { .. })
+            assert sh("send --attach gone $id look")? == "viz: /repo/gone"
+            assert sh("send --attach a --attach b --attach c $id look")? == "viz: a prompt can have 40 MiB attached to it, and this is more"
+            assert statuses(id)? == ""
+            assert sh("send --attach a --attach b --attach a $id look")? == ""
+            settle()
+            assert statuses(id)? == "completed"
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let unknown = viz.protocol.Anchor { start: 0, end: 2, target: .Blob { digest: viz.blobs.Digest.of("unknown"), mime: "" } }
+            assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "it", anchors: [unknown] } })? is .Refused { .. }
+            let outside = viz.protocol.Anchor { start: 1, end: 9, target: .File { path: "c" } }
+            assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "it", anchors: [outside] } })? is .Refused { .. }
+        }
+    }
+}
+
 test "git failing while someone looks says so, and looking again works" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf(if seed % 2 == 0 { "Git.checkout" } else { "Git.files" }, seed / 2),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf(if seed % 2 == 0 { "Git.checkout" } else { "Git.files" }, seed / 2),
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
@@ -683,7 +793,7 @@ priv fn half_done() -> viz.git.MemRepo needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 /// The word for how the folder is now, for `--seen`.
-priv fn seen_now(id: str) -> str needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed } {
+priv fn seen_now(id: str) -> str needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed } {
     for line in std.text.lines(sh("checkout $id")?) { if line.starts_with("seen\t") { return line["seen\t".len..].clone() } }
     ""
 }
@@ -692,7 +802,7 @@ test "chosen files are committed, pushed and pulled, and everything else stays a
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let repo = half_done()?
@@ -735,7 +845,7 @@ test "a commit is refused when the folder isn't as it was seen, when a hook obje
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let repo = half_done()?
@@ -781,7 +891,7 @@ test "a harness writes a commit message, and the thread never hears of it" (seed
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let _ = half_done()?
@@ -813,7 +923,7 @@ test "a commit, a push and a pull lose nothing wherever git fails, and trying ag
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
             } {
                 let config = settings(seed / 8)?
                 let repo = half_done()?
@@ -852,7 +962,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
         let repo = half_done()?
@@ -881,6 +991,31 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
     }
 }
 
+test "files are found by some letters of their path, where a thread works or anywhere else" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        std.sys.Fs.make_dir_all("/repo/src/screen")?
+        for path in ["README.md", "src/main.blood", "src/screen/editor.blood", "src/screen/view.blood"] { std.sys.write_text("/repo/$path", "")? }
+        provide { Links.None, InMemory(config, 0) } {
+            assert std.text.lines(sh("files")?).len() == 4
+            assert sh("files edit")? == "src/screen/editor.blood"
+            assert std.text.lines(sh("files scrblood")?) == ["src/screen/view.blood", "src/screen/editor.blood"]
+            assert sh("files nothing")? == ""
+            assert sh("files --dir src/screen vie")? == "view.blood"
+            assert sh("files --dir /nowhere")? == ""
+            let id = sh("new --branch other t")?
+            let _ = sh("send $id 'run echo hi > only-here'")?
+            let _ = sh("wait $id")?
+            assert sh("files --thread $id only")? == "only-here" && sh("files only")? == ""
+            assert sh("files --thread $id --dir src x")? == "viz: a thread knows where it works, so leave out --dir"
+        }
+    }
+}
+
 priv enum Asked {
     ByCli(str)
     Internal(str)
@@ -904,6 +1039,7 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
         .Repos { .. } => .ByCli("repos --on laptop")
         .ReceiveMove { .. } => .Internal("daemon-to-daemon thread transfer")
         .Search { .. } => .ByCli("search hello world")
+        .Files { .. } => .ByCli("files --dir /repo screen")
         .Host { .. } => .Internal("daemon-to-daemon remote thread creation")
         .SearchHere { .. } => .Internal("daemon-to-daemon remote search")
         .To { ask, .. } => cli_for_ask(ask)
@@ -914,6 +1050,7 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
     match ask {
         .Show => .ByCli("show 1")
         .Send { .. } => .ByCli("send --now 1 hello")
+        .Files { .. } => .ByCli("files --thread 1 screen")
         .Hurry => .ByCli("hurry 1")
         .Unsend => .ByCli("unsend 1")
         .Stop => .ByCli("stop 1")
@@ -990,6 +1127,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
             harness: mock.clone(), picks: [], turns: [], reminders: [], bundle: .None,
         } },
         .Search { query: "hello world" },
+        .Files { dir: "/repo", query: "screen" },
         .Host { order: viz.away.Order {
             key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, worktree: .Some(worktree),
             harness: mock.clone(), title: "t", picks: [],
@@ -997,6 +1135,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .SearchHere { query: "q" },
         .To { thread, ask: .Show },
         .To { thread, ask: .Send { prompt: "hello", hurry: true } },
+        .To { thread, ask: .Files { query: "screen" } },
         .To { thread, ask: .Hurry },
         .To { thread, ask: .Unsend },
         .To { thread, ask: .Stop },
@@ -1051,7 +1190,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
         provide { Links.None, InMemory(config, 1) } {
@@ -1074,7 +1213,7 @@ test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty b
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         std.sys.write_text("/repo/shared", "base\n")?
@@ -1170,7 +1309,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
             } {
                 let config = settings(seed / 8)?
                 std.sys.write_text("/repo/base", "start\n")?
@@ -1224,7 +1363,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let repo = half_done()?

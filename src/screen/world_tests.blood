@@ -72,7 +72,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
@@ -125,7 +125,7 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited"), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited", []), std.sys.SystemStdio,
     } {
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
@@ -159,7 +159,7 @@ test "screen shows a bot's thread as a chat, and all of it when asked for detail
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
         let config = viz.config.load("/config.toml", "/")?
@@ -231,7 +231,7 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
             } {
                 let config = one_repo()?
                 provide { viz.daemon.Links.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
@@ -247,7 +247,7 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
@@ -285,7 +285,7 @@ test "screen walks through a form with the keyboard, and the agent hears every a
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
@@ -330,7 +330,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
@@ -428,7 +428,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo_of(seed % 2 == 1)?
         std.sys.write_text("/repo/old", "zero\n")?
@@ -554,7 +554,7 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
@@ -595,7 +595,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
@@ -662,7 +662,7 @@ test "screen keeps a draft for each tab, and renames a thread without losing it"
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
@@ -693,7 +693,7 @@ test "screen starts a thread on another machine, and says where it is" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.daemon.Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
     } {
         let _ = one_repo()?
         // It has other harnesses than this machine.
@@ -705,7 +705,7 @@ test "screen starts a thread on another machine, and says where it is" {
             // Someone worked on it there before.
             let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: "/repo", title: "before" } }
             assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let _ = one_repo()?
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
@@ -754,7 +754,7 @@ test "screen picks one of another machine's repositories, and moves a thread the
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.daemon.Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
     } {
         let there = one_repo()?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
@@ -766,7 +766,7 @@ test "screen picks one of another machine's repositories, and moves a thread the
                 let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
                 assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
             }
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let _ = one_repo()?
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
@@ -822,7 +822,7 @@ test "screen calls an agent's commands, follows its plans, and sends its owner t
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         if seed % 2 == 1 {
@@ -883,7 +883,7 @@ test "screen takes its harness's title until the owner names the thread, and sho
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
@@ -923,7 +923,7 @@ test "screen can archive and delete threads, and moves on to the next one" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
@@ -959,7 +959,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
@@ -1060,4 +1060,185 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             assert !std.sys.Fs.exists(wt3)? && s.model.index(t3) is .None
         }
     }
+}
+
+test "screen offers files after an @, and keeps the one picked whole" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(" and more", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo_of(seed % 2 == 0)?
+        std.sys.Fs.make_dir_all("/repo/src/screen")?
+        for path in ["README.md", "src/main.blood", "src/screen/editor.blood"] { std.sys.write_text("/repo/$path", "")? }
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            write(mut s, "look at @")
+            assert_shows(mut s, ["README.md", "src/main.blood", "src/screen/editor.blood"])
+            write(mut s, "edi")
+            assert_shows(mut s, ["src/screen/editor.blood"])
+            assert_hides(mut s, ["README.md"])
+            act(mut s, terminal.KEY_ENTER)
+            assert s.editor.text() == "look at @src/screen/editor.blood" && s.editor.pills.len() == 1
+
+            // An arrow steps over it, and what is written before it moves it along.
+            act(mut s, terminal.KEY_LEFT)
+            assert s.editor.caret() == 8
+            act(mut s, terminal.KEY_RIGHT)
+            assert s.editor.caret() == s.editor.text().len()
+            act(mut s, terminal.KEY_LEFT)
+            write(mut s, "all of ")
+            assert s.editor.pills[0].start == 15 && s.editor.pills[0].end == s.editor.text().len()
+            act(mut s, terminal.KEY_DELETE)
+            assert s.editor.text() == "look at all of " && s.editor.pills.is_empty()
+            act(mut s, 'z', terminal.MOD_CTRL)
+            assert s.editor.pills.len() == 1
+            act(mut s, terminal.KEY_END)
+            act(mut s, terminal.KEY_BACKSPACE)
+            assert s.editor.text() == "look at all of " && s.editor.pills.is_empty()
+            act(mut s, 'z', terminal.MOD_CTRL)
+
+            // It is still one after a visit to another tab and to an editor, and when the prompt is taken back.
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'e')
+            write_outside(mut s)
+            assert s.editor.text() == "look at all of @src/screen/editor.blood and more" && s.editor.pills.len() == 1
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["look at all of @src/screen/editor.blood and more", "[link src/screen/editor.blood file:///repo/src/screen/editor.blood]"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'u')
+            watch(mut s)
+            assert s.model.turns.is_empty() && s.editor.pills.len() == 1
+            act(mut s, 'n', terminal.MOD_CTRL)
+            assert s.editor.is_empty()
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.pills.len() == 1
+
+            // Esc leaves the word as it is.
+            s.editor.clear()
+            write(mut s, "mail ava@REA @REA")
+            assert_shows(mut s, ["README.md"])
+            act(mut s, terminal.KEY_ESCAPE)
+            assert_hides(mut s, ["README.md"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["echo: mail ava@REA @REA"])
+        }
+    }
+}
+
+test "screen pastes a picture into the prompt, and shows it in the conversation" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    let red = viz.daemon.picture(32, [200, 30, 30, 255])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", red), std.sys.SystemStdio,
+    } {
+        let config = one_repo_of(seed % 2 == 0)?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            write(mut s, "what is ")
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.editor.text() == "what is [image]" && s.editor.pills.len() == 1
+            assert viz.client.Daemon.get_blob(viz.blobs.Digest.of(red))? is .Some(_)
+            act(mut s, terminal.KEY_BACKSPACE)
+            assert s.editor.text() == "what is " && s.editor.pills.is_empty()
+            act(mut s, 'v', terminal.MOD_CTRL)
+            say(mut s, "?")
+            watch(mut s)
+            assert_shows(mut s, ["what is [image]?", "[image image/png, ${red.len()} bytes]"])
+            assert_hides(mut s, ["▀"])
+
+            // 64 by 32 pixels are 8 by 2 cells.
+            while s.load_picture() {}
+            assert picture_rows(mut s, "▀▀▀▀▀▀▀▀") == 2
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let _ = app.draw() { v => draw(mut s, mut v) }
+            assert app.ansi_str().contains("38;2;200;30;30")
+
+            // Whoever opens the thread later sees it too, and a terminal with graphics gets the picture itself.
+            let later = begin("/repo")?
+            watch(mut later)
+            let _ = dispatch(mut later, later.receive(.Pick(s.model.threads[0].id)))
+            watch(mut later)
+            hears(mut later, "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}_Gi=32;OK:U=1\u{1b}\\")
+            assert later.pictures.kitty
+            while later.load_picture() {}
+            later.send_pictures()
+            assert later.outbox.len() == 1 && later.outbox[0].starts_with("\u{1b}_Ga=T,U=1,") && later.outbox[0].contains("c=8,r=2,")
+            assert picture_rows(mut later, "\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}") == 1
+            assert picture_rows(mut later, "\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}") == 1
+            assert_hides(mut later, ["▀"])
+        }
+    }
+}
+
+test "screen asks a terminal that can for its clipboard, whatever pieces the answer comes in" {
+    let env = std.sys.EnvMap.from([])?
+    let blue = viz.daemon.picture(16, [30, 30, 200, 255])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            s.clipboard.works = true
+            let png = std.enc.base64_str("image/png", .Standard)
+            let plain = std.enc.base64_str("text/plain", .Standard)
+            let part = "\u{1b}]5522;type=read:status="
+            let end = "\u{1b}\\"
+
+            // Text and a picture of the same thing: the picture is worth more.
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.outbox.len() == 1 && s.outbox[0].starts_with("\u{1b}]5522;type=read;") && s.editor.is_empty()
+            let (first, rest) = (std.enc.base64_str(blue[..30], .Standard), std.enc.base64_str(blue[30..], .Standard))
+            hears(mut s, "${part}OK$end${part}DATA:mime=$plain;${std.enc.base64_str("blue.png", .Standard)}$end${part}DATA:mime=$png;$first$end${part}DATA:mime=$png;$rest$end${part}DONE$end")
+            assert s.editor.text() == "[image]"
+            assert viz.client.Daemon.get_blob(viz.blobs.Digest.of(blue))? is .Some(_)
+
+            act(mut s, 'v', terminal.MOD_CTRL)
+            hears(mut s, "${part}OK$end${part}DATA:mime=$plain;${std.enc.base64_str(" is blue", .Standard)}$end${part}DONE$end")
+            assert s.editor.text() == "[image] is blue"
+
+            // When the owner says no, there is still the desktop's.
+            assert Tty.copy("!")
+            act(mut s, 'v', terminal.MOD_CTRL)
+            hears(mut s, "${part}EPERM$end")
+            assert s.editor.text() == "[image] is blue!"
+        }
+    }
+}
+
+/// How many rows of the screen have `cells`.
+priv fn picture_rows(mut s: Screen, cells: str) -> u64 {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    [true for row in std.text.lines(app.text()) if row.contains(cells)].len()
+}
+
+/// What the terminal answers, seven bytes at a time, with a key between. Keys are all that is left of it.
+priv fn hears(mut s: Screen, answer: str) needs { Tty, viz.client.Daemon, std.test.Asserts } {
+    let bytes: [u8] = answer
+    let partial = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < bytes.len {
+        let input = std.bytes.Bytes.new()
+        if at == 0 { input.push_byte('k') }
+        input.push_bytes(bytes[at..std.num.min(at + 7, bytes.len)])
+        for heard in take_answers(mut input, mut partial) {
+            let effect = match heard {
+                .Clipboard(body) => s.pasted(body)
+                .Graphics(body) => s.hear_graphics(body, false)
+            }
+            let _ = dispatch(mut s, effect)
+        }
+        assert input.len() == (if at == 0 { 1 } else { 0 })
+        at += 7
+    }
+    assert partial.is_empty()
 }
