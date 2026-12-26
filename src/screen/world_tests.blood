@@ -18,6 +18,7 @@ priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
     let _ = try viz.client.Daemon.listen() { news =>
         let action = s.receive(news_for_screen(news))
         let _ = dispatch(mut s, action)
+        let _ = catch_up(mut s)
         true
     }
 }
@@ -292,7 +293,24 @@ test "screen walks through a form with the keyboard, and the agent hears every a
     }
 }
 
-test "screen reviews what a thread changed, and sends the lines it quotes" (seed: u64) {
+/// The files the Git panel lists, as `M old`, then its commits.
+priv fn listed_in(s: Screen) -> Vec<str> {
+    [match one { .File(file) => "${file.fate.letter()} ${file.path}", .Commit(commit) => "* ${commit.summary}" } for one in s.panel.list()]
+}
+
+/// What a terminal of this size shows.
+priv fn frame(mut s: Screen, width: u16, height: u16) -> str {
+    let app = tui.TestApp.new<Msg>(width, height)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    app.text()
+}
+
+priv fn lead(mut s: Screen, code: u32) needs { Tty, viz.client.Daemon } {
+    act(mut s, 'x', terminal.MOD_CTRL)
+    act(mut s, code)
+}
+
+test "screen looks at changes from every side in the Git panel, and sends the lines it quotes" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
@@ -300,41 +318,159 @@ test "screen reviews what a thread changed, and sends the lines it quotes" (seed
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
-            say(mut s, "run echo a > made")
-            watch(mut s)
-            say(mut s, "run echo one > old")
-            watch(mut s)
-            say(mut s, "hello")
-            watch(mut s)
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'g')
-            assert_shows(mut s, ["Since the thread began", "2 files  +1 −1", "+ a", "- two"])
+            lead(mut s, 'g')
+            assert s.toast == .Some(.Bad("Open a thread first"))
+            for prompt in ["hello", "run git switch fix-login", "run echo a > made", "run git commit Make it", "run echo one > old"] {
+                say(mut s, prompt)
+                watch(mut s)
+            }
+            assert_shows(mut s, ["repo · fix-login · Mock Code", "Session"])
+
+            // Others may work in this folder too, so it begins with what this thread saw change.
+            lead(mut s, 'g')
+            assert_shows(mut s, ["fix-login → main", "↑1", "Commit 1 file", "A made", "M old", "+ a", "Uncommitted"])
+            assert_hides(mut s, ["Session"])
+            assert listed_in(s) == ["A made", "M old"]
             act(mut s, terminal.KEY_TAB)
             assert s.editor.text() == "made:1\n> + a\n"
-            write(mut s, "why?")
             act(mut s, terminal.KEY_DOWN)
+            assert_shows(mut s, ["- two"])
+            act(mut s, terminal.KEY_ENTER)
+            assert s.panel.inside
+            act(mut s, terminal.KEY_UP)
+            act(mut s, terminal.KEY_TAB)
             act(mut s, terminal.KEY_DOWN)
             act(mut s, terminal.KEY_TAB)
-            assert s.editor.text() == "made:1\n> + a\nwhy?\n\nold:2 (removed)\n> - two\n"
-            // The last turn did nothing, so everything stays.
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'g')
-            assert s.toast == .Some(.Good("The last turn changed nothing")) && s.review is .Some
+            assert s.editor.text() == "made:1\n> + a\n\nold:1\n>   one\n\nold:2 (removed)\n> - two\n"
             act(mut s, terminal.KEY_ENTER)
-            watch(mut s)
-            assert s.review is .None && s.editor.is_empty()
-            assert_shows(mut s, ["why?", "> - two"])
-            // While it is open, a turn that ends brings it up to date.
-            say(mut s, "/diff")
-            let id = s.model.active ?? fail std.NotFound {}
-            let _ = viz.client.Daemon.ask(.To { thread: id, ask: .Send { prompt: "run rm made" } })?
-            watch(mut s)
-            assert s.review is .Some(Review { change: viz.change.Change { files, .. }, .. }) && files.len() == 1
+            assert !s.panel.inside && s.panel.cursor == 1
+
+            // The last turn, the branch, and what isn't committed.
+            act(mut s, terminal.KEY_RIGHT)
+            assert s.panel.source == .Some(.Turn) && listed_in(s) == ["M old"]
+            act(mut s, terminal.KEY_RIGHT)
+            assert s.panel.source == .Some(.Branch) && listed_in(s) == ["A made", "M old", "* Make it"]
+            act(mut s, terminal.KEY_RIGHT)
+            assert s.panel.source == .Some(.Uncommitted) && listed_in(s) == ["M old"]
+            act(mut s, terminal.KEY_LEFT)
+            for _ in 0..5 { act(mut s, terminal.KEY_DOWN) }
+            assert_shows(mut s, ["Make it", "Branch"])
+            act(mut s, terminal.KEY_ENTER)
+            assert listed_in(s) == ["A made"]
+            assert_shows(mut s, ["+ a"])
+            assert_hides(mut s, ["Uncommitted"])
+            act(mut s, terminal.KEY_LEFT)
+            assert s.panel.source == .Some(.Branch) && listed_in(s).len() == 3
+
+            // Its keys are listed only while it has them.
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert_shows(mut s, ["Quote the line", "Full width and back"])
             act(mut s, terminal.KEY_ESCAPE)
-            assert s.review is .None && s.scroll == 0
+            assert s.panel.focused
+            act(mut s, terminal.KEY_ESCAPE)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert_hides(mut s, ["Quote the line"])
+            act(mut s, terminal.KEY_ESCAPE)
+            assert !s.panel.focused
+            say(mut s, "why?")
+            assert s.editor.is_empty()
+            watch(mut s)
+            assert_shows(mut s, ["why?", "> - two", "fix-login → main"])
+
+            // Whatever a turn leaves behind shows by itself, commits too.
+            say(mut s, "run git commit Shorten it")
+            watch(mut s)
+            assert listed_in(s) == ["A made", "M old", "* Shorten it", "* Make it"]
+            assert_shows(mut s, ["↑2", "Merge 2 commits into main"])
+            say(mut s, "run git push")
+            watch(mut s)
+            say(mut s, "run rm made")
+            watch(mut s)
+            assert listed_in(s) == ["M old", "* Shorten it", "* Make it"]
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'u')
+            watch(mut s)
+            assert listed_in(s).len() == 4
+
+            // Back to the session, and then closed.
+            act(mut s, 'r', terminal.MOD_CTRL)
+            assert_shows(mut s, ["Session"])
+            assert_hides(mut s, ["fix-login → main"])
+            lead(mut s, 'g')
+            assert s.side == .Git && s.panel.focused
+            lead(mut s, 'g')
+            assert_hides(mut s, ["fix-login → main"])
+        }
+    }
+}
+
+test "screen puts the Git panel beside the conversation, in its place, or across everything, and the mouse works in it" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        std.sys.write_text("/repo/old", "one\n")?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            // A thread in a worktree of its own begins with the whole branch.
+            let wish = viz.protocol.Wish { from: "/repo", title: "apart", branch: .Some(viz.types.BranchName.new("fix/apart")) }
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "run echo hello there > made")
+            watch(mut s)
+            say(mut s, "just talk")
+            watch(mut s)
+            assert s.model.active == .Some(thread)
+            lead(mut s, 'g')
+            assert s.panel.source == .Some(.Branch)
+            let wide = frame(mut s, 100, 30)
+            assert wide.contains("echo: just talk") && wide.contains("fix/apart → main") && s.panel.area.width == 44
+            let _ = frame(mut s, 300, 30)
+            assert s.panel.area.width == 90
+            let narrow = frame(mut s, 99, 30)
+            assert !narrow.contains("echo: just talk") && narrow.contains("fix/apart → main") && narrow.contains("Ask anything…")
+            assert frame(mut s, 40, 14).contains("fix/apart → main")
+            for height in 8..14 { let _ = frame(mut s, 30, height.to_u16()) }
+            act(mut s, 'f')
+            let full = frame(mut s, 140, 40)
+            assert !full.contains("echo: just talk") && !full.contains("Agents") && full.contains("+ hello there") && full.contains("Ask anything…")
+            act(mut s, 'f')
+            assert_shows(mut s, ["echo: just talk", "+ hello there", "Agents"])
+
+            // Dragging over a line copies it, and Tab quotes what a drag marked.
+            let (row, col) = (s.panel.pane.y.to_u32(), s.panel.pane.x.to_u32() + GUTTER.to_u32())
+            for (kind, to) in [(terminal.MOUSE_PRESS, col), (terminal.MOUSE_DRAG, col + 4), (terminal.MOUSE_RELEASE, col + 4)] {
+                let action = s.key(.Mouse { kind, button: 0, col: to, row, mods: 0 }, [])
+                let _ = dispatch(mut s, action)
+            }
+            assert Tty.paste() == .Some("hello") && s.panel.focused
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() == "made:1\n> + hello there\n"
+            // A click in the conversation or the prompt gives the keys back.
+            let (x, y) = (s.prompt_pane.x.to_u32(), s.prompt_pane.y.to_u32())
+            let _ = dispatch(mut s, s.key(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: x, row: y, mods: 0 }, []))
+            assert !s.panel.focused
+            let _ = dispatch(mut s, s.receive(.Look(.Uncommitted)))
+            assert s.panel.focused && listed_in(s) == ["A made"]
+            let _ = dispatch(mut s, s.receive(.List(0)))
+            assert s.panel.cursor == 0
+
+            // Another thread is looked at from its own side, and one outside Git says so.
+            act(mut s, 'n', terminal.MOD_CTRL)
+            assert !s.in_panel()
+            std.sys.Fs.make_dir_all("/plain")?
+            let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/plain", title: "plain" } })? else { fail std.NotFound {} }
+            watch(mut s)
+            let _ = dispatch(mut s, s.receive(.Pick(other)))
+            assert_shows(mut s, ["that is not in a Git repository"])
+            assert !s.panel.focused
         }
     }
 }
@@ -418,7 +554,7 @@ test "screen starts a thread on another machine, and says where it is" {
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
                     act(mut s, terminal.KEY_ESCAPE)
                     assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
-                    assert_shows(mut s, ["○ before", "viz · laptop · Their Code", "was completed", "laptop, offline"])
+                    assert_shows(mut s, ["○ before", "viz · main · laptop", "was completed", "laptop, offline"])
                     // Back here there is only what is here.
                     say(mut s, "/machine")
                     act(mut s, terminal.KEY_ENTER)

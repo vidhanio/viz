@@ -1,0 +1,240 @@
+/// How a checkout stands: its branch, what that goes into, and what isn't committed or pushed. The next step follows from that
+/// alone, so everyone who asks for it hears the same.
+namespace viz.git
+
+/// How far two branches went apart, in commits.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Drift { pub ahead: u64 = 0, pub behind: u64 = 0 }
+
+/// The branch that another one goes into, and how far that one is from it.
+@derive(Eq, Show, std.Json)
+pub struct Base { pub name: viz.types.BranchName, pub drift: Drift }
+
+@derive(Eq, Show, std.Json)
+pub struct CommitInfo { pub id: viz.types.CommitId, pub summary: str, pub at: viz.types.Moment }
+
+/// What someone looked at, to tell later whether it is still so.
+@derive(Eq, Show, std.Json)
+pub struct Seen {
+    /// `None` before the first commit.
+    pub head: Option<viz.types.CommitId>
+    /// The files, committed or not.
+    pub tree: Tree
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Checkout {
+    /// `None` when a commit is checked out by itself.
+    pub branch: Option<viz.types.BranchName>
+    /// Whether it is a worktree beside the repository's main one.
+    pub linked: bool
+    /// `None` for the main branch, which goes nowhere.
+    pub base: Option<Base>
+    /// How far the branch is from what was last pushed and fetched. `None` if it never was.
+    pub upstream: Option<Drift>
+    /// How many files aren't as in the last commit.
+    pub uncommitted: u64
+    pub seen: Seen
+    /// Those that aren't in the base yet, or without one simply the latest. Newest first, and no more than fit a list.
+    pub commits: Vec<CommitInfo>
+}
+
+/// Something to do about a checkout.
+@derive(Eq, Show)
+pub enum Act {
+    Commit { files: u64 }
+    Push { commits: u64 }
+    Pull { commits: u64 }
+    Merge { commits: u64, into: viz.types.BranchName }
+}
+
+/// Why there is nothing to do.
+@derive(Copy, Eq, Show)
+pub enum Reason { NoBranch, WentApart(Drift), Done }
+
+/// The one next step.
+pub fn next(c: Checkout) -> std.Result<Act, Reason> {
+    if c.branch is .None { return .Err(.NoBranch) }
+    if c.uncommitted > 0 { return .Ok(.Commit { files: c.uncommitted }) }
+    if c.upstream is .Some(drift) {
+        if drift.ahead > 0 && drift.behind > 0 { return .Err(.WentApart(drift)) }
+        if drift.behind > 0 { return .Ok(.Pull { commits: drift.behind }) }
+        if drift.ahead > 0 { return .Ok(.Push { commits: drift.ahead }) }
+    }
+    if c.base is .Some(base) && base.drift.ahead > 0 { return .Ok(.Merge { commits: base.drift.ahead, into: base.name.clone() }) }
+    .Err(.Done)
+}
+
+pub fn Act.message(a: Act) -> str {
+    match a {
+        .Commit { files } => "Commit ${counted(files, "file")}"
+        .Push { commits } => "Push ${counted(commits, "commit")}"
+        .Pull { commits } => "Pull ${counted(commits, "commit")}"
+        .Merge { commits, into } => "Merge ${counted(commits, "commit")} into $into"
+    }
+}
+
+pub fn Reason.message(r: Reason) -> str {
+    match r {
+        .NoBranch => "No branch is checked out"
+        .WentApart(drift) => "It went apart from what was pushed: $drift"
+        .Done => "Nothing to commit, push or merge"
+    }
+}
+
+/// The next step, or why there is none, for people.
+pub fn Checkout.advice(c: Checkout) -> str { match next(c) { .Ok(act) => act.message(), .Err(reason) => reason.message() } }
+
+/// What there is to push and pull, or for a branch that was never pushed, how far it is from its base.
+pub fn Checkout.drift(c: Checkout) -> Drift { if c.upstream is .Some(drift) { drift } else if c.base is .Some(base) { base.drift } else { Drift {} } }
+
+/// `fix-login → main`.
+pub fn Checkout.route(c: Checkout) -> str {
+    let from = if c.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
+    if c.base is .Some(base) { "$from → ${base.name}" } else { from }
+}
+
+/// `↑3 ↓1`, or nothing when neither is ahead.
+pub fn Drift.arrows(d: Drift) -> str {
+    let up = if d.ahead > 0 { "↑${d.ahead}" } else { "" }
+    let down = if d.behind > 0 { "↓${d.behind}" } else { "" }
+    if up.is_empty() || down.is_empty() { "$up$down" } else { "$up $down" }
+}
+
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// How many commits are listed.
+const LISTED: u64 = 30
+
+/// Moments of a checkout's files.
+@derive(Eq, Show)
+pub enum Point {
+    /// As they are, new ones too. Never gets in the way of a turn that is being followed.
+    Now
+    /// As last committed.
+    Head
+    /// Where the branch left its base. Without a base, the last commit.
+    Fork
+    At(viz.types.CommitId)
+    /// Before a commit. There were none before the first.
+    Before(viz.types.CommitId)
+}
+
+/// Where a branch goes, and the commit it left from.
+priv struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId }
+
+/// The branches that one may go into: what `gh` and others remember for it, or else the main one, by the names it has.
+fn goals(told: Option<str>) -> Vec<str> { if told is .Some(name) { [name.clone(), "main", "master"] } else { ["main", "master"] } }
+
+fn Watch.files(w: Watch, at: Point) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    match at {
+        .Now => w.now()?
+        .Head => w.files_of(commit_at(w.top, "HEAD")?)?
+        .Fork => w.files_of(if w.joins()? is .Some(base) { .Some(base.fork) } else { commit_at(w.top, "HEAD")? })?
+        .At(id) => w.files_of(.Some(w.known(id)?))?
+        .Before(id) => w.files_of(commit_at(w.top, "${w.known(id)?}^")?)?
+    }
+}
+
+priv fn Watch.known(w: Watch, id: viz.types.CommitId) -> viz.types.CommitId needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    commit_at(w.top, "$id")? ?? fail Error.NoCommit { id: id.clone() }
+}
+
+priv fn Watch.files_of(w: Watch, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = if commit is .Some(id) { ["rev-parse", "--verify", "$id^{tree}"] } else { ["hash-object", "-t", "tree", "/dev/null"] }
+    Tree { id: std.text.trim(run_git(w.top, args)?.stdout) }
+}
+
+/// A snapshot apart from the thread's own, whose index is busy while a turn runs. It begins from the owner's index every time, as
+/// that knows best which files Git tracks now.
+priv fn Watch.now(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let apart = Watch { top: w.top.clone(), index: "${w.index}.look", thread: w.thread }
+    apart.drop_index()?
+    let tree = apart.capture()?
+    apart.drop_index()?
+    tree
+}
+
+fn Watch.checkout(w: Watch) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let branch = branch_of(w.top)?
+    let head = commit_at(w.top, "HEAD")?
+    let tree = w.now()?
+    let changed = w.diff(["--name-only", "-z", w.files_of(head)?.id.clone(), tree.id.clone()])?
+    let dirs = std.text.lines(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])?.stdout)
+    let joined = w.joins()?
+    Checkout {
+        linked: dirs.len() == 2 && dirs[0] != dirs[1]
+        base: if joined is .Some(j) { .Some(Base { name: j.name.clone(), drift: drift_from(w.top, "${j.tip}")? }) } else { .None }
+        upstream: if branch is .Some(name) { upstream_of(w.top, name)? } else { .None }
+        uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()].len()
+        commits: if head is .Some(_) { log(w.top, if joined is .Some(j) { .Some(j.fork) } else { .None })? } else { [] }
+        branch, seen: Seen { head, tree }
+    }
+}
+
+/// What the branch goes into, if that is there and has something in common with it.
+priv fn Watch.joins(w: Watch) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(branch) = branch_of(w.top)? else { return .None }
+    if commit_at(w.top, "HEAD")? is .None { return .None }
+    for said in goals(asks(w.top, ["config", "--get", "branch.$branch.gh-merge-base"])?) {
+        let name = viz.types.BranchName.parse(said) catch { viz.types.BadName {} => continue }
+        if name == branch { return .None }
+        for place in ["refs/heads", "refs/remotes/origin"] {
+            let .Some(tip) = commit_at(w.top, "$place/$name")? else { continue }
+            let .Some(fork) = asks(w.top, ["merge-base", "HEAD", "$tip"])? else { continue }
+            return .Some(Joined { name, tip, fork: commit_id(fork)? })
+        }
+    }
+    .None
+}
+
+/// The branch checked out around `dir`. `None` outside Git too.
+fn branch_of(dir: str) -> Option<viz.types.BranchName> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let said = asks(dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]) catch { Error.OutsideRepository => return .None, _ => ? }
+    let .Some(name) = said else { return .None }
+    .Some(viz.types.BranchName.parse(name) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git symbolic-ref" } })
+}
+
+priv fn upstream_of(dir: str, branch: viz.types.BranchName) -> Option<Drift> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(place) = asks(dir, ["for-each-ref", "--format=%(upstream)", "refs/heads/$branch"])? else { return .None }
+    // One that was deleted over there is still named here.
+    if commit_at(dir, place)? is .Some(tip) && commit_at(dir, "HEAD")? is .Some { .Some(drift_from(dir, "$tip")?) } else { .None }
+}
+
+/// How far the last commit is from `tip`.
+priv fn drift_from(dir: str, tip: str) -> Drift needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let counts = std.text.split_whitespace(run_git(dir, ["rev-list", "--left-right", "--count", "HEAD...$tip"])?.stdout)
+    if counts.len() != 2 { fail Error.InvalidOutput { what: "git rev-list" } }
+    try { Drift { ahead: std.num.parse_u64(counts[0])?, behind: std.num.parse_u64(counts[1])? } } catch { _ => fail Error.InvalidOutput { what: "git rev-list" } }
+}
+
+/// The latest commits, without those `since` has.
+priv fn log(dir: str, since: Option<viz.types.CommitId>) -> Vec<CommitInfo> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = ["rev-list", "--no-commit-header", "--format=%H%x00%at%x00%s", "--max-count=$LISTED", "HEAD"]
+    if since is .Some(id) { args.push("^$id") }
+    args.push("--")
+    let out: Vec<CommitInfo> = []
+    for line in std.text.lines(run_git(dir, args)?.stdout) {
+        let parts = std.text.splitn(line, "\0", 3)
+        if parts.len() != 3 { fail Error.InvalidOutput { what: "git rev-list" } }
+        let seconds = std.num.parse_i64(parts[1]) catch { _ => fail Error.InvalidOutput { what: "git rev-list" } }
+        out.push(CommitInfo { id: commit_id(parts[0])?, summary: parts[2].clone(), at: viz.types.Moment { ms: seconds * 1000 } })
+    }
+    out
+}
+
+/// The commit that `rev` names, if there is one.
+priv fn commit_at(dir: str, rev: str) -> Option<viz.types.CommitId> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if asks(dir, ["rev-parse", "--verify", "--quiet", "$rev^{commit}"])? is .Some(id) { .Some(commit_id(id)?) } else { .None }
+}
+
+priv fn commit_id(text: str) -> viz.types.CommitId fails { Error } {
+    viz.types.CommitId.parse(text) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git" } }
+}
+
+/// What Git answers. `None` if it has nothing to say, or only shakes its head.
+priv fn asks(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run_git(dir, args) catch { Error.Git { stderr } if stderr.is_empty() => return .None, _ => ? }
+    let said = std.text.trim(output.stdout)
+    if said.is_empty() { .None } else { .Some(said) }
+}

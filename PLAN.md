@@ -12,7 +12,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 ## Built so far (brief)
 
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Enter` again cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
-- **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, whole-turn & whole-thread diff review (`Ctrl+X G`, `viz diff`) with `Tab` line-quoting, selective `undo` / `redo`.
+- **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, a Git panel beside the conversation (`Ctrl+X G`, `viz diff`, `viz checkout`) that shows the branch, uncommitted work, a commit, the thread or its last turn, with `Tab` line-quoting, selective `undo` / `redo`.
 - **Threads on other machines:** every thread of every linked machine is in one list, the latest used first. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
@@ -37,7 +37,7 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 ## Roadmap (what's next)
 
 ### 0. Git panel
-Review, commit, merge and clean up worktrees in a pane beside the conversation: [PLAN-GIT.md](PLAN-GIT.md). It takes over `/diff`.
+Looking is built. Next: commit, push, merge and clean up worktrees from it: [PLAN-GIT.md](PLAN-GIT.md).
 
 ### 1. Several machines, continued
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:

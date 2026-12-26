@@ -8,9 +8,15 @@ pub service Git {
     /// Where the repository around `dir` was cloned from. `None` if it wasn't.
     fn origin(dir: str) -> Option<Origin> fails { Error }
     /// A new worktree on `branch`, which is made if there is none.
-    fn add_worktree(dir: str, branch: str) -> Worktree fails { Error }
+    fn add_worktree(dir: str, branch: viz.types.BranchName) -> Worktree fails { Error }
+    /// The branch checked out around `dir`. `None` outside Git, and when a commit is checked out by itself.
+    fn branch(dir: str) -> Option<viz.types.BranchName> fails { Error }
     /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
     fn follow(dir: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error }
+    /// How the checkout stands. This and `files` can be asked while a turn is followed.
+    fn checkout(watch: Watch) -> Checkout fails { Error }
+    fn files(watch: Watch, at: Point) -> Tree fails { Error }
+    /// How the files are now, for whoever follows them from one moment to the next.
     fn snapshot(watch: Watch) -> Tree fails { Error }
     fn compare(watch: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error }
     /// Keeps a snapshot as the start or end of a stretch, replacing the one there.
@@ -32,11 +38,20 @@ pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     fn origin(from: str) -> Option<Origin> fails { Error } {
         try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
+    fn add_worktree(from: str, branch: viz.types.BranchName) -> Worktree fails { Error } {
         try { add_worktree(dir, from, branch)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
+        try { branch_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
         try { watch(from, thread)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn checkout(w: Watch) -> Checkout fails { Error } {
+        try { w.checkout()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn files(w: Watch, at: Point) -> Tree fails { Error } {
+        try { w.files(at)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn snapshot(w: Watch) -> Tree fails { Error } {
         try { w.take()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }

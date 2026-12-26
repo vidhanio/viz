@@ -549,6 +549,93 @@ test "a notice reaches clients and is no part of the thread, in either version" 
     }
 }
 
+/// Has an agent of thread `id` run each command, a turn each.
+priv fn works_through(id: str, commands: [str]) needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed } {
+    for command in commands { let _ = sh("send $id 'run $command'")?; settle() }
+}
+
+/// The files a patch is about, each with its first letter as Git has it for new and deleted ones.
+fn patched(patch: str) -> str {
+    let out: Vec<str> = []
+    for line in std.text.lines(patch) { if line.starts_with("diff --git a/") { let names = line["diff --git a/".len..].clone(); out.push(std.text.split(names, " b/")[0].clone()) } }
+    std.text.join(out, " ")
+}
+
+test "a folder is looked at from every side, and says what comes next" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        std.sys.write_text("/repo/old", "one\n")?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            // Before the first commit everything is new.
+            assert patched(sh("diff --uncommitted $id")?) == "old" && sh("diff --branch $id")? == sh("diff --uncommitted $id")?
+            assert sh("checkout $id")? == "branch\tmain\nnext\tCommit 1 file"
+            assert sh("diff $id")?.starts_with("viz: viz has no snapshots of that")
+            works_through(id, ["git commit Begin", "git push"])?
+            assert sh("diff --uncommitted $id")? == "" && sh("checkout $id")?.contains("next\tNothing to commit, push or merge")
+            works_through(id, ["git switch fix/login", "echo a > made", "git commit Make it", "echo two > old"])?
+
+            assert patched(sh("diff $id")?) == "made old"
+            assert patched(sh("diff --branch $id")?) == "made old"
+            assert patched(sh("diff --uncommitted $id")?) == "old"
+            assert patched(sh("diff --turn 4 $id")?) == "made" && patched(sh("diff --turn 6 $id")?) == "old"
+            let stands = sh("checkout $id")?
+            assert stands.contains("branch\tfix/login\nbase\tmain\t1 ahead, 0 behind\nnext\tCommit 1 file\n") && stands.contains("\tMake it") && !stands.contains("Begin")
+            let lines = std.text.split(stands, "\n")
+            let commit = std.text.split(lines[lines.len() - 1], "\t")[0].clone()
+            assert patched(sh("diff --commit $commit $id")?) == "made" && sh("diff --commit $commit $id")?.contains("+a")
+            assert sh("diff --commit 0000 $id")? == "viz: there is no commit 0000 here"
+            assert sh("diff --branch --uncommitted $id")? == "viz: choose one of --uncommitted, --branch, --commit and --turn"
+
+            // Then what is left is to merge it, or to push what was pushed before.
+            works_through(id, ["git commit Change it"])?
+            assert sh("checkout $id")?.contains("base\tmain\t2 ahead, 0 behind\nnext\tMerge 2 commits into main")
+            works_through(id, ["git push", "echo b > made", "git commit Again"])?
+            assert sh("checkout $id")?.contains("upstream\t1 ahead, 0 behind\nnext\tPush 1 commit")
+            let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+            works_through(id, ["git switch next"])?
+            repo.aim(viz.types.BranchName.new("fix/login"))?
+            assert sh("checkout $id")?.contains("branch\tnext\nbase\tfix/login\t0 ahead, 0 behind\nnext\tNothing")
+
+            // Every thread in the folder is on its branch, and nobody else.
+            let other = sh("new --branch apart other")?
+            let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+            for thread in threads {
+                let want = if "${thread.id}" == id { "next" } else if "${thread.id}" == other { "apart" } else { continue }
+                assert thread.branch == .Some(viz.types.BranchName.new(want))
+            }
+            for name in ["a..b", "-b", "x.lock", "a b", "/a", "a//b", "@", "a/.b"] { assert (try viz.types.BranchName.parse(name)) is .Err(_) }
+        }
+    }
+}
+
+test "git failing while someone looks says so, and looking again works" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf(if seed % 2 == 0 { "Git.checkout" } else { "Git.files" }, seed / 2),
+    } {
+        let config = settings(seed)?
+        provide { viz.git.Git.Faulty } {
+            provide { Links.None, InMemory(config, seed) } {
+                let id = sh("new t")?
+                std.sys.write_text("/repo/made", "hi\n")?
+                let failed = 0u64
+                for ask in ["checkout", "checkout", "diff --uncommitted", "diff --branch", "diff --uncommitted"] {
+                    let said = sh("$ask $id")?
+                    if said.starts_with("viz: ") { failed += 1; said = sh("$ask $id")? }
+                    assert said.contains(if ask == "checkout" { "Commit 1 file" } else { "+hi" })
+                }
+                assert failed == if viz.fault.Fate.struck() { 1 } else { 0 }
+            }
+        }
+    }
+}
+
 priv enum Asked {
     ByCli(str)
     Internal(str)
@@ -580,7 +667,14 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
         .Stop => .ByCli("stop 1")
         .Undo { .. } => .ByCli("undo --from 2 1")
         .Redo => .ByCli("redo 1")
-        .Diff { .. } => .ByCli("diff --turn 2 1")
+        .Look { view } => .ByCli(match view {
+            .Thread => "diff 1"
+            .Turn { .. } => "diff --turn 2 1"
+            .Branch => "diff --branch 1"
+            .Uncommitted => "diff --uncommitted 1"
+            .Commit { .. } => "diff --commit c0ffee 1"
+        })
+        .Checkout => .ByCli("checkout 1")
         .Set { .. } => .ByCli("set --harness mock --model large --effort high --mode plan --option foo=bar 1")
         .Settings { .. } => .ByCli("settings --harness mock 1")
         .Answer { .. } => .ByCli("answer 1 2 teal")
@@ -604,7 +698,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
     let samples: Vec<viz.protocol.Request> = [
         .Threads,
         .Create { wish: viz.protocol.Wish {
-            on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), branch: .Some("work"),
+            on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), branch: .Some(viz.types.BranchName.new("work")),
             harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
             picks: [
                 viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
@@ -629,7 +723,12 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Stop },
         .To { thread, ask: .Undo { from: .Some(turn) } },
         .To { thread, ask: .Redo },
-        .To { thread, ask: .Diff { turn: .Some(turn) } },
+        .To { thread, ask: .Look { view: .Thread } },
+        .To { thread, ask: .Look { view: .Turn { turn } } },
+        .To { thread, ask: .Look { view: .Branch } },
+        .To { thread, ask: .Look { view: .Uncommitted } },
+        .To { thread, ask: .Look { view: .Commit { commit: viz.types.CommitId.new("c0ffee") } } },
+        .To { thread, ask: .Checkout },
         .To { thread, ask: .Set { harness: .Some(mock.clone()), picks: [
             viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
             viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },

@@ -48,7 +48,7 @@ fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
 }
 
 /// A key as a label: `model` is Model.
-priv fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.text.upper(key[0..1])}${key[1..]}" } }
+fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.text.upper(key[0..1])}${key[1..]}" } }
 
 priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
     v.row(width: .Fill, height: cells(1)) { v =>

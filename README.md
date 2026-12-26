@@ -60,7 +60,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Cut it off for that instead | Enter again, with nothing written, or Ctrl+X S |
 | Edit what is waiting | ↑ at the top of the prompt |
 | Move by visible row, recall earlier prompts | ↑ ↓ |
-| Review what the thread changed, or again for only its last turn | Ctrl+X G, `/diff` |
+| Git panel: open it, go to it, close it | Ctrl+X G, `/git` |
 | Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
 | Stop | Esc twice |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines. One about a page has a link to click |
@@ -100,11 +100,26 @@ system prompt over ACP, such as Claude and Codex, get it there. Others read it a
 
 ## Review
 
-Ctrl+X G shows everything that changed since the thread began, in place of the conversation, and once more only what its last
-turn did. ↑ ↓ move from line to line, and a click marks one. Tab puts that line, or whatever is selected with the mouse, into the
+Ctrl+X G opens the Git panel beside the conversation. It shows the branch and what it goes into, how many commits there are to push
+(`↑`) or pull (`↓`), the files that changed, and at the bottom the next step, or why there is none.
+
+← → choose what to compare: the whole **branch**, what is **uncommitted**, the **thread** since it began, or its last **turn**. It opens on the
+branch in a worktree, and on the thread in a shared folder. There a thread's changes include those of others; a turn's own do
+too while it ran.
+
+↑ ↓ go from file to file and show the diff of each. Enter goes into it, to move from line to line, and Enter again back out. Under the
+files of a branch are its commits, and Enter shows only that one. Tab puts the line, or whatever is selected with the mouse, into the
 prompt with its file and number. Write what you think under it, quote as many as you like, and send it like any other message.
-Esc goes back. `viz diff "$id"` prints the same as a patch, and `--turn TURN` a single turn's. In a folder shared with others, a
-thread's changes include theirs; a turn's own do too while it ran.
+`f` gives the panel the whole width and takes it back. Esc returns to the prompt and leaves the panel open, Ctrl+X G closes it, and
+Ctrl+R brings back the session pane. Below 100 columns it takes the place of the conversation.
+
+```console
+viz diff "$id"                 # since the thread began, as a patch
+viz diff "$id" --uncommitted   # or --branch, --commit ID, --turn TURN
+viz checkout "$id"             # branch, base, commits to push or pull, and the next step
+```
+
+A branch goes into what `branch.NAME.gh-merge-base` says in Git's configuration, or else into `main` or `master`.
 
 ## Undo
 

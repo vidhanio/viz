@@ -93,10 +93,11 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Harder => return s.want(.Step { key: viz.settings.EFFORT.clone() })
         .Search => return .Ask(.Search { query: argument.clone() })
         .Tree => s.left = !s.left
-        .Info => s.show_info = .Some(!s.info_visible)
+        .Info => { s.side = if s.info_visible { .Closed } else { .Session }; s.panel.focused = false }
+        .Git => return s.toggle_git()
         .Details => s.details = !s.details
         .Now if argument.is_empty() => return s.submit(true)
-        .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo | .Diff => {
+        .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             return .Ask(.To { thread, ask: match cmd {
                 .Stop => .Stop
@@ -107,7 +108,6 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
                 .Delete => .Delete
                 .Now => .Send { prompt: argument.clone(), hurry: true }
                 .Unsend => .Unsend
-                .Diff => return s.next_review(thread)
                 _ => {
                     if s.model.questions.is_empty() { s.toast = .Some(.Bad("No pending question")); return .Draw }
                     .Answer { question: s.model.questions[0].id, answer: .None }
@@ -208,9 +208,9 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     // Holding Ctrl for the next key is a key of its own to Kitty.
     if kind == terminal.KEY_RELEASE || code >= MODIFIERS && code < MODIFIERS + 14 { return .None }
     s.toast = .None
-    let marked = s.timeline.selected()
-    let selection = s.timeline.marked
-    if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.timeline.marked = .None }
+    let marked = s.selected()
+    let quotable = s.panel.timeline.marked
+    if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.unmark() }
     let armed = s.armed.take()
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
@@ -222,7 +222,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     }
     if s.info_only() {
         if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
-            s.show_info = .Some(false)
+            s.side = .Closed
             return .Draw
         }
         return .None
@@ -241,6 +241,7 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     for bind in Command.binds() {
         if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
     }
+    if s.in_panel() { return s.panel_key(code, mods, quotable) }
     if s.popup is .None && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
         if s.typing_answer() && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) { let _ = s.move_row(if code == terminal.KEY_UP { .Up } else { .Down }, (mods & terminal.MOD_SHIFT) != 0); return .Draw }
         return s.answer(.Press { code, mods })
@@ -249,7 +250,6 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
         if !marked.is_empty() {}
         else if s.popup is .Some { s.dismiss() }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
-        else if s.review is .Some { s.close_review() }
         else if s.scroll > 0 { s.scroll = 0 }
         else if s.busy() {
             if armed is .Some(.Stop) { return s.run_command(.Stop, "") }
@@ -269,10 +269,6 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
             return .Draw
         }
         if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
-        if s.review is .Some && s.popup is .None {
-            if code == terminal.KEY_TAB { s.quote(selection) } else { s.move_line(if code == terminal.KEY_UP { .Up } else { .Down }) }
-            return .Draw
-        }
         if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {

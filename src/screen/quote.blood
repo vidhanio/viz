@@ -1,0 +1,83 @@
+/// Lines of files in a timeline, and how they are quoted. What is written under a quote is sent like anything else, so a review
+/// is an ordinary message.
+namespace viz.screen
+
+/// The first row showing `place`.
+fn Timeline.row_of(t: Timeline, place: Option<Place>) -> Option<u64> {
+    if place is .None { return .None }
+    t.lines.find_index({ line => line.place == place })
+}
+
+/// The first row of the nearest other line above or below `row`.
+fn Timeline.line_past(t: Timeline, row: u64, way: Way) -> Option<u64> {
+    let here: Option<Place> = if row < t.lines.len() { t.lines[row].place.clone() } else { .None }
+    if way is .Down {
+        for i in row + 1..t.lines.len() { if t.lines[i].place is .Some && t.lines[i].place != here { return .Some(i) } }
+        return .None
+    }
+    let i = std.num.min(row, t.lines.len())
+    while i > 0 {
+        i -= 1
+        if t.lines[i].place is .Some && t.lines[i].place != here { return t.row_of(t.lines[i].place) }
+    }
+    .None
+}
+
+/// Puts `text` at the end of the prompt, with room to write under it.
+fn Screen.quote(mut s: Screen, text: str) {
+    if text.is_empty() { return }
+    let _ = s.with_editor() { mut e =>
+        let draft = e.text()
+        let gap = if draft.is_empty() || draft.ends_with("\n\n") { "" } else if draft.ends_with("\n") { "\n" } else { "\n\n" }
+        e.go(draft.len(), false)
+        e.insert("$gap$text\n")
+    }
+}
+
+/// A line of a file as it is quoted.
+priv struct Quoted { place: Place, sign: str, text: str }
+
+/// The lines of files between two positions, whole, under where they are.
+fn Timeline.quoted(t: Timeline, from: u64, to: u64) -> str {
+    let lines: Vec<Quoted> = []
+    let start = 0u64
+    for i in 0..t.lines.len() {
+        let line = t.lines[i]
+        let end = start + line.text.len()
+        if start >= to { break }
+        if end >= from && line.place is .Some(place) && !lines.any({ q => q.place == place }) {
+            let sign = match line.ink { .Added => "+", .Removed => "-", _ => " " }
+            lines.push(Quoted { place: place.clone(), sign, text: t.whole(place) })
+        }
+        start = end + 1
+    }
+    let blocks: Vec<str> = []
+    let first = 0u64
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && lines[i + 1].place.path == lines[first].place.path { continue }
+        blocks.push(block(lines[first..i + 1]))
+        first = i + 1
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+/// All of a line, however many rows it takes.
+priv fn Timeline.whole(t: Timeline, place: Place) -> str {
+    let out = ""
+    for line in t.lines {
+        if line.place != .Some(place.clone()) { continue }
+        out.push(line.gap ?? "")
+        out.push(line.text[line.lead..])
+    }
+    out
+}
+
+/// Lines of one file. They are numbered as in the file now, unless they are all gone from it.
+priv fn block(lines: [Quoted]) -> str {
+    let kept = [q.place.line for q in lines if !q.place.gone]
+    let numbers = if kept.is_empty() { [q.place.line for q in lines] } else { kept.clone() }
+    let (first, last) = (numbers[0], numbers[numbers.len() - 1])
+    let where = if first == last { "$first" } else { "$first-$last" }
+    let said = std.text.join(["> ${q.sign} ${q.text}" for q in lines], "\n")
+    "${lines[0].place.path}:$where${if kept.is_empty() { " (removed)" } else { "" }}\n$said"
+}

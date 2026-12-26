@@ -21,8 +21,11 @@ pub trait Id {
     fn number(id: Self) -> i64
 }
 
+/// Which texts a name may be, if not those of `is_name`: `like: "branch"` asks `is_branch`. `what` says so to people.
+struct NameAttrs { like: str = "", what: str = "" }
+
 @deriver(
-    viz.types.derive_name,
+    viz.types.derive_name, attrs: viz.types.NameAttrs,
     outputs: [
         "default", "fn {T}.new", "fn {T}.parse", "impl std.Show for {T}", "impl std.Json for {T}", "impl cli.Value for {T}",
         "impl sql.ToVal for {T}", "impl sql.Param for {T}", "impl sql.FromVal for {T}",
@@ -32,15 +35,19 @@ pub trait Id {
         viz.types.wire.name_show, viz.types.wire.name_to_json, viz.types.wire.name_from_json, viz.types.wire.name_from_json_at,
         viz.types.wire.name_absent, viz.types.wire.name_read, viz.types.wire.one, viz.types.wire.no_choices,
         viz.types.wire.name_to_val, viz.types.wire.name_from_val, viz.types.wire.name_write_sql,
+        viz.types.is_name, viz.types.is_branch, viz.types.is_commit,
     ],
 )
 pub trait Name {
-    /// Only for text that `is_name` allows.
+    /// Only for text that it `allows`.
     fn of(text: str) -> Self
     fn text(name: Self) -> str
+    fn allows(text: str) -> bool
+    /// What it has to be, for people.
+    fn what() -> str
 }
 
-/// A name that can't be a bot's or a harness's.
+/// Text that can't be such a name.
 @derive(Copy, Eq, Show)
 pub struct BadName {}
 
@@ -48,6 +55,27 @@ pub struct BadName {}
 pub fn is_name(text: str) -> bool {
     if text.len == 0 || text.len > 64 || text.byte(0) == '-' { return false }
     for i in 0..text.len { if !is_name_byte(text.byte(i)) { return false } }
+    true
+}
+
+/// What Git allows a branch to be called, by `git check-ref-format --branch`.
+pub fn is_branch(text: str) -> bool {
+    if text.len == 0 || text.byte(0) == '-' || text.byte(text.len - 1) == '.' || text == "@" || text == "HEAD" { return false }
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b <= ' ' || b == 0x7F || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == 0x5C { return false }
+        let before: u8 = if i == 0 { '/' } else { text.byte(i - 1) }
+        if before == '/' && (b == '/' || b == '.') || before == '.' && b == '.' || before == '@' && b == '{' { return false }
+        // No part of it may end in `.lock`.
+        if (i + 1 == text.len || text.byte(i + 1) == '/') && (b == '/' || i >= 4 && text[..i + 1].ends_with(".lock")) { return false }
+    }
+    true
+}
+
+/// A commit by its hash, or by enough of its first digits.
+pub fn is_commit(text: str) -> bool {
+    if text.len < 4 || text.len > 64 { return false }
+    for i in 0..text.len { let b = text.byte(i); if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
     true
 }
 
@@ -71,9 +99,9 @@ pub fn viz.types.wire.id_from_val<T: Id>(v: sql.Val) -> T fails { sql.Error } { 
 pub fn viz.types.wire.id_write_sql<T: Id>(id: T, mut b: sql.QueryBuilder) { b.push_to_val(Id.number<T>(id)) }
 
 /// For a name already known to be good. `parse` is for text from outside.
-pub fn viz.types.wire.name_new<T: Name>(text: str) -> T requires is_name(text) { Name.of<T>(text) }
+pub fn viz.types.wire.name_new<T: Name>(text: str) -> T requires Name.allows<T>(text) { Name.of<T>(text) }
 pub fn viz.types.wire.name_parse<T: Name>(text: str) -> T fails { BadName } {
-    if !is_name(text) { fail BadName {} }
+    if !Name.allows<T>(text) { fail BadName {} }
     Name.of<T>(text)
 }
 pub fn viz.types.wire.name_show<T: Name>(name: T, mut s: str) { s.push(Name.text<T>(name)) }
@@ -87,7 +115,7 @@ pub fn viz.types.wire.name_from_json_at<T: Name>(bytes: [u8], mut at: u64, depth
 pub fn viz.types.wire.name_absent<T: Name>() -> T fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a name", found: .Missing } }
 pub fn viz.types.wire.name_read<T: Name>(move texts: Vec<str>) -> T fails { cli.ValueError } {
     let text: str = cli.Value.read(move texts)?
-    viz.types.wire.name_parse<T>(text) catch { BadName {} => fail cli.ValueError { text, expected: "a name made of letters, digits, - and _" } }
+    viz.types.wire.name_parse<T>(text) catch { BadName {} => fail cli.ValueError { text, expected: Name.what<T>() } }
 }
 pub fn viz.types.wire.name_to_val<T: Name>(name: T) -> sql.Val { .Text(Name.text<T>(name)) }
 pub fn viz.types.wire.name_from_val<T: Name>(v: sql.Val) -> T fails { sql.Error } {

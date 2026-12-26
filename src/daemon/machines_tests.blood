@@ -81,6 +81,35 @@ test "a thread on another machine is used like any other, and does its work ther
     }
 }
 
+test "the folder of a thread on another machine is looked at like one here" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let id = sh("new --on laptop --dir /repo far")?
+                    for command in ["echo hi > old", "git commit Begin", "git switch fix", "echo a > made", "git commit Make it", "echo ho > old"] {
+                        let _ = sh("send $id 'run $command'")?
+                        settle()
+                    }
+                    assert patched(sh("diff --uncommitted $id")?) == "old" && patched(sh("diff --branch $id")?) == "made old"
+                    let stands = sh("checkout $id")?
+                    assert stands.contains("branch\tfix\nbase\tmain\t1 ahead, 0 behind\nnext\tCommit 1 file")
+                    let lines = std.text.split(stands, "\n")
+                    assert patched(sh("diff --commit ${std.text.split(lines[lines.len() - 1], "\t")[0]} $id")?) == "made"
+                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+                    assert called(threads, "far")?.branch == .Some(viz.types.BranchName.new("fix"))
+                }
+            }
+        }
+    }
+}
+
 test "an agent hands work to another machine and waits for it" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {

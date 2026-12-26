@@ -174,10 +174,8 @@ priv fn headline(thought: str) -> str {
 
 fn Screen.measure(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: s.gutter }
-    if s.review is .Some(open) { t.review(open) } else {
-        if s.chatting() { s.write_chat(mut t) } else { s.write_turns(mut t) }
-        s.write_questions(mut t)
-    }
+    if s.chatting() { s.write_chat(mut t) } else { s.write_turns(mut t) }
+    s.write_questions(mut t)
     if s.scroll > 0 && s.timeline.width == width && t.lines.len() > s.timeline.lines.len() {
         s.scroll += t.lines.len() - s.timeline.lines.len()
     }
@@ -187,7 +185,6 @@ fn Screen.measure(mut s: Screen, width: u64) {
         if t.selected() != s.timeline.selected() { t.marked = .None; s.held = .None }
     }
     s.timeline = t
-    if s.review is .Some(Review { at: .None, .. }) && s.timeline.line_from(0, s.timeline.lines.len()) is .Some(row) { s.point_at(row) }
 }
 
 /// Whether the open thread reads as a chat: it is a bot's, and nobody asked for details.

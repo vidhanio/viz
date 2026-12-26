@@ -91,7 +91,8 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Answer { question, answer } => w.answer(thread, question, answer)
         .Undo { from } => w.undo_turns(thread, from)?
         .Redo => w.redo_turns(thread)?
-        .Diff { turn } => w.changes(thread, turn)?
+        .Look { view } => w.look(thread, view)?
+        .Checkout => w.checkout(thread)?
         .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?
