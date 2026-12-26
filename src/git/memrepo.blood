@@ -345,3 +345,39 @@ priv fn MemRepo.read(r: MemRepo, name: str) -> Option<str> needs { std.sys.Fs } 
 priv fn MemRepo.write(r: MemRepo, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     write_in("${r.root}/.git", Held { path: name.clone(), text: text.clone() })?
 }
+
+/// What a bundle holds: the whole branch, latest commit first, and the files as they are.
+@derive(std.Json)
+priv struct Packed { commits: Vec<Held>, work: Listing, fork: Option<viz.types.CommitId> }
+
+/// Bundles the branch and its files.
+fn MemRepo.pack(r: MemRepo, base: Option<viz.types.BranchName>) -> Bundle needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let commits: Vec<Held> = if r.head()? is .Some(head) { [Held { path: "$id", text: std.json.encode(r.saved(id)?) } for id in r.line(head)?] } else { [] }
+    let joined = r.joins()?
+    let fork: Option<viz.types.CommitId> = if joined is .Some(j) { .Some(j.1.clone()) } else { .None }
+    let snapshot = Packed { commits, work: listing(r.top)?, fork }
+    Bundle {
+        branch: r.branch()?, base: if joined is .Some(j) { .Some(j.0.name.clone()) } else { base.clone() },
+        data: std.json.encode(snapshot),
+    }
+}
+
+/// Lays a bundle out in a new worktree.
+fn MemRepo.unpack(r: MemRepo, state: str, b: Bundle) -> Worktree needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let packed = std.json.decode<Packed>(b.data) catch { _ => fail Error.InvalidOutput { what: "a bundle" } }
+    let local = r.branches()?
+    let branch = b.name_among(local)?
+    let path = worktree_path(state, r.root, branch)
+    if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
+    for item in packed.commits { r.write("commits/${item.path}", item.text)? }
+    let there = MemRepo { top: path.clone(), root: r.root.clone() }
+    write_in(path, Held { path: ".git", text: "gitdir: ${r.root}" })?
+    there.write(there.head_file(), "$branch")?
+    if !packed.commits.is_empty() { there.write("heads/$branch", packed.commits[0].path)? }
+    if b.base is .Some(name) {
+        there.aim(name)?
+        if packed.fork is .Some(id) && !local.any({ item => item.name == name }) { there.write("heads/$name", "$id")? }
+    }
+    lay_out(path, Listing { files: [] }, packed.work)?
+    Worktree { path, root: r.root.clone() }
+}

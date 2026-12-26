@@ -1,0 +1,89 @@
+/// Threads on their way to another machine. What was sent is kept until that machine has it, so that sending it again sends the same.
+namespace viz.store
+
+/// Writes down what `thread` leaves with. Until it arrived or came back, nothing here can change it.
+pub fn prepare_move(thread: viz.types.ThreadId, machine: viz.types.MachineName, parcel: viz.protocol.Parcel) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.encode(parcel)
+    let _ = sql"INSERT INTO moves (thread, machine, key, body) VALUES ($thread, $machine, ${parcel.key}, $body)".exec()?
+}
+
+/// Whether it is on its way.
+pub fn moving(thread: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT EXISTS (SELECT 1 FROM moves WHERE thread = $thread)".scalar<bool>()?
+}
+
+/// The thread that left for `machine` under `key`.
+pub fn moving_to(machine: viz.types.MachineName, key: viz.types.StartKey) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT thread FROM moves WHERE machine = $machine AND key = $key".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// What `thread` left for `machine` with.
+pub fn pending(thread: viz.types.ThreadId, machine: viz.types.MachineName) -> Option<viz.protocol.Parcel> needs { sql.Db } fails { sql.Error } {
+    let .Some(body) = sql"SELECT body FROM moves WHERE thread = $thread AND machine = $machine".scalar_opt<str>()? else { return .None }
+    .Some(read<viz.protocol.Parcel>(body)?)
+}
+
+/// Threads that `machine` may or may not have got.
+pub fn retry_moves(machine: viz.types.MachineName) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.column<viz.types.ThreadId>(sql"SELECT thread FROM moves WHERE machine = $machine AND retry = 1")?
+}
+
+/// Nobody knows whether it arrived, so it is sent again until someone does.
+pub fn retry_move(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE moves SET retry = 1 WHERE key = $key".exec()?
+}
+
+/// It never arrived, and stays here.
+pub fn abandon_move(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM moves WHERE key = $key".exec()?
+}
+
+/// It arrived as `far`. Here it keeps its number, parent and children, and its reminders are for `machine` to give.
+pub fn moved(thread: viz.types.ThreadId, machine: viz.types.MachineName, key: viz.types.StartKey, far: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        if tx.exec(sql"DELETE FROM moves WHERE thread = $thread AND key = $key")? == 1 {
+            let _ = tx.exec(sql"DELETE FROM timers WHERE thread = $thread")?
+            let _ = tx.exec(sql"DELETE FROM seats WHERE thread = $thread")?
+            let _ = tx.exec(sql"INSERT INTO away (thread, machine, standing, far) VALUES ($thread, $machine, 'there', $far)")?
+        }
+    }?
+}
+
+/// Whether its owner named it.
+pub fn locked(thread: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title_locked FROM threads WHERE id = $thread".scalar<bool>()?
+}
+
+/// Takes in a thread of another machine, to work in `at`: all of it, or nothing. No harness here has a session for it yet.
+pub fn import_thread(p: viz.protocol.Parcel, at: viz.git.Worktree, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let thread = tx.scalar<viz.types.ThreadId>(sql"""
+            INSERT INTO threads (title, title_locked, repo, cwd, harness, started_as, updated_at)
+            VALUES (${p.title}, ${p.title_locked}, ${at.root}, ${at.path}, ${p.harness}, ${p.key}, $now) RETURNING id
+        """)?
+        let picks = std.json.encode(p.picks)
+        let _ = tx.exec(sql"INSERT INTO seats (thread, harness, picks) VALUES ($thread, ${p.harness}, $picks)")?
+        for past in p.turns {
+            let t = past.turn
+            let .Some(end) = t.ending else { fail sql.Error.Decode }
+            let status = end.how.status()
+            let error: Option<str> = if end.how is .Failed { error: why } { .Some(why.clone()) } else { .None }
+            let source: Option<str> = if t.source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
+            let turn = tx.scalar<viz.types.TurnId>(sql"""
+                INSERT INTO turns (thread, status, prompt, source, started_at, ended_at, error)
+                VALUES ($thread, $status, ${t.prompt}, $source, ${t.started_at}, ${end.at}, $error) RETURNING id
+            """)?
+            let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, ${t.prompt})")?
+            for place in 0..past.entries.len() {
+                let body = std.json.encode(past.entries[place])
+                let words = past.entries[place].words()
+                let id = tx.scalar<i64>(sql"INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body) RETURNING id")?
+                let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
+            }
+        }
+        for timer in p.reminders {
+            let _ = tx.exec(sql"INSERT INTO timers (thread, due_at, prompt) VALUES ($thread, ${timer.due_at}, ${timer.prompt})")?
+        }
+        thread
+    }?
+}

@@ -1,6 +1,9 @@
 /// What clients and the daemon say to each other: one JSON value per line.
 namespace viz.protocol
 
+/// The longest request a daemon reads, in bytes. Only a thread that moves comes near it.
+pub const LONGEST: u64 = 128 * 1024 * 1024
+
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
@@ -16,12 +19,19 @@ pub enum Request {
     Harnesses { on: Option<viz.types.MachineName> = .None }
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
     Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
+    /// What is planned, on every machine.
     Timers
-    Forget { timer: viz.types.TimerId }
+    /// What one machine's viz asks of another's for `Timers`.
+    TimersHere
+    /// The repositories threads worked in, here or `on` another machine.
+    Repos { on: Option<viz.types.MachineName> = .None }
+    Forget { timer: viz.types.TimerId, on: Option<viz.types.MachineName> = .None }
     /// Finds old turns by their words, on every machine.
     Search { query: str }
     /// What one machine's viz asks of another's for `Create`. The answer is the same.
     Host { order: viz.away.Order }
+    /// The same for `Ask.Move`. The answer is `Created`, however often it is sent.
+    ReceiveMove { parcel: Parcel }
     /// What one machine's viz asks of another's for `Search`.
     SearchHere { query: str }
 }
@@ -31,6 +41,8 @@ pub enum Request {
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Ask {
     Show
+    /// Has it carry on `to` another machine, in `dir` over there or in that machine's checkout of the same repository.
+    Move { to: viz.types.MachineName, dir: Option<str> = .None }
     /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
     Send { prompt: str, hurry: bool = false }
     /// Cuts the running turn off for what is waiting.
@@ -83,6 +95,31 @@ pub enum Ask {
     Discord { action: viz.connector.discord.Action }
 }
 
+/// A repository that threads worked in.
+@derive(Eq, Show, std.Json)
+pub struct Repo { pub path: str, pub origin: Option<viz.git.Origin> = .None }
+
+/// A timer of `machine`, or of this one. `timer` has the numbers it goes by over there; `thread` is the number here, if the
+/// thread was ever listed here.
+@derive(Eq, Show, std.Json)
+pub struct Scheduled { pub timer: viz.store.Timer, pub thread: Option<viz.types.ThreadId>, pub machine: Option<viz.types.MachineName> = .None }
+
+/// All of a thread, on its way to another machine. Its harness starts afresh there and is told what was said, as sessions can't move.
+@derive(Eq, Show, std.Json)
+pub struct Parcel {
+    /// The same parcel always makes the same thread, however often it comes.
+    pub key: viz.types.StartKey
+    pub site: viz.away.Site
+    pub title: str
+    pub title_locked: bool
+    pub harness: viz.types.HarnessName
+    pub picks: Vec<viz.settings.Pick>
+    pub turns: Vec<PastTurn>
+    pub reminders: Vec<viz.store.Timer>
+    /// `None` if it worked outside Git.
+    pub bundle: Option<viz.git.Bundle>
+}
+
 /// What is wanted of a new thread.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 pub struct Wish {
@@ -132,7 +169,9 @@ pub enum Reply {
     Drafted { message: str }
     /// The answer to `DraftPr`. No pull request was opened.
     DraftedPr { title: str, body: str }
-    Timers { timers: Vec<viz.store.Timer> }
+    Repos { repos: Vec<Repo> }
+    /// Soonest first. `silent` machines couldn't be asked.
+    Timers { timers: Vec<Scheduled>, silent: Vec<viz.types.MachineName> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
     /// The answer to `SearchHere`, with the threads that `hits` are in.

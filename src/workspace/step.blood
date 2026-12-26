@@ -31,6 +31,8 @@ enum Purpose {
     Relay { thread: viz.types.ThreadId }
     /// Someone wants to know what it offers.
     Browse
+    /// A thread of ours is to go there. `first` as long as it can't have got it.
+    Transfer { thread: viz.types.ThreadId, key: viz.types.StartKey, first: bool }
     Search(Hunt)
 }
 
@@ -67,7 +69,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     .Answered(match request {
-        .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, now)? }
+        .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, key, now)? }
         .Create { wish } => return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
         .Branches { from, on: .Some(machine), dir } => match site_on(machine, from, dir) {
             .Ok(site) => return browse(machine, .BranchesHere { site })
@@ -76,15 +78,22 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Branches { from, on: .None, dir } => bases(dir_of(from, dir))
         .BranchesHere { site } => match directory(site)? { .Ok(dir) => bases(dir), .Err(why) => refused(why) }
         .Host { order } => return w.receive(order, now)?
+        .ReceiveMove { parcel } => w.take_in(parcel, now)?
         .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
         .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
         .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
         .Settings { on: .None, harness } => return w.offers(harness)
-        .Search { query } => return w.hunt(query)?.next()
+        .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })
         .SearchHere { query } => found_here(query)?
         .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
-        .Timers => .Timers { timers: viz.store.timers()? }
-        .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
+        .Repos { on: .Some(machine) } => return browse(machine, .Repos {})
+        .Repos { on: .None } => .Repos { repos: [viz.protocol.Repo {
+            path: path.clone(), origin: viz.git.Git.origin(path) ?? .None,
+        } for path in viz.store.repositories()?] }
+        .Timers => return w.gather(.Timers(scheduled()?))
+        .TimersHere => .Timers { timers: scheduled()?, silent: [] }
+        .Forget { timer, on: .Some(machine) } => return browse(machine, .Forget { timer })
+        .Forget { timer, on: .None } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
     })
 }
 
@@ -98,10 +107,12 @@ priv fn Workspace.named_harnesses(w: Workspace) -> Vec<viz.protocol.Harness> {
 }
 
 /// Does what is asked of a thread of this machine.
-priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: viz.protocol.Ask, now: viz.types.Moment) -> Step
+priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: viz.protocol.Ask, key: viz.types.StartKey, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
+    if !(ask is .Move { .. } | .Show | .Look { .. } | .Checkout) && viz.store.moving(thread)? { return .Answered(refused("it is on its way to another machine")) }
     .Answered(match ask {
+        .Move { to, dir } => return w.send_off(thread, to, dir, key)?
         .Set { harness, picks } => return w.set(thread, harness, picks)?
         .Settings { harness } => return w.settings(thread, harness)?
         .Show => w.show(thread)?

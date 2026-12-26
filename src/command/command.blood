@@ -58,7 +58,16 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             for hit in hits { out.push("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}") }
             out
         }
-        .Timers { timers } => ["${t.id}\t${t.thread}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}" for t in timers]
+        .Repos { repos } => ["${repo.path}\t${if repo.origin is .Some(o) { o.name() } else { "-" }}" for repo in repos]
+        .Timers { timers, silent } => {
+            let out = ["# $machine can't be reached, so its timers are missing" for machine in silent]
+            for scheduled in timers {
+                let t = scheduled.timer
+                let suffix = if scheduled.machine is .Some(name) { "@$name" } else { "" }
+                out.push("${t.id}$suffix\t${if scheduled.thread is .Some(id) { "$id" } else { "-" }}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}")
+            }
+            out
+        }
         .Unsent { prompt } => [prompt.clone()]
         .Shown { turns, questions, followup, .. } => {
             let out = [turn_text(turns, i) for i in 0..turns.len()]

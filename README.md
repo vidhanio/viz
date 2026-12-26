@@ -49,6 +49,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Choose the model, how hard it thinks, the mode | Ctrl+X M, Ctrl+X T; `/model`, `/effort`, `/mode` |
 | Next effort | Shift+Tab |
 | Start a thread on another machine | Ctrl+X O or `/machine` |
+| Start it in another repository, move a thread to another machine | `/repo`, `/move` |
 | Choose Here or New worktree | Ctrl+X J or `/worktree` |
 | Move to another harness, or start with one | `/harness` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
@@ -105,7 +106,7 @@ New branches start at HEAD unless you choose a local branch with `--base`. Viz r
 Copying brings over the current files as unstaged edits, with the [snapshot limits](#what-changed) below. Your files,
 index and stash stay as they are. If the base and your edits changed the same file differently, viz refuses the copy.
 With `--on laptop`, both the base and the edits come from the checkout on the laptop. Use `--dir` to name a specific
-checkout there. No files travel between machines.
+checkout there. To take work from here to another machine, [move its thread](#other-machines).
 
 To run a command after creating each worktree and copying any edits, put its program and arguments at the top of
 **viz's own `config.toml`** on the machine that runs the thread. This example creates a build directory.
@@ -225,6 +226,7 @@ id=$(viz new --on laptop "Run the slow tests")             # in laptop's checkou
 viz new --on laptop --dir /home/me/project "Fix the build" # or anywhere, by its whole path
 viz send "$id" "Run them, and fix what fails"              # from here on it is a thread like any other
 viz wait "$id"
+viz repos --on laptop                                      # where threads have worked over there
 ```
 
 Every thread on `laptop` is listed here among yours, also those started over there, and you can open, prompt, rename or
@@ -233,14 +235,29 @@ offline. Take it out of the config, and they go from this list but not from `lap
 `laptop` you can name this one.
 
 In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. The harnesses and models to choose from
-are then the ones that machine has; `viz settings --on laptop` lists them. Agents can use `--on` too, and the threads they
+are then the ones that machine has; `viz settings --on laptop` lists them. `/repo` picks one of its repositories. Agents can use `--on` too, and the threads they
 start are listed under them.
 
-viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on what
-you ask and shows what comes back, so a lost connection never stops an agent. A stop that can't be delivered is delivered once it
-can. Uncommitted work isn't sent along. The checkout is found by its Git origin, among the repositories threads have worked in
-over there. `viz search` and `/search` look through every machine's history and say which ones they couldn't reach. Reminders
-belong to the machine a thread works on, so `viz timers` here leaves them out.
+viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on
+what you ask and shows what comes back, so a lost connection never stops an agent. A stop that can't be delivered is
+delivered once it can. A new thread starts from what is over there, not from your files here. The checkout is found by its
+Git origin, among the repositories threads have worked in over there. `viz search` and `/search` look through every machine's
+history and say which ones they couldn't reach. So does `viz timers`, where `3@laptop` is timer 3 of `laptop`: `viz forget
+--on laptop 3` cancels it.
+
+`viz move` or `/move` has a thread carry on elsewhere, with all that was said, its reminders and its work:
+
+```sh
+viz move "$id" laptop                            # into laptop's checkout of the same repository
+viz move --dir /home/me/project "$id" laptop     # or into this one
+```
+
+`laptop` gets a new worktree with the thread's branch, the commits nobody pushed, and what isn't committed, staged or not.
+Ignored files stay behind. If a branch of that name is there already, the new one is called `<branch>-moved`. The thread
+keeps its number here. The agent starts a new session and is told what was said before. Turns from before the move can't have
+their edits undone any more. Your folder here stays as it was, so delete it once you no longer need it. `laptop` needs a
+harness of the same name. A thread can't move while it works, and one whose history and work come to more than 128 MiB can't
+move at all. If the connection breaks halfway, viz finds out whether the thread arrived and sends it again if not.
 
 `laptop` is whatever `ssh laptop` reaches, so keys, users, ports and trust stay in your `~/.ssh/config`, and viz opens no port of
 its own. The name keeps to letters, digits, `-` and `_`. It needs a key that works without a password prompt, and over there `viz`

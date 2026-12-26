@@ -313,3 +313,189 @@ test "work on another machine starts, stops and arrives once, whichever call to 
     }
     assert n > 12
 }
+
+test "a thread moves to another machine with its conversation, commits, edits and reminders, and carries on there" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let id = sh("new traveller")?
+                    let child = sh("new helper", .Some(viz.types.ThreadId.new(std.num.parse_i64(id)?)))?
+                    for prompt in ["remember the kiwi", "run git commit Begin", "run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose"] {
+                        let _ = sh("send $id '$prompt'")?
+                        settle()
+                    }
+                    let _ = sh("send $id one-more")?
+                    settle()
+                    assert sh("undo $id")? == "no files changed" && sh("remind --thread $id 9h 'look again'")? == ""
+                    let stood = sh("checkout $id")?
+                    let edits = sh("diff --uncommitted $id")?
+
+                    assert sh("move $id laptop")? == "viz: no thread there has worked in github.com/ava/viz yet, so say which directory with --dir"
+                    assert sh("move --dir repo $id laptop")?.contains("say the whole path")
+                    assert sh("move --dir /nowhere $id laptop")?.starts_with("viz: /nowhere: ")
+                    assert sh("move $id desktop")? == "viz: desktop isn't under machines in the config"
+                    let odd = sh("new --harness spare odd")?
+                    assert sh("move --dir /repo $odd laptop")? == "viz: no harness is called spare"
+                    // Whatever couldn't move is as it was.
+                    assert sh("send $odd hello")? == "" && sh("timers")?.contains("\t$id\t")
+                    let _ = sh("send $id wait-cancel")?
+                    assert sh("move --dir /repo $id laptop")?.contains("stop the thread before moving it")
+                    let _ = sh("stop $id")?
+                    settle()
+
+                    assert sh("move --dir /repo $id laptop")? == ""
+                    settle()
+                    assert sh("threads")?.contains("$id\tcancelled\tmock@laptop\ttraveller\t-\t")
+                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+                    assert called(threads, "helper")?.parent == .Some(called(threads, "traveller")?.id) && child != id
+                    assert [thread.title.clone() for thread in listed_there()?] == ["traveller"]
+                    let shown = sh("show $id")?
+                    assert shown.contains("echo: remember the kiwi") && shown.contains("Run a command") && !shown.contains("one-more")
+                    let now_stood = sh("checkout $id")?
+                    assert [line.clone() for line in std.text.lines(now_stood) if !line.starts_with("seen\t")]
+                        == [line.clone() for line in std.text.lines(stood) if !line.starts_with("seen\t")]
+                        && stood.contains("branch\tfix\nbase\tmain\t1 ahead, 0 behind")
+                    assert sh("diff --uncommitted $id")? == edits && patched(edits) == "loose"
+                    // The folder it left is as it was.
+                    assert std.sys.Fs.read_text("/repo/loose")? == "half\n"
+
+                    // Its reminder is laptop's to give now.
+                    assert sh("timers")?.contains("@laptop\t$id\t")
+                    let _ = sh("send $id 'what did I say?'")?
+                    settle()
+                    let after = sh("show $id")?
+                    assert after.contains("echo: <earlier_conversation>") && after.contains("User: remember the kiwi")
+                    let _ = sh("send $id 'run echo new > new'")?
+                    settle()
+                    assert patched(sh("diff --uncommitted $id")?) == "loose new" && !std.sys.Fs.exists("/repo/new")?
+                    let found = sh("search kiwi")?
+                    assert found.starts_with("$id\t") && found.contains("remember")
+                    assert sh("move $id laptop")? == "viz: it runs on laptop already"
+                }
+            }
+        }
+    }
+}
+
+test "repositories and timers are listed from every machine, and a timer on any of them can be cancelled" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let there = furnish(LAPTOP)?
+        std.sys.Fs.make_dir_all("/other/.git")?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    assert sh("repos")? == "" && sh("repos --on laptop")? == ""
+                    let mine = sh("new mine")?
+                    let far = sh("new --on laptop --dir /repo far")?
+                    let _ = sh("new --on laptop --dir /other elsewhere")?
+                    assert sh("repos")? == "/repo\tgithub.com/ava/viz"
+                    let theirs = std.text.split(sh("repos --on laptop")?, "\n")
+                    assert theirs.len() == 2 && theirs.contains("/repo\tgithub.com/ava/viz") && theirs.contains("/other\t-")
+                    assert sh("repos --on desktop")?.contains("desktop isn't under machines")
+
+                    settle()
+                    assert sh("remind --thread $mine 5h here")? == "" && sh("remind --thread $far 4h there")? == ""
+                    let planned = std.text.split(sh("timers")?, "\n")
+                    // Soonest first, whichever machine it is on.
+                    assert planned.len() == 2 && planned[0].contains("@laptop\t$far\t") && planned[0].ends_with("\tthere")
+                    assert planned[1].contains("\t$mine\t") && planned[1].ends_with("\there")
+                    let timer = std.text.split(planned[0], "@")[0].clone()
+                    assert sh("forget --on laptop $timer")? == ""
+                    assert sh("forget --on laptop $timer")? == "viz: there is no timer $timer"
+                    assert std.text.split(sh("timers")?, "\n") == [planned[1].clone()]
+                }
+            }
+        }
+    }
+}
+
+test "timers of a machine that can't be reached are said to be missing" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+    } {
+        let here = furnish(HERE)?
+        provide { InMemory(here, 1) } {
+            let id = sh("new mine")?
+            let _ = sh("remind --thread $id 1h here")?
+            let lines = std.text.split(sh("timers")?, "\n")
+            assert lines.len() == 2 && lines[0] == "# laptop can't be reached, so its timers are missing" && lines[1].ends_with("\there")
+            assert sh("move --dir /repo $id laptop")?.starts_with("viz: ") && sh("timers")?.contains("\t$id\t")
+            assert sh("send $id hello")? == ""
+        }
+    }
+}
+
+/// Works on a thread here, moves it to laptop, and carries on, trying again as its owner would.
+priv fn moves_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.Asserts }
+    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error, viz.away.Silence }
+{
+    let id = sh("new traveller")?
+    for prompt in ["run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose"] {
+        let _ = sh("send $id '$prompt'")?
+        until(id, .Completed)
+    }
+    let _ = sh("remind --thread $id 9h later")?
+    for _ in 0..4 {
+        let said = sh("move --dir /repo $id laptop")?
+        if said == "" || said == "viz: it runs on laptop already" { break }
+        settle()
+    }
+    settle()
+    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
+    assert threads.len() == 1 && "${threads[0].id}" == id && threads[0].machine == .Some(laptop())
+    let remote = listed_there()?
+    assert remote.len() == 1 && remote[0].branch == .Some(viz.types.BranchName.new("fix"))
+    let before = "completed completed completed completed"
+    assert look(id)? == before
+    give(id, "hello", .Completed, "$before completed")?
+    let edits = sh("diff --uncommitted $id")?
+    assert patched(if edits.starts_with("viz: ") { sh("diff --uncommitted $id")? } else { edits }) == "loose"
+    let planned = sh("timers")?
+    if planned.starts_with("# ") || planned.starts_with("viz: ") { planned = sh("timers")? }
+    assert std.text.lines(planned).len() == 1 && planned.contains("@laptop\t$id\t")
+}
+
+test "a thread that moves arrives once and whole, whichever call to the other machine fails" (seed: u64) {
+    // As above: eight seeds split the failures of one order of events.
+    let order = seed / 8
+    let call = if seed % 2 == 0 { "Links.ask" } else { "Links.listen" }
+    let n = seed / 2 % 4
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+            } {
+                let there = furnish(LAPTOP)?
+                provide { Links.InMemory(laptop(), there, order) } {
+                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
+                        let here = furnish(HERE)?
+                        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+                        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+                        provide { InMemory(here, order + 1) } { moves_away()? }
+                    }
+                }
+                viz.fault.Fate.struck()
+            }
+            if !struck { break }
+            n += 4
+        }
+    }
+    assert n > 8
+}

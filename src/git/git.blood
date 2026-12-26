@@ -160,7 +160,7 @@ fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str, setup: O
     Worktree { path, root }
 }
 
-priv fn set_up(path: str, argv: Vec<str>) needs { std.sys.Process } fails { Error } {
+fn set_up(path: str, argv: Vec<str>) needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.argv_command(argv)
     cmd.cwd = path.clone()
     cmd.stderr = .Capture
@@ -195,7 +195,7 @@ priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {
     out
 }
 
-fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Command needs { std.sys.Env } {
+fn command(dir: str, args: Vec<str>, index: Option<str> = .None, timeout_ns: u64 = 0) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("git")
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, dir)
@@ -211,11 +211,12 @@ fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Comm
     env.push("LC_ALL=C.UTF-8")
     env.push("GIT_TERMINAL_PROMPT=0")
     cmd.env = .Some(env)
+    cmd.timeout_ns = timeout_ns
     cmd
 }
 
-fn run_git(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let output = std.sys.Process.run_status(command(dir, args, index))?
+fn run_git(dir: str, args: Vec<str>, index: Option<str> = .None, timeout_ns: u64 = 0) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = std.sys.Process.run_status(command(dir, args, index, timeout_ns))?
     if is_exit_zero(output.status) { return output }
     let stderr = std.text.trim(output.stderr)
     if stderr.contains("not a git repository") { fail Error.OutsideRepository }

@@ -51,12 +51,16 @@ pub const FOREIGN: u16 = 426
 /// The daemon asked another machine's, which never answered: `Error.Lost`.
 pub const LOST: u16 = 504
 
+/// A thread that moves takes its time to pack, send and lay out, and then its worktree is set up.
+priv const MOVING: http.ClientTimeout = http.ClientTimeout { headers_ms: 900_000, total_ms: 900_000, idle_ms: 900_000 }
+
 fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
     // Hooks and harnesses are the daemon's to be impatient with.
     let patience = http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
-    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(if is_slow(request) { patience } else { http.ClientTimeout.default() }))?
+    let timeout = if request is .To { ask: .Move { .. }, .. } | .ReceiveMove { .. } { MOVING } else if is_slow(request) { patience } else { http.ClientTimeout.default() }
+    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(timeout))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == LOST { fail Error.Lost }

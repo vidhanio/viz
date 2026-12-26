@@ -899,7 +899,10 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
         .Harnesses { .. } => .ByCli("harnesses --on laptop")
         .Settings { .. } => .ByCli("settings --on laptop mock")
         .Timers => .ByCli("timers")
-        .Forget { .. } => .ByCli("forget 1")
+        .Forget { .. } => .ByCli("forget --on laptop 1")
+        .TimersHere => .Internal("daemon-to-daemon local timer listing")
+        .Repos { .. } => .ByCli("repos --on laptop")
+        .ReceiveMove { .. } => .Internal("daemon-to-daemon thread transfer")
         .Search { .. } => .ByCli("search hello world")
         .Host { .. } => .Internal("daemon-to-daemon remote thread creation")
         .SearchHere { .. } => .Internal("daemon-to-daemon remote search")
@@ -923,6 +926,7 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
             .Uncommitted => "diff --uncommitted 1"
             .Commit { .. } => "diff --commit c0ffee 1"
         })
+        .Move { .. } => .ByCli("move --dir /repo 1 laptop")
         .Checkout { fetch } => .ByCli(if fetch { "checkout --fetch 1" } else { "checkout 1" })
         .Commit { .. } => .ByCli("commit -m 'Say why' --seen main:c0ffee:beef 1 made src/old")
         .DraftMessage { .. } => .ByCli("draft-commit --seen main:c0ffee:beef 1 made src/old")
@@ -977,7 +981,14 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Harnesses { on: .Some(laptop.clone()) },
         .Settings { on: .Some(laptop.clone()), harness: .Some(mock.clone()) },
         .Timers,
-        .Forget { timer: viz.types.TimerId.new(1) },
+        .Forget { timer: viz.types.TimerId.new(1), on: .Some(laptop.clone()) },
+        .TimersHere,
+        .Repos { on: .Some(laptop.clone()) },
+        .To { thread, ask: .Move { to: laptop.clone(), dir: .Some("/repo") } },
+        .ReceiveMove { parcel: viz.protocol.Parcel {
+            key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, title: "t", title_locked: true,
+            harness: mock.clone(), picks: [], turns: [], reminders: [], bundle: .None,
+        } },
         .Search { query: "hello world" },
         .Host { order: viz.away.Order {
             key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, worktree: .Some(worktree),

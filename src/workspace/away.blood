@@ -3,6 +3,9 @@ namespace viz.workspace
 
 /// Passes on what is asked of a thread of another machine.
 fn relay(away: viz.store.Away, ask: viz.protocol.Ask) -> Step needs { sql.Db } fails { sql.Error } {
+    if ask is .Move { to, .. } {
+        return .Answered(refused(if to == away.machine { "it runs on $to already" } else { "it runs on ${away.machine}, so move it from there" }))
+    }
     let .Some((said, standing)) = away.standing.ask(ask) else {
         let news = if away.standing is .Stopping { .. } { "that this thread should stop" } else { "of this thread" }
         return .Answered(refused("${away.machine} hasn't heard $news yet. viz keeps trying"))
@@ -72,7 +75,8 @@ pub fn Workspace.hear_back(mut w: Workspace, errand: Errand, outcome: std.Result
     needs { sql.Db } fails { sql.Error }
 {
     let thread = match errand.purpose {
-        .Search(hunt) => return w.searched(hunt.clone(), errand.machine, outcome)?
+        .Search(hunt) => return hunt.clone().heard(mut w, errand.machine, outcome)?
+        .Transfer { thread, key, first } => return w.sent_off(thread, key, first, errand.machine, outcome)?
         .Browse => return .Answered(match outcome {
             .Ok(reply) => reply.clone()
             .Err(.Unheard { why }) => refused(why)
@@ -126,10 +130,14 @@ priv fn Workspace.move_on(mut w: Workspace, away: viz.store.Away, next: Option<v
 
 /// The thread here that stands for `there`, made now if there is none. `None` if it isn't one to list: it is archived, or only
 /// stands for one on yet another machine, perhaps this one.
-fn recognise(machine: viz.types.MachineName, there: viz.store.Thread) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+fn Workspace.recognise(mut w: Workspace, machine: viz.types.MachineName, there: viz.store.Thread) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     if there.machine is .Some { return .None }
     if viz.store.thread_there(machine, there.id)? is .Some(known) { return .Some(known) }
     if there.started_as is .Some(key) {
+        if viz.store.moving_to(machine, key)? is .Some(thread) {
+            w.arrived(thread, machine, key, there.id)?
+            return .Some(thread)
+        }
         for away in viz.store.unsettled_away()? {
             if away.machine != machine || !away.standing.awaits(key) { continue }
             viz.store.stand(away.thread, .There { far: there.id })?
@@ -142,7 +150,7 @@ fn recognise(machine: viz.types.MachineName, there: viz.store.Thread) -> Option<
 /// Something changed on `machine`.
 pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, update: viz.protocol.Update) needs { sql.Db } fails { sql.Error } {
     match update {
-        .Thread { thread: there } => if recognise(machine, there)? is .Some(thread) {
+        .Thread { thread: there } => if w.recognise(machine, there)? is .Some(thread) {
             viz.store.seen_away(thread, machine, there)?
             w.thread_changed(thread)?
         }
@@ -159,7 +167,7 @@ pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, upd
 /// `machine` can be heard again after a silence, and lists `threads`.
 pub fn Workspace.reunited(mut w: Workspace, machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) needs { sql.Db } fails { sql.Error } {
     // A child may be listed before its parent.
-    let known = [recognise(machine, there)? for there in threads]
+    let known = [w.recognise(machine, there)? for there in threads]
     for i in 0..threads.len() { if known[i] is .Some(thread) { viz.store.seen_away(thread, machine, threads[i])? } }
     let listed = [there.id for there in threads]
     for away in viz.store.all_away(machine)? {
@@ -195,8 +203,13 @@ pub fn settle_threads(machines: Vec<viz.types.MachineName>) needs { sql.Db, std.
 }
 
 /// What other machines still have to be told, until `hear_back` hears that they were.
-pub fn Workspace.owed(_w: Workspace) -> Vec<Errand> needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.owed(w: Workspace) -> Vec<Errand> needs { sql.Db } fails { sql.Error } {
     let owed: Vec<Errand> = []
+    for machine in w.machines {
+        for thread in viz.store.retry_moves(machine)? {
+            if viz.store.pending(thread, machine)? is .Some(parcel) { owed.push(transfer(thread, machine, parcel.clone(), false)) }
+        }
+    }
     for away in viz.store.unsettled_away()? {
         if away.standing.owes() is .Some(request) { owed.push(Errand { machine: away.machine.clone(), request, purpose: .Relay { thread: away.thread } }) }
     }

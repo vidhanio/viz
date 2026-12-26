@@ -11,6 +11,10 @@ enum Menu {
     Harnesses
     /// Where the next thread runs.
     Machines
+    /// Where this thread is to carry on.
+    Move(viz.types.ThreadId)
+    /// Where on its machine the next thread works.
+    Repos(Vec<viz.protocol.Repo>)
     Worktrees
     Bases(Vec<viz.types.BranchName>)
     Edits(Option<viz.types.BranchName>)
@@ -63,6 +67,8 @@ struct Screen {
     machines: Vec<viz.types.MachineName> = []
     /// Where the thread that the next prompt creates runs, if not here.
     machine: Option<viz.types.MachineName> = .None
+    /// The repository it works in over there, if not the one viz was opened in.
+    repo: Option<str> = .None
     worktree: Option<viz.git.NewWorktree> = .None
     model: viz.session.Model = viz.session.Model {}
     initial: bool = true
@@ -246,7 +252,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Unsent { prompt } => s.bring_back(prompt)
         .Done => {
             s.toast = .None
-            if request is .To { ask: .Archive { archived: true } | .Delete, .. } {
+            if request is .To { ask: .Move { .. } | .Archive { archived: true } | .Delete, .. } {
                 return .Ask(.Threads)
             }
             if s.popup is .Some(Popup { menu: .Argument(_), .. }) && request is .To { ask: .Rename { .. }, .. } {
@@ -294,6 +300,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             let _ = s.menu(.Values { key })
             s.cursor = at
         }
+        .Repos { repos } => return s.menu(.Repos(repos.clone()))
         .Branches { names } => return s.menu(.Bases(names.clone()))
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
         .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}

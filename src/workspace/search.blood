@@ -1,53 +1,84 @@
-/// Finds old turns here and on every other machine, one after the other.
+/// Asks every other machine, one after the other, and puts together what they and this one know: old turns, or timers.
 namespace viz.workspace
 
 /// How many turns a search finds at most.
-priv const MOST_HITS: u64 = 20
+const MOST_HITS: u64 = 20
 
-/// A search under way.
+/// A search of every machine under way.
 @derive(Eq, Show)
 struct Hunt {
-    query: str
-    hits: Vec<viz.store.Hit>
+    found: Findings
     /// Machines still to be asked.
     left: Vec<viz.types.MachineName>
     /// Machines that couldn't be asked.
     silent: Vec<viz.types.MachineName>
 }
 
-/// Begins here. Waiting for a machine that is known to be silent would only hold up what the others found.
-fn Workspace.hunt(w: Workspace, query: str) -> Hunt needs { sql.Db } fails { sql.Error } {
-    Hunt {
-        query: query.clone(), hits: viz.store.search(query, MOST_HITS)?, left: [machine.clone() for machine in w.machines if w.hears(machine)], silent: w.silent.clone(),
-    }
+@derive(Eq, Show)
+enum Findings {
+    Words { query: str, hits: Vec<viz.store.Hit> }
+    Timers(Vec<viz.protocol.Scheduled>)
 }
 
-/// Asks the next machine, or answers with the newest of what all of them found.
+/// The timers of this machine.
+fn scheduled() -> Vec<viz.protocol.Scheduled> needs { sql.Db } fails { sql.Error } {
+    [viz.protocol.Scheduled { timer: timer.clone(), thread: .Some(timer.thread) } for timer in viz.store.timers()?]
+}
+
+/// Adds what the machines in reach know to `found`.
+fn Workspace.gather(w: Workspace, move found: Findings) -> Step {
+    Hunt { found, left: [machine.clone() for machine in w.machines if w.hears(machine)], silent: w.silent.clone() }.next()
+}
+
 fn Hunt.next(move h: Hunt) -> Step {
     if h.left.try_remove(0) is .Some(machine) {
-        return .Ask(Errand { machine: machine.clone(), request: .SearchHere { query: h.query.clone() }, purpose: .Search(h) })
+        let request: viz.protocol.Request = match h.found {
+            .Words { query, .. } => .SearchHere { query: query.clone() }
+            .Timers(_) => .TimersHere
+        }
+        return .Ask(Errand { machine: machine.clone(), request, purpose: .Search(h) })
     }
-    h.hits.sort_by { a, b => b.started_at.ms.cmp(a.started_at.ms) }
-    h.hits.truncate(MOST_HITS)
-    .Answered(.Hits { hits: h.hits, silent: h.silent })
+    .Answered(match move h.found {
+        .Words { hits, .. } => {
+            hits.sort_by { a, b => b.started_at.ms.cmp(a.started_at.ms) }
+            hits.truncate(MOST_HITS)
+            .Hits { hits, silent: h.silent }
+        }
+        .Timers(timers) => {
+            timers.sort_by_key { t => t.timer.due_at.ms }
+            .Timers { timers, silent: h.silent }
+        }
+    })
 }
 
-/// `machine` was asked. Goes on with the next.
-fn Workspace.searched(_w: Workspace, move h: Hunt, machine: viz.types.MachineName, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step
+fn Hunt.heard(move h: Hunt, mut w: Workspace, machine: viz.types.MachineName, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step
     needs { sql.Db } fails { sql.Error }
 {
-    if outcome is .Ok(.Found { hits, threads }) { for hit in ours(machine, hits, threads)? { h.hits.push(hit.clone()) } }
-    else { h.silent.push(machine.clone()) }
+    h.found = match move h.found {
+        .Words { query, hits } => {
+            if outcome is .Ok(.Found { hits: more, threads }) { hits.append_move(w.ours(machine, more, threads)?) }
+            else { h.silent.push(machine.clone()) }
+            .Words { query, hits }
+        }
+        .Timers(timers) => {
+            if outcome is .Ok(.Timers { timers: more, .. }) {
+                for item in more {
+                    timers.push(viz.protocol.Scheduled { timer: item.timer.clone(), thread: viz.store.thread_there(machine, item.timer.thread)?, machine: .Some(machine.clone()) })
+                }
+            } else { h.silent.push(machine.clone()) }
+            .Timers(timers)
+        }
+    }
     h.next()
 }
 
 /// What `machine` found, under our numbers. A thread in it that was never listed here, as one that was archived long ago, is
 /// known from now on.
-priv fn ours(machine: viz.types.MachineName, hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread>) -> Vec<viz.store.Hit> needs { sql.Db } fails { sql.Error } {
+priv fn Workspace.ours(mut w: Workspace, machine: viz.types.MachineName, hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread>) -> Vec<viz.store.Hit> needs { sql.Db } fails { sql.Error } {
     let out: Vec<viz.store.Hit> = []
     for there in threads {
         if there.machine is .Some { continue }
-        let here = recognise(machine, there)? ?? viz.store.adopt_away(machine, there)?
+        let here = w.recognise(machine, there)? ?? viz.store.adopt_away(machine, there)?
         viz.store.seen_away(here, machine, there)?
         for hit in hits { if hit.thread == there.id { out.push(viz.store.Hit { thread: here, ..hit.clone() }) } }
     }

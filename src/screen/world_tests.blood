@@ -750,6 +750,74 @@ test "screen starts a thread on another machine, and says where it is" {
     }
 }
 
+test "screen picks one of another machine's repositories, and moves a thread there" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio, viz.daemon.Links.None,
+    } {
+        let there = one_repo()?
+        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        std.sys.Fs.make_dir_all("/other/.git")?
+        std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
+        let laptop = viz.types.MachineName.new("laptop")
+        provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
+            for dir in ["/repo", "/other"] {
+                let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
+                assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
+            }
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+                let _ = one_repo()?
+                std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
+                std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
+                let here = viz.config.load("/config.toml", "/")?
+                provide { viz.daemon.InMemory(here, 2) } {
+                    let s = begin("/repo")?
+                    watch(mut s)
+                    say(mut s, "/machine")
+                    say(mut s, "laptop")
+                    say(mut s, "/repo")
+                    assert_shows(mut s, ["Choose repository", "This repository", "/repo", "/other", "github.com/ava/other"])
+                    say(mut s, "/other")
+                    assert_shows(mut s, ["Mock Code on laptop · in other"])
+                    say(mut s, "run echo hi > made")
+                    watch(mut s)
+                    let .Some(far) = s.model.current() else { assert false; return }
+                    assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
+                    assert_shows(mut s, ["made", "+1 −0"])
+
+                    // Another machine has other repositories.
+                    say(mut s, "/machine")
+                    say(mut s, "This machine")
+                    assert_shows(mut s, ["Mock Code · Small"])
+                    assert_hides(mut s, ["in other"])
+                    say(mut s, "/move")
+                    assert_shows(mut s, ["Open a thread first"])
+                    say(mut s, "run echo mine > loose")
+                    watch(mut s)
+                    let .Some(id) = s.model.active else { assert false; return }
+                    say(mut s, "/move")
+                    assert_shows(mut s, ["Move thread to", "laptop"])
+                    say(mut s, "laptop")
+                    watch(mut s)
+                    // It is the same thread in the same tab, only elsewhere.
+                    assert s.model.active == .Some(id)
+                    assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
+                    say(mut s, "carry on")
+                    watch(mut s)
+                    assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
+                    lead(mut s, 'g')
+                    assert_shows(mut s, ["A loose"])
+                    act(mut s, terminal.KEY_ESCAPE)
+                    say(mut s, "/move")
+                    say(mut s, "laptop")
+                    assert_shows(mut s, ["it runs on laptop already"])
+                }
+            }
+        }
+    }
+}
+
 test "screen calls an agent's commands, follows its plans, and sends its owner to a page" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {

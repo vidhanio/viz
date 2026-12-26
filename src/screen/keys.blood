@@ -20,6 +20,10 @@ enum Command {
     Harness
     @Bound(hint: "New thread on another machine", after: "o")
     Machine
+    @Bound(hint: "Choose repository for a new thread")
+    Repo
+    @Bound(hint: "Move thread to another machine")
+    Move
     @Bound(hint: "Choose worktree", after: "j")
     Worktree
     @Bound(hint: "Write in your editor", after: "e")
@@ -74,6 +78,9 @@ enum Choice {
     Harness(viz.types.HarnessName)
     /// `None` is this machine.
     Machine(Option<viz.types.MachineName>)
+    Move { thread: viz.types.ThreadId, to: viz.types.MachineName }
+    /// `None` is the repository viz was opened in, or its checkout on another machine.
+    Repo(Option<str>)
     NewWorktree
     Base(Option<viz.types.BranchName>)
     Worktree(Option<viz.git.NewWorktree>)

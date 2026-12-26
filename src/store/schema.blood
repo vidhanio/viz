@@ -151,6 +151,17 @@ WHERE json_type(asked, '$.branch') = 'text';
 /// The branch's pull request, when known, so the sidebar can show it.
 priv const PR: str = "ALTER TABLE threads ADD COLUMN pr TEXT;"
 
+/// A thread on its way to `machine`: `body` is the parcel, and `retry` says that it may have arrived.
+priv const MOVES: str = r#"
+CREATE TABLE moves (
+    thread INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    machine TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    body TEXT NOT NULL,
+    retry INTEGER NOT NULL DEFAULT 0
+) STRICT;
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -187,5 +198,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 12, name: "deeds", up: DEEDS.clone() },
         sql.Migration { version: 13, name: "worktrees", up: WORKTREES.clone() },
         sql.Migration { version: 14, name: "pr", up: PR.clone() },
+        sql.Migration { version: 15, name: "moves", up: MOVES.clone() },
     ]
 }

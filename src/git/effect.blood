@@ -11,6 +11,11 @@ pub service Git {
     fn branches(dir: str) -> Vec<viz.types.BranchName> fails { Error }
     /// A worktree on an explicit branch, or a fresh branch named after the title.
     fn add_worktree(dir: str, new: NewWorktree, title: str) -> Worktree fails { Error }
+    /// The branch checked out around `dir`, with what nobody pushed and what isn't committed. It goes into `base`, or whatever Git
+    /// knows it to.
+    fn bundle(dir: str, base: Option<viz.types.BranchName>) -> Bundle fails { Error }
+    /// Lays a bundle out in a new worktree of the repository around `dir`.
+    fn unbundle(dir: str, bundle: Bundle) -> Worktree fails { Error }
     /// The branch checked out around `dir`. `None` outside Git, and when a commit is checked out by itself.
     fn branch(dir: str) -> Option<viz.types.BranchName> fails { Error }
     /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
@@ -62,6 +67,12 @@ pub layer Git.Program(dir: str, setup: Option<Vec<str>>): Git needs { std.sys.Cl
     }
     fn add_worktree(from: str, new: NewWorktree, title: str) -> Worktree fails { Error } {
         try { add_worktree(dir, from, new, title, setup)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn bundle(from: str, base: Option<viz.types.BranchName>) -> Bundle fails { Error } {
+        try { pack(from, base)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn unbundle(from: str, bundle: Bundle) -> Worktree fails { Error } {
+        try { unpack(dir, from, bundle, setup)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
         try { branch_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }

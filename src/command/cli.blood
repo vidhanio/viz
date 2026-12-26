@@ -15,6 +15,20 @@ pub enum Cli {
         @cli.Command(value_name: "MACHINE", help: "List harnesses on another machine from the config")
         on: Option<viz.types.MachineName>
     }
+    @cli.Command(help: "List known repositories and their origins")
+    Repos {
+        @cli.Command(value_name: "MACHINE", help: "List repositories on another machine")
+        on: Option<viz.types.MachineName>
+    }
+    @cli.Command(help: "Move a thread and its work to another machine")
+    Move {
+        @cli.Command(value_name: "PATH", help: "Use this absolute path on the destination")
+        dir: Option<str>
+        @cli.Command(positional: true, help: "The thread to move")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, value_name: "MACHINE", help: "The destination machine")
+        to: viz.types.MachineName
+    }
     @cli.Command(help: "List local branches to start a worktree from")
     Branches {
         @cli.Command(value_name: "PATH", help: "List branches in PATH instead of here. With --on, the whole path over there")
@@ -267,6 +281,8 @@ pub enum Cli {
     Timers
     @cli.Command(help: "Cancel a planned prompt")
     Forget {
+        @cli.Command(value_name: "MACHINE", help: "Cancel a timer on another machine")
+        on: Option<viz.types.MachineName>
         @cli.Command(positional: true, help: "The timer's id")
         timer: viz.types.TimerId
     }
@@ -369,7 +385,9 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
             .None => .Settings { on: on.clone(), harness: harness.clone() }
         }
         .Timers => .Timers
-        .Forget { timer } => .Forget { timer }
+        .Forget { timer, on } => .Forget { timer, on: on.clone() }
+        .Repos { on } => .Repos { on: on.clone() }
+        .Move { dir, thread, to } => .To { thread, ask: .Move { to: to.clone(), dir: dir.clone() } }
         .Search { words } => .Search { query: std.text.join(words, " ") }
         .Show { thread, .. } => .To { thread, ask: .Show }
         .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }

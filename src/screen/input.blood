@@ -44,6 +44,16 @@ priv fn Screen.choices(s: Screen, menu: Menu) -> Vec<Item> {
             title: if copy { "Copy uncommitted work" } else { "Start clean" }
             choice: .Worktree(.Some(viz.git.NewWorktree { base: base.clone(), copy_uncommitted: copy }))
         } for copy in [false, true]]
+        .Repos(repos) => {
+            let all = [Item { title: "This repository", hint: s.dir.clone(), choice: .Repo(.None) }]
+            for repo in repos {
+                all.push(Item { title: repo.path.clone(), hint: if repo.origin is .Some(origin) { origin.name() } else { "" }, choice: .Repo(.Some(repo.path.clone())) })
+            }
+            all
+        }
+        .Move(thread) => [Item {
+            title: "$name", hint: if s.model.silent.contains(name) { "offline" } else { "" }, choice: .Move { thread, to: name.clone() },
+        } for name in s.machines]
         .Machines => {
             let all = [Item { title: "This machine", choice: .Machine(.None) }]
             for name in s.machines { all.push(Item { title: "$name", hint: if s.model.silent.contains(name) { "offline" } else { "" }, choice: .Machine(.Some(name.clone())) }) }
@@ -106,7 +116,12 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .New => return s.new_chat()
         .Switch => return s.menu(.Threads)
         .Harness => return s.want_harness()
-        .Machine if s.machines.is_empty() => s.toast = .Some(.Bad("No other machines in the config"))
+        .Move | .Machine if s.machines.is_empty() => s.toast = .Some(.Bad("No other machines in the config"))
+        .Repo => return .Ask(.Repos { on: s.machine.clone() })
+        .Move => {
+            let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
+            return s.menu(.Move(thread))
+        }
         .Machine => return s.menu(.Machines)
         .Worktree => { s.switch_to(.None); return s.menu(.Worktrees) }
         .Model => return s.want(.Pick { key: viz.settings.MODEL.clone() })
@@ -172,9 +187,15 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
             .Call(_) => .None
             .Open(thread) => s.pick(thread)
             .Harness(name) => s.choose_harness(name)
-            .NewWorktree => .Ask(.Branches { from: s.dir.clone(), on: s.machine.clone() })
+            .NewWorktree => .Ask(.Branches { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone() })
             .Base(base) => s.menu(.Edits(base.clone()))
             .Worktree(new) => { s.worktree = new.clone(); .Draw }
+            .Repo(path) => {
+                s.worktree = .None
+                s.repo = path.clone()
+                s.new_chat()
+            }
+            .Move { thread, to } => .Ask(.To { thread, ask: .Move { to: to.clone() } })
             .Machine(name) => .Ask(.Harnesses { on: name.clone() })
             .Set(pick) => s.choose(pick)
             .DeleteOnly(thread) => .Ask(.To { thread, ask: .Delete })
@@ -211,7 +232,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     if s.preferred is .None { return s.want_harness() }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
     .Ask(.Create { wish: viz.protocol.Wish {
-        on: s.machine.clone(), from: s.dir.clone(), worktree: s.worktree.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
+        on: s.machine.clone(), from: s.dir.clone(), dir: s.repo.clone(), worktree: s.worktree.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
     } })
 }
 

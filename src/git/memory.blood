@@ -43,6 +43,18 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
             Worktree { path, root: repo.root.clone() }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
+    fn bundle(from: str, base: Option<viz.types.BranchName>) -> Bundle fails { Error } {
+        try {
+            let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            repo.pack(base)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn unbundle(from: str, bundle: Bundle) -> Worktree fails { Error } {
+        try {
+            let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            repo.unpack(dir, bundle)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
     fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
         try { if MemRepo.around(from)? is .Some(repo) { .Some(repo.branch()?) } else { .None } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
