@@ -561,6 +561,41 @@ fn patched(patch: str) -> str {
     std.text.join(out, " ")
 }
 
+test "new worktrees start at their chosen base with only the edits requested" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, InMemory(config, 1) } {
+            let here = sh("new here")?
+            works_through(here, ["echo old > file", "git commit Begin", "git switch release", "echo release > version", "git commit Release",
+                "git switch main", "echo edited > file", "echo half > loose"])?
+            let before = sh("diff --uncommitted $here")?
+            assert patched(before) == "file loose"
+            let away = sh("new --branch feature --base release --copy-uncommitted apart")?
+            assert sh("checkout $away")?.starts_with("branch\tfeature\nbase\trelease\t0 ahead, 0 behind")
+            assert sh("diff --uncommitted $away")? == before
+            works_through(away, ["rm version", "rm loose", "echo new > file"])?
+            assert patched(sh("diff --uncommitted $away")?) == "file version"
+            assert sh("diff --uncommitted $here")? == before
+            let existing = sh("new --branch release reuse")?
+            assert sh("checkout $existing")?.starts_with("branch\trelease\nbase\tmain")
+            assert sh("new --branch release twice")?.contains("already checked out")
+            let clean = sh("new --worktree 'Fix login retry'")?
+            assert sh("checkout $clean")?.starts_with("branch\tfix-login-retry\nbase\tmain")
+            assert sh("diff --uncommitted $clean")? == ""
+            let again = sh("new --worktree 'Fix..login /retry!'")?
+            assert sh("checkout $again")?.starts_with("branch\tfix-login-retry-2\n")
+            let fallback = sh("new --worktree '!!!'")?
+            assert sh("checkout $fallback")?.starts_with("branch\tworktree\n")
+            for option in ["--base main", "--copy-uncommitted"] { assert sh("new $option here")?.contains("need --worktree or --branch") }
+            assert sh("new --worktree --base missing test")?.contains("no local branch called missing")
+        }
+    }
+}
+
 test "a folder is looked at from every side, and says what comes next" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
@@ -856,7 +891,11 @@ priv enum Asked {
 priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
     match req {
         .Threads => .ByCli("threads")
-        .Create { .. } => .ByCli("new --harness mock --model large --effort high --mode plan --branch work --on laptop --dir /repo title")
+        .Branches { .. } => .ByCli("branches --on laptop --dir /repo")
+        .BranchesHere { .. } => .Internal("daemon-to-daemon base branch listing")
+        .Create { wish } if !wish.title_locked => .Internal("the terminal workspace takes its title from the first prompt")
+        .Create { wish } if wish.worktree is .Some(new) && new.branch is .None => .ByCli("new --worktree title")
+        .Create { .. } => .ByCli("new --harness mock --model large --effort high --mode plan --branch work --base main --copy-uncommitted --on laptop --dir /repo title")
         .Harnesses { .. } => .ByCli("harnesses --on laptop")
         .Settings { .. } => .ByCli("settings --on laptop mock")
         .Timers => .ByCli("timers")
@@ -910,10 +949,17 @@ test "every request has a CLI command (or reason not to) and round-trips through
     let laptop = viz.types.MachineName.new("laptop")
     let here = viz.command.Here { dir: "/repo", thread: .Some(thread) }
     let seen = viz.git.Seen.parse("main:c0ffee:beef") ?? fail std.NotFound {}
+    let worktree = viz.git.NewWorktree {
+        branch: .Some(viz.types.BranchName.new("work")), base: .Some(viz.types.BranchName.new("main")), copy_uncommitted: true,
+    }
     let samples: Vec<viz.protocol.Request> = [
+        .Branches { from: "/repo", on: .Some(laptop.clone()), dir: .Some("/repo") },
+        .BranchesHere { site: .Directory { path: "/repo" } },
+        .Create { wish: viz.protocol.Wish { from: "/repo", parent: .Some(thread), title: "title", worktree: .Some(viz.git.NewWorktree {}) } },
+        .Create { wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false, worktree: .Some(worktree.clone()) } },
         .Threads,
         .Create { wish: viz.protocol.Wish {
-            on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), branch: .Some(viz.types.BranchName.new("work")),
+            on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), worktree: .Some(worktree.clone()),
             harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
             picks: [
                 viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
@@ -927,7 +973,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Forget { timer: viz.types.TimerId.new(1) },
         .Search { query: "hello world" },
         .Host { order: viz.away.Order {
-            key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, branch: .None,
+            key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, worktree: .Some(worktree),
             harness: mock.clone(), title: "t", picks: [],
         } },
         .SearchHere { query: "q" },
@@ -967,6 +1013,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Discord { action: .Send { channel: discord.ChannelId.new(10), text: "hi" } } },
     ]
     for sample in samples {
+        assert std.json.decode<viz.protocol.Request>(std.json.encode(sample))? == sample
         match cli_for_request(sample.clone()) {
             .ByCli(line) => {
                 let parsed = cli.parse<viz.command.Cli>(words(line))?

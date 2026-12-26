@@ -1,7 +1,7 @@
 # Git panel
 
-Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first two, looking
-and then committing and pushing, are: [README.md](README.md#review) tells how they are used. What follows builds on them.
+Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first three
+(looking, committing/pushing, and worktrees) are done: [README.md](README.md#review) and [README.md](README.md#worktrees) tell how they are used. What follows builds on them.
 
 ## What others do
 
@@ -74,15 +74,6 @@ focus. The mouse works throughout.
 ## Stages
 
 Each can be merged and used by itself.
-
-### 3. Worktrees from the terminal workspace
-- A new thread chooses *here* or *new worktree*, as it chooses a machine. The branch is named after the title.
-- Remembers its base in `branch.NAME.gh-merge-base`, which `gh` and T3 read too.
-- Can **copy** uncommitted work along, using the snapshots viz already takes. Your folder stays as it is.
-- Runs a setup command, such as `direnv allow`. It is set in viz's own config, never read from the repository, since it would run whatever a
-  clone contains.
-
-*Done when* a thread started with half-finished work sees it, on this machine and on another.
 
 ### 4. Merge and clean up
 - Tries the merge first without touching a file (`git merge-tree`). On a conflict nothing changes: the panel lists the files and

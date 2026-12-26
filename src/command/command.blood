@@ -36,6 +36,7 @@ pub fn run(typed: Cli, here: Here)
 pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
         .Threads { threads, silent } => [thread_line(t, t.machine is .Some(machine) && silent.contains(machine)) for t in threads]
+        .Branches { names } => ["$name" for name in names]
         .Created { thread } => ["$thread"]
         .Settings { harness, settings } => {
             if settings.is_empty() { fail Refused { why: "$harness hasn't said what it offers; it does when it first runs" } }

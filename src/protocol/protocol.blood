@@ -8,6 +8,10 @@ pub enum Request {
     To { thread: viz.types.ThreadId, ask: Ask }
     Threads
     Create { wish: Wish }
+    /// Bases for a new worktree in this repository.
+    Branches { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None }
+    /// The same question, sent to the machine that has the checkout.
+    BranchesHere { site: viz.away.Site }
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
@@ -80,8 +84,7 @@ pub struct Wish {
     pub from: str
     /// Where it works instead: as seen from `from`, or a whole path on the other machine.
     pub dir: Option<str> = .None
-    /// Works in a new worktree of the repository, on this branch.
-    pub branch: Option<viz.types.BranchName> = .None
+    pub worktree: Option<viz.git.NewWorktree> = .None
     pub harness: Option<viz.types.HarnessName> = .None
     pub title: str
     /// Whether the title was chosen explicitly, and no harness may replace it.
@@ -102,6 +105,7 @@ pub enum Reply {
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
+    Branches { names: Vec<viz.types.BranchName> }
     /// `followup` is what waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
     Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str>, commands: Vec<acp.AvailableCommand> = [] }
     /// This was waiting, and won't run now.

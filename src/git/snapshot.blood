@@ -15,7 +15,11 @@ pub enum Edge { Start, End }
 
 /// A checkout whose files are followed for one thread.
 @derive(Eq, Show)
-pub struct Watch { priv top: str, priv index: str, priv thread: viz.types.ThreadId }
+pub struct Watch { priv disk: Index, priv thread: viz.types.ThreadId }
+
+/// A private index for snapshots, independent of any thread's refs.
+@derive(Eq, Show)
+struct Index { top: str, index: str }
 
 /// An untracked file bigger than this is left out: more likely a model or a video than work.
 priv const UNTRACKED_MAX: u64 = 2 * 1024 * 1024
@@ -29,6 +33,11 @@ priv const PINNED: [str; 9] = [
 
 /// Starts following the checkout around `dir`. `None` outside Git, and for a home folder or `/`, which hold far more than work.
 fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(disk) = index_for(dir, "$thread.index")? else { return .None }
+    .Some(Watch { disk, thread })
+}
+
+fn index_for(dir: str, name: str) -> Option<Index> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = try {
         run_git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "viz"])?
     } catch {
@@ -40,11 +49,11 @@ fn watch(dir: str, thread: viz.types.ThreadId) -> Option<Watch> needs { std.sys.
     if lines.len() < 2 { fail Error.InvalidOutput { what: "git rev-parse" } }
     let top = lines[0].clone()
     if top == "/" || top == (std.sys.Env.var("HOME") ?? "/") { return .None }
-    .Some(Watch { top, index: std.path.join(lines[1], "$thread.index"), thread })
+    .Some(Index { top, index: std.path.join(lines[1], name) })
 }
 
 /// Takes a snapshot. Git remembers which files it has read, so only what changed since the last one costs anything.
-fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.take(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     try { w.capture()? } catch {
         // A killed Git leaves a lock or half an index behind. The index is only a cache, so start it again.
         Error.Git { .. } => {
@@ -55,11 +64,11 @@ fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process
     }
 }
 
-fn Watch.drop_index(w: Watch) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Index.drop_index(w: Index) needs { std.sys.Fs } fails { std.sys.IoError } {
     for path in [w.index.clone(), "${w.index}.lock"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
 }
 
-fn Watch.capture(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.capture(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(w.index)? { w.seed()? }
     let _ = w.git(["add", "-u"])?
     let fresh: Vec<str> = []
@@ -75,7 +84,7 @@ fn Watch.capture(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Proc
 
 /// Starts from a copy of the owner's index, which knows the tracked files already. `-p` keeps its time, by which Git
 /// tells that a file may have changed since. Without a copy the first snapshot only takes longer.
-priv fn Watch.seed(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn Index.seed(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
     let index = std.text.trim_end(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.stdout)
     let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", "-p", "--", index, w.index.clone()])) catch {
@@ -85,7 +94,7 @@ priv fn Watch.seed(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
 }
 
 /// What changed from one snapshot to another.
-fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
+fn Index.compare(w: Index, from: Tree, to: Tree) -> viz.change.Change
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
     if from == to { return viz.change.Change { files: [], patch: "" } }
@@ -101,7 +110,7 @@ fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
     viz.change.Change { files, patch: if patch.len() > PATCH_MAX { "" } else { patch } }
 }
 
-fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.diff(w: Index, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let all: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
     all.append_move(args.clone())
     w.git(all)?.stdout.clone()
@@ -110,17 +119,17 @@ fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Proc
 fn Watch.keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree)
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
-    let _ = w.git(["update-ref", ref_name(w.thread, stretch, edge), tree.id.clone()])?
+    let _ = w.disk.git(["update-ref", ref_name(w.thread, stretch, edge), tree.id.clone()])?
 }
 
 fn Watch.kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let id = std.text.trim(w.git(["for-each-ref", "--format=%(objectname)", ref_name(w.thread, stretch, edge)])?.stdout)
+    let id = std.text.trim(w.disk.git(["for-each-ref", "--format=%(objectname)", ref_name(w.thread, stretch, edge)])?.stdout)
     if id.is_empty() { .None } else { .Some(Tree { id }) }
 }
 
 /// Lays out the wanted files in an index of their own.
-fn Watch.plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let plan = Watch { top: w.top.clone(), index: "${w.index}.plan", thread: w.thread }
+fn Index.plan(w: Index, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let plan = Index { top: w.top.clone(), index: "${w.index}.plan" }
     let _ = plan.git(["read-tree", now.id.clone()])?
     let wanted: Vec<Past> = []
     // Everything goes before anything comes, as a directory may have to make way for a file.
@@ -141,12 +150,12 @@ fn Watch.plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env,
 }
 
 /// One step for Git, which it refuses to begin if a file it would write has changed since `now`.
-fn Watch.go(w: Watch, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.go(w: Index, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     if goal != now { let _ = w.git(["read-tree", "-m", "-u", now.id.clone(), goal.id.clone()])? }
 }
 
 /// Paths that are in `to`, and not the same in `from`.
-fn Watch.names(w: Watch, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.names(w: Index, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let raw = w.diff(["--name-only", "--diff-filter=d", "-z", from.id.clone(), to.id.clone()])?
     [path.clone() for path in std.text.split(raw, "\0") if !path.is_empty()]
 }
@@ -158,7 +167,7 @@ fn set_of(paths: Vec<str>) -> Set<str> {
 }
 
 /// Runs a command on `paths`, however many there are.
-priv fn Watch.each_of(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn Index.each_of(w: Index, paths: Vec<str>, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if paths.is_empty() { return }
     let list = "${w.index}.paths"
     std.sys.Fs.write_atomic(list, std.text.join(paths, "\0"))?
@@ -170,9 +179,9 @@ priv fn Watch.each_of(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys
 }
 
 fn Watch.forget(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let names = w.git(["for-each-ref", "--format=%(refname)", "refs/viz/${w.thread}/"])?.stdout
-    for name in std.text.lines(names) { let _ = w.git(["update-ref", "-d", name.clone()])? }
-    if std.sys.Fs.exists(w.index)? { std.sys.Fs.remove(w.index)? }
+    let names = w.disk.git(["for-each-ref", "--format=%(refname)", "refs/viz/${w.thread}/"])?.stdout
+    for name in std.text.lines(names) { let _ = w.disk.git(["update-ref", "-d", name.clone()])? }
+    if std.sys.Fs.exists(w.disk.index)? { std.sys.Fs.remove(w.disk.index)? }
 }
 
 fn ref_name(thread: viz.types.ThreadId, stretch: Stretch, edge: Edge) -> str {
@@ -180,8 +189,36 @@ fn ref_name(thread: viz.types.ThreadId, stretch: Stretch, edge: Edge) -> str {
     "refs/viz/$thread/$name/${match edge { .Start => "start", .End => "end" }}"
 }
 
-priv fn Watch.git(w: Watch, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.git(w: Index, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let all = PINNED.to_vec()
     all.append_move(args.clone())
     run_git(w.top, all, .Some(w.index.clone()))?
+}
+
+/// The destination's committed tree and the same tree with the source checkout's edits.
+struct CopyPlan { before: Tree, after: Tree }
+
+/// A three-tree merge in a throwaway index. If both sides changed a file differently,
+/// write-tree refuses the unresolved entries before a branch or worktree is created.
+fn copied_tree(dir: str, start: str) -> CopyPlan needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let disk = index_for(dir, "copy.index")? ?? fail Error.OutsideRepository
+    disk.drop_index()?
+    defer disk.drop_index()?
+    let now = disk.capture()?
+    let before = Tree { id: std.text.trim(disk.git(["rev-parse", "--verify", "$start^{tree}"])?.stdout) }
+    let _ = disk.git(["read-tree", before.id.clone()])?
+    let _ = disk.git(["read-tree", "-i", "-m", "--aggressive", "HEAD", before.id.clone(), now.id.clone()])?
+    let merged = disk.git(["write-tree"]) catch {
+        Error.Git { stderr } => fail Error.Git { stderr: "cannot copy edits onto $start: $stderr" }
+        _ => ?
+    }
+    CopyPlan { before, after: Tree { id: std.text.trim(merged.stdout) } }
+}
+
+/// Only the new worktree's files change. Its real index stays at HEAD.
+fn CopyPlan.apply(plan: CopyPlan, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let disk = index_for(path, "copy.index")? ?? fail Error.OutsideRepository
+    defer disk.drop_index()?
+    disk.seed()?
+    disk.go(plan.before, plan.after)?
 }

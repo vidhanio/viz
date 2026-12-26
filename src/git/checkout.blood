@@ -176,7 +176,7 @@ priv struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: 
 /// The branches that one may go into: what `gh` and others remember for it, or else the main one, by the names it has.
 fn goals(told: Option<str>) -> Vec<str> { if told is .Some(name) { [name.clone(), "main", "master"] } else { ["main", "master"] } }
 
-fn Watch.files(w: Watch, at: Point) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.files(w: Index, at: Point) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     match at {
         .Now => w.now()?
         .Head => w.files_of(commit_at(w.top, "HEAD")?)?
@@ -186,26 +186,26 @@ fn Watch.files(w: Watch, at: Point) -> Tree needs { std.sys.Env, std.sys.Fs, std
     }
 }
 
-priv fn Watch.known(w: Watch, id: viz.types.CommitId) -> viz.types.CommitId needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn Index.known(w: Index, id: viz.types.CommitId) -> viz.types.CommitId needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     commit_at(w.top, "$id")? ?? fail Error.NoCommit { id: id.clone() }
 }
 
-fn Watch.files_of(w: Watch, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.files_of(w: Index, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let args: Vec<str> = if commit is .Some(id) { ["rev-parse", "--verify", "$id^{tree}"] } else { ["hash-object", "-t", "tree", "/dev/null"] }
     Tree { id: std.text.trim(run_git(w.top, args)?.stdout) }
 }
 
 /// A snapshot apart from the thread's own, whose index is busy while a turn runs. It begins from the owner's index every time, as
 /// that knows best which files Git tracks now.
-fn Watch.now(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let apart = Watch { top: w.top.clone(), index: "${w.index}.look", thread: w.thread }
+fn Index.now(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let apart = Index { top: w.top.clone(), index: "${w.index}.look" }
     apart.drop_index()?
     let tree = apart.capture()?
     apart.drop_index()?
     tree
 }
 
-fn Watch.checkout(w: Watch) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.checkout(w: Index) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let branch = branch_of(w.top)?
     let head = commit_at(w.top, "HEAD")?
     let tree = w.now()?
@@ -224,7 +224,7 @@ fn Watch.checkout(w: Watch) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 /// What the branch goes into, if that is there and has something in common with it.
-priv fn Watch.joins(w: Watch) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn Index.joins(w: Index) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let .Some(branch) = branch_of(w.top)? else { return .None }
     if commit_at(w.top, "HEAD")? is .None { return .None }
     for said in goals(asks(w.top, ["config", "--get", "branch.$branch.gh-merge-base"])?) {

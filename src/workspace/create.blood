@@ -9,7 +9,7 @@ fn Workspace.harness_for(w: Workspace, wish: viz.protocol.Wish) -> std.Result<vi
 }
 
 /// Where on this machine the thread is to work.
-priv fn dir_of(wish: viz.protocol.Wish) -> str { if wish.dir is .Some(path) { std.path.join(wish.from, path) } else { wish.from.clone() } }
+fn dir_of(from: str, dir: Option<str>) -> str { if dir is .Some(path) { std.path.join(from, path) } else { from.clone() } }
 
 /// Starts a thread here. `key` is the order it is started by, if that came from another machine. Only a harness can tell whether it
 /// offers what was picked, so it is asked before there is a thread.
@@ -19,7 +19,7 @@ fn Workspace.create(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.t
     if wish.picks.is_empty() { return .Answered(w.make(wish, key, harness, .None, now)?) }
     // The agent's process starts now, and has to know whose it is.
     let thread = viz.store.reserve_thread()?
-    let place = viz.run.Place { thread: .Some(thread), harness, config, cwd: dir_of(wish), origin: .New, brief: .Some(about_viz(thread, w.machines)) }
+    let place = viz.run.Place { thread: .Some(thread), harness, config, cwd: dir_of(wish.from, wish.dir), origin: .New, brief: .Some(about_viz(thread, w.machines)) }
     .Visit(Visit { place, picks: wish.picks.clone(), reason: .Create { thread, wish: wish.clone(), key: key.clone() } })
 }
 
@@ -36,8 +36,8 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
     let seat = if wish.parent is .Some(id) { seat_in(id, harness)? } else { viz.store.Seat {} }
     let settings = if ready is .Some(all) { all.said.settings.clone() } else { seat.settings }
     let picks = settle_all(settings, seat.picks, wish.picks) catch { e => return refused(e.message()) }
-    let dir = dir_of(wish)
-    let at = place(dir, wish.branch) catch { e => return refused("$dir: ${e.message()}") }
+    let dir = dir_of(wish.from, wish.dir)
+    let at = place(dir, wish) catch { e => return refused("$dir: ${e.message()}") }
     let id = viz.store.create_thread(viz.store.NewThread {
         id: if ready is .Some(all) { .Some(all.thread) } else { .None }, title: wish.title.clone(), title_locked: wish.title_locked,
         repo: at.root.clone(), cwd: at.path.clone(), harness: harness.clone(), parent: wish.parent, started_as: key.clone(),
@@ -53,7 +53,7 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
 }
 
 /// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
-priv fn place(dir: str, branch: Option<viz.types.BranchName>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
-    if branch is .Some(name) { return viz.git.Git.add_worktree(dir, name)? }
+priv fn place(dir: str, wish: viz.protocol.Wish) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
+    if wish.worktree is .Some(new) { return viz.git.Git.add_worktree(dir, new, wish.title)? }
     viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() }
 }

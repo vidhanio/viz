@@ -103,16 +103,33 @@ fn MemRepo.passes(r: MemRepo, hook: str) needs { std.sys.Fs } fails { std.sys.Io
 /// Has the branch go into `base` instead of the main one.
 pub fn MemRepo.aim(r: MemRepo, base: viz.types.BranchName) needs { std.sys.Fs } fails { std.sys.IoError } { r.write("bases/${r.branch()?}", "$base")? }
 
-/// Lays a new worktree out at `path`, on `branch`.
-fn MemRepo.spread(r: MemRepo, path: str, branch: viz.types.BranchName) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let known = r.at("heads/$branch")?
-    let old = if known is .Some(_) { known } else { r.head()? }
+fn MemRepo.branches(r: MemRepo) -> Vec<Branch> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let heads = "${r.root}/.git/heads"
+    if !std.sys.Fs.exists(heads)? { return [] }
+    let taken: Vec<str> = [r.read("HEAD")? ?? "main"]
+    let linked = "${r.root}/.git/worktrees"
+    if std.sys.Fs.exists(linked)? {
+        for file in listing(linked)?.files { taken.push(file.text.clone()) }
+    }
+    [Branch { name: viz.types.BranchName.new(file.path), checked_out: taken.contains(file.path) } for file in listing(heads)?.files]
+}
+
+/// Lays a new worktree out at the chosen branch's tip.
+fn MemRepo.spread(r: MemRepo, path: str, branch: viz.types.BranchName, exists: bool, new: NewWorktree)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let base = new.base ?? r.branch()?
+    let tip = if exists { r.at("heads/$branch")? } else { r.at("heads/$base")? }
+    let files = r.files_of(tip)?
+    if new.copy_uncommitted { files.copy_edits(r.files(.Head)?, r.files(.Now)?)? }
     write_in(path, Held { path: ".git", text: "gitdir: ${r.root}" })?
-    let new = MemRepo { top: path.clone(), root: r.root.clone() }
-    new.write(new.head_file(), "$branch")?
-    if old is .Some(id) { new.write("heads/$branch", "$id")? }
-    // Without any commit there is only what lies around.
-    lay_out(path, Listing { files: [] }, if old is .Some(id) { r.saved(id)?.files } else { listing(r.root)? })?
+    let there = MemRepo { top: path.clone(), root: r.root.clone() }
+    there.write(there.head_file(), "$branch")?
+    if !exists {
+        if tip is .Some(id) { there.write("heads/$branch", "$id")? }
+        there.aim(base)?
+    }
+    lay_out(path, Listing { files: [] }, files)?
 }
 
 fn MemRepo.branch(r: MemRepo) -> viz.types.BranchName needs { std.sys.Fs } fails { std.sys.IoError } {

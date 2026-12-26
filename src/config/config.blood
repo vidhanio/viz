@@ -184,6 +184,7 @@ pub fn BotSpec.check(s: BotSpec, path: str) fails { Error } {
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct File {
+    pub worktree_setup: Option<Vec<str>> = .None
     pub default_harness: Option<str> = .None
     /// How long a session nobody uses stays open, for harnesses that don't say.
     pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
@@ -224,6 +225,7 @@ pub struct Bot {
 pub struct Config {
     /// Other machines with a viz, by the names `ssh` knows them under.
     pub machines: Vec<viz.types.MachineName>
+    pub worktree_setup: Option<Vec<str>> = .None
     pub default_harness: Option<viz.types.HarnessName>
     pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>
