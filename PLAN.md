@@ -12,7 +12,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 ## Built so far (brief)
 
 - **Core engine & CLI:** SQLite store, FTS5 search, live warm ACP sessions (no `usual` cache), harness switching with conversation handoff, steering with 400ms tool-batch settle window (`Enter` waits, `Enter` again cuts now, `↑` brings back), automatic permission grants, question forms, timers/cron, Discord bot connector.
-- **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, a Git panel beside the conversation (`Ctrl+X G`, `viz diff`, `viz checkout`) that shows the branch, uncommitted work, a commit, the thread or its last turn, with `Tab` line-quoting. It commits ticked files, has a message drafted, pushes and pulls (`viz commit`, `viz draft-commit`, `viz push`, `viz pull`). And selective `undo` / `redo`.
+- **Checkpoints & diffs:** Hidden Git snapshots around turns and mutating tool calls, inline tool diffs, a Git panel beside the conversation (`Ctrl+X G`, `viz diff`, `viz checkout`) that shows the branch, uncommitted work, a commit, the thread or its last turn, with `Tab` line-quoting. It commits ticked files, drafts commit messages, pushes, pulls, starts threads in managed worktrees, lands branches (squashing by default or keeping commits after a `git merge-tree` dry-run), cleans up merged worktrees and branches (`viz land`, `viz clear`), and opens/displays GitHub pull requests with status checks (`viz pr`, `viz draft-pr`). And selective `undo` / `redo`.
 - **Threads on other machines:** every thread of every linked machine is in one list, the latest used first. The other machine runs the agent and has the conversation; here is a reference, relayed live. Starts happen once and stops are never forgotten, proven over every order of drops and crashes (`src/away`).
 - **TUI:** Tabbed workspace, Base16/Stylix theme, custom `terminal.Host` loop, parsed Markdown with wrapping tables, OSC 8 hyperlinks (web + `file://` + Discord), mouse selection/copy/paste/cut, `$EDITOR` handoff, unified one-row tool calls (`Ctrl+T` details, `Shift+Tab` effort), Herdr status reporting.
 
@@ -33,11 +33,9 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 - [x] How long an idle session stays open is a setting, for all harnesses and for each.
 - [x] `vidhanix` sets `name` and `idle_timeout`, with the viz that knows them.
 - [x] Every request mapped to a CLI command (or explicit internal reason) with compile-time exhaustive check + CLI `rename`/`archive`/`delete`/`harnesses` and TUI `/archive`/`/delete`.
+- [x] Git panel complete: diff review, commit/draft/push/pull, managed worktrees, `merge-tree` dry-run merge (`land`), worktree/branch cleanup (`clear`), and GitHub pull requests (`pr` / `draft-pr`).
 
 ## Roadmap (what's next)
-
-### 0. Git panel
-Looking, committing and pushing are built. Next: worktrees from the workspace, then merge and clean up worktrees from it: [PLAN-GIT.md](PLAN-GIT.md).
 
 ### 1. Several machines, continued
 Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:

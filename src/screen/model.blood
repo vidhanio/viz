@@ -20,6 +20,10 @@ enum Menu {
     Argument(Command)
     /// The message of a commit of these files, as they were seen when it was begun.
     Message { seen: viz.git.Seen, paths: Vec<str> }
+    /// The title (first line) and description of a pull request to open.
+    PullRequest { seen: viz.git.Seen, draft: bool = false }
+    /// Offer to remove a clean, merged linked worktree when deleting its last thread.
+    DeleteWorktree { thread: viz.types.ThreadId }
 }
 
 /// An open menu has the prompt box. What was being written waits in `draft`.
@@ -111,6 +115,10 @@ struct Screen {
     doing: Option<viz.protocol.Request> = .None
     /// Commit messages that were begun and not sent.
     messages: Map<viz.types.ThreadId, str> = Map.new()
+    /// Pull request drafts that were begun and not opened.
+    pr_drafts: Map<viz.types.ThreadId, str> = Map.new()
+    /// Thread waiting to be deleted as soon as its worktree is cleared.
+    delete_after_clear: Option<viz.types.ThreadId> = .None
 }
 
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
@@ -288,7 +296,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Branches { names } => return s.menu(.Bases(names.clone()))
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
-        .Committed { .. } | .Drafted { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
+        .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw
 }

@@ -141,6 +141,46 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
+    @cli.Command(help: "Merge a thread's branch into its base. Squashes to one commit by default")
+    Land {
+        @cli.Command(help: "Keep the branch's commits instead of squashing them into one")
+        keep_commits: bool
+        @cli.Command(short: "m", value_name: "MESSAGE", help: "Commit message for the merge")
+        message: Option<str>
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Remove a thread's linked worktree and its merged branch")
+    Clear {
+        @cli.Command(help: "Remove even with uncommitted edits, unmerged commits, or another thread in it")
+        force: bool
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Open a GitHub pull request for a thread's branch")
+    Pr {
+        @cli.Command(value_name: "TITLE", help: "The pull request's title. Drafted by the thread's harness if omitted")
+        title: Option<str>
+        @cli.Command(value_name: "BODY", help: "The pull request's description")
+        body: Option<str>
+        @cli.Command(help: "Open the pull request as a draft")
+        draft: bool
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Have a thread's harness draft a pull request title and description")
+    DraftPr {
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
     @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
     Set {
         @cli.Command(value_name: "NAME", help: "The harness to move to")
@@ -347,6 +387,14 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .DraftCommit { seen, thread, files, .. } => .To { thread, ask: .DraftMessage { seen: looked(seen)?, paths: named(files)? } }
         .Push { seen, thread } => .To { thread, ask: .Push { seen: looked(seen)? } }
         .Pull { seen, thread } => .To { thread, ask: .Pull { seen: looked(seen)? } }
+        .Land { keep_commits, message, seen, thread } => .To { thread, ask: .Land {
+            seen: seen.clone(), mode: if keep_commits { .Merge } else { .Squash }, message: message.clone(),
+        } }
+        .Clear { force, seen, thread } => .To { thread, ask: .Clear { seen: seen.clone(), force } }
+        .Pr { title, body, draft, seen, thread } => .To { thread, ask: .Propose {
+            seen: seen.clone(), title: title.clone() ?? "", body: body.clone() ?? "", draft,
+        } }
+        .DraftPr { seen, thread } => .To { thread, ask: .DraftPr { seen: seen.clone() } }
         .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
         .Set { harness, model, effort, mode, option, thread } => {
             let chosen = picks(model, effort, mode)

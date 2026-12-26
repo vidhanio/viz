@@ -46,7 +46,7 @@ priv struct World {
 /// `git commit SUMMARY`, `git push` and use viz.
 /// Bots are on `discord.Town`, by the token in their config. Other machines are `Links.InMemory`, or there are none.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.forge.Forge, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -73,7 +73,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
 /// Another machine's whole viz in memory, for an `InMemory` to be linked with. Provide it over a database and files of its own.
 /// Each time someone listens, a moment passes there. Listening ends as `Unheard` once nothing is left to happen.
 layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, seed: u64): Links
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.forge.Forge, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -95,7 +95,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
 
 /// `attend`, for a world.
 priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
-    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     w.still = 0
     let step = w.workspace.begin(request, viz.types.StartKey.new("k${w.rng.below(std.u64.MAX)}"), now())?
@@ -105,6 +105,11 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => w.workspace.hear_back(errand, try Links.ask(errand.machine, errand.request))?
             .Act(chore) => .Answered(w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed), now())?)
+            .CheckPr { thread, dir, branch, checkout } => {
+                let pr = viz.forge.Forge.current(dir, branch)
+                .Answered(w.workspace.saw_pr(thread, dir, checkout, pr)?)
+            }
+            .Propose(order) => .Answered(w.workspace.proposed(order, run_propose(order))?)
             .Fetch { watch, request: again } => {
                 fetch(watch)
                 w.workspace.begin(again, viz.types.StartKey.new("again"), now())?
@@ -204,7 +209,7 @@ priv fn members_of(config: viz.config.Config) -> Vec<Member> needs { discord.Tow
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
 priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
 {
     std.sys.Clock.sleep(std.time.nanos(STEP_NS))
     let due = w.workspace.fire_timers(now())?
@@ -252,7 +257,7 @@ priv fn World.is_stuck(w: World) -> bool {
 
 /// Moves one turn along. True once it is over.
 priv fn World.play(mut w: World, mut p: Playing) -> bool
-    needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error }
+    needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
 {
     let id = p.turn
     let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, now()), { mut s => p.with.link.exchange(mut s) },
@@ -267,7 +272,7 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
 
 /// Does what an agent asks of viz. What it asks of Discord takes a while.
 priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
-    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.git.Git } fails { sql.Error }
+    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.forge.Forge, viz.git.Git } fails { sql.Error }
 {
     let here = viz.command.Here { dir: p.with.place.cwd.clone(), thread: p.with.place.thread }
     let printed = try {

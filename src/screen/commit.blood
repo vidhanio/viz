@@ -17,7 +17,12 @@ fn Panel.chosen(p: Panel) -> Vec<str> {
 fn Screen.next_line(s: Screen) -> str {
     if s.doing is .Some(request) { return doing(request) }
     if s.popup is .Some(Popup { menu: .Message { paths, .. }, .. }) { return "Enter commits ${counted(paths.len())}" }
+    if s.popup is .Some(Popup { menu: .PullRequest { draft, .. }, .. }) { return if draft { "Enter opens draft pull request" } else { "Enter opens pull request" } }
+    if s.panel.conflicts is .Some(_) { return "Ask agent to resolve conflicts" }
     let .Some(checkout) = s.panel.checkout else { return "" }
+    if s.panel.offer_clear && checkout.linked && checkout.uncommitted.is_empty() && checkout.is_merged() {
+        return "Remove worktree and branch"
+    }
     if viz.git.next(checkout) is .Ok(.Commit { .. }) {
         let files = s.panel.chosen().len()
         return if files == 0 { "Tick a file with space to commit it" } else { viz.git.Act.message(.Commit { files }) }
@@ -32,19 +37,26 @@ priv fn doing(request: viz.protocol.Request) -> str {
         .To { ask: .Commit { .. }, .. } => "Committing…"
         .To { ask: .Push { .. }, .. } => "Pushing…"
         .To { ask: .Pull { .. }, .. } => "Pulling…"
+        .To { ask: .Land { .. }, .. } => "Merging…"
+        .To { ask: .Clear { .. }, .. } => "Removing worktree…"
+        .To { ask: .Propose { .. }, .. } => "Opening pull request…"
         .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
+        .To { ask: .DraftPr { .. }, .. } => "Drafting pull request…"
         _ => ""
     }
 }
 
-fn is_deed(ask: viz.protocol.Ask) -> bool { ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. } }
+fn is_deed(ask: viz.protocol.Ask) -> bool {
+    ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftMessage { .. } | .DraftPr { .. }
+}
 
 /// Has the thread's folder changed by `ask`, and says so until that is over. One at a time.
-priv fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask) -> Effect {
+fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
     if s.doing is .Some(request) { s.toast = .Some(.Bad("Wait. ${doing(request)}")); return .Draw }
     let request = viz.protocol.Request.To { thread, ask: ask.clone() }
     s.panel.trouble = ""
+    s.panel.conflicts = .None
     s.doing = .Some(request.clone())
     s.errands.push(request)
     .Draw
@@ -104,13 +116,79 @@ fn Screen.push_or_pull(mut s: Screen) -> Effect {
     .Draw
 }
 
+/// Merges the branch into its base.
+fn Screen.land(mut s: Screen, mode: viz.git.LandMode) -> Effect {
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if checkout.seen.branch is .None { s.toast = .Some(.Bad(viz.git.Reason.NoBranch.message())); return .Draw }
+    if !checkout.uncommitted.is_empty() { s.toast = .Some(.Bad(viz.git.Reason.Dirty.message())); return .Draw }
+    let .Some(base) = checkout.base else { s.toast = .Some(.Bad(viz.git.Reason.NoBase.message())); return .Draw }
+    if base.merged || base.drift.ahead == 0 { s.toast = .Some(.Bad(viz.git.Reason.NothingToMerge.message())); return .Draw }
+    s.set_out(.Land { seen: .Some(checkout.seen), mode })
+}
+
+/// Asks the open thread's agent to merge the base branch and resolve conflicts.
+fn Screen.ask_resolve_conflicts(mut s: Screen, c: Conflicts) -> Effect {
+    let .Some(thread) = s.model.active else { return .Draw }
+    s.panel.conflicts = .None
+    s.panel.focused = false
+    let prompt = "Merge ${c.base} into this branch and resolve the merge conflicts in: ${std.text.join(c.files, ", ")}."
+    .Ask(.To { thread, ask: .Send { prompt } })
+}
+
+/// Removes a linked worktree and its merged branch.
+fn Screen.clear_worktree(mut s: Screen, force: bool) -> Effect {
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if !checkout.linked { s.toast = .Some(.Bad(viz.git.Reason.NotLinked.message())); return .Draw }
+    s.set_out(.Clear { seen: .Some(checkout.seen), force })
+}
+
+/// Opens the prompt box to draft and create a GitHub pull request.
+fn Screen.open_pr(mut s: Screen, draft: bool) -> Effect {
+    let .Some(thread) = s.model.active else { return .Draw }
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if checkout.seen.branch is .None { s.toast = .Some(.Bad(viz.git.Reason.NoBranch.message())); return .Draw }
+    let .Some(base) = checkout.base else { s.toast = .Some(.Bad(viz.git.Reason.NoBase.message())); return .Draw }
+    if !checkout.remote { s.toast = .Some(.Bad(viz.git.Reason.NoRemote.message())); return .Draw }
+    if base.drift.ahead == 0 { s.toast = .Some(.Bad("There are no commits to open a pull request for")); return .Draw }
+    let shown = s.menu(.PullRequest { seen: checkout.seen.clone(), draft })
+    let kept = s.pr_drafts.get(thread) ?? ""
+    s.editor = Editor.new(kept)
+    if kept.is_empty() { return s.set_out(.DraftPr { seen: .Some(checkout.seen) }) }
+    shown
+}
+
+/// Re-drafts the pull request title and description with the thread's harness.
+fn Screen.draft_pr(mut s: Screen) -> Effect {
+    if s.popup is .Some(Popup { menu: .PullRequest { seen, .. }, .. }) {
+        return s.set_out(.DraftPr { seen: .Some(seen.clone()) })
+    }
+    .Draw
+}
+
+/// Enter in the pull request box: line 1 is title, the rest is body.
+fn Screen.propose_pr(mut s: Screen, seen: viz.git.Seen, draft: bool) -> Effect {
+    let lines = std.text.lines(std.text.trim(s.editor.text()))
+    let title = if lines.is_empty() { "" } else { std.text.trim(lines[0]) }
+    if title.is_empty() { s.toast = .Some(.Bad("Write a title on the first line, or press ctrl+d to draft it")); return .Draw }
+    let body = if lines.len() > 1 { std.text.trim(std.text.join(lines[1..].to_vec(), "\n")) } else { "" }
+    if s.doing is .None { s.dismiss() }
+    s.set_out(.Propose { seen: .Some(seen.clone()), title, body, draft })
+}
+
+/// Keeps a pull request draft that wasn't submitted for the next time.
+fn Screen.keep_pr_draft(mut s: Screen, text: str) { if s.model.active is .Some(thread) { s.pr_drafts.insert(thread, text.clone()) } }
+
 /// Does what the bottom line says.
 fn Screen.next_step(mut s: Screen) -> Effect {
+    if s.panel.conflicts.clone() is .Some(c) { return s.ask_resolve_conflicts(c) }
     let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if s.panel.offer_clear && checkout.linked && checkout.uncommitted.is_empty() && checkout.is_merged() {
+        return s.clear_worktree(false)
+    }
     match viz.git.next(checkout) {
         .Ok(.Commit { .. }) => return s.write_message()
         .Ok(.Push { .. } | .Publish | .Pull { .. }) => return s.push_or_pull()
-        .Ok(.Merge { .. }) => s.toast = .Some(.Bad("viz can't merge yet. Ask the agent to"))
+        .Ok(.Merge { .. }) => return s.land(.Squash)
         .Err(why) => s.toast = .Some(.Bad(why.message()))
     }
     .Draw
@@ -125,6 +203,7 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
     if here { s.panel.stale = true }
     match (ask, reply) {
         (_, .Refused { why }) => {
+            if s.delete_after_clear == .Some(thread) { s.delete_after_clear = .None }
             // A hook may have a lot to say. The panel has room for it.
             if here { s.panel.trouble = why.clone() }
             let lines = std.text.lines(std.text.trim(why))
@@ -144,6 +223,43 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
                 s.messages.insert(thread, message.clone())
                 s.toast = .Some(.Good("The commit message is written. Press c in the Git panel to see it"))
             }
+        }
+        (.DraftPr { .. }, .DraftedPr { title, body }) => {
+            let text = if body.is_empty() { title.clone() } else { "$title\n\n$body" }
+            if here && s.popup is .Some(Popup { menu: .PullRequest { .. }, .. }) {
+                s.editor.select(ui.doc.Selection { anchor: 0, caret: s.editor.text().len() })
+                let _ = s.editor.insert(text)
+            } else {
+                s.pr_drafts.insert(thread, text)
+                s.toast = .Some(.Good("Pull request drafted. Press r in the Git panel to review it"))
+            }
+        }
+        (.Land { .. }, .Landed { outcome: .Landed { commit } }) => {
+            if here {
+                s.panel.conflicts = .None
+                if s.panel.checkout is .Some(c) && c.linked { s.panel.offer_clear = true }
+            }
+            s.toast = .Some(.Good("Merged (${commit.short()})"))
+        }
+        (.Land { .. }, .Landed { outcome: .Conflicts { files } }) => {
+            if here {
+                let base_name = if s.panel.checkout is .Some(c) && c.base is .Some(b) { b.name.clone() } else { viz.types.BranchName.new("main") }
+                s.panel.conflicts = .Some(Conflicts { base: base_name, files: files.clone() })
+                s.panel.top = 0
+            }
+            s.toast = .Some(.Bad("Merge conflicts in ${counted(files.len())}"))
+        }
+        (.Clear { .. }, .Cleared { removed_worktree, deleted_branch }) => {
+            if here { s.panel.offer_clear = false }
+            if s.delete_after_clear == .Some(thread) {
+                s.delete_after_clear = .None
+                return .Ask(.To { thread, ask: .Delete })
+            }
+            s.toast = .Some(.Good(if deleted_branch { "Removed worktree and branch" } else if removed_worktree { "Removed worktree" } else { "Done" }))
+        }
+        (.Propose { .. }, .Proposed { pr }) => {
+            let _ = s.pr_drafts.remove(thread)
+            s.toast = .Some(.Good("Opened pull request #${pr.number}"))
         }
         (.Push { .. }, _) => s.toast = .Some(.Good("Pushed"))
         (.Pull { .. }, _) => s.toast = .Some(.Good("Pulled"))

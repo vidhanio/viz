@@ -91,6 +91,10 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
             let message = message_in(said.said)
             if message.is_empty() { refused("$harness had nothing to say") } else { .Drafted { message } }
         }
+        .DraftPr => {
+            let (title, body) = pr_in(said.said)
+            if title.is_empty() { refused("$harness had nothing to say") } else { .DraftedPr { title, body } }
+        }
         .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
         .Create { thread, wish, key } => w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
     }

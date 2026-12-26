@@ -35,6 +35,12 @@ pub service Git {
     fn push(watch: Watch, seen: Seen) fails { Error }
     /// Moves on to what is on the remote, if nothing here is in the way.
     fn pull(watch: Watch, seen: Seen) fails { Error }
+    /// Merges the branch into its base (squashing by default, or keeping commits). Never touches a file on conflict.
+    fn land(watch: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome fails { Error }
+    /// Removes a linked worktree, and deletes the branch if merged (or forced). Never deletes the main repository.
+    fn clear(watch: Watch, seen: Seen, force: bool) -> Cleared fails { Error }
+    /// Where `branch` is checked out in this repository, if anywhere.
+    fn holder(watch: Watch, branch: viz.types.BranchName) -> Option<str> fails { Error }
     /// Asks the remote what is new. Nothing happens without one.
     fn fetch(watch: Watch) fails { Error }
     /// Tidies up after a `deed` that was cut short: it was either done, or leaves nothing behind.
@@ -95,6 +101,15 @@ pub layer Git.Program(dir: str, setup: Option<Vec<str>>): Git needs { std.sys.Cl
     }
     fn pull(w: Watch, seen: Seen) fails { Error } {
         try { w.pull(seen)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn land(w: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome fails { Error } {
+        try { w.land(seen, mode, message)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn clear(w: Watch, seen: Seen, force: bool) -> Cleared fails { Error } {
+        try { w.clear(seen, force)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn holder(w: Watch, branch: viz.types.BranchName) -> Option<str> fails { Error } {
+        try { worktree_of_branch(w.disk.top, branch)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn fetch(w: Watch) fails { Error } {
         try { w.fetch()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }

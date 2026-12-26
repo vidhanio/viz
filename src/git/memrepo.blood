@@ -6,7 +6,7 @@ pub struct MemRepo { priv top: str, priv root: str }
 
 /// A commit as it is kept. All of its files are in it.
 @derive(std.Json)
-priv struct Saved { parent: Option<viz.types.CommitId>, summary: str, at: viz.types.Moment, files: Listing }
+priv struct Saved { parent: Option<viz.types.CommitId>, second_parent: Option<viz.types.CommitId> = .None, summary: str, at: viz.types.Moment, files: Listing }
 
 /// The checkout around `dir`. `None` if there is none.
 pub fn MemRepo.around(dir: str) -> Option<MemRepo> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -125,11 +125,119 @@ fn MemRepo.spread(r: MemRepo, path: str, branch: viz.types.BranchName, exists: b
     write_in(path, Held { path: ".git", text: "gitdir: ${r.root}" })?
     let there = MemRepo { top: path.clone(), root: r.root.clone() }
     there.write(there.head_file(), "$branch")?
+    there.write("worktree_paths/${short_hash(path)}", path)?
     if !exists {
         if tip is .Some(id) { there.write("heads/$branch", "$id")? }
         there.aim(base)?
     }
     lay_out(path, Listing { files: [] }, files)?
+}
+
+/// Where `branch` is checked out (main repo or linked worktree), if anywhere.
+fn MemRepo.checkout_of_branch(r: MemRepo, branch: viz.types.BranchName) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (r.read("HEAD")? ?? "main") == "$branch" { return .Some(r.root.clone()) }
+    let paths_dir = "${r.root}/.git/worktree_paths"
+    if std.sys.Fs.exists(paths_dir)? {
+        for file in listing(paths_dir)?.files {
+            if r.read("worktrees/${file.path}")? == .Some("$branch") && std.sys.Fs.exists(file.text)? {
+                return .Some(file.text.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `branch` at `head` is already merged into `base_tip`.
+priv fn MemRepo.is_merged(r: MemRepo, branch: viz.types.BranchName, head: viz.types.CommitId, base_tip: viz.types.CommitId, fork: viz.types.CommitId) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let base_line = r.line(base_tip)?
+    if base_line.contains(head) { return true }
+    if r.read("landed/$branch")? is .Some(val) {
+        let parts = std.text.split_whitespace(val)
+        if parts.len() == 2 && parts[0] == "$head" {
+            let landed = viz.types.CommitId.new(parts[1])
+            if base_line.contains(landed) { return true }
+        }
+    }
+    let base_files = r.files_of(.Some(base_tip.clone()))?
+    match merge_listings(r.files_of(.Some(fork.clone()))?, base_files.clone(), r.files_of(.Some(head.clone()))?) {
+        .Clean(merged) => merged == base_files
+        .Conflicts(_) => false
+    }
+}
+
+fn MemRepo.land(r: MemRepo, c: Checkout, base: Base, mode: LandMode, message: Option<str>, at: viz.types.Moment) -> LandOutcome
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    let .Some(branch) = c.seen.branch.clone() else { fail Error.NotNow { why: .NoBranch } }
+    let .Some(head) = c.seen.head.clone() else { fail Error.NotNow { why: .NothingToMerge } }
+    let base_tip = r.at("heads/${base.name}")? ?? fail Error.Git { stderr: "no local branch called ${base.name}" }
+    let base_dir = r.checkout_of_branch(base.name)?
+    let base_files = r.files_of(.Some(base_tip.clone()))?
+    if base_dir is .Some(bdir) {
+        if !changes(base_files.clone(), listing(bdir)?).files.is_empty() {
+            fail Error.NotNow { why: .BaseDirty }
+        }
+    }
+    let (_, fork) = r.joins()? ?? fail Error.NotNow { why: .NoBase }
+    let merged = match merge_listings(r.files_of(.Some(fork))?, base_files.clone(), r.files_of(.Some(head.clone()))?) {
+        .Clean(files) => files
+        .Conflicts(files) => return .Conflicts { files }
+    }
+    let chosen_msg: Option<str> = if message is .Some(m) && !std.text.trim(m).is_empty() { .Some(m.clone()) } else { .None }
+    let new_commit = match mode {
+        .Merge => if chosen_msg is .None && r.line(head)?.contains(base_tip) {
+            head.clone()
+        } else {
+            let msg = chosen_msg ?? "Merge branch '$branch' into ${base.name}"
+            r.save(Saved { parent: .Some(base_tip.clone()), second_parent: .Some(head.clone()), summary: std.text.split(msg, "\n")[0].clone(), at, files: merged.clone() })?
+        }
+        .Squash => {
+            let msg = chosen_msg ?? default_squash_message(branch, base.name, c.commits)
+            r.save(Saved { parent: .Some(base_tip.clone()), second_parent: .None, summary: std.text.split(msg, "\n")[0].clone(), at, files: merged.clone() })?
+        }
+    }
+    r.write("heads/${base.name}", "$new_commit")?
+    if base_dir is .Some(bdir) {
+        lay_out(bdir, base_files, merged)?
+    }
+    if mode is .Squash {
+        r.write("landed/$branch", "$head $new_commit")?
+    }
+    .Landed { commit: new_commit }
+}
+
+fn MemRepo.mend_land(r: MemRepo) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some((base, _)) = r.joins()? else { return }
+    let .Some(bdir) = r.checkout_of_branch(base.name)? else { return }
+    let .Some(tip) = r.at("heads/${base.name}")? else { return }
+    lay_out(bdir, listing(bdir)?, r.files_of(.Some(tip))?)?
+}
+
+fn MemRepo.clear(r: MemRepo, c: Checkout, seen: Seen, force: bool) -> Cleared
+    needs { std.sys.Fs } fails { std.sys.IoError, Error }
+{
+    if c.seen != seen { fail Error.Moved }
+    if !c.linked { fail Error.NotNow { why: .NotLinked } }
+    if !force && !c.uncommitted.is_empty() { fail Error.NotNow { why: .Dirty } }
+    let merged = c.is_merged()
+    if !force && !merged { fail Error.NotNow { why: .Unmerged } }
+    remove_tree(r.top)?
+    let hash = short_hash(r.top)
+    for meta in ["worktrees/$hash", "worktree_paths/$hash"] {
+        let p = "${r.root}/.git/$meta"
+        if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? }
+    }
+    let deleted_branch = false
+    if (merged || force) && c.seen.branch is .Some(branch) {
+        for meta in ["heads/$branch", "bases/$branch", "landed/$branch"] {
+            let p = "${r.root}/.git/$meta"
+            if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? }
+        }
+        deleted_branch = true
+    }
+    Cleared { removed_worktree: true, deleted_branch }
 }
 
 fn MemRepo.branch(r: MemRepo) -> viz.types.BranchName needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -148,7 +256,10 @@ fn MemRepo.joins(r: MemRepo) -> Option<(Base, viz.types.CommitId)> needs { std.s
         let .Some(tip) = r.at("heads/$name")? else { continue }
         let (mine, theirs) = (r.line(head)?, r.line(tip)?)
         let .Some(ahead) = mine.find_index({ id => theirs.contains(id) }) else { continue }
-        return .Some((Base { name: viz.types.BranchName.new(name), drift: drift_of(mine, theirs) }, mine[ahead].clone()))
+        let fork = mine[ahead].clone()
+        let drift = drift_of(mine, theirs)
+        let merged = drift.ahead == 0 || r.is_merged(branch, head, tip, fork)?
+        return .Some((Base { name: viz.types.BranchName.new(name), drift, merged }, fork))
     }
     .None
 }
@@ -198,11 +309,20 @@ priv fn MemRepo.saved(r: MemRepo, id: viz.types.CommitId) -> Saved needs { std.s
     fail Error.NoCommit { id: id.clone() }
 }
 
-/// A commit and all before it, the latest first.
+/// A commit and all before it, the latest first (following both merge parents).
 priv fn MemRepo.line(r: MemRepo, from: viz.types.CommitId) -> Vec<viz.types.CommitId> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let out: Vec<viz.types.CommitId> = []
-    let next: Option<viz.types.CommitId> = .Some(from.clone())
-    while next is .Some(id) { out.push(id.clone()); next = r.saved(id)?.parent.clone() }
+    let queue: Vec<viz.types.CommitId> = [from.clone()]
+    let at = 0u64
+    while at < queue.len() {
+        let id = queue[at].clone()
+        at += 1
+        if out.contains(id) { continue }
+        out.push(id.clone())
+        let saved = r.saved(id)?
+        if saved.parent is .Some(p) { queue.push(p.clone()) }
+        if saved.second_parent is .Some(p2) { queue.push(p2.clone()) }
+    }
     out
 }
 

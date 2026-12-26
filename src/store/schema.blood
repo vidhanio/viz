@@ -148,6 +148,9 @@ UPDATE away SET asked = json_set(json_remove(asked, '$.branch'), '$.worktree', j
 WHERE json_type(asked, '$.branch') = 'text';
 "#
 
+/// The branch's pull request, when known, so the sidebar can show it.
+priv const PR: str = "ALTER TABLE threads ADD COLUMN pr TEXT;"
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -183,5 +186,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 11, name: "branch", up: BRANCH.clone() },
         sql.Migration { version: 12, name: "deeds", up: DEEDS.clone() },
         sql.Migration { version: 13, name: "worktrees", up: WORKTREES.clone() },
+        sql.Migration { version: 14, name: "pr", up: PR.clone() },
     ]
 }

@@ -195,6 +195,7 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "break" => [.Say("Wait."), .Fail { why: "the model is gone" }]
         "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
         "Reply with the commit message only." => [.Say("```\nChange ${patched_first(lines)}\n```"), done]
+        "Reply with the pull request title and description only." => [.Say("```\nUpdate ${patched_first(lines)}\n\nChanges in ${patched_first(lines)}.\n```"), done]
         "wait-cancel" => []
         "hang" => { a.deaf = true; [] }
         "crash" => return ([], .Exit)

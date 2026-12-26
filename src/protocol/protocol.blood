@@ -54,6 +54,14 @@ pub enum Ask {
     Push { seen: viz.git.Seen }
     /// Moves on to what was pushed by others, if nothing is in the way.
     Pull { seen: viz.git.Seen }
+    /// Merges the branch into its base (squashing by default, or keeping commits). Never touches a file on conflict.
+    Land { seen: Option<viz.git.Seen> = .None, mode: viz.git.LandMode = .Squash, message: Option<str> = .None }
+    /// Removes a linked worktree, and deletes its branch if merged (or forced).
+    Clear { seen: Option<viz.git.Seen> = .None, force: bool = false }
+    /// Opens a GitHub pull request for the branch.
+    Propose { seen: Option<viz.git.Seen> = .None, title: str, body: str, draft: bool = false }
+    /// Has its harness draft a pull request title and description in an isolated session.
+    DraftPr { seen: Option<viz.git.Seen> = .None }
     /// Has its harness write a message for such a commit, in a session of its own that the thread never hears of.
     DraftMessage { seen: viz.git.Seen, paths: Vec<str> }
     /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
@@ -117,8 +125,13 @@ pub enum Reply {
     Diff { change: viz.change.Change }
     Checkout { checkout: viz.git.Checkout }
     Committed { commit: viz.types.CommitId }
+    Landed { outcome: viz.git.LandOutcome }
+    Cleared { removed_worktree: bool, deleted_branch: bool }
+    Proposed { pr: viz.forge.PullRequest }
     /// The answer to `DraftMessage`. Nothing was committed.
     Drafted { message: str }
+    /// The answer to `DraftPr`. No pull request was opened.
+    DraftedPr { title: str, body: str }
     Timers { timers: Vec<viz.store.Timer> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }

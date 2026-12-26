@@ -175,6 +175,81 @@ priv fn acts(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } 
     out
 }
 
+/// Real `git merge-tree` conflict dry-run, squash land, keep-commits land, and `git worktree remove` + branch cleanup.
+priv fn lands(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Fs, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let setup = shell_out(r#"
+set -e
+mkdir "$1/landrepo"; cd "$1/landrepo"
+git init -q -b main
+git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath /dev/null
+echo base > shared; echo keep > keep
+git add -A; git commit -qm Begin
+"#, [dir.clone()])
+    if !setup.is_empty() { return [setup] }
+    let repo = "$dir/landrepo"
+
+    // 1. Real squash land on a real linked worktree, then clear removes worktree & branch.
+    let w1 = viz.protocol.Wish { from: repo.clone(), title: "sq", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/sq")) }) }
+    let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: w1 })? else { return ["land: no wt1"] }
+    let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show })? else { return ["land: no show1"] }
+    let wt1 = t1_info.cwd.clone()
+    let mk1 = shell_out(r#"
+set -e; cd "$1"
+echo a > one; git add one; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm One
+echo b > two; git add two; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Two
+"#, [wt1.clone()])
+    if !mk1.is_empty() { out.push("mk1: $mk1") }
+    let sq_res = viz.client.Daemon.ask(.To { thread: t1, ask: .Land { mode: .Squash, message: .Some("Squash both") } })?
+    if !(sq_res is .Landed { outcome: .Landed { .. } }) { out.push("sq land: $sq_res") }
+    let sq_check = shell_out(r#"cd "$1"; echo "$(git rev-list --count main):$(git log -1 --format=%s main):$(cat one):$(cat two):$(git status --porcelain)""#, [repo.clone()])
+    if sq_check != "2:Squash both:a:b:\n" { out.push("sq check: $sq_check") }
+    let clr1 = viz.client.Daemon.ask(.To { thread: t1, ask: .Clear { force: false } })?
+    if clr1 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear1: $clr1") }
+    if (try std.sys.Fs.exists(wt1)) == .Ok(true) { out.push("wt1 still exists") }
+    if shell_out(r#"git -C "$1" branch --list feat/sq"#, [repo.clone()]) != "" { out.push("feat/sq still exists") }
+
+    // 2. Real keep-commits land preserves individual commits, then clear removes worktree & branch.
+    let w2 = viz.protocol.Wish { from: repo.clone(), title: "kc", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/kc")) }) }
+    let .Created { thread: t2 } = viz.client.Daemon.ask(.Create { wish: w2 })? else { return ["land: no wt2"] }
+    let .Shown { thread: t2_info, .. } = viz.client.Daemon.ask(.To { thread: t2, ask: .Show })? else { return ["land: no show2"] }
+    let wt2 = t2_info.cwd.clone()
+    let mk2 = shell_out(r#"
+set -e; cd "$1"
+echo c > three; git add three; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Three
+echo d > four; git add four; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Four
+"#, [wt2])
+    if !mk2.is_empty() { out.push("mk2: $mk2") }
+    let kc_res = viz.client.Daemon.ask(.To { thread: t2, ask: .Land { mode: .Merge } })?
+    if !(kc_res is .Landed { outcome: .Landed { .. } }) { out.push("kc land: $kc_res") }
+    let kc_check = shell_out(r#"cd "$1"; echo "$(git rev-list --count main):$(git log -2 --format=%s main | tr '\n' ','):$(cat three):$(cat four):$(git status --porcelain)""#, [repo.clone()])
+    if kc_check != "4:Four,Three,:c:d:\n" { out.push("kc check: $kc_check") }
+    let clr2 = viz.client.Daemon.ask(.To { thread: t2, ask: .Clear { force: false } })?
+    if clr2 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear2: $clr2") }
+
+    // 3. Real `git merge-tree` dry-run conflict leaves ZERO modified files in either checkout!
+    let w3 = viz.protocol.Wish { from: repo.clone(), title: "cf", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/cf")) }) }
+    let .Created { thread: t3 } = viz.client.Daemon.ask(.Create { wish: w3 })? else { return ["land: no wt3"] }
+    let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show })? else { return ["land: no show3"] }
+    let wt3 = t3_info.cwd.clone()
+    let mk3 = shell_out(r#"
+set -e
+cd "$1"; echo branch-side > shared; git add shared; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm BranchEdit
+cd "$2"; echo main-side > shared; git add shared; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm MainEdit
+"#, [wt3.clone(), repo.clone()])
+    if !mk3.is_empty() { out.push("mk3: $mk3") }
+    let before_main = shell_out(r#"git -C "$1" rev-parse HEAD"#, [repo.clone()])
+    let cf_res = viz.client.Daemon.ask(.To { thread: t3, ask: .Land { mode: .Squash } })?
+    if cf_res != (.Landed { outcome: .Conflicts { files: ["shared"] } }) { out.push("cf land: $cf_res") }
+    let after_check = shell_out(r#"echo "$(git -C "$1" rev-parse HEAD)|$(git -C "$1" status --porcelain)|$(git -C "$2" status --porcelain)|$(cat "$1/shared")|$(cat "$2/shared")""#, [repo.clone(), wt3.clone()])
+    if after_check != "${std.text.trim(before_main)}|||main-side|branch-side\n" { out.push("cf touched files: $after_check") }
+    let clr3_refused = viz.client.Daemon.ask(.To { thread: t3, ask: .Clear { force: false } })?
+    if !(clr3_refused is .Refused { .. }) { out.push("clear3 should refuse: $clr3_refused") }
+    let clr3 = viz.client.Daemon.ask(.To { thread: t3, ask: .Clear { force: true } })?
+    if clr3 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear3 force: $clr3") }
+    out
+}
+
 /// The thread that works in `place`.
 priv fn worker(place: str) -> viz.types.ThreadId needs { viz.client.Daemon } fails { viz.client.Error } {
     if viz.client.Daemon.ask(.Threads)? is .Threads { threads, .. } { for thread in threads { if thread.cwd == place { return thread.id } } }
@@ -354,6 +429,8 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move odd)
     let wrong = acts(dir)?
     out.append_move(move wrong)
+    let landed = lands(dir)?
+    out.append_move(move landed)
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
