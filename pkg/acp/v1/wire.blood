@@ -1,6 +1,22 @@
 /// Where ACP v1's JSON has another shape than the values in `schema.blood`.
 namespace acp.v1
 
+/// `Initialize` as it is sent: with what no client of this package can do, for agents that count on being told.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Greeting { protocol_version: i64, client_capabilities: Offered, @std.Json(omit_empty) client_info: Option<acp.Implementation> }
+
+@derive(Copy, std.Json)
+priv struct Offered { fs: FileSystem = FileSystem {}, terminal: bool = false, @std.Json(flatten) able: ClientCapabilities }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct FileSystem { read_text_file: bool = false, write_text_file: bool = false }
+
+fn Greeting.of(params: Initialize) -> Greeting {
+    Greeting { protocol_version: params.protocol_version, client_capabilities: Offered { able: params.client_capabilities }, client_info: params.client_info.clone() }
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct InitializedWire {
@@ -130,7 +146,7 @@ priv struct Commands { available_commands: Vec<acp.Open<AvailableCommand>> }
 priv struct CurrentMode { current_mode_id: acp.ModeId }
 
 @derive(std.Json)
-priv struct Checklist { entries: Vec<acp.PlanStep> }
+priv struct Checklist { entries: Vec<acp.Open<acp.PlanStep>> }
 
 /// Reads an update. One of an unknown kind is kept, but a broken one of a known kind breaks the protocol.
 fn SessionUpdate.read(json: str) -> SessionUpdate fails { acp.Error } {

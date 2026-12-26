@@ -10,11 +10,10 @@ pub struct Initialize {
     @std.Json(omit_empty) pub client_info: Option<acp.Implementation> = .None
 }
 
+/// `fs` and `terminal` aren't here, as `Client` answers no such requests. It says so for everyone.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct ClientCapabilities {
-    pub fs: FileSystem = FileSystem {}
-    pub terminal: bool = false
     @std.Json(omit_empty) pub session: Option<ClientSession> = .None
     @std.Json(omit_empty) pub subagents: Option<acp.Marker> = .None
     /// It takes `PlanUpdate` and `PlanRemoved`. An agent sends the older `Plan` to one that doesn't.
@@ -22,10 +21,6 @@ pub struct ClientCapabilities {
     pub auth: ClientAuth = ClientAuth {}
     @std.Json(omit_empty) pub elicitation: Option<Elicitations> = .None
 }
-
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
-pub struct FileSystem { pub read_text_file: bool = false, pub write_text_file: bool = false }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct ClientAuth { pub terminal: bool = false }
@@ -80,7 +75,7 @@ pub struct SessionCapabilities {
     @std.Json(omit_empty) pub list: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub delete: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub additional_directories: Option<acp.Marker> = .None
-    @std.Json(omit_empty) pub system_prompt: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub system_prompt: Option<acp.Instructable> = .None
     @std.Json(omit_empty) pub options: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub title: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub resume: Option<acp.Marker> = .None
@@ -167,7 +162,7 @@ pub struct Modes {
     @std.Json(rename: "currentModeId")
     pub current: acp.ModeId
     @std.Json(rename: "availableModes")
-    pub available: Vec<Mode>
+    pub available: Vec<acp.Open<Mode>>
 }
 
 /// One mode the agent can work in.
@@ -211,7 +206,7 @@ pub struct ConfigGroup {
     @std.Json(rename: "group")
     pub id: str
     pub name: str
-    pub options: Vec<ConfigChoice>
+    pub options: Vec<acp.Open<ConfigChoice>>
 }
 
 @derive(Eq, Show, std.Json)
@@ -287,13 +282,13 @@ pub struct AvailableCommand { pub name: str, pub description: str, pub input: Op
 @derive(Eq, Show, std.Json)
 pub struct CommandInput { pub hint: str = "" }
 
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct CompactionUpdate {
     pub compaction_id: acp.CompactionId
     pub status: acp.CompactionStatus
     pub summary: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
     pub error: acp.Patch<str> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// What happened in a session.
@@ -305,7 +300,7 @@ pub enum SessionUpdate {
     ToolCall(ToolCall)
     ToolCallUpdate(ToolCallUpdate)
     /// The one plan of an agent whose client takes no `PlanUpdate`.
-    Plan(Vec<acp.PlanStep>)
+    Plan(Vec<acp.Open<acp.PlanStep>>)
     PlanUpdate(acp.Open<acp.Plan>)
     PlanRemoved(acp.PlanId)
     AvailableCommandsUpdate(Vec<acp.Open<AvailableCommand>>)

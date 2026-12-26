@@ -28,7 +28,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
         if agent.take_command() is .Some(command) { agent.ran("ran $command") }
         for step in session.take_steps() {
             match step {
-                .Heard(.Text(text)) => said.push(text.clone())
+                .Heard(.Text { text, .. }) => said.push(text.clone())
                 .Heard(_) | .Opened(_) => {}
                 .Settled(settings) => said.push(std.text.join([s.current.clone() for s in settings], ","))
                 .Wrote(tool) => said.push("wrote ${tool.as_str()}")
@@ -100,7 +100,7 @@ test "an agent that only speaks v1 is started again and asked in v1, with everyt
     for _ in 0..10 {
         session.receive(script.take_output().view_of())
         for line in std.text.lines(all_of(session.take_output())) { let _ = script.receive(line) }
-        for step in session.take_steps() { if step is .Heard(.Text(text)) { said.push(text.clone()) } }
+        for step in session.take_steps() { if step is .Heard(.Text { text, .. }) { said.push(text.clone()) } }
     }
     assert said == ["echo: hello"] && session.take_end(0) == .Some(.Completed) && !session.take_redial()
 }
@@ -111,4 +111,37 @@ test "an agent known to speak v1 is asked in v1 at once" (seed: u64) {
     session.tune([])
     for _ in 0..1000 { assert !session.redial; agent.exchange(mut session) }
     assert session.is_idle() && session.version() == .V1
+}
+
+test "an agent is only started again before it has a session" {
+    let old = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32022,\"message\":\"no\",\"data\":{\"requested\":2,\"supported\":[1]}}}\n"
+    let session = Session.open(harness("").place)?
+    session.tune([])
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}\n")
+    // The version was settled by then, so this is only a refusal.
+    session.receive(old)
+    assert !session.take_redial() && session.version() == .V2
+    assert session.take_end(0) == .Some(.Failed { error: "the harness refused session/new: no" })
+}
+
+priv fn is_now(name: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"$name\",\"background\":[]}}}\n"
+}
+
+test "an old session that is at work runs a new turn to its own end" {
+    let spec = harness("")
+    spec.place.origin = .Resume(acp.SessionId.new("s"))
+    spec.prompt = "go"
+    let session = Session.open(spec.place)?
+    session.run(spec)
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}\n")
+    session.receive(is_now("running"))
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+    assert all_of(session.take_output()).contains("session/prompt") && session.background() == .Some([])
+    session.receive(is_now("idle"))
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"m\"}}\n")
+    assert session.take_end(0) is .None
+    session.receive(is_now("running"))
+    session.receive(is_now("idle"))
+    assert session.take_end(0) == .Some(.Completed)
 }

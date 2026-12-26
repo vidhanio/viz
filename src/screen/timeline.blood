@@ -109,6 +109,7 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
 /// Writes one thing the agent said or did. Unless `details` are asked for, what it thought and what it is done with take a row
 /// each. Changes to files always show.
 fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline) {
+    if entry.is_blank() { return }
     match entry {
         .Text { text } => t.markdown(text, links)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }

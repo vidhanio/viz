@@ -12,13 +12,20 @@ struct V2Conn {
     /// The change of an option that it has yet to answer.
     setting: Option<jsonrpc.Id> = .None
     options: Vec<acp.v2.ConfigOption> = []
-    state: State = .Idle { cancelled: false }
+    /// What the harness says it does.
+    now: State = .Idle { cancelled: false }
+    /// It was at work when it last could tell.
+    active: bool = false
+    /// What viz was told of that. It isn't told when something older than its prompt ends.
+    told: State = .Idle { cancelled: false }
+    background: Option<Vec<acp.Open<acp.BackgroundWork>>> = .None
     turn: Option<Turn> = .None
-    /// What it said in each message of the turn so far.
+    /// What it said in each message of the turn so far, and in each thought: those have ids of their own.
     messages: Map<acp.MessageId, str> = Map.new()
+    thoughts: Map<acp.MessageId, str> = Map.new()
     calls: Map<acp.ToolCallId, Call> = Map.new()
-    /// What the terminals returned that are done.
-    returned: Map<acp.TerminalId, i64> = Map.new()
+    /// How the terminals ended that did.
+    exits: Map<acp.TerminalId, Exit> = Map.new()
     compactions: Map<acp.CompactionId, acp.v2.CompactionUpdate> = Map.new()
     room: Room = Room {}
     used: Option<u64> = .None
@@ -27,14 +34,18 @@ struct V2Conn {
     took: Option<acp.Tokens> = .None
 }
 
-/// A prompt, and the work on it.
+/// A prompt, and the work on it. Its answer only says that it is part of the conversation, and may come before, during or after the work.
 struct Turn {
     request: jsonrpc.Id
-    /// It is part of the conversation.
+    /// It is part of the conversation. The turn is over once the harness rests.
     inserted: bool = false
-    /// The harness began to work since it was sent. An idle state before that is about something older.
+    /// It never will be, but the harness was at work, and still is.
+    rejected: bool = false
+    /// The harness went from rest to work since it was sent. A rest before that is from something older.
     began: bool = false
-    /// It ended before the harness said that the prompt is part of it.
+    /// Messages of the user that were added since, one of which may be this prompt.
+    added: Vec<acp.MessageId> = []
+    /// How the work ended, if it did before the prompt was answered. Nothing if it has gone on since.
     held: Option<acp.SessionState> = .None
 }
 
@@ -47,10 +58,10 @@ fn V2Conn.open(root: str, origin: Origin, brief: Option<str>) -> V2Conn fails { 
 
 fn V2Conn.capabilities(c: V2Conn) -> Capabilities {
     let .Some(agent) = c.client.agent() else { return Capabilities {} }
-    let able = agent.capabilities.session ?? acp.v2.SessionCapabilities {}
+    let .Some(able) = agent.capabilities.session else { return Capabilities {} }
     Capabilities {
         images: able.prompt is .Some(takes) && takes.image is .Some(_), instructions: able.system_prompt is .Some(_)
-        titles: able.title is .Some(_), states: true, stops_tools: true
+        titles: able.title is .Some(_), states: true
     }
 }
 
@@ -60,6 +71,7 @@ fn V2Conn.prompt(mut c: V2Conn, words: str) -> Vec<Said> fails { acp.Error } {
     if c.turn is .Some(_) { fail .Busy }
     c.turn = .Some(Turn { request: c.client.prompt(session, [.Text { text: words.clone() }])? })
     c.messages.clear()
+    c.thoughts.clear()
     c.took = .None
     []
 }
@@ -81,16 +93,22 @@ fn V2Conn.receive(mut c: V2Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
         // Sessions of helpers say things too, on the same connection.
         .Update { session, update } => if c.session == .Some(session.clone()) { c.updated(update)? } else { [] }
         .Permission { id, permission } => {
-            if permission.subject is .Some(.Known(.ToolCall { tool_call })) { let _ = c.patch(tool_call) }
-            [.News(.Permission { id: id.clone(), title: permission.title.clone(), description: permission.description.clone(), choices: permission.options.clone() })]
+            if c.session != .Some(permission.session_id.clone()) { c.client.choose(id, .None); return [] }
+            let said = if permission.subject is .Some(.Known(.ToolCall { tool_call })) { c.patch(tool_call) } else { [] }
+            said.push(.News(.Permission { id: id.clone(), title: permission.title.clone(), description: permission.description.clone(), choices: permission.options.clone() }))
+            said
         }
-        .Elicitation { id, elicitation } => match elicitation.mode {
-            .Form { schema } => [.News(.Form { id: id.clone(), message: elicitation.message.clone(), schema: schema.clone() })]
-            // It was never told that it may ask in these ways.
-            .Url { .. } | .Other(_) => { c.client.submit(id, .Decline); [] }
+        .Elicitation { id, elicitation } => {
+            if !is_ours(elicitation.scope, c.session, { request => c.client.is_waiting(request) }) { c.client.submit(id, .Cancel); return [] }
+            match elicitation.mode {
+                .Form { schema } => [.News(.Form { id: id.clone(), message: elicitation.message.clone(), schema: schema.clone() })]
+                // It was never told that it may ask in these ways.
+                .Url { .. } | .Other(_) => { c.client.submit(id, .Decline); [] }
+            }
         }
+        .Withdrawn(id) => [.News(.Withdrawn(id.clone()))]
         // Nothing shows these yet.
-        .ElicitationComplete(_) | .Withdrawn(_) | .AuthStatus(_) => []
+        .ElicitationComplete(_) | .AuthStatus(_) => []
     }
 }
 
@@ -115,17 +133,22 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
         .Resumed(offers) => {
             c.resuming = .None
             c.options = acp.Open.known(offers.config_options.clone())
-            if c.session is .Some(session) { [.Opened(session.clone())] } else { [] }
+            let .Some(session) = c.session else { return [] }
+            let said: Vec<Said> = [.Opened(session.clone())]
+            // It said before this whether it is at work.
+            said.append_move(c.told.become(c.now))
+            said
         }
         .ConfigSet(options) => {
             c.setting = .None
             c.options = acp.Open.known(options.clone())
             [.Settings]
         }
-        .Inserted(_) => {
+        .Inserted(message) => {
             let .Some(turn) = c.turn.take() else { return [] }
             if turn.request != request { c.turn = .Some(turn); return [] }
-            let held = turn.held.take()
+            // Older work that ended was the end of this prompt too only if the prompt was in it.
+            let held = if turn.began || turn.added.contains(message) { turn.held.take() } else { Option<acp.SessionState>.None }
             turn.inserted = true
             c.turn = .Some(turn)
             if held is .Some(end) { c.finish(end)? } else { [] }
@@ -146,37 +169,48 @@ priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Err
         if code == acp.NOT_FOUND && c.resuming == .Some(request.clone()) {
             c.resuming = .None
             c.session = .None
+            // What it said of the lost one doesn't hold for a new one.
+            c.now = .Idle { cancelled: false }
+            c.active = false
+            c.background = .None
             c.start()?
             return []
         }
-        if code == acp.REQUEST_CANCELLED && c.turn is .Some(turn) && turn.request == request {
+        if c.turn is .Some(turn) && turn.request == request {
+            if code == acp.REQUEST_CANCELLED {
+                // That says nothing about work that goes on without it.
+                if c.active { c.turn = .Some(Turn { rejected: true, ..turn.clone() }); return [] }
+                c.turn = .None
+                return c.ended(true)
+            }
             c.turn = .None
-            return c.state.become(.Idle { cancelled: true })
         }
         if c.setting == .Some(request.clone()) { c.setting = .None }
     }
-    // One that refuses v2 may still say that it has v1.
-    if e is .UnsupportedVersion { offered } && offered.contains(1) { fail .DowngradeToV1 }
     fail e.clone()
 }
 
 priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said> fails { acp.Error } {
     match update {
-        .AgentMessageChunk(chunk) => c.more(chunk).map_or([], { move text => [.News(.Text(text))] })
-        .AgentThoughtChunk(chunk) => c.more(chunk).map_or([], { move text => [.News(.Thought(text))] })
-        .AgentMessage(message) => c.whole(message).map_or([], { move text => [.News(.Text(text))] })
-        .AgentThought(message) => c.whole(message).map_or([], { move text => [.News(.Thought(text))] })
-        .StateUpdate(now) => c.moved(now.state)?
-        .ToolCallUpdate(change) => c.patch(change).told(c.root)
+        .AgentMessageChunk(chunk) => add_to(mut c.messages, chunk, false)
+        .AgentThoughtChunk(chunk) => add_to(mut c.thoughts, chunk, true)
+        .AgentMessage(message) => put_in(mut c.messages, message, false)
+        .AgentThought(message) => put_in(mut c.thoughts, message, true)
+        .StateUpdate(now) => {
+            c.background = now.background.clone()
+            c.moved(now.state)?
+        }
+        .ToolCallUpdate(change) => c.patch(change)
         .ToolCallContentChunk(chunk) => {
             let call = c.calls.remove(chunk.tool_call_id) ?? Call { id: chunk.tool_call_id.clone() }
             c.made(mut call, chunk.content)
-            c.calls.insert(call.id.clone(), call.clone())
-            call.told(c.root)
+            let said = call.told(c.root)
+            c.calls.insert(chunk.tool_call_id.clone(), call)
+            said
         }
         .TerminalUpdate(terminal) => c.returned_now(terminal)
-        .PlanUpdate(.Known(.Items { plan_id, entries })) => [.News(.Plan { id: plan_id.clone(), steps: entries.clone() })]
-        .PlanRemoved(id) => [.News(.Plan { id: id.clone(), steps: [] })]
+        .PlanUpdate(.Known(.Items { plan_id, entries })) => [.News(.Plan { id: plan_id.clone(), steps: acp.Open.known(entries.clone()) })]
+        .PlanRemoved(id) => [.News(.PlanRemoved(id.clone()))]
         .ConfigOptionUpdate(options) => {
             c.options = acp.Open.known(options.clone())
             [.Settings]
@@ -206,63 +240,96 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
             c.took = .Some(if c.took is .Some(before) { before.plus(more.usage) } else { more.usage.clone() })
             []
         }
-        // viz knows what it asked, and has the history.
-        .UserMessage(_) | .UserMessageChunk(_) | .ReplayComplete => []
+        // viz knows what it asked, but not yet that it was heard.
+        .UserMessage(message) => { c.added(message.message_id); [] }
+        .UserMessageChunk(chunk) => { c.added(chunk.message_id); [] }
+        // viz has the history, and never asks for it.
+        .ReplayComplete => []
         // Nothing shows these yet.
         .PlanUpdate(_) | .TerminalOutputChunk(_) | .AvailableCommandsUpdate(_) | .SessionInfoUpdate(_) | .Notice(_) | .SubagentUpdate(_)
             | .SessionMessage(_) | .SessionMessageChunk(_) | .CursorUpdate(_) | .Other { .. } => []
     }
 }
 
-/// What a chunk adds to its message.
-priv fn V2Conn.more(mut c: V2Conn, chunk: acp.v2.ContentChunk) -> Option<str> {
+priv fn V2Conn.added(mut c: V2Conn, message: acp.MessageId) {
+    let .Some(turn) = c.turn.take() else { return }
+    if !turn.inserted && !turn.added.contains(message) { turn.added.push(message.clone()) }
+    c.turn = .Some(turn)
+}
+
+/// A chunk goes on with its message, or begins it.
+priv fn add_to(mut known: Map<acp.MessageId, str>, chunk: acp.v2.ContentChunk, thinking: bool) -> Vec<Said> {
     let text = text_of([chunk.content.clone()])
-    if text.is_empty() { return .None }
-    let all = c.messages.remove(chunk.message_id) ?? ""
+    if text.is_empty() { return [] }
+    let all = known.remove(chunk.message_id) ?? ""
     all.push(text)
-    c.messages.insert(chunk.message_id.clone(), all)
-    .Some(text)
+    known.insert(chunk.message_id.clone(), all)
+    [.News(more_of(chunk.message_id, thinking, text))]
 }
 
-/// What a whole message adds to what was heard of it. One that says something else now is told again.
-priv fn V2Conn.whole(mut c: V2Conn, message: acp.v2.Message) -> Option<str> {
-    let .Set(blocks) = message.content else { return .None }
-    let text = text_of(blocks)
-    let before = c.messages.remove(message.message_id) ?? ""
-    c.messages.insert(message.message_id.clone(), text.clone())
-    let news = text.strip_prefix(before) ?? text
-    if news.is_empty() { .None } else { .Some(news) }
+/// A message takes the place of what was heard of it. If that only goes on, so does what viz says.
+priv fn put_in(mut known: Map<acp.MessageId, str>, message: acp.v2.Message, thinking: bool) -> Vec<Said> {
+    let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks) }
+    let before = known.remove(message.message_id) ?? ""
+    known.insert(message.message_id.clone(), text.clone())
+    if text == before { return [] }
+    let more = text.strip_prefix(before) ?? return [.News(.Rewritten { id: message.message_id.clone(), thinking, text })]
+    [.News(more_of(message.message_id, thinking, more))]
 }
 
-/// The session is in another state, or in the same as before. Only one that was working can come to rest.
-priv fn V2Conn.moved(mut c: V2Conn, now: acp.SessionState) -> Vec<Said> fails { acp.Error } {
-    if now is .Idle { .. } {
-        let .Some(turn) = c.turn else { return c.state.become(.Idle { cancelled: false }) }
-        if turn.inserted { return if c.state is .Idle { .. } { [] } else { c.finish(now)? } }
-        if turn.began { c.turn = .Some(Turn { held: .Some(now.clone()), ..turn.clone() }) }
-        return []
+priv fn more_of(id: acp.MessageId, thinking: bool, text: str) -> News {
+    if thinking { .Thought { id: .Some(id.clone()), text: text.clone() } } else { .Text { id: .Some(id.clone()), text: text.clone() } }
+}
+
+/// The session is in another state, or in the same as before: agents repeat them, stop reasons and all, and only work that was going on
+/// can come to rest.
+priv fn V2Conn.moved(mut c: V2Conn, state: acp.SessionState) -> Vec<Said> fails { acp.Error } {
+    let rested = c.now is .Idle { .. }
+    let worked = c.active
+    match state {
+        .Running => { c.now = .Running; c.active = true }
+        .RequiresAction => { c.now = .RequiresAction; c.active = true }
+        .Unknown | .Other(_) => c.now = .Unknown
+        .Idle { reason, .. } => if !rested { c.now = .Idle { cancelled: reason is .Some(.Cancelled) }; c.active = false }
     }
-    if c.turn is .Some(turn) && !turn.began { c.turn = .Some(Turn { began: true, ..turn.clone() }) }
-    // One it can't tell, or viz doesn't know, is no rest.
-    c.state.become(if now is .RequiresAction { .RequiresAction } else { .Running })
+    // `Resumed` tells it.
+    if c.resuming is .Some(_) { return [] }
+    if state is .Idle { .. } { return if rested { [] } else { c.rested(state)? } }
+    if c.active && !worked && c.turn is .Some(turn) { c.turn = .Some(Turn { began: true, held: .None, ..turn.clone() }) }
+    c.told.become(c.now)
 }
 
-/// The turn is over.
+/// The harness has nothing left to do, for what that is worth to the turn.
+priv fn V2Conn.rested(mut c: V2Conn, end: acp.SessionState) -> Vec<Said> fails { acp.Error } {
+    let .Some(turn) = c.turn else { return c.told.become(c.now) }
+    if turn.rejected { c.turn = .None; return c.ended(true) }
+    if turn.inserted { return c.finish(end)? }
+    if turn.held is .None { c.turn = .Some(Turn { held: .Some(end.clone()), ..turn.clone() }) }
+    []
+}
+
+/// The turn is over, and viz hears so even if the harness was at rest all along.
+priv fn V2Conn.ended(mut c: V2Conn, cancelled: bool) -> Vec<Said> {
+    c.told = .Idle { cancelled }
+    [.State(c.told)]
+}
+
+/// The work on the prompt is done.
 priv fn V2Conn.finish(mut c: V2Conn, end: acp.SessionState) -> Vec<Said> fails { acp.Error } {
     let .Some(turn) = c.turn.take() else { return [] }
     let said = took(c.took.take())
     let .Idle { reason, error } = end else { return said }
+    let rest = c.ended(reason is .Some(.Cancelled))
     if reason is .Some(.Error) {
-        let _ = c.state.become(.Idle { cancelled: false })
         let fault = error ?? acp.Fault { code: 0i32, message: "it didn't say why" }
         fail .Refused { request: turn.request.clone(), method: "session/prompt", code: fault.code, message: fault.message.clone() }
     }
-    said.append_move(c.state.become(.Idle { cancelled: reason is .Some(.Cancelled) }))
+    said.append_move(rest)
     said
 }
 
-/// Brings a tool call up to date, and returns all of it.
-priv fn V2Conn.patch(mut c: V2Conn, change: acp.v2.ToolCallUpdate) -> Call {
+/// Brings a tool call up to date, and tells all of it.
+priv fn V2Conn.patch(mut c: V2Conn, change: acp.v2.ToolCallUpdate) -> Vec<Said> {
     let call = c.calls.remove(change.tool_call_id) ?? Call { id: change.tool_call_id.clone() }
     change.title.clone().over(mut call.title, "")
     change.name.clone().onto(mut call.name)
@@ -277,8 +344,9 @@ priv fn V2Conn.patch(mut c: V2Conn, change: acp.v2.ToolCallUpdate) -> Call {
     match change.raw_output { .Keep => {}, .Clear => call.raw_output = .None, .Set(raw) => call.raw_output = .Some(raw.text.clone()) }
     if !(change.content is .Keep) { call.words = .None; call.terminal = .None; call.exit = .None }
     if change.content is .Set(content) { for one in content { c.made(mut call, one) } }
-    c.calls.insert(call.id.clone(), call.clone())
-    call
+    let said = call.told(c.root)
+    c.calls.insert(change.tool_call_id.clone(), call)
+    said
 }
 
 /// A tool made something more.
@@ -288,28 +356,34 @@ priv fn V2Conn.made(c: V2Conn, mut call: Call, more: acp.Open<acp.v2.ToolContent
         .Known(.Terminal { terminal_id }) => {
             call.words = .None
             call.terminal = .Some(terminal_id.clone())
-            call.exit = c.returned.get_cloned(terminal_id)
+            call.exit = (try c.exits.get(terminal_id)).ok()
         }
         .Known(.Diff { .. }) | .Known(.Session { .. }) | .Other(_) => call.words = .None
     }
 }
 
-/// A terminal changed. If it is done, so may be the tool that shows it.
+/// A terminal changed. How it ended may change how the tools went that show it.
 priv fn V2Conn.returned_now(mut c: V2Conn, terminal: acp.v2.TerminalUpdate) -> Vec<Said> {
-    let .Set(status) = terminal.exit_status else { return [] }
-    // One that was killed says by what, and returns nothing.
-    let code = status.exit_code ?? 1
-    c.returned.insert(terminal.terminal_id.clone(), code)
+    let exit: Option<Exit> = match terminal.exit_status { .Keep => return [], .Clear => .None, .Set(status) => .Some(exit_of(status)) }
+    if exit is .Some(known) { c.exits.insert(terminal.terminal_id.clone(), known) } else { let _ = c.exits.remove(terminal.terminal_id) }
     let said: Vec<Said> = []
     for id in c.calls.keys() {
         let .Some(call) = c.calls.remove(id) else { continue }
         if call.terminal == .Some(terminal.terminal_id.clone()) {
-            call.exit = .Some(code)
-            if call.status is .Completed { said.append_move(call.told(c.root)) }
+            let act = act_of(call, c.root)
+            let before = status_of(call, act)
+            call.exit = exit
+            if status_of(call, act) != before { said.append_move(call.told(c.root)) }
         }
         c.calls.insert(id.clone(), call)
     }
     said
+}
+
+/// One that was killed may still have a code, which says less.
+priv fn exit_of(status: acp.v2.ExitStatus) -> Exit {
+    if status.signal is .Some(_) { return .Killed }
+    if status.exit_code is .Some(code) { .Returned(code) } else { .Untold }
 }
 
 priv fn V2Conn.compacting(mut c: V2Conn, all: acp.v2.CompactionUpdate) -> News {

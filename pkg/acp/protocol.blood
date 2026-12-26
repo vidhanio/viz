@@ -1,4 +1,5 @@
-/// The values that ACP v1 and v2 have in common. `_meta` is nowhere in this package: nothing in it means anything to the protocol.
+/// The values that ACP v1 and v2 have in common. `_meta` is only kept where updates patch it, as nothing in it means anything to
+/// the protocol.
 namespace acp
 
 /// The versions of ACP this package speaks. Each has a namespace of its own, `acp.v1` and `acp.v2`.
@@ -19,18 +20,23 @@ pub enum Error {
     /// The agent broke the protocol.
     Protocol { message: str }
     /// The agent refused a request.
-    Refused { request: jsonrpc.Id, method: str, code: i32, message: str }
+    /// `data` is what it added, as raw JSON.
+    Refused { request: jsonrpc.Id, method: str, code: i32, message: str, data: Option<str> = .None }
     /// The agent wants to know who it works for before it answers the request. These are the ways to tell it.
     AuthRequired { request: jsonrpc.Id, methods: Vec<AuthMethod> }
     /// The protocol doesn't allow this request now.
     Busy
-    /// An image was sent to an agent that doesn't take any.
-    ImageUnsupported
+    /// The agent never said that it can do this.
+    Unsupported(Feature)
     /// Asked for v2, the agent answered that it only has v1. Talk to it as v1, over a new connection.
     DowngradeToV1
-    /// The agent has none of the versions this package speaks.
-    UnsupportedVersion { offered: Vec<i64> }
+    /// The agent has none of the versions this package speaks. `requested` is what it says it was asked for.
+    UnsupportedVersion { requested: Option<i64> = .None, offered: Vec<i64> }
 }
+
+/// What an agent has to say it can do before a client may ask for it.
+@derive(Copy, Eq, Show)
+pub enum Feature { Sessions, Images, Audio, EmbeddedContext, Instructions, OverridingInstructions }
 
 /// What agents refuse requests with.
 pub const AUTH_REQUIRED: i32 = -32000i32
@@ -68,7 +74,7 @@ pub enum Role { Assistant, User, Other(str) }
 @derive(Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Annotations {
-    @std.Json(omit_empty) pub audience: Option<Vec<Role>> = .None
+    @std.Json(omit_empty) pub audience: Option<Vec<Open<Role>>> = .None
     @std.Json(omit_empty) pub last_modified: Option<str> = .None
     @std.Json(omit_empty) pub priority: Option<f64> = .None
 }
@@ -179,7 +185,7 @@ pub struct AuthAccount {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct AuthStatus { pub state: AuthState, pub accounts: Vec<AuthAccount> = [] }
+pub struct AuthStatus { pub state: AuthState, pub accounts: Vec<Open<AuthAccount>> = [] }
 
 /// One entry of an agent's plan.
 @derive(std.Json, Eq, Show)
@@ -201,7 +207,7 @@ pub enum PlanPriority { High, Medium, Low, Other(str) }
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
 pub enum Plan {
-    Items { plan_id: PlanId, entries: Vec<PlanStep> }
+    Items { plan_id: PlanId, entries: Vec<Open<PlanStep>> }
     Markdown { plan_id: PlanId, content: str, @std.Json(omit_empty) path: Option<str> = .None }
 }
 

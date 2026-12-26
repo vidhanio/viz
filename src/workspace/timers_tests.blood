@@ -78,7 +78,7 @@ test "a bot that doesn't answer its owner is nudged once, and only what it says 
         assert w.handle(.To { thread, ask: .Say { text: "hi" } }, at(1))? is .Refused { .. }
         w.deliver(thread, "hello?", .None, at(2))?
         let quiet = started(w.take_starts())
-        w.heard(quiet, .Text("a note to myself"))?
+        w.heard(quiet, .Text { text: "a note to myself" })?
         w.ended(quiet, .Completed, at(3))?
         let nudged = w.take_starts()
         assert nudged.len() == 1 && nudged[0].spec.prompt.contains("viz say")

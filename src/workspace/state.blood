@@ -132,22 +132,28 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
             .None => w.ask(i, id, if description is .Some(more) { "$title\n\n$more" } else { title.clone() }, .Choice { choices: choices.clone() })
         }
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
+        .Withdrawn(id) => w.withdraw(i, id)
         _ => {}
     }
-    let .Some(place) = w.live[i].transcript.apply(news) else { return }
-    if w.live[i].unsaved != .Some(place) { w.save_streamed(i)? }
-    match w.live[i].transcript.entries()[place] {
-        .Text { .. } | .Thought { .. } => w.live[i].unsaved = .Some(place)
-        entry => viz.store.save_entry(turn, place, entry)?
+    let places = w.live[i].transcript.apply(news)
+    if places.is_empty() { return }
+    for place in places {
+        if w.live[i].unsaved != .Some(place) { w.save_streamed(i)? }
+        match w.live[i].transcript.entries()[place] {
+            .Text { .. } | .Thought { .. } => w.live[i].unsaved = .Some(place)
+            entry => viz.store.save_entry(turn, place, entry)?
+        }
+        if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
     }
-    if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
+    // Clients can only add to the words they have.
+    if news is .Rewritten { .. } && places.contains(w.live[i].told.0) { w.live[i].told.1 = 0 }
     // ACP can't add to a running turn. Let a sequential tool batch settle, or steer on the first post-tool speech.
     match news {
         .Tool { .. } | .Compaction { .. } => {
             if !w.live[i].transcript.at_rest() { w.live[i].lane.note_busy() }
             else if w.live[i].lane.note_rest(now) { w.live[i].commands.push(.Cancel) }
         }
-        .Text(_) | .Thought(_) => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
+        .Text { .. } | .Thought { .. } => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
         _ => {}
     }
 }

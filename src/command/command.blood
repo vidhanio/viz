@@ -116,7 +116,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     for entry in past.entries {
         match entry {
             .Tool { act, status, .. } => { calls += 1; doing = if status.is_over() { "" } else { viz.transcript.short_title(act) } }
-            .Text { text } => { words = std.text.trim(text); doing = "" }
+            .Text { text } if !entry.is_blank() => { words = std.text.trim(text); doing = "" }
             .Said { text } => { said = std.text.trim(text); doing = "" }
             _ => {}
         }
@@ -187,6 +187,7 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
     if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
     for place in 0..past.entries.len() {
         let entry = past.entries[place]
+        if entry.is_blank() { continue }
         parts.push(match entry {
             .Usage { .. } | .Took { .. } => continue
             .Compacted { .. } => "- ${viz.session.compaction_text(turns, n, place)}"

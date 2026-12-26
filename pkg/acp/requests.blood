@@ -9,6 +9,37 @@ pub struct SystemPrompt { pub mode: SystemPromptMode, pub content: Vec<ContentBl
 @derive(Eq, Show, Word)
 pub enum SystemPromptMode { Append, Override, Other(str) }
 
+/// An agent that takes instructions. It can always append them to its own.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Instructable { @std.Json(omit_empty) pub mode: Option<InstructionModes> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InstructionModes { @std.Json(omit_empty) pub override: Option<Marker> = .None }
+
+/// Fails unless an agent that is `able` takes `prompt`.
+fn SystemPrompt.check(prompt: Option<SystemPrompt>, able: Option<Instructable>) fails { Error } {
+    let .Some(given) = prompt else { return }
+    let .Some(takes) = able else { fail .Unsupported(.Instructions) }
+    let overrides = takes.mode is .Some(modes) && modes.override is .Some(_)
+    if !(given.mode is .Append) && !(given.mode is .Override && overrides) { fail .Unsupported(.OverridingInstructions) }
+}
+
+/// What an agent takes in a prompt besides text and links, which every agent takes.
+@derive(Copy)
+struct Takes { images: bool, audio: bool, context: bool }
+
+/// Fails unless this agent takes each block.
+fn Takes.check(takes: Takes, blocks: [ContentBlock]) fails { Error } {
+    for block in blocks {
+        match block {
+            .Text { .. } | .ResourceLink { .. } => {}
+            .Image { .. } => if !takes.images { fail .Unsupported(.Images) }
+            .Audio { .. } => if !takes.audio { fail .Unsupported(.Audio) }
+            .Resource { .. } => if !takes.context { fail .Unsupported(.EmbeddedContext) }
+        }
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct HttpHeader { pub name: str, pub value: str }
 
@@ -37,7 +68,7 @@ pub struct SessionList { pub sessions: Vec<Open<SessionInfo>>, pub next_cursor: 
 pub struct SessionInfo {
     pub session_id: SessionId
     pub cwd: str
-    pub additional_directories: Vec<str> = []
+    pub additional_directories: Vec<Open<str>> = []
     pub title: Option<str>
     pub updated_at: Option<str>
 }
@@ -63,8 +94,8 @@ pub struct Elicitation {
 @derive(Eq, Show)
 pub enum ElicitationScope {
     Session { session: SessionId, tool: Option<ToolCallId> }
-    /// A request the client made, by its id as raw JSON.
-    Request(str)
+    /// A request of the client that the agent has yet to answer.
+    Request(jsonrpc.Id)
 }
 
 @derive(Eq, Show)
@@ -80,29 +111,42 @@ pub enum ElicitationMode {
 @std.Json(rename_all: "camelCase")
 priv struct ElicitationWire {
     message: str
-    mode: str = "form"
+    mode: str
     session_id: Option<SessionId>
     tool_call_id: Option<ToolCallId>
     request_id: Option<Raw>
-    @std.Json(raw) requested_schema: str = "null"
+    requested_schema: Option<Raw>
     elicitation_id: Option<ElicitationId>
     url: Option<str>
 }
 
-fn Elicitation.read(params: str) -> Elicitation fails { Error } {
-    let wire = read<ElicitationWire>(params)?
-    let scope: ElicitationScope = if wire.session_id is .Some(session) { .Session { session, tool: wire.tool_call_id.clone() } }
-        else { .Request((wire.request_id ?? fail .Protocol { message: "a question belongs to a session or a request" }).text) }
+/// Reads a question, or says what is wrong with it. In v2 it is about either a session or a request, and never about a tool as well
+/// as a request.
+fn Elicitation.read(params: str, version: ProtocolVersion) -> Elicitation fails { std.json.Bad } {
+    let wire = std.json.decode<ElicitationWire>(params)?
+    if version is .V2 && wire.request_id is .Some(_) && (wire.session_id is .Some(_) || wire.tool_call_id is .Some(_)) {
+        fail std.json.Bad { at: 0, field: .Some("requestId"), expected: "either a session or a request", found: .Other }
+    }
+    let scope: ElicitationScope = if wire.session_id is .Some(session) { .Session { session, tool: wire.tool_call_id.clone() } } else {
+        let raw = wire.request_id ?? fail lacking("sessionId", "a session or a request")
+        .Request(jsonrpc.parse_id(raw.text) catch { jsonrpc.Error { .. } => fail lacking("requestId", "the id of a request") })
+    }
     let mode: ElicitationMode = match wire.mode {
-        "form" => .Form { schema: wire.requested_schema.clone() }
+        "form" => {
+            let schema = wire.requested_schema ?? fail lacking("requestedSchema", "a schema")
+            if !schema.text.starts_with("{") { fail lacking("requestedSchema", "a schema") }
+            .Form { schema: schema.text.clone() }
+        }
         "url" => .Url {
-            id: wire.elicitation_id.clone() ?? fail .Protocol { message: "expected a string in elicitationId" }
-            url: wire.url.clone() ?? fail .Protocol { message: "expected a string in url" }
+            id: wire.elicitation_id.clone() ?? fail lacking("elicitationId", "a string")
+            url: wire.url.clone() ?? fail lacking("url", "a string")
         }
         other => .Other(other.clone())
     }
     Elicitation { message: wire.message.clone(), scope, mode }
 }
+
+priv fn lacking(field: str, expected: str) -> std.json.Bad { std.json.Bad { field: .Some(field.clone()), ..missing(expected) } }
 
 /// How the owner took a question.
 @derive(Eq, Show)

@@ -8,6 +8,8 @@ pub struct Script {
     priv actor: acp.Actor
     /// The prompt being answered.
     priv turn: Option<jsonrpc.Id> = .None
+    /// How many messages there were, with those of the client.
+    priv messages: u64 = 0
     /// The client takes news of compactions.
     priv tells: bool = false
 }
@@ -74,6 +76,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
         "auth/status" => s.actor.reply(request.id, r#"{"state":"not_required"}"#)
         "session/prompt" => {
             s.turn = .Some(request.id.clone())
+            s.messages += 1
             let (beats, effect) = s.actor.act(told.words())
             for beat in beats { s.play(beat) }
             return effect
@@ -88,7 +91,10 @@ priv fn Script.offers(s: Script) -> str {
     "\"modes\":{\"currentModeId\":\"${s.actor.mode}\",\"availableModes\":[{\"id\":\"build\",\"name\":\"Build\"},{\"id\":\"plan\",\"name\":\"Plan\"}]},\"configOptions\":${s.actor.options("id")}"
 }
 
-priv fn Script.say(mut s: Script, text: str) { s.actor.update("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":${acp.text_block(text)}}") }
+priv fn Script.say(mut s: Script, text: str) {
+    s.messages += 1
+    s.actor.update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m${s.messages}\",\"content\":${acp.text_block(text)}}")
+}
 
 priv fn Script.play(mut s: Script, beat: acp.Beat) {
     match beat {

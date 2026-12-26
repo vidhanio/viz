@@ -50,10 +50,13 @@ fn V1Conn.prompt(mut c: V1Conn, words: str) -> Vec<Said> fails { acp.Error } {
     c.state.become(.Running)
 }
 
-fn V1Conn.cancel(mut c: V1Conn) fails { acp.Error } {
-    if !c.prompting { return }
-    if c.session is .Some(session) { c.client.cancel(session)? }
-    c.asks = []
+/// The client gives up on what the harness asked, so nobody else has to answer that either.
+fn V1Conn.cancel(mut c: V1Conn) -> Vec<Said> fails { acp.Error } {
+    if !c.prompting { return [] }
+    let .Some(session) = c.session else { return [] }
+    let gone = c.client.cancel(session)?
+    c.asks = [ask.clone() for ask in c.asks if !gone.contains(ask)]
+    [.News(.Withdrawn(id.clone())) for id in gone]
 }
 
 fn V1Conn.choose(mut c: V1Conn, id: jsonrpc.Id, choice: Option<acp.ChoiceId>) -> Vec<Said> {
@@ -87,7 +90,7 @@ fn V1Conn.settings(c: V1Conn) -> Vec<viz.settings.Setting> {
     if c.modes is .Some(modes) && !all.any({ s => s.key == viz.settings.MODE }) {
         all.push(viz.settings.Setting {
             key: viz.settings.MODE.clone(), name: "Mode", current: modes.current.as_str(), id: "", control: .Mode
-            choices: [viz.settings.Choice { value: m.id.as_str(), name: m.name.clone(), hint: m.description.clone() } for m in modes.available]
+            choices: [viz.settings.Choice { value: m.id.as_str(), name: m.name.clone(), hint: m.description.clone() } for m in acp.Open.known(modes.available.clone())]
         })
     }
     all
@@ -112,15 +115,26 @@ fn V1Conn.receive(mut c: V1Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
         // Sessions of helpers say things too, on the same connection.
         .Update { session, update } => if c.session == .Some(session.clone()) { c.updated(update) } else { [] }
         .Permission { id, permission } => {
-            let call = c.merge(permission.tool_call)
-            c.asked(id, .Permission { id: id.clone(), title: if call.title.is_empty() { "Continue?" } else { call.title.clone() }, description: .None, choices: permission.options.clone() })
+            if c.session != .Some(permission.session_id.clone()) { c.client.choose(id, .None); return [] }
+            let said = if c.prompting { c.state.become(.RequiresAction) } else { [] }
+            said.append_move(c.merge(permission.tool_call))
+            let named = if c.calls.get_view(permission.tool_call.tool_call_id) is .Some(call) { call.title.clone() } else { "" }
+            said.append_move(c.asked(id, .Permission { id: id.clone(), title: if named.is_empty() { "Continue?" } else { named }, description: .None, choices: permission.options.clone() }))
+            said
         }
-        .Elicitation { id, elicitation } => match elicitation.mode {
-            .Form { schema } => c.asked(id, .Form { id: id.clone(), message: elicitation.message.clone(), schema: schema.clone() })
-            // It was never told that it may ask in these ways.
-            .Url { .. } | .Other(_) => { c.client.submit(id, .Decline); [] }
+        .Elicitation { id, elicitation } => {
+            if !is_ours(elicitation.scope, c.session, { request => c.client.is_waiting(request) }) { c.client.submit(id, .Cancel); return [] }
+            match elicitation.mode {
+                .Form { schema } => c.asked(id, .Form { id: id.clone(), message: elicitation.message.clone(), schema: schema.clone() })
+                // It was never told that it may ask in these ways.
+                .Url { .. } | .Other(_) => { c.client.submit(id, .Decline); [] }
+            }
         }
-        .Withdrawn(id) => c.settled(id)
+        .Withdrawn(id) => {
+            let said: Vec<Said> = [.News(.Withdrawn(id.clone()))]
+            said.append_move(c.settled(id))
+            said
+        }
         // Nothing shows these yet.
         .ElicitationComplete(_) | .AuthStatus(_) => []
     }
@@ -191,10 +205,10 @@ priv fn V1Conn.opened(mut c: V1Conn, offers: acp.v1.Offers) -> Vec<Said> {
 /// Makes up for a refusal, if anything can.
 priv fn V1Conn.refused(mut c: V1Conn, e: acp.Error) -> Vec<Said> fails { acp.Error } {
     if e is .Refused { request, method, code, .. } {
-        if c.opening is .Some(how) && how is .Resuming | .Loading {
-            c.reopen(if how is .Resuming { .Loading } else { .Starting })?
-            return []
-        }
+        // Loading it opens the same session, so that is worth a try whatever was wrong. Starting anew forgets it.
+        let loads = c.client.agent() is .Some(agent) && agent.capabilities.load_session
+        if c.opening is .Some(.Resuming) && loads && code != acp.REQUEST_CANCELLED { c.reopen(.Loading)?; return [] }
+        if c.opening is .Some(.Resuming) | .Some(.Loading) && is_lost(e) { c.reopen(.Starting)?; return [] }
         if method == "session/prompt" {
             if code == acp.REQUEST_CANCELLED { return c.rest(.None, true) }
             c.prompting = false
@@ -223,20 +237,20 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
     match update {
         .AgentMessageChunk(chunk) => {
             let text = text_of([chunk.content.clone()])
-            if text.is_empty() { [] } else { [.News(.Text(text))] }
+            if text.is_empty() { [] } else { [.News(.Text { id: chunk.message_id.clone(), text })] }
         }
         .AgentThoughtChunk(chunk) => {
             let text = text_of([chunk.content.clone()])
-            if text.is_empty() { [] } else { [.News(.Thought(text))] }
+            if text.is_empty() { [] } else { [.News(.Thought { id: chunk.message_id.clone(), text })] }
         }
         .ToolCall(call) => {
             let acp.v1.ToolCall { tool_call_id, title, name, kind, status, content, locations, raw_input, raw_output } = call.clone()
-            c.merge(acp.v1.ToolCallUpdate { tool_call_id, title: .Some(title), name, kind, status, content, locations, raw_input, raw_output }).told(c.root)
+            c.merge(acp.v1.ToolCallUpdate { tool_call_id, title: .Some(title), name, kind, status, content, locations, raw_input, raw_output })
         }
-        .ToolCallUpdate(change) => c.merge(change).told(c.root)
-        .Plan(steps) => [.News(.Plan { id: acp.PlanId.new("default"), steps: steps.clone() })]
-        .PlanUpdate(.Known(.Items { plan_id, entries })) => [.News(.Plan { id: plan_id.clone(), steps: entries.clone() })]
-        .PlanRemoved(id) => [.News(.Plan { id: id.clone(), steps: [] })]
+        .ToolCallUpdate(change) => c.merge(change)
+        .Plan(steps) => [.News(.Plan { id: acp.PlanId.new("default"), steps: acp.Open.known(steps.clone()) })]
+        .PlanUpdate(.Known(.Items { plan_id, entries })) => [.News(.Plan { id: plan_id.clone(), steps: acp.Open.known(entries.clone()) })]
+        .PlanRemoved(id) => [.News(.PlanRemoved(id.clone()))]
         .CurrentModeUpdate(mode) => { c.now_in(mode); [.Settings] }
         .ConfigOptionUpdate(options) => { c.options = as_v2(options); [.Settings] }
         .UsageUpdate(usage) => [Said.News(news.clone()) for news in c.room.now(usage)]
@@ -249,8 +263,8 @@ priv fn V1Conn.updated(mut c: V1Conn, update: acp.v1.SessionUpdate) -> Vec<Said>
     }
 }
 
-/// Brings a tool call up to date, and returns all of it.
-priv fn V1Conn.merge(mut c: V1Conn, change: acp.v1.ToolCallUpdate) -> Call {
+/// Brings a tool call up to date, and tells all of it.
+priv fn V1Conn.merge(mut c: V1Conn, change: acp.v1.ToolCallUpdate) -> Vec<Said> {
     let call = c.calls.remove(change.tool_call_id) ?? Call { id: change.tool_call_id.clone() }
     if change.title is .Some(title) { call.title = title.clone() }
     if change.name is .Some(name) { call.name = .Some(name.clone()) }
@@ -262,8 +276,17 @@ priv fn V1Conn.merge(mut c: V1Conn, change: acp.v1.ToolCallUpdate) -> Call {
     if change.content is .Some(content) {
         call.words = if !content.is_empty() && content[content.len() - 1] is .Known(.Content { content: .Known(.Text { text, .. }) }) { .Some(text.clone()) } else { .None }
     }
-    c.calls.insert(call.id.clone(), call.clone())
-    call
+    let said = call.told(c.root)
+    c.calls.insert(change.tool_call_id.clone(), call)
+    said
+}
+
+/// Whether a refusal says that the harness no longer has the session. Few use the code that is for that. dsh, opencode and pi call the
+/// id an invalid parameter; the others were fine if a new session takes them. omp only says it in words.
+priv fn is_lost(e: acp.Error) -> bool {
+    let .Refused { code, message, data, .. } = e else { return false }
+    code == acp.NOT_FOUND || code == jsonrpc.ERR_METHOD_NOT_FOUND || code == jsonrpc.ERR_INVALID_PARAMS
+        || std.text.ascii_lower_str("$message ${data ?? ""}").contains("session not found")
 }
 
 /// Options as v2 has them.
@@ -277,7 +300,7 @@ priv fn as_v2(options: [acp.Open<acp.v1.ConfigOption>]) -> Vec<acp.v2.ConfigOpti
                 .Boolean { current } => .Boolean { current }
                 .Select { current, options: .Ungrouped(flat) } => .Select { current: current.clone(), options: .Ungrouped([choice_as_v2(one) for one in flat]) }
                 .Select { current, options: .Grouped(groups) } => .Select { current: current.clone(), options: .Grouped([
-                    acp.v2.ConfigGroup { group_id: g.id.clone(), name: g.name.clone(), options: [choice_as_v2(one) for one in g.options] } for g in groups
+                    acp.v2.ConfigGroup { group_id: g.id.clone(), name: g.name.clone(), options: [.Known(choice_as_v2(one)) for one in acp.Open.known(g.options.clone())] } for g in groups
                 ]) }
             }
         })

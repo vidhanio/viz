@@ -31,6 +31,9 @@ fn Rpc.take_output<S>(mut r: Rpc<S>) -> std.bytes.Bytes { std.mem.replace(mut r.
 
 fn Rpc.awaits<S>(r: Rpc<S>, wanted: S -> bool) -> bool { r.waiting.values_view().any(wanted) }
 
+/// Whether the agent has yet to answer `id`.
+fn Rpc.is_waiting<S>(r: Rpc<S>, id: jsonrpc.Id) -> bool { if id.as_i64() is .Some(number) { r.waiting.contains(number) } else { false } }
+
 /// Sends a request and returns its id.
 fn Rpc.send<S, P: std.Json>(mut r: Rpc<S>, method: str, params: P, move sent: S) -> jsonrpc.Id fails { Error } {
     let id = jsonrpc.Id.int(r.next)
@@ -91,6 +94,26 @@ fn Rpc.hear<S>(mut r: Rpc<S>, line: [u8]) -> Heard<S> fails { Error } {
     }
 }
 
+/// Remembers a question. An agent that uses an id again has given up on the older question.
+fn Rpc.ask<S>(mut r: Rpc<S>, id: jsonrpc.Id, kind: QuestionKind, session: Option<SessionId>) {
+    r.questions = [q.clone() for q in r.questions if q.id != id]
+    r.questions.push(Question { id: id.clone(), kind, session: session.clone() })
+}
+
+/// Reads a question of the agent and remembers it, or refuses it: one that makes no sense is no reason to give up on the agent.
+fn Rpc.asked_to_choose<S, P: std.Json>(mut r: Rpc<S>, request: jsonrpc.Request, session_of: P -> SessionId) -> Option<P> {
+    let permission = std.json.decode<P>(request.params ?? "{}") catch { e => { r.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, what_is_wrong(e)); return .None } }
+    r.ask(request.id, .Permission, .Some(session_of(permission)))
+    .Some(permission)
+}
+
+/// The same for one to fill in.
+fn Rpc.asked_to_submit<S>(mut r: Rpc<S>, request: jsonrpc.Request, version: ProtocolVersion) -> Option<Elicitation> {
+    let elicitation = Elicitation.read(request.params ?? "{}", version) catch { e => { r.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, what_is_wrong(e)); return .None } }
+    r.ask(request.id, .Form, if elicitation.scope is .Session { session, .. } { .Some(session.clone()) } else { .None })
+    .Some(elicitation)
+}
+
 /// Answers a permission request, unless it was answered already.
 fn Rpc.choose<S>(mut r: Rpc<S>, id: jsonrpc.Id, choice: Option<ChoiceId>) {
     if r.take_question(id, .Permission) { r.answer(id, PermissionResult.of(choice)) }
@@ -107,12 +130,15 @@ priv fn Rpc.take_question<S>(mut r: Rpc<S>, id: jsonrpc.Id, kind: QuestionKind) 
     r.questions.try_remove(at) is .Some(_)
 }
 
-/// Gives up on the questions of a session.
-fn Rpc.drop_questions<S>(mut r: Rpc<S>, session: SessionId) {
+/// Gives up on the questions of a session, and returns which those were.
+fn Rpc.drop_questions<S>(mut r: Rpc<S>, session: SessionId) -> Vec<jsonrpc.Id> {
+    let gone: Vec<jsonrpc.Id> = []
     for q in std.mem.take(mut r.questions) {
         if q.session != .Some(session.clone()) { r.questions.push(q.clone()); continue }
         r.give_up(q)
+        gone.push(q.id.clone())
     }
+    gone
 }
 
 /// The agent no longer wants an answer. It still gets one, as every request does.
@@ -135,7 +161,7 @@ priv fn Rpc.give_up<S>(mut r: Rpc<S>, q: Question) {
 /// What a refusal means to the caller.
 fn refusal(request: jsonrpc.Id, method: str, error: jsonrpc.RpcError, methods: Vec<AuthMethod>) -> Error {
     if error.code == AUTH_REQUIRED { return .AuthRequired { request: request.clone(), methods: methods.clone() } }
-    .Refused { request: request.clone(), method: method.clone(), code: error.code, message: error.message.clone() }
+    .Refused { request: request.clone(), method: method.clone(), code: error.code, message: error.message.clone(), data: if error.data == .Some("null") { .None } else { error.data.clone() } }
 }
 
 /// Whether a line is several messages at once, which only JSON-RPC itself allows.

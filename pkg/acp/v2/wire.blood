@@ -46,7 +46,13 @@ fn Initialized.read(json: str) -> Initialized fails { acp.Error } {
 
 /// What an agent says that has none of the versions up to the one it was asked for.
 @derive(std.Json)
-struct Supported { supported: Vec<i64> = [] }
+priv struct Versions { requested: Option<i64>, supported: Vec<i64> = [] }
+
+/// It has no v2. Some answer this and still have v1.
+fn unsupported(error: jsonrpc.RpcError) -> acp.Error {
+    let all = (error.decode_data<Versions>() ?? .None) ?? Versions { requested: .None }
+    if all.supported.contains(1) { .DowngradeToV1 } else { .UnsupportedVersion { requested: all.requested, offered: all.supported } }
+}
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")

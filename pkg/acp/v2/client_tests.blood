@@ -1,6 +1,6 @@
 namespace acp.v2
 
-priv const SHAKEN: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"them","version":"1"},"capabilities":{"session":{"prompt":{"image":{}},"delete":{},"title":null}},"authMethods":[{"type":"agent","methodId":"key","name":"API key"},{"type":"terminal","methodId":"tui","name":"Terminal login","args":["auth"],"env":[{"name":"TERM","value":"xterm"}]}]}}"#
+priv const SHAKEN: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"them","version":"1"},"capabilities":{"session":{"prompt":{"image":{},"audio":{},"embeddedContext":{}},"delete":{},"title":null,"systemPrompt":{}}},"authMethods":[{"type":"agent","methodId":"key","name":"API key"},{"type":"terminal","methodId":"tui","name":"Terminal login","args":["auth"],"env":[{"name":"TERM","value":"xterm"}]}]}}"#
 
 priv fn feed(mut c: Client, line: str) -> Option<Event> fails { acp.Error } { c.receive(std.bytes.of_str(line))? }
 
@@ -45,7 +45,7 @@ test "the handshake is the same from either side, and says what each can do" {
     let .Some(.Answered { request, answer: .Initialized(agent) }) = feed(mut c, SHAKEN)? else { assert false; return }
     assert request == id && c.agent() == .Some(agent.clone()) && agent.info.name == "them"
     let .Some(able) = agent.capabilities.session else { assert false; return }
-    assert able.delete is .Some(_) && able.title is .None && able.system_prompt is .None
+    assert able.delete is .Some(_) && able.title is .None && able.system_prompt is .Some(_)
     assert agent.auth_methods == [
         acp.AuthMethod { id: acp.AuthMethodId.new("key"), name: "API key" },
         acp.AuthMethod { id: acp.AuthMethodId.new("tui"), name: "Terminal login", kind: .Terminal { args: ["auth"], env: [acp.EnvVariable { name: "TERM", value: "xterm" }] } },
@@ -134,7 +134,7 @@ test "a session says what it offers, and what a newer agent offers is kept" {
     assert created.offers.config_options == [
         .Known(ConfigOption {
             config_id: acp.ConfigId.new("model"), name: "Model", category: .Some(.Model)
-            kind: .Select { current: "a", options: .Grouped([ConfigGroup { group_id: "g", name: "G", options: [ConfigChoice { value: "a", name: "A", description: .None }] }]) }
+            kind: .Select { current: "a", options: .Grouped([ConfigGroup { group_id: "g", name: "G", options: [.Known(ConfigChoice { value: "a", name: "A", description: .None })] }]) }
         }),
         .Known(ConfigOption { config_id: acp.ConfigId.new("loud"), name: "Loud", kind: .Boolean { current: false } }),
         .Other(r#"{"type":"radio"}"#),
@@ -145,13 +145,154 @@ test "a session says what it offers, and what a newer agent offers is kept" {
     ]
 }
 
-test "an agent that sees no images gets none" {
+test "an agent gets only what it said it takes" {
     let c = Client.new()
     let _ = c.initialize(me())?
-    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"prompt":{}}}}}"#)?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"prompt":null}}}}"#)?
     let _ = sent(mut c)
-    let refused = try { c.prompt(here(), [.Image { data: "", mime_type: "image/png" }])?; false } catch { acp.Error.ImageUnsupported => true, _ => ? }
-    assert refused && sent(mut c) == ""
+    let blocks: Vec<acp.ContentBlock> = [.Image { data: "", mime_type: "image/png" }, .Audio { data: "", mime_type: "audio/wav" }, .Resource { resource: .Text { uri: "file:///x", mime_type: .None, text: "x" } }]
+    let missing = [missed(try c.prompt(here(), [b.clone()]))? for b in blocks]
+    assert missing == [acp.Feature.Images, .Audio, .EmbeddedContext]
+    let told = acp.SystemPrompt { mode: .Append, content: [.Text { text: "be kind" }] }
+    assert missed(try c.new_session(NewSession { cwd: "/", system_prompt: .Some(told.clone()) }))? == .Instructions
+    assert sent(mut c) == ""
+
+    let c = shaken()?
+    let _ = c.prompt(here(), blocks)?
+    let _ = c.new_session(NewSession { cwd: "/", system_prompt: .Some(told.clone()) })?
+    let _ = sent(mut c)
+    let over = NewSession { cwd: "/", system_prompt: .Some(acp.SystemPrompt { mode: .Override, content: told.content.clone() }) }
+    assert missed(try c.new_session(over))? == .OverridingInstructions
+    let c = Client.new()
+    let _ = c.initialize(me())?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"systemPrompt":{"mode":{"override":{}}}}}}}"#)?
+    let _ = c.new_session(over)?
+    assert sent(mut c).contains(r#""systemPrompt":{"mode":"override""#)
+}
+
+priv fn missed(result: Result<jsonrpc.Id, acp.Error>) -> acp.Feature fails { acp.Error } {
+    match result { .Err(acp.Error.Unsupported(feature)) => feature, .Err(e) => fail e.clone(), .Ok(_) => fail .Protocol { message: "it was sent" } }
+}
+
+priv fn asked(params: str) -> str fails { acp.Error } {
+    let c = shaken()?
+    let event = feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"elicitation/create\",\"params\":$params}")?
+    let answer = sent(mut c)
+    if event is .Some(.Elicitation { .. }) { assert answer == ""; return "fine" }
+    assert answer.contains("-32602") && answer.contains(r#""id":"q""#)
+    // It goes on.
+    let _ = c.prompt(here(), [])?
+    let message = std.text.split_once(answer, r#""message":""#) ?? return answer
+    message.after[..std.text.find(message.after, "\"") ?? 0].clone()
+}
+
+test "a question that makes no sense is refused, and the client goes on" {
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form","requestedSchema":{}}"#)? == "fine"
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"dance"}"#)? == "fine"
+    assert asked(r#"{"sessionId":"s1","message":"?","requestedSchema":{}}"#)?.contains("mode")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form"}"#)?.contains("requestedSchema")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form","requestedSchema":"x"}"#)?.contains("requestedSchema")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"url","url":"https://x"}"#)?.contains("elicitationId")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"url","elicitationId":"e"}"#)?.contains("url")
+    assert asked(r#"{"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("sessionId")
+    assert asked(r#"{"requestId":{},"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("requestId")
+    assert asked(r#"{"requestId":2,"message":"?","mode":"form","requestedSchema":{}}"#)? == "fine"
+    assert asked(r#"{"sessionId":"s1","requestId":2,"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("requestId")
+    assert asked(r#"{"toolCallId":"t","requestId":2,"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("requestId")
+    let c = shaken()?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s1"}}"#)? is .None && sent(mut c).contains("-32602")
+}
+
+test "a request id used again is about the newer question" {
+    let c = shaken()?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"sessionId":"s1","message":"?","mode":"form","requestedSchema":{}}}"#)?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"s1","title":"?","options":[]}}"#)?
+    c.submit(jsonrpc.Id.str("q"), .Decline)
+    assert sent(mut c) == ""
+    c.choose(jsonrpc.Id.str("q"), .None)
+    assert sent(mut c).contains("cancelled")
+}
+
+test "one bad item of a list doesn't take the others with it" {
+    let step = acp.Open.Known(acp.PlanStep { content: "a", status: .Pending })
+    assert updated(r#"{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":[{"content":"a","status":"pending"},{"status":"pending"}]}}"#)?
+        == .PlanUpdate(.Known(.Items { plan_id: acp.PlanId.new("p"), entries: [step, .Other(r#"{"status":"pending"}"#)] }))
+    let .ConfigOptionUpdate(options) = updated(r#"{"sessionUpdate":"config_option_update","configOptions":[{"type":"select","configId":"m","name":"M","currentValue":"a","options":[{"groupId":"g","name":"G","options":[{"value":"a","name":"A"},{"value":"b"}]}]}]}"#)? else { assert false; return }
+    assert options[0] is .Known(ConfigOption { kind: .Select { options: .Grouped(groups), .. }, .. }) && acp.Open.known(groups[0].options.clone()) == [ConfigChoice { value: "a", name: "A", description: .None }]
+}
+
+priv fn refused(method: str, error: str) -> str fails { acp.Error } {
+    let c = shaken()?
+    if method == "session/close" { let _ = c.close_session(here())? } else { let _ = c.prompt(here(), [])? }
+    try { if feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":$error}")? is .Some(.Answered { answer: .Closed, .. }) { "closed" } else { "?" } } catch {
+        acp.Error.Refused { method: which, code, data, .. } => "$which $code ${data ?? "none"}"
+        _ => ?
+    }
+}
+
+test "a refusal keeps what it added, and only the handshake can end in another version" {
+    assert refused("session/prompt", r#"{"code":-32603,"message":"no","data":{"why": 1}}"#)? == r#"session/prompt -32603 {"why": 1}"#
+    assert refused("session/prompt", r#"{"code":-32603,"message":"no","data":null}"#)? == "session/prompt -32603 none"
+    assert refused("session/prompt", r#"{"code":-32022,"message":"no","data":{"requested":2,"supported":[1]}}"#)? == r#"session/prompt -32022 {"requested":2,"supported":[1]}"#
+    assert shaking(r#""error":{"code":-32022,"message":"no","data":{"requested":2,"supported":[1]}}"#)? == "v1"
+    let c = Client.new()
+    let _ = c.initialize(me())?
+    let asked = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"no","data":{"requested":2,"supported":[3]}}}"#)?; Option<i64>.None } catch { acp.Error.UnsupportedVersion { requested, .. } => requested, _ => ? }
+    assert asked == .Some(2)
+}
+
+test "closing a session that is gone closes it, and nothing else forgives that" {
+    assert refused("session/close", r#"{"code":-32002,"message":"gone"}"#)? == "closed"
+    assert refused("session/close", r#"{"code":-32603,"message":"no"}"#)? == "session/close -32603 none"
+    assert refused("session/prompt", r#"{"code":-32002,"message":"gone"}"#)? == "session/prompt -32002 none"
+}
+
+test "an agent that never spoke of sessions has none" {
+    for able in ["{}", r#"{"session":null}"#] {
+        let c = Client.new()
+        let _ = c.initialize(me())?
+        let _ = feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":$able}}")?
+        let _ = sent(mut c)
+        assert missed(try c.new_session(NewSession { cwd: "/" }))? == .Sessions && missed(try c.prompt(here(), []))? == .Sessions
+        assert missed(try c.list_sessions(acp.ListSessions {}))? == .Sessions && sent(mut c) == ""
+        let _ = c.auth_status()?
+    }
+}
+
+/// `json` once read and written again.
+priv fn again<T: std.Json>(json: str) -> str fails { std.json.Bad } { std.json.encode(std.json.decode<T>(json)?) }
+
+test "a patch is written as it was read: nothing, null or a value" {
+    for json in [
+        r#"{"toolCallId":"t"}"#,
+        r#"{"toolCallId":"t","name":null,"title":"make","kind":"edit","status":"paused","content":null,"locations":[],"rawInput":{ "a": 1 },"rawOutput":null,"capabilities":{"cancel":{}},"_meta":{"k":null}}"#,
+    ] { assert again<ToolCallUpdate>(json)? == json }
+    for json in [r#"{"terminalId":"t","exitStatus":null}"#, r#"{"terminalId":"t","output":{"data":""},"size":{"cols":8,"rows":2}}"#] { assert again<TerminalUpdate>(json)? == json }
+    for json in [r#"{"messageId":"m"}"#, r#"{"messageId":"m","content":null}"#, r#"{"messageId":"m","content":[]}"#] { assert again<Message>(json)? == json }
+    for json in ["{}", r#"{"size":null}"#, r#"{"used":1,"cost":null}"#] { assert again<UsageUpdate>(json)? == json }
+    for json in [r#"{"compactionId":"c"}"#, r#"{"compactionId":"c","status":null,"error":"no"}"#] { assert again<CompactionUpdate>(json)? == json }
+    for json in ["{}", r#"{"title":null}"#, r#"{"updatedAt":"now"}"#] { assert again<acp.SessionInfoUpdate>(json)? == json }
+    for json in [r#"{"sessionId":"s"}"#, r#"{"sessionId":"s","description":null,"state":{"state":"idle"},"additionalDirectories":["/a"]}"#] { assert again<acp.SubagentUpdate>(json)? == json }
+    for json in [r#"{"messageId":"m"}"#, r#"{"messageId":"m","senderSessionId":null}"#] { assert again<acp.SessionMessage>(json)? == json }
+    for json in [r#"{"cursorId":"c"}"#, r#"{"cursorId":"c","capabilities":{"fork":{}},"anchor":{"at":1}}"#] { assert again<CursorUpdate>(json)? == json }
+    for json in [r#"{"compactionId":"c","status":"failed"}"#, r#"{"compactionId":"c","status":"failed","summary":null}"#] { assert again<acp.v1.CompactionUpdate>(json)? == json }
+    // Also inside something else.
+    let permission = r#"{"type":"tool_call","toolCall":{"toolCallId":"t","title":"rm"}}"#
+    assert again<PermissionSubject>(permission)? == permission
+}
+
+test "_meta is patched key by key" {
+    let known: Option<acp.Meta> = .None
+    for (change, now) in [
+        (r#"{"_meta":{"a":1,"b":{"x":1},"c":null}}"#, r#"{"a":1,"b":{"x":1}}"#),
+        ("{}", r#"{"a":1,"b":{"x":1}}"#),
+        (r#"{"_meta":"what"}"#, r#"{"a":1,"b":{"x":1}}"#),
+        (r#"{"_meta":{"a":null,"b":{"y":2}}}"#, r#"{"b":{"y":2}}"#),
+        (r#"{"_meta":null}"#, "null"),
+    ] {
+        acp.Meta.patch(mut known, std.json.decode<UsageUpdate>(change)?.meta)
+        assert std.json.encode(known) == now
+    }
 }
 
 test "a permission stands by itself, and is about something" {
@@ -177,7 +318,7 @@ test "a permission stands by itself, and is about something" {
 test "the agent asks in a form or on a page, and may withdraw it" {
     let c = shaken()?
     let .Some(.Elicitation { id, elicitation }) = feed(mut c, r#"{"jsonrpc":"2.0","id":4,"method":"elicitation/create","params":{"requestId":"7","mode":"url","message":"Sign in","elicitationId":"e","url":"https://x"}}"#)? else { assert false; return }
-    assert elicitation.scope == .Request("\"7\"") && elicitation.mode == .Url { id: acp.ElicitationId.new("e"), url: "https://x" }
+    assert elicitation.scope == .Request(jsonrpc.Id.str("7")) && elicitation.mode == .Url { id: acp.ElicitationId.new("e"), url: "https://x" }
     c.submit(id, .Accept(.None))
     assert sent(mut c).contains(r#""result":{"action":"accept"}"#)
     assert feed(mut c, r#"{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}}"#)? == .Some(.ElicitationComplete(acp.ElicitationId.new("e")))
@@ -269,7 +410,7 @@ test "a terminal is the agent's own, and is patched like a tool" {
 test "what a session is about is told as it came" {
     let p = acp.PlanId.new("p")
     let c = acp.CompactionId.new("c")
-    assert updated(r#"{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":[{"content":"a","priority":"high","status":"cancelled"}]}}"#)? == .PlanUpdate(.Known(.Items { plan_id: p.clone(), entries: [acp.PlanStep { content: "a", priority: .Some(.High), status: .Cancelled }] }))
+    assert updated(r#"{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p","entries":[{"content":"a","priority":"high","status":"cancelled"}]}}"#)? == .PlanUpdate(.Known(.Items { plan_id: p.clone(), entries: [.Known(acp.PlanStep { content: "a", priority: .Some(.High), status: .Cancelled })] }))
     assert updated(r##"{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p","content":"# Do"}}"##)? == .PlanUpdate(.Known(.Markdown { plan_id: p.clone(), content: "# Do" }))
     assert updated(r#"{"sessionUpdate":"plan_update","plan":{"type":"gantt"}}"#)? == .PlanUpdate(.Other(r#"{"type":"gantt"}"#))
     assert updated(r#"{"sessionUpdate":"plan_removed","planId":"p"}"#)? == .PlanRemoved(p)
@@ -287,7 +428,7 @@ test "what a session is about is told as it came" {
 
 test "drafts are read, and what is newer than this client is kept" {
     assert updated(r#"{"sessionUpdate":"token_usage","usage":{"totalTokens":4,"cachedReadTokens":3},"model":"big"}"#)? == .TokenUsage(acp.TokenUsage { usage: acp.Tokens { total_tokens: 4, cached_read_tokens: .Some(3) }, model: .Some("big") })
-    assert updated(r#"{"sessionUpdate":"cursor_update","cursorId":"c","capabilities":{"fork":{}}}"#)? == .CursorUpdate(CursorUpdate { cursor_id: acp.CursorId.new("c"), capabilities: .Set(CursorCapabilities { fork: .Some(acp.Marker {}) }), anchor: .None })
+    assert updated(r#"{"sessionUpdate":"cursor_update","cursorId":"c","capabilities":{"fork":{}}}"#)? == .CursorUpdate(CursorUpdate { cursor_id: acp.CursorId.new("c"), capabilities: .Set(CursorCapabilities { fork: .Some(acp.Marker {}) }) })
     assert updated(r#"{"sessionUpdate":"something_new","x":1}"#)? == .Other { kind: "something_new", json: r#"{"sessionUpdate":"something_new","x":1}"# }
 }
 

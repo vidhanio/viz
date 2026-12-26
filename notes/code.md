@@ -43,11 +43,18 @@ agent. It never turns one version into the other, and what to do after a refusal
 
 - A newer agent may say more. A word becomes `Other`, an item of a list `Open.Other`, an update `SessionUpdate.Other`. Only what is
   broken in a known update is an error.
-- v2 updates patch: `Patch.Keep` was left out, `Clear` was `null`, `Set` has a value. v1 mostly can't clear.
+- v2 updates patch: `Patch.Keep` was left out, `Clear` was `null`, `Set` has a value. A type with such fields derives `acp.Patched`,
+  which writes them the same way. v1 mostly can't clear.
 - A v2 prompt is answered once it is part of the conversation. The turn ends with an idle state after that, and only if the session
-  was working: agents repeat states, stop reasons and all.
+  was working: agents repeat states, stop reasons and all. A session may be at work on something older when the prompt is sent, so a
+  rest only counts if the work began since, or the prompt was added during it. A prompt refused with `-32800` never got in: its turn
+  ends at once, or once the work that goes on without it does.
+- Ids of requests come back, so a question that was withdrawn has to be gone everywhere (`News.Withdrawn`). What another session or an
+  old request asks is cancelled in the bridge.
+- A lost session is replaced by a new one, any other refusal is an error. v2 has one code for lost; for v1, `is_lost` in
+  `src/bridge/v1.blood` has what real harnesses say.
 - A connection can't change its version. Asked for v2, a harness of v1 answers with 1, and the client fails with `DowngradeToV1`. The
-  `Session` then starts over in v1 and has its link start the harness again. `Shelf` remembers that, until the daemon ends.
+  `Session`, which has nothing open yet, then starts over in v1 and has its link start the harness again. `Shelf` remembers that, until the daemon ends.
 
 ## Derives, requests and machines
 
@@ -59,6 +66,7 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 | `viz.fault.Faulty` | A service | `Git.Faulty`, `Links.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
 | `viz.wire.Shape` | `Request`, `Reply`, `Update` | Everything a message can hold, as text. `viz.protocol.dialect()` is its hash: builds that differ refuse each other |
 | `acp.Word` | An enum of words ACP defines | `as_str` and JSON, each word spelled like its arm. Unknown ones become `Other` |
+| `acp.Patched` | An update with `Patch` fields | JSON that leaves out each `Keep`, writes `Clear` as `null`, and keeps `_meta`. A required field that is missing is an error |
 | `viz.screen.Bound` | `Command` | The palette and keys. A command without a hint, or with a taken key, doesn't compile |
 
 A caller that sees `viz.client.Error.Lost` must look before it asks again: viz may have done it. `src/screen/unsure.blood` is the pattern.

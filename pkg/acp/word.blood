@@ -74,20 +74,25 @@ priv fn word(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
             name: "${std.meta.def_info(s, s.target).name}.as_str", return_type: str_ty, needs: [], overflow: .Default, body: said
             params: [std.meta.ParamSig { name: "word", ty: me, convention: .Read, attrs: [], refined: .None }]
         },
-        .Impl { trait_def: std.meta.declared_use(s, "std.Json")?, self_type: me, fns: [
-            body("to_json", call(mut b, s, me, "to_json", [.Read, .Inout, .Inout])?),
-            body("from_json", tried(mut b, s, me, "from_json", [.Read, .Inout])?),
-            body("from_json_at", tried(mut b, s, me, "from_json_at", [.Read, .Inout, .Read])?),
-            body("absent", tried(mut b, s, me, "absent", [])?),
-        ] },
+        json_impl(mut b, s, me, "word")?,
     ])
 }
 
-priv fn body(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+/// `std.Json` by the functions `acp.<how>_to_json` and so on.
+fn json_impl(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, how: str) -> std.meta.Item fails { std.meta.Refused } {
+    .Impl { trait_def: std.meta.declared_use(s, "std.Json")?, self_type: me, fns: [
+        body("to_json", call(mut b, s, me, "${how}_to_json", [.Read, .Inout, .Inout])?),
+        body("from_json", tried(mut b, s, me, "${how}_from_json", [.Read, .Inout])?),
+        body("from_json_at", tried(mut b, s, me, "${how}_from_json_at", [.Read, .Inout, .Read])?),
+        body("absent", tried(mut b, s, me, "${how}_absent", [])?),
+    ] }
+}
 
-/// `acp.word_<name><me>(…)` with the derived function's own parameters.
+fn body(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+/// `acp.<name><me>(…)` with the derived function's own parameters.
 priv fn call(mut b: std.meta.Builder, s: std.meta.Schema, me: std.meta.Ty, name: str, passing: Vec<std.meta.Convention>) -> std.meta.Expr fails { std.meta.Refused } {
-    let callee = std.meta.declared_use(s, "acp.word_$name")?
+    let callee = std.meta.declared_use(s, "acp.$name")?
     let args: Vec<std.meta.CallArg> = []
     for i in 0..passing.len() { args.push(std.meta.CallArg { convention: passing[i], value: std.meta.param(mut b, i.to_u32()) }) }
     std.meta.push_expr(mut b, .Call { callee, type_args: [me], has_member: false, member: "", args })

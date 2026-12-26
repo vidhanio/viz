@@ -49,7 +49,7 @@ pub struct SessionCapabilities {
     @std.Json(omit_empty) pub mcp: Option<McpCapabilities> = .None
     @std.Json(omit_empty) pub delete: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub additional_directories: Option<acp.Marker> = .None
-    @std.Json(omit_empty) pub system_prompt: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub system_prompt: Option<acp.Instructable> = .None
     @std.Json(omit_empty) pub options: Option<acp.Marker> = .None
     @std.Json(omit_empty) pub title: Option<acp.Marker> = .None
 }
@@ -165,7 +165,7 @@ pub struct ConfigChoice {
 pub struct ConfigGroup {
     pub group_id: str
     pub name: str
-    pub options: Vec<ConfigChoice>
+    pub options: Vec<acp.Open<ConfigChoice>>
 }
 
 /// Something the owner can call the agent to do.
@@ -199,8 +199,7 @@ pub enum PermissionSubject {
 }
 
 /// Creates a tool call or patches it.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct ToolCallUpdate {
     pub tool_call_id: acp.ToolCallId
     pub name: acp.Patch<str> = .Keep
@@ -214,6 +213,7 @@ pub struct ToolCallUpdate {
     pub raw_input: acp.Patch<acp.Raw> = .Keep
     pub raw_output: acp.Patch<acp.Raw> = .Keep
     pub capabilities: acp.Patch<acp.Controls> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// Adds something to what a tool made.
@@ -256,8 +256,7 @@ pub struct DiffPatch { pub format: DiffPatchFormat, pub text: str }
 pub enum DiffPatchFormat { GitPatch, Other(str) }
 
 /// Creates a terminal of the agent's or patches it.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct TerminalUpdate {
     pub terminal_id: acp.TerminalId
     pub command: acp.Patch<str> = .Keep
@@ -267,6 +266,7 @@ pub struct TerminalUpdate {
     pub exit_status: acp.Patch<ExitStatus> = .Keep
     pub size: acp.Patch<TerminalSize> = .Keep
     pub capabilities: acp.Patch<acp.Controls> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// All that a terminal printed, in base64.
@@ -286,11 +286,11 @@ pub struct TerminalSize { pub cols: u16, pub rows: u16 }
 pub struct TerminalOutputChunk { pub terminal_id: acp.TerminalId, pub data: str }
 
 /// Creates a message or puts other content in place of what it had.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct Message {
     pub message_id: acp.MessageId
     pub content: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// Adds to a message.
@@ -301,32 +301,33 @@ pub struct ContentChunk {
     pub content: acp.Open<acp.ContentBlock>
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, acp.Patched)
 pub struct UsageUpdate {
     pub used: acp.Patch<u64> = .Keep
     pub size: acp.Patch<u64> = .Keep
     pub cost: acp.Patch<acp.Cost> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// Creates a compaction or patches it.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct CompactionUpdate {
     pub compaction_id: acp.CompactionId
     /// `InProgress` when cleared.
     pub status: acp.Patch<acp.CompactionStatus> = .Keep
     pub summary: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
     pub error: acp.Patch<str> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 /// A draft, not in the stable schema. A place in the conversation that a session can be forked from or taken back to.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, acp.Patched)
 pub struct CursorUpdate {
     pub cursor_id: acp.CursorId
     pub capabilities: acp.Patch<CursorCapabilities> = .Keep
     /// Where it is. Only the first update has to say so.
-    pub anchor: Option<acp.Raw>
+    pub anchor: acp.Patch<acp.Raw> = .Keep
+    pub meta: acp.Patch<acp.Meta> = .Keep
 }
 
 @derive(Copy, Eq, Show, std.Json)

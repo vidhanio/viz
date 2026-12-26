@@ -60,8 +60,22 @@ pub fn Entry.words(entry: Entry) -> str {
     }
 }
 
+/// Whether nothing is left of it: a message that its agent took back.
+pub fn Entry.is_blank(entry: Entry) -> bool {
+    match entry {
+        .Text { text } | .Thought { text } => text.is_empty()
+        _ => false
+    }
+}
+
 /// The entries of a running turn. An entry's index is its place in the turn and never changes.
-pub struct Transcript { entries: Vec<Entry> = [] }
+pub struct Transcript {
+    entries: Vec<Entry> = []
+    /// Which message is in which entry. One that was interrupted is in several, and one without an id in none.
+    parts: Vec<Part> = []
+}
+
+struct Part { place: u64, message: acp.MessageId }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
@@ -99,11 +113,12 @@ pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, chang
     t.push(.Changed { change: change.clone() })
 }
 
-/// Folds in some news and returns the index of the entry it added or changed.
-pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Option<u64> {
-    .Some(match news {
-        .Text(more) => t.say(.Text { text: more.clone() })
-        .Thought(more) => t.say(.Thought { text: more.clone() })
+/// Folds in some news and returns the places of the entries it added or changed.
+pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
+    [match news {
+        .Text { id, text } => t.say(id, .Text { text: text.clone() })
+        .Thought { id, text } => t.say(id, .Thought { text: text.clone() })
+        .Rewritten { id, thinking, text } => return t.rewrite(id, thinking, text)
         .Tool { id, act, status } => {
             let place = t.tool_place(id)
             let changes: Vec<viz.change.Change> = if place is .Some(at) && t.entries[at] is .Tool { changes, .. } { changes.clone() } else { [] }
@@ -111,11 +126,15 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Option<u64>
         }
         // A harness resends a whole plan each time.
         .Plan { id, steps } => t.put(t.entries.find_index({ e => e is .Plan { id: known, .. } && known == .Some(id.clone()) }), .Plan { id: .Some(id.clone()), steps: steps.clone() })
+        .PlanRemoved(id) => match t.entries.find_index({ e => e is .Plan { id: known, .. } && known == .Some(id.clone()) }) {
+            .Some(at) => t.put(.Some(at), .Plan { id: .Some(id.clone()), steps: [] })
+            .None => return []
+        }
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
         .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })
-        .Permission { .. } | .Form { .. } => return .None
-    })
+        .Permission { .. } | .Form { .. } | .Withdrawn(_) => return []
+    }]
 }
 
 /// The usage that a new one replaces, which is the latest. The first since a compaction stays, as it tells what that did.
@@ -145,19 +164,48 @@ priv fn Transcript.tool_place(t: Transcript, id: acp.ToolCallId) -> Option<u64> 
     t.entries.find_index({ e => e is .Tool { id: known, .. } && known == id })
 }
 
-/// Extends the last entry when it is the same kind of speech, otherwise starts a new one.
-priv fn Transcript.say(mut t: Transcript, move next: Entry) -> u64 {
-    if t.entries.is_empty() { return t.push(next) }
+/// Extends the last entry when it is the same kind of speech and from the same message, otherwise starts a new one.
+priv fn Transcript.say(mut t: Transcript, message: Option<acp.MessageId>, move next: Entry) -> u64 {
+    if t.entries.is_empty() { return t.begin(message, next) }
     let last = t.entries.len() - 1
+    if t.message_at(last) != message { return t.begin(message, next) }
     let added = match next {
         .Text { text } if t.entries[last] is .Text { .. } => text.clone()
         .Thought { text } if t.entries[last] is .Thought { .. } => text.clone()
-        _ => return t.push(next)
+        _ => return t.begin(message, next)
     }
     let end = match t.entries[last] { .Text { text } | .Thought { text } => text.len(), _ => 0 }
     let _ = t.entries[last].grow(end, added)
     last
 }
+
+priv fn Transcript.begin(mut t: Transcript, message: Option<acp.MessageId>, move entry: Entry) -> u64 {
+    let place = t.push(entry)
+    if message is .Some(id) { t.parts.push(Part { place, message: id.clone() }) }
+    place
+}
+
+priv fn Transcript.message_at(t: Transcript, place: u64) -> Option<acp.MessageId> {
+    if t.parts.find({ part => part.place == place }) is .Some(part) { .Some(part.message.clone()) } else { .None }
+}
+
+/// Puts `text` in place of a message, and returns the entries that changed. What it still says stays where it was said, and an entry with
+/// nothing left in it stays empty, since places never change.
+priv fn Transcript.rewrite(mut t: Transcript, id: acp.MessageId, thinking: bool, text: str) -> Vec<u64> {
+    let places = [p.place for p in t.parts if p.message == id && t.entries[p.place] is .Thought { .. } == thinking]
+    if places.is_empty() { return if text.is_empty() { [] } else { [t.begin(.Some(id.clone()), speech(thinking, text))] } }
+    let changed: Vec<u64> = []
+    let left = text.clone()
+    for i in 0..places.len() {
+        let old = t.entries[places[i]].words()
+        let now = if i + 1 < places.len() && left.starts_with(old) { old.clone() } else { left.clone() }
+        left = left[now.len()..].clone()
+        if now != old { t.entries[places[i]] = speech(thinking, now); changed.push(places[i]) }
+    }
+    changed
+}
+
+priv fn speech(thinking: bool, text: str) -> Entry { if thinking { .Thought { text: text.clone() } } else { .Text { text: text.clone() } } }
 
 /// Adds `more`, which begins `from` bytes into the entry's speech. What is there already isn't added twice. False if some of
 /// it is missing in between, or the entry isn't speech.

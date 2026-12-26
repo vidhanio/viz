@@ -17,6 +17,8 @@
 /// | `token_usage` for each call of  | `usage` in the answer to the prompt, which the schema has dropped and      |
 /// | a model, still a draft          | harnesses still send                                                       |
 /// | a permission has a title        | the title of its tool call                                                 |
+/// | a lost session is `-32002`      | many other codes and words                                                 |
+/// | the agent withdraws a question  | cancelling a turn withdraws all that it asked                              |
 ///
 /// The other gaps are in harnesses of either version. Each has a file of its own, which takes what ACP says if the harness says
 /// it, and makes the best of it if not:
@@ -43,6 +45,8 @@ pub enum State {
     RequiresAction
     /// It is done with what it was asked, or `cancelled` it.
     Idle { cancelled: bool }
+    /// It can't tell, or says something viz doesn't know. Neither work nor rest.
+    Unknown
 }
 
 /// What a harness could do. Nothing, until its session is open.
@@ -56,19 +60,23 @@ pub struct Capabilities {
     pub titles: bool = false
     /// Says itself what it is doing, also when nobody asked it anything. Only since v2.
     pub states: bool = false
-    /// Can say of a single tool call that it may be stopped. Only since v2.
-    pub stops_tools: bool = false
 }
 
 /// What happens in a turn.
 @derive(Eq, Show)
 pub enum News {
-    Text(str)
-    Thought(str)
+    /// More of a message, if it says which. Without an id it goes on with whatever was said last.
+    Text { id: Option<acp.MessageId> = .None, text: str }
+    /// The same for what it thinks. A thought may have the id of a message, and is another thing.
+    Thought { id: Option<acp.MessageId> = .None, text: str }
+    /// A message or a thought now says this instead, or nothing any more.
+    Rewritten { id: acp.MessageId, thinking: bool, text: str }
     /// A tool call started or changed. This is all of it, as it is now.
     Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus }
-    /// All of a plan, as it is now. One that was dropped has no steps.
+    /// All of a plan, as it is now.
     Plan { id: acp.PlanId, steps: Vec<acp.PlanStep> }
+    /// This plan was dropped, if there was one.
+    PlanRemoved(acp.PlanId)
     /// How full the context is, and what the session has cost.
     Context(acp.Usage)
     Compaction { id: acp.CompactionId, state: viz.transcript.Compaction }
@@ -76,6 +84,8 @@ pub enum News {
     Took(acp.Tokens)
     Permission { id: jsonrpc.Id, title: str, description: Option<str>, choices: Vec<acp.Choice> }
     Form { id: jsonrpc.Id, message: str, schema: str }
+    /// It no longer waits for an answer to this `Permission` or `Form`, and may use the id for another one.
+    Withdrawn(jsonrpc.Id)
 }
 
 /// What a harness says.
@@ -86,9 +96,9 @@ pub enum Said {
     /// What it offers, or what it is set to, changed.
     Settings
     News(News)
-    /// This tool is done and may have written files.
+    /// This tool is done and may have written files. Once, as long as it isn't started again.
     Wrote(acp.ToolCallId)
-    /// What it does changed. `Idle` ends the turn.
+    /// What it does changed. `Idle` ends the turn: the rest from something older isn't told while a prompt waits.
     State(State)
 }
 
@@ -132,10 +142,16 @@ pub fn Harness.prompt(mut h: Harness, words: str, opening: bool) -> Vec<Said> fa
     said?
 }
 
-/// Asks it to stop the turn. It still ends with `State.Idle`.
-pub fn Harness.cancel(mut h: Harness) fails { acp.Error } {
-    let done: Result<(), acp.Error> = h.on({ mut c => try c.cancel() }, { mut c => try c.cancel() })
-    done?
+/// What it does now, as far as it said. After `Opened` this is so for an old session too, which may be at work already.
+pub fn Harness.state(h: Harness) -> State { match h.conn { .V2(c) => c.now, .V1(c) => c.state } }
+
+/// What goes on beside the conversation. `None` if it doesn't say, which is not the same as nothing.
+pub fn Harness.background(h: Harness) -> Option<Vec<acp.Open<acp.BackgroundWork>>> { match h.conn { .V2(c) => c.background.clone(), .V1(_) => .None } }
+
+/// Asks it to stop the turn, and returns what that means already. It still ends with `State.Idle`.
+pub fn Harness.cancel(mut h: Harness) -> Vec<Said> fails { acp.Error } {
+    let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try { c.cancel()?; [] } }, { mut c => try c.cancel() })
+    said?
 }
 
 /// Answers a `Permission`, and returns what that means already. No choice declines it.
@@ -194,3 +210,8 @@ fn this_client() -> acp.Implementation { acp.Implementation { name: "viz", versi
 
 /// What to choose for an option, as ACP has it.
 fn value_of(step: viz.settings.Step) -> acp.ConfigValue { if step.control is .Switch { .Boolean(step.value == "true") } else { .Value(step.value.clone()) } }
+
+/// Whether a question comes from the session viz talks in, or belongs to a request that viz made.
+fn is_ours(scope: acp.ElicitationScope, session: Option<acp.SessionId>, waits: jsonrpc.Id -> bool) -> bool {
+    match scope { .Session { session: asking, .. } => session == .Some(asking.clone()), .Request(request) => waits(request) }
+}

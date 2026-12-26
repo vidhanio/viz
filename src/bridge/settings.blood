@@ -33,7 +33,7 @@ priv fn flat(choices: acp.v2.ConfigChoices) -> Vec<viz.settings.Choice> {
         .Ungrouped(all) => [choice(c) for c in all]
         .Grouped(groups) => {
             let out: Vec<viz.settings.Choice> = []
-            for group in groups { for c in group.options { out.push(choice(c)) } }
+            for group in groups { for c in acp.Open.known(group.options.clone()) { out.push(choice(c)) } }
             out
         }
     }

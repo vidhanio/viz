@@ -14,17 +14,30 @@ struct Call {
     paths: Vec<str> = []
     raw_input: Option<str> = .None
     raw_output: Option<str> = .None
-    /// The last terminal it shows, and what that returned.
+    /// The last terminal it shows, and how that ended.
     terminal: Option<acp.TerminalId> = .None
-    exit: Option<i64> = .None
+    exit: Option<Exit> = .None
+    /// It was said to have written files.
+    wrote: bool = false
+}
+
+/// How a terminal ended.
+@derive(Copy, Eq, Show)
+enum Exit {
+    Returned(i64)
+    Killed
+    /// It is over, and that is all it said.
+    Untold
 }
 
 /// What to say of `call` as it is now. `root` is where the agent works.
-fn Call.told(call: Call, root: str) -> Vec<Said> {
+fn Call.told(mut call: Call, root: str) -> Vec<Said> {
     let act = act_of(call, root)
     let status = status_of(call, act)
-    let news = Said.News(.Tool { id: call.id.clone(), act, status })
-    if may_have_written(call) { [news, .Wrote(call.id.clone())] } else { [news] }
+    let said: Vec<Said> = [.News(.Tool { id: call.id.clone(), act, status })]
+    let before = std.mem.replace(mut call.wrote, may_have_written(call))
+    if call.wrote && !before { said.push(.Wrote(call.id.clone())) }
+    said
 }
 
 /// The tools harnesses have in common.
@@ -41,12 +54,20 @@ fn act_of(call: Call, root: str) -> viz.tool.Act {
 
 /// How far `call`, which does `act`, has got. Some harnesses call a command completed whatever it returned; here one that returned an error failed.
 fn status_of(call: Call, act: viz.tool.Act) -> acp.ToolStatus {
-    if call.status is .Completed && act is .Run { .. } && returned(call) is .Some(code) && code != 0 { return .Failed }
+    if call.status is .Completed && act is .Run { .. } && went_wrong(call) { return .Failed }
     call.status.clone()
 }
 
+priv fn went_wrong(call: Call) -> bool {
+    match call.exit {
+        .Some(.Killed) => true
+        .Some(.Returned(code)) => code != 0
+        .Some(.Untold) | .None => returned(call) is .Some(code) && code != 0
+    }
+}
+
+/// What a command returned, if its tool says so.
 priv fn returned(call: Call) -> Option<i64> {
-    if call.exit is .Some(code) { return .Some(code) }
     if call.raw_output is .Some(raw) {
         let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
         if !doc.is_empty() {

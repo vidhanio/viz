@@ -74,7 +74,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
             .Opening | .Tuning => s.die(.Cancelled)
             .Working => {
                 s.stage = .Stopping { kill_at: now + PATIENCE_NS }
-                s.harness.cancel() catch { e => s.break_off(why(e)) }
+                s.hear(s.harness.cancel() catch { e => { s.break_off(why(e)); return } })
             }
             .Idle | .Stopping { .. } | .Dead => {}
         }
@@ -93,7 +93,7 @@ pub fn Session.receive(mut s: Session, bytes: [u8]) {
     while !(s.stage is .Dead) && !s.redial && line_end(s.unread, at) is .Some(end) {
         let line = s.unread.view_range(at, end).to_vec()
         at = end + 1
-        s.read(line) catch { acp.Error.DowngradeToV1 => s.downgrade(), e => s.break_off(why(e)) }
+        s.read(line) catch { e => if e is .DowngradeToV1 && s.stage is .Opening && s.version is .V2 { s.downgrade() } else { s.break_off(why(e)) } }
     }
     // What else a harness said that is to be started again doesn't matter.
     if s.redial { s.unread.clear() } else { s.unread.consume(at) }
@@ -114,6 +114,9 @@ pub fn Session.break_off(mut s: Session, why: str) { s.die(.Failed { error: why.
 
 /// What has happened since the last call, oldest first.
 pub fn Session.take_steps(mut s: Session) -> Vec<Step> { std.mem.take(mut s.steps) }
+
+/// What the harness runs beside the conversation, as it last said. `None` if it doesn't say.
+pub fn Session.background(s: Session) -> Option<Vec<acp.Open<acp.BackgroundWork>>> { s.harness.background() }
 
 /// Ready for a turn, and set as the owner wanted.
 pub fn Session.is_idle(s: Session) -> bool { s.stage is .Idle }
@@ -177,7 +180,7 @@ priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
                 s.stage = .Idle
             }
             // The turn goes on. What it waits for is in the news.
-            .State(.Running) | .State(.RequiresAction) => {}
+            .State(.Running) | .State(.RequiresAction) | .State(.Unknown) => {}
         }
     }
 }

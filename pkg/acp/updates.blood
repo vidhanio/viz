@@ -12,11 +12,11 @@ pub struct Notice {
 @derive(Eq, Show, Word)
 pub enum NoticeSeverity { Info, Warning, Error, Other(str) }
 
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, Patched)
 pub struct SessionInfoUpdate {
     pub title: Patch<str> = .Keep
     pub updated_at: Patch<str> = .Keep
+    pub meta: Patch<Meta> = .Keep
 }
 
 /// Adds a block to what a compaction made of the conversation. One that isn't known yet begins with this.
@@ -98,8 +98,7 @@ impl std.Json for StateUpdate {
 pub struct Controls { @std.Json(omit_empty) pub cancel: Option<Marker> = .None }
 
 /// A session that works for this one. The first update about it introduces it.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, Patched)
 pub struct SubagentUpdate {
     pub session_id: SessionId
     pub title: Patch<str> = .Keep
@@ -108,11 +107,11 @@ pub struct SubagentUpdate {
     pub state: Patch<StateUpdate> = .Keep
     pub cwd: Patch<str> = .Keep
     pub additional_directories: Patch<Vec<str>> = .Keep
+    pub meta: Patch<Meta> = .Keep
 }
 
 /// A message from one session to another.
-@derive(Eq, Show, std.Json)
-@std.Json(rename_all: "camelCase")
+@derive(Eq, Show, Patched)
 pub struct SessionMessage {
     pub message_id: MessageId
     pub sender_session_id: Patch<SessionId> = .Keep
@@ -120,6 +119,7 @@ pub struct SessionMessage {
     pub sender_message_id: Patch<MessageId> = .Keep
     pub recipient_message_id: Patch<MessageId> = .Keep
     pub content: Patch<Vec<Open<ContentBlock>>> = .Keep
+    pub meta: Patch<Meta> = .Keep
 }
 
 @derive(Eq, Show, std.Json)

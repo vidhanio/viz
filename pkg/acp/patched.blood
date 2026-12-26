@@ -1,0 +1,81 @@
+/// `@derive(acp.Patched)` on a struct with `Patch` fields, in place of `std.Json`, whose writer can't leave out a field that is `Keep`.
+/// Names are in camel case, and `meta` is `_meta`.
+namespace acp
+
+@deriver(
+    acp.derive_patched,
+    outputs: ["default", "impl std.Json for {T}"],
+    uses: [std.Json, std.Vec, acp.member, acp.member_of, acp.patched_to_json, acp.patched_from_json, acp.patched_from_json_at, acp.patched_absent],
+)
+trait Patched {
+    /// Each field's name and JSON, which is empty for one to leave out.
+    fn members(x: Self) -> Vec<(str, str)>
+    fn read(from: Map<str, Raw>) -> Self fails { std.json.Bad }
+}
+
+fn member<T: std.Json>(name: str, value: T) -> (str, str) { (name.clone(), std.json.encode(value)) }
+
+/// Reads a field. Only one that would be written as nothing may be missing.
+fn member_of<T: std.Json>(from: Map<str, Raw>, name: str) -> T fails { std.json.Bad } {
+    if from.get_view(name) is .Some(raw) {
+        return std.json.decode<T>(raw.text) catch { std.json.Bad { at, expected, found, .. } => fail std.json.Bad { at, field: .Some(name.clone()), expected, found } }
+    }
+    let nothing = T.absent()?
+    if !std.json.encode(nothing).is_empty() { fail std.json.Bad { field: .Some(name.clone()), ..missing("a value") } }
+    nothing
+}
+
+fn patched_to_json<T: Patched>(x: T, mut out: [u8], mut at: u64) {
+    let before = "{"
+    for (name, json) in T.members(x) {
+        if json.is_empty() { continue }
+        std.json.put(mut out, mut at, before)
+        std.json.put_str(mut out, mut at, name)
+        std.json.put(mut out, mut at, ":")
+        std.json.put(mut out, mut at, json)
+        before = ","
+    }
+    std.json.put(mut out, mut at, if before == "{" { "{}" } else { "}" })
+}
+
+fn patched_from_json<T: Patched>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } { patched_from_json_at<T>(bytes, mut at, 0)? }
+
+fn patched_from_json_at<T: Patched>(bytes: [u8], mut at: u64, depth: u64) -> T fails { std.json.Bad } {
+    T.read(std.Json.from_json_at<Map<str, Raw>>(bytes, mut at, depth)?)?
+}
+
+fn patched_absent<T: Patched>() -> T fails { std.json.Bad } { fail missing("an update") }
+
+@budget(max_steps: 500000)
+fn derive_patched(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { patched(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn patched(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let me = std.meta.named_ty(mut b, s.target)
+    let writer = std.meta.declared_use(s, "acp.member")?
+    let reader = std.meta.declared_use(s, "acp.member_of")?
+    let given = std.meta.param(mut b, 0)
+    let members: Vec<std.meta.Expr> = []
+    let fields: Vec<std.meta.FieldInit> = []
+    for f in s.fields() {
+        let name = std.meta.str_lit(mut b, if f.name == "meta" { "_meta" } else { camel(f.name) })
+        let value = std.meta.field_expr(mut b, given, f.name)
+        members.push(std.meta.push_expr(mut b, .Call { callee: writer, type_args: [f.ty], has_member: false, member: "", args: [std.meta.read_arg(name), std.meta.read_arg(value)] }))
+        let found = std.meta.push_expr(mut b, .Call { callee: reader, type_args: [f.ty], has_member: false, member: "", args: [std.meta.read_arg(given), std.meta.read_arg(name)] })
+        fields.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.push_expr(mut b, .Propagate { value: found }) })
+    }
+    let target = s.target
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [body("members", quote { [..$members] }), body("read", quote { $target { ..$fields } })] },
+        json_impl(mut b, s, me, "patched")?,
+    ])
+}
+
+/// `raw_input` as `rawInput`.
+priv fn camel(name: str) -> str {
+    let out = ""
+    for part in std.text.split(name, "_") { out.push(if out.is_empty() { part.clone() } else { "${std.text.upper(part[0..1])}${part[1..]}" }) }
+    out
+}

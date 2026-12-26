@@ -10,7 +10,7 @@ priv fn place(thread: Option<i64>, origin: viz.bridge.Origin, cwd: str = "/r", h
 /// The session that its harness calls `session`, last used at `since` in the conversation of `thread`, if any.
 priv fn used(session: str, thread: Option<i64>, since: u64 = 0) -> Kept<str> fails { acp.Error } {
     let opened = viz.run.Session.open(place(thread, .New))?
-    for reply in ["{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$session\"}}\n"] {
+    for reply in ["{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"$session\"}}\n"] {
         opened.receive(std.bytes.of_str(reply).view_of())
     }
     Kept { place: place(thread, .New), session: opened, link: session.clone(), since }

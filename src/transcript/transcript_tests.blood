@@ -4,13 +4,13 @@ priv fn fold(news: [viz.bridge.News]) -> (Vec<u64>, Vec<Entry>) {
     let t = Transcript {}
     let touched: Vec<u64> = []
     for one in news {
-        if t.apply(one) is .Some(i) { touched.push(i) }
+        touched.append_move(t.apply(one))
     }
     (touched, t.entries().to_vec())
 }
 
 test "streamed text becomes one entry until something interrupts it" {
-    let (touched, entries) = fold([.Text("a"), .Text("b"), .Thought("hm"), .Text("c")])
+    let (touched, entries) = fold([.Text { text: "a" }, .Text { text: "b" }, .Thought { text: "hm" }, .Text { text: "c" }])
     assert touched == [0, 0, 1, 2]
     assert entries == [.Text { text: "ab" }, .Thought { text: "hm" }, .Text { text: "c" }]
 }
@@ -22,7 +22,7 @@ priv fn tool(id: str, move status: acp.ToolStatus) -> viz.bridge.News {
 test "a tool event replaces the entry it started" {
     let (touched, entries) = fold([
         tool("1", .Pending),
-        .Text("meanwhile"),
+        .Text { text: "meanwhile" },
         tool("1", .Completed),
     ])
     assert touched == [0, 1, 0]
@@ -32,7 +32,7 @@ test "a tool event replaces the entry it started" {
 test "a turn keeps only the latest of each plan" {
     let (id, other) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
     let step = acp.PlanStep { content: "x", status: .Pending }
-    let (touched, entries) = fold([.Plan { id: id.clone(), steps: [step.clone()] }, .Text("t"), .Plan { id: id.clone(), steps: [] }, .Plan { id: other.clone(), steps: [step.clone()] }])
+    let (touched, entries) = fold([.Plan { id: id.clone(), steps: [step.clone()] }, .Text { text: "t" }, .Plan { id: id.clone(), steps: [] }, .Plan { id: other.clone(), steps: [step.clone()] }])
     assert touched == [0, 1, 0, 2]
     assert entries[0] == .Plan { id: .Some(id), steps: [] } && entries[2] == .Plan { id: .Some(other), steps: [step] }
 }
@@ -76,4 +76,36 @@ test "a tool's title fits on a line, without the climb out of its directory" {
     assert short_title(.Other { title: "cat <<E\n  x\nE" }) == "cat <<E x E"
     let long = short_title(.Other { title: std.text.repeat("é", 200) })
     assert std.text.char_count(long) <= 161 && long.ends_with("…")
+}
+
+test "each message has its own entry, and a new wording takes the place of the old one" {
+    let (a, b) = (acp.MessageId.new("a"), acp.MessageId.new("b"))
+    let (touched, entries) = fold([
+        .Text { id: .Some(a.clone()), text: "Hel" }, .Text { id: .Some(a.clone()), text: "lo" }, .Text { id: .Some(b.clone()), text: "World" },
+        .Thought { id: .Some(b.clone()), text: "hm" },
+        .Rewritten { id: b.clone(), thinking: false, text: "You" }, .Rewritten { id: a.clone(), thinking: false, text: "" },
+        .Rewritten { id: a.clone(), thinking: true, text: "" }, .Rewritten { id: a.clone(), thinking: true, text: "so" },
+    ])
+    assert touched == [0, 0, 1, 2, 1, 0, 3]
+    assert entries == [.Text { text: "" }, .Text { text: "You" }, .Thought { text: "hm" }, .Thought { text: "so" }]
+    assert entries[0].is_blank() && !entries[1].is_blank()
+}
+
+test "a message that a tool interrupted keeps what it still says where it was" {
+    let a = acp.MessageId.new("a")
+    let before: Vec<viz.bridge.News> = [.Text { id: .Some(a.clone()), text: "one " }, tool("1", .Completed), .Text { id: .Some(a.clone()), text: "two" }]
+    let cases: Vec<(str, Vec<u64>, Vec<str>)> = [("one three", [2], ["one ", "three"]), ("three", [0, 2], ["three", ""]), ("one ", [2], ["one ", ""])]
+    for (text, places, left) in cases {
+        let all = [n.clone() for n in before]
+        all.push(.Rewritten { id: a.clone(), thinking: false, text: text.clone() })
+        let (touched, entries) = fold(all)
+        assert touched[3..].to_vec() == places && [t.clone() for e in entries if e is .Text { text: t }] == left
+    }
+}
+
+test "dropping a plan nobody knows says nothing" {
+    let (id, other) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
+    let step = acp.PlanStep { content: "x", status: .Pending }
+    let (touched, entries) = fold([.PlanRemoved(id.clone()), .Plan { id: id.clone(), steps: [step] }, .PlanRemoved(other), .PlanRemoved(id.clone())])
+    assert touched == [0, 0] && entries == [.Plan { id: .Some(id), steps: [] }]
 }

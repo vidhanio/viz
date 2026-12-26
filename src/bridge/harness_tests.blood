@@ -28,7 +28,7 @@ priv fn hears(order: str, version: acp.ProtocolVersion = .V2, cancel: bool = fal
     let (h, p, _) = opened(version)?
     let out = h.prompt(order, true)?
     out.append_move(settle(mut h, mut p)?)
-    if cancel { h.cancel()? }
+    if cancel { out.append_move(h.cancel()?) }
     else if !out.is_empty() {
         match out[out.len() - 1] {
             .News(.Permission { id, choices, .. }) => out.append_move(h.choose(id, .Some(choices[0].id.clone())))
@@ -39,6 +39,9 @@ priv fn hears(order: str, version: acp.ProtocolVersion = .V2, cancel: bool = fal
     out.append_move(settle(mut h, mut p)?)
     out
 }
+
+/// Only what it writes.
+priv fn written(all: [Said]) -> Vec<str> { [text.clone() for said in all if said is .News(.Text { text, .. })] }
 
 /// What the owner reads of it.
 priv fn reads(order: str) -> Vec<str> fails { acp.Error } {
@@ -69,7 +72,9 @@ test "a harness says the same whichever version of ACP it speaks" {
 test "a turn that is cancelled ends the same way in either version, also in the middle of a question" {
     for order in ["wait-cancel", "ask", "choose", "work jq"] {
         let (old, new) = (hears(order, .V1, true)?, hears(order, .V2, true)?)
-        assert old == new && new[new.len() - 1] == .State(.Idle { cancelled: true })
+        assert "$old" == "$new" && new[new.len() - 1] == .State(.Idle { cancelled: true })
+        // Nobody has to answer any more.
+        assert new.contains(.News(.Withdrawn(jsonrpc.Id.str("q")))) == (order == "ask" || order == "choose")
     }
 }
 
@@ -111,17 +116,17 @@ test "a harness only claims what its version has" {
     let (old, _, _) = opened(.V1)?
     let (new, _, _) = opened(.V2)?
     assert old.capabilities() == Capabilities { instructions: true, titles: true }
-    assert new.capabilities() == Capabilities { instructions: true, titles: true, states: true, stops_tools: true }
+    assert new.capabilities() == Capabilities { instructions: true, titles: true, states: true }
 }
 
 test "instructions go where the harness takes them, in either version" {
     for version in [acp.ProtocolVersion.V1, .V2] {
         let (h, p, _) = opened(version, .New, .Some("be kind"))?
         let _ = h.prompt("brief", true)?
-        assert settle(mut h, mut p)?.contains(.News(.Text("told: be kind")))
+        assert written(settle(mut h, mut p)?) == ["told: be kind"]
         let (h, p, _) = opened(version, .New, .Some("be kind"), false)?
         let _ = h.prompt("hi", true)?
-        assert settle(mut h, mut p)?.contains(.News(.Text("echo: ${with_brief("hi", .Some("be kind"))}")))
+        assert written(settle(mut h, mut p)?) == ["echo: ${with_brief("hi", .Some("be kind"))}"]
     }
 }
 
@@ -148,6 +153,43 @@ test "a v1 harness resumes, or else loads, or else starts anew" {
     assert h.receive(r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s2"}}"#)? == [.Opened(acp.SessionId.new("s2"))]
     let h = by_hand(.V1, old, r#"{"protocolVersion":1}"#)?
     assert method_of(mut h) == "session/new"
+}
+
+/// What a v1 harness is asked next, after it refused to `resume` or load an old session with `error`.
+priv fn after_refusal(able: str, error: str) -> str fails { acp.Error } {
+    let h = by_hand(.V1, .Resume(acp.SessionId.new("old")), "{\"protocolVersion\":1,\"agentCapabilities\":$able}")?
+    let _ = h.take_output()
+    try { let _ = h.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":$error}")?; method_of(mut h) } catch {
+        acp.Error.Refused { method, code, .. } => "$method $code"
+        acp.Error.AuthRequired { .. } => "log in"
+        _ => ?
+    }
+}
+
+test "a v1 session is only replaced once its harness says that it is gone" {
+    let loads = r#"{"loadSession":true}"#
+    let resumes = r#"{"sessionCapabilities":{"resume":{}}}"#
+    let both = r#"{"loadSession":true,"sessionCapabilities":{"resume":{}}}"#
+    // As pi, opencode, dsh, omp and agy said it on 2026-12-25.
+    for gone in [
+        r#"{"code":-32602,"message":"Invalid params","data":"Unknown sessionId: old"}"#,
+        r#"{"code":-32602,"message":"Invalid params: Invalid session ID","data":{"field":"sessionID"}}"#,
+        r#"{"code":-32602,"message":"Invalid params: session is not resumable: old"}"#,
+        r#"{"code":-32603,"message":"Internal error","data":{"details":"ACP session not found: old"}}"#,
+        r#"{"code":-32002,"message":"Session not found: old"}"#,
+        r#"{"code":-32601,"message":"Method not found"}"#,
+    ] {
+        assert after_refusal(loads, gone)? == "session/new" && after_refusal(resumes, gone)? == "session/new"
+        assert after_refusal(both, gone)? == "session/load"
+    }
+    let broken = r#"{"code":-32603,"message":"Failed to read session old; retry, or load it with session/load"}"#
+    assert after_refusal(loads, broken)? == "session/load -32603" && after_refusal(resumes, broken)? == "session/resume -32603"
+    // It is still the same session.
+    assert after_refusal(both, broken)? == "session/load"
+    for able in [loads, resumes, both] {
+        assert after_refusal(able, r#"{"code":-32000,"message":"Authentication required"}"#)? == "log in"
+        assert after_refusal(able, r#"{"code":-32800,"message":"Request cancelled"}"#)?.ends_with(" -32800")
+    }
 }
 
 test "a v1 harness that is loading tells its settings, and its history is dropped" {
@@ -206,40 +248,262 @@ priv const IDLE: str = r#"{"sessionUpdate":"state_update","state":"idle","stopRe
 priv const RECEIPT: str = r#"{"jsonrpc":"2.0","id":3,"result":{"messageId":"m"}}"#
 
 test "a v2 turn ends once its prompt was taken and the work on it is done, whichever is told first" {
-    let done: Vec<Said> = [.State(.Idle { cancelled: false })]
     let h = prompted()?
     // About something older.
     assert tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == []
     assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, RUNNING)? == [] && tells(mut h, RUNNING, "helper")? == []
-    assert tells(mut h, IDLE, "helper")? == [] && tells(mut h, IDLE)? == done && tells(mut h, IDLE)? == []
+    assert tells(mut h, IDLE, "helper")? == [] && tells(mut h, IDLE)? == DONE && tells(mut h, IDLE)? == []
 
     let h = prompted()?
-    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == done
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == DONE
 }
 
-test "a state viz doesn't know is no rest" {
+test "a state the harness can't tell is neither work nor rest" {
     let h = prompted()?
-    let _ = h.receive(RECEIPT)?
-    assert tells(mut h, r#"{"sessionUpdate":"state_update","state":"dreaming"}"#)? == [.State(.Running)]
-    assert tells(mut h, r#"{"sessionUpdate":"state_update","state":"unknown"}"#)? == []
+    for name in ["dreaming", "unknown"] {
+        let h = prompted()?
+        assert tells(mut h, "{\"sessionUpdate\":\"state_update\",\"state\":\"$name\"}")? == [.State(.Unknown)] && h.state() is .Unknown
+        // So what ended before the prompt was taken was not the work on it.
+        assert tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == []
+        assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    }
+    // Work that it loses sight of goes on.
+    assert h.receive(RECEIPT)? == [] && tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, UNKNOWN)? == [.State(.Unknown)]
+    assert tells(mut h, IDLE)? == DONE
 }
+
+priv const UNKNOWN: str = r#"{"sessionUpdate":"state_update","state":"unknown"}"#
+priv const STOPPED: str = r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}"#
+priv const REJECTED: str = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}"#
+priv const DONE: [Said; 1] = [.State(.Idle { cancelled: false })]
+priv const CANCELLED: [Said; 1] = [.State(.Idle { cancelled: true })]
+
+test "a v2 prompt that is never taken ends its turn, but not the work that goes on without it" {
+    // Said even though the harness was at rest all along, and each time.
+    let h = prompted()?
+    assert h.receive(REJECTED)? == CANCELLED && tells(mut h, IDLE)? == []
+    let _ = h.prompt("again", false)?
+    assert h.receive(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32800,"message":"no"}}"#)? == CANCELLED
+
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert h.receive(REJECTED)? == [] && h.state() is .Running
+    assert tells(mut h, IDLE)? == CANCELLED && tells(mut h, IDLE)? == []
+    // Losing sight of that work doesn't end it.
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert tells(mut h, UNKNOWN)? == [.State(.Unknown)] && h.receive(REJECTED)? == [] && tells(mut h, IDLE)? == CANCELLED
+    // Another refusal is a failure.
+    let h = prompted()?
+    let failed = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"full"}}"#)?; false } catch { acp.Error.Refused { .. } => true, _ => ? }
+    assert failed
+}
+
+test "a v2 prompt that is taken late ends with the work it is part of" {
+    // The harness went on before it said so.
+    let h = prompted()?
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && tells(mut h, RUNNING)? == []
+    assert h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    // The first reason counts, however often it says that it rests.
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert tells(mut h, STOPPED)? == [] && tells(mut h, IDLE)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, IDLE)? == []
+    assert h.receive(RECEIPT)? == CANCELLED
+}
+
+/// A v2 harness that was asked for its old session `s`, and is told `state` of it before the answer.
+priv fn resumed(state: str) -> (Harness, Vec<Said>) fails { acp.Error } {
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("s")), r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let said = tells(mut h, state)?
+    said.append_move(h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?)
+    (h, said)
+}
+
+test "an old v2 session may be at work already, which is not the work on a new prompt" {
+    let id = acp.SessionId.new("s")
+    let (h, said) = resumed(RUNNING)?
+    assert said == [.Opened(id.clone()), .State(.Running)] && h.state() is .Running
+    let _ = h.prompt("go", false)?
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == []
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == DONE
+
+    // Unless it was taken while that went on.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt("go", false)?
+    assert tells(mut h, r#"{"sessionUpdate":"user_message","messageId":"m","content":[]}"#)? == [] && tells(mut h, IDLE)? == []
+    assert h.receive(RECEIPT)? == DONE
+
+    let (h, said) = resumed(r#"{"sessionUpdate":"state_update","state":"requires_action"}"#)?
+    assert said == [.Opened(id.clone()), .State(.RequiresAction)] && h.state() is .RequiresAction
+    let (_, said) = resumed(IDLE)?
+    assert said == [.Opened(id)]
+
+    // A new session in its place is at rest.
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("s")), r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"running","background":[]}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"gone"}}"#)?
+    assert h.receive(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"t"}}"#)? == [.Opened(acp.SessionId.new("t"))]
+    assert h.state() is .Idle { .. } && h.background() is .None
+}
+
+test "what runs in the background is known, or known to be nothing, or not known" {
+    let h = prompted()?
+    assert h.background() is .None
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"running","background":[{"type":"terminal","terminalId":"x"}]}"#)?
+    assert h.background() == .Some([.Known(.Terminal { terminal_id: acp.TerminalId.new("x") })])
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"idle","background":[]}"#)?
+    assert h.background() == .Some([])
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"idle","background":null}"#)?
+    assert h.background() is .None
+    let (old, _, _) = opened(.V1)?
+    assert old.background() is .None
+}
+
+test "a v2 harness without sessions is of no use" {
+    for able in ["{}", r#"{"session":null}"#] {
+        for origin in [Origin.New, .Resume(acp.SessionId.new("s"))] {
+            let none = try { let _ = by_hand(.V2, origin, "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":$able}")?; false } catch { acp.Error.Unsupported(.Sessions) => true, _ => ? }
+            assert none
+        }
+    }
+}
+
+priv fn said_text(id: str, text: str) -> Said { .News(.Text { id: .Some(acp.MessageId.new(id)), text: text.clone() }) }
 
 test "a v2 message is read once, whether it comes in parts, whole or both" {
     let h = prompted()?
-    assert tells(mut h, r#"{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"Hel"}}"#)? == [.News(.Text("Hel"))]
-    assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#)? == [.News(.Text("lo"))]
-    assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#)? == []
-    assert tells(mut h, r#"{"sessionUpdate":"agent_thought","messageId":"b","content":[{"type":"text","text":"Hm"}]}"#)? == [.News(.Thought("Hm"))]
+    assert tells(mut h, r#"{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"Hel"}}"#)? == [said_text("a", "Hel")]
+    assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#)? == [said_text("a", "lo")]
+    for same in [r#""content":[{"type":"text","text":"Hello"}]"#, r#""_meta":{"a":1}"#] { assert tells(mut h, "{\"sessionUpdate\":\"agent_message\",\"messageId\":\"a\",$same}")? == [] }
+    // Thoughts have ids of their own.
+    assert tells(mut h, r#"{"sessionUpdate":"agent_thought","messageId":"a","content":[{"type":"text","text":"Hm"}]}"#)? == [.News(.Thought { id: .Some(acp.MessageId.new("a")), text: "Hm" })]
 }
 
-test "a v2 tool call is patched, and one whose terminal failed has failed" {
+test "a v2 message that says something else now replaces what was said" {
     let h = prompted()?
-    let id = acp.ToolCallId.new("t")
-    let run = viz.tool.Act.Run { command: "make" }
-    assert tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"content":[{"type":"terminal","terminalId":"x"}]}"#)?
-        == [.News(.Tool { id: id.clone(), act: run.clone(), status: .InProgress })]
-    assert tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","exitStatus":{"exitCode":2}}"#)? == []
-    assert tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#)? == [.News(.Tool { id: id.clone(), act: run, status: .Failed }), .Wrote(id)]
+    let id = acp.MessageId.new("a")
+    let t = viz.transcript.Transcript {}
+    let hear = [
+        r#"{"sessionUpdate":"agent_thought","messageId":"a","content":[{"type":"text","text":"Hm"}]}"#,
+        r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#,
+        r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Goodbye"}]}"#,
+        r#"{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"!"}}"#,
+    ]
+    for update in hear { for said in tells(mut h, update)? { if said is .News(news) { let _ = t.apply(news) } } }
+    assert t.entries() == [.Thought { text: "Hm" }, .Text { text: "Goodbye!" }]
+    for empty in ["null", "[]"] {
+        assert tells(mut h, "{\"sessionUpdate\":\"agent_message\",\"messageId\":\"a\",\"content\":$empty}")? == [.News(.Rewritten { id: id.clone(), thinking: false, text: "" })]
+        assert tells(mut h, "{\"sessionUpdate\":\"agent_message\",\"messageId\":\"a\",\"content\":$empty}")? == []
+        assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"So"}]}"#)? == [said_text("a", "So")]
+    }
+    assert tells(mut h, r#"{"sessionUpdate":"agent_thought","messageId":"a","content":null}"#)? == [.News(.Rewritten { id, thinking: true, text: "" })]
+}
+
+priv fn run_news(status: acp.ToolStatus) -> Said { .News(.Tool { id: acp.ToolCallId.new("t"), act: .Run { command: "make" }, status: status.clone() }) }
+
+priv const MAKES: str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"content":[{"type":"terminal","terminalId":"x"}]}"#
+priv const MADE: str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#
+
+priv fn exits(mut h: Harness, status: str) -> Vec<Said> fails { acp.Error } { tells(mut h, "{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"x\",\"exitStatus\":$status}")? }
+
+test "a v2 tool call is patched, and one whose terminal failed has failed" {
+    let wrote = Said.Wrote(acp.ToolCallId.new("t"))
+    for (status, how) in [
+        (r#"{"exitCode":2}"#, acp.ToolStatus.Failed), (r#"{"exitCode":0}"#, .Completed), (r#"{"signal":"SIGKILL"}"#, .Failed),
+        (r#"{"exitCode":0,"signal":"SIGTERM"}"#, .Failed), ("{}", .Completed), (r#"{"exitCode":null,"signal":null}"#, .Completed),
+    ] {
+        // Whichever is told first.
+        let h = prompted()?
+        assert tells(mut h, MAKES)? == [run_news(.InProgress)] && exits(mut h, status)? == []
+        assert tells(mut h, MADE)? == [run_news(how), wrote.clone()]
+        let h = prompted()?
+        let _ = tells(mut h, MAKES)?
+        assert tells(mut h, MADE)? == [run_news(.Completed), wrote.clone()]
+        assert exits(mut h, status)? == (if how is .Failed { [run_news(.Failed)] } else { [] })
+        // It turns out not to have ended like that.
+        assert exits(mut h, "null")? == (if how is .Failed { [run_news(.Completed)] } else { [] })
+    }
+}
+
+test "a tool says once that it wrote, however often it is told of after" {
+    let wrote = Said.Wrote(acp.ToolCallId.new("t"))
+    let h = prompted()?
+    let _ = tells(mut h, MAKES)?
+    assert tells(mut h, MADE)?.contains(wrote)
+    for more in [MADE, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"made"}"#, r#"{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t","content":{"type":"content","content":{"type":"text","text":"ok"}}}"#] {
+        let said = tells(mut h, more)?
+        assert said.len() == 1 && !said.contains(wrote)
+    }
+    // Unless it runs again.
+    let _ = tells(mut h, MAKES)?
+    assert tells(mut h, MADE)?.contains(wrote)
+
+    let (h, _, _) = opened(.V1)?
+    let done = r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","kind":"edit","status":"failed"}"#
+    assert tells(mut h, done, "scripted")?.contains(wrote) && !tells(mut h, done, "scripted")?.contains(wrote)
+}
+
+/// Opens session `s` in either version, with a prompt under way.
+priv fn at_work(version: acp.ProtocolVersion) -> Harness fails { acp.Error } {
+    if version is .V2 { return prompted()? }
+    let h = by_hand(.V1, .New, r#"{"protocolVersion":1}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+    let _ = h.prompt("go", true)?
+    let _ = h.take_output()
+    h
+}
+
+priv fn permission(session: str) -> str {
+    let tool = r#"{"toolCallId":"t","title":"rm","kind":"delete"}"#
+    "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$session\",\"title\":\"rm\",\"subject\":{\"type\":\"tool_call\",\"toolCall\":$tool},\"toolCall\":$tool,\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"}]}}"
+}
+
+priv fn question(about: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"elicitation/create\",\"params\":{$about,\"mode\":\"form\",\"message\":\"?\",\"requestedSchema\":{}}}" }
+
+priv fn sent(mut h: Harness) -> str { std.text.from_utf8_lossy(h.take_output().view_of()) }
+
+test "what another session or an old request asks never reaches the owner" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        assert h.receive(permission("other"))? == [] && sent(mut h).contains(r#""outcome":"cancelled""#)
+        assert h.receive(question(r#""sessionId":"other""#))? == [] && sent(mut h).contains(r#""action":"cancel""#)
+        assert h.receive(question(r#""requestId":2"#))? == [] && sent(mut h).contains(r#""action":"cancel""#)
+        assert h.receive(question(r#""requestId":"3""#))? == [] && sent(mut h).contains(r#""action":"cancel""#)
+        // Nothing of it is taken for a tool of this session: only the title given now is known.
+        let news = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"in_progress"}"#)?
+        assert news == [.News(.Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "A tool" }, status: .InProgress })]
+        assert sent(mut h) == ""
+        // The prompt is request 3.
+        for ours in [r#""sessionId":"s""#, r#""requestId":3"#] {
+            assert h.receive(question(ours))?.any({ said => said is .News(.Form { .. }) }) && sent(mut h) == ""
+        }
+    }
+}
+
+test "a permission shows its tool first, in either version" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let news = [said.clone() for said in h.receive(permission("s"))? if said is .News(_)]
+        assert news.len() == 2 && news[0] == .News(.Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "rm" }, status: .Pending })
+        assert news[1] is .News(.Permission { title, .. }) && title == "rm"
+    }
+}
+
+test "a question that is withdrawn is no longer asked, in either version" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let _ = h.receive(question(r#""sessionId":"s""#))?
+        let said = h.receive(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#)?
+        assert said[0] == .News(.Withdrawn(jsonrpc.Id.str("q")))
+        assert h.receive(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#)? == []
+    }
+}
+
+test "a plan that is dropped is told apart from one without steps" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        assert tells(mut h, r#"{"sessionUpdate":"plan_removed","planId":"p"}"#)? == [.News(.PlanRemoved(acp.PlanId.new("p")))]
+    }
 }
 
 test "a v2 usage is patched, and says nothing until it is whole" {

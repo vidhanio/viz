@@ -28,7 +28,7 @@ priv fn work(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, session:
     let start = starts.remove(0) ?? { fail std.NotFound {} }
     w.follow(start.turn, .Opened(acp.SessionId.new(session)), .None)?
     w.settled(start.turn, model("small"))?
-    w.heard(start.turn, .Text(answer.clone()))?
+    w.heard(start.turn, .Text { text: answer.clone() })?
     w.ended(start.turn, .Completed, at(3))?
     start.spec.clone()
 }

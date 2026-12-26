@@ -81,14 +81,14 @@ pub fn Client.take_output(mut c: Client) -> std.bytes.Bytes { c.rpc.take_output(
 /// The first request. The others wait until it is answered.
 pub fn Client.initialize(mut c: Client, params: Initialize) -> jsonrpc.Id fails { acp.Error } {
     if c.agent is .Some(_) || c.rpc.awaits({ sent => sent is .Initialize }) { fail .Busy }
-    c.rpc.send("initialize", params, .Initialize)?
+    c.rpc.send("initialize", Greeting.of(params), .Initialize)?
 }
 
-pub fn Client.new_session(mut c: Client, params: NewSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .New)? }
+pub fn Client.new_session(mut c: Client, params: NewSession) -> jsonrpc.Id fails { acp.Error } { c.instruct(params.system_prompt)?; c.ask(params, .New)? }
 
-pub fn Client.load_session(mut c: Client, params: LoadSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .Load)? }
+pub fn Client.load_session(mut c: Client, params: LoadSession) -> jsonrpc.Id fails { acp.Error } { c.instruct(params.system_prompt)?; c.ask(params, .Load)? }
 
-pub fn Client.resume_session(mut c: Client, params: ResumeSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .Resume)? }
+pub fn Client.resume_session(mut c: Client, params: ResumeSession) -> jsonrpc.Id fails { acp.Error } { c.instruct(params.system_prompt)?; c.ask(params, .Resume)? }
 
 pub fn Client.list_sessions(mut c: Client, params: acp.ListSessions) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .List)? }
 
@@ -114,13 +114,14 @@ pub fn Client.delete_session(mut c: Client, session: acp.SessionId) -> jsonrpc.I
 pub fn Client.prompt(mut c: Client, session: acp.SessionId, blocks: Vec<acp.ContentBlock>) -> jsonrpc.Id fails { acp.Error } {
     let .Some(agent) = c.agent else { fail .Busy }
     if c.rpc.awaits({ sent => sent == .Prompt(session.clone()) }) { fail .Busy }
-    if !agent.capabilities.prompt_capabilities.image && blocks.any({ b => b is .Image { .. } }) { fail .ImageUnsupported }
+    let takes = agent.capabilities.prompt_capabilities
+    acp.Takes { images: takes.image, audio: takes.audio, context: takes.embedded_context }.check(blocks)?
     c.ask(acp.Prompt { session_id: session.clone(), prompt: blocks.clone() }, .Prompt(session.clone()))?
 }
 
 /// Asks the agent to stop the session's turn, which still ends with an answer. The protocol wants every open question of the
-/// session answered as cancelled along with it.
-pub fn Client.cancel(mut c: Client, session: acp.SessionId) fails { acp.Error } {
+/// session answered as cancelled along with it. Returns which those were.
+pub fn Client.cancel(mut c: Client, session: acp.SessionId) -> Vec<jsonrpc.Id> fails { acp.Error } {
     if c.agent is .None { fail .Busy }
     c.rpc.notify("session/cancel", acp.OfSession { session_id: session.clone() })?
     c.rpc.drop_questions(session)
@@ -141,6 +142,9 @@ pub fn Client.choose(mut c: Client, id: jsonrpc.Id, choice: Option<acp.ChoiceId>
 /// Answers a question. It is answered at most once.
 pub fn Client.submit(mut c: Client, id: jsonrpc.Id, answer: acp.ElicitationAnswer) { c.rpc.submit(id, answer) }
 
+/// Whether the agent has yet to answer `request`, which is what a question may be about.
+pub fn Client.is_waiting(c: Client, request: jsonrpc.Id) -> bool { c.rpc.is_waiting(request) }
+
 /// Who the agent is and what it can do, once it was asked.
 pub fn Client.agent(c: Client) -> Option<Initialized> { c.agent.clone() }
 
@@ -149,7 +153,7 @@ pub fn Client.receive(mut c: Client, line: [u8]) -> Option<Event> fails { acp.Er
     match c.rpc.hear(line)? {
         .Answer { request, sent, result } => .Some(.Answered { request: request.clone(), answer: c.settle(sent, result)? })
         .Refusal { request, sent, error } => fail acp.refusal(request, sent.method(), error, if c.agent is .Some(agent) { agent.auth_methods.clone() } else { [] })
-        .Request(request) => c.asked(request)?
+        .Request(request) => c.asked(request)
         .Notification { method, params } => match method {
             "session/update" => {
                 let acp.UpdateParams { session_id, update } = acp.read<acp.UpdateParams>(params)?
@@ -162,6 +166,11 @@ pub fn Client.receive(mut c: Client, line: [u8]) -> Option<Event> fails { acp.Er
         }
         .Stray => .None
     }
+}
+
+/// Whether the agent takes these instructions.
+priv fn Client.instruct(c: Client, prompt: Option<acp.SystemPrompt>) fails { acp.Error } {
+    if c.agent is .Some(agent) { acp.SystemPrompt.check(prompt, agent.capabilities.session_capabilities.system_prompt)? }
 }
 
 priv fn Client.ask<P: std.Json>(mut c: Client, params: P, move sent: Sent) -> jsonrpc.Id fails { acp.Error } {
@@ -194,20 +203,10 @@ priv fn Client.settle(mut c: Client, sent: Sent, result: str) -> Answer fails { 
 }
 
 /// A request from the agent: a question for the owner, or something this client never said it can do.
-priv fn Client.asked(mut c: Client, request: jsonrpc.Request) -> Option<Event> fails { acp.Error } {
-    let params = request.params ?? "{}"
+priv fn Client.asked(mut c: Client, request: jsonrpc.Request) -> Option<Event> {
     match request.method {
-        "session/request_permission" => {
-            let permission = acp.read<Permission>(params)?
-            c.rpc.questions.push(acp.Question { id: request.id.clone(), kind: .Permission, session: .Some(permission.session_id.clone()) })
-            .Some(.Permission { id: request.id.clone(), permission })
-        }
-        "elicitation/create" => {
-            let elicitation = acp.Elicitation.read(params)?
-            let session: Option<acp.SessionId> = if elicitation.scope is .Session { session, .. } { .Some(session.clone()) } else { .None }
-            c.rpc.questions.push(acp.Question { id: request.id.clone(), kind: .Form, session })
-            .Some(.Elicitation { id: request.id.clone(), elicitation })
-        }
+        "session/request_permission" => .Some(.Permission { id: request.id.clone(), permission: c.rpc.asked_to_choose<Sent, Permission>(request, { p => p.session_id.clone() })? })
+        "elicitation/create" => .Some(.Elicitation { id: request.id.clone(), elicitation: c.rpc.asked_to_submit(request, .V1)? })
         method => {
             c.rpc.refuse(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "the client does not offer $method")
             .None

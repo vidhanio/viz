@@ -36,7 +36,7 @@ priv fn play(script: str, cancel_on: str, pace: u64 = 1) -> (viz.store.End, Vec<
         if session.take_end(now) is .Some(end) { return (end, said) }
         process.exchange(mut session)
         for step in session.take_steps() {
-            if step is .Heard(.Text(text)) {
+            if step is .Heard(.Text { text, .. }) {
                 if text == cancel_on { session.order(.Cancel, now) }
                 said.push(text.clone())
             }
@@ -114,7 +114,7 @@ test "an agent that only speaks v1 is started again in place of the one that sai
         while session.take_end(0) is .None { process.exchange(mut session) }
         let pids = std.text.lines(std.text.trim(std.sys.Fs.read_text(file)?))
         assert pids.len() == 2 && is_gone_within(std.num.parse_u64(pids[0])?, 100)
-        assert session.take_steps().any({ step => step is .Heard(.Text(pid)) && pid == pids[1] })
+        assert session.take_steps().any({ step => step is .Heard(.Text { text: pid, .. }) && pid == pids[1] })
     }
 }
 
@@ -140,7 +140,7 @@ priv fn ask(mut agent: Scripted, mut session: Session, prompt: str, picks: Vec<v
     let said: Vec<str> = []
     for _ in 0..10_000 {
         agent.exchange(mut session)
-        for step in session.take_steps() { if step is .Heard(.Text(t)) { said.push(t.clone()) } }
+        for step in session.take_steps() { if step is .Heard(.Text { text: t, .. }) { said.push(t.clone()) } }
         if session.take_end(0) is .Some(_) { break }
     }
     std.text.join(said, "")
@@ -184,7 +184,7 @@ priv fn heard(seed: u64, takes: bool, prompt: str, first: bool, origin: viz.brid
     let said = ""
     loop {
         agent.exchange(mut session)
-        for step in session.take_steps() { if step is .Heard(.Text(t)) { said.push(t) } }
+        for step in session.take_steps() { if step is .Heard(.Text { text: t, .. }) { said.push(t) } }
         if session.take_end(0) is .Some(_) { return said }
     }
 }

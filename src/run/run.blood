@@ -55,10 +55,17 @@ pub fn why(e: acp.Error) -> str {
         .Refused { method, message, .. } => "the harness refused $method: $message"
         .Protocol { message } => "the harness broke the protocol: $message"
         .Busy => "the harness was still busy"
-        .ImageUnsupported => "the harness doesn't accept images"
+        .Unsupported(feature) => "the harness doesn't support ${match feature {
+            .Sessions => "sessions"
+            .Images => "images"
+            .Audio => "audio"
+            .EmbeddedContext => "files inside a prompt"
+            .Instructions => "instructions"
+            .OverridingInstructions => "instructions in place of its own"
+        }}"
         .AuthRequired { methods, .. } => "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}"
         .DowngradeToV1 => "the harness only speaks ACP v1"
-        .UnsupportedVersion { offered } => "the harness speaks no version of ACP that viz does, only ${std.text.join(["v$v" for v in offered], ", ")}"
+        .UnsupportedVersion { offered, .. } => "the harness speaks no version of ACP that viz does, only ${std.text.join(["v$v" for v in offered], ", ")}"
     }
 }
 

@@ -11,8 +11,8 @@ pub struct Raw { @std.Json(raw) pub text: str }
 pub struct Marker {}
 
 /// A field of an update. Left out it changes nothing, `null` clears it, and a value takes the place of the old one.
-/// One that can't be read changes nothing either. Such fields only ever come from agents: a derived writer can't leave
-/// one out, so `Keep` would be written as `null`.
+/// One that can't be read changes nothing either. A struct with such fields derives `acp.Patched`, which leaves out those that are
+/// `Keep`: that has no JSON of its own, and is written as nothing at all.
 @derive(Copy, Eq, Show)
 pub enum Patch<T> { Keep, Clear, Set(T) }
 
@@ -28,7 +28,7 @@ pub fn Patch.over<T>(move p: Patch<T>, mut place: T, move reset: T) {
 
 impl<T: std.Json> std.Json for Patch<T> {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        match x { .Set(value) => T.to_json(value, mut out, mut at), .Keep | .Clear => std.json.put(mut out, mut at, "null") }
+        match x { .Set(value) => T.to_json(value, mut out, mut at), .Clear => std.json.put(mut out, mut at, "null"), .Keep => {} }
     }
     fn from_json(bytes: [u8], mut at: u64) -> Patch<T> fails { std.json.Bad } { std.Json.from_json_at<Patch<T>>(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Patch<T> fails { std.json.Bad } {
@@ -37,6 +37,24 @@ impl<T: std.Json> std.Json for Patch<T> {
         try { .Set(std.json.decode<T>(raw)?) } catch { std.json.Bad { .. } => .Keep }
     }
     fn absent() -> Patch<T> fails { std.json.Bad } { .Keep }
+}
+
+/// What an entity's `_meta` holds, by its keys. Nothing in it means anything to ACP.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Meta { pub keys: Map<str, Raw> }
+
+/// Brings what is known up to date. Unlike any other field, an object changes only the keys it has, and removes those that are `null`.
+pub fn Meta.patch(mut known: Option<Meta>, change: Patch<Meta>) {
+    match change {
+        .Keep => {}
+        .Clear => known = .None
+        .Set(more) => {
+            let all = known.take() ?? Meta { keys: Map.new() }
+            for (key, value) in more.keys.entries() { if value.text == "null" { let _ = all.keys.remove(key) } else { all.keys.insert(key.clone(), value.clone()) } }
+            known = .Some(all)
+        }
+    }
 }
 
 /// Something newer agents may send in a shape this client doesn't know. That is kept as it was written, and never refused.
@@ -66,7 +84,7 @@ fn missing(what: str) -> std.json.Bad { std.json.Bad { at: 0, field: .None, expe
 
 /// Reads what an agent sent.
 fn read<T: std.Json>(json: str) -> T fails { Error } {
-    std.json.decode<T>(json) catch {
-        std.json.Bad { field, expected, .. } => fail .Protocol { message: "expected $expected in ${field ?? "message"}" }
-    }
+    std.json.decode<T>(json) catch { e => fail .Protocol { message: what_is_wrong(e) } }
 }
+
+fn what_is_wrong(e: std.json.Bad) -> str { "expected ${e.expected} in ${e.field ?? "message"}" }

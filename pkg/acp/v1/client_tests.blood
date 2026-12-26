@@ -1,6 +1,6 @@
 namespace acp.v1
 
-priv const SHAKEN: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"list":null}},"authMethods":[{"id":"key","name":"API key","description":"Paste a key"},{"type":"terminal","id":"tui","name":"Terminal login","args":["auth"],"env":{"TERM":"xterm"}}]}}"#
+priv const SHAKEN: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"list":null,"systemPrompt":{}}},"authMethods":[{"id":"key","name":"API key","description":"Paste a key"},{"type":"terminal","id":"tui","name":"Terminal login","args":["auth"],"env":{"TERM":"xterm"}}]}}"#
 
 priv fn feed(mut c: Client, line: str) -> Option<Event> fails { acp.Error } { c.receive(std.bytes.of_str(line))? }
 
@@ -47,7 +47,7 @@ test "the handshake says what the client can do, and what the agent can" {
 
     let .Some(.Answered { request, answer: .Initialized(agent) }) = feed(mut c, SHAKEN)? else { assert false; return }
     assert request == id && c.agent() == .Some(agent.clone())
-    assert agent.capabilities.load_session && agent.capabilities.prompt_capabilities.image && !agent.capabilities.prompt_capabilities.audio
+    assert agent.capabilities.load_session && agent.capabilities.prompt_capabilities.image && agent.capabilities.prompt_capabilities.audio
     assert agent.capabilities.session_capabilities.resume is .Some(_) && agent.capabilities.session_capabilities.list is .None
     assert agent.auth_methods == [
         acp.AuthMethod { id: acp.AuthMethodId.new("key"), name: "API key", description: .Some("Paste a key") },
@@ -107,7 +107,7 @@ test "answers find their requests, in whatever order they come" {
     let set = c.set_mode(here(), acp.ModeId.new("plan"))?
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)? == .Some(.Answered { request: set, answer: .ModeSet })
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"title":"New"}}"#)? == .Some(.Answered { request: titled, answer: .TitleSet("New") })
-    let modes = Modes { current: acp.ModeId.new("a"), available: [Mode { id: acp.ModeId.new("a"), name: "A", description: .None }] }
+    let modes = Modes { current: acp.ModeId.new("a"), available: [.Known(Mode { id: acp.ModeId.new("a"), name: "A", description: .None })] }
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"}]}}}"#)?
         == .Some(.Answered { request: made, answer: .Created(SessionCreated { session_id: here(), offers: Offers { modes: .Some(modes), config_options: .None } }) })
     assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)? == .None
@@ -123,7 +123,7 @@ test "options come flat, grouped or as a switch, and those of a newer agent are 
         }),
         .Known(ConfigOption {
             id: acp.ConfigId.new("model"), name: "Model", category: .Some(.Other("_mine"))
-            kind: .Select { current: "echo", options: .Grouped([ConfigGroup { id: "fast", name: "Fast", options: [ConfigChoice { value: "echo", name: "Echo", description: .None }] }]) }
+            kind: .Select { current: "echo", options: .Grouped([ConfigGroup { id: "fast", name: "Fast", options: [.Known(ConfigChoice { value: "echo", name: "Echo", description: .None })] }]) }
         }),
         .Known(ConfigOption { id: acp.ConfigId.new("loud"), name: "Loud", kind: .Boolean { current: true } }),
         .Other(r#"{"type":"radio","id":"future"}"#),
@@ -144,13 +144,88 @@ test "a turn lasts until its answer, and a session has one at a time" {
     assert sent(mut c).contains(r#""prompt":[{"type":"image","data":"aGk=","mimeType":"image/png"},{"type":"resource_link","name":"x","uri":"file:///x","size":3}]"#)
 }
 
-test "an agent that sees no images gets none" {
+test "an agent gets only what it said it takes" {
     let c = Client.new()
     let _ = c.initialize(Initialize {})?
     let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)?
     let _ = sent(mut c)
-    let refused = try { c.prompt(here(), [.Image { data: "", mime_type: "image/png" }])?; false } catch { acp.Error.ImageUnsupported => true, _ => ? }
-    assert refused && sent(mut c) == ""
+    let blocks: Vec<acp.ContentBlock> = [.Image { data: "", mime_type: "image/png" }, .Audio { data: "", mime_type: "audio/wav" }, .Resource { resource: .Text { uri: "file:///x", mime_type: .None, text: "x" } }]
+    let missing = [missed(try c.prompt(here(), [b.clone()]))? for b in blocks]
+    assert missing == [acp.Feature.Images, .Audio, .EmbeddedContext]
+    let told = acp.SystemPrompt { mode: .Append, content: [.Text { text: "be kind" }] }
+    assert missed(try c.new_session(NewSession { cwd: "/", system_prompt: .Some(told.clone()) }))? == .Instructions
+    assert sent(mut c) == ""
+
+    let c = shaken()?
+    let _ = c.prompt(here(), blocks)?
+    let _ = c.new_session(NewSession { cwd: "/", system_prompt: .Some(told.clone()) })?
+    let _ = sent(mut c)
+    let over = NewSession { cwd: "/", system_prompt: .Some(acp.SystemPrompt { mode: .Override, content: told.content.clone() }) }
+    assert missed(try c.new_session(over))? == .OverridingInstructions
+    let c = Client.new()
+    let _ = c.initialize(Initialize {})?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}}}}"#)?
+    let _ = c.new_session(over)?
+    assert sent(mut c).contains(r#""systemPrompt":{"mode":"override""#)
+}
+
+priv fn missed(result: Result<jsonrpc.Id, acp.Error>) -> acp.Feature fails { acp.Error } {
+    match result { .Err(acp.Error.Unsupported(feature)) => feature, .Err(e) => fail e.clone(), .Ok(_) => fail .Protocol { message: "it was sent" } }
+}
+
+priv fn asked(params: str) -> str fails { acp.Error } {
+    let c = shaken()?
+    let event = feed(mut c, "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"elicitation/create\",\"params\":$params}")?
+    let answer = sent(mut c)
+    if event is .Some(.Elicitation { .. }) { assert answer == ""; return "fine" }
+    assert answer.contains("-32602") && answer.contains(r#""id":"q""#)
+    // It goes on.
+    let _ = c.prompt(here(), [])?
+    let message = std.text.split_once(answer, r#""message":""#) ?? return answer
+    message.after[..std.text.find(message.after, "\"") ?? 0].clone()
+}
+
+test "a question that makes no sense is refused, and the client goes on" {
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form","requestedSchema":{}}"#)? == "fine"
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"dance"}"#)? == "fine"
+    assert asked(r#"{"sessionId":"s1","message":"?","requestedSchema":{}}"#)?.contains("mode")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form"}"#)?.contains("requestedSchema")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"form","requestedSchema":"x"}"#)?.contains("requestedSchema")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"url","url":"https://x"}"#)?.contains("elicitationId")
+    assert asked(r#"{"sessionId":"s1","message":"?","mode":"url","elicitationId":"e"}"#)?.contains("url")
+    assert asked(r#"{"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("sessionId")
+    assert asked(r#"{"requestId":{},"message":"?","mode":"form","requestedSchema":{}}"#)?.contains("requestId")
+    // Only v2 forbids both.
+    assert asked(r#"{"sessionId":"s1","requestId":2,"message":"?","mode":"form","requestedSchema":{}}"#)? == "fine"
+    let c = shaken()?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s1"}}"#)? is .None && sent(mut c).contains("-32602")
+}
+
+test "a request id used again is about the newer question" {
+    let c = shaken()?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"sessionId":"s1","message":"?","mode":"form","requestedSchema":{}}}"#)?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[]}}"#)?
+    c.submit(jsonrpc.Id.str("q"), .Decline)
+    assert sent(mut c) == ""
+    c.choose(jsonrpc.Id.str("q"), .None)
+    assert sent(mut c).contains("cancelled")
+}
+
+test "one bad item of a list doesn't take the others with it" {
+    assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"a","status":"pending"},{"status":"pending"}]}"#)? == .Plan([.Known(acp.PlanStep { content: "a", status: .Pending }), .Other(r#"{"status":"pending"}"#)])
+    let .ConfigOptionUpdate(options) = updated(r#"{"sessionUpdate":"config_option_update","configOptions":[{"type":"select","id":"m","name":"M","currentValue":"a","options":[{"group":"g","name":"G","options":[{"value":"a","name":"A"},{"value":"b"}]}]}]}"#)? else { assert false; return }
+    assert options[0] is .Known(ConfigOption { kind: .Select { options: .Grouped(groups), .. }, .. }) && acp.Open.known(groups[0].options.clone()) == [ConfigChoice { value: "a", name: "A", description: .None }]
+    let offers = std.json.decode<Offers>(r#"{"modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"},{"id":"b"}]}}"#)?
+    assert offers.modes is .Some(modes) && acp.Open.known(modes.available).len() == 1
+    let accounts = std.json.decode<acp.AuthStatus>(r#"{"state":"authenticated","accounts":[{"label":"me"},{"active":true}]}"#)?.accounts
+    assert accounts.len() == 2 && acp.Open.known(accounts).len() == 1
+}
+
+test "a refusal keeps what it added" {
+    let c = shaken()?
+    let _ = c.new_session(NewSession { cwd: "/" })?
+    let data = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"no","data":{"why": 1}}}"#)?; Option<str>.None } catch { acp.Error.Refused { data, .. } => data, _ => ? }
+    assert data == .Some(r#"{"why": 1}"#)
 }
 
 test "cancelling a turn answers what the session still asks, once" {
@@ -184,7 +259,7 @@ test "a choice and a form are answered once, each as what it is" {
 test "a page to go to is a question too, and the agent says when it is done" {
     let c = shaken()?
     let .Some(.Elicitation { id, elicitation }) = feed(mut c, r#"{"jsonrpc":"2.0","id":4,"method":"elicitation/create","params":{"requestId":7,"mode":"url","message":"Sign in","elicitationId":"e","url":"https://x"}}"#)? else { assert false; return }
-    assert elicitation.scope == .Request("7") && elicitation.mode == .Url { id: acp.ElicitationId.new("e"), url: "https://x" }
+    assert elicitation.scope == .Request(jsonrpc.Id.int(7)) && elicitation.mode == .Url { id: acp.ElicitationId.new("e"), url: "https://x" }
     c.submit(id, .Accept(.None))
     assert sent(mut c).contains(r#""result":{"action":"accept"}"#)
     assert feed(mut c, r#"{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}}"#)? == .Some(.ElicitationComplete(acp.ElicitationId.new("e")))
@@ -228,8 +303,8 @@ test "messages, plans and commands are told as they came" {
     assert updated(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#)? == .AgentMessageChunk(ContentChunk { content: block("yo"), message_id: .None })
     assert updated(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"smell","of":1}}"#)? == .AgentThoughtChunk(ContentChunk { content: .Other(r#"{"type":"smell","of":1}"#), message_id: .None })
     assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"a","priority":"high","status":"in_progress"},{"content":"b","status":"stuck"}]}"#)? == .Plan([
-        acp.PlanStep { content: "a", priority: .Some(.High), status: .InProgress },
-        acp.PlanStep { content: "b", status: .Other("stuck") },
+        .Known(acp.PlanStep { content: "a", priority: .Some(.High), status: .InProgress }),
+        .Known(acp.PlanStep { content: "b", status: .Other("stuck") }),
     ])
     assert updated(r##"{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p","content":"# Do"}}"##)? == .PlanUpdate(.Known(.Markdown { plan_id: acp.PlanId.new("p"), content: "# Do" }))
     assert updated(r#"{"sessionUpdate":"plan_removed","planId":"p"}"#)? == .PlanRemoved(acp.PlanId.new("p"))
