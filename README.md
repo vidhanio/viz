@@ -271,6 +271,26 @@ idle_timeout = "1h"
 
 At most eight wait like that. When there are more, the one unused for longest goes first.
 
+## Usage limits
+
+If you use a harness with a subscription, viz shows how much of its 5-hour and weekly limits is used, at the foot of the agents and with
+`viz limits`:
+
+```console
+$ viz limits
+claude	5h 42%, resets 2027-01-15 09:00:00	7d 18%, resets 2027-01-19 12:00:00	as of 2027-01-15 06:58:12
+codex	5h 88%	7d -	as of 2027-01-15 06:58:13
+```
+
+The daemon asks the providers when it starts and every five minutes after that, so nothing ever waits for them. These are their own
+numbers; a `-` means that the provider said nothing of that window. One that can't be reached keeps the numbers it gave last, and `viz logs`
+says why. viz knows Claude, Codex and OpenCode Go. It only asks about those that you have a harness for, called or running `claude`,
+`codex` or `opencode`, and with the login which that program keeps on this machine. To have it ask nobody:
+
+```toml
+usage_limits = false
+```
+
 ## Other machines
 
 A thread can work on another computer that runs viz. Name it in the config, as `ssh` knows it:

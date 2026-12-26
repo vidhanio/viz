@@ -17,6 +17,8 @@ pub enum Request {
     BranchesHere { site: viz.away.Site }
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
+    /// How much of the owner's subscriptions is used, as this machine's daemon last heard.
+    Limits
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
     Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
     /// What is planned, on every machine.
@@ -191,6 +193,8 @@ pub enum Reply {
     Found { hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread> }
     /// The call was passed on.
     Calling { call: viz.types.CallId }
+    /// Empty until a provider has answered.
+    Limits { quotas: Vec<viz.limits.Quota> }
     Refused { why: str }
 }
 
@@ -232,6 +236,8 @@ pub enum Update {
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
     /// Another machine fell silent, or can be heard again. What its threads did meanwhile wasn't told, so look again.
     Machine { machine: viz.types.MachineName, silent: bool }
+    /// Providers said how much of the owner's subscriptions is used now. This is all that is known.
+    Limits { quotas: Vec<viz.limits.Quota> }
 }
 
 /// What happened in a thread.

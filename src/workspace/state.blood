@@ -31,6 +31,8 @@ pub struct Workspace {
     forgetful: Vec<viz.types.ThreadId>
     /// Where to have a session that is about no directory.
     home: str
+    /// How much of the owner's subscriptions is used, as last heard.
+    quotas: Vec<viz.limits.Quota> = []
 }
 
 /// Something for a bot's connector to deliver.
@@ -52,6 +54,13 @@ pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut 
 pub fn Workspace.take_forgetful(mut w: Workspace) -> Vec<viz.types.ThreadId> { std.mem.take(mut w.forgetful) }
 
 pub fn Workspace.take_posts(mut w: Workspace) -> Vec<Post> { std.mem.take(mut w.posts) }
+
+/// The providers were asked again, and this is all that is known now.
+pub fn Workspace.saw_limits(mut w: Workspace, quotas: Vec<viz.limits.Quota>) {
+    if quotas == w.quotas { return }
+    w.quotas = quotas.clone()
+    w.updates.push(.Limits { quotas: quotas.clone() })
+}
 
 /// What the harness running `turn` should be told, oldest first.
 pub fn Workspace.take_commands(mut w: Workspace, turn: viz.types.TurnId, now: viz.types.Moment = viz.types.Moment { ms: 0 }) -> Vec<viz.run.Command> {

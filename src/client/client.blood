@@ -118,7 +118,7 @@ priv fn pace(request: viz.protocol.Request) -> Pace {
         .Create { .. } | .Host { .. } | .ReceiveMove { .. } => .Slow
         .Branches { .. } | .BranchesHere { .. } | .Files { .. } | .FilesHere { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } | .Repos { .. } | .Timers => .Moving
         .Forget { on, .. } => if on is .Some { .Moving } else { .Default }
-        .Threads | .TimersHere | .SearchHere { .. } => .Default
+        .Threads | .TimersHere | .SearchHere { .. } | .Limits => .Default
     }
 }
 

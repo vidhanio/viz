@@ -83,6 +83,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .ReceiveMove { parcel } => return w.take_in(parcel, now)?
         .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
         .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
+        .Limits => .Limits { quotas: w.quotas.clone() }
         .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
         .Settings { on: .None, harness } => return w.offers(harness)
         .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })

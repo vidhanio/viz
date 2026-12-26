@@ -65,6 +65,7 @@ and `terminal_tests` for real OS/process boundaries.
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines |
 | `viz.blobs.Blobs.Memory` | The files of what is attached. Each machine needs its own |
 | `viz.screen.Tty.Memory(pen, picture)` | The clipboard, with `picture` on it until something is copied, and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
+| `viz.limits.Limits.Memory(quotas)` | Providers of subscriptions that always say this. An `InMemory` asks them once time passes, about harnesses in its config only. `Limits.None` is nobody logged in |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `viz.git.MemRepo.around(dir)` commits, switches, pushes and sets a base; a scripted agent does so with `run git commit SUMMARY`, `run git switch BRANCH` and `run git push`. `push_elsewhere` is someone else's push, a repository has somewhere to push once `.git/origin` exists, and a file `.git/hooks/pre-commit` is what that hook refuses with |
 | `tools/fake-agent` | The same ACP script as a real process (v1 with `--v1`, no images with `--blind`), for `tools/tui`, `ssh_tests.blood` and `terminal_tests.blood` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots |

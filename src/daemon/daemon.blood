@@ -14,6 +14,7 @@ priv const LONGEST_WAIT_MS: u64 = 600_000
 enum Duty {
     RunTurns
     CheckPr
+    WatchLimits
     Tend
     /// Take requests from clients, for a clerk to answer.
     TakeRequests
@@ -25,7 +26,7 @@ enum Duty {
 }
 
 priv fn duties(config: viz.config.Config) -> Vec<Duty> {
-    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines, .CheckPr]
+    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchLimits]
     for _ in 0..RUNNERS { all.push(.RunTurns) }
     for _ in 0..CLERKS { all.push(.AnswerClients) }
     for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
@@ -59,8 +60,8 @@ pub fn claim(socket: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails 
     if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
 }
 
-/// Serves clients until a signal stops it. `claim` its socket first.
-pub fn serve(places: Places, config: viz.config.Config)
+/// Serves clients until a signal stops it. `claim` its socket first. `source` is where providers say how much is used.
+pub fn serve(places: Places, config: viz.config.Config, source: viz.limits.Source = viz.limits.Source {})
     needs {
         http.Tls, viz.client.Ssh, sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -94,7 +95,7 @@ pub fn serve(places: Places, config: viz.config.Config)
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.Live(source) } {
         viz.workspace.settle_threads(config.machines)?
         let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS } })?
         defer handle.release()
@@ -120,6 +121,7 @@ pub fn serve(places: Places, config: viz.config.Config)
                                 let answer = try viz.forge.Forge.current(check.dir, check.branch)
                                 Desk.saw_pr(check, answer) catch { e => viz.journal.write(.Warn, .Git, "couldn't save the pull request", [log.OwnedField.str("why", "$e")]) }
                             }
+                            .Ok(.WatchLimits) => watch_limits(viz.limits.Poller.new(config), source.every_ns, closing)
                             .Ok(.Tend) => tend()
                             .Ok(.TakeRequests) => workers.run()
                             .Ok(.AnswerClients) => answer_clients(jobs, owing)
@@ -159,6 +161,22 @@ priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         // The routes never change, so a conflict is a mistake in `Api`.
         _ => assert false
+    }
+}
+
+/// Keeps the desk informed of how much of the owner's subscriptions is used, until the daemon closes. Nobody ever waits for a provider
+/// but this task.
+priv fn watch_limits(move poller: viz.limits.Poller, every_ns: u64, closing: std.sync.WaitFlag) needs { Desk, viz.limits.Limits, std.Log } {
+    let providers = poller.providers()
+    if providers.is_empty() { return }
+    loop {
+        for provider in providers {
+            poller.ask(provider)
+            if closing.is_set() { return }
+            Desk.saw_limits(poller.quotas())
+        }
+        // Cancelling a task doesn't wake it from `Clock.sleep`.
+        if closing.wait_timeout(every_ns) { return }
     }
 }
 

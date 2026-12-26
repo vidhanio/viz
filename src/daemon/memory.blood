@@ -38,6 +38,9 @@ priv struct World {
     members: Vec<Member>
     crew: viz.connector.discord.Crew = viz.connector.discord.Crew {}
     rng: std.rand.Rng
+    limits: viz.limits.Poller
+    /// When to ask the providers again.
+    limits_due: u64 = 0
 }
 
 /// A whole daemon in memory, for tests: the real workspace, with a script behind every harness, of ACP v1 if its command says `--v1`, that takes no
@@ -47,7 +50,7 @@ priv struct World {
 /// `git commit SUMMARY`, `git push` and use viz.
 /// Bots are on `discord.Town`, by the token in their config. Other machines are `Links.InMemory`, or there are none.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.limits.Limits }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -110,7 +113,10 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
     }
     fn listen(asked: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
         if asked != machine { fail unknown(asked) }
-        let heard = try { world.with_mutex { mut w => w.step(now())? } } catch { e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost } }
+        // Whoever is subscribed to something over there is asked about over there.
+        let heard = provide { viz.limits.Limits.None } {
+            try { world.with_mutex { mut w => w.step(now())? } } catch { e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost } }
+        }
         if !on(.Behind) { return }
         let .Some(updates) = heard else { fail viz.away.Silence.Unheard { why: "nothing is left to happen on $machine" } }
         for update in updates { if !on(.Changed(update.clone())) { return } }
@@ -224,6 +230,7 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
     let workspace = viz.workspace.Workspace.new(config, zone, connected(config))
     std.sync.Shared.new_mutex(World {
         workspace, idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(), members: members_of(config), rng: std.rand.seeded(seed),
+        limits: viz.limits.Poller.new(config),
     })
 }
 
@@ -240,9 +247,14 @@ priv fn members_of(config: viz.config.Config) -> Vec<Member> needs { discord.Tow
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
 priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.limits.Limits } fails { sql.Error }
 {
     std.sys.Clock.sleep(std.time.nanos(STEP_NS))
+    if std.sys.Clock.now() >= w.limits_due {
+        for provider in w.limits.providers() { w.limits.ask(provider) }
+        w.workspace.saw_limits(w.limits.quotas())
+        w.limits_due = std.sys.Clock.now() + viz.limits.POLL_NS
+    }
     let due = w.workspace.fire_timers(now())?
     for start in w.workspace.take_starts() {
         let opened = try w.open(start.spec.place)

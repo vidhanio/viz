@@ -200,6 +200,7 @@ pub struct File {
     pub default_harness: Option<str> = .None
     /// How long a session nobody uses stays open, for harnesses that don't say.
     pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
+    pub usage_limits: bool = true
     pub machines: Vec<str> = []
     pub harnesses: Map<str, HarnessSpec> = Map.new<str, HarnessSpec>()
     pub presets: Map<str, Preset> = Map.new<str, Preset>()
@@ -244,4 +245,6 @@ pub struct Config {
     pub presets: Map<viz.types.PresetName, Preset> = Map.new<viz.types.PresetName, Preset>()
     pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>
+    /// Whether to ask the providers of these harnesses how much of the owner's subscriptions is used.
+    pub usage_limits: bool = true
 }

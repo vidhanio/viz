@@ -136,9 +136,20 @@ priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> 
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
             for h in harnesses
         ]
+        .Limits { quotas } => if quotas.is_empty() { ["# no provider has said how much is used"] } else { [quota_line(q)? for q in quotas] }
         .Refused { why } => fail no(why)
         .Diff { .. } | .Found { .. } | .Done | .Calling { .. } => []
     }
+}
+
+/// How much of a subscription is used, when that starts over, and when the provider said so.
+priv fn quota_line(q: viz.limits.Quota) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    "${q.provider.as_str()}\t5h ${window_text(q.five_hour)?}\t7d ${window_text(q.weekly)?}\tas of ${local_time(q.updated_at)?}"
+}
+
+priv fn window_text(window: Option<viz.limits.Window>) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(w) = window else { return "-" }
+    if w.resets_at is .Some(at) { "${w.used_percent}%, resets ${local_time(at)?}" } else { "${w.used_percent}%" }
 }
 
 /// A thread in the list. If its machine was `lost`, nobody knows how it is doing.

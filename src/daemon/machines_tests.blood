@@ -46,7 +46,7 @@ test "a thread on another machine is used like any other, and does its work ther
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let lead = sh("new lead")?
                     let parent = viz.types.ThreadId.new(std.num.parse_i64(lead)?)
                     assert sh("new --on laptop slow")? == "viz: no thread there has worked in github.com/ava/viz yet, so say which directory with --dir"
@@ -114,7 +114,7 @@ test "the folder of a thread on another machine is looked at like one here" (see
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let id = sh("new --on laptop --dir /repo far")?
                     for command in ["echo hi > old", "git commit Begin", "git switch fix", "echo a > made", "git commit Make it", "echo ho > old"] {
                         let _ = sh("send $id 'run $command'")?
@@ -177,7 +177,7 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let lead = sh("new lead")?
                     let _ = sh("send $lead 'run viz new --on laptop --dir /repo --as fast helper'")?
                     settle()
@@ -227,7 +227,7 @@ test "what runs on another machine is listed here too, with its children and bot
             let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz new helper" } })?
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let _ = sh("new ours")?
                     settle()
                     let .Threads { threads, silent } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
@@ -251,7 +251,7 @@ test "what runs on another machine is listed here too, with its children and bot
                 }
                 // A parent that was deleted while nobody listened is nobody's parent here either.
                 assert Links.ask(laptop(), .To { thread: theirs, ask: .Delete })? == .Done
-                provide { InMemory(here, seed + 2) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 2) } {
                     settle()
                     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     assert called(threads, "helper")?.parent is .None
@@ -342,7 +342,7 @@ test "work on another machine starts, stops and arrives once, whichever call to 
                 provide { Links.InMemory(laptop(), there, order) } {
                     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, Links.Faulty } {
                         let here = furnish(HERE)?
-                        provide { InMemory(here, order + 1) } { works_away()? }
+                        provide { viz.limits.Limits.None, InMemory(here, order + 1) } { works_away()? }
                     }
                 }
                 viz.fault.Fate.struck()
@@ -364,7 +364,7 @@ test "a thread moves to another machine with its conversation, commits, edits an
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let id = sh("new traveller")?
                     let child = sh("new helper", .Some(viz.types.ThreadId.new(std.num.parse_i64(id)?)))?
                     for prompt in ["remember the kiwi", "run git commit Begin", "run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose"] {
@@ -461,7 +461,7 @@ test "repositories and timers are listed from every machine, and a timer on any 
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     assert sh("repos")? == "" && sh("repos --on laptop")? == ""
                     let mine = sh("new mine")?
                     let far = sh("new --on laptop --dir /repo far")?
@@ -494,7 +494,7 @@ test "timers of a machine that can't be reached are said to be missing" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.None, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
     } {
         let here = furnish(HERE)?
-        provide { InMemory(here, 1) } {
+        provide { viz.limits.Limits.None, InMemory(here, 1) } {
             let id = sh("new mine")?
             let _ = sh("remind --thread $id 1h here")?
             let lines = std.text.split(sh("timers")?, "\n")
@@ -556,7 +556,7 @@ test "a thread that moves arrives once and whole, whichever call to the other ma
                         let here = furnish(HERE)?
                         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
                         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-                        provide { InMemory(here, order + 1) } { moves_away()? }
+                        provide { viz.limits.Limits.None, InMemory(here, order + 1) } { moves_away()? }
                     }
                 }
                 assert viz.blobs.Blobs.get(viz.blobs.Digest.of("a note"))? is .Some(_)
@@ -586,7 +586,7 @@ test "a thread that may have moved to a machine that is no longer in the config 
         provide { Links.InMemory(laptop(), there, 1) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                let id = provide { Links.Mute, InMemory(here, 2) } {
+                let id = provide { Links.Mute, viz.limits.Limits.None, InMemory(here, 2) } {
                     let id = sh("new traveller")?
                     let _ = sh("send $id 'remember the kiwi'")?
                     settle()
@@ -596,7 +596,7 @@ test "a thread that may have moved to a machine that is no longer in the config 
                     id
                 }
                 let alone = furnish(HERE.replace("machines = [\"laptop\"]\n", ""))?
-                provide { Links.None, InMemory(alone, 3) } {
+                provide { Links.None, viz.limits.Limits.None, InMemory(alone, 3) } {
                     settle()
                     assert sh("threads")?.contains("$id\tcompleted\tmock\ttraveller") && sh("show $id")?.contains("echo: remember the kiwi")
                     for line in ["send $id hello", "rename $id other", "undo $id", "move --dir /repo $id laptop"] {
@@ -605,7 +605,7 @@ test "a thread that may have moved to a machine that is no longer in the config 
                     assert sh("timers")? == ""
                 }
                 let again = furnish(HERE)?
-                provide { InMemory(again, 4) } {
+                provide { viz.limits.Limits.None, InMemory(again, 4) } {
                     settle()
                     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     assert threads.len() == 1 && "${threads[0].id}" == id && threads[0].machine == .Some(laptop()) && listed_there()?.len() == 1
@@ -626,7 +626,7 @@ test "a thread that comes back is the one that left, whatever is still heard of 
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let id = sh("new traveller")?
                     let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
                     let _ = sh("new helper", .Some(thread))?
@@ -676,7 +676,7 @@ test "moving a parent keeps its local child in tree costs and stop --tree with s
         provide { Links.InMemory(laptop(), there, seed) } {
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
-                provide { InMemory(here, seed + 1) } {
+                provide { viz.limits.Limits.None, InMemory(here, seed + 1) } {
                     let parent = sh("new parent")?
                     let parent_id = viz.types.ThreadId.new(std.num.parse_i64(parent)?)
                     let child = sh("new child", .Some(parent_id))?

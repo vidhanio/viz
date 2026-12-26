@@ -60,7 +60,7 @@ What was built is under **Attachments** above. Left, as use shows the need:
 - [x] **Multi-thread orchestration:** `viz wait ID... --any`, presets (`viz new --as flash`), stopping a whole tree, a key that jumps to the next thread with a question, cost per tree.
 - [x] **Diagnostics:** Capture and attach a harness's stderr when it exits abnormally instead of only `"the harness exited before finishing"`.
 
-### 5. Usage limits
+### 5. Usage limits (done)
 Context, cost, cached tokens and compactions are shown, from what ACP says. What each harness says was checked on 2026-12-24 against
 `claude-agent-acp` 0.119.2, `codex-acp` 2.17.0, dsh 0.3.0-rc.4 and agy 1.6.2:
 
@@ -76,7 +76,10 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
   a turn's are added up, and nothing else is. Look at it again once it is stable.
 - **Not worth taking from T3 Code:** compacting idle threads by itself, countdowns to when a cache expires, and reading harnesses' own
   history files.
-- **Subscription usage limits:** 5-hour and weekly limits in the bottom-left, behind one Blood service (one layer per provider, fake for tests).
+- [x] **Subscription usage limits:** 5-hour and weekly limits at the foot of the agents and in `viz limits`. The daemon asks the providers in a task of
+  its own, when it starts and then every five minutes, and tells clients what changed (`Update.Limits`). No request ever waits for a provider.
+  Only providers of configured harnesses are asked, with the login their own program keeps, and `usage_limits = false` asks nobody. One that
+  doesn't answer keeps its last numbers. `viz.limits.Limits` is the service, and `serve_tests.blood` runs its real layer against a local server.
 
 ### 7. Polish
 - **Screen cleanup & comfort:** Expandable tool output; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.

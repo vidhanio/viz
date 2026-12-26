@@ -28,6 +28,8 @@ service Desk {
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
     fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error }
+    /// Notes all that is known of the owner's subscriptions. Clients hear if it changed.
+    fn saw_limits(quotas: Vec<viz.limits.Quota>)
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
@@ -158,6 +160,12 @@ layer OpenDesk(
     fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.saw_pr(check, answer)?
+            s.tell_clients(server)
+        }
+    }
+    fn saw_limits(quotas: Vec<viz.limits.Quota>) {
+        state.with_mutex { mut s =>
+            s.workspace.saw_limits(quotas)
             s.tell_clients(server)
         }
     }

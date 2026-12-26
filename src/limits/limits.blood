@@ -1,0 +1,120 @@
+/// Subscription usage limits: 5-hour and weekly windows, as the providers report them.
+/// Never adds up usage or guesses at a missing number.
+namespace viz.limits
+
+/// How much of something is used up.
+pub type Percent = u64 where self <= 100
+
+impl std.Show for Percent { fn show(x: Self, mut s: str) { s.push_u64(x) } }
+
+/// One reported window.
+@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+pub struct Window {
+    pub used_percent: Percent
+    /// When it starts over, if the provider said.
+    @std.Json(omit_empty)
+    pub resets_at: Option<viz.types.Moment> = .None
+}
+
+/// Who sells subscriptions whose limits viz can ask about.
+@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(rename_all: "snake_case")
+pub enum Provider { Claude, Codex, Opencode }
+
+/// What people call it, which is also what its own program is called.
+pub fn Provider.as_str(p: Provider) -> str {
+    match p {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Opencode => "opencode"
+    }
+}
+
+/// What one provider last said of the owner's subscription.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Quota {
+    pub provider: Provider
+    @std.Json(omit_empty)
+    pub five_hour: Option<Window> = .None
+    @std.Json(omit_empty)
+    pub weekly: Option<Window> = .None
+    /// When it said so. It may have been silent since.
+    pub updated_at: viz.types.Moment
+}
+
+/// A provider that was asked didn't say. `why` holds no secrets, so it can be logged.
+@derive(Eq, Show)
+pub struct Unavailable { pub why: str }
+
+/// The providers. Asking one leaves the computer and takes its time, so only the daemon's `Poller` does.
+pub service Limits {
+    /// `None` if the owner isn't logged in there.
+    fn ask(provider: Provider) -> Option<Quota> fails { Unavailable }
+}
+
+/// Nobody is logged in anywhere.
+pub layer Limits.None: Limits {
+    fn ask(_provider: Provider) -> Option<Quota> fails { Unavailable } { .None }
+}
+
+/// Providers that always say the same, for tests.
+pub layer Limits.Memory(quotas: Vec<Quota>): Limits {
+    fn ask(provider: Provider) -> Option<Quota> fails { Unavailable } {
+        for quota in quotas { if quota.provider == provider { return .Some(quota.clone()) } }
+        .None
+    }
+}
+
+/// How often to ask again.
+pub const POLL_NS: u64 = 300_000_000_000
+
+/// Asks the providers again and again, and remembers the last each of them said.
+pub struct Poller { accounts: Vec<Account> }
+
+struct Account {
+    provider: Provider
+    quota: Option<Quota> = .None
+    /// Why it said nothing last time, so that it is logged once and not on every try.
+    trouble: Option<str> = .None
+}
+
+/// Asks only providers that `config` has a harness of. The tokens of others are never read, nor any if the owner doesn't want it.
+pub fn Poller.new(config: viz.config.Config) -> Poller {
+    if !config.usage_limits { return Poller { accounts: [] } }
+    let all: Vec<Provider> = [.Claude, .Codex, .Opencode]
+    Poller { accounts: [Account { provider } for provider in all if has_harness_of(config, provider)] }
+}
+
+/// Whether a harness is called what the provider's program is, or runs it: `claude`, or something like `/bin/claude-agent-acp`.
+priv fn has_harness_of(config: viz.config.Config, provider: Provider) -> bool {
+    let name = provider.as_str()
+    for (id, harness) in config.harnesses.entries() {
+        let program = std.path.file_name(harness.command[0]) ?? ""
+        if "$id" == name || program == name || program.starts_with("$name-") { return true }
+    }
+    false
+}
+
+pub fn Poller.providers(p: Poller) -> Vec<Provider> { [one.provider for one in p.accounts] }
+
+/// What is known of all of them.
+pub fn Poller.quotas(p: Poller) -> Vec<Quota> {
+    let out: Vec<Quota> = []
+    for one in p.accounts { if one.quota is .Some(quota) { out.push(quota.clone()) } }
+    out
+}
+
+/// Asks `provider` once more. One that doesn't answer keeps what it said before.
+pub fn Poller.ask(mut p: Poller, provider: Provider) needs { Limits, std.Log } {
+    let i = p.accounts.find_index({ one => one.provider == provider }) ?? return
+    let said = try Limits.ask(provider)
+    match said {
+        .Ok(quota) => p.accounts[i] = Account { provider, quota }
+        .Err(Unavailable { why }) => {
+            if p.accounts[i].trouble != .Some(why.clone()) {
+                viz.journal.write(.Warn, .Daemon, "a provider didn't say how much is used", [log.OwnedField.str("provider", provider.as_str()), log.OwnedField.str("why", why)])
+            }
+            p.accounts[i].trouble = .Some(why.clone())
+        }
+    }
+}

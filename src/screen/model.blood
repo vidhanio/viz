@@ -163,7 +163,13 @@ struct Screen {
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
     match msg {
         .Offline => { s.offline = true; .Draw }
-        .Refresh => { s.offline = false; s.pictures.broken.clear(); .Ask(.Threads) }
+        .Refresh => {
+            s.offline = false
+            s.pictures.broken.clear()
+            // It may have changed while nobody listened.
+            s.errands.push(.Ask { request: .Limits })
+            .Ask(.Threads)
+        }
         .Update(update) => {
             if update is .In { thread, event: .Notice { severity, title, description } } {
                 if s.model.active != .Some(thread) { return .None }
@@ -343,6 +349,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.finding = .Some(Finding { paths: paths.clone(), ..open.clone() })
             s.cursor = 0
         }
+        .Limits { quotas } => s.model.quotas = quotas.clone()
         .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw

@@ -185,7 +185,7 @@ pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, upd
             w.updates.push(.In { thread, event: event.clone() })
         }
         // These are its own affair.
-        .Machine { .. } | .Did { .. } => {}
+        .Machine { .. } | .Did { .. } | .Limits { .. } => {}
     }
 }
 
