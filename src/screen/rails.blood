@@ -135,8 +135,8 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
             if t.machine is .Some(machine) { stat(mut v, "Machine", if lost { "$machine, offline" } else { "$machine" }) }
             for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
-            stat(mut v, "Turns", "${s.model.turns.len()}")
-            if !s.chatting() { stat(mut v, "Tools", "${summary.tools}") }
+            stat(mut v, "Turns", "${s.model.turn_count()}")
+            if !s.chatting() { stat(mut v, "Tools", "${s.model.tool_count()}") }
             blank(mut v)
             label(mut v, "Context", .Text, true)
             blank(mut v)

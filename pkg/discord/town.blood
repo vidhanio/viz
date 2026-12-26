@@ -160,7 +160,7 @@ priv fn Scene.typing(mut t: Scene, by: UserId, channel: ChannelId) fails { Error
 }
 
 /// Discord in memory, for tests. People `say` things; bots act through `Client.InTown` and hear with `next`.
-/// `contract_tests.blood` holds it and the real Discord to the same promises.
+/// `discord_tests.blood` of the daemon holds it and the real Discord to the same promises.
 pub shareable service Town {
     /// Connects the bot that owns `token`. `None` if nobody does.
     fn log_in(token: std.Redacted<str>) -> Option<UserId>

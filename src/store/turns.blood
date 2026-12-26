@@ -229,6 +229,16 @@ pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit
     [turn_of(row)? for row in page]
 }
 
+/// How many turns a thread has, and how many tools ran in them.
+pub fn totals(thread: viz.types.ThreadId) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    let turns = sql"SELECT count(*) FROM turns WHERE thread = $thread AND undone IS NULL".scalar<i64>()?
+    let tools = sql"""
+        SELECT count(*) FROM turns t JOIN entries e ON e.turn = t.id AND json_extract(e.body, '$$.kind') = 'tool'
+        WHERE t.thread = $thread AND t.undone IS NULL
+    """.scalar<i64>()?
+    (turns.to_u64(), tools.to_u64())
+}
+
 /// Stores the entry at `place` in a turn, replacing what was there.
 pub fn save_entry(turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
     let body = std.json.encode(entry)

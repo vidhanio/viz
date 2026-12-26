@@ -57,6 +57,25 @@ fn Screen.set_to(s: Screen) -> Vec<viz.settings.Shown> {
     else { [] }
 }
 
+/// The models used lately with the harness that this thread, or the next one, runs on.
+priv fn Screen.recent_models(s: Screen) -> Vec<str> {
+    let harness = if s.model.current() is .Some(i) { s.model.threads[i].harness.clone() } else { s.preferred.clone() ?? return [] }
+    s.model.recent_models(harness)
+}
+
+/// The choices of a setting as they are listed. Models used lately come first.
+fn Screen.values_of(s: Screen, setting: viz.settings.Setting) -> Vec<Item> {
+    let recent = if setting.key == viz.settings.MODEL { s.recent_models() } else { [] }
+    let ordered: Vec<viz.settings.Choice> = []
+    for value in recent { for c in setting.choices { if c.value == value { ordered.push(c.clone()) } } }
+    for c in setting.choices { if !recent.contains(c.value) { ordered.push(c.clone()) } }
+    [Item {
+        title: c.name.clone()
+        hint: if c.value == setting.current { "current" } else if recent.contains(c.value) { "recent" } else { c.hint.clone() ?? c.value.clone() }
+        choice: .Set(viz.settings.Pick { key: setting.key.clone(), value: c.value.clone() })
+    } for c in ordered]
+}
+
 /// The line under the prompt: how the agent is doing, what it runs on and how it is set, and how full its context is.
 /// `● Claude Code · Opus 5.6 · High · Build` and `42% / 200k`.
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
@@ -73,6 +92,7 @@ fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     for key in [viz.settings.MODEL, viz.settings.EFFORT, viz.settings.MODE] {
         for one in set { if one.key == key { parts.push(one.name.clone()) } }
     }
+    if s.model.running_since() is .Some(began) { parts.push(viz.session.elapsed_text(s.now.ms - began.ms)) }
     v.text("$mark ", foreground: ink(v, meaning))
     label(mut v, std.text.join(parts, " · "), .Quiet)
     if s.model.summary().usage is .Some(context) && context.size > 0 {

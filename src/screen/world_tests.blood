@@ -255,7 +255,7 @@ priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.F
     if insist(.Threads)? is .Threads { threads } {
         for t in threads {
             said.push("[")
-            if insist(.To { thread: t.id, ask: .Show })? is .Shown { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
+            if insist(.To { thread: t.id, ask: .Show {} })? is .Shown { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
             said.push("]")
         }
     }
@@ -358,7 +358,7 @@ priv fn listed_in(s: Screen) -> Vec<str> {
 }
 
 /// What a terminal of this size shows.
-priv fn frame(mut s: Screen, width: u16, height: u16) -> str {
+priv fn frame(mut s: Screen, width: u16 = 140, height: u16 = 40) -> str {
     let app = tui.TestApp.new<Msg>(width, height)
     let _ = app.draw() { v => draw(mut s, mut v) }
     app.text()
@@ -1040,7 +1040,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             // 1. Linked worktree: draft & open PR via `r`, see PR + checks in top line and sidebar, then squash land via `m` and clear via `g`.
             let wish1 = viz.protocol.Wish { from: "/repo", title: "Login fix", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) }
             let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: wish1 })? else { fail std.NotFound {} }
-            let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show })? else { fail std.NotFound {} }
+            let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show {} })? else { fail std.NotFound {} }
             let wt1 = t1_info.cwd.clone()
             let s = begin("/repo")?
             watch(mut s)
@@ -1139,7 +1139,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             // Create a clean merged worktree and delete thread + worktree via `/delete`.
             let wish3 = viz.protocol.Wish { from: "/repo", title: "Clean wt", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/clean")) }) }
             let .Created { thread: t3 } = viz.client.Daemon.ask(.Create { wish: wish3.clone() })? else { fail std.NotFound {} }
-            let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show })? else { fail std.NotFound {} }
+            let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show {} })? else { fail std.NotFound {} }
             let wt3 = t3_info.cwd.clone()
             watch(mut s)
             let _ = dispatch(mut s, s.receive(.Pick(t3)))
@@ -1597,7 +1597,7 @@ test "screen styles live Markdown in the composer, continues lists and quotes, a
             watch(mut s)
             assert s.editor.is_empty()
             let id = s.model.active ?? fail std.NotFound {}
-            if viz.client.Daemon.ask(.To { thread: id, ask: .Show })? is .Shown { turns, .. } {
+            if viz.client.Daemon.ask(.To { thread: id, ask: .Show {} })? is .Shown { turns, .. } {
                 assert turns[turns.len() - 1].turn.prompt == md
             } else {
                 assert false
@@ -1822,6 +1822,207 @@ test "screen shows how much of each subscription is used at the foot of the agen
             let higher = tui.TestApp.new<Msg>(140, 9)
             let _ = higher.draw() { v => draw(mut s, mut v) }
             assert higher.contains("Limits") && higher.contains("5h 42%") && !higher.contains("5h 90%")
+        }
+    }
+}
+
+/// The rest of the row of `frame` that has `label`.
+priv fn beside(frame: str, label: str) -> str {
+    for line in std.text.lines(frame) {
+        if (try std.text.rsplit_once(line, label)) is .Ok(parts) { return std.text.trim(parts.after) }
+    }
+    ""
+}
+
+/// Scrolls up, with the wheel or by whole pages, until older turns were asked for or it is at the top. Returns whether they were.
+priv fn climbs(mut s: Screen, wheel: bool) -> bool needs { Tty, viz.client.Daemon } {
+    for _ in 0..400 {
+        let _ = frame(mut s)
+        if s.model.loading_older { return true }
+        if wheel { let _ = dispatch(mut s, s.key(.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 60, row: 10, mods: 0 }, [])) }
+        else { act(mut s, terminal.KEY_PAGE_UP) }
+    }
+    false
+}
+
+/// Turns that were over long ago.
+priv fn past_turns(thread: viz.types.ThreadId, count: i64) needs { sql.Db } fails { sql.Error, viz.store.Busy } {
+    for n in 1..count + 1 {
+        let turn = viz.store.start_turn(thread, "turn-$n", .None, viz.types.Moment { ms: 1000 })?
+        viz.store.save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "Check $n" }, status: .Completed })?
+        viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 5000 })?
+    }
+}
+
+test "screen loads older turns above the ones it shows and stays where it was, however it scrolls or fails" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello world")
+            watch(mut s)
+            let long = s.model.active ?? fail std.NotFound {}
+            past_turns(long, 120)?
+            let _ = dispatch(mut s, s.pick(long))
+            assert s.model.turns.len() == 50 && s.model.has_more
+            // The pane tells of the whole thread, and not of what is loaded.
+            let shown = frame(mut s)
+            assert beside(shown, "Turns").contains("121") && beside(shown, "Tools").contains("120")
+
+            // Another thread has nothing of this one.
+            act(mut s, 'n', terminal.MOD_CTRL)
+            assert !s.model.has_more && !frame(mut s).contains(OLDER)
+            let _ = dispatch(mut s, s.pick(long))
+
+            // Whatever goes wrong, it can be tried again.
+            let failures: Vec<std.Result<viz.protocol.Reply, viz.client.Error>> = [.Err(.Lost), .Err(.Down), .Ok(.Refused { why: "no" })]
+            for reply in failures {
+                assert climbs(mut s, false) && s.errands.len() == 1
+                let errand = std.mem.take(mut s.errands)[0].clone()
+                assert errand is .Ask { .. }
+                if errand is .Ask { request, after } { let _ = dispatch(mut s, s.receive(.Answered { request: request.clone(), after, reply: reply.clone() })) }
+                assert !s.model.loading_older && s.model.has_more && s.model.turns.len() == 50
+            }
+
+            assert climbs(mut s, false) && frame(mut s).contains(OLDER)
+            let row = s.chat_pane.top + 6
+            let there = s.timeline.lines[row].text.clone()
+            assert s.chat_pane.top == 0 && !there.is_empty()
+            run_out(mut s)
+            assert s.model.turns.len() == 100 && s.model.has_more
+            let _ = frame(mut s)
+            assert s.chat_pane.top > 6 && s.timeline.lines[s.chat_pane.top + 6].text == there
+
+            // The wheel gets the rest.
+            assert climbs(mut s, true)
+            run_out(mut s)
+            assert s.model.turns.len() == 121 && !s.model.has_more && s.model.turns[0].turn.prompt == "hello world"
+            assert !climbs(mut s, true) && frame(mut s).contains("hello world") && !frame(mut s).contains(OLDER)
+            assert beside(frame(mut s), "Turns").contains("121")
+            // And it counts on from there.
+            say(mut s, "preview")
+            watch(mut s)
+            let shown = frame(mut s)
+            assert beside(shown, "Turns").contains("122") && beside(shown, "Tools").contains("121")
+        }
+    }
+}
+
+test "screen reads a bot's older turns as a chat too" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            let ava = s.model.active ?? fail std.NotFound {}
+            past_turns(ava, 60)?
+            let _ = dispatch(mut s, s.pick(ava))
+            assert s.chatting() && climbs(mut s, true)
+            assert_shows(mut s, [OLDER])
+            run_out(mut s)
+            assert s.model.turns.len() == 60
+            assert_hides(mut s, [OLDER])
+        }
+    }
+}
+
+test "screen picks from the models used last, and stands on the one in use" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "small talk")
+            watch(mut s)
+            let small = s.model.active ?? fail std.NotFound {}
+            pass_minutes(1)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "/model")
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            say(mut s, "large talk")
+            watch(mut s)
+
+            // The harness lists Small first. Large was used later, so it goes above the one this thread has.
+            let _ = dispatch(mut s, s.pick(small))
+            say(mut s, "/model")
+            let listed = [(one.title.clone(), one.hint.clone()) for one in s.items()]
+            assert listed == [("Large", "recent"), ("Small", "current")]
+            assert s.cursor == 1
+            act(mut s, terminal.KEY_ESCAPE)
+
+            // Once this one is used again, it is the last.
+            pass_minutes(1)
+            say(mut s, "more small talk")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "/model")
+            assert [one.title.clone() for one in s.items()] == ["Small", "Large"] && s.cursor == 0
+        }
+    }
+}
+
+test "screen opens what tools put out and child sessions say, and counts the seconds of a turn, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo_of(seed % 2 == 1)?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "flood 1 100")
+            watch(mut s)
+            assert_shows(mut s, ["✓  Check 1"])
+            assert_hides(mut s, ["ok line"])
+            act(mut s, 't', terminal.MOD_CTRL)
+            assert_shows(mut s, ["   ok line 100"])
+            let rows = [line.text.clone() for line in s.timeline.lines]
+            assert rows.contains("   … 20 more lines") && rows.contains("   ok line 21") && !rows.contains("   ok line 20")
+            assert !rows.contains("   … earlier output omitted")
+            // Neither the indent nor what viz says about it is copied.
+            let all = s.timeline.lines.fold(0u64, { n, line => n + line.text.len() + 1 })
+            s.timeline.marked = .Some(ui.doc.Selection { anchor: 0, caret: all })
+            let copied = s.timeline.selected()
+            assert copied.contains("\nok line 21\nok line 22\n") && !copied.contains("more lines")
+            s.unmark()
+
+            say(mut s, "flood 1 3000")
+            watch(mut s)
+            let _ = frame(mut s)
+            let rows = [line.text.clone() for line in s.timeline.lines]
+            assert rows.contains("   … earlier output omitted") && rows.contains("   ok line 3000")
+            assert s.timeline.lines.len() < 200
+
+            say(mut s, "delegate sleep 30")
+            watch(mut s)
+            let began = s.model.running_since() ?? fail std.NotFound {}
+            s.now = viz.types.Moment { ms: began.ms + 4_000 }
+            assert_shows(mut s, ["•  Subagent: Look around (in_progress)", "   Looking around.", "   It pri", " · 4s"])
+            s.now = viz.types.Moment { ms: began.ms + 75_000 }
+            assert_shows(mut s, [" · 1m 15s"])
+            say(mut s, "meanwhile")
+            pass_minutes(1)
+            watch(mut s)
+            assert s.model.running_since() is .None
+            assert_shows(mut s, ["✓  Subagent: Look around (completed)", "It printed:", "echo: meanwhile"])
+            assert_hides(mut s, ["1m 15s"])
         }
     }
 }

@@ -9,6 +9,13 @@ pub struct Model {
     pub active: Option<viz.types.ThreadId> = .None
     pub tabs: Vec<viz.types.ThreadId> = []
     pub turns: Vec<viz.protocol.PastTurn> = []
+    /// There are older turns than `turns`.
+    pub has_more: bool = false
+    /// They were asked for.
+    pub loading_older: bool = false
+    /// How many turns those are, and how many tools ran in them.
+    earlier_turns: u64 = 0
+    earlier_tools: u64 = 0
     pub questions: Vec<viz.protocol.Question> = []
     /// What waits for the running turn.
     pub followup: Option<viz.protocol.Written> = .None
@@ -43,14 +50,71 @@ pub fn Model.lost_sight(s: Model, thread: viz.store.Thread) -> bool { thread.mac
 
 pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
-pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question], followup: Option<viz.protocol.Written>, commands: [acp.AvailableCommand]) {
+/// Takes in the open thread as it is now, and nothing about another one.
+pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
+    let .Shown { thread, turns, questions, followup, commands, has_more, turn_count, tool_count } = shown else { return }
     if s.active != .Some(thread.id) { return }
     s.upsert(thread)
-    s.turns = turns.to_vec()
-    s.questions = questions.to_vec()
+    s.turns = turns.clone()
+    s.has_more = has_more
+    s.loading_older = false
+    s.earlier_turns = std.u64.saturating_sub(turn_count, turns.len())
+    s.earlier_tools = std.u64.saturating_sub(tool_count, tools_in(turns))
+    s.questions = questions.clone()
     s.followup = followup.clone()
-    s.commands = commands.to_vec()
+    s.commands = commands.clone()
     s.note_questions(thread.id, !questions.is_empty())
+}
+
+/// Puts the turns that were asked for in front of `first`. False if that isn't the first turn here any more.
+pub fn Model.prepend_older(mut s: Model, first: viz.types.TurnId, shown: viz.protocol.Reply) -> bool {
+    let .Shown { thread, turns, has_more, .. } = shown else { return false }
+    if s.active != .Some(thread.id) || s.turns.is_empty() || s.turns[0].turn.id != first { return false }
+    s.has_more = has_more
+    s.earlier_turns = std.u64.saturating_sub(s.earlier_turns, turns.len())
+    s.earlier_tools = std.u64.saturating_sub(s.earlier_tools, tools_in(turns))
+    let all = turns.clone()
+    all.append_move(std.mem.take(mut s.turns))
+    s.turns = all
+    true
+}
+
+priv fn tools_in(turns: [viz.protocol.PastTurn]) -> u64 {
+    let n = 0u64
+    for past in turns { for entry in past.entries { if entry is .Tool { .. } { n += 1 } } }
+    n
+}
+
+/// How many turns the open thread has, with those that aren't here.
+pub fn Model.turn_count(s: Model) -> u64 { s.earlier_turns + s.turns.len() }
+
+/// How many tools ran in them.
+pub fn Model.tool_count(s: Model) -> u64 { s.earlier_tools + tools_in(s.turns) }
+
+/// When the turn that runs in the open thread began, unless nobody knows how it is doing.
+pub fn Model.running_since(s: Model) -> Option<viz.types.Moment> {
+    if s.current() is .Some(i) && s.lost_sight(s.threads[i]) || s.turns.is_empty() { return .None }
+    let last = s.turns[s.turns.len() - 1].turn
+    if last.ending is .None { .Some(last.started_at) } else { .None }
+}
+
+/// The models that threads of `harness` are set to, the latest used first.
+pub fn Model.recent_models(s: Model, harness: viz.types.HarnessName) -> Vec<str> {
+    let used = [i for i in 0..s.threads.len() if s.threads[i].harness == harness]
+    used.sort_by { a, b => s.threads[b].updated_at.ms.cmp(s.threads[a].updated_at.ms) }
+    let out: Vec<str> = []
+    for i in used {
+        for one in s.threads[i].settings.all { if one.key == viz.settings.MODEL && !out.contains(one.value) { out.push(one.value.clone()) } }
+    }
+    out
+}
+
+/// Whether `id` is the only thread here that works in its worktree, and that isn't the repository itself.
+pub fn Model.last_in_linked_worktree(s: Model, id: viz.types.ThreadId) -> bool {
+    let .Some(i) = s.index(id) else { return false }
+    let t = s.threads[i]
+    if t.cwd == t.repo || t.cwd.starts_with("${t.repo}/") { return false }
+    !s.threads.any({ other => other.id != id && other.cwd == t.cwd && other.machine == t.machine })
 }
 
 priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {

@@ -13,7 +13,29 @@ pub enum Entry {
     Text { text: str }
     Thought { text: str }
     /// `changes` are to files, seen by comparing them before and after, so a script's edits count as much as an editor's.
-    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, @std.Json(omit_empty) changes: Vec<viz.change.Change> = [] }
+    Tool {
+        id: acp.ToolCallId
+        act: viz.tool.Act
+        status: acp.ToolStatus
+        @std.Json(omit_empty)
+        changes: Vec<viz.change.Change> = []
+        /// The end of what it put out, once it is over.
+        @std.Json(omit_empty)
+        output: Option<str> = .None
+        /// It put out more than that.
+        truncated: bool = false
+    }
+    /// A child session spawned inside a harness (ACP subagent).
+    Subagent {
+        id: acp.SessionId
+        @std.Json(omit_empty)
+        title: Option<str> = .None
+        status: acp.ToolStatus
+        @std.Json(omit_empty)
+        messages: Vec<Message> = []
+        /// It said more than that, before.
+        truncated: bool = false
+    }
     /// Files that changed during the turn, but not while any one tool ran.
     Changed { change: viz.change.Change }
     /// One of the plans of the turn, all of it. A plan that was dropped has no steps, and an old one no id.
@@ -24,6 +46,21 @@ pub enum Entry {
     Said { text: str }
     /// A message to another bot.
     Told { bot: viz.types.BotName, text: str }
+}
+
+/// What a child session said, as far as it is said. One without an id goes on until something else is said.
+@derive(Eq, Show, std.Json)
+pub struct Message { @std.Json(omit_empty) pub id: Option<acp.MessageId> = .None, pub text: str }
+
+/// How many bytes are kept of what one tool put out, or one child session said.
+pub const OUTPUT_KEPT: u64 = 16 * 1024
+
+/// The end of `text`, of at most `most` bytes.
+pub fn latest(text: str, most: u64 = OUTPUT_KEPT) -> str {
+    if text.len() <= most { return text.clone() }
+    let from = text.len() - most
+    while !std.text.is_char_boundary(text, from) { from += 1 }
+    text[from..].clone()
 }
 
 @derive(Eq, Show, std.Json)
@@ -89,11 +126,40 @@ pub fn Entry.words(entry: Entry) -> str {
     match entry {
         .Text { text } | .Thought { text } | .Said { text } => text.clone()
         .Tool { act, .. } => act.title()
+        .Subagent { title, messages, .. } => "${title ?? ""} ${std.text.join([one.text.clone() for one in messages], "\n")}"
         .Plan { plan: .Items(steps), .. } => std.text.join([step.content.clone() for step in steps], "\n")
         .Plan { plan: .Markdown { content, .. }, .. } => content.clone()
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
         .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } => ""
     }
+}
+
+/// Drops what tools put out, the patches they made and what child sessions said if it takes more bytes on the wire than there are `left`,
+/// and says so where it can. What stays is taken from `left`. A turn can have any number of tools, and all of it is sent at once.
+pub fn Entry.fit(mut e: Entry, mut left: u64) {
+    match e {
+        .Tool { id, act, status, changes, output, truncated } => {
+            let (fewer, some, short) = ([slim(change, mut left) for change in changes], output.clone(), truncated)
+            if some is .Some(text) && !spend(std.json.encode(text).len(), mut left) { some = .None; short = true }
+            e = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: fewer, output: some, truncated: short }
+        }
+        .Changed { change } => e = .Changed { change: slim(change, mut left) }
+        .Subagent { id, title, status, messages, .. } => if !messages.is_empty() && !spend(std.json.encode(messages).len(), mut left) {
+            e = .Subagent { id: id.clone(), title: title.clone(), status: status.clone(), messages: [], truncated: true }
+        }
+        _ => {}
+    }
+}
+
+/// A file can be listed without a patch, as a big one is.
+priv fn slim(change: viz.change.Change, mut left: u64) -> viz.change.Change {
+    if spend(std.json.encode(change.patch).len(), mut left) { change.clone() } else { viz.change.Change { files: change.files.clone(), patch: "" } }
+}
+
+priv fn spend(bytes: u64, mut left: u64) -> bool {
+    if bytes > left { return false }
+    left -= bytes
+    true
 }
 
 /// Whether nothing is left of it: a message that its agent took back, or a plan that it dropped.
@@ -116,9 +182,15 @@ struct Part { place: u64, message: acp.MessageId }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
-/// Whether nothing is running that a new prompt would cut off: a tool, or a compaction.
+/// Whether nothing is running that a new prompt would cut off: a tool, a child session, or a compaction.
 pub fn Transcript.at_rest(t: Transcript) -> bool {
-    !t.entries.any({ e => e is .Tool { status, .. } && !status.is_over() || e is .Compacted { state: .Running, .. } })
+    !t.entries.any({ e => match e {
+        .Tool { status, .. } => !status.is_over()
+        // Of others nobody knows whether they will ever be over.
+        .Subagent { status, .. } => status is .InProgress
+        .Compacted { state, .. } => state is .Running
+        _ => false
+    } })
 }
 
 /// Whether the bot wrote to its owner.
@@ -141,10 +213,10 @@ pub fn Transcript.settle(mut t: Transcript, id: viz.types.CallId, how: viz.conne
 
 /// Adds what a tool did to files, or what happened outside any, and returns its place.
 pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, change: viz.change.Change) -> u64 {
-    if tool is .Some(id) && t.tool_place(id) is .Some(at) && t.entries[at] is .Tool { act, status, changes, .. } {
+    if tool is .Some(id) && t.tool_place(id) is .Some(at) && t.entries[at] is .Tool { act, status, changes, output, truncated, .. } {
         let all = changes.clone()
         all.push(change.clone())
-        t.entries[at] = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: all }
+        t.entries[at] = .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes: all, output: output.clone(), truncated }
         return at
     }
     t.push(.Changed { change: change.clone() })
@@ -156,10 +228,23 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
         .Text { id, text } => t.say(id, .Text { text: text.clone() })
         .Thought { id, text } => t.say(id, .Thought { text: text.clone() })
         .Rewritten { id, thinking, text } => return t.rewrite(id, thinking, text)
-        .Tool { id, act, status } => {
+        .Tool { id, act, status, output, truncated } => {
             let place = t.tool_place(id)
             let changes: Vec<viz.change.Change> = if place is .Some(at) && t.entries[at] is .Tool { changes, .. } { changes.clone() } else { [] }
-            t.put(place, .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes })
+            t.put(place, .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes, output: output.clone(), truncated })
+        }
+        .Subagent(child) => {
+            let place = t.subagent_place(child.session_id)
+            let (messages, truncated): (Vec<Message>, bool) = if place is .Some(at) && t.entries[at] is .Subagent { messages, truncated, .. } { (messages.clone(), truncated) } else { ([], false) }
+            let title: Option<str> = if child.title is .Set(name) { .Some(name.clone()) } else { .None }
+            t.put(place, .Subagent { id: child.session_id.clone(), title, status: if child.state is .Set(now) { subagent_status(now.state) } else { .InProgress }, messages, truncated })
+        }
+        .SubagentMessage { session, message_id, text, whole } => {
+            let place = t.subagent_place(session)
+            // One that was never announced says nothing about how it is doing, so nothing waits for it.
+            let child: Entry = if place is .Some(at) { t.entries[at].clone() } else { .Subagent { id: session.clone(), status: .Pending } }
+            if !child.hear(message_id, text, whole) { return [] }
+            t.put(place, child)
         }
         // A harness resends a whole plan each time.
         .Plan { id, plan } => t.put(t.plan_place(id), .Plan { id: .Some(id.clone()), plan: plan.clone() })
@@ -170,8 +255,46 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
         .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })
-        .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) | .Title(_) | .Notice { .. } | .Subagent(_) | .SubagentMessage { .. } => return []
+        .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) | .Title(_) | .Notice { .. } => return []
     }]
+}
+
+priv fn Transcript.subagent_place(t: Transcript, id: acp.SessionId) -> Option<u64> {
+    t.entries.find_index({ e => e is .Subagent { id: known, .. } && known == id })
+}
+
+/// A child session said more, or this `whole` message. False if that changes nothing.
+priv fn Entry.hear(mut e: Entry, message: Option<acp.MessageId>, text: str, whole: bool) -> bool {
+    let .Subagent { id, title, status, messages, truncated } = e else { return false }
+    let (all, short) = (messages.clone(), truncated)
+    let last = std.u64.saturating_sub(all.len(), 1)
+    let known: Option<u64> = if message is .Some(_) { all.find_index({ one => one.id == message }) } else if last < all.len() && all[last].id is .None { .Some(last) } else { .None }
+    match known {
+        .Some(at) if whole => { if all[at].text == text { return false }; all[at].text = text.clone() }
+        .Some(at) => all[at].text.push(text)
+        .None => { if text.is_empty() { return false }; all.push(Message { id: message.clone(), text: text.clone() }) }
+    }
+    all.retain { one => !one.text.is_empty() }
+    let over = std.u64.saturating_sub(all.fold(0u64, { n, one => n + one.text.len() }), OUTPUT_KEPT)
+    while over > 0 {
+        short = true
+        let size = all[0].text.len()
+        if size > over { all[0].text = latest(all[0].text, size - over); break }
+        over -= size
+        let _ = all.try_remove(0)
+    }
+    e = .Subagent { id: id.clone(), title: title.clone(), status: status.clone(), messages: all, truncated: short }
+    true
+}
+
+priv fn subagent_status(state: acp.SessionState) -> acp.ToolStatus {
+    match state {
+        .Running | .RequiresAction => .InProgress
+        .Idle { reason: .Some(.Cancelled), .. } => .Cancelled
+        .Idle { error: .Some(_), .. } => .Failed
+        .Idle { .. } => .Completed
+        .Unknown | .Other(_) => .Pending
+    }
 }
 
 /// Which entry has this plan.

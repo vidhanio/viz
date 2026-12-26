@@ -76,12 +76,7 @@ priv fn Screen.choices(s: Screen, menu: Menu) -> Vec<Item> {
         }
         .Values { key } => {
             let .Some(at) = viz.settings.find(s.offered, key) else { return [] }
-            let setting = s.offered[at]
-            [Item {
-                title: c.name.clone()
-                hint: if c.value == setting.current { "current" } else if c.hint is .Some(text) { text.clone() } else { c.value.clone() }
-                choice: .Set(viz.settings.Pick { key: key.clone(), value: c.value.clone() })
-            } for c in setting.choices]
+            s.values_of(s.offered[at])
         }
         .Results { hits } => [Item { title: "${hit.title}  ·  ${hit.snippet}", hint: s.home_of(hit.thread), choice: .Open(hit.thread) } for hit in hits]
     }
@@ -157,7 +152,7 @@ fn Screen.run_command(mut s: Screen, cmd: Command, argument: str) -> Effect {
         .Now if argument.is_empty() => return s.submit(true)
         .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
-            if cmd == .Delete && s.last_in_linked_worktree(thread) {
+            if cmd == .Delete && s.model.last_in_linked_worktree(thread) {
                 return s.menu(.DeleteWorktree { thread })
             }
             if cmd == .Now { return .Compose(.To { thread, ask: .Send { prompt: argument.clone(), hurry: true } }) }
@@ -398,7 +393,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         }
         return .Draw
     }
-    if code == terminal.KEY_PAGE_UP { s.scroll += s.page; return .Draw }
+    if code == terminal.KEY_PAGE_UP { return s.scroll_up(s.page) }
     if code == terminal.KEY_PAGE_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, s.page); return .Draw }
     if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 {
         return s.submit(false)
@@ -451,12 +446,4 @@ fn Screen.paste(mut s: Screen, text: str) {
     if text.len() > MOST_TEXT { s.toast = .Some(.Bad("That is over ${MOST_TEXT >> 20} MiB of text. Put it in a file and attach that")); return }
     let _ = s.with_editor() { mut e => e.paste(text) }
     s.edited()
-}
-
-/// Whether `id` is the only non-archived thread in a linked worktree.
-priv fn Screen.last_in_linked_worktree(s: Screen, id: viz.types.ThreadId) -> bool {
-    let .Some(i) = s.model.index(id) else { return false }
-    let t = s.model.threads[i]
-    if t.cwd == t.repo || t.cwd.starts_with("${t.repo}/") { return false }
-    !s.model.threads.any({ other => other.id != id && other.cwd == t.cwd && other.machine == t.machine })
 }

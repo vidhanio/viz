@@ -127,7 +127,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Move { to, dir } => return w.send_off(thread, to, dir, key)?
         .Set { harness, picks } => return w.set(thread, harness, picks)?
         .Settings { harness } => return w.settings(thread, harness)?
-        .Show => w.show(thread)?
+        .Show { before } => w.show(thread, before)?
         .Send { prompt, hurry, anchors } => match settle_anchors(prompt, anchors)? {
             .Err(why) => refused(why)
             .Ok(said) => if w.find(thread) is .Some(i) { w.add(i, said, hurry, now)? } else { w.start(thread, viz.store.Prompt.new(said, .None), now)? }

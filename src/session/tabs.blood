@@ -15,6 +15,11 @@ pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, said: viz.pr
     if s.active == next { return said.clone() }
     if !said.text.is_empty() { s.drafts.push(Draft { thread: s.active, said: said.clone() }) }
     s.turns.clear()
+    s.has_more = false
+    s.loading_older = false
+    s.earlier_turns = 0
+    s.earlier_tools = 0
+    s.stopping = .None
     s.questions.clear()
     s.followup = .None
     s.commands.clear()

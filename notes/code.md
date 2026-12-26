@@ -133,5 +133,6 @@ fail at each step in turn and verify that retrying works and loses nothing.
 | Reading, scaling and measuring pictures | `image`. `viz.blobs.Blob.meta` tells what one is by its bytes, whatever its sender says |
 | Telling the terminal something that isn't a frame | `Screen.outbox`; what it answers comes out of `Replies.take` (`src/screen/replies.blood`), as the decoder drops long strings |
 | Doing something slow beside the screen | `Screen.errands`: a request (`.Ask`) or a picture to fetch and scale (`.Picture`). `run_errand` in `host.blood` does them, and tests call it too |
+| What a tool put out | `Entry.Tool.output`, kept by `viz.transcript.latest`. Whatever else a turn can have any number of must be bounded in `Entry.fit`, or a thread stops opening |
 | How much of a subscription is used | `viz.limits`. Only the daemon's `Poller` asks providers; everyone else reads what the desk has. A new provider is an arm of `Provider` |
 | Asking another machine | `run_errand` in `src/daemon/links.blood`, also for what is owed: it brings along what the request attaches |

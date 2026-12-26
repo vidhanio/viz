@@ -34,13 +34,13 @@ fn Family.message(mut f: Family, own: acp.SessionId, message: acp.SessionMessage
     for end in [message.sender_session_id.clone(), message.recipient_session_id.clone()] {
         if end is .Set(other) && other != own { f.others.insert(message.message_id.clone(), other.clone()); break }
     }
-    let content: Vec<acp.Open<acp.ContentBlock>> = if message.content is .Set(blocks) { blocks.clone() } else { [] }
-    child_message(f.other(own, message.message_id), message.message_id, text_of(content))
+    let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
+    child_message(f.other(own, message.message_id), .Some(message.message_id.clone()), text, true)
 }
 
 /// More of such a message.
 fn Family.message_chunk(f: Family, own: acp.SessionId, chunk: acp.SessionMessageChunk) -> Vec<Said> {
-    child_message(f.other(own, chunk.message_id), chunk.message_id, text_of([chunk.content.clone()]))
+    child_message(f.other(own, chunk.message_id), .Some(chunk.message_id.clone()), text_of([chunk.content.clone()]))
 }
 
 /// Who is at the other end of a message in `own`. That is `own` itself as long as the agent doesn't say.
@@ -48,8 +48,8 @@ priv fn Family.other(f: Family, own: acp.SessionId, message: acp.MessageId) -> a
     f.others.get(message) ?? own.clone()
 }
 
-/// A message from an announced child session, or a chunk more of one. `message_id` is the one the agent gave.
-fn child_message(session: acp.SessionId, message_id: acp.MessageId, text: str) -> Vec<Said> {
-    if text.is_empty() { return [] }
-    [.News(.SubagentMessage { session: session.clone(), message_id: message_id.clone(), text: text.clone() })]
+/// A chunk of a message from an announced child session, or the `whole` message as it is now.
+fn child_message(session: acp.SessionId, message_id: Option<acp.MessageId>, text: str, whole: bool = false) -> Vec<Said> {
+    if text.is_empty() && !whole { return [] }
+    [.News(.SubagentMessage { session: session.clone(), message_id: message_id.clone(), text: text.clone(), whole })]
 }

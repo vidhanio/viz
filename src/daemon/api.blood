@@ -8,6 +8,8 @@ priv const FETCH: u32 = 4
 priv const MAX_ASK: u64 = viz.protocol.LONGEST
 /// Blood's client gives up on a stream after a silent minute.
 priv const HEARTBEAT_MS: u64 = 15_000
+/// How far a client may fall behind before it is cut off. Many tools can end at once, each with what it put out and changed.
+priv const BEHIND_BYTES: u64 = 16 * 1024 * 1024
 
 /// `POST /ask` takes a `Request` and answers with a `Reply`. `GET /updates` streams every `Update`,
 /// numbered: a client that sees a number skipped fell behind, and should open its thread again. `POST /blobs` keeps its body and
@@ -24,7 +26,7 @@ layer Api: http.Exchange needs { http.SseHub } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if is_foreign(req) { return refuse_foreign() }
         if meta.route_id != LISTEN || !http.SseHub.subscribe(meta.conn_id, UPDATES) { return .Abort }
-        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS } }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: HEARTBEAT_MS, max_queue_bytes: BEHIND_BYTES } }
     }
 }
 

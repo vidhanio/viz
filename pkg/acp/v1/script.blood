@@ -40,8 +40,7 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> acp.Effect {
 
 /// Finishes the tool that ran a command, says what it printed, and ends the turn unless it was told to go on.
 pub fn Script.ran(mut s: Script, printed: str) {
-    s.play(.ToolDone { id: "run" })
-    s.say(printed)
+    for beat in s.actor.ran(printed) { s.play(beat) }
     if !s.actor.tireless { s.end(.EndTurn) }
 }
 
@@ -132,6 +131,10 @@ priv fn Script.play(mut s: Script, beat: acp.Beat) {
             s.actor.update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"$title\"}}")
             s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\",\"rawOutput\":{\"exit_code\":$returned}}")
         }
+        .Printed { id, before, more } => s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"content\":[{\"type\":\"content\",\"content\":${acp.text_block("$before$more")}}]}")
+        .Child { id, title, state } => s.actor.introduce(id, title, state)
+        .ChildSays { id, message, text, whole: false } => s.actor.update_in(id, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$message\",\"content\":${acp.text_block(text)}}")
+        .ChildSays { id, message, text, whole: true } => s.actor.update_in(id, "{\"sessionUpdate\":\"session_message\",\"messageId\":\"$message\",\"content\":[${acp.text_block(text)}]}")
         .ToolDone { id } => s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\"}")
         .Usage(usage) => s.actor.update("{\"sessionUpdate\":\"usage_update\",${acp.members(usage)}}")
         .Compaction(status) => if s.tells { s.actor.update("{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c1\",\"status\":\"${status.as_str()}\"}") }

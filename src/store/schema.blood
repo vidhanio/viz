@@ -200,6 +200,11 @@ ALTER TABLE turns ADD COLUMN detail TEXT;
 CREATE INDEX entries_usage ON entries(turn, place) WHERE json_extract(body, '$.kind') = 'usage';
 "#
 
+/// Counts a thread's tools without reading what they did.
+priv const TOOLS: str = r#"
+CREATE INDEX entries_tools ON entries(turn) WHERE json_extract(body, '$.kind') = 'tool';
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -239,5 +244,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 15, name: "moves", up: MOVES.clone() },
         sql.Migration { version: 16, name: "blobs", up: BLOBS.clone() },
         sql.Migration { version: 17, name: "trees", up: TREES.clone() },
+        sql.Migration { version: 18, name: "tools", up: TOOLS.clone() },
     ]
 }

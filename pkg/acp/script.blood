@@ -28,6 +28,8 @@
 ///   crash          exits in the middle of the turn
 ///   run COMMAND    runs a shell command and says what it printed
 ///   work COMMAND   the same, then goes on until it is cancelled
+///   flood N LINES  runs N tools, each of which prints that many lines, half at a time and in green
+///   delegate COMMAND  has a child session run a shell command and say in pieces what it printed, then goes on until it is cancelled
 /// Whoever runs the script improvises an answer to anything else.
 namespace acp
 
@@ -55,6 +57,12 @@ enum Beat {
     /// It ran in a terminal of the agent's.
     Terminal { id: str, title: str, returned: i64 }
     ToolDone { id: str }
+    /// A tool made some `more` text after `before`. v1 always sends all of it.
+    Printed { id: str, before: str, more: str }
+    /// A child session began, or changed. It is `running` or `idle`.
+    Child { id: str, title: str, state: str }
+    /// It says more of a message, or this `whole` one.
+    ChildSays { id: str, message: str, text: str, whole: bool = false }
     Usage(Usage)
     Compaction(CompactionStatus)
     /// Its options, which have changed.
@@ -92,6 +100,8 @@ struct Actor {
     instructions: str = ""
     /// Goes on after the command it runs.
     tireless: bool = false
+    /// The child session that runs the command.
+    child: str = ""
     deaf: bool = false
 }
 
@@ -176,7 +186,24 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         let at = std.text.find(order, " ") ?? 0
         if at > 0 { order = order[at + 1..].clone() }
     }
-    a.tireless = order.starts_with("work ")
+    a.tireless = order.starts_with("work ") || order.starts_with("delegate ")
+    a.child = ""
+    if (try order.strip_prefix("delegate ")) is .Ok(command) {
+        a.child = "helper"
+        let beats: Vec<Beat> = [
+            .Child { id: a.child.clone(), title: "Look around", state: "running" },
+            .Tool { id: "look", title: "Read src/client.blood", kind: .Read, status: .Completed },
+            .Say("Someone is on it."),
+        ]
+        for piece in ["Loo", "king", " ", "around"] { beats.push(.ChildSays { id: a.child.clone(), message: "h1", text: piece.clone() }) }
+        beats.push(.ChildSays { id: a.child.clone(), message: "h2", text: "It pri" })
+        beats.push(.ChildSays { id: a.child.clone(), message: "h1", text: "." })
+        return (beats, .Run { command: std.text.trim(command) })
+    }
+    if (try order.strip_prefix("flood ")) is .Ok(sizes) {
+        let numbers = [std.num.parse_u64(word) ?? 0 for word in std.text.split_whitespace(sizes)]
+        if numbers.len() == 2 { return (flood(numbers[0], numbers[1]), .Nothing) }
+    }
     if order.starts_with("crash ") { return ([], .Exit { stderr: std.text.trim(order[6..]) }) }
     if a.tireless || order.starts_with("run ") {
         return ([.Tool { id: "run", title: "Run a command", kind: .Execute, status: .InProgress }], .Run { command: std.text.trim(order[4..]) })
@@ -226,6 +253,30 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         _ => return ([], .Improvise { prompt: text.clone() })
     }
     (beats, .Nothing)
+}
+
+/// What it does once its command `printed` that. A child session says so itself.
+fn Actor.ran(a: Actor, printed: str) -> Vec<Beat> {
+    if a.child.is_empty() { return [.ToolDone { id: "run" }, .Say(printed.clone())] }
+    [
+        .ChildSays { id: a.child.clone(), message: "h2", text: "It printed: $printed", whole: true },
+        .Child { id: a.child.clone(), title: "Look around", state: "idle" },
+    ]
+}
+
+priv fn flood(tools: u64, lines: u64) -> Vec<Beat> {
+    let halves = ["", ""]
+    for n in 0..lines { halves[if n < lines / 2 { 0u64 } else { 1 }].push("\u{1b}[32mok\u{1b}[0m line ${n + 1}\n") }
+    let beats: Vec<Beat> = []
+    for n in 0..tools {
+        let id = "flood-${n + 1}"
+        beats.push(.Tool { id: id.clone(), title: "Check ${n + 1}", kind: .Other("other"), status: .InProgress })
+        beats.push(.Printed { id: id.clone(), before: "", more: halves[0].clone() })
+        beats.push(.Printed { id: id.clone(), before: halves[0].clone(), more: halves[1].clone() })
+        beats.push(.ToolDone { id })
+    }
+    beats.push(.End { took: .None })
+    beats
 }
 
 priv fn steps_to_fix() -> Plan {
@@ -293,8 +344,15 @@ fn Actor.line(mut a: Actor, text: str) {
     a.out.push_byte('\n')
 }
 
-fn Actor.update(mut a: Actor, body: str) {
-    a.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(a.session)},\"update\":$body}}")
+fn Actor.update(mut a: Actor, body: str) { a.update_in(a.session.clone(), body) }
+
+fn Actor.update_in(mut a: Actor, session: str, body: str) {
+    a.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session)},\"update\":$body}}")
+}
+
+/// Tells of a child session, in the same way in both versions.
+fn Actor.introduce(mut a: Actor, id: str, title: str, state: str) {
+    a.update("{\"sessionUpdate\":\"subagent_update\",\"sessionId\":\"$id\",\"title\":\"$title\",\"state\":{\"state\":\"$state\"}}")
 }
 
 /// Asks the client something, always as `q`.

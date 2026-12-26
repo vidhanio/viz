@@ -47,7 +47,8 @@ pub enum Request {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Ask {
-    Show
+    /// Its latest turns, or those `before` one.
+    Show { before: Option<viz.types.TurnId> = .None }
     /// Has it carry on `to` another machine, in `dir` over there or in that machine's checkout of the same repository.
     Move { to: viz.types.MachineName, dir: Option<str> = .None }
     /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
@@ -164,8 +165,18 @@ pub enum Reply {
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
     Branches { names: Vec<viz.types.BranchName> }
-    /// `followup` is what waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
-    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<Written>, commands: Vec<acp.AvailableCommand> = [] }
+    /// A page of a thread's `turns`. `has_more` if there are older ones, and `turn_count` and `tool_count` are of all of them. `followup` is what
+    /// waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
+    Shown {
+        thread: viz.store.Thread
+        turns: Vec<PastTurn>
+        questions: Vec<Question>
+        followup: Option<Written>
+        commands: Vec<acp.AvailableCommand> = []
+        has_more: bool
+        turn_count: u64
+        tool_count: u64
+    }
     /// This was waiting, and won't run now.
     Unsent { prompt: Written }
     /// `prompt` is what the first of the undone turns was asked.

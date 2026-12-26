@@ -72,8 +72,8 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Stop | Esc twice |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines. One about a page has a link to click |
 | Rename, archive, delete, search saved conversations | `/rename title`, `/archive`, `/delete`, `/search words` |
-| Scroll, return to latest | PgUp / PgDn or wheel, Esc |
-| Show thoughts, commands and long changes in full, or a row each | Ctrl+T, `/details` |
+| Scroll, return to latest | PgUp / PgDn or wheel, Esc. At the top this brings in older turns |
+| Show thoughts, commands, what tools put out and long changes in full, or a row each | Ctrl+T, `/details` |
 | Toggle agents, session | Ctrl+B, Ctrl+R |
 | Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
 
@@ -95,7 +95,12 @@ The session pane shows context, cost and how much came from the prompt cache whe
 compacted, the conversation says so: `Context compacted  180k → 12k`. The pane also shows each plan the agent keeps, of steps or in
 Markdown. In the conversation a plan is a row, and all of it with `/details`.
 
-The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically,
+With `/details` a tool shows the end of what it put out, up to 80 rows, and a session that the agent started for itself shows what it said. viz
+keeps the last 16 KiB of each and says when there was more. The line under the prompt counts the seconds a turn runs, and `/model` lists the
+models you used last first.
+
+The conversation opens on the latest 50 turns, or fewer if they are very long, and the session pane counts all of them. `viz show 12` does the
+same, and says how to see what came before: `viz show --before 340 12`. Narrow terminals hide sidebars automatically,
 and below 64 columns text goes right up to the edges. Ctrl+X lists every key.
 
 ## Worktrees

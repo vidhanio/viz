@@ -106,6 +106,10 @@ priv fn Site.sitting(s: Site) -> Vec<str>
     out.push(s.sees("Session", false))
     out.push(s.sees("echo: update from elsewhere"))
 
+    // Seconds go by on screen while the agent says nothing.
+    s.press(["wait-cancel", "Enter"])
+    for second in ["2s", "3s"] { out.push(s.sees(" · $second")) }
+
     s.press(["C-q"])
     out.push(s.run("for _ in $(seq 150); do tmux -S mux has-session -t app 2>/dev/null || exit 0; sleep 0.02; done; echo viz did not exit"))
     let told = s.run("cat herdr")

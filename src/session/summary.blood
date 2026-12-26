@@ -1,13 +1,12 @@
 namespace viz.session
 
-/// The latest reported context and cache, every plan, plus tools used across the loaded turns.
+/// The latest reported context and cache, and every plan of the turns that are here.
 pub struct Summary {
     pub usage: Option<acp.Usage> = .None
     /// How much of what the last turn read came from the cache, in percent.
     pub cached: Option<u64> = .None
     /// Those that weren't dropped, in the order they came up.
     pub plans: Vec<Planned> = []
-    pub tools: u64 = 0
 }
 
 /// The latest of a plan. Those from before plans had ids are all the same one.
@@ -27,7 +26,6 @@ pub fn Model.summary(s: Model) -> Summary {
     for past in s.turns {
         for entry in past.entries {
             match entry {
-                .Tool { .. } => summary.tools += 1
                 .Usage { context } => summary.usage = .Some(context.clone())
                 .Took { tokens } => summary.cached = tokens.cached()
                 .Plan { id, plan } => summary.follow(id, plan)
@@ -47,6 +45,13 @@ pub fn cost_amount(amount: f64) -> str {
 
 /// The totals reported across a tree, keeping currencies separate.
 pub fn tree_cost(costs: viz.store.Costs) -> str { std.text.join(["${cost_amount(cost.amount)} ${cost.currency}" for cost in costs.tree], " + ") }
+
+/// How long something took, for people: `4s`, `1m 15s`, `1h 2m`.
+pub fn elapsed_text(ms: i64) -> str {
+    let secs = std.num.max(0i64, ms) / 1000
+    if secs < 60 { return "${secs}s" }
+    if secs < 3600 { "${secs / 60}m ${secs % 60}s" } else { "${secs / 3600}h ${secs % 3600 / 60}m" }
+}
 
 /// A number of tokens for people: `840`, `8.2k`, `200k`, `1M`.
 pub fn count(n: u64) -> str {

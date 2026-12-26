@@ -26,5 +26,4 @@ Package {
         Dep { name: "fuzzy", source: .Blood },
     ]
     ffi: Ffi {}
-    test_deps: [Dep { name: "verify", source: .Blood }]
 }

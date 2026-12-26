@@ -1,5 +1,5 @@
 /// Harnesses name the same few tools and inputs in their own ways, so a call is recognised by its name, then by the kind ACP
-/// gives it. Add names and input keys to the tables here, and what the harness really sent to `tools_tests.blood`.
+/// gives it. Add names and input keys to the tables here.
 namespace viz.bridge
 
 /// All that is known of a tool call, whichever version of ACP told it.
@@ -11,6 +11,8 @@ struct Call {
     status: acp.ToolStatus = .Pending
     /// The text it made, the latest `OUTPUT_LIMIT` of it. Nothing else that it makes takes that back.
     words: Option<str> = .None
+    /// It made more than that, and the beginning is gone.
+    cut: bool = false
     paths: Vec<str> = []
     raw_input: Option<str> = .None
     raw_output: Option<str> = .None
@@ -36,19 +38,25 @@ enum Exit {
 fn Call.wrote_text(mut call: Call, text: str) {
     let all = call.words.take() ?? ""
     all.push(text)
-    if all.len() > OUTPUT_LIMIT {
-        let from = all.len() - OUTPUT_LIMIT
-        while !std.text.is_char_boundary(all, from) { from += 1 }
-        all = all[from..].clone()
-    }
-    call.words = .Some(all)
+    let kept = viz.transcript.latest(all, OUTPUT_LIMIT)
+    if kept.len() < all.len() { call.cut = true }
+    call.words = .Some(kept)
+}
+
+/// It is telling what it made from the beginning.
+fn Call.starts_over(mut call: Call) {
+    call.words = .None
+    call.cut = false
 }
 
 /// What to say of `call` as it is now. `root` is where the agent works.
 fn Call.told(mut call: Call, root: str) -> Vec<Said> {
     let act = act_of(call, root)
     let status = status_of(call, act)
-    let said: Vec<Said> = [.News(.Tool { id: call.id.clone(), act, status })]
+    // What it makes while it runs would be stored and sent again for every piece of it.
+    let output: Option<str> = if status.is_over() && call.words is .Some(all) && !std.text.trim(all).is_empty() { .Some(viz.transcript.latest(all)) } else { .None }
+    let truncated = output is .Some(kept) && (call.cut || call.words is .Some(all) && kept.len() < all.len())
+    let said: Vec<Said> = [.News(.Tool { id: call.id.clone(), act, status, output, truncated })]
     let before = std.mem.replace(mut call.wrote, may_have_written(call))
     if call.wrote && !before { said.push(.Wrote(call.id.clone())) }
     said

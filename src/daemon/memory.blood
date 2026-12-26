@@ -16,6 +16,8 @@ priv struct Playing {
     with: Kept<viz.run.Scripted>
     /// What the agent's command waits for.
     calling: Option<viz.types.CallId> = .None
+    /// When its `sleep` is over.
+    wakes_at: Option<u64> = .None
 }
 
 /// A bot that is on Discord, and what it was told to do there but hasn't yet.
@@ -290,7 +292,7 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
 
 /// Whether nothing is on its way to or from any agent, and none has to stop within some time.
 priv fn World.is_silent(w: World) -> bool {
-    !w.playing.any({ p => !p.with.link.is_silent() || p.with.session.is_stopping() || p.calling is .Some })
+    !w.playing.any({ p => !p.with.link.is_silent() || p.with.session.is_stopping() || p.calling is .Some || p.wakes_at is .Some })
 }
 
 /// Whether no turn will move until someone does something. A lane waits a while before it cuts its turn off for a follow-up.
@@ -305,8 +307,10 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     let id = p.turn
     let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, now()), { mut s => p.with.link.exchange(mut s) },
         { step, change => w.workspace.follow(id, step, change, now())? })
+    if p.wakes_at is .Some(at) && std.sys.Clock.now() >= at { p.wakes_at = .None; p.with.link.ran("") }
     if p.with.link.take_command() is .Some(command) {
-        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
+        if command.starts_with("sleep ") { p.wakes_at = .Some(std.sys.Clock.now() + (std.num.parse_u64(command["sleep ".len..]) ?? 0) * 1_000_000_000) }
+        else if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
     }
     let .Some(how) = end else { return false }
     wrap_up(mut w.workspace, id, how, p.trail.changed())?

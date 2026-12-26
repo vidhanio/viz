@@ -260,6 +260,8 @@ pub enum Cli {
     Show {
         @cli.Command(help: "Print only its last turn's last words, and how much it did so far")
         brief: bool
+        @cli.Command(value_name: "TURN", help: "Only turns older than this turn id")
+        before: Option<viz.types.TurnId>
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -411,7 +413,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Repos { on } => .Repos { on: on.clone() }
         .Move { dir, thread, to } => .To { thread, ask: .Move { to: to.clone(), dir: dir.clone() } }
         .Search { words } => .Search { query: std.text.join(words, " ") }
-        .Show { thread, .. } => .To { thread, ask: .Show }
+        .Show { thread, before, .. } => .To { thread, ask: .Show { before } }
         .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }
         .Archive { undo, thread } => .To { thread, ask: .Archive { archived: !undo } }
         .Delete { thread } => .To { thread, ask: .Delete }

@@ -173,6 +173,8 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
         if w.live[i].unsaved != .Some(place) { w.save_streamed(i)? }
         match w.live[i].transcript.entries()[place] {
             .Text { .. } | .Thought { .. } => w.live[i].unsaved = .Some(place)
+            // It comes in pieces too.
+            .Subagent { .. } if news is .SubagentMessage { .. } => w.live[i].unsaved = .Some(place)
             entry => viz.store.save_entry(turn, place, entry)?
         }
         if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
@@ -185,7 +187,7 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
             w.live[i].reported_cost = context.cost.clone()
             w.thread_changed(thread)?
         }
-        .Tool { .. } | .Compaction { .. } => {
+        .Tool { .. } | .Subagent(_) | .Compaction { .. } => {
             if !w.live[i].transcript.at_rest() { w.live[i].lane.note_busy() }
             else if w.live[i].lane.note_rest(now) { w.live[i].commands.push(.Cancel) }
         }
@@ -286,8 +288,14 @@ fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> { w.l
 
 fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> { w.live.find_index({ live => live.turn == turn }) }
 
-/// How many of its latest turns a thread is shown with.
+/// How many turns a thread is shown with at once.
 priv const SHOWN: u64 = 50
+
+/// How many bytes they may take, except that there is always one. A client takes no answer of more than 8 MiB.
+priv const PAGE_BYTES: u64 = 6 * 1024 * 1024
+
+/// How many of those may be what tools did and put out, the latest first.
+priv const WORK_BYTES: u64 = 2 * 1024 * 1024
 
 priv fn Workspace.has_questions(w: Workspace, id: viz.types.ThreadId) -> bool {
     if w.find(id) is .Some(i) { !w.live[i].questions.is_empty() } else { false }
@@ -310,21 +318,33 @@ fn Workspace.listed(w: Workspace, id: viz.types.ThreadId) -> Option<viz.store.Th
     .Some(shown)
 }
 
-fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+fn Workspace.show(w: Workspace, id: viz.types.ThreadId, before: Option<viz.types.TurnId>) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let .Some(thread) = w.listed(id)? else { return refused("there is no thread $id") }
+    let known = viz.store.turns(id, before, SHOWN + 1)?
     let turns: Vec<viz.protocol.PastTurn> = []
-    for turn in viz.store.turns(id, .None, SHOWN)? {
+    let (page, work) = (PAGE_BYTES, WORK_BYTES)
+    let at = known.len()
+    while at > 0 && turns.len() < SHOWN {
+        let turn = known[at - 1]
         let entries = match w.find_turn(turn.id) {
             .Some(i) => w.live[i].transcript.entries().to_vec()
             .None => viz.store.entries(turn.id)?
         }
-        turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries })
+        for n in 0..entries.len() { entries[entries.len() - 1 - n].fit(mut work) }
+        let past = viz.protocol.PastTurn { turn: turn.clone(), entries }
+        let bytes = std.json.encode(past).len()
+        if bytes > page && !turns.is_empty() { break }
+        page = std.u64.saturating_sub(page, bytes)
+        turns.push(past)
+        at -= 1
     }
+    turns.reverse()
+    let (turn_count, tool_count) = viz.store.totals(id)?
     let (questions, followup): (Vec<viz.protocol.Question>, Option<viz.protocol.Written>) = match w.find(id) {
         .Some(i) => (w.live[i].open_questions(), w.live[i].lane.followup.clone())
         .None => ([], .None)
     }
-    .Shown { commands: w.callable(id, thread.harness), thread, turns, questions, followup }
+    .Shown { commands: w.callable(id, thread.harness), thread, turns, questions, followup, has_more: at > 0, turn_count, tool_count }
 }
 
 fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply

@@ -45,7 +45,7 @@ fn sh(line: str, thread: Option<viz.types.ThreadId> = .None) -> str
 
 /// How each of a thread's turns went.
 priv fn statuses(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
-    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? {
+    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? {
         .Shown { turns, .. } => std.text.join(["${past.turn.status()}" for past in turns], " ")
         _ => "not a thread"
     }
@@ -332,7 +332,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
             let _ = sh("stop $id")?
             settle()
             let recorded: Vec<str> = []
-            if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? is .Shown { turns, .. } {
+            if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? is .Shown { turns, .. } {
                 for entry in turns[0].entries { if entry is .Changed { change } { for file in change.files { recorded.push(file.path.clone()) } } }
             }
             assert recorded == ["late"]
@@ -486,7 +486,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
 
 /// What a thread's harness can be called to do.
 priv fn callable(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
-    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? {
+    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? {
         .Shown { commands, .. } => std.text.join([c.name.clone() for c in commands], " ")
         _ => "not a thread"
     }
@@ -726,7 +726,7 @@ test "what is attached reaches the agent in the order it was written, in either 
             ]
             assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt, anchors: anchors.clone() } })? == .Done
             assert sh("wait $id")?.contains("echo: compare \n[link src/screen.blood file:///repo/src/screen.blood]\n with \n$image\n please")
-            let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread, ask: .Show })? else { fail std.NotFound {} }
+            let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread, ask: .Show {} })? else { fail std.NotFound {} }
             assert turns[1].turn.anchors[0] == anchors[0]
             assert turns[1].turn.anchors[1].target is .Blob { mime: "image/png", .. }
 
@@ -1149,7 +1149,7 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
 
 priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
     match ask {
-        .Show => .ByCli("show 1")
+        .Show { .. } => .ByCli("show --before 2 1")
         .Send { .. } => .ByCli("send --now 1 hello")
         .Files { .. } => .ByCli("files --thread 1 screen")
         .Hurry => .ByCli("hurry 1")
@@ -1236,7 +1236,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
             harness: .Some(mock.clone()), title: "t", picks: [],
         } },
         .SearchHere { query: "q" },
-        .To { thread, ask: .Show },
+        .To { thread, ask: .Show { before: .Some(turn) } },
         .To { thread, ask: .Send { prompt: "hello", hurry: true } },
         .To { thread, ask: .Files { query: "screen" } },
         .To { thread, ask: .Hurry },
@@ -1343,7 +1343,7 @@ test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty b
             // 1. Squash land on a linked worktree.
             let sq = sh("new --branch feat/squash 'Squash work'")?
             let sq_id = viz.types.ThreadId.new(std.num.parse_i64(sq)?)
-            let .Shown { thread: sq_thread, .. } = viz.client.Daemon.ask(.To { thread: sq_id, ask: .Show })? else { assert false; return }
+            let .Shown { thread: sq_thread, .. } = viz.client.Daemon.ask(.To { thread: sq_id, ask: .Show {} })? else { assert false; return }
             let sq_dir = sq_thread.cwd.clone()
             works_through(sq, ["echo a > one", "git commit One", "echo b > two", "git commit Two"])?
 
@@ -1402,7 +1402,7 @@ test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty b
             // 3. Conflict detection returns conflicting files with ZERO files modified, and --force clears unmerged worktree.
             let cf = sh("new --branch feat/conflict 'Conflict work'")?
             let cf_id = viz.types.ThreadId.new(std.num.parse_i64(cf)?)
-            let .Shown { thread: cf_thread, .. } = viz.client.Daemon.ask(.To { thread: cf_id, ask: .Show })? else { assert false; return }
+            let .Shown { thread: cf_thread, .. } = viz.client.Daemon.ask(.To { thread: cf_id, ask: .Show {} })? else { assert false; return }
             let cf_dir = cf_thread.cwd.clone()
             works_through(cf, ["echo from-branch > shared", "git commit Branch edit"])?
             std.sys.write_text("/repo/shared", "from-main\n")?
@@ -1438,7 +1438,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
                 provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
                     wt = sh("new --branch feat/fault Fault")?
                     let wt_id = viz.types.ThreadId.new(std.num.parse_i64(wt)?)
-                    let .Shown { thread: wt_thread, .. } = viz.client.Daemon.ask(.To { thread: wt_id, ask: .Show })? else { assert false; return }
+                    let .Shown { thread: wt_thread, .. } = viz.client.Daemon.ask(.To { thread: wt_id, ask: .Show {} })? else { assert false; return }
                     wt_dir = wt_thread.cwd.clone()
                     std.sys.write_text("$wt_dir/added", "hello\n")?
                     let wt_repo = viz.git.MemRepo.around(wt_dir)? ?? fail std.NotFound {}
@@ -1709,6 +1709,146 @@ test "usage limits are what the providers of configured harnesses said, and nobo
                     assert sh("limits")? == silence
                 }
             }
+        }
+    }
+}
+
+/// Lets the 30 seconds of a `sleep 30` go by.
+priv fn sleep_it_off() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(30)) }
+
+/// What a thread is shown with.
+priv fn page(thread: viz.types.ThreadId, before: Option<viz.types.TurnId> = .None) -> viz.protocol.Reply needs { viz.client.Daemon } fails { viz.client.Error } {
+    viz.client.Daemon.ask(.To { thread, ask: .Show { before } })?
+}
+
+test "a child session's words come together as it said them, and a message waits for it, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            for harness in ["mock", "spare"] {
+                let id = sh("new --harness $harness helped")?
+                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let _ = sh("send $id 'delegate sleep 30'")?
+                let _ = sh("send $id meanwhile")?
+                settle()
+                // A tool of its own is over and it spoke since, but its child still works.
+                let .Shown { turns, followup, tool_count, .. } = page(thread)? else { assert false; return }
+                assert turns.len() == 1 && turns[0].turn.ending is .None && followup is .Some && tool_count == 1
+                let children = [entry.clone() for entry in turns[0].entries if entry is .Subagent { .. }]
+                assert children.len() == 1
+                if children[0] is .Subagent { title, status, messages, truncated, .. } {
+                    assert title == .Some("Look around") && status == .InProgress && !truncated
+                    assert [one.text.clone() for one in messages] == ["Looking around.", "It pri"]
+                }
+                sleep_it_off()
+                settle()
+                assert statuses(id)? == "cancelled completed"
+                let shown = sh("show $id")?
+                // The whole message took the place of what was heard of it.
+                assert shown.contains("- Subagent: Look around (completed)\n\n  > Looking around.\n  > It printed:")
+                assert !shown.contains("It pri\n") && shown.contains("echo: meanwhile")
+            }
+        }
+    }
+}
+
+test "however much tools put out, a thread opens with the end of what the latest ones did, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new flooded")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id 'flood 1 40'")?
+            // Nothing that a tool makes is stored or sent before it is over.
+            let early = 0u64
+            let _ = try viz.client.Daemon.listen() { news =>
+                if news is .Changed(.In { event: .Entry { entry: .Tool { status, output, .. }, .. }, .. }) && !status.is_over() && output is .Some { early += 1 }
+                true
+            }
+            assert early == 0
+            let .Shown { turns: small, .. } = page(thread)? else { assert false; return }
+            assert small[0].entries[0] is .Tool { output: .Some(all), truncated: false, .. } && all.contains("line 1\n") && all.contains("line 40\n")
+
+            let _ = sh("send $id 'flood 160 900'")?
+            settle()
+            let reply = page(thread)?
+            assert std.json.encode(reply).len() < 4 * 1024 * 1024
+            let .Shown { turns, has_more, turn_count, tool_count, .. } = reply else { assert false; return }
+            assert turns.len() == 2 && !has_more && turn_count == 2 && tool_count == 161
+            let entries = turns[1].entries
+            assert entries.len() == 160 && entries.all({ e => e is .Tool { truncated: true, .. } })
+            assert entries[159] is .Tool { output: .Some(last), .. } && last.len() <= viz.transcript.OUTPUT_KEPT && last.contains("line 900\n") && !last.contains("line 1\n")
+            assert entries[0] is .Tool { output: .None, .. }
+            assert sh("show $id")?.contains("- Check 160 (completed)")
+        }
+    }
+}
+
+test "however much changed, a thread opens with the latest patches, and lists the files of the others" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let id = sh("new edited")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let patch = std.text.repeat("+ more\n", 30_000)
+            for n in 0..60 {
+                let turn = viz.store.start_turn(thread, "edit $n", .None, viz.types.Moment { ms: 1000 })?
+                viz.store.save_entry(turn, 0, .Changed { change: viz.change.Change { files: [viz.change.File { path: "big", added: 30_000 }], patch: patch.clone() } })?
+                viz.store.save_entry(turn, 1, .Text { text: std.text.repeat("word ", 40_000) })?
+                viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 2000 })?
+            }
+            let reply = page(thread)?
+            assert std.json.encode(reply).len() < 7 * 1024 * 1024
+            // Not even fifty turns fit, and the rest is a page further.
+            let .Shown { turns, has_more, turn_count, .. } = reply else { assert false; return }
+            assert has_more && turns.len() < 50 && turns.len() > 10 && turn_count == 60
+            let last = turns[turns.len() - 1]
+            assert last.turn.prompt == "edit 59" && last.entries[0] is .Changed { change } && !change.patch.is_empty()
+            assert turns[0].entries[0] is .Changed { change } && change.patch.is_empty() && change.files.len() == 1
+            let .Shown { turns: older, .. } = page(thread, .Some(turns[0].turn.id))? else { assert false; return }
+            assert older[older.len() - 1].turn.id < turns[0].turn.id && !older.is_empty()
+        }
+    }
+}
+
+test "a long thread is shown a page at a time, and says how to see what came before" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let id = sh("new long")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id preview")?
+            settle()
+            assert !sh("show $id")?.contains("--before")
+            for n in 1..56 {
+                let turn = viz.store.start_turn(thread, "msg-$n", .None, viz.types.Moment { ms: 1000 })?
+                viz.store.save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "Check" }, status: .Completed })?
+                viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 2000 })?
+            }
+            let .Shown { turns, has_more, turn_count, tool_count, .. } = page(thread)? else { assert false; return }
+            assert turns.len() == 50 && has_more && turn_count == 56 && tool_count == 56
+            let hint = "viz show --before ${turns[0].turn.id} $id"
+            assert sh("show $id")?.starts_with("# older turns: $hint\n")
+            let older = sh(hint["viz ".len..].clone())?
+            assert older.contains("> preview") && older.contains("> msg-5\n") && !older.contains("> msg-6\n") && !older.contains("--before")
+            // Who waits for a thread only gets its last turn, and no such advice.
+            assert !sh("wait $id")?.contains("--before")
         }
     }
 }

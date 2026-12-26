@@ -2,7 +2,7 @@
 namespace viz.daemon
 
 /// Answers every prompt, except that it lingers over one that says so until it is cancelled. It writes a file when told to scribble,
-/// and always writes down who it is, and every prompt with an image. A commit message is only for someone in an empty folder of its own.
+/// and always writes down who it is, and every prompt with an image. `flood` runs 160 tools that put out 64 KiB each. A commit message is only for someone in an empty folder of its own.
 priv const AGENT: str = r#"
 echo $$ >>"${0%/*}/pids"; echo "$$ $PWD" >>"${0%/*}/homes"
 options() { printf '"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"small","name":"Small"},{"value":"large","name":"Large"}]}]' "$1"; }
@@ -20,6 +20,13 @@ while read -r line; do
     *'commit message only'*)
       [ -z "$(ls -A)" ] && said=Drafted || said="Among files"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$said"
+      answer "$id" '{"stopReason":"end_turn"}';;
+    *flood*)
+      text=$(printf '%65000s' '' | tr ' ' x); i=0
+      while [ $i -lt 160 ]; do
+        i=$((i+1))
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"%s","title":"Look %s","kind":"read","status":"completed","content":[{"type":"content","content":{"type":"text","text":"%s"}}]}}}\n' $i $i "$text"
+      done
       answer "$id" '{"stopReason":"end_turn"}';;
     *noisy*) printf 'discard me%131072s\n  missing API key  \n' '' >&2; exit 7;;
     *warn-then-ok*) printf 'turn-1-stale-warning\n' >&2; answer "$id" '{"stopReason":"end_turn"}';;
@@ -386,7 +393,7 @@ git add -A; git commit -qm Begin
     // 1. Real squash land on a real linked worktree, then clear removes worktree & branch.
     let w1 = viz.protocol.Wish { from: repo.clone(), title: "sq", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/sq")) }) }
     let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: w1 })? else { return ["land: no wt1"] }
-    let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show })? else { return ["land: no show1"] }
+    let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show {} })? else { return ["land: no show1"] }
     let wt1 = t1_info.cwd.clone()
     let mk1 = shell_out(r#"
 set -e; cd "$1"
@@ -417,7 +424,7 @@ echo b > two; git add two; git -c user.name=t -c user.email=t@example.com -c com
     // 2. Real keep-commits land preserves individual commits, then clear removes worktree & branch.
     let w2 = viz.protocol.Wish { from: repo.clone(), title: "kc", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/kc")) }) }
     let .Created { thread: t2 } = viz.client.Daemon.ask(.Create { wish: w2 })? else { return ["land: no wt2"] }
-    let .Shown { thread: t2_info, .. } = viz.client.Daemon.ask(.To { thread: t2, ask: .Show })? else { return ["land: no show2"] }
+    let .Shown { thread: t2_info, .. } = viz.client.Daemon.ask(.To { thread: t2, ask: .Show {} })? else { return ["land: no show2"] }
     let wt2 = t2_info.cwd.clone()
     let mk2 = shell_out(r#"
 set -e; cd "$1"
@@ -435,7 +442,7 @@ echo d > four; git add four; git -c user.name=t -c user.email=t@example.com -c c
     // 3. Real `git merge-tree` dry-run conflict leaves ZERO modified files in either checkout!
     let w3 = viz.protocol.Wish { from: repo.clone(), title: "cf", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/cf")) }) }
     let .Created { thread: t3 } = viz.client.Daemon.ask(.Create { wish: w3 })? else { return ["land: no wt3"] }
-    let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show })? else { return ["land: no show3"] }
+    let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show {} })? else { return ["land: no show3"] }
     let wt3 = t3_info.cwd.clone()
     let mk3 = shell_out(r#"
 set -e
@@ -591,8 +598,8 @@ priv fn copied_work(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Pro
     let release = viz.git.NewWorktree { base: .Some(viz.types.BranchName.new("release")), copy_uncommitted: true }
     let copy = viz.protocol.Wish { from: "$dir/work", title: "Try again", worktree: .Some(release) }
     let answer = viz.client.Daemon.ask(.Create { wish: copy })?
-    let .Created { thread: forked } = answer else { return ["copy failed: $answer"] }
-    let .Shown { thread: linked, .. } = viz.client.Daemon.ask(.To { thread: forked, ask: .Show })? else { return ["no copied thread"] }
+    let .Created { thread: copied } = answer else { return ["copy failed: $answer"] }
+    let .Shown { thread: linked, .. } = viz.client.Daemon.ask(.To { thread: copied, ask: .Show {} })? else { return ["no copied thread"] }
     let check = shell_out(r#"
 set -e
 cd "$1/work"
@@ -763,7 +770,7 @@ priv fn went(thread: viz.types.ThreadId, want: str) -> str needs { viz.client.Da
     let behind = 0u64
     viz.client.Daemon.listen() { news =>
         if news is .Behind { behind += 1 }
-        if (try viz.client.Daemon.ask(.To { thread, ask: .Show })) is .Ok(.Shown { turns, .. }) {
+        if (try viz.client.Daemon.ask(.To { thread, ask: .Show {} })) is .Ok(.Shown { turns, .. }) {
             seen = std.text.join(["${past.turn.status()}" for past in turns], " ")
         }
         seen != want && (seen.is_empty() || seen.contains("running"))
@@ -839,7 +846,7 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move landed)
     let noisy = starts(dir, "noisy")?
     out.push(went(noisy, "failed")?)
-    if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show })? is .Shown { turns, .. } {
+    if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
             if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
@@ -848,17 +855,25 @@ priv fn works(dir: str) -> Vec<str>
     let _ = went(warm, "completed")?
     let _ = viz.client.Daemon.ask(.To { thread: warm, ask: .Send { prompt: "crash-quiet" } })?
     out.push(went(warm, "completed failed")?)
-    if viz.client.Daemon.ask(.To { thread: warm, ask: .Show })? is .Shown { turns, .. } {
+    if viz.client.Daemon.ask(.To { thread: warm, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
             if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
     }
     let late = starts(dir, "late-stderr")?
     let _ = went(late, "failed")?
-    if viz.client.Daemon.ask(.To { thread: late, ask: .Show })? is .Shown { turns, .. } {
+    if viz.client.Daemon.ask(.To { thread: late, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
             if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
+    }
+    // Ten megabytes, and a client takes an answer of eight.
+    let flooded = starts(dir, "flood")?
+    for look in ["wait", "show"] {
+        let printed: Option<str> = try sh("$look $flooded")
+        let all = printed ?? "it failed"
+        if all.len() < 300 { out.push(all.clone()) }
+        out.push("$look: ${[line.len() for line in std.text.lines(all) if line.ends_with("(completed)")].len()} tools")
     }
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
@@ -980,7 +995,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 }
                 let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", "attached: completed completed, but that is over 20 MiB, the most viz attaches", std.text.join(["running" for _ in 0..12], " "),
                     "failed", "the harness exited before finishing: missing API key", "completed failed", "the harness exited before finishing", "the harness exited before finishing: late-stderr-line",
-                    "another daemon: taken", "another protocol: 426", "nonsense: 422", "trees: 200 422", "a blob too big: 413"] }
+                    "wait: 160 tools", "show: 160 tools", "another daemon: taken", "another protocol: 426", "nonsense: 422", "trees: 200 422", "a blob too big: 413"] }
                 if seen is .Err(e) { std.sys.Stdio.eprintln("client: $e, server: $ended") }
                 let found = seen?
                 for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
@@ -1063,7 +1078,7 @@ test "a branch moves between real repositories with its commits, and staged and 
                         assert shell_out(PORTRAIT, ["$dir/near"]) == before && !sh("threads")?.contains("@laptop")
                         assert sh("move --dir $dir/far $id laptop")? == ""
                         settle()
-                        let .Shown { thread, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? else { assert false; return }
+                        let .Shown { thread, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? else { assert false; return }
                         assert thread.cwd.starts_with("$dir/there/worktrees/") && thread.repo == "$dir/far"
                         assert shell_out(PORTRAIT, [thread.cwd.clone()]) == before
                         assert shell_out(r#"test -e "$1/skipped.log" && echo ignored"#, [thread.cwd.clone()]) == ""

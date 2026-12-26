@@ -82,8 +82,14 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
   doesn't answer keeps its last numbers. `viz.limits.Limits` is the service, and `serve_tests.blood` runs its real layer against a local server.
 
 ### 7. Polish
-- **Screen cleanup & comfort:** Expandable tool output; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.
-- **Start migrations afresh:** once every machine's database is at version 9, the schema can be one text again. Replaying nine steps is
+- [x] **Screen cleanup & comfort:** what tools put out and child sessions say (`Ctrl+T`), the seconds a turn runs, recent models first in `/model`,
+  and turns past the latest page (`PageUp`, the wheel, `viz show --before TURN`).
+- [x] **A thread can always be opened:** a tool's output is stored once, when it is over, and only the last 16 KiB of it. A page of a thread has at most 50
+  turns, 2 MiB of outputs and patches with the latest first, and 6 MiB in all. A client takes no more than 8 MiB.
+- [x] **Child sessions count as work:** what waits for a turn goes in once they are done, as with tools.
+- **Dropped: forking a thread.** The owner has no use for it.
+- **Left:** a live test against Claude, Codex and real Discord bots.
+- **Start migrations afresh:** once every machine's database is at version 18, the schema can be one text again. Replaying the steps is
   about half of what `blood test` does.
 
 ## Owner decisions

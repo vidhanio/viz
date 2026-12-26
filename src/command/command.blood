@@ -29,7 +29,7 @@ pub fn run(typed: Cli, here: Here)
                 for line in if brief { brief_lines(reply)? } else { lines(reply, true)? } { print(line)? }
             }
         }
-        .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show })?)? { print(line)? }
+        .Show { brief: true, before, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show { before } })?)? { print(line)? }
         .Watch => watch()?
         .Pr { title: .None, body, draft, seen, thread } => {
             let seen: Option<viz.git.Seen> = if seen is .Some(_) { seen.clone() } else {
@@ -106,8 +106,9 @@ priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> 
             out
         }
         .Unsent { prompt } => [prompt.text.clone()]
-        .Shown { thread, turns, questions, followup, .. } => {
-            let out = [turn_text(turns, i) for i in 0..turns.len()]
+        .Shown { thread, turns, questions, followup, has_more, .. } => {
+            let out: Vec<str> = if has_more && !turns.is_empty() { ["# older turns: viz show --before ${turns[0].turn.id} ${thread.id}\n"] } else { [] }
+            for i in 0..turns.len() { out.push(turn_text(turns, i)) }
             for question in questions { out.push(question_text(question)) }
             if followup is .Some(prompt) { out.push("*waiting:* ${prompt.text}") }
             if !waiting {
@@ -198,8 +199,8 @@ priv fn wait(threads: [viz.types.ThreadId], any: bool) -> Vec<viz.protocol.Reply
     viz.client.Daemon.listen() { news =>
         for id in threads {
             if ready.contains(id) || !concerns(news, id) { continue }
-            let reply = viz.client.Daemon.ask(.To { thread: id, ask: .Show }) catch { e => { problem = .Some(e); return false } }
-            let .Shown { thread, turns, questions, followup, commands } = reply else {
+            let reply = viz.client.Daemon.ask(.To { thread: id, ask: .Show {} }) catch { e => { problem = .Some(e); return false } }
+            let .Shown { thread, turns, questions, followup, commands, turn_count, tool_count, .. } = reply else {
                 ready.insert(id, reply.clone())
                 return false
             }
@@ -209,7 +210,7 @@ priv fn wait(threads: [viz.types.ThreadId], any: bool) -> Vec<viz.protocol.Reply
                 if questions.is_empty() && turn.turn.ending is .None { continue }
                 last.push(turn.clone())
             }
-            ready.insert(id, .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone() })
+            ready.insert(id, .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone(), has_more: false, turn_count, tool_count })
             if any { return false }
         }
         threads.any({ id => !ready.contains(id) })
@@ -250,8 +251,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     }
     if !said.is_empty() { words = said }
     let until = if past.turn.ending is .Some(ending) { ending.at } else { now }
-    let seconds = std.num.max(0i64, until.ms - past.turn.started_at.ms) / 1000
-    let took = if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" }
+    let took = viz.session.elapsed_text(until.ms - past.turn.started_at.ms)
     let why = if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { ": $error" } else { "" }
     let now_doing = if doing.is_empty() { "" } else { " · $doing" }
     let head = "*${past.turn.status()}$why · $took · $calls ${if calls == 1 { "tool" } else { "tools" }}$now_doing*"
@@ -330,6 +330,11 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
                 if act.only_changed(files) is .Some { "- $title${viz.change.count_lines(files)} (${status.as_str()})" }
                 else if files.is_empty() { "- $title (${status.as_str()})" }
                 else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
+            }
+            .Subagent { title, status, messages, truncated, .. } => {
+                let said = std.text.join([one.text.clone() for one in messages], "\n")
+                let head = "- Subagent: ${title ?? "Subagent"} (${status.as_str()})"
+                if std.text.trim(said).is_empty() { head } else { "$head\n\n  > ${if truncated { "…" } else { "" }}${std.text.trim(said).replace("\n", "\n  > ")}" }
             }
             .Changed { change } => "- ${viz.change.describe(change.files)}"
             .Plan { plan: .Markdown { content, path }, .. } => if path is .Some(file) { "*plan in $file*\n\n$content" } else { "*plan*\n\n$content" }

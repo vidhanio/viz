@@ -60,7 +60,7 @@ and `terminal_tests` for real OS/process boundaries.
 
 | Stand-in | Use it for |
 |---|---|
-| `acp.v1.Script` / `acp.v2.Script` | The agent's side of ACP v1 or v2 inside `InMemory`. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `compact`, `shrink`, `plans`, `visit`, `run CMD`, `work CMD`, `title`, `notice`, etc. What isn't in it is `Effect.Improvise`: `viz.run.Scripted` repeats it, with `[image image/png, 70 bytes]` or `[link NAME URI]` for what is attached, or says `Change FILE` of the first file when asked for a commit message |
+| `acp.v1.Script` / `acp.v2.Script` | The agent's side of ACP v1 or v2 inside `InMemory`. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `compact`, `shrink`, `plans`, `visit`, `run CMD`, `work CMD`, `title`, `notice`, `flood TOOLS LINES`, `delegate CMD`, etc. What isn't in it is `Effect.Improvise`: `viz.run.Scripted` repeats it, with `[image image/png, 70 bytes]` or `[link NAME URI]` for what is attached, or says `Change FILE` of the first file when asked for a commit message |
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, store, bridge, git, timers and scripts (ACP v1 when the command has `--v1`, no images with `--blind`). Drive it with `sh("send $id hi")` or the real `Screen`. Provide it twice over one database for a restart |
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines |
 | `viz.blobs.Blobs.Memory` | The files of what is attached. Each machine needs its own |

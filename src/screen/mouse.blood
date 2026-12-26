@@ -35,7 +35,7 @@ priv fn Pane.row(p: Pane, c: Cell, rows: u64) -> u64 { std.num.min(std.u64.satur
 fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_ns: u64) -> Effect {
     if s.panel.area.holds(cell) && kind == terminal.MOUSE_SCROLL_UP { s.panel.scroll(.Up, WHEEL); return .Draw }
     if s.panel.area.holds(cell) && kind == terminal.MOUSE_SCROLL_DOWN { s.panel.scroll(.Down, WHEEL); return .Draw }
-    if kind == terminal.MOUSE_SCROLL_UP { s.scroll += WHEEL; return .Draw }
+    if kind == terminal.MOUSE_SCROLL_UP { return s.scroll_up(WHEEL) }
     if kind == terminal.MOUSE_SCROLL_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, WHEEL); return .Draw }
     if kind == terminal.MOUSE_DRAG && s.held is .Some(held) { s.drag(held, cell); return .Draw }
     if kind == terminal.MOUSE_RELEASE && s.held is .Some(held) {

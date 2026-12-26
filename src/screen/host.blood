@@ -71,6 +71,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
 
 priv const MAX_RX_BATCH: u64 = 64
 priv const SETTLE_RETRY_NS: u64 = 16_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
 priv const MINUTE_NS: u64 = 60_000_000_000
 
 /// Runs one terminal session until quit or `$EDITOR` handoff, using `render_with_canvas` so OSC 8 links
@@ -115,8 +116,9 @@ priv fn run_screen(
             if !rt.flush(mut h) { status = 1; break }
             if rt.is_dirty() { retry_dl = h.now() + SETTLE_RETRY_NS }
         }
-        // What was `now` is `1m` ago a minute later.
-        let deadline = rt.keys.wait_deadline(if retry_dl > 0 { retry_dl } else { h.now() + MINUTE_NS })
+        // What was `now` is `1m` ago a minute later, and how long a turn runs is told in seconds.
+        let stale = h.now() + if s.model.running_since() is .Some { SECOND_NS } else { MINUTE_NS }
+        let deadline = rt.keys.wait_deadline(if retry_dl > 0 { retry_dl } else { stale })
         rt.compact_rx()
         let fresh = rt.rx.len()
         let ready = rt.poll_host(mut h, wake, if more_rx { 1u64 } else { deadline }, mut scratch)
@@ -298,6 +300,8 @@ priv fn run_errands(errands: std.sync.Channel<Errand>, messages: std.sync.Channe
 /// Takes in what came of `request`.
 fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: After) -> Effect {
     if s.doing == .Some(request.clone()) { s.doing = .None }
+    // However that went, it can be asked for again.
+    if request is .To { thread, ask: .Show { before: .Some(_) } } && s.model.active == .Some(thread) { s.model.loading_older = false }
     if s.naming == .Some(request.clone()) {
         s.naming = .None
         let next = s.answered(request, reply, after)

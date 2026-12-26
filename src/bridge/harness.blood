@@ -96,16 +96,17 @@ pub enum News {
     Thought { id: Option<acp.MessageId> = .None, text: str }
     /// A message or a thought now says this instead, or nothing any more.
     Rewritten { id: acp.MessageId, thinking: bool, text: str }
-    /// A tool call started or changed. This is all of it, as it is now.
-    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus }
+    /// A tool call started or changed. This is all of it, as it is now. It has `output` once it is over, only the end of it if `truncated`.
+    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, output: Option<str> = .None, truncated: bool = false }
     /// All of a plan, as it is now.
     Plan { id: acp.PlanId, plan: viz.transcript.Plan }
     /// This plan was dropped, if there was one.
     PlanRemoved(acp.PlanId)
     /// A child session began, or changed. This is all of it, as it is now.
     Subagent(acp.SubagentUpdate)
-    /// A message to or from another session: in a child that was announced, or in viz's own.
-    SubagentMessage { session: acp.SessionId, message_id: acp.MessageId, text: str }
+    /// More of a message to or from another session, or the `whole` of it: in a child that was announced, or in viz's own. Without an
+    /// id it goes on with whatever that session said last.
+    SubagentMessage { session: acp.SessionId, message_id: Option<acp.MessageId>, text: str, whole: bool = false }
     /// How full the context is, and what the session has cost.
     Context(acp.Usage)
     /// A title the harness chose for its session.

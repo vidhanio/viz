@@ -377,14 +377,14 @@ priv fn V2Conn.child(mut c: V2Conn, session: acp.SessionId, update: acp.v2.Sessi
         .SubagentUpdate(change) => c.family.announced(change),
         .SessionMessage(message) => {
             let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
-            child_message(session, message.message_id, text)
+            child_message(session, .Some(message.message_id.clone()), text, true)
         }
-        .SessionMessageChunk(chunk) => child_message(session, chunk.message_id, text_of([chunk.content.clone()])),
+        .SessionMessageChunk(chunk) => child_message(session, .Some(chunk.message_id.clone()), text_of([chunk.content.clone()])),
         .AgentMessage(message) => {
             let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
-            child_message(session, message.message_id, text)
+            child_message(session, .Some(message.message_id.clone()), text, true)
         }
-        .AgentMessageChunk(chunk) => child_message(session, chunk.message_id, text_of([chunk.content.clone()])),
+        .AgentMessageChunk(chunk) => child_message(session, .Some(chunk.message_id.clone()), text_of([chunk.content.clone()])),
         _ => []
     }
 }
@@ -490,7 +490,7 @@ priv fn V2Conn.patch(mut c: V2Conn, change: acp.v2.ToolCallUpdate) -> Vec<Said> 
         .Set(controls) => call.cancel = controls.cancel is .Some(_)
     }
     if call.status.is_over() { call.cancel = false }
-    if !(change.content is .Keep) { call.words = .None; call.terminal = .None; call.exit = .None }
+    if !(change.content is .Keep) { call.starts_over(); call.terminal = .None; call.exit = .None }
     if change.content is .Set(content) { for one in content { c.made(mut call, one) } }
     let said = call.told(c.root)
     c.calls.insert(change.tool_call_id.clone(), call)
