@@ -117,8 +117,8 @@ test "settings change the same way in either version" {
 test "a harness only claims what its version has" {
     let (old, _, _) = opened(.V1)?
     let (new, _, _) = opened(.V2)?
-    assert old.capabilities() == Capabilities { instructions: true, titles: true }
-    assert new.capabilities() == Capabilities { instructions: true, titles: true, states: true }
+    assert old.capabilities() == Capabilities { instructions: true, titles: true, options: true, close: true, delete: true }
+    assert new.capabilities() == Capabilities { instructions: true, titles: true, states: true, options: true, close: true, delete: true }
 }
 
 test "instructions go where the harness takes them, in either version" {
@@ -643,4 +643,219 @@ test "a harness that takes titles is told the owner's, and one that doesn't is l
     let _ = method_of(mut new)
     new.set_title("New")
     assert sent(mut new) == ""
+}
+
+priv fn manual(version: acp.ProtocolVersion, origin: Origin, brief: Option<str>, agent: str, initial: Vec<acp.InitialConfigOption> = []) -> Harness fails { acp.Error } {
+    let h = Harness.open("/work", origin, brief, version, initial)?
+    let _ = h.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$agent}")?
+    h
+}
+
+priv fn with_session(version: acp.ProtocolVersion, agent: str) -> Harness fails { acp.Error } {
+    let h = by_hand(version, .New, agent)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+    let _ = h.take_output()
+    h
+}
+
+priv fn bare_agent(version: acp.ProtocolVersion) -> str {
+    if version is .V1 { r#"{"protocolVersion":1}"# } else { r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"# }
+}
+
+test "inspection asks session/options when offered, and opens a session otherwise" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let able = if version is .V1 {
+            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"options":{},"resume":{}}}}"#
+        } else {
+            r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"options":{}}}}"#
+        }
+        let h = by_hand(version, .Inspect, able)?
+        assert method_of(mut h) == "session/options"
+        let offers = if version is .V1 {
+            r#"{"configOptions":[{"type":"select","id":"model","name":"Model","category":"model","currentValue":"alt","options":[{"value":"alt","name":"Alt"}]}]}"#
+        } else {
+            r#"{"configOptions":[{"type":"select","configId":"model","name":"Model","category":"model","currentValue":"alt","options":[{"value":"alt","name":"Alt"}]}]}"#
+        }
+        assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$offers}")? == [.Settings]
+        assert h.settings().len() == 1 && h.settings()[0].key == "model" && h.settings()[0].current == "alt"
+
+        let h = by_hand(version, .Inspect, bare_agent(version))?
+        assert method_of(mut h) == "session/new"
+        let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+        assert h.capabilities().options == false
+    }
+}
+
+test "initial options ride on the request that opens the session, in either version" {
+    let initial: Vec<acp.InitialConfigOption> = [acp.InitialConfigOption { id: acp.ConfigId.new("model"), value: .Value("large") }]
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let able = if version is .V1 {
+            r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"options":{},"resume":{}}}}"#
+        } else {
+            r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"options":{}}}}"#
+        }
+        let h = manual(version, .New, .None, able, initial)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        assert out.contains(r#""method":"session/new""#) && out.contains(r#""configId":"model""#) && out.contains(r#""value":"large""#)
+
+        let h = manual(version, .Resume(acp.SessionId.new("old")), .None, able, initial)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        let method = if version is .V1 { "session/resume" } else { "session/resume" }
+        assert out.contains("\"method\":\"$method\"") && out.contains(r#""configId":"model""#) && out.contains(r#""value":"large""#)
+
+        let h = manual(version, .New, .None, bare_agent(version), initial)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        assert !out.contains(r#""configOptions":["#)
+    }
+}
+
+test "closing and deleting are asked for only when offered, and a gone session closed cleanly" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, p, _) = opened(version)?
+        assert h.close() && h.is_closing()
+        let asked = std.text.trim_end(std.text.from_utf8_lossy(h.take_output().view_of()))
+        assert asked.contains(r#""method":"session/close""#)
+        let _ = p.receive(std.bytes.of_str(asked))
+        let answer = std.text.trim_end(std.text.from_utf8_lossy(p.take_output().view_of()))
+        assert h.receive(answer)? == [] && !h.is_closing()
+        assert h.delete_session(acp.SessionId.new("scripted"))
+        let asked = std.text.trim_end(std.text.from_utf8_lossy(h.take_output().view_of()))
+        assert asked.contains(r#""method":"session/delete""#)
+        let _ = p.receive(std.bytes.of_str(asked))
+        let answer = std.text.trim_end(std.text.from_utf8_lossy(p.take_output().view_of()))
+        assert h.receive(answer)? == []
+
+        let gone = manual(version, .New, .None, bare_agent(version))?
+        let _ = gone.take_output()
+        assert !gone.close() && !gone.delete_session(acp.SessionId.new("s")) && gone.take_output().view_of().len() == 0
+        let _ = gone.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+
+        let closable = if version is .V1 {
+            r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}"#
+        } else {
+            bare_agent(version)
+        }
+        let h = with_session(version, closable)?
+        assert h.close()
+        let _ = h.take_output()
+        assert h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"gone"}}"#)? == [] && !h.is_closing()
+    }
+}
+
+test "prompt blocks are checked against what the agent takes, and the brief rides where it belongs" {
+    let image: acp.ContentBlock = .Image { data: "aGk=", mime_type: "image/png" }
+    let resource: acp.ContentBlock = .Resource { resource: .Text { uri: "file:///x", mime_type: .None, text: "hi" } }
+    let link: acp.ContentBlock = .ResourceLink { name: "x", uri: "file:///x" }
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let bare = with_session(version, bare_agent(version))?
+        let missing = try { let _ = bare.prompt_blocks([image.clone()], false)?; "none" } catch { acp.Error.Unsupported(feature) => "$feature", _ => ? }
+        assert missing == "Feature.Images"
+        let missing = try { let _ = bare.prompt_blocks([resource.clone()], false)?; "none" } catch { acp.Error.Unsupported(feature) => "$feature", _ => ? }
+        assert missing == "Feature.EmbeddedContext"
+        let _ = bare.prompt_blocks([link.clone()], false)?
+
+        let able = if version is .V1 {
+            r#"{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true}}}"#
+        } else {
+            r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"prompt":{"image":{},"embeddedContext":{}}}}}"#
+        }
+        let media = with_session(version, able)?
+        let _ = media.prompt_blocks([image.clone(), link.clone(), resource.clone()], false)?
+        let out = std.text.from_utf8_lossy(media.take_output().view_of())
+        assert out.contains(r#""type":"image""#) && out.contains(r#""type":"resource_link""#) && out.contains(r#""type":"resource""#)
+
+        let h = manual(version, .New, .Some("be kind"), bare_agent(version))?
+        let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+        let _ = h.take_output()
+        let _ = h.prompt_blocks([.Text { text: "look" }, link.clone()], true)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        assert out.contains(r#""text":"<about_viz>\nbe kind\n</about_viz>\n\nlook""#)
+
+        let h = manual(version, .New, .Some("be kind"), bare_agent(version))?
+        let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+        let _ = h.take_output()
+        let _ = h.prompt_blocks([link.clone()], true)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        assert out.contains(r#""text":"<about_viz>\nbe kind\n</about_viz>""#) && out.contains(r#""type":"resource_link""#)
+
+        let h = manual(version, .New, .Some("be kind"), bare_agent(version))?
+        let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+        let _ = h.take_output()
+        let _ = h.prompt_blocks([.Text { text: "/compact" }, link.clone()], true)?
+        let out = std.text.from_utf8_lossy(h.take_output().view_of())
+        assert out.contains(r#""text":"/compact""#) && !out.contains("about_viz")
+    }
+}
+
+test "terminal output is replaced then appended, and kept bounded" {
+    let h = prompted()?
+    let x = acp.TerminalId.new("x")
+    assert tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","output":{"data":"aGkK"}}"#)? == []
+    assert h.terminal_output(x) == .Some("hi\n")
+    assert tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","output":{"data":"YnllCg=="}}"#)? == []
+    assert h.terminal_output(x) == .Some("bye\n")
+    assert tells(mut h, r#"{"sessionUpdate":"terminal_output_chunk","terminalId":"x","data":"aGk="}"#)? == []
+    assert h.terminal_output(x) == .Some("bye\nhi")
+    assert h.terminal_output(acp.TerminalId.new("none")) is .None
+
+    let raw = std.bytes.of_str("0123456789")
+    let chunk = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    for _ in 0..6600 { let _ = tells(mut h, "{\"sessionUpdate\":\"terminal_output_chunk\",\"terminalId\":\"big\",\"data\":\"$chunk\"}")? }
+    let kept = h.terminal_output(acp.TerminalId.new("big")) ?? ""
+    assert kept.len() == 65_536 && kept.ends_with("0123456789")
+
+    let broken = try { let _ = tells(mut h, r#"{"sessionUpdate":"terminal_output_chunk","terminalId":"x","data":"not base64!"}"#)?; "fine" } catch { acp.Error.Protocol { .. } => "broken", _ => ? }
+    assert broken == "broken"
+}
+
+test "a tool's streamed content is added to what it made" {
+    let h = prompted()?
+    let id = acp.ToolCallId.new("t")
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"content":[{"type":"content","content":{"type":"text","text":"no\n"}}]}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t","content":{"type":"content","content":{"type":"text","text":"[exit code: "}}}"#)?
+    assert h.tool_output(id) == .Some("no\n[exit code: ")
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_content_chunk","toolCallId":"t","content":{"type":"content","content":{"type":"text","text":"2]"}}}"#)?
+    assert h.tool_output(id) == .Some("no\n[exit code: 2]")
+    let said = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#)?
+    assert said.any({ one => one == run_news(.Failed) }) && said.any({ one => one == .Wrote(id.clone()) })
+}
+
+test "a tool or terminal is cancelled only when it says it can be, in either version" {
+    let h = prompted()?
+    let tid = acp.ToolCallId.new("t")
+    assert !h.cancel_tool(tid) && h.take_output().view_of().len() == 0
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"capabilities":{"cancel":{}}}"#)?
+    let _ = h.take_output()
+    assert h.cancel_tool(tid) && std.text.from_utf8_lossy(h.take_output().view_of()).contains(r#""method":"tool_call/cancel""#)
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","capabilities":null}"#)?
+    assert !h.cancel_tool(tid)
+
+    let terminal = acp.TerminalId.new("x")
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","capabilities":{"cancel":{}}}"#)?
+    let _ = h.take_output()
+    assert h.cancel_terminal(terminal) && std.text.from_utf8_lossy(h.take_output().view_of()).contains(r#""method":"terminal/cancel""#)
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","capabilities":null}"#)?
+    assert !h.cancel_terminal(terminal)
+
+    let old = at_work(.V1)?
+    let _ = tells(mut old, r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","capabilities":{"cancel":{}}}"#)?
+    let _ = old.take_output()
+    assert old.cancel_tool(acp.ToolCallId.new("t")) && std.text.from_utf8_lossy(old.take_output().view_of()).contains(r#""method":"tool_call/cancel""#)
+    assert !old.cancel_terminal(acp.TerminalId.new("x"))
+}
+
+test "an announced child session is followed, and an unannounced one stays out" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let h = at_work(version)?
+        let said = tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"child","title":"Helper","state":{"state":"running"}}"#)?
+        assert said.len() == 1 && said[0] is .News(.Subagent(update)) && update.session_id == acp.SessionId.new("child") && update.title == .Set("Helper")
+        let changed = tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"child","state":{"state":"idle"}}"#, "child")?
+        assert changed.len() == 1 && changed[0] is .News(.Subagent(update)) && update.state is .Set(acp.StateUpdate { state: .Idle { reason: .None, error: .None } })
+        let chunk = tells(mut h, r#"{"sessionUpdate":"session_message_chunk","messageId":"m1","content":{"type":"text","text":"hi"}}"#, "child")?
+        assert chunk == [.News(.SubagentMessage { session: acp.SessionId.new("child"), message_id: acp.MessageId.new("m1"), text: "hi" })]
+        let full = tells(mut h, r#"{"sessionUpdate":"session_message","messageId":"m2","senderSessionId":"child","content":[{"type":"text","text":"done"}]}"#, "child")?
+        assert full == [.News(.SubagentMessage { session: acp.SessionId.new("child"), message_id: acp.MessageId.new("m2"), text: "done" })]
+        assert tells(mut h, r#"{"sessionUpdate":"session_message_chunk","messageId":"m3","content":{"type":"text","text":"x"}}"#, "alien")? == []
+        assert tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"alien","title":"No"}"#, "alien")? == []
+    }
 }

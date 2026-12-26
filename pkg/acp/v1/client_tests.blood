@@ -90,6 +90,10 @@ test "each method is one request, as the schema spells it" {
     assert params(mut c, "session/close") == r#"{"sessionId":"s1"}"#
     let _ = c.delete_session(here())?
     assert params(mut c, "session/delete") == r#"{"sessionId":"s1"}"#
+    let _ = c.cancel_tool_call(here(), acp.ToolCallId.new("t"))?
+    assert params(mut c, "tool_call/cancel") == r#"{"sessionId":"s1","toolCallId":"t"}"#
+    let _ = c.cancel_terminal(here(), acp.TerminalId.new("t"))?
+    assert params(mut c, "terminal/cancel") == r#"{"sessionId":"s1","terminalId":"t"}"#
     let _ = c.list_sessions(acp.ListSessions { cwd: .Some("/work") })?
     assert params(mut c, "session/list") == r#"{"cwd":"/work"}"#
     let _ = c.authenticate(acp.AuthMethodId.new("key"))?
@@ -288,6 +292,15 @@ test "a refusal names the request, and one for a login the ways to log in" {
     let _ = c.delete_session(here())?
     let why = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"gone"}}"#)?; "" } catch { acp.Error.Refused { method, code, message, .. } => "$method $code $message", _ => ? }
     assert why == "session/delete -32002 gone"
+}
+
+test "closing a v1 session that is gone closes it, and nothing else forgives that" {
+    let c = shaken()?
+    let _ = c.close_session(here())?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"gone"}}"#)? == .Some(.Answered { request: jsonrpc.Id.int(2), answer: .Closed })
+    let _ = c.prompt(here(), [])?
+    let why = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"gone"}}"#)?; "" } catch { acp.Error.Refused { method, code, .. } => "$method $code", _ => ? }
+    assert why == "session/prompt -32002"
 }
 
 test "what the client can't do is refused, not ignored" {

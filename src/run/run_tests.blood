@@ -159,6 +159,35 @@ test "a session opens and is set without a prompt, and then runs turn after turn
     }
 }
 
+test "an inspection learns what a harness offers without opening a session" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let agent = either(seed)
+        let spec = harness("")
+        spec.place.origin = .Inspect
+        let session = Session.open(spec.place)?
+        session.tune([])
+        assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .None
+        assert session.id() is .None && session.is_idle()
+        assert viz.settings.find(session.settings(), "model") is .Some(i) && session.settings()[i].current == "small"
+        assert !session.close()
+    }
+}
+
+test "a session that is idle closes once, and hears that it did" (seed: u64) {
+    provide { std.sim.SimClockStore(), std.sim.SimClock } {
+        let agent = either(seed)
+        let session = Session.open(harness("").place)?
+        session.tune([])
+        assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .None
+        assert session.close() && session.is_closing() && !session.close()
+        for _ in 0..100 {
+            if !session.is_closing() { break }
+            agent.exchange(mut session)
+        }
+        assert !session.is_closing() && session.is_idle()
+    }
+}
+
 test "a harness that can't be set as asked says why, and one that never answers is given up on" (seed: u64) {
     provide { std.sim.SimClockStore(), std.sim.SimClock } {
         let agent = either(seed)

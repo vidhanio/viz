@@ -17,6 +17,8 @@ struct Call {
     /// The last terminal it shows, and how that ended.
     terminal: Option<acp.TerminalId> = .None
     exit: Option<Exit> = .None
+    /// It says the client may cancel it.
+    cancel: bool = false
     /// It was said to have written files.
     wrote: bool = false
 }

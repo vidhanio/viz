@@ -50,6 +50,13 @@ pub enum ConfigValue {
     Boolean(bool),
 }
 
+/// What a session option is to be set to when the session is opened.
+@derive(Eq, Show)
+pub struct InitialConfigOption {
+    pub id: ConfigId,
+    pub value: ConfigValue,
+}
+
 fn ConfigValue.json(v: ConfigValue) -> str { match v { .Value(id) => std.json.encode(id), .Boolean(on) => "$on" } }
 
 /// Which sessions to list: those in `cwd`, from `cursor` on.

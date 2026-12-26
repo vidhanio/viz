@@ -20,6 +20,9 @@
 /// | a permission has a title        | the title of its tool call                                                 |
 /// | a lost session is `-32002`      | many other codes and words                                                 |
 /// | the agent withdraws a question  | cancelling a turn withdraws all that it asked                              |
+/// | `session/options`, `close`,     | options are opt-in in v1; close is opt-in in v1, always there in v2;       |
+/// | `delete`, per-item cancel       | a tool or terminal says whether it may be cancelled                        |
+/// | subagent updates                | v1 says that the client takes them; v2 always does                         |
 ///
 /// The other gaps are in harnesses of either version. Each has a file of its own, which takes what ACP says if the harness says
 /// it, and makes the best of it if not:
@@ -30,13 +33,15 @@
 /// | `settings`          | an option's category         | its name                                      |
 /// | `tools`             | a tool's kind                | its name, input and title, and its exit code  |
 /// | `compaction`        | `compaction_update`          | a context that shrank                         |
+/// | `terminals`         | live output bytes, bounded   | nothing; v1 has no terminals of the agent's   |
+/// | `subagents`         | announced child sessions     | nothing; a foreign session stays out          |
 ///
 /// A new gap is a new row here. Both connections match every update of their version, so a new one can't go unnoticed.
 namespace viz.bridge
 
-/// The session to talk in.
+/// The session to talk in. `Inspect` asks what a harness offers without making a session when it has `session/options`.
 @derive(Eq, Show)
-pub enum Origin { New, Resume(acp.SessionId) }
+pub enum Origin { New, Resume(acp.SessionId), Inspect }
 
 /// What a harness is doing.
 @derive(Copy, Eq, Show)
@@ -61,6 +66,12 @@ pub struct Capabilities {
     pub titles: bool = false
     /// Says itself what it is doing, also when nobody asked it anything. Only since v2.
     pub states: bool = false
+    /// Asks it what options it has without opening a session, by `session/options`.
+    pub options: bool = false
+    /// Closes a session cleanly. Always in v2, and only when it says so in v1.
+    pub close: bool = false
+    /// Deletes a session by `session/delete`.
+    pub delete: bool = false
 }
 
 /// What happens in a turn.
@@ -78,6 +89,10 @@ pub enum News {
     Plan { id: acp.PlanId, plan: viz.transcript.Plan }
     /// This plan was dropped, if there was one.
     PlanRemoved(acp.PlanId)
+    /// A child session began, or changed.
+    Subagent(acp.SubagentUpdate)
+    /// A message to or from a child session that was announced.
+    SubagentMessage { session: acp.SessionId, message_id: acp.MessageId, text: str }
     /// How full the context is, and what the session has cost.
     Context(acp.Usage)
     /// A title the harness chose for its session.
@@ -122,10 +137,11 @@ priv enum Conn { V2(V2Conn), V1(V1Conn) }
 
 /// Opens a session in `root`. `brief` is what the agent should know about where it runs. If the harness turns out not to speak
 /// `version`, `receive` fails with `DowngradeToV1`: that takes a new harness, over a new connection.
-pub fn Harness.open(root: str, origin: Origin, brief: Option<str>, version: acp.ProtocolVersion = .V2) -> Harness fails { acp.Error } {
+/// `initial` are the options it is opened with, if it takes them in `session/new` or the like.
+pub fn Harness.open(root: str, origin: Origin, brief: Option<str>, version: acp.ProtocolVersion = .V2, initial: Vec<acp.InitialConfigOption> = []) -> Harness fails { acp.Error } {
     let conn: Conn = match version {
-        .V2 => .V2(V2Conn.open(root, origin, brief)?)
-        .V1 => .V1(V1Conn.open(root, origin, brief)?)
+        .V2 => .V2(V2Conn.open(root, origin, brief, initial)?)
+        .V1 => .V1(V1Conn.open(root, origin, brief, initial)?)
     }
     Harness { conn, brief: brief.clone() }
 }
@@ -147,10 +163,49 @@ pub fn Harness.capabilities(h: Harness) -> Capabilities { match h.conn { .V2(c) 
 /// Starts a turn, which ends with `State.Idle`, and returns what that means already. `opening` says that nothing was asked in
 /// the session yet.
 pub fn Harness.prompt(mut h: Harness, words: str, opening: bool) -> Vec<Said> fails { acp.Error } {
+    Harness.prompt_blocks(mut h, [.Text { text: words.clone() }], opening)?
+}
+
+/// Starts a turn with content blocks. When the agent doesn't take instructions, the brief goes above the first text block, or
+/// as a leading text block of its own; a command stays as it is.
+pub fn Harness.prompt_blocks(mut h: Harness, blocks: Vec<acp.ContentBlock>, opening: bool) -> Vec<Said> fails { acp.Error } {
     let missing: Option<str> = if opening && !h.capabilities().instructions { h.brief.clone() } else { .None }
-    let text = with_brief(words, missing)
-    let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try c.prompt(text) }, { mut c => try c.prompt(text) })
+    let prepared = with_brief_blocks(blocks, missing)
+    let said: Result<Vec<Said>, acp.Error> = h.on(
+        { mut c => try c.prompt(prepared.clone()) },
+        { mut c => try c.prompt(prepared.clone()) },
+    )
     said?
+}
+
+/// Sends `session/close` when the session is open and the harness offers to close one. Returns whether it was sent.
+pub fn Harness.close(mut h: Harness) -> bool { h.on({ mut c => c.close() }, { mut c => c.close() }) }
+
+/// Sends `session/delete` when the harness offers to delete a session. Returns whether it was sent.
+pub fn Harness.delete_session(mut h: Harness, session: acp.SessionId) -> bool {
+    h.on({ mut c => c.delete(session.clone()) }, { mut c => c.delete(session) })
+}
+
+/// Whether a close was sent and its answer hasn't come yet.
+pub fn Harness.is_closing(h: Harness) -> bool { match h.conn { .V2(c) => c.closing, .V1(c) => c.closing } }
+
+/// Asks the harness to stop one tool call, when that call says it may be cancelled. Returns whether it was sent.
+pub fn Harness.cancel_tool(mut h: Harness, id: acp.ToolCallId) -> bool {
+    h.on({ mut c => c.cancel_tool(id.clone()) }, { mut c => c.cancel_tool(id) })
+}
+
+/// Asks the harness to stop one terminal, when that terminal says it may be cancelled. Returns whether it was sent.
+pub fn Harness.cancel_terminal(mut h: Harness, id: acp.TerminalId) -> bool {
+    h.on({ mut c => c.cancel_terminal(id.clone()) }, { mut c => c.cancel_terminal(id) })
+}
+
+/// What a terminal printed so far, as far as the harness told it, keeping only the latest bounded part. `None` for one that
+/// was never mentioned, or for a harness of v1, which has no terminals of its own.
+pub fn Harness.terminal_output(h: Harness, id: acp.TerminalId) -> Option<str> { match h.conn { .V2(c) => c.terminal_text(id), .V1(_) => .None } }
+
+/// What a tool call made so far, as text, including what streamed in content chunks. `None` if it hasn't made text.
+pub fn Harness.tool_output(h: Harness, id: acp.ToolCallId) -> Option<str> {
+    match h.conn { .V2(c) => c.call_text(id), .V1(c) => c.call_text(id) }
 }
 
 /// What it does now, as far as it said. After `Opened` this is so for an old session too, which may be at work already.
@@ -225,6 +280,26 @@ fn planned(plan: acp.Plan) -> News {
     } }
 }
 
+/// Puts the brief above the first text block, or adds a leading text block when there is none. A command stays untouched.
+fn with_brief_blocks(blocks: Vec<acp.ContentBlock>, brief: Option<str>) -> Vec<acp.ContentBlock> {
+    let .Some(words) = brief.clone() else { return blocks.clone() }
+    let out = blocks.clone()
+    let at = out.find_index({ block => block is .Text { .. } })
+    if at is .Some(i) {
+        match out[i].clone() {
+            .Text { text, annotations } => {
+                if text.starts_with("/") { return out }
+                out[i] = .Text { text: with_brief(text, .Some(words.clone())), annotations }
+            }
+            _ => {}
+        }
+        return out
+    }
+    let leading: Vec<acp.ContentBlock> = [.Text { text: "<about_viz>\n$words\n</about_viz>" }]
+    leading.append_move(blocks.clone())
+    leading
+}
+
 /// What the turn took. Claude counts nothing for one that only compacts, which is no count at all.
 fn took(tokens: Option<acp.Tokens>) -> Vec<Said> { if tokens is .Some(all) && all.total_tokens > 0 { [.News(.Took(all))] } else { [] } }
 
@@ -236,6 +311,11 @@ fn instructions(brief: Option<str>, takes: bool) -> Option<acp.SystemPrompt> {
 
 /// Who viz is, for agents.
 fn this_client() -> acp.Implementation { acp.Implementation { name: "viz", version: viz.VERSION.clone() } }
+
+/// Whether asking the agent something worked. A request that couldn't be sent is just not sent.
+fn did_send(what: Result<jsonrpc.Id, acp.Error>) -> bool {
+    match what { .Ok(_) => true, .Err(_) => false }
+}
 
 /// What to choose for an option, as ACP has it.
 fn value_of(step: viz.settings.Step) -> acp.ConfigValue { if step.control is .Switch { .Boolean(step.value == "true") } else { .Value(step.value.clone()) } }

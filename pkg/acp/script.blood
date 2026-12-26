@@ -86,10 +86,23 @@ struct Actor {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-struct Told { session_id: str = "", prompt: Vec<Block> = [], config_id: str = "", @std.Json(raw) value: str = "null", title: str = "", mode_id: str = "", cwd: str = "" }
+struct Told {
+    session_id: str = ""
+    prompt: Vec<Block> = []
+    config_id: str = ""
+    @std.Json(raw) value: str = "null"
+    config_options: Vec<GivenOption> = []
+    title: str = ""
+    mode_id: str = ""
+    cwd: str = ""
+}
 
 @derive(std.Json)
 struct Block { text: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct GivenOption { config_id: str = "", @std.Json(raw) value: str = "null" }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -218,6 +231,14 @@ fn Actor.set(mut a: Actor, option: str, json: str) -> Option<str> {
         "model" => { a.model = value; a.effort = "low" }
         "effort" => a.effort = value
         _ => a.mode = value
+    }
+    .None
+}
+
+/// What an agent starts with when a session is opened with options already picked.
+fn Actor.initial(mut a: Actor, options: [GivenOption]) -> Option<str> {
+    for option in options {
+        if a.set(option.config_id, option.value) is .Some(why) { return .Some(why) }
     }
     .None
 }

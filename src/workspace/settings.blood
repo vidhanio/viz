@@ -56,7 +56,7 @@ fn Workspace.learn(mut w: Workspace, id: viz.types.ThreadId, harness: viz.types.
 fn Workspace.offers(w: Workspace, harness: Option<viz.types.HarnessName>) -> Step {
     let .Some(name) = if harness is .Some { harness.clone() } else { w.default_harness.clone() } else { return .Answered(refused("say which harness")) }
     let config = w.harnesses.get(name) catch { std.NotFound {} => return .Answered(refused("no harness is called $name")) }
-    .Visit(Visit { place: viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .New }, picks: [], reason: .Look })
+    .Visit(Visit { place: viz.run.Place { thread: .None, harness: name, config, cwd: w.home.clone(), origin: .Inspect }, picks: [], reason: .Look })
 }
 
 /// What there is to choose in the thread, on its own harness or on `harness`.

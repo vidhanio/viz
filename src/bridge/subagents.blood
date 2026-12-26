@@ -1,0 +1,14 @@
+/// Child sessions that an agent announced, and what viz knows of each. A session nobody announced is not one of them.
+namespace viz.bridge
+
+/// What is known of one child session of a turn.
+struct Subagent {
+    /// The latest update about it, all of it as the agent last sent it.
+    update: acp.SubagentUpdate
+}
+
+/// A message from an announced child session, or a chunk more of one. `message_id` is the one the agent gave.
+fn child_message(session: acp.SessionId, message_id: acp.MessageId, text: str) -> Vec<Said> {
+    if text.is_empty() { return [] }
+    [.News(.SubagentMessage { session: session.clone(), message_id: message_id.clone(), text: text.clone() })]
+}

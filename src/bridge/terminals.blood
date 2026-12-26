@@ -1,0 +1,20 @@
+/// What viz keeps of a terminal an agent of v2 runs, and how it reads its output.
+namespace viz.bridge
+
+/// Only the latest bytes of a terminal's output are kept.
+const TERMINAL_OUTPUT_LIMIT: u64 = 65_536
+
+/// What is known of one of the agent's terminals.
+struct Terminal {
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// It says the client may cancel it.
+    cancel: bool = false
+}
+
+/// Terminal output is base64. Broken output is the agent's fault.
+fn decode_output(data: str) -> Vec<u8> fails { acp.Error } {
+    let raw = std.bytes.of_str(data)
+    std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail .Protocol { message: "terminal output is not base64" }
+    }
+}

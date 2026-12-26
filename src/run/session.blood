@@ -130,6 +130,15 @@ pub fn Session.is_free(s: Session) -> bool { s.stage is .Opening | .Idle }
 
 pub fn Session.id(s: Session) -> Option<acp.SessionId> { s.id.clone() }
 
+/// Sends `session/close` when the session is idle and its harness offers to close one. Returns whether it was sent.
+pub fn Session.close(mut s: Session) -> bool {
+    if !s.is_idle() || !s.harness.capabilities().close { return false }
+    s.harness.close()
+}
+
+/// Whether a close was sent and its answer hasn't come yet.
+pub fn Session.is_closing(s: Session) -> bool { s.harness.is_closing() }
+
 pub fn Session.settings(s: Session) -> Vec<viz.settings.Setting> { s.harness.settings() }
 
 /// How the turn ended, once, if it has by `now`. The session can run another if it is idle.
@@ -176,7 +185,7 @@ priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
             .News(news) => s.steps.push(.Heard(news.clone()))
             .Wrote(tool) => s.steps.push(.Wrote(tool.clone()))
             .Commands(commands) => s.steps.push(.Commands(commands.clone()))
-            .Settings => if in_turn { s.steps.push(.Settled(s.settings())) }
+            .Settings => if s.stage is .Opening && s.place.origin is .Inspect { s.stage = .Tuning } else if in_turn { s.steps.push(.Settled(s.settings())) }
             .State(.Idle { cancelled }) => if in_turn {
                 s.ended = .Some(if cancelled { .Cancelled } else { .Completed })
                 s.stage = .Idle

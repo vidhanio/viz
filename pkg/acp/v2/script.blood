@@ -69,11 +69,13 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
         "session/new" => {
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reset()
+            if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reply(request.id, "{\"sessionId\":${std.json.encode(s.actor.session)},${s.offers()}}")
         }
         "session/resume" => {
             if !here { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session"); return .Nothing }
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             if wanted.replay_from is .Some(_) {
                 s.say("replayed history")
                 s.actor.update(r#"{"sessionUpdate":"replay_complete"}"#)
@@ -137,7 +139,7 @@ priv fn Script.play(mut s: Script, beat: acp.Beat) {
         .PlanRemoved(id) => s.actor.update("{\"sessionUpdate\":\"plan_removed\",\"planId\":${std.json.encode(id)}}")
         .Commands => s.actor.update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":${s.commands()}}")
         .Tool { id, title, kind, status } =>
-            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\"}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\",\"capabilities\":{\"cancel\":{}}}")
         .Terminal { id, title, returned } => {
             s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"command\":\"$title\",\"capabilities\":{\"cancel\":{}}}")
             s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"$title\"},\"content\":[{\"type\":\"terminal\",\"terminalId\":\"$id\"}]}")

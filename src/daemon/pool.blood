@@ -2,6 +2,8 @@ namespace viz.daemon
 
 /// How long a harness may take to open a session and be set.
 priv const HANDSHAKE_NS: u64 = 30_000_000_000
+/// How long a closing session may take to say that it closed.
+priv const CLOSE_NS: u64 = 200_000_000
 
 /// Sessions with harness processes, for turns and for whoever wants to know what a harness offers.
 service Pool {
@@ -19,20 +21,24 @@ service Pool {
 
 priv fn new_shelf() -> std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>> { std.sync.Shared.new_mutex(Shelf<viz.run.Process> { kept: [] }) }
 
-priv fn drop_shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>) needs { std.Log, std.sys.Process } {
+priv fn drop_shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>) needs { std.Log, std.sys.Clock, std.sys.Process } {
     std.sync.Shared.release_mutex_with(move shelf) { move left =>
         let Shelf { kept } = move left
         end_all(move kept)
     }
 }
 
-priv fn end(move kept: Kept<viz.run.Process>) needs { std.Log, std.sys.Process } {
-    let Kept { place, link, .. } = move kept
+priv fn end(move kept: Kept<viz.run.Process>) needs { std.Log, std.sys.Clock, std.sys.Process } {
+    let Kept { place, session, link, .. } = move kept
     log_harness("ended", place)
+    if session.close() {
+        let until = std.sys.Clock.now() + CLOSE_NS
+        while session.is_idle() && session.is_closing() && std.sys.Clock.now() < until { link.exchange(mut session) }
+    }
     viz.run.Process.stop(move link)
 }
 
-priv fn end_all(move gone: Vec<Kept<viz.run.Process>>) needs { std.Log, std.sys.Process } { gone.drain_with { move one => end(move one) } }
+priv fn end_all(move gone: Vec<Kept<viz.run.Process>>) needs { std.Log, std.sys.Clock, std.sys.Process } { gone.drain_with { move one => end(move one) } }
 
 layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>> = new_shelf()
@@ -43,9 +49,10 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Proces
     }
     fn keep(move kept: Kept<viz.run.Process>) { keep_on(shelf, move kept) }
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened } {
+        let inspecting = visit.place.origin is viz.bridge.Origin.Inspect
         let Kept { place, session, link, since } = open_on(shelf, visit.place)?
         let outcome = try prepare(mut session, visit.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })
-        keep_on(shelf, Kept { place, session, link, since })
+        if inspecting { end(Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
         outcome?
     }
     fn forget(thread: viz.types.ThreadId) {

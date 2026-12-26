@@ -170,7 +170,7 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
         .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })
-        .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) | .Title(_) | .Notice { .. } => return []
+        .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) | .Title(_) | .Notice { .. } | .Subagent(_) | .SubagentMessage { .. } => return []
     }]
 }
 

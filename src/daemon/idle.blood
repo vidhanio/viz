@@ -33,6 +33,7 @@ fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept
             // A thread that starts anew wants nothing that was said in an old session.
             .New => place.thread is .None
             .Resume(id) => s.kept[i].session.id() == .Some(id.clone())
+            .Inspect => false
         }
         if right { return (try s.kept.swap_remove(i)).ok() }
     }

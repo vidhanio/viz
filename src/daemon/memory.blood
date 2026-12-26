@@ -126,9 +126,10 @@ priv fn World.keep(mut w: World, move kept: Kept<viz.run.Scripted>) needs { std.
 }
 
 priv fn World.visit(mut w: World, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
+    let inspecting = visit.place.origin is viz.bridge.Origin.Inspect
     let Kept { place, session, link, since } = w.open(visit.place)?
     let outcome = try prepare(mut session, visit.picks, std.u64.MAX, { mut s => link.exchange(mut s) })
-    w.keep(Kept { place, session, link, since })
+    if !inspecting { w.keep(Kept { place, session, link, since }) }
     outcome?
 }
 

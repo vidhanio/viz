@@ -135,6 +135,14 @@ struct SetMode { session_id: acp.SessionId, mode_id: acp.ModeId }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+struct OfToolCall { session_id: acp.SessionId, tool_call_id: acp.ToolCallId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfTerminal { session_id: acp.SessionId, terminal_id: acp.TerminalId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 struct ConfigOptions { config_options: Vec<acp.Open<ConfigOption>> }
 
 @derive(std.Json)

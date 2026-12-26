@@ -6,11 +6,14 @@ struct V2Conn {
     root: str
     origin: Origin
     brief: Option<str>
+    initial: Vec<acp.InitialConfigOption>
     session: Option<acp.SessionId> = .None
     /// The request to open the old session. If the harness has lost that, a new one has to do.
     resuming: Option<jsonrpc.Id> = .None
     /// The change of an option that it has yet to answer.
     setting: Option<jsonrpc.Id> = .None
+    /// A close it sent and has yet to hear of.
+    closing: bool = false
     options: Vec<acp.v2.ConfigOption> = []
     commands: Vec<acp.AvailableCommand> = []
     /// What the harness says it does.
@@ -25,6 +28,9 @@ struct V2Conn {
     messages: Map<acp.MessageId, str> = Map.new()
     thoughts: Map<acp.MessageId, str> = Map.new()
     calls: Map<acp.ToolCallId, Call> = Map.new()
+    terminals: Map<acp.TerminalId, Terminal> = Map.new()
+    /// Child sessions the agent announced on this connection.
+    children: Map<acp.SessionId, Subagent> = Map.new()
     /// How the terminals ended that did.
     exits: Map<acp.TerminalId, Exit> = Map.new()
     compactions: Map<acp.CompactionId, acp.v2.CompactionUpdate> = Map.new()
@@ -50,11 +56,11 @@ struct Turn {
     held: Option<acp.SessionState> = .None
 }
 
-fn V2Conn.open(root: str, origin: Origin, brief: Option<str>) -> V2Conn fails { acp.Error } {
+fn V2Conn.open(root: str, origin: Origin, brief: Option<str>, initial: Vec<acp.InitialConfigOption>) -> V2Conn fails { acp.Error } {
     let client = acp.v2.Client.new()
     let able = acp.v2.ClientCapabilities { elicitation: .Some(acp.v2.Elicitations { form: .Some(acp.Marker {}), url: .Some(acp.Marker {}) }) }
     let _ = client.initialize(acp.v2.Initialize { info: this_client(), capabilities: able })?
-    V2Conn { client, root: root.clone(), origin: origin.clone(), brief: brief.clone() }
+    V2Conn { client, root: root.clone(), origin: origin.clone(), brief: brief.clone(), initial: initial.clone() }
 }
 
 fn V2Conn.capabilities(c: V2Conn) -> Capabilities {
@@ -62,15 +68,15 @@ fn V2Conn.capabilities(c: V2Conn) -> Capabilities {
     let .Some(able) = agent.capabilities.session else { return Capabilities {} }
     Capabilities {
         images: able.prompt is .Some(takes) && takes.image is .Some(_), instructions: able.system_prompt is .Some(_)
-        titles: able.title is .Some(_), states: true
+        titles: able.title is .Some(_), states: true, options: able.options is .Some(_), close: true, delete: able.delete is .Some(_)
     }
 }
 
 /// The harness says itself when it begins.
-fn V2Conn.prompt(mut c: V2Conn, words: str) -> Vec<Said> fails { acp.Error } {
+fn V2Conn.prompt(mut c: V2Conn, blocks: Vec<acp.ContentBlock>) -> Vec<Said> fails { acp.Error } {
     let .Some(session) = c.session else { fail .Busy }
     if c.turn is .Some(_) { fail .Busy }
-    c.turn = .Some(Turn { request: c.client.prompt(session, [.Text { text: words.clone() }])? })
+    c.turn = .Some(Turn { request: c.client.prompt(session, blocks)? })
     c.messages.clear()
     c.thoughts.clear()
     c.took = .None
@@ -91,13 +97,54 @@ fn V2Conn.set_title(mut c: V2Conn, title: str) fails { acp.Error } {
     let _ = c.client.set_title(session, title)?
 }
 
+fn V2Conn.close(mut c: V2Conn) -> bool {
+    if c.closing || !c.capabilities().close { return false }
+    let .Some(session) = c.session else { return false }
+    if !did_send(try c.client.close_session(session)) { return false }
+    c.closing = true
+    true
+}
+
+fn V2Conn.delete(mut c: V2Conn, session: acp.SessionId) -> bool {
+    if !c.capabilities().delete { return false }
+    did_send(try c.client.delete_session(session))
+}
+
+fn V2Conn.cancel_tool(mut c: V2Conn, id: acp.ToolCallId) -> bool {
+    let .Some(call) = c.calls.get_view(id) else { return false }
+    if !call.cancel { return false }
+    let .Some(session) = c.session else { return false }
+    did_send(try c.client.cancel_tool_call(session, id))
+}
+
+fn V2Conn.cancel_terminal(mut c: V2Conn, id: acp.TerminalId) -> bool {
+    let .Some(terminal) = c.terminals.get_view(id) else { return false }
+    if !terminal.cancel { return false }
+    let .Some(session) = c.session else { return false }
+    did_send(try c.client.cancel_terminal(session, id))
+}
+
+fn V2Conn.call_text(c: V2Conn, id: acp.ToolCallId) -> Option<str> {
+    let .Some(call) = c.calls.get_view(id) else { return .None }
+    call.words.clone()
+}
+
+fn V2Conn.terminal_text(c: V2Conn, id: acp.TerminalId) -> Option<str> {
+    let .Some(terminal) = c.terminals.get_view(id) else { return .None }
+    .Some(std.text.from_utf8_lossy(terminal.output.view_of()))
+}
+
 fn V2Conn.receive(mut c: V2Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
     let heard = c.client.receive(line) catch { e => return c.refused(e)? }
     let .Some(event) = heard else { return [] }
     match event {
         .Answered { request, answer } => c.answered(request, answer)?
         // Sessions of helpers say things too, on the same connection.
-        .Update { session, update } => if c.session == .Some(session.clone()) { c.updated(update)? } else { [] }
+        .Update { session, update } => if c.session == .Some(session.clone()) {
+            c.updated(update)?
+        } else if c.children.contains(session.clone()) {
+            c.child(session, update)
+        } else { [] }
         .Permission { id, permission } => {
             if c.session != .Some(permission.session_id.clone()) { c.client.choose(id, .None); return [] }
             let said = if permission.subject is .Some(.Known(.ToolCall { tool_call })) { c.patch(tool_call) } else { [] }
@@ -124,10 +171,15 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
     match answer {
         .Initialized(_) => {
             match c.origin {
+                .Inspect => if c.capabilities().options {
+                    let _ = c.client.session_options(acp.SessionOptions { cwd: c.root.clone(), session_id: .None })?
+                } else { c.start()? }
                 .Resume(old) => {
                     let system_prompt = instructions(c.brief, c.capabilities().instructions)
                     c.session = .Some(old.clone())
-                    c.resuming = .Some(c.client.resume_session(acp.v2.ResumeSession { session_id: old.clone(), cwd: c.root.clone(), system_prompt })?)
+                    c.resuming = .Some(c.client.resume_session(acp.v2.ResumeSession {
+                        session_id: old.clone(), cwd: c.root.clone(), system_prompt, config_options: c.initial_options()
+                    })?)
                 }
                 .New => c.start()?
             }
@@ -150,6 +202,11 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
             c.options = acp.Open.known(options.clone())
             [.Settings]
         }
+        .Options(offers) => {
+            c.options = acp.Open.known(offers.config_options.clone())
+            [.Settings]
+        }
+        .Closed => { c.closing = false; c.session = .None; [] }
         .Inserted(message) => {
             let .Some(turn) = c.turn.take() else { return [] }
             if turn.request != request { c.turn = .Some(turn); return [] }
@@ -160,7 +217,7 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
             if held is .Some(end) { c.finish(end)? } else { [] }
         }
         // Nothing asks for these yet.
-        .Options(_) | .Sessions(_) | .TitleSet(_) | .Closed | .Deleted | .ToolCallCancelled | .TerminalCancelled | .LoggedIn | .LoggedOut | .AuthStatus(_) => []
+        .Sessions(_) | .TitleSet(_) | .Deleted | .ToolCallCancelled | .TerminalCancelled | .LoggedIn | .LoggedOut | .AuthStatus(_) => []
     }
 }
 
@@ -185,7 +242,13 @@ priv fn commands(all: [acp.Open<acp.v2.AvailableCommand>]) -> Vec<acp.AvailableC
 
 priv fn V2Conn.start(mut c: V2Conn) fails { acp.Error } {
     let system_prompt = instructions(c.brief, c.capabilities().instructions)
-    let _ = c.client.new_session(acp.v2.NewSession { cwd: c.root.clone(), system_prompt })?
+    let _ = c.client.new_session(acp.v2.NewSession { cwd: c.root.clone(), system_prompt, config_options: c.initial_options() })?
+}
+
+/// The options it was asked to open with, only if it takes them when a session is opened.
+priv fn V2Conn.initial_options(c: V2Conn) -> Vec<acp.v2.InitialOption> {
+    if !c.capabilities().options { return [] }
+    [acp.v2.InitialOption.new(option.id, option.value) for option in c.initial]
 }
 
 /// Makes up for a refusal, if anything can.
@@ -213,6 +276,7 @@ priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Err
             c.turn = .None
         }
         if c.setting == .Some(request.clone()) { c.setting = .None }
+        if c.closing { c.closing = false }
     }
     fail e.clone()
 }
@@ -230,18 +294,20 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
         .ToolCallUpdate(change) => c.patch(change)
         .ToolCallContentChunk(chunk) => {
             let call = c.calls.remove(chunk.tool_call_id) ?? Call { id: chunk.tool_call_id.clone() }
-            c.made(mut call, chunk.content)
+            c.chunked(mut call, chunk.content)
             let said = call.told(c.root)
             c.calls.insert(chunk.tool_call_id.clone(), call)
             said
         }
-        .TerminalUpdate(terminal) => c.returned_now(terminal)
+        .TerminalUpdate(terminal) => c.returned_now(terminal)?
+        .TerminalOutputChunk(chunk) => c.output_chunk(chunk)?
         .PlanUpdate(.Known(plan)) => [.News(planned(plan))]
         .PlanRemoved(id) => [.News(.PlanRemoved(id.clone()))]
         .AvailableCommandsUpdate(all) => {
             c.commands = commands(all)
             [.Commands(c.commands.clone())]
         }
+        .SubagentUpdate(change) => c.announced(change)
         .ConfigOptionUpdate(options) => {
             c.options = acp.Open.known(options.clone())
             [.Settings]
@@ -279,8 +345,35 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
         // viz has the history, and never asks for it.
         .ReplayComplete => []
         // Nothing shows these yet.
-        .PlanUpdate(.Other(_)) | .TerminalOutputChunk(_) | .SubagentUpdate(_)
+        .PlanUpdate(.Other(_))
             | .SessionMessage(_) | .SessionMessageChunk(_) | .CursorUpdate(_) | .Other { .. } => []
+    }
+}
+
+/// A child session began, or changed.
+priv fn V2Conn.announced(mut c: V2Conn, change: acp.SubagentUpdate) -> Vec<Said> {
+    let id = change.session_id.clone()
+    let old = c.children.remove(id.clone()) ?? Subagent { update: change.clone() }
+    old.update = change.clone()
+    c.children.insert(id, old)
+    [.News(.Subagent(change.clone()))]
+}
+
+/// Something an announced child session said. Nothing else about a foreign session reaches here.
+priv fn V2Conn.child(mut c: V2Conn, session: acp.SessionId, update: acp.v2.SessionUpdate) -> Vec<Said> {
+    match update {
+        .SubagentUpdate(change) => c.announced(change),
+        .SessionMessage(message) => {
+            let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
+            child_message(session, message.message_id, text)
+        }
+        .SessionMessageChunk(chunk) => child_message(session, chunk.message_id, text_of([chunk.content.clone()])),
+        .AgentMessage(message) => {
+            let text = match message.content { .Keep => return [], .Clear => "", .Set(blocks) => text_of(blocks.clone()) }
+            child_message(session, message.message_id, text)
+        }
+        .AgentMessageChunk(chunk) => child_message(session, chunk.message_id, text_of([chunk.content.clone()])),
+        _ => []
     }
 }
 
@@ -375,6 +468,11 @@ priv fn V2Conn.patch(mut c: V2Conn, change: acp.v2.ToolCallUpdate) -> Vec<Said> 
     }
     match change.raw_input { .Keep => {}, .Clear => call.raw_input = .None, .Set(raw) => call.raw_input = .Some(raw.text.clone()) }
     match change.raw_output { .Keep => {}, .Clear => call.raw_output = .None, .Set(raw) => call.raw_output = .Some(raw.text.clone()) }
+    match change.capabilities {
+        .Keep => {}
+        .Clear => call.cancel = false
+        .Set(controls) => call.cancel = controls.cancel is .Some(_)
+    }
     if !(change.content is .Keep) { call.words = .None; call.terminal = .None; call.exit = .None }
     if change.content is .Set(content) { for one in content { c.made(mut call, one) } }
     let said = call.told(c.root)
@@ -395,22 +493,77 @@ priv fn V2Conn.made(c: V2Conn, mut call: Call, more: acp.Open<acp.v2.ToolContent
     }
 }
 
-/// A terminal changed. How it ended may change how the tools went that show it.
-priv fn V2Conn.returned_now(mut c: V2Conn, terminal: acp.v2.TerminalUpdate) -> Vec<Said> {
-    let exit: Option<Exit> = match terminal.exit_status { .Keep => return [], .Clear => .None, .Set(status) => .Some(exit_of(status)) }
-    if exit is .Some(known) { c.exits.insert(terminal.terminal_id.clone(), known) } else { let _ = c.exits.remove(terminal.terminal_id) }
-    let said: Vec<Said> = []
-    for id in c.calls.keys() {
-        let .Some(call) = c.calls.remove(id) else { continue }
-        if call.terminal == .Some(terminal.terminal_id.clone()) {
-            let act = act_of(call, c.root)
-            let before = status_of(call, act)
-            call.exit = exit
-            if status_of(call, act) != before { said.append_move(call.told(c.root)) }
+/// A tool made something more, on top of what it made before.
+priv fn V2Conn.chunked(c: V2Conn, mut call: Call, more: acp.Open<acp.v2.ToolContent>) {
+    match more {
+        .Known(.Content { content }) => match content {
+            .Known(.Text { text, .. }) => {
+                let all = call.words.take() ?? ""
+                all.push(text)
+                call.words = .Some(all)
+            }
+            _ => call.words = .None
         }
-        c.calls.insert(id.clone(), call)
+        .Known(.Terminal { terminal_id }) => {
+            call.words = .None
+            call.terminal = .Some(terminal_id.clone())
+            call.exit = (try c.exits.get(terminal_id)).ok()
+        }
+        .Known(.Diff { .. }) | .Known(.Session { .. }) | .Other(_) => call.words = .None
     }
-    said
+}
+
+/// A terminal changed. How it ended may change how the tools went that show it.
+priv fn V2Conn.returned_now(mut c: V2Conn, terminal: acp.v2.TerminalUpdate) -> Vec<Said> fails { acp.Error } {
+    let id = terminal.terminal_id.clone()
+    let all = c.terminals.remove(id.clone()) ?? Terminal {}
+    match terminal.output {
+        .Keep => {}
+        .Clear => all.output.clear()
+        .Set(output) => {
+            all.output.clear()
+            c.keep_output(mut all, output.data)?
+        }
+    }
+    match terminal.capabilities {
+        .Keep => {}
+        .Clear => all.cancel = false
+        .Set(controls) => all.cancel = controls.cancel is .Some(_)
+    }
+    match terminal.exit_status {
+        .Keep => { c.terminals.insert(id, all); [] }
+        .Clear | .Set(_) => {
+            let exit: Option<Exit> = if terminal.exit_status is .Set(status) { .Some(exit_of(status)) } else { .None }
+            c.terminals.insert(id.clone(), all)
+            if exit is .Some(known) { c.exits.insert(id.clone(), known) } else { let _ = c.exits.remove(id.clone()) }
+            let said: Vec<Said> = []
+            for call_id in c.calls.keys() {
+                let .Some(call) = c.calls.remove(call_id) else { continue }
+                if call.terminal == .Some(id.clone()) {
+                    let act = act_of(call, c.root)
+                    let before = status_of(call, act)
+                    call.exit = exit
+                    if status_of(call, act) != before { said.append_move(call.told(c.root)) }
+                }
+                c.calls.insert(call_id.clone(), call)
+            }
+            said
+        }
+    }
+}
+
+/// One more piece of a terminal's output, decoded from base64 and added to what it printed.
+priv fn V2Conn.output_chunk(mut c: V2Conn, chunk: acp.v2.TerminalOutputChunk) -> Vec<Said> fails { acp.Error } {
+    let all = c.terminals.remove(chunk.terminal_id.clone()) ?? Terminal {}
+    c.keep_output(mut all, chunk.data)?
+    c.terminals.insert(chunk.terminal_id.clone(), all)
+    []
+}
+
+priv fn V2Conn.keep_output(c: V2Conn, mut all: Terminal, data: str) fails { acp.Error } {
+    let more = decode_output(data)?
+    all.output.push_bytes(more)
+    if all.output.len() > TERMINAL_OUTPUT_LIMIT { all.output.consume(all.output.len() - TERMINAL_OUTPUT_LIMIT) }
 }
 
 /// One that was killed may still have a code, which says less.

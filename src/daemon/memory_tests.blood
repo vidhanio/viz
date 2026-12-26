@@ -383,6 +383,9 @@ test "a cold harness answers settings live and creates tuned threads in one step
             // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
             let offered = sh("settings mock")?
             assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")
+            // The v1 spare harness is asked by session/options too, without opening a session.
+            let spare = sh("settings spare")?
+            assert spare.contains("model\tsmall\tsmall large") && spare.contains("mode\tbuild\tbuild plan")
             // Invalid pick on `viz new` is refused before creating any thread.
             assert sh("new --model huge bad")?.starts_with("viz: ")
             assert sh("threads")?.contains("bad") == false

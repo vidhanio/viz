@@ -60,15 +60,23 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
         "session/new" => {
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reset()
+            if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reply(request.id, "{\"sessionId\":${std.json.encode(s.actor.session)},${s.offers()}}")
             s.play(.Commands)
         }
         "session/load" => {
             if !here { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session"); return .Nothing }
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.say("replayed history")
             s.actor.reply(request.id, "{${s.offers()}}")
             s.play(.Commands)
+        }
+        "session/resume" => {
+            if !here { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session"); return .Nothing }
+            if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            s.actor.reply(request.id, "{${s.offers()}}")
         }
         "session/options" => s.actor.reply(request.id, "{${s.offers()}}")
         "session/set_config_option" => match s.actor.set(told.config_id, told.value) {
@@ -80,7 +88,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             .None => s.actor.reply(request.id, "{}")
         }
         "session/set_title" => s.actor.reply(request.id, "{\"title\":${std.json.encode(std.text.trim(told.title))}}")
-        "session/close" | "session/delete" | "logout" => s.actor.reply(request.id, "{}")
+        "session/close" | "session/delete" | "tool_call/cancel" | "terminal/cancel" | "logout" => s.actor.reply(request.id, "{}")
         "auth/status" => s.actor.reply(request.id, r#"{"state":"not_required"}"#)
         "session/prompt" => {
             s.turn = .Some(request.id.clone())
@@ -113,7 +121,7 @@ priv fn Script.play(mut s: Script, beat: acp.Beat) {
         .PlanRemoved(id) => if s.plans { s.actor.update("{\"sessionUpdate\":\"plan_removed\",\"planId\":${std.json.encode(id)}}") }
         .Commands => s.actor.update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":${std.json.encode([as_v1(c) for c in s.actor.commands])}}")
         .Tool { id, title, kind, status } =>
-            s.actor.update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\"}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\",\"capabilities\":{\"cancel\":{}}}")
         .Terminal { id, title, returned } => {
             s.actor.update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"$title\"}}")
             s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\",\"rawOutput\":{\"exit_code\":$returned}}")

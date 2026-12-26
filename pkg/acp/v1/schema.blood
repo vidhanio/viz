@@ -241,6 +241,9 @@ pub struct ToolCall {
     pub locations: Option<Vec<acp.Open<acp.ToolLocation>>>
     pub raw_input: Option<acp.Raw>
     pub raw_output: Option<acp.Raw>
+    /// What the client may do to it while it runs.
+    @std.Json(omit_empty)
+    pub capabilities: Option<acp.Controls> = .None
 }
 
 /// What changed about a tool call. `None` didn't: v1 can't clear anything.
@@ -256,6 +259,9 @@ pub struct ToolCallUpdate {
     pub locations: Option<Vec<acp.Open<acp.ToolLocation>>>
     pub raw_input: Option<acp.Raw>
     pub raw_output: Option<acp.Raw>
+    /// What the client may do to it while it runs.
+    @std.Json(omit_empty)
+    pub capabilities: Option<acp.Controls> = .None
 }
 
 /// Something a tool made.

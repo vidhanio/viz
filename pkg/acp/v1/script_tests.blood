@@ -135,3 +135,23 @@ test "a client that takes one plan is told of the one with steps" {
     let (c, s) = open()?
     assert shown(mut c, mut s, "plans")? == ["2 steps"] && shown(mut c, mut s, "unplan")?.is_empty()
 }
+
+test "a scripted v1 session takes its initial options and answers lifecycle requests" {
+    let (c, s) = (Client.new(), Script.new())
+    let _ = c.initialize(Initialize {})?
+    let _ = pump(mut c, mut s)?
+    let _ = c.new_session(NewSession { cwd: "/", config_options: [InitialOption.new(acp.ConfigId.new("model"), .Value("large"))] })?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Created(made), .. } && currents(made.offers.config_options ?? []) == "large low build" })
+    let _ = c.resume_session(ResumeSession { session_id: stage(), cwd: "/", config_options: [InitialOption.new(acp.ConfigId.new("model"), .Value("small"))] })?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Resumed(offers), .. } && currents(offers.config_options ?? []) == "small low build" })
+    let _ = c.session_options(acp.SessionOptions { cwd: "/" })?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Options(offers), .. } && currents(offers.config_options ?? []) == "small low build" })
+    let _ = c.close_session(stage())?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Closed, .. } })
+    let _ = c.delete_session(stage())?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Deleted, .. } })
+    let _ = c.cancel_tool_call(stage(), acp.ToolCallId.new("t"))?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .ToolCallCancelled, .. } })
+    let _ = c.cancel_terminal(stage(), acp.TerminalId.new("t"))?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .TerminalCancelled, .. } })
+}
