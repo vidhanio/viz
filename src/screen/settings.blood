@@ -21,6 +21,7 @@ fn Screen.meet(mut s: Screen, machine: Option<viz.types.MachineName>, harnesses:
     s.model.meet(harnesses)
     s.harnesses = [one.id.clone() for one in harnesses]
     if s.wanted.take() is .Some(.Harness) { return s.menu(.Harnesses) }
+    if s.machine != machine { s.worktree = .None }
     s.machine = machine.clone()
     s.fresh = []
     s.offered = []
@@ -62,6 +63,10 @@ fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     let harness = if s.model.current() is .Some(i) { s.model.name_of(s.model.threads[i].harness) }
         else if s.preferred is .Some(name) { s.model.name_of(name) } else { "Choose harness" }
     let parts: Vec<str> = [if s.place() is .Some(machine) { "$harness on $machine" } else { harness }]
+    if s.model.active is .None && s.worktree is .Some(new) {
+        parts.push(if new.base is .Some(name) { "new worktree from $name" } else { "new worktree" })
+        if new.copy_uncommitted { parts.push("copy uncommitted work") }
+    }
     let set = s.set_to()
     for key in [viz.settings.MODEL, viz.settings.EFFORT, viz.settings.MODE] {
         for one in set { if one.key == key { parts.push(one.name.clone()) } }

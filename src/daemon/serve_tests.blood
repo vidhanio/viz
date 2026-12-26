@@ -26,11 +26,13 @@ set -e
 mkdir "$1/work"; cd "$1/work"
 git init -q -b main
 save() { git add -A; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm "$1"; }
+echo 'worktree_setup = ["touch", "untrusted"]' >config.toml
 seq 40 >long; echo gone >gone; echo same >same; printf 'big\n' >"with space"; echo skipped >.gitignore
 save Begin
 git switch -qc fix/login
 sed -i 's/^20$/twenty/' long; echo new >new; save "Make it"
 git switch -q main; echo more >>same; save "Meanwhile"; git switch -q fix/login
+git switch -qc release; echo release >version; save Release; git switch -q fix/login
 sed -i 's/^3$/three/' long; rm gone; echo staged >staged; git add staged; echo later >>staged; echo loose >loose; echo no >skipped
 "#
 
@@ -91,6 +93,8 @@ priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process }
             if said != "D gone, M long, A loose, A staged" { out.push(said) }
         }
     }
+    let copies = copied_work(dir)?
+    out.append_move(move copies)
     // Looking leaves nothing behind, and the owner's index as it was.
     if shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()]) != index { out.push("the index changed") }
     if shell_out(r#"cd "$1/work/.git"; ls viz 2>/dev/null; true"#, [dir.clone()]) != "" { out.push("something is left of looking") }
@@ -98,7 +102,7 @@ priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process }
     let .Checkout { checkout: alone } = viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? else { return ["no checkout"] }
     if alone.seen.branch is .Some || !alone.uncommitted.is_empty() || viz.git.next(alone) != .Err(.NoBranch) { out.push("$alone") }
     // A worktree of its own, on a branch that begins here.
-    let apart = viz.protocol.Wish { from: "$dir/work", title: "t", branch: .Some(viz.types.BranchName.new("apart")) }
+    let apart = viz.protocol.Wish { from: "$dir/work", title: "t", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("apart")) }) }
     let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: apart })? else { out.push("no worktree"); return out }
     let .Checkout { checkout: there } = viz.client.Daemon.ask(.To { thread: other, ask: .Checkout {} })? else { return ["no checkout"] }
     if !there.linked || there.route() != "apart → main" { out.push("$there") }
@@ -239,6 +243,46 @@ priv fn recovers(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Proces
     out
 }
 
+/// Starts worktrees in the dirty repository. Setup must see the copied files before the first prompt.
+priv fn copied_work(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let original = shell_out(ORACLE, [dir.clone(), "uncommitted"])
+    // main and the checkout both changed long. Refusing must leave the name free.
+    let conflict = viz.git.NewWorktree { base: .Some(viz.types.BranchName.new("main")), copy_uncommitted: true }
+    let wish = viz.protocol.Wish { from: "$dir/work", title: "Try again", worktree: .Some(conflict) }
+    let refused = viz.client.Daemon.ask(.Create { wish })?
+    if !(refused is .Refused { why } && why.contains("long")) { out.push("conflict: $refused") }
+    let release = viz.git.NewWorktree { base: .Some(viz.types.BranchName.new("release")), copy_uncommitted: true }
+    let copy = viz.protocol.Wish { from: "$dir/work", title: "Try again", worktree: .Some(release) }
+    let answer = viz.client.Daemon.ask(.Create { wish: copy })?
+    let .Created { thread: forked } = answer else { return ["copy failed: $answer"] }
+    let .Shown { thread: linked, .. } = viz.client.Daemon.ask(.To { thread: forked, ask: .Show })? else { return ["no copied thread"] }
+    let check = shell_out(r#"
+set -e
+cd "$1/work"
+git config --local --get branch.try-again.gh-merge-base
+test ! -e ready
+test ! -e gone
+test -e skipped
+test ! -e version
+for f in long loose staged; do cmp "$f" "$2/$f"; done
+cd "$2"
+git diff --cached --exit-code
+test ! -e untrusted
+test -f version
+test ! -e gone
+test ! -e skipped
+cmp loose ready
+echo copied
+"#, [dir.clone(), linked.cwd.clone()])
+    if check != "release\ncopied\n" { out.push("copy: $check") }
+    if shell_out(ORACLE, [dir.clone(), "uncommitted"]) != original { out.push("source changed") }
+    let broken = viz.protocol.Wish { from: "$dir/work", title: "Broken", worktree: .Some(viz.git.NewWorktree {}) }
+    let result = viz.client.Daemon.ask(.Create { wish: broken })?
+    if !(result is .Refused { why } && why.contains("worktree_setup") && why.contains("setup error")) { out.push("setup: $result") }
+    out
+}
+
 /// Waits until the daemon answers.
 priv fn arrive() needs { viz.client.Daemon, std.sys.Clock } {
     for _ in 0..500 {
@@ -358,7 +402,11 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
         std.sys.write_text("$dir/agent", AGENT)?
-        std.sys.write_text("$dir/config.toml", "default_harness = \"sh\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
+        std.sys.write_text("$dir/config.toml", "default_harness = \"sh\"\nworktree_setup = [\"sh\", \"$dir/setup\"]\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
+        std.sys.write_text("$dir/setup", r#"
+if test "$(git branch --show-current)" = broken; then echo 'setup error' >&2; exit 1; fi
+if test -f loose; then cp loose ready; fi
+"#)?
         let config = viz.config.load("$dir/config.toml", "/")?
         let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
         provide { std.sys.Env.Fixed(move environment), log.File(viz.journal.file(dir)), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {

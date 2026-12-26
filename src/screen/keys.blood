@@ -20,6 +20,8 @@ enum Command {
     Harness
     @Bound(hint: "New thread on another machine", after: "o")
     Machine
+    @Bound(hint: "Choose worktree", after: "j")
+    Worktree
     @Bound(hint: "Write in your editor", after: "e")
     Editor
     @Bound(hint: "Copy the last reply", after: "y")
@@ -72,6 +74,9 @@ enum Choice {
     Harness(viz.types.HarnessName)
     /// `None` is this machine.
     Machine(Option<viz.types.MachineName>)
+    NewWorktree
+    Base(Option<viz.types.BranchName>)
+    Worktree(Option<viz.git.NewWorktree>)
     Set(viz.settings.Pick)
 }
 

@@ -105,11 +105,24 @@ test "the folder of a thread on another machine is looked at like one here" (see
                     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     assert called(threads, "far")?.branch == .Some(viz.types.BranchName.new("fix"))
 
+                    std.sys.write_text("/repo/local", "private")?
+                    let _ = sh("send $id 'run echo half > loose'")?
+                    settle()
+                    assert sh("branches --on laptop")? == "fix\nmain"
+                    let copy = sh("new --on laptop --worktree --base fix --copy-uncommitted 'Finish it'")?
+                    assert sh("checkout $copy")?.starts_with("branch\tfinish-it\nbase\tfix")
+                    let patch = sh("diff --uncommitted $copy")?
+                    assert patched(patch) == "loose old" && patch.contains("+half") && patch.contains("+ho")
+                    let _ = sh("send $copy 'run rm loose'")?
+                    settle()
+                    assert patched(sh("diff --uncommitted $copy")?) == "old"
+                    assert sh("diff --uncommitted $id")? == patch
+
                     // It is committed and pushed over there, by its files and its harness. Nothing happens here.
                     std.sys.write_text("/repo/old", "mine\n")?
-                    assert sh("draft-commit --all $id")? == "Change old"
+                    assert sh("draft-commit --all $id")? == "Change loose"
                     let made = sh("commit --all -m 'From afar' $id")?
-                    assert made.len() == 40 && patched(sh("diff --commit $made $id")?) == "old" && sh("diff --commit $made $id")?.contains("+ho")
+                    assert made.len() == 40 && patched(sh("diff --commit $made $id")?) == "loose old" && sh("diff --commit $made $id")?.contains("+ho")
                     assert sh("push $id")? == "" && sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
                     assert sh("pull $id")? == "viz: Nothing to pull" && !std.sys.Fs.exists("/repo/.git/commits")?
                 }
@@ -204,10 +217,11 @@ priv fn until(id: str, status: viz.store.Status) needs { viz.client.Daemon } {
 priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.Asserts }
     fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error, viz.away.Silence }
 {
-    let id = sh("new --on laptop --dir /repo away")?
+    let start = "new --on laptop --dir /repo --worktree --base main --copy-uncommitted away"
+    let id = sh(start)?
     if id.starts_with("viz: ") {
         assert !sh("threads")?.contains("\taway\t")
-        id = sh("new --on laptop --dir /repo away")?
+        id = sh(start)?
     }
     settle()
     give(id, "wait-cancel", .Running, "running")?
@@ -226,7 +240,8 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.test.A
     // Whatever can't be searched is named.
     let found = sh("search hello")?
     assert found.starts_with("$id\t") || found == "# laptop can't be reached, so it wasn't searched"
-    assert listed_there()?.len() == 1
+    let remote = listed_there()?
+    assert remote.len() == 1 && remote[0].branch == .Some(viz.types.BranchName.new("away"))
     settle()
     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
     assert threads.len() == 1
@@ -268,6 +283,9 @@ test "work on another machine starts, stops and arrives once, whichever call to 
                 viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
             } {
                 let there = furnish(LAPTOP)?
+                let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+                let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+                std.sys.write_text("/repo/unfinished", "half")?
                 provide { Links.InMemory(laptop(), there, order) } {
                     provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
                         let here = furnish(HERE)?

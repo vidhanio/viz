@@ -12,7 +12,7 @@ pub struct Order {
     /// The same order always starts the same thread, however often it is given.
     pub key: viz.types.StartKey
     pub site: Site
-    pub branch: Option<viz.types.BranchName>
+    pub worktree: Option<viz.git.NewWorktree> = .None
     pub harness: viz.types.HarnessName
     pub title: str
     pub title_locked: bool = true

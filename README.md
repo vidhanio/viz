@@ -49,6 +49,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Choose the model, how hard it thinks, the mode | Ctrl+X M, Ctrl+X T; `/model`, `/effort`, `/mode` |
 | Next effort | Shift+Tab |
 | Start a thread on another machine | Ctrl+X O or `/machine` |
+| Choose Here or New worktree | Ctrl+X J or `/worktree` |
 | Move to another harness, or start with one | `/harness` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
 | Switch agent | Ctrl+X L, type a name, then Enter |
@@ -84,6 +85,38 @@ Markdown. In the conversation a plan is a row, and all of it with `/details`.
 
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically,
 and below 64 columns text goes right up to the edges. Ctrl+X lists every key.
+
+## Worktrees
+
+In a new thread, use Ctrl+X J or `/worktree`. Choose **Here** to share the folder, or **New worktree** to choose a base
+and either **Start clean** or **Copy uncommitted work**. Sending the first prompt creates the worktree. The title
+“Fix login retry” gives the branch `fix-login-retry`, then `fix-login-retry-2` if that name is taken.
+
+```sh
+viz branches
+viz new --worktree "Fix login retry"
+viz new --branch fix/retry --base release --copy-uncommitted "Retry on timeout"
+viz new --on laptop --worktree --copy-uncommitted "Finish the tests"
+```
+
+New branches start at HEAD unless you choose a local branch with `--base`. Viz remembers the base branch in
+`branch.<name>.gh-merge-base`. With `--branch` you can also use an existing free branch, which keeps its own base.
+
+Copying brings over the current files as unstaged edits, with the [snapshot limits](#what-changed) below. Your files,
+index and stash stay as they are. If the base and your edits changed the same file differently, viz refuses the copy.
+With `--on laptop`, both the base and the edits come from the checkout on the laptop. Use `--dir` to name a specific
+checkout there. No files travel between machines.
+
+To run a command after creating each worktree and copying any edits, put its program and arguments at the top of
+**viz's own `config.toml`** on the machine that runs the thread. This example creates a build directory.
+
+```toml
+worktree_setup = ["mkdir", "-p", "build"]
+```
+
+The daemon runs it in the new worktree before the first prompt. Viz never reads setup commands from the repository.
+Choose a command safe to run in an untrusted checkout. If setup fails, viz reports the error and keeps the worktree
+at the path it prints. You can finish setup there and use `viz new --dir PATH "Title"`.
 
 ## What changed
 

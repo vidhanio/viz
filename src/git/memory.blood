@@ -27,12 +27,19 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
             if std.sys.Fs.exists(said)? { Origin.parse(read(said)?) } else { .None }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
-    fn add_worktree(from: str, branch: viz.types.BranchName) -> Worktree fails { Error } {
+    fn branches(from: str) -> Vec<viz.types.BranchName> fails { Error } {
         try {
             let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            [b.name.clone() for b in repo.branches()?]
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn add_worktree(from: str, new: NewWorktree, title: str) -> Worktree fails { Error } {
+        try {
+            let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            let (branch, exists) = new.choose(title, repo.branches()?)?
             let path = worktree_path(dir, repo.root, branch)
             if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
-            repo.spread(path, branch)?
+            repo.spread(path, branch, exists, new)?
             Worktree { path, root: repo.root.clone() }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
@@ -44,18 +51,18 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     }
     fn files(w: Watch, at: Point) -> Tree fails { Error } {
         let found = try {
-            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+            let repo = MemRepo.around(w.disk.top)? ?? fail Error.OutsideRepository
             repo.files(at)?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
         held.with { mut k => k.hold(found) }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
         try {
-            match top_of(from)? { .Some(top) => .Some(Watch { top, index: "", thread }), .None => .None }
+            match top_of(from)? { .Some(top) => .Some(Watch { disk: Index { top, index: "" }, thread }), .None => .None }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn snapshot(w: Watch) -> Tree fails { Error } {
-        let now = try { listing(w.top)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
+        let now = try { listing(w.disk.top)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
         held.with { mut k =>
             k.hold(now)
         }
@@ -75,8 +82,8 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
         let (old, new) = held.with { mut k => (k.find(now)?, k.find(goal)?) }
         try {
-            if listing(w.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
-            lay_out(w.top, old, new)?
+            if listing(w.disk.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
+            lay_out(w.disk.top, old, new)?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error } {
@@ -101,19 +108,19 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     }
     fn pull(w: Watch, seen: Seen) fails { Error } {
         try {
-            if MemRepo.around(w.top)? is .Some(repo) { repo.fetch()? }
+            if MemRepo.around(w.disk.top)? is .Some(repo) { repo.fetch()? }
             let (repo, now) = stands(held, w)?
             now.may_pull(seen)?
             repo.catch_up()?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn fetch(w: Watch) fails { Error } {
-        try { if MemRepo.around(w.top)? is .Some(repo) { repo.fetch()? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
+        try { if MemRepo.around(w.disk.top)? is .Some(repo) { repo.fetch()? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn mend(w: Watch, seen: Seen, deed: Deed) fails { Error } {
         try {
-            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
-            if deed is .Pull && repo.head()? == seen.head { lay_out(w.top, listing(w.top)?, repo.files(.Head)?)? }
+            let repo = MemRepo.around(w.disk.top)? ?? fail Error.OutsideRepository
+            if deed is .Pull && repo.head()? == seen.head { lay_out(w.disk.top, listing(w.disk.top)?, repo.files(.Head)?)? }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
@@ -123,7 +130,7 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
 }
 
 priv fn stands(held: std.sync.Mutex<Kept>, w: Watch) -> (MemRepo, Checkout) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+    let repo = MemRepo.around(w.disk.top)? ?? fail Error.OutsideRepository
     let now = repo.files(.Now)?
     let found = repo.checkout(held.with { mut k => k.hold(now) })?
     (repo, found)
@@ -239,4 +246,15 @@ fn changes(old: Listing, new: Listing) -> viz.change.Change {
         patch = "${patch}diff --git a/$path b/$path\n${std.text.from_utf8_lossy(made.view_of())}"
     }
     viz.change.Change { files, patch }
+}
+
+/// As with Git's three-tree merge, a file changed differently on both sides is a conflict.
+fn Listing.copy_edits(mut target: Listing, head: Listing, now: Listing) fails { Error } {
+    for file in changes(head, now).files {
+        let before = target.text(file.path)
+        if before == now.text(file.path) { continue }
+        if before != head.text(file.path) { fail Error.Git { stderr: "cannot copy conflicting edits to ${file.path}" } }
+        target.files.retain { f => f.path != file.path }
+        if now.text(file.path) is .Some(text) { target.files.push(Held { path: file.path.clone(), text }) }
+    }
 }

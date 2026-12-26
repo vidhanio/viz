@@ -96,20 +96,49 @@ fn worktree_path(state_dir: str, repo_root: str, branch: viz.types.BranchName) -
     std.path.join(std.path.join(std.path.join(state_dir, "worktrees"), repo), branch_dir)
 }
 
-/// Adds a worktree for `branch`, checking out an existing free branch or creating it from HEAD.
-fn add_worktree(state_dir: str, dir: str, branch: viz.types.BranchName) -> Worktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let root = if main_root(dir)? is .Some(root) { root } else { fail Error.OutsideRepository }
+/// A missing branch asks for a fresh name based on the title.
+@derive(Eq, Hash, Show, std.Json)
+pub struct NewWorktree {
+    pub branch: Option<viz.types.BranchName> = .None
+    pub base: Option<viz.types.BranchName> = .None
+    pub copy_uncommitted: bool = false
+}
+
+pub fn branch_from_title(title: str) -> viz.types.BranchName {
+    viz.types.BranchName.new(slug(title, WORKTREE_FALLBACK))
+}
+
+/// An explicit name may reuse a free branch. A title must never pick up somebody else's work.
+fn NewWorktree.choose(new: NewWorktree, title: str, local: Vec<Branch>) -> (viz.types.BranchName, bool) fails { Error } {
+    if new.base is .Some(base) && !local.any({ b => b.name == base }) {
+        fail Error.Git { stderr: "no local branch called $base" }
+    }
+    if new.branch is .Some(name) {
+        let .Some(i) = local.find_index({ b => b.name == name }) else { return (name.clone(), false) }
+        if local[i].checked_out { fail Error.BranchCheckedOut }
+        if new.base is .Some { fail Error.Git { stderr: "$name already exists, so leave out --base" } }
+        return (name.clone(), true)
+    }
+    let first = branch_from_title(title)
+    let name = first.clone()
+    let n = 1u64
+    while (local.any { b => b.name == name || "${b.name}".starts_with("$name/") }) {
+        n += 1
+        name = viz.types.BranchName.new("$first-$n")
+    }
+    (name, false)
+}
+
+fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str, setup: Option<Vec<str>>) -> Worktree
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let root = main_root(dir)? ?? fail Error.OutsideRepository
+    let (branch, exists) = new.choose(title, branches(dir)?)?
     let path = worktree_path(state_dir, root, branch)
     if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
-    let exists = false
-    let taken = false
-    for item in branches(dir)? {
-        if item.name == branch {
-            exists = true
-            taken = item.checked_out
-        }
-    }
-    if taken { fail Error.BranchCheckedOut }
+    let base = if exists || new.base is .Some { new.base.clone() } else { branch_of(dir)? }
+    let start = if exists { "refs/heads/$branch" } else if new.base is .Some(name) { "refs/heads/$name" } else { "HEAD" }
+    let edits: Option<CopyPlan> = if new.copy_uncommitted { .Some(copied_tree(dir, start)?) } else { .None }
     let args: Vec<str> = ["worktree", "add"]
     if !exists {
         args.push("-b")
@@ -117,9 +146,32 @@ fn add_worktree(state_dir: str, dir: str, branch: viz.types.BranchName) -> Workt
     }
     args.push("--")
     args.push(path.clone())
-    args.push(if exists { "$branch" } else { "HEAD" })
+    args.push(if exists { "$branch" } else { start })
     let _ = run_git(dir, args)?
+    try {
+        if base is .Some(name) { let _ = run_git(path, ["config", "--local", "branch.$branch.gh-merge-base", "$name"])? }
+        if edits is .Some(copy) { copy.apply(path)? }
+        if setup is .Some(argv) { set_up(path, argv)? }
+    } catch {
+        Error.Git { stderr } => fail Error.Git { stderr: "worktree created at $path, but $stderr" }
+        std.sys.IoError { kind, .. } => fail Error.Git { stderr: "worktree created at $path, but ${kind.message()}" }
+        _ => ?
+    }
     Worktree { path, root }
+}
+
+priv fn set_up(path: str, argv: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = path.clone()
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail Error.Git { stderr: "worktree_setup: ${kind.message()}" }
+    }
+    if !is_exit_zero(out.status) {
+        let why = std.text.trim(out.stderr)
+        let what = if out.status is .Code { code } { "exited with code $code" } else { "was interrupted" }
+        fail Error.Git { stderr: if why.is_empty() { "worktree_setup $what" } else { "worktree_setup $what: $why" } }
+    }
 }
 
 /// Removes a clean worktree and keeps a dirty one; never deletes the branch.

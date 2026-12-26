@@ -63,6 +63,12 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
     .Answered(match request {
         .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, now)? }
         .Create { wish } => return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
+        .Branches { from, on: .Some(machine), dir } => match site_on(machine, from, dir) {
+            .Ok(site) => return browse(machine, .BranchesHere { site })
+            .Err(why) => refused(why)
+        }
+        .Branches { from, on: .None, dir } => bases(dir_of(from, dir))
+        .BranchesHere { site } => match directory(site)? { .Ok(dir) => bases(dir), .Err(why) => refused(why) }
         .Host { order } => return w.receive(order, now)?
         .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
         .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
@@ -74,6 +80,11 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Timers => .Timers { timers: viz.store.timers()? }
         .Forget { timer } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
     })
+}
+
+priv fn bases(dir: str) -> viz.protocol.Reply needs { viz.git.Git } {
+    let names = viz.git.Git.branches(dir) catch { e => return refused("$dir: ${e.message()}") }
+    .Branches { names }
 }
 
 priv fn Workspace.named_harnesses(w: Workspace) -> Vec<viz.protocol.Harness> {

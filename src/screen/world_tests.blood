@@ -550,6 +550,47 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
     }
 }
 
+test "screen starts the first prompt in a new worktree with a copy of unfinished work" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        std.sys.write_text("/repo/old", "one\n")?
+        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+        std.sys.write_text("/repo/old", "half\n")?
+        std.sys.write_text("/repo/loose", "new\n")?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "/worktree")
+            assert_shows(mut s, ["Here", "New worktree"])
+            say(mut s, "Here")
+            write(mut s, "Fix login retry")
+            lead(mut s, 'j')
+            say(mut s, "New worktree")
+            assert_shows(mut s, ["Current checkout", "main"])
+            say(mut s, "main")
+            assert_shows(mut s, ["Start clean", "Copy uncommitted work"])
+            say(mut s, "copy")
+            assert_shows(mut s, ["Fix login retry", "Mock Code · new worktree from main · copy uncommitted work"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            lead(mut s, 'g')
+            assert_shows(mut s, ["echo: Fix login retry", "fix-login-retry → main"])
+            assert s.panel.source == .Some(.Branch) && listed_in(s) == ["A loose", "M old"]
+            act(mut s, terminal.KEY_ESCAPE)
+            say(mut s, "run rm loose")
+            watch(mut s)
+            assert listed_in(s) == ["M old"] && std.sys.Fs.read_text("/repo/loose")? == "new\n"
+            act(mut s, 'n', terminal.MOD_CTRL)
+            assert_hides(mut s, ["new worktree"])
+        }
+    }
+}
+
 test "screen puts the Git panel beside the conversation, in its place, or across everything, and the mouse works in it" {
     let env = std.sys.EnvMap.from([])?
     provide {
@@ -561,7 +602,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
             // A thread in a worktree of its own begins with the whole branch.
-            let wish = viz.protocol.Wish { from: "/repo", title: "apart", branch: .Some(viz.types.BranchName.new("fix/apart")) }
+            let wish = viz.protocol.Wish { from: "/repo", title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
             let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
             let s = begin("/repo")?
             watch(mut s)

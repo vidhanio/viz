@@ -5,8 +5,9 @@ namespace viz.config
 /// and reads instruction files. A bot whose secret or instructions fail keeps its problem as text.
 pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let text = if (try std.sys.Fs.exists(path)) == .Ok(false) { "" } else { read(path)? }
-    let File { default_harness, idle_timeout, machines, harnesses, bots } = parse(text)?
+    let File { worktree_setup, default_harness, idle_timeout, machines, harnesses, bots } = parse(text)?
     Config {
+        worktree_setup,
         default_harness: default_harness.map { move name => viz.types.HarnessName.new(name) },
         machines: [viz.types.MachineName.new(name) for name in machines],
         harnesses: resolve_harnesses(move harnesses, idle_timeout, home)?,
