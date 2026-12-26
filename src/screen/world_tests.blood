@@ -531,3 +531,39 @@ test "screen takes its harness's title until the owner names the thread, and sho
         }
     }
 }
+
+test "screen can archive and delete threads, and moves on to the next one" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "first thread")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "second thread")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "third thread")
+            watch(mut s)
+            assert_shows(mut s, ["first thread", "second thread", "third thread"])
+
+            // Archive the active thread (third); screen moves to another remaining thread.
+            say(mut s, "/archive")
+            watch(mut s)
+            assert_hides(mut s, ["third thread"])
+            assert_shows(mut s, ["second thread"])
+
+            // Delete the now-active thread; screen moves cleanly to the last remaining one.
+            let doomed = s.model.threads[s.model.current() ?? fail std.NotFound {}].title.clone()
+            say(mut s, "/delete")
+            watch(mut s)
+            assert_hides(mut s, [doomed])
+            assert s.model.threads.len() == 1
+        }
+    }
+}

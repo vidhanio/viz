@@ -548,3 +548,134 @@ test "a notice reaches clients and is no part of the thread, in either version" 
         }
     }
 }
+
+priv enum Asked {
+    ByCli(str)
+    Internal(str)
+}
+
+/// Exhaustive map from every `Request` to the CLI line that sends it (or why no command does).
+/// A new request or ask variant won't compile until decided here and verified end-to-end.
+priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
+    match req {
+        .Threads => .ByCli("threads")
+        .Create { .. } => .ByCli("new --harness mock --model large --effort high --mode plan --branch work --on laptop --dir /repo title")
+        .Harnesses { .. } => .ByCli("harnesses --on laptop")
+        .Settings { .. } => .ByCli("settings --on laptop mock")
+        .Timers => .ByCli("timers")
+        .Forget { .. } => .ByCli("forget 1")
+        .Search { .. } => .ByCli("search hello world")
+        .Host { .. } => .Internal("daemon-to-daemon remote thread creation")
+        .SearchHere { .. } => .Internal("daemon-to-daemon remote search")
+        .To { ask, .. } => cli_for_ask(ask)
+    }
+}
+
+priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
+    match ask {
+        .Show => .ByCli("show 1")
+        .Send { .. } => .ByCli("send --now 1 hello")
+        .Hurry => .ByCli("hurry 1")
+        .Unsend => .ByCli("unsend 1")
+        .Stop => .ByCli("stop 1")
+        .Undo { .. } => .ByCli("undo --from 2 1")
+        .Redo => .ByCli("redo 1")
+        .Diff { .. } => .ByCli("diff --turn 2 1")
+        .Set { .. } => .ByCli("set --harness mock --model large --effort high --mode plan --option foo=bar 1")
+        .Settings { .. } => .ByCli("settings --harness mock 1")
+        .Answer { .. } => .ByCli("answer 1 2 teal")
+        .Rename { .. } => .ByCli("rename 1 'New name'")
+        .Archive { archived } => .ByCli(if archived { "archive 1" } else { "archive --undo 1" })
+        .Delete => .ByCli("delete 1")
+        .Remind { .. } => .ByCli("remind --thread 1 1h30m check")
+        .Say { .. } => .ByCli("say hello")
+        .Message { .. } => .ByCli("message keeper hi")
+        .Discord { .. } => .ByCli("discord send 10 hi")
+    }
+}
+
+test "every request has a CLI command (or reason not to) and round-trips through the daemon" {
+    let thread = viz.types.ThreadId.new(1)
+    let turn = viz.types.TurnId.new(2)
+    let question = viz.types.QuestionId.new(2)
+    let mock = viz.types.HarnessName.new("mock")
+    let laptop = viz.types.MachineName.new("laptop")
+    let here = viz.command.Here { dir: "/repo", thread: .Some(thread) }
+    let samples: Vec<viz.protocol.Request> = [
+        .Threads,
+        .Create { wish: viz.protocol.Wish {
+            on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), branch: .Some("work"),
+            harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
+            picks: [
+                viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
+                viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },
+                viz.settings.Pick { key: viz.settings.MODE.clone(), value: "plan" },
+            ],
+        } },
+        .Harnesses { on: .Some(laptop.clone()) },
+        .Settings { on: .Some(laptop.clone()), harness: .Some(mock.clone()) },
+        .Timers,
+        .Forget { timer: viz.types.TimerId.new(1) },
+        .Search { query: "hello world" },
+        .Host { order: viz.away.Order {
+            key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, branch: .None,
+            harness: mock.clone(), title: "t", picks: [],
+        } },
+        .SearchHere { query: "q" },
+        .To { thread, ask: .Show },
+        .To { thread, ask: .Send { prompt: "hello", hurry: true } },
+        .To { thread, ask: .Hurry },
+        .To { thread, ask: .Unsend },
+        .To { thread, ask: .Stop },
+        .To { thread, ask: .Undo { from: .Some(turn) } },
+        .To { thread, ask: .Redo },
+        .To { thread, ask: .Diff { turn: .Some(turn) } },
+        .To { thread, ask: .Set { harness: .Some(mock.clone()), picks: [
+            viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
+            viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },
+            viz.settings.Pick { key: viz.settings.MODE.clone(), value: "plan" },
+            viz.settings.Pick { key: "foo", value: "bar" },
+        ] } },
+        .To { thread, ask: .Settings { harness: .Some(mock.clone()) } },
+        .To { thread, ask: .Answer { question, answer: .Some("teal") } },
+        .To { thread, ask: .Rename { title: "New name" } },
+        .To { thread, ask: .Archive { archived: true } },
+        .To { thread, ask: .Archive { archived: false } },
+        .To { thread, ask: .Delete },
+        .To { thread, ask: .Remind { when: "1h30m", prompt: "check" } },
+        .To { thread, ask: .Say { text: "hello" } },
+        .To { thread, ask: .Message { bot: viz.types.BotName.new("keeper"), text: "hi" } },
+        .To { thread, ask: .Discord { action: .Send { channel: discord.ChannelId.new(10), text: "hi" } } },
+    ]
+    for sample in samples {
+        match cli_for_request(sample.clone()) {
+            .ByCli(line) => {
+                let parsed = cli.parse<viz.command.Cli>(words(line))?
+                let built = parsed.request(here)?
+                assert built == .Some(sample.clone())
+            }
+            .Internal(why) => assert !why.is_empty()
+        }
+    }
+
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, InMemory(config, 1) } {
+            let harnesses = sh("harnesses")?
+            assert harnesses.contains("mock\tmock\tdefault") && harnesses.contains("spare\tspare")
+            let id = sh("new Original")?
+            assert sh("rename $id 'Better title'")? == ""
+            assert sh("threads")?.contains("Better title")
+            assert sh("archive $id")? == ""
+            assert !sh("threads")?.contains("Better title")
+            assert sh("archive --undo $id")? == ""
+            assert sh("threads")?.contains("Better title")
+            assert sh("delete $id")? == ""
+            assert !sh("threads")?.contains("Better title")
+        }
+    }
+}
