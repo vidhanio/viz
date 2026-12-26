@@ -4,17 +4,53 @@
 /// dies has its process id kept beside the snapshots, so that whoever mends knows whose locks are left.
 namespace viz.git
 
+/// How to merge a branch into its base.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LandMode {
+    Squash
+    Merge
+}
+
+/// What came of trying to merge a branch into its base.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum LandOutcome {
+    Landed { commit: viz.types.CommitId }
+    Conflicts { files: Vec<str> }
+}
+
+/// What `clear` removed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Cleared {
+    pub removed_worktree: bool
+    pub deleted_branch: bool
+}
+
 /// Something done to a checkout.
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Deed {
     Commit { paths: Vec<str>, message: str }
     Push
+    Propose { title: str, body: str, draft: bool, push_first: bool }
     Pull
+    Land { mode: LandMode = .Squash, message: Option<str> = .None }
+    Clear { force: bool, root: str, repo: str, branch: Option<viz.types.BranchName> }
 }
 
-/// Does `deed` to a checkout that is as in `seen`, and returns the commit if it made one.
-pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> needs { Git } fails { Error } {
+/// What came of `act`.
+@derive(Eq, Show)
+pub enum Acted {
+    Done
+    Committed(viz.types.CommitId)
+    Landed(LandOutcome)
+    Proposed(viz.forge.PullRequest)
+    Cleared(Cleared)
+}
+
+/// Does `deed` to a checkout that is as in `seen`.
+pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Acted needs { Git, viz.forge.Forge } fails { Error } {
     match deed {
         .Commit { paths, message } => {
             let made = Git.commit(watch, seen, paths, message) catch {
@@ -23,12 +59,22 @@ pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> n
                     if since(watch, seen)? is .Some(id) { id } else { fail e }
                 }
             }
-            return .Some(made)
+            .Committed(made)
         }
-        .Push => Git.push(watch, seen)?
-        .Pull => Git.pull(watch, seen)?
+        .Propose { title, body, draft, push_first } => {
+            if push_first { Git.push(watch, seen)? }
+            let current = Git.checkout(watch)?
+            if current.seen != seen { fail Error.Moved }
+            let .Some(branch) = seen.branch else { fail Error.NotNow { why: .NoBranch } }
+            let .Some(base) = seen.into else { fail Error.NotNow { why: .NoBase } }
+            let pr = viz.forge.Forge.propose(watch.place(), branch, base.name, title, body, draft) catch { e => fail Error.Git { stderr: e.message() } }
+            .Proposed(pr)
+        }
+        .Push => { Git.push(watch, seen)?; .Done }
+        .Pull => { Git.pull(watch, seen)?; .Done }
+        .Land { mode, message } => .Landed(Git.land(watch, seen, mode, message)?)
+        .Clear { force, .. } => .Cleared(Git.clear(watch, seen, force)?)
     }
-    .None
 }
 
 /// Whether the files that `w` follows are around `dir`, as far as their paths tell.
@@ -58,7 +104,7 @@ priv fn since(watch: Watch, seen: Seen) -> Option<viz.types.CommitId> needs { Gi
 priv const COMMIT_MS: u64 = 10 * 60 * 1000
 /// So may those of a push.
 priv const PUSH_MS: u64 = 10 * 60 * 1000
-priv const PULL_MS: u64 = 5 * 60 * 1000
+const PULL_MS: u64 = 5 * 60 * 1000
 priv const FETCH_MS: u64 = 30 * 1000
 priv const READ_SLICE_NS: u64 = 50_000_000
 /// How much of what Git and its hooks print is kept. The end tells what went wrong.
@@ -82,6 +128,25 @@ fn Checkout.may_push(c: Checkout, seen: Seen) fails { Error } {
 fn Checkout.may_pull(c: Checkout, seen: Seen) fails { Error } {
     if c.seen != seen { fail Error.Moved }
     if c.pull() is .Err(why) { fail Error.NotNow { why } }
+}
+
+fn Checkout.may_land(c: Checkout, seen: Seen) -> Base fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if c.seen.branch is .None { fail Error.NotNow { why: .NoBranch } }
+    if c.staged || !c.uncommitted.is_empty() { fail Error.NotNow { why: .Dirty } }
+    let .Some(base) = c.base.clone() else { fail Error.NotNow { why: .NoBase } }
+    if !base.local { fail Error.NotNow { why: .BaseElsewhere } }
+    if c.integrated() { fail Error.NotNow { why: .NothingToMerge } }
+    base
+}
+
+fn Checkout.may_clear(c: Checkout, seen: Seen, force: bool) fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if !c.linked { fail Error.NotNow { why: .NotLinked } }
+    if !force && !c.ignored.is_empty() { fail Error.Git { stderr: "Ignored files would be removed (use --force): ${std.text.join(c.ignored, ", ")}" } }
+    if !force && (c.staged || !c.uncommitted.is_empty()) { fail Error.NotNow { why: .Dirty } }
+    if !force && !c.is_merged() { fail Error.NotNow { why: .Unmerged } }
+    if seen.branch is .Some(b) && ("$b" == "main" || "$b" == "master") { fail Error.Git { stderr: "Cannot remove base branch $b" } }
 }
 
 fn Watch.commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId
@@ -130,7 +195,7 @@ fn Watch.pull(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.
     let .Some(theirs) = followed_by(w.disk.top, branch)? else { return }
     w.heavy(["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--", theirs], PULL_MS) catch {
         e => {
-            let _mended: Option<()> = try w.mend(seen, .Pull)
+            let _mended: Option<Option<Cleared>> = try w.mend(seen, .Pull)
             fail e
         }
     }
@@ -148,17 +213,27 @@ priv fn Watch.remote(w: Watch) -> Option<Remote> needs { std.sys.Env, std.sys.Pr
     if branch_of(w.disk.top)? is .Some(branch) { remote_of(w.disk.top, branch)? } else { .None }
 }
 
-fn Watch.mend(w: Watch, seen: Seen, deed: Deed) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    // A worktree that is gone took everything along.
-    if !std.sys.Fs.exists(w.disk.top)? { return }
+fn Watch.mend(w: Watch, seen: Seen, deed: Deed) -> Option<Cleared> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if deed is .Clear { root, repo, branch, force } {
+        if std.sys.Fs.exists(root)? { return .None }
+        // Removal can stop between unlinking the files and dropping Git's registration.
+        let listed = run_git(repo, ["worktree", "list", "--porcelain", "-z"])?.stdout
+        if std.text.split(listed, "\0").contains("worktree $root") {
+            let _ = run_git(repo, ["worktree", "remove", "--", root.clone()])?
+        }
+        return .Some(finish_clear(repo, branch, seen, force)?)
+    }
+    if !std.sys.Fs.exists(w.disk.top)? { return .None }
     w.free()?
     let made = commit_at(w.disk.top, "HEAD")? != seen.head
     match deed {
         .Commit { paths, .. } => w.settle(paths, made)?
         // The branch moves last, so if it hasn't, some files may be ahead of it.
         .Pull => if !made { w.step_back(seen)? }
-        .Push => {}
+        .Land { mode, .. } => w.mend_land(seen, mode)?
+        .Push | .Clear { .. } | .Propose { .. } => {}
     }
+    .None
 }
 
 /// Puts back the files that a pull got to. Those edited since are not as on the remote, and stay.
@@ -167,18 +242,21 @@ priv fn Watch.step_back(w: Watch, seen: Seen) needs { std.sys.Env, std.sys.Fs, s
     let .Some(theirs) = followed_by(w.disk.top, branch)? else { return }
     // Without the commit nobody can tell what came from it. No commit isn't one without files.
     let .Some(tip) = commit_at(w.disk.top, theirs)? else { return }
-    let goal = w.disk.files_of(.Some(tip))?
+    w.rollback(seen.tree, w.disk.files_of(.Some(tip))?)?
+}
+
+fn Watch.rollback(w: Watch, before: Tree, goal: Tree) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let now = w.disk.take()?
     let other = set_of(w.apart(now, goal)?)
-    let paths = [path.clone() for path in w.apart(seen.tree, now)? if !other.contains(path)]
-    if !paths.is_empty() { w.disk.go(now, w.disk.plan(now, [Past { tree: seen.tree.clone(), paths: paths.clone() }])?)? }
+    let paths = [path.clone() for path in w.apart(before, now)? if !other.contains(path)]
+    if !paths.is_empty() { w.disk.go(now, w.disk.plan(now, [Past { tree: before.clone(), paths: paths.clone() }])?)? }
     // The index may be ahead too. What isn't as on the remote there was staged by the owner.
     let own = set_of(w.disk.staged(goal)?)
-    w.unstage([path.clone() for path in w.apart(seen.tree, goal)? if !own.contains(path)])?
+    w.unstage([path.clone() for path in w.apart(before, goal)? if !own.contains(path)])?
 }
 
 /// Paths that differ between two trees.
-priv fn Watch.apart(w: Watch, a: Tree, b: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.apart(w: Watch, a: Tree, b: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     [path.clone() for path in std.text.split(w.disk.diff(["--name-only", "-z", a.id.clone(), b.id.clone(), "--"])?, "\0") if !path.is_empty()]
 }
 
@@ -222,7 +300,7 @@ priv fn listed(room: std.r#test.TempDir, paths: Vec<str>) -> str needs { std.sys
 
 /// Runs `git`, which may take long and write to the checkout, and notes its process id for as long. It is stopped after `limit_ms`,
 /// or once viz closes.
-priv fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
+fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(std.path.parent(w.disk.index) ?? ".")?
@@ -294,7 +372,7 @@ priv fn Watch.pid_file(w: Watch) -> str { "${w.disk.index}.pid" }
 
 /// Stops the `git` that was noted, if it outlived viz, and takes away the locks it held. The owner's own `git` may hold one too, and that
 /// one stays.
-priv fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(w.pid_file())? { return }
     let pid = std.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(w.pid_file(), 64)?.view_of()))
     let known: Option<u64> = try std.num.parse_u64(pid)

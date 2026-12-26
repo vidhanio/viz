@@ -16,7 +16,7 @@ service Desk {
     fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error }
     fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.workspace.Step fails { sql.Error }
     fn worktree_made(plot: viz.workspace.Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>) -> viz.workspace.Housed fails { sql.Error }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
@@ -24,6 +24,7 @@ service Desk {
     fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error }
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
+    fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error }
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
@@ -54,7 +55,7 @@ priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.syn
 /// `mail` is what each of the config's bots has to say, in its order. Clients hear through `server`.
 layer OpenDesk(
     config: viz.config.Config, dir: str, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
-    notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
+    checks: std.sync.Channel<viz.workspace.CheckPr>, notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
     needs { Pool, sql.Db, std.Log, std.sys.Clock, std.sys.Random, http.SseHub, viz.git.Git }
 {
@@ -66,6 +67,7 @@ layer OpenDesk(
         state.with_mutex { mut s =>
             if request is .To { thread, ask } && s.workspace.standing(thread) is .Some(standing) { note_ask(thread, ask, standing) }
             let out = s.workspace.begin(request, new_key(), now())?
+            for check in s.workspace.take_checks() { let _ = checks.send(check.clone()) }
             s.pass_on(config, mail, starts, server)
             if request is .To { ask: .Remind { .. }, .. } { let _ = notes.send(.TimersChanged) }
             out
@@ -92,7 +94,7 @@ layer OpenDesk(
             out
         }
     }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error } {
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
             let out = s.workspace.acted(chore, outcome, now())?
             s.pass_on(config, mail, starts, server)
@@ -102,6 +104,7 @@ layer OpenDesk(
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
             let out = s.workspace.enquired(enquiry, answered, now())?
+            for check in s.workspace.take_checks() { let _ = checks.send(check.clone()) }
             s.pass_on(config, mail, starts, server)
             out
         }
@@ -142,6 +145,12 @@ layer OpenDesk(
             .Err(.Timeout) => {}
         }
         true
+    }
+    fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error } {
+        state.with_mutex { mut s =>
+            s.workspace.saw_pr(check, answer)?
+            s.tell_clients(server)
+        }
     }
     fn next_turn() -> Option<viz.workspace.Start> { (try starts.recv()).ok() }
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command> {

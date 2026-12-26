@@ -89,7 +89,7 @@ priv fn Pace.patience(p: Pace) -> http.ClientTimeout {
 priv fn pace(request: viz.protocol.Request) -> Pace {
     match request {
         .To { ask, .. } => match ask {
-            .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. } => .Slow
+            .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftPr { .. } | .DraftMessage { .. } => .Slow
             .Undo { .. } | .Redo | .Set { .. } | .Settings { .. } => .Moving
             .Checkout { fetch } => if fetch { .Moving } else { .Default }
             .Show | .Send { .. } | .Hurry | .Unsend | .Stop | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete

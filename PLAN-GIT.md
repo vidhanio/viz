@@ -1,7 +1,6 @@
 # Git panel
 
-Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first three
-(looking, committing/pushing, and worktrees) are done: [README.md](README.md#review) and [README.md](README.md#worktrees) tell how they are used. What follows builds on them.
+Plan for reviewing, committing and finishing work without leaving viz. All five stages (looking, committing/pushing, worktrees, merging/cleaning up, and GitHub pull requests) are built: [README.md](README.md#review) and [README.md](README.md#worktrees) tell how they are used.
 
 ## What others do
 
@@ -30,8 +29,7 @@ It has **no local merge**: work is finished through a pull request. You work alo
 
 ## The panel
 
-`Ctrl+X G` opens it on the right **instead of** the session pane. `Ctrl+R` brings the session pane back. The pull request and the keys m and r
-come with the stages below.
+`Ctrl+X G` opens it on the right **instead of** the session pane. `Ctrl+R` brings the session pane back.
 
 ```
  Agents                    +  • Fix login   • Search            +  search → main              ↑3
@@ -71,24 +69,7 @@ focus. The mouse works throughout.
 
 **Width:** 40% of the screen, from 44 to 90 columns. Below 100 columns it takes the conversation's place, and side by side starts at 100.
 
-## Stages
-
-Each can be merged and used by itself.
-
-### 4. Merge and clean up
-- Tries the merge first without touching a file (`git merge-tree`). On a conflict nothing changes: the panel lists the files and
-  offers to have the agent merge the base into its branch.
-- **Squashes to one commit** by default, like your history, or keeps the commits.
-- Refuses if the folder with the base branch has edits in the way.
-- Then offers to remove the worktree, and the branch if all of it was merged. Deleting a thread offers the same. A worktree with
-  uncommitted or unmerged work, or another thread in it, stays unless you say so.
-
-*Done when* no order of crashes, edits and failures loses a commit or an edit, verified by an E2E fault-injection sweep.
-
-### 5. Pull requests
-Create one through `gh`, with a drafted title and text you can edit. Its number, state and checks show in the panel and the sidebar. GitHub only.
-
-### After that
+## After that
 Moving a thread to another machine is stages 2 to 4 with a Git bundle in between. Perhaps: discarding a file, committing single hunks,
 switching branches, and waking an agent when a check fails.
 

@@ -54,7 +54,7 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
 
 /// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
 fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
-    needs { Desk, Links, Pool, std.Log, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Desk, Links, Pool, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     let step = Desk.begin(request)?
     loop {

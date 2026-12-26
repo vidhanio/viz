@@ -9,12 +9,24 @@ fn Workspace.look(w: Workspace, id: viz.types.ThreadId, view: viz.git.View) -> v
     .Diff { change }
 }
 
-fn Workspace.checkout(mut w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+fn Workspace.checkout(mut w: Workspace, id: viz.types.ThreadId, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let checkout = try {
         viz.git.Git.checkout(viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository)?
     } catch { e => return refused(e.message()) }
     w.on_branch(thread.cwd, checkout.seen.branch)?
+    if checkout.linked {
+        checkout.affected = [other for (other, cwd) in viz.store.places(thread.repo)? if cwd == checkout.root || cwd.starts_with("${checkout.root}/")]
+    }
+    if checkout.seen.branch == thread.branch { checkout.pr = thread.pr.clone() }
+    if checkout.remote && checkout.seen.branch is .Some(branch) {
+        let key = "${thread.repo}\0$branch"
+        let last: Option<viz.types.Moment> = try w.checked.get(key)
+        if !(last is .Some(at)) || now.ms - at.ms >= 15_000 {
+            w.checked.insert(key.clone(), now)
+            w.checks.push(CheckPr { repo: thread.repo.clone(), dir: thread.cwd.clone(), branch: branch.clone(), key, at: now })
+        }
+    }
     .Checkout { checkout }
 }
 
@@ -31,4 +43,31 @@ fn Workspace.note_branch(mut w: Workspace, dir: str) needs { sql.Db, viz.git.Git
 
 priv fn Workspace.on_branch(mut w: Workspace, dir: str, branch: Option<viz.types.BranchName>) needs { sql.Db } fails { sql.Error } {
     for thread in viz.store.note_branch(dir, branch)? { w.thread_changed(thread)? }
+}
+
+pub struct CheckPr { repo: str, pub dir: str, pub branch: viz.types.BranchName, key: str, at: viz.types.Moment }
+
+pub fn Workspace.take_checks(mut w: Workspace) -> Vec<CheckPr> { std.mem.take(mut w.checks) }
+
+pub fn Workspace.saw_pr(mut w: Workspace, check: CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>)
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    if w.checked.get_cloned(check.key) != .Some(check.at) { return }
+    if answer is .Ok(pr) { w.record_pr(check.repo, check.branch, pr)? }
+}
+
+fn Workspace.record_pr(mut w: Workspace, repo: str, branch: viz.types.BranchName, pr: Option<viz.forge.PullRequest>)
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    let visited: Vec<str> = []
+    for (_, dir) in viz.store.places(repo)? {
+        if visited.contains(dir) { continue }
+        visited.push(dir.clone())
+        if (try viz.git.Git.branch(dir)) != .Ok(.Some(branch.clone())) { continue }
+        w.on_branch(dir, .Some(branch.clone()))?
+        for changed in viz.store.note_pr(dir, pr)? {
+            w.thread_changed(changed)?
+            w.updates.push(.In { thread: changed, event: .Folder })
+        }
+    }
 }

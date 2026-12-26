@@ -14,7 +14,7 @@ enum Msg {
     /// And on what to do next.
     Next
     /// What came of an errand.
-    Answered { request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
+    Answered { errand: Errand, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
     /// A click on something to pick in a question.
     Choose(u64)
 }
@@ -33,7 +33,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
     defer std.sync.Channel.release(move changes)
-    let errands = std.sync.Channel.unbounded<viz.protocol.Request>()
+    let errands = std.sync.Channel.unbounded<Errand>()
     defer std.sync.Channel.release(move errands)
     {
         let wake = terminal.WakeChannel.open()
@@ -75,7 +75,7 @@ priv const MINUTE_NS: u64 = 60_000_000_000
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
-    errands: std.sync.Channel<viz.protocol.Request>,
+    errands: std.sync.Channel<Errand>,
 ) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
     let h = tui.open_host(cfg)
     if !h.is_tty() { return terminal.Host.close(move h) }
@@ -244,24 +244,24 @@ priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
 priv const RECONNECT: std.time.Duration = std.time.seconds(1)
 
 /// Sends what takes its time until the screen closes.
-priv fn run_errands(errands: std.sync.Channel<viz.protocol.Request>, messages: std.sync.Channel<Msg>, waker: terminal.Waker)
+priv fn run_errands(errands: std.sync.Channel<Errand>, messages: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { terminal.TermWakeSys, viz.client.Daemon }
 {
     loop {
         let next = try errands.recv()
-        let .Ok(request) = next else { return }
-        let reply = try viz.client.Daemon.ask(request)
-        let _ = messages.send(.Answered { request, reply })
+        let .Ok(errand) = next else { return }
+        let reply = try viz.client.Daemon.ask(errand.request)
+        let _ = messages.send(.Answered { errand, reply })
         let _ = waker.wake()
     }
 }
 
 /// Takes in what came of `request`.
-fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>) -> Effect {
+fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: After) -> Effect {
     if s.doing == .Some(request.clone()) { s.doing = .None }
     match reply {
-        .Ok(answer) => s.accept(request, answer)
-        .Err(.Lost) => s.lost(request)
+        .Ok(answer) => s.accept(request, answer, after)
+        .Err(.Lost) => s.lost(request, after)
         .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
         .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
         .Err(.Confused { why }) | .Err(.Unreachable { why }) => s.accept(request, .Refused { why: why.clone() })
@@ -293,9 +293,9 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                 if Tty.paste() is .Some(text) { s.paste(text) } else { s.toast = .Some(.Bad("Couldn't read the clipboard. Try your terminal's own paste key")) }
                 return .Redraw
             }
-            .Ask(request) => {
+            .Ask(request) | .Compose(request) => {
                 let reply = try viz.client.Daemon.ask(request)
-                next = s.answered(request, reply)
+                next = s.answered(request, reply, if next is .Compose(_) { .ClearComposer } else { .Nothing })
             }
         }
     }

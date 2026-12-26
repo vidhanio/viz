@@ -40,6 +40,8 @@ enum Reason {
     Look
     /// Someone wants a commit message.
     Draft
+    /// Someone wants a pull request title and body.
+    DraftPr
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
     /// This number is reserved for the thread.
@@ -117,10 +119,9 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Redo => w.redo_turns(thread)?
         .Look { view } => w.look(thread, view)?
         .Checkout { fetch } => return w.stand(thread, fetch, now)?
-        .Commit { seen, paths, message } => return w.set_out(thread, seen, .Commit { paths: paths.clone(), message: message.clone() })?
-        .Push { seen } => return w.set_out(thread, seen, .Push)?
-        .Pull { seen } => return w.set_out(thread, seen, .Pull)?
+        .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } => return w.set_out(thread, ask)?
         .DraftMessage { seen, paths } => return w.draft(thread, seen, paths)?
+        .DraftPr { seen } => return w.draft_pr(thread, seen)?
         .Rename { title } => {
             if !viz.store.rename_thread(thread, title)? { return .Answered(refused("there is no thread $thread")) }
             w.thread_changed(thread)?

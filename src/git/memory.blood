@@ -117,13 +117,33 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
             repo.catch_up()?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
+    fn land(w: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome fails { Error } {
+        try {
+            let (repo, now) = stands(held, w)?
+            let base = now.may_land(seen)?
+            repo.land(now, base, mode, message, viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn clear(w: Watch, seen: Seen, force: bool) -> Cleared fails { Error } {
+        try {
+            let (repo, now) = stands(held, w)?
+            repo.clear(now, seen, force)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
     fn fetch(w: Watch) fails { Error } {
         try { if MemRepo.around(w.disk.top)? is .Some(repo) { repo.fetch()? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
-    fn mend(w: Watch, seen: Seen, deed: Deed) fails { Error } {
+    fn mend(w: Watch, seen: Seen, deed: Deed) -> Option<Cleared> fails { Error } {
         try {
+            if deed is .Clear { root, repo, .. } && !std.sys.Fs.exists(root)? {
+                let removed = MemRepo { top: root.clone(), root: repo.clone() }
+                return .Some(removed.finish_clear(seen)?)
+            }
+            if !std.sys.Fs.exists(w.disk.top)? { return .None }
             let repo = MemRepo.around(w.disk.top)? ?? fail Error.OutsideRepository
             if deed is .Pull && repo.head()? == seen.head { lay_out(w.disk.top, listing(w.disk.top)?, repo.files(.Head)?)? }
+            if deed is .Land { .. } { repo.mend_land(seen)? }
+            .None
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
@@ -262,4 +282,33 @@ fn Listing.copy_edits(mut target: Listing, head: Listing, now: Listing) fails { 
         target.files.retain { f => f.path != file.path }
         if now.text(file.path) is .Some(text) { target.files.push(Held { path: file.path.clone(), text }) }
     }
+}
+
+enum MergeListing {
+    Clean(Listing)
+    Conflicts(Vec<str>)
+}
+
+/// Pure three-way merge of `ours` (base) and `theirs` (branch) relative to `ancestor`. Never touches any file.
+fn merge_listings(ancestor: Listing, ours: Listing, theirs: Listing) -> MergeListing {
+    let paths: Vec<str> = []
+    for l in [ancestor.clone(), ours.clone(), theirs.clone()] {
+        for f in l.files { if !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    }
+    paths.sort()
+    let files: Vec<Held> = []
+    let conflicts: Vec<str> = []
+    for path in paths {
+        let (a, o, t) = (ancestor.text(path), ours.text(path), theirs.text(path))
+        if o == t {
+            if o is .Some(text) { files.push(Held { path: path.clone(), text }) }
+        } else if o == a {
+            if t is .Some(text) { files.push(Held { path: path.clone(), text }) }
+        } else if t == a {
+            if o is .Some(text) { files.push(Held { path: path.clone(), text }) }
+        } else {
+            conflicts.push(path.clone())
+        }
+    }
+    if !conflicts.is_empty() { .Conflicts(conflicts) } else { .Clean(Listing { files }) }
 }

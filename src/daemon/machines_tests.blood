@@ -38,11 +38,11 @@ test "a thread on another machine is used like any other, and does its work ther
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
     } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let lead = sh("new lead")?
@@ -85,11 +85,11 @@ test "the folder of a thread on another machine is looked at like one here" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
     } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let id = sh("new --on laptop --dir /repo far")?
@@ -125,6 +125,19 @@ test "the folder of a thread on another machine is looked at like one here" (see
                     assert made.len() == 40 && patched(sh("diff --commit $made $id")?) == "loose old" && sh("diff --commit $made $id")?.contains("+ho")
                     assert sh("push $id")? == "" && sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
                     assert sh("pull $id")? == "viz: Nothing to pull" && !std.sys.Fs.exists("/repo/.git/commits")?
+
+                    // Land, PR, and clear all work on remote threads over relay.
+                    let remote_wt = sh("new --on laptop --worktree --base main 'Remote land'")?
+                    let _ = sh("send $remote_wt 'run echo remote > landed'")?
+                    settle()
+                    assert sh("commit --all -m 'Remote change' $remote_wt")?.len() == 40
+                    let pr_out = sh("pr --title 'Remote PR' --body 'From laptop' $remote_wt")?
+                    assert pr_out == "#1\thttps://github.com/ava/viz/pull/1"
+                    assert sh("checkout $remote_wt")?.contains("pr\t#1 · open\thttps://github.com/ava/viz/pull/1")
+                    let landed_id = sh("land -m 'Land remote' $remote_wt")?
+                    assert landed_id.len() == 40
+                    assert sh("clear $remote_wt")? == "removed worktree and branch"
+                    assert !sh("branches --on laptop")?.contains("remote-land")
                 }
             }
         }
@@ -135,11 +148,11 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
     } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let lead = sh("new lead")?
@@ -172,14 +185,14 @@ test "what runs on another machine is listed here too, with its children and bot
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
     } {
         // It lists threads of a third machine, which are for it to tell us about and not ours to list.
         let there = furnish(DESKTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
             let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { wish: viz.protocol.Wish { from: "/repo", title: "theirs" } })? else { assert false; return }
             let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz new helper" } })?
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state") } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let _ = sh("new ours")?
@@ -280,14 +293,14 @@ test "work on another machine starts, stops and arrives once, whichever call to 
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
             } {
                 let there = furnish(LAPTOP)?
                 let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
                 let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
                 std.sys.write_text("/repo/unfinished", "half")?
                 provide { Links.InMemory(laptop(), there, order) } {
-                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), Links.Faulty } {
+                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, Links.Faulty } {
                         let here = furnish(HERE)?
                         provide { InMemory(here, order + 1) } { works_away()? }
                     }

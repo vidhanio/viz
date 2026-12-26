@@ -13,10 +13,10 @@ enum Unsure {
 }
 
 /// Asks how things are now. What comes back settles it, now or whenever it does come.
-fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
+fn Screen.lost(mut s: Screen, request: viz.protocol.Request, after: After) -> Effect {
     s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
     match request {
-        .To { ask: .Send { prompt, .. }, .. } => s.unsure = .Some(.Prompt { text: prompt.clone(), after: s.last_turn(), waiting: s.model.followup.clone() })
+        .To { ask: .Send { prompt, .. }, .. } if after == .ClearComposer => s.unsure = .Some(.Prompt { text: prompt.clone(), after: s.last_turn(), waiting: s.model.followup.clone() })
         .To { ask: .Unsend | .Stop, .. } => if s.model.followup is .Some(text) {
             s.unsure = .Some(.Followup { text: text.clone(), after: s.last_turn() })
         }

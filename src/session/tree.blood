@@ -44,6 +44,7 @@ pub fn Model.about(s: Model, thread: viz.store.Thread) -> str {
     let project = if thread.origin is .Some(origin) { last_part(origin.name()) } else { last_part(thread.repo) }
     let parts: Vec<str> = [project]
     if thread.branch is .Some(branch) { parts.push("$branch") }
+    if thread.pr is .Some(pr) { parts.push(pr.badge()) }
     if thread.machine is .Some(machine) { parts.push("$machine") }
     parts.push(s.name_of(thread.harness))
     std.text.join(parts, " · ")

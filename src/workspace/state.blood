@@ -12,6 +12,8 @@ pub struct Workspace {
     /// Orders whose worktrees are being made.
     building: Vec<viz.types.StartKey>
     /// When the remotes of checkouts were last asked what is new.
+    checks: Vec<CheckPr> = []
+    checked: Map<str, viz.types.Moment> = Map.new()
     fetched: Map<str, viz.types.Moment>
     callable: Vec<Callable>
     starts: Vec<Start>

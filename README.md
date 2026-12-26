@@ -170,12 +170,35 @@ viz commit "$id" -m "Say what it does" src/login.blood   # or --all
 viz draft-commit "$id" --all   # have the harness suggest a message
 viz push "$id"
 viz pull "$id"
+viz land "$id"                 # squash into the local base
+viz land --keep-commits "$id"  # fast-forward or make a merge commit
+viz clear "$id"                # remove a clean, integrated worktree and its local branch
+viz draft-pr "$id"             # print a suggested title and description
+viz pr "$id"                   # draft, push if needed and open a GitHub pull request
+viz pr --draft --title "Fix login retry" --body "Retry once on timeout." "$id"
 ```
 
 `viz checkout` prints a word after `seen`. With `--seen WORD` these refuse if anything changed since then, and otherwise they take the folder
 as it is.
 
-A branch goes into what `branch.NAME.gh-merge-base` says in Git's configuration, or else into `main` or `master`.
+**Landing.** Press `m` for a squash or Shift+M to keep the commits. Use `viz land -m "Message" "$id"` to supply a message.
+Viz uses the local branch named by `branch.NAME.gh-merge-base` (set by `--base`). Without that setting it looks for
+`main` or `master`. It checks for conflicts before writing files. If there are conflicts, Enter asks the agent to resolve
+them in the working branch. After a squash, landing again brings over the commits made since that squash.
+
+**Cleanup.** Press `x` to remove a linked worktree, or `g` when the panel offers cleanup after a merge. Plain cleanup
+requires a clean worktree without ignored files or other active conversations. Git history or a squash recorded by viz
+must show that the branch tip reached the base. Matching files alone are insufficient. Shift+X opens a confirmation
+with the path, branch, file status and affected threads. The CLI equivalent, `viz clear --force "$id"`, can discard
+unmerged commits, edits and ignored files, including secrets such as `.env`. Base branches are protected.
+Surviving conversations move to the main checkout with their history intact. Their next turns start new harness
+sessions and undo and redo stop at the move. When deleting the last thread, you can also choose to keep the worktree.
+
+**Pull requests.** Install and authenticate `gh` on the machine running the thread. Press `r` to review and edit
+a suggested title and description, or Shift+R to open a draft PR. Ctrl+D asks for another suggestion. Enter publishes.
+The CLI opens the PR immediately, so use `viz draft-pr` first to preview the text. Viz checks the branch, files and base
+again before publishing. The panel and `viz checkout` show the last known PR and checks while viz refreshes them in
+the background. A failed refresh leaves the previous result visible.
 
 ## Undo
 

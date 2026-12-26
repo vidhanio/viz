@@ -20,13 +20,6 @@ pub fn here(dir: str) -> Worktree needs { Git } fails { Error } { Worktree { roo
 @derive(Eq, Show)
 pub struct Setup { pub command: Vec<str>, pub limit: viz.timer.Span }
 
-/// What happened when a worktree was removed.
-@derive(Eq, Show)
-pub enum Removal {
-    Removed
-    Kept { reason: str }
-}
-
 /// Why a Git operation failed.
 @derive(Eq, Show)
 pub enum Error {
@@ -222,16 +215,6 @@ priv fn set_up(path: str, setup: Setup) needs { std.sys.Clock, std.sys.Process }
         .Stopped { why } => "didn't finish: $why"
     }
     fail Error.Git { stderr: "worktree_setup $what" }
-}
-
-/// Removes a clean worktree and keeps a dirty one; never deletes the branch.
-pub fn remove_worktree(path: str) -> Removal needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let output = std.sys.Process.run_status(command(path, ["worktree", "remove", "--", path.clone()]))?
-    if is_exit_zero(output.status) { return .Removed }
-    let stderr = std.text.trim(output.stderr)
-    if stderr.contains("modified or untracked files") { return .Kept { reason: stderr } }
-    if stderr.contains("not a git repository") { fail Error.OutsideRepository }
-    fail Error.Git { stderr }
 }
 
 priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {

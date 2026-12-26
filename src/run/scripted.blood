@@ -70,7 +70,8 @@ priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) {
 /// What a scripted agent says to a prompt that isn't in its script. It repeats it, but writes `Change PATH` for a commit, of the first file
 /// in the patch, and in a fence as many models do.
 priv fn improvised(prompt: str) -> str {
-    if !prompt.ends_with("Reply with the commit message only.") { return "echo: $prompt" }
+    let pr = prompt.ends_with("Reply with the pull request title and description only.")
+    if !pr && !prompt.ends_with("Reply with the commit message only.") { return "echo: $prompt" }
     let mark = "diff --git a/"
     let path = "nothing"
     for line in std.text.split(prompt, "\n") {
@@ -79,6 +80,7 @@ priv fn improvised(prompt: str) -> str {
         path = paths[..std.text.find(paths, " b/") ?? paths.len()].clone()
         break
     }
+    if pr { return "```\nUpdate $path\n\nChanges in $path.\n```" }
     "```\nChange $path\n```"
 }
 

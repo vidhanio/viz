@@ -10,6 +10,7 @@ priv const CLERKS: u64 = 8
 /// What one of the daemon's tasks does until the daemon closes.
 enum Duty {
     RunTurns
+    CheckPr
     Tend
     /// Take requests from clients, for a clerk to answer.
     TakeRequests
@@ -21,7 +22,7 @@ enum Duty {
 }
 
 priv fn duties(config: viz.config.Config) -> Vec<Duty> {
-    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines]
+    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines, .CheckPr]
     for _ in 0..RUNNERS { all.push(.RunTurns) }
     for _ in 0..CLERKS { all.push(.AnswerClients) }
     for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
@@ -78,6 +79,8 @@ pub fn serve(places: Places, config: viz.config.Config)
     // Hears when another machine may have missed something.
     let owing = std.sync.Channel.unbounded<()>()
     defer std.sync.Channel.release(move owing)
+    let checks = std.sync.Channel.unbounded<viz.workspace.CheckPr>()
+    defer std.sync.Channel.release(move checks)
     let jobs = new_jobs()
     defer end_jobs(move jobs)
     let workers = new_workers()
@@ -88,17 +91,18 @@ pub fn serve(places: Places, config: viz.config.Config)
     defer std.sync.Shared.release_mutex(move crew)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), OpenPool } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, OpenPool } {
         viz.workspace.settle_threads(config.machines)?
         let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200 })?
         defer handle.release()
-        provide { OpenDesk(config, places.data, mail, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
+        provide { OpenDesk(config, places.data, mail, checks, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
                     closing.notify_all()
                     Desk.close()
                     jobs.close()
+                    checks.close()
                     owing.close()
                     workers.close()
                     for i in 0..mail.len() { mail[i].close() }
@@ -109,6 +113,10 @@ pub fn serve(places: Places, config: viz.config.Config)
                     tasks.push(fork {
                         match open.try_recv() {
                             .Ok(.RunTurns) => run_turns()
+                            .Ok(.CheckPr) => while (try checks.recv()) is .Ok(check) {
+                                let answer = try viz.forge.Forge.current(check.dir, check.branch)
+                                Desk.saw_pr(check, answer) catch { e => viz.journal.write(.Warn, .Git, "couldn't save the pull request", [log.OwnedField.str("why", "$e")]) }
+                            }
                             .Ok(.Tend) => tend()
                             .Ok(.TakeRequests) => workers.run()
                             .Ok(.AnswerClients) => answer_clients(jobs, owing)

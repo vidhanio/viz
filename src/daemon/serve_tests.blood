@@ -25,6 +25,84 @@ while read -r line; do
 done
 "#
 
+/// A numeric head, with a lookup that cannot finish until the client lets it.
+priv const GH: str = r#"#!/bin/sh
+set -eu
+home=${0%/*}
+case "$*" in
+  "pr list --head 42 --state all --limit 1 --json number,title,url,state,isDraft,statusCheckRollup")
+    if test -e "$home/answer"; then touch "$home/offline"; exit 1; fi
+    touch "$home/checking"
+    i=0
+    while ! test -e "$home/answer" && test "$i" -lt 200; do sleep 0.02; i=$((i+1)); done
+    echo '[{"number":7,"title":"Numeric","url":"https://example.test/pull/7","state":"OPEN","isDraft":false,"statusCheckRollup":[]}]';;
+  "pr create --head 42 --base main "*)
+    touch "$home/creating"
+    i=0
+    while ! test -e "$home/publish" && test "$i" -lt 300; do sleep 0.02; i=$((i+1)); done
+    echo https://example.test/pull/8
+    echo "Created pull request";;
+  "pr view 42"*) echo '{"number":42,"title":"Wrong","url":"https://example.test/pull/42","state":"OPEN"}';;
+  *) echo '[]';;
+esac
+"#
+
+priv fn numeric(dir: str, again: bool) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { viz.client.Error } {
+    let repo = "$dir/numeric"
+    let thread = if again { worker(repo)? } else {
+        let made = shell_out(r#"
+            set -e; git init -qb main "$1"; cd "$1"
+            git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Begin --allow-empty
+            git switch -qc 42; git init -q --bare ../numeric.git; git remote add origin ../numeric.git
+        "#, [repo.clone()])
+        if !made.is_empty() { return [made] }
+        let .Created { thread: id } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: repo.clone(), title: "numeric" } })? else { return ["no numeric branch"] }
+        id
+    }
+    let start = std.sys.Clock.now()
+    let first = seen_in(thread)?
+    if std.sys.Clock.now() - start > 3_000_000_000 { return ["checkout waited for gh"] }
+    let mark = if again { "offline" } else { "checking" }
+    for _ in 0..200 {
+        if (try std.sys.Fs.exists("$dir/$mark")) == .Ok(true) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if (try std.sys.Fs.exists("$dir/$mark")) != .Ok(true) { return ["gh didn't reach $mark"] }
+    if !again {
+        if first.pr is .Some(_) { return ["an unrelated PR appeared"] }
+        let _ = shell_out(r#"touch "$1/answer""#, [dir.clone()])
+    } else if !(first.pr is .Some(p) && p.number == 7) { return ["lost PR at restart"] }
+    for _ in 0..60 {
+        if seen_in(thread)?.pr is .Some(p) && p.number == 7 { return [] }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ["PR 7 missing after $mark"]
+}
+
+/// An open PR request owns the checkout even after the push is over.
+priv fn publishing(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
+    let thread = worker("$dir/numeric")?
+    let out: Vec<str> = []
+    let _ = shell_out(r#"cd "$1/numeric"; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Change --allow-empty"#, [dir.clone()])
+    let seen = seen_in(thread)?.seen
+    scope {
+        let task = fork { try viz.client.Daemon.ask(.To { thread, ask: .Propose { title: "Numeric", body: "Details", draft: false } }) }
+        for _ in 0..300 {
+            if (try std.sys.Fs.exists("$dir/creating")) == .Ok(true) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        for ask in [viz.protocol.Ask.Send { prompt: "hello" }, .Push { seen: seen.clone() }, .Delete] {
+            let reply = try viz.client.Daemon.ask(.To { thread, ask: ask.clone() })
+            if !(reply is .Ok(.Refused { why }) && why.contains("opening a pull request")) { out.push("during gh: $reply") }
+        }
+        let _ = shell_out(r#"touch "$1/publish""#, [dir.clone()])
+        let answer = std.tasks.Task.join_ok(move task)
+        if !(answer is .Ok(.Proposed { pr }) && pr.number == 8) { out.push("gh create: $answer") }
+    }
+    if !(seen_in(thread)?.pr is .Some(pr) && pr.number == 8) { out.push("wrong number after publication") }
+    out
+}
+
 /// A repository with a branch that has commits, and edits of every kind that aren't committed.
 priv const REPOSITORY: str = r#"
 set -e
@@ -284,6 +362,115 @@ priv fn begins(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process 
     out
 }
 
+/// Real `git merge-tree` conflict dry-run, squash land, keep-commits land, and `git worktree remove` + branch cleanup.
+priv fn lands(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Fs, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let setup = shell_out(r#"
+set -e
+mkdir "$1/landrepo"; cd "$1/landrepo"
+git init -q -b main
+git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath /dev/null
+echo base > shared; echo keep > keep
+git add -A; git commit -qm Begin
+"#, [dir.clone()])
+    if !setup.is_empty() { return [setup] }
+    let repo = "$dir/landrepo"
+
+    // 1. Real squash land on a real linked worktree, then clear removes worktree & branch.
+    let w1 = viz.protocol.Wish { from: repo.clone(), title: "sq", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/sq")) }) }
+    let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: w1 })? else { return ["land: no wt1"] }
+    let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show })? else { return ["land: no show1"] }
+    let wt1 = t1_info.cwd.clone()
+    let mk1 = shell_out(r#"
+set -e; cd "$1"
+echo a > one; git add one; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm One
+echo b > two; git add two; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Two
+"#, [wt1.clone()])
+    if !mk1.is_empty() { out.push("mk1: $mk1") }
+    let _ = shell_out(r#"git -C "$1" config branch.feat/sq.gh-merge-base missing"#, [wt1.clone()])
+    let missing = viz.client.Daemon.ask(.To { thread: t1, ask: .Land {} })?
+    if !(missing is .Refused { .. }) { out.push("fell back to main: $missing") }
+    let _ = shell_out(r#"git -C "$1" config branch.feat/sq.gh-merge-base main; echo loose >"$2/one""#, [wt1.clone(), repo.clone()])
+    let clash = viz.client.Daemon.ask(.To { thread: t1, ask: .Land {} })?
+    if !(clash is .Refused { .. }) || shell_out(r#"cat "$1/one"; rm "$1/one""#, [repo.clone()]) != "loose\n" { out.push("overwrote loose file: $clash") }
+    let sq_res = viz.client.Daemon.ask(.To { thread: t1, ask: .Land { mode: .Squash, message: .Some("Squash both") } })?
+    if !(sq_res is .Landed { outcome: .Landed { .. } }) { out.push("sq land: $sq_res") }
+    let sq_check = shell_out(r#"cd "$1"; echo "$(git rev-list --count main):$(git log -1 --format=%s main):$(cat one):$(cat two):$(git status --porcelain)""#, [repo.clone()])
+    if sq_check != "2:Squash both:a:b:\n" { out.push("sq check: $sq_check") }
+    // An unrelated loose file can stay. Only the new commit belongs in the second squash.
+    let _ = shell_out(r#"cd "$1"; echo newer >one; git commit -qam Newer; echo unrelated >"$2/loose""#, [wt1.clone(), repo.clone()])
+    let again = viz.client.Daemon.ask(.To { thread: t1, ask: .Land {} })?
+    let latest = shell_out(r#"cd "$1"; git log -1 --format=%s; cat one loose; rm loose"#, [repo.clone()])
+    if !(again is .Landed { outcome: .Landed { .. } }) || latest != "Newer\nnewer\nunrelated\n" { out.push("second squash $again $latest") }
+    let clr1 = viz.client.Daemon.ask(.To { thread: t1, ask: .Clear { force: false } })?
+    if clr1 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear1: $clr1") }
+    if (try std.sys.Fs.exists(wt1)) == .Ok(true) { out.push("wt1 still exists") }
+    if shell_out(r#"git -C "$1" branch --list feat/sq"#, [repo.clone()]) != "" { out.push("feat/sq still exists") }
+
+    // 2. Real keep-commits land preserves individual commits, then clear removes worktree & branch.
+    let w2 = viz.protocol.Wish { from: repo.clone(), title: "kc", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/kc")) }) }
+    let .Created { thread: t2 } = viz.client.Daemon.ask(.Create { wish: w2 })? else { return ["land: no wt2"] }
+    let .Shown { thread: t2_info, .. } = viz.client.Daemon.ask(.To { thread: t2, ask: .Show })? else { return ["land: no show2"] }
+    let wt2 = t2_info.cwd.clone()
+    let mk2 = shell_out(r#"
+set -e; cd "$1"
+echo c > three; git add three; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Three
+echo d > four; git add four; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Four
+"#, [wt2])
+    if !mk2.is_empty() { out.push("mk2: $mk2") }
+    let kc_res = viz.client.Daemon.ask(.To { thread: t2, ask: .Land { mode: .Merge } })?
+    if !(kc_res is .Landed { outcome: .Landed { .. } }) { out.push("kc land: $kc_res") }
+    let kc_check = shell_out(r#"cd "$1"; echo "$(git rev-list --count main):$(git log -2 --format=%s main | tr '\n' ','):$(cat three):$(cat four):$(git status --porcelain)""#, [repo.clone()])
+    if kc_check != "5:Four,Three,:c:d:\n" { out.push("kc check: $kc_check") }
+    let clr2 = viz.client.Daemon.ask(.To { thread: t2, ask: .Clear { force: false } })?
+    if clr2 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear2: $clr2") }
+
+    // 3. Real `git merge-tree` dry-run conflict leaves ZERO modified files in either checkout!
+    let w3 = viz.protocol.Wish { from: repo.clone(), title: "cf", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("feat/cf")) }) }
+    let .Created { thread: t3 } = viz.client.Daemon.ask(.Create { wish: w3 })? else { return ["land: no wt3"] }
+    let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show })? else { return ["land: no show3"] }
+    let wt3 = t3_info.cwd.clone()
+    let mk3 = shell_out(r#"
+set -e
+cd "$1"; echo branch-side > shared; git add shared; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm BranchEdit
+cd "$2"; echo main-side > shared; git add shared; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm MainEdit
+"#, [wt3.clone(), repo.clone()])
+    if !mk3.is_empty() { out.push("mk3: $mk3") }
+    let before_main = shell_out(r#"git -C "$1" rev-parse HEAD"#, [repo.clone()])
+    let cf_res = viz.client.Daemon.ask(.To { thread: t3, ask: .Land { mode: .Squash } })?
+    if cf_res != (.Landed { outcome: .Conflicts { files: ["shared"] } }) { out.push("cf land: $cf_res") }
+    let after_check = shell_out(r#"echo "$(git -C "$1" rev-parse HEAD)|$(git -C "$1" status --porcelain)|$(git -C "$2" status --porcelain)|$(cat "$1/shared")|$(cat "$2/shared")""#, [repo.clone(), wt3.clone()])
+    if after_check != "${std.text.trim(before_main)}|||main-side|branch-side\n" { out.push("cf touched files: $after_check") }
+    let clr3_refused = viz.client.Daemon.ask(.To { thread: t3, ask: .Clear { force: false } })?
+    if !(clr3_refused is .Refused { .. }) { out.push("clear3 should refuse: $clr3_refused") }
+    let _ = shell_out(r#"cd "$1"; echo .env >>"$(git rev-parse --git-common-dir)/info/exclude"; echo private >.env"#, [wt3.clone()])
+    let ignored = viz.client.Daemon.ask(.To { thread: t3, ask: .Clear {} })?
+    if !(ignored is .Refused { why } && why.contains(".env")) || (try std.sys.Fs.exists("$wt3/.env")) != .Ok(true) { out.push("ignored files $ignored") }
+    let clr3 = viz.client.Daemon.ask(.To { thread: t3, ask: .Clear { force: true } })?
+    if clr3 != (.Cleared { removed_worktree: true, deleted_branch: true }) { out.push("clear3 force: $clr3") }
+    // A squash by somebody else already changed the base. Matching content alone cannot authorize deletion.
+    let _ = shell_out(r#"
+        cd "$1"; git worktree add -qb outside "$2"
+        echo done >"$2/external"; git -C "$2" add external; git -C "$2" commit -qm Outside
+        git merge -q --squash outside; git commit -qm Squashed
+    "#, [repo.clone(), "$dir/outside"])
+    let .Created { thread: outside } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/outside", title: "external" } })? else { return ["no external thread"] }
+    let before = shell_out(r#"git -C "$1" rev-parse HEAD"#, [repo.clone()])
+    let empty = viz.client.Daemon.ask(.To { thread: outside, ask: .Land {} })?
+    if !(empty is .Refused { .. }) || before != shell_out(r#"git -C "$1" rev-parse HEAD"#, [repo.clone()]) { out.push("empty squash $empty") }
+    let unsafe = viz.client.Daemon.ask(.To { thread: outside, ask: .Clear {} })?
+    if !(unsafe is .Refused { .. }) { out.push("unproven history $unsafe") }
+    let _ = shell_out(r#"cd "$1"; git switch -qc side; git worktree add -q "$2" main; git worktree add -q --orphan -b blank "$3""#, [repo.clone(), "$dir/default", "$dir/blank"])
+    for name in ["default", "blank"] {
+        let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/$name", title: name.clone() } })? else { return ["no $name"] }
+        let removed = viz.client.Daemon.ask(.To { thread, ask: .Clear { force: name == "default" } })?
+        if name == "default" {
+            if !(removed is .Refused { .. }) || (try std.sys.Fs.exists("$dir/default/keep")) != .Ok(true) { out.push("removed main $removed") }
+        } else if removed != (.Cleared { removed_worktree: true, deleted_branch: false }) { out.push("unborn $removed") }
+    }
+    out
+}
+
 /// The thread that works in `place`.
 priv fn worker(place: str) -> viz.types.ThreadId needs { viz.client.Daemon } fails { viz.client.Error } {
     if viz.client.Daemon.ask(.Threads)? is .Threads { threads, .. } { for thread in threads { if thread.cwd == place { return thread.id } } }
@@ -322,6 +509,22 @@ priv fn cut_short(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock
 priv fn lose_power(dir: str) needs { sql.Db, std.sys.Process } fails { sql.Error } {
     for known in viz.store.threads()? {
         let thread = known.id
+        if known.cwd == "$dir/recover-land" {
+            let word = shell_out(r#"
+                set -e; cd "$1/recover-land"
+                mkdir -p "$(git rev-parse --git-path viz)"
+                git rev-parse HEAD >"$(git rev-parse --git-path viz)/$2.index.landing"
+                cat "$1/recover-land.seen"
+                cd "$1/recover"; git checkout -q unfinished -- file; echo keep >mine
+            "#, [dir.clone(), "$thread"])
+            viz.store.begin_deed(thread, viz.git.Seen.parse(std.text.trim(word)) ?? fail sql.Error.Decode, .Land {})?
+        }
+        if known.cwd == "$dir/recover-clear" {
+            let word = shell_out(r#"cat "$1/recover-clear.seen""#, [dir.clone()])
+            let seen = viz.git.Seen.parse(std.text.trim(word)) ?? fail sql.Error.Decode
+            viz.store.begin_deed(thread, seen, .Clear { root: known.cwd.clone(), repo: "$dir/recover", branch: seen.branch.clone(), force: false })?
+            let _ = shell_out(r#"git -C "$1/recover" worktree remove "$1/recover-clear""#, [dir.clone()])
+        }
         if known.cwd == "$dir/acting" {
             let _ = within(dir, r#"
                 echo fresh >fresh; git add -N fresh
@@ -552,6 +755,25 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move wrong)
     let first = begins(dir)?
     out.append_move(move first)
+    let made = shell_out(r#"
+        set -e
+        git init -qb main "$1/recover"; cd "$1/recover"
+        git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath /dev/null
+        echo original >file; mkdir sub; echo keep >sub/note; git add .; git commit -qm Original
+        git worktree add -qb unfinished "$1/recover-land"; git worktree add -qb gone "$1/recover-clear"
+        cd "$1/recover-land"; echo changed >file; git commit -qam Change
+    "#, [dir.clone()])
+    if !made.is_empty() { out.push(made) }
+    for path in ["recover-land", "recover-clear", "recover-clear/sub"] {
+        let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/$path", title: path.clone() } })? else { out.push("no $path"); continue }
+        if path != "recover-clear/sub" {
+            let _ = shell_out(r#"echo "$2" >"$1.seen""#, ["$dir/$path", seen_in(thread)?.seen.word()])
+        }
+    }
+    let numbers = numeric(dir, false)?
+    out.append_move(move numbers)
+    let landed = lands(dir)?
+    out.append_move(move landed)
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
@@ -574,12 +796,22 @@ priv fn leaves(dir: str, again: bool) -> Vec<str>
 }
 
 /// What it sees when the daemon was stopped meanwhile, and started again.
-priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Process } fails { viz.client.Error } {
+priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
     arrive()
     let cut_off = viz.types.ThreadId.new(2)
     let out: Vec<str> = [went(cut_off, "interrupted")?]
     let _ = viz.client.Daemon.ask(.To { thread: cut_off, ask: .Send { prompt: "hello again" } })?
     out.push(went(cut_off, "interrupted completed")?)
+    let base = shell_out(r#"cd "$1/recover"; git status --porcelain; cat file mine; git branch --list gone"#, [dir.clone()])
+    if base != "?? mine\noriginal\nkeep\n" { out.push("unfinished landing or branch removal: $base") }
+    if viz.client.Daemon.ask(.Threads)? is .Threads { threads, .. } {
+        let moved = [t.id for t in threads if t.title.starts_with("recover-clear") && t.cwd == "$dir/recover"]
+        if moved.len() != 2 { out.push("moved $moved") }
+    }
+    let numbers = numeric(dir, true)?
+    out.append_move(move numbers)
+    let published = publishing(dir)?
+    out.append_move(move published)
     let wrong = recovers(dir)?
     out.append_move(move wrong)
     out
@@ -603,6 +835,10 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
         let place = std.r#test.TempDir.with_prefix("viz-serve")?
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
+        std.sys.write_text("$dir/gh", GH)?
+        assert shell_out(r#"chmod +x "$1/gh""#, [dir.clone()]).is_empty()
+        let path = environment.get("PATH") ?? ""
+        environment = std.sys.EnvMap.set(move environment, "PATH", "$dir:$path")?
         std.sys.write_text("$dir/agent", AGENT)?
         std.sys.write_text("$dir/config.toml", "default_harness = \"sh\"\nworktree_setup = [\"sh\", \"$dir/setup\"]\nworktree_setup_timeout = \"5s\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
         std.sys.write_text("$dir/setup", SETUP)?
@@ -627,6 +863,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 }
                 let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
                     "another daemon: taken", "another protocol: 426", "nonsense: 422", "trees: 200 422"] }
+                if seen is .Err(e) { std.sys.Stdio.eprintln("client: $e, server: $ended") }
                 let found = seen?
                 for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
                 assert found == want

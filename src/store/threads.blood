@@ -11,6 +11,8 @@ pub struct Thread {
     pub origin: Option<viz.git.Origin> = .None
     /// The branch that was checked out in `cwd` when viz last looked, which is at least after every turn there.
     pub branch: Option<viz.types.BranchName> = .None
+    /// The pull request of that branch when viz last looked.
+    pub pr: Option<viz.forge.PullRequest> = .None
     pub harness: viz.types.HarnessName
     /// What its harness is set to for the next turn.
     pub settings: Tuned
@@ -43,7 +45,7 @@ pub struct NewThread {
 
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
-        SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.branch, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
+        SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.branch, t.pr, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
                a.machine, COALESCE(a.bot, t.bot) AS bot,
                COALESCE(a.shown, CASE WHEN s.thread IS NOT NULL THEN json_object('settings', json(s.settings), 'picks', json(s.picks)) END, '[]') AS settings,
                COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
@@ -84,8 +86,36 @@ pub fn note_origin(repo: str, origin: Option<viz.git.Origin>) -> Vec<viz.types.T
 /// Records which branch is checked out in `cwd` here. Returns the threads that this is news about.
 pub fn note_branch(cwd: str, branch: Option<viz.types.BranchName>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     sql.column<viz.types.ThreadId>(sql"""
-        UPDATE threads SET branch = $branch WHERE cwd = $cwd AND branch IS NOT $branch AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
+        UPDATE threads SET branch = $branch, pr = NULL WHERE cwd = $cwd AND branch IS NOT $branch AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
     """)?
+}
+
+/// Records the pull request for threads in `cwd` here. Returns the threads that this is news about.
+pub fn note_pr(cwd: str, pr: Option<viz.forge.PullRequest>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.column<viz.types.ThreadId>(sql"""
+        UPDATE threads SET pr = $pr WHERE cwd = $cwd AND pr IS NOT $pr AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
+    """)?
+}
+
+@derive(Copy, sql.Row)
+priv struct Moved { id: viz.types.ThreadId }
+
+/// Moves threads from a removed worktree directory `from` back to `to`. Returns the threads that moved.
+pub fn move_cwd(owner: viz.types.ThreadId, from: str, to: str) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let rows = tx.query_as<Moved>(sql"""
+            UPDATE threads SET cwd = $to, branch = NULL, pr = NULL
+            WHERE (cwd = $from OR substr(cwd, 1, length($from)+1) = $from || '/')
+            AND id NOT IN (SELECT thread FROM away) RETURNING id
+        """)?
+        let moved = [row.id for row in rows]
+        for id in moved {
+            let _ = tx.exec(sql"UPDATE seats SET session = NULL, seen = NULL WHERE thread = $id")?
+            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = $id")?
+        }
+        let _ = tx.exec(sql"DELETE FROM deeds WHERE thread = $owner")?
+        moved
+    }?
 }
 
 /// Where threads here work, but for archived ones.
