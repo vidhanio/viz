@@ -68,6 +68,7 @@ pub fn stand(thread: viz.types.ThreadId, standing: viz.away.Standing) needs { sq
 
 /// Whoever waited for answers from other machines is gone.
 pub fn restart_away() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE moves SET retry = 1".exec()?
     for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? { stand(row.thread, row.read()?.standing.after_restart())? }
 }
 
@@ -92,9 +93,12 @@ pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, the
     """.exec()?
 }
 
-/// Forgets the threads of every machine but `known`. They go on over there.
+/// Forgets the threads of every machine but `known`. They go on over there. One on its way to such a machine stays here.
 pub fn keep_machines(known: Vec<viz.types.MachineName>) needs { sql.Db } fails { sql.Error } {
     for row in sql"SELECT thread, machine, standing, asked, far FROM away".query_as<AwayRow>()? {
         if !known.contains(row.machine) { delete_thread(row.thread)? }
+    }
+    for machine in sql.column<viz.types.MachineName>(sql"SELECT DISTINCT machine FROM moves")? {
+        if !known.contains(machine) { let _ = sql"DELETE FROM moves WHERE machine = $machine".exec()? }
     }
 }

@@ -92,7 +92,11 @@ A thread belongs to the machine it runs on, which decides everything about it. O
 that machine (`seen_away`), and whatever they are asked goes there (`relay`). A listing is never listed again by a third machine.
 
 What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
-crash forgets it.
+crash forgets it. A thread that moves (`src/workspace/move.blood`) is kept whole in `moves` until it arrived, under a key by which
+the other machine knows it when it comes twice. A refusal means that it isn't there; only silence leaves that open.
+
+A daemon reads requests up to `viz.protocol.LONGEST`. One that is longer is answered with an error a client can't tell from a lost
+answer, so whatever may grow that big has to be measured before it is sent.
 
 Anything done in steps gets an E2E fault-injection sweep (as in `memory_tests.blood`, `machines_tests.blood`, and `world_tests.blood`):
 fail at each step in turn and verify that retrying works and loses nothing.

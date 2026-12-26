@@ -201,6 +201,8 @@ priv fn Screen.box_hint(s: Screen) -> str {
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
+        .Move(_) => "Move thread to"
+        .Repos(_) => "Choose repository"
         .Machines => "Choose machine"
         .Worktrees => "Where to work"
         .Bases(_) => "Choose base branch"

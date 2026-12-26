@@ -84,7 +84,7 @@ fn Index.capture(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Proc
 
 /// Starts from a copy of the owner's index, which knows the tracked files already. `-p` keeps its time, by which Git
 /// tells that a file may have changed since. Without a copy the first snapshot only takes longer.
-priv fn Index.seed(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.seed(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
     let index = std.text.trim_end(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.stdout)
     let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", "-p", "--", index, w.index.clone()])) catch {

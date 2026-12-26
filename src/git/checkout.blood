@@ -185,7 +185,7 @@ pub enum Point {
 }
 
 /// Where a branch goes, and the commit it left from.
-priv struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId }
+struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId }
 
 /// The branches that one may go into: what `gh` and others remember for it, or else the main one, by the names it has.
 fn goals(told: Option<str>) -> Vec<str> { if told is .Some(name) { [name.clone(), "main", "master"] } else { ["main", "master"] } }
@@ -243,7 +243,7 @@ fn Index.checkout(w: Index) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 /// What the branch goes into, if that is there and has something in common with it.
-priv fn Index.joins(w: Index) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.joins(w: Index) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let .Some(branch) = branch_of(w.top)? else { return .None }
     if commit_at(w.top, "HEAD")? is .None { return .None }
     for said in goals(asks(w.top, ["config", "--get", "branch.$branch.gh-merge-base"])?) {
@@ -313,7 +313,7 @@ fn commit_at(dir: str, rev: str) -> Option<viz.types.CommitId> needs { std.sys.E
     if asks(dir, ["rev-parse", "--verify", "--quiet", "$rev^{commit}"])? is .Some(id) { .Some(commit_id(id)?) } else { .None }
 }
 
-priv fn commit_id(text: str) -> viz.types.CommitId fails { Error } {
+fn commit_id(text: str) -> viz.types.CommitId fails { Error } {
     viz.types.CommitId.parse(text) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git" } }
 }
 

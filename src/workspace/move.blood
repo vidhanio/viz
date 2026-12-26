@@ -1,0 +1,103 @@
+/// Moves threads to other machines. A thread leaves with everything it has, and stands here for itself once it arrived. What it
+/// left with is written down first, so that a lost answer or a crash neither loses it nor makes two of it.
+namespace viz.workspace
+
+priv fn transfer(thread: viz.types.ThreadId, machine: viz.types.MachineName, move parcel: viz.protocol.Parcel, first: bool) -> Errand {
+    let purpose = Purpose.Transfer { thread, key: parcel.key.clone(), first }
+    Errand { machine: machine.clone(), request: .ReceiveMove { parcel }, purpose }
+}
+
+/// Has a thread of this machine carry on `to` another. Its folder here stays as it is.
+fn Workspace.send_off(w: Workspace, id: viz.types.ThreadId, to: viz.types.MachineName, dir: Option<str>, key: viz.types.StartKey) -> Step
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    if w.find(id) is .Some { return .Answered(refused("stop the thread before moving it, or wait until it is done")) }
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    if thread.bot is .Some { return .Answered(refused("a bot stays where it is configured")) }
+    if viz.store.moving(id)? {
+        // Whoever asks again after a lost answer wants to know how that went.
+        if viz.store.retry_moves(to)?.contains(id) && viz.store.pending(id, to)? is .Some(parcel) { return .Ask(transfer(id, to, parcel.clone(), false)) }
+        return .Answered(refused("it is on its way to another machine"))
+    }
+    if !w.machines.contains(to) { return .Answered(refused("$to isn't under machines in the config")) }
+    let site = match site_on(to, thread.cwd, dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
+    let bundle: Option<viz.git.Bundle> = try {
+        if viz.git.Git.root(thread.cwd)? is .Some { .Some(viz.git.Git.bundle(thread.cwd, .None)?) } else { .None }
+    } catch { e => return .Answered(refused(e.message())) }
+    let turns: Vec<viz.protocol.PastTurn> = []
+    for turn in viz.store.turns(id, .None, std.i64.MAX.to_u64())? {
+        turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: viz.store.entries(turn.id)? })
+    }
+    let parcel = viz.protocol.Parcel {
+        key: key.clone(), site, title: thread.title.clone(), title_locked: viz.store.locked(id)?, harness: thread.harness.clone(),
+        picks: seat_in(id, thread.harness)?.picks, turns, bundle, reminders: [timer.clone() for timer in viz.store.timers()? if timer.thread == id],
+    }
+    let errand = transfer(id, to, parcel.clone(), true)
+    let size = std.json.encode(errand.request).len()
+    if size > viz.protocol.LONGEST {
+        return .Answered(refused("its conversation, commits and edits come to ${size >> 20} MiB, and at most ${viz.protocol.LONGEST >> 20} can move. Push its branch, or ignore what needn't go"))
+    }
+    viz.store.prepare_move(id, to, parcel)?
+    .Ask(errand)
+}
+
+/// Takes in a thread of another machine.
+fn Workspace.take_in(mut w: Workspace, p: viz.protocol.Parcel, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    if viz.store.thread_started_as(p.key)? is .Some(thread) { return .Created { thread } }
+    if w.harnesses.get_view(p.harness) is .None { return refused("no harness is called ${p.harness}") }
+    let dir = match directory(p.site)? { .Ok(path) => path, .Err(why) => return refused(why) }
+    let at = try {
+        if p.bundle is .Some(bundle) { viz.git.Git.unbundle(dir, bundle)? }
+        else { viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() } }
+    } catch { e => return refused("$dir: ${e.message()}") }
+    let thread = viz.store.import_thread(p, at, now)?
+    if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
+        for sibling in viz.store.note_origin(at.root, origin)? { if sibling != thread { w.thread_changed(sibling)? } }
+    }
+    w.note_branch(at.path)?
+    w.thread_changed(thread)?
+    .Created { thread }
+}
+
+/// `thread` runs on `machine` now, as `far`.
+fn Workspace.arrived(mut w: Workspace, thread: viz.types.ThreadId, machine: viz.types.MachineName, key: viz.types.StartKey, far: viz.types.ThreadId)
+    needs { sql.Db } fails { sql.Error }
+{
+    viz.store.moved(thread, machine, key, far)?
+    w.callable.retain { one => one.thread != thread }
+    w.forgetful.push(thread)
+    // Its turns have other numbers over there.
+    w.updates.push(.In { thread, event: .Rewound })
+    w.thread_changed(thread)?
+}
+
+/// `machine` answered to a thread that was sent there, or didn't.
+fn Workspace.sent_off(mut w: Workspace, thread: viz.types.ThreadId, key: viz.types.StartKey, first: bool, machine: viz.types.MachineName,
+    outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step needs { sql.Db } fails { sql.Error }
+{
+    // News of it can come before the answer.
+    if viz.store.moving_to(machine, key)? is .None { return .Answered(.Done) }
+    match outcome {
+        .Ok(.Created { thread: far }) => {
+            w.arrived(thread, machine, key, far)?
+            .Answered(.Done)
+        }
+        // A machine that has it never refuses it.
+        .Ok(.Refused { why }) => {
+            viz.store.abandon_move(key)?
+            // Whoever asked may have stopped waiting.
+            if !first { w.updates.push(.In { thread, event: .Notice { severity: .Warning, title: "It couldn't move to $machine", description: .Some(why.clone()) } }) }
+            .Answered(refused(why))
+        }
+        .Err(.Unheard { why }) if first => {
+            viz.store.abandon_move(key)?
+            .Answered(refused(why))
+        }
+        _ => {
+            viz.store.retry_move(key)?
+            .Unknown
+        }
+    }
+}

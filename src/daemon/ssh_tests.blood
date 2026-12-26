@@ -34,6 +34,8 @@ Host far nobody
   IdentitiesOnly yes
   UserKnownHostsFile $PWD/known
 C
+git init -q -b main theirs; git -C theirs -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m Begin
+git clone -q theirs mine; head -c 3000000 /dev/zero | tr '\0' x >mine/big
 printf '#!/bin/sh\nexec %s -F %s/ssh.conf "$@"\n' "$(command -v ssh)" "$PWD" >bin/ssh
 chmod +x bin/ssh
 "#
@@ -121,6 +123,13 @@ priv fn Site.story(s: Site) -> Vec<str>
     out.push(s.until("near", "threads", "@far\ttheirs")?)
     out.push(if s.arrivals() == arrivals { "one connection" } else { "$arrivals connections, then ${s.arrivals()}" })
 
+    // All of it goes over the one connection, more than a request usually may hold.
+    let moves = s.sh("near", "new --dir ${s.dir}/mine moves")?
+    out.push(s.sh("near", "move --dir ${s.dir}/theirs $moves far")?)
+    let _ = s.sh("near", "send $moves 'run wc -c <big; pwd'")?
+    let landed = s.until("near", "show $moves", "3000000\n${s.dir}/far/worktrees/theirs-")?
+    out.push(if landed.starts_with("3000000") { "moved" } else { landed })
+
     out.push(if s.stop("far") { "far stops" } else { "far lingers" })
     s.start("far")
     out.push(s.until("near", "send $id hang", "")?)
@@ -148,7 +157,7 @@ priv fn troubles(built: str) -> Vec<str>
     let seen: Vec<str> = site.story() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
     site.hang_up()
     let want = [
-        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "far stops", "", "\trunning\t",
+        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "", "moved", "far stops", "", "\trunning\t",
         "as soon as it can", "offline", "\trunning\t", "", "\tcancelled\t", "\tcancelled\t",
     ]
     let out = ["step $i: ${seen[i]}" for i in 0..seen.len() if i >= want.len() || seen[i] != want[i]]

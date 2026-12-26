@@ -67,7 +67,7 @@ layer OpenDesk(
             if request is .To { thread, ask } && s.workspace.standing(thread) is .Some(standing) { note_ask(thread, ask, standing) }
             let out = s.workspace.begin(request, new_key(), now())?
             s.pass_on(config, mail, starts, server)
-            if request is .To { ask: .Remind { .. }, .. } { let _ = notes.send(.TimersChanged) }
+            if request is .To { ask: .Remind { .. }, .. } | .ReceiveMove { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
     }
@@ -75,6 +75,8 @@ layer OpenDesk(
         state.with_mutex { mut s =>
             let out = s.workspace.hear_back(errand, outcome)?
             s.pass_on(config, mail, starts, server)
+            // One that couldn't move has its reminders back.
+            if errand.request is .ReceiveMove { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
     }

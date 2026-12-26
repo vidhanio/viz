@@ -1,0 +1,127 @@
+/// A branch on its way to another machine, with what isn't committed on it.
+namespace viz.git
+
+/// `data` holds the branch's commits and two more above them: what was staged, and then every file as it was. Only the branch's
+/// own become a branch over there.
+@derive(Eq, Show, std.Json)
+pub struct Bundle {
+    pub branch: viz.types.BranchName
+    /// What it goes into.
+    pub base: Option<viz.types.BranchName>
+    priv data: str
+}
+
+/// How long to wait for whoever `origin` is.
+priv const FETCH_NS: u64 = 60_000_000_000
+
+/// What the branch is called among `local` ones. It never takes the place of one, as that may have other work.
+fn Bundle.name_among(b: Bundle, local: Vec<Branch>) -> viz.types.BranchName fails { Error } {
+    let clashes = local.any({ one => one.name == b.branch || "${one.name}".starts_with("${b.branch}/") || "${b.branch}".starts_with("${one.name}/") })
+    if !clashes { return b.branch.clone() }
+    let (name, _) = NewWorktree {}.choose("${b.branch} moved", local)?
+    name
+}
+
+/// Bundles the branch checked out around `dir`. The files there, the index and the branches stay as they are.
+fn pack(dir: str, base: Option<viz.types.BranchName>) -> Bundle
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let disk = index_for(dir, "move.index")? ?? fail Error.OutsideRepository
+    let branch = branch_of(dir)? ?? fail Error.Git { stderr: "no branch is checked out in $dir, so there is none to move" }
+    if commit_at(dir, "HEAD")? is .None { fail Error.Git { stderr: "$branch has no commits yet, so there is nothing to move" } }
+    let into = base.clone()
+    if into is .None && disk.joins()? is .Some(joined) { into = .Some(joined.name.clone()) }
+    disk.drop_index()?
+    defer disk.drop_index()?
+    disk.seed()?
+    let staged = disk.checkpoint("HEAD")?
+    let _ = disk.git(["add", "-A"])?
+    let work = disk.checkpoint(staged)?
+    // A bundle holds refs, not commits.
+    let name = "refs/viz/move/$work"
+    let _ = run_git(dir, ["update-ref", name.clone(), work.clone()])?
+    defer { let _: Option<std.sys.Output> = try run_git(dir, ["update-ref", "-d", name.clone()]) }
+    let temp = std.r#test.TempDir.with_prefix("viz-move")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file = temp.join("work.bundle")?
+    let args: Vec<str> = ["bundle", "create", "--quiet", file.clone(), name.clone()]
+    if published(dir, into ?? branch)? is .Some(known) { args.push("^$known") }
+    let _ = run_git(dir, args)?
+    Bundle { branch, base: into, data: std.enc.base64_str(std.sys.Fs.read(file)?, .Standard) }
+}
+
+/// The last commit that anyone with the same origin can have, as far as this repository knows. A local branch won't do: nobody
+/// may have pushed it.
+priv fn published(dir: str, branch: viz.types.BranchName) -> Option<viz.types.CommitId> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    for name in ["$branch", "HEAD"] {
+        let .Some(tip) = commit_at(dir, "refs/remotes/origin/$name")? else { continue }
+        if asks(dir, ["merge-base", "HEAD", "$tip"])? is .Some(fork) { return .Some(commit_id(fork)?) }
+    }
+    .None
+}
+
+/// Commits what is in the index above `parent`, on no branch.
+priv fn Index.checkpoint(w: Index, parent: str) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let tree = std.text.trim(w.git(["write-tree"])?.stdout)
+    std.text.trim(w.git(["-c", "user.name=viz", "-c", "user.email=viz@localhost", "commit-tree", tree, "-p", parent.clone(), "-m", "viz move"])?.stdout)
+}
+
+/// Lays `b` out in a new worktree of the repository around `dir`: its branch, what was staged, and every other edit. If anything
+/// goes wrong the worktree goes again, as all of it is still where it came from.
+fn unpack(state: str, dir: str, b: Bundle, setup: Option<Vec<str>>) -> Worktree
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let root = main_root(dir)? ?? fail Error.OutsideRepository
+    let branch = b.name_among(branches(dir)?)?
+    let path = worktree_path(state, root, branch)
+    if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
+    let work = "${unbundle(dir, b)?}"
+    let _ = run_git(dir, ["worktree", "add", "-b", "$branch", "--", path.clone(), "$work~2"])?
+    try {
+        let _ = run_git(path, ["read-tree", "-m", "-u", "HEAD", work.clone()])?
+        let _ = run_git(path, ["read-tree", "$work^"])?
+        if b.base is .Some(base) { let _ = run_git(path, ["config", "--local", "branch.$branch.gh-merge-base", "$base"])? }
+        if setup is .Some(argv) { set_up(path, argv)? }
+    } catch {
+        Error.Git { stderr } => {
+            if !clean_worktree(dir, path, branch) { fail Error.Git { stderr: "worktree left at $path after: $stderr" } }
+            fail Error.Git { stderr }
+        }
+        std.sys.IoError { kind, path: failed } => {
+            if !clean_worktree(dir, path, branch) { fail Error.Git { stderr: "worktree left at $path after: ${kind.message()}" } }
+            fail std.sys.IoError { kind, path: failed }
+        }
+        e => {
+            if !clean_worktree(dir, path, branch) { fail Error.Git { stderr: "worktree left at $path after: ${e.message()}" } }
+            fail e
+        }
+    }
+    Worktree { path, root }
+}
+
+priv fn clean_worktree(dir: str, path: str, branch: viz.types.BranchName) -> bool needs { std.sys.Env, std.sys.Process } {
+    let done: Option<()> = try {
+        let _ = run_git(dir, ["worktree", "remove", "--force", "--", path.clone()])?
+        let _ = run_git(dir, ["branch", "-D", "--", "$branch"])?
+    }
+    done is .Some
+}
+
+/// Takes in the commits, and returns the last. Those they build on may have been pushed since anyone fetched here.
+priv fn unbundle(dir: str, b: Bundle) -> viz.types.CommitId needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("viz-move")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let file = temp.join("work.bundle")?
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(b.data), .Standard) catch { _ => fail Error.InvalidOutput { what: "git bundle" } }
+    std.sys.Fs.write_atomic(file, bytes)?
+    let whole: Option<std.sys.Output> = try run_git(dir, ["bundle", "verify", "--quiet", file.clone()])
+    if whole is .None {
+        let _ = run_git(dir, ["fetch", "--quiet", "origin"], .None, FETCH_NS) catch {
+            Error.Git { stderr } => fail Error.Git { stderr: "it lacks commits that ${b.branch} builds on, and can't fetch them: $stderr" }
+            _ => ?
+        }
+    }
+    let words = std.text.split_whitespace(run_git(dir, ["bundle", "unbundle", file])?.stdout)
+    if words.is_empty() { fail Error.InvalidOutput { what: "git bundle" } }
+    commit_id(words[0])?
+}

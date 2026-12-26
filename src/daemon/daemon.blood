@@ -7,6 +7,9 @@ priv const RUNNERS: u64 = 32
 /// How many requests can wait for a harness or another machine at once. Those behind them wait too.
 priv const CLERKS: u64 = 8
 
+/// How long a request may take to arrive. One with a whole thread in it may come over a slow line.
+priv const LONGEST_WAIT_MS: u64 = 600_000
+
 /// What one of the daemon's tasks does until the daemon closes.
 enum Duty {
     RunTurns
@@ -90,7 +93,7 @@ pub fn serve(places: Places, config: viz.config.Config)
     defer { let _ = try std.sys.Signals.close(move signals) }
     provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, OpenPool } {
         viz.workspace.settle_threads(config.machines)?
-        let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200 })?
+        let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS } })?
         defer handle.release()
         provide { OpenDesk(config, places.data, mail, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {

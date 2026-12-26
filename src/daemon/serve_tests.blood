@@ -517,3 +517,80 @@ if test -f loose; then cp loose ready; fi
         }
     }
 }
+
+/// `far` was cloned before the last push, so a branch that moves there builds on something it lacks. In `near` a file is staged
+/// and then edited again, and others are deleted, new, linked, ignored, and bigger than a request usually may be.
+priv const TRAVELS: str = r#"
+set -e
+cd "$1"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+save() { git add -A; git -c user.name=t -c user.email=t@example.com commit -qm "$1"; }
+git init -q --bare -b main origin
+git init -q -b main near; cd near; git remote add origin "$1/origin"
+seq 40 >long; echo gone >gone; echo '*.log' >.gitignore; save Begin; git push -q origin main
+git clone -q "$1/origin" ../far
+echo more >more; save Meanwhile; git push -q origin main
+git switch -qc fix/login; git config branch.fix/login.gh-merge-base main
+sed -i 's/^20$/twenty/' long; save "Make it"; echo again >again; save "And again"
+echo staged >both; git add both; echo later >>both
+rm gone; chmod +x again; ln -s long link; echo loose >"with space"; echo no >skipped.log; head -c 3000000 /dev/zero | tr '\0' x >big
+"#
+
+/// All there is to know about a checkout: its branch and what that goes into, its commits, what is staged, and every file.
+priv const PORTRAIT: str = r#"
+cd "$1"
+git status --porcelain --branch; git config branch.fix/login.gh-merge-base; git log --format='%H %s'; git diff --no-ext-diff --cached; git diff --no-ext-diff
+find . -name .git -prune -o -name '*.log' -prune -o -type f -exec sha256sum {} + | sort -k2; readlink link
+"#
+
+test "a branch moves between real repositories with its commits, and staged and other edits as they were" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-move")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        assert shell_out(TRAVELS, [dir.clone()]) == ""
+        // Setup sees the files that came along, and may not like them.
+        std.sys.write_text("$dir/setup", "if test -e refuse; then echo 'setup error' >&2; exit 1; fi")?
+        std.sys.write_text("$dir/config.toml", "machines = [\"laptop\"]\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("$dir/config.toml", "/")?
+        provide {
+            std.sim.SimClockStore(), std.sim.SimClock, std.Log.Null, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+            sql.sqlite.Memory, viz.git.Git.Program("$dir/there", .Some(["sh", "$dir/setup"])),
+        } {
+            provide { viz.forge.Forge.None, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
+                provide { sql.sqlite.Memory, viz.git.Git.Program("$dir/here", .None) } {
+                    provide { InMemory(config, 2) } {
+                        let id = sh("new --dir $dir/near traveller")?
+                        let _ = sh("send $id hello")?
+                        settle()
+                        let before = shell_out(PORTRAIT, ["$dir/near"])
+                        assert before.contains("AM both") && before.contains(" D gone") && before.contains("?? big") && before.contains("And again")
+                        assert sh("move --dir $dir/far $id laptop")? == ""
+                        settle()
+                        let .Shown { thread, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? else { assert false; return }
+                        assert thread.cwd.starts_with("$dir/there/worktrees/") && thread.repo == "$dir/far"
+                        assert shell_out(PORTRAIT, [thread.cwd.clone()]) == before
+                        assert shell_out(r#"test -e "$1/skipped.log" && echo ignored"#, [thread.cwd.clone()]) == ""
+                        // Nothing is left of it on either side but the work itself.
+                        assert shell_out(PORTRAIT, ["$dir/near"]) == before
+                        assert shell_out(r#"cd "$1"; git for-each-ref refs/viz/move; ls .git/viz | grep move"#, ["$dir/near"]) == ""
+                        // What it builds on was fetched, but the main branch over there is its owner's to move.
+                        assert sh("checkout $id")?.contains("branch\tfix/login\nbase\tmain\t3 ahead, 0 behind")
+
+                        // One that can't be set up there leaves nothing there, and stays.
+                        let other = sh("new --dir $dir/near other")?
+                        std.sys.write_text("$dir/near/refuse", "")?
+                        let refused = sh("move --dir $dir/far $other laptop")?
+                        assert refused.contains("setup error") && !sh("threads")?.contains("@laptop\tother")
+                        assert shell_out(r#"cd "$1"; git worktree list | wc -l; git branch --format='%(refname:short)'"#, ["$dir/far"]) == "2\nfix/login\nmain\n"
+                        std.sys.Fs.remove("$dir/near/refuse")?
+                        // Its branch is there already, with work of its own by now.
+                        assert sh("move --dir $dir/far $other laptop")? == ""
+                        assert sh("checkout $other")?.starts_with("branch\tfix-login-moved\nbase\tmain")
+                        assert shell_out(PORTRAIT, [thread.cwd.clone()]) == before
+                    }
+                }
+            }
+        }
+    }
+}
