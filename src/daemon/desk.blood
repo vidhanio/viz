@@ -15,7 +15,9 @@ service Desk {
     fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error }
     fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error }
     fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.protocol.Reply fails { sql.Error }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
+    fn saw_pr(thread: viz.types.ThreadId, dir: str, checkout: viz.git.Checkout, pr: Option<viz.forge.PullRequest>) -> viz.protocol.Reply fails { sql.Error }
+    fn proposed(order: viz.workspace.PrOrder, outcome: std.Result<viz.forge.PullRequest, str>) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
     fn lost(machine: viz.types.MachineName)
@@ -83,9 +85,23 @@ layer OpenDesk(
             out
         }
     }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error } {
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
             let out = s.workspace.acted(chore, outcome, now())?
+            s.pass_on(config, mail, starts, server)
+            out
+        }
+    }
+    fn saw_pr(thread: viz.types.ThreadId, dir: str, checkout: viz.git.Checkout, pr: Option<viz.forge.PullRequest>) -> viz.protocol.Reply fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.saw_pr(thread, dir, checkout, pr)?
+            s.pass_on(config, mail, starts, server)
+            out
+        }
+    }
+    fn proposed(order: viz.workspace.PrOrder, outcome: std.Result<viz.forge.PullRequest, str>) -> viz.protocol.Reply fails { sql.Error } {
+        state.with_mutex { mut s =>
+            let out = s.workspace.proposed(order, outcome)?
             s.pass_on(config, mail, starts, server)
             out
         }

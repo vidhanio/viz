@@ -8,7 +8,7 @@ pub struct Drift { pub ahead: u64 = 0, pub behind: u64 = 0 }
 
 /// The branch that another one goes into, and how far that one is from it.
 @derive(Eq, Show, std.Json)
-pub struct Base { pub name: viz.types.BranchName, pub drift: Drift }
+pub struct Base { pub name: viz.types.BranchName, pub drift: Drift, pub merged: bool = false }
 
 @derive(Eq, Show, std.Json)
 pub struct CommitInfo { pub id: viz.types.CommitId, pub summary: str, pub at: viz.types.Moment }
@@ -52,6 +52,8 @@ pub struct Checkout {
     pub seen: Seen
     /// Those that aren't in the base yet, or without one simply the latest. Newest first, and no more than fit a list.
     pub commits: Vec<CommitInfo>
+    /// The branch's pull request, if one is known.
+    pub pr: Option<viz.forge.PullRequest> = .None
 }
 
 /// Something to do about a checkout.
@@ -70,6 +72,7 @@ pub enum Act {
 pub enum Reason {
     NoBranch, WentApart(Drift), Done,
     Clean, NoRemote, Pushed, Behind(u64), Pulled, Uncommitted,
+    Dirty, NoBase, NothingToMerge, BaseDirty, NotLinked, Unmerged,
 }
 
 /// The one next step.
@@ -80,8 +83,13 @@ pub fn next(c: Checkout) -> std.Result<Act, Reason> {
     if pull is .Ok(_) || pull is .Err(.WentApart(_)) { return pull }
     let push = c.push()
     if push is .Ok(.Push { commits }) { return .Ok(.Push { commits }) }
-    if c.base is .Some(base) && base.drift.ahead > 0 { return .Ok(.Merge { commits: base.drift.ahead, into: base.name.clone() }) }
+    if c.base is .Some(base) && base.drift.ahead > 0 && !base.merged { return .Ok(.Merge { commits: base.drift.ahead, into: base.name.clone() }) }
     if push is .Ok(.Publish) && c.base is .None { .Ok(.Publish) } else { .Err(.Done) }
+}
+
+/// Whether all commits on this branch are already in its base.
+pub fn Checkout.is_merged(c: Checkout) -> bool {
+    c.seen.head is .None || c.base is .Some(base) && (base.merged || base.drift.ahead == 0)
 }
 
 /// Whether there is something to commit.
@@ -129,6 +137,12 @@ pub fn Reason.message(r: Reason) -> str {
         .Behind(commits) => "Pull first: ${counted(commits, "commit")} on the remote ${if commits == 1 { "isn't" } else { "aren't" }} here yet"
         .Pulled => "Nothing to pull"
         .Uncommitted => "Commit first: pulling wants every file as in the last commit"
+        .Dirty => "Commit or discard uncommitted edits first"
+        .NoBase => "This branch has no base to merge into"
+        .NothingToMerge => "There are no commits to merge into the base branch"
+        .BaseDirty => "The checkout holding the base branch has uncommitted edits in the way"
+        .NotLinked => "Only a linked worktree can be cleared, not the main repository"
+        .Unmerged => "This branch still has commits that aren't in its base"
     }
 }
 
@@ -212,9 +226,14 @@ fn Index.checkout(w: Index) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys
     let changed = w.diff(["--name-only", "-z", w.files_of(head)?.id.clone(), tree.id.clone()])?
     let dirs = std.text.lines(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])?.stdout)
     let joined = w.joins()?
+    let base: Option<Base> = if joined is .Some(j) {
+        let drift = drift_from(w.top, "${j.tip}")?
+        let merged = drift.ahead == 0 || (branch is .Some(b) && head is .Some(h) && is_recorded_landed(w.top, b, h, j.tip)?)
+        .Some(Base { name: j.name.clone(), drift, merged })
+    } else { .None }
     Checkout {
         linked: dirs.len() == 2 && dirs[0] != dirs[1]
-        base: if joined is .Some(j) { .Some(Base { name: j.name.clone(), drift: drift_from(w.top, "${j.tip}")? }) } else { .None }
+        base
         upstream: if branch is .Some(name) { upstream_of(w.top, name)? } else { .None }
         remote: if branch is .Some(name) { remote_of(w.top, name)? is .Some(_) } else { false }
         uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()]
@@ -299,7 +318,7 @@ priv fn commit_id(text: str) -> viz.types.CommitId fails { Error } {
 }
 
 /// What Git answers. `None` if it has nothing to say, or only shakes its head.
-priv fn asks(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn asks(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = run_git(dir, args) catch { Error.Git { stderr } if stderr.is_empty() => return .None, _ => ? }
     let said = std.text.trim(output.stdout)
     if said.is_empty() { .None } else { .Some(said) }

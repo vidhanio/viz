@@ -4,6 +4,29 @@
 /// dies has its process id kept beside the snapshots, so that whoever mends knows whose locks are left.
 namespace viz.git
 
+/// How to merge a branch into its base.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum LandMode {
+    Squash
+    Merge
+}
+
+/// What came of trying to merge a branch into its base.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum LandOutcome {
+    Landed { commit: viz.types.CommitId }
+    Conflicts { files: Vec<str> }
+}
+
+/// What `clear` removed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Cleared {
+    pub removed_worktree: bool
+    pub deleted_branch: bool
+}
+
 /// Something done to a checkout.
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "is", rename_all: "snake_case")
@@ -11,10 +34,21 @@ pub enum Deed {
     Commit { paths: Vec<str>, message: str }
     Push
     Pull
+    Land { mode: LandMode = .Squash, message: Option<str> = .None }
+    Clear { force: bool = false }
 }
 
-/// Does `deed` to a checkout that is as in `seen`, and returns the commit if it made one.
-pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> needs { Git } fails { Error } {
+/// What came of `act`.
+@derive(Eq, Show)
+pub enum Acted {
+    Done
+    Committed(viz.types.CommitId)
+    Landed(LandOutcome)
+    Cleared(Cleared)
+}
+
+/// Does `deed` to a checkout that is as in `seen`.
+pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Acted needs { Git } fails { Error } {
     match deed {
         .Commit { paths, message } => {
             let made = Git.commit(watch, seen, paths, message) catch {
@@ -23,12 +57,13 @@ pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> n
                     if since(watch, seen)? is .Some(id) { id } else { fail e }
                 }
             }
-            return .Some(made)
+            .Committed(made)
         }
-        .Push => Git.push(watch, seen)?
-        .Pull => Git.pull(watch, seen)?
+        .Push => { Git.push(watch, seen)?; .Done }
+        .Pull => { Git.pull(watch, seen)?; .Done }
+        .Land { mode, message } => .Landed(Git.land(watch, seen, mode, message)?)
+        .Clear { force } => .Cleared(Git.clear(watch, seen, force)?)
     }
-    .None
 }
 
 /// Whether the files that `w` follows are around `dir`, as far as their paths tell.
@@ -58,7 +93,7 @@ priv fn since(watch: Watch, seen: Seen) -> Option<viz.types.CommitId> needs { Gi
 priv const COMMIT_MS: u64 = 10 * 60 * 1000
 /// So may those of a push.
 priv const PUSH_MS: u64 = 10 * 60 * 1000
-priv const PULL_MS: u64 = 5 * 60 * 1000
+const PULL_MS: u64 = 5 * 60 * 1000
 priv const FETCH_MS: u64 = 30 * 1000
 priv const READ_SLICE_NS: u64 = 50_000_000
 /// How long a `git` that outlived viz gets to stop.
@@ -80,6 +115,15 @@ fn Checkout.may_push(c: Checkout, seen: Seen) fails { Error } {
 fn Checkout.may_pull(c: Checkout, seen: Seen) fails { Error } {
     if c.seen != seen { fail Error.Moved }
     if c.pull() is .Err(why) { fail Error.NotNow { why } }
+}
+
+fn Checkout.may_land(c: Checkout, seen: Seen) -> Base fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if c.seen.branch is .None { fail Error.NotNow { why: .NoBranch } }
+    if !c.uncommitted.is_empty() { fail Error.NotNow { why: .Dirty } }
+    let .Some(base) = c.base.clone() else { fail Error.NotNow { why: .NoBase } }
+    if base.merged || base.drift.ahead == 0 { fail Error.NotNow { why: .NothingToMerge } }
+    base
 }
 
 fn Watch.commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId
@@ -145,12 +189,13 @@ priv fn Watch.remote(w: Watch) -> Option<str> needs { std.sys.Env, std.sys.Proce
 }
 
 fn Watch.mend(w: Watch, seen: Seen, deed: Deed) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    w.free()?
+    if std.sys.Fs.exists(w.disk.top)? { w.free()? }
     match deed {
         .Commit { paths, .. } => w.settle(paths)?
         // The branch moves last, so if it hasn't, some files may be ahead of it.
         .Pull => if commit_at(w.disk.top, "HEAD")? == seen.head { w.step_back(seen)? }
-        .Push => {}
+        .Land { .. } => w.mend_land()?
+        .Push | .Clear { .. } => {}
     }
 }
 
@@ -198,7 +243,7 @@ priv fn Watch.listed(w: Watch, paths: Vec<str>) -> str needs { std.sys.Fs } fail
 
 /// Runs `git`, which may take long and write to the checkout, and notes its process id for as long. It is stopped after `limit_ms`,
 /// or once viz closes.
-priv fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
+fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(std.path.parent(w.disk.index) ?? ".")?
@@ -243,7 +288,7 @@ priv fn complaint(printed: str) -> str {
 priv fn Watch.pid_file(w: Watch) -> str { "${w.disk.index}.pid" }
 
 /// Stops the `git` that was noted, if it outlived viz, and takes away the locks it held.
-priv fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(w.pid_file())? { return }
     let pid = std.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(w.pid_file(), 64)?.view_of()))
     let known: Option<u64> = try std.num.parse_u64(pid)

@@ -11,6 +11,10 @@ pub enum Step {
     Visit(Visit)
     /// Do this with `viz.git.act`, and tell `acted` how it went.
     Act(Chore)
+    /// Ask the forge about a branch's pull request, and tell `saw_pr`.
+    CheckPr { thread: viz.types.ThreadId, dir: str, branch: viz.types.BranchName, checkout: viz.git.Checkout }
+    /// Open a pull request (pushing first if needed), and tell `proposed`.
+    Propose(PrOrder)
     /// Have Git ask the remote what is new, and begin on `request` whether it could or not.
     Fetch { watch: viz.git.Watch, request: viz.protocol.Request }
     /// It was asked, but the answer was lost, and nobody can know whether it was done.
@@ -38,6 +42,8 @@ enum Reason {
     Look
     /// Someone wants a commit message.
     Draft
+    /// Someone wants a pull request title and body.
+    DraftPr
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
     /// This number is reserved for the thread.
@@ -115,10 +121,14 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Redo => w.redo_turns(thread)?
         .Look { view } => w.look(thread, view)?
         .Checkout { fetch } => return w.stand(thread, fetch, now)?
-        .Commit { seen, paths, message } => return w.set_out(thread, seen, .Commit { paths: paths.clone(), message: message.clone() })?
-        .Push { seen } => return w.set_out(thread, seen, .Push)?
-        .Pull { seen } => return w.set_out(thread, seen, .Pull)?
+        .Commit { seen, paths, message } => return w.set_out(thread, .Some(seen.clone()), .Commit { paths: paths.clone(), message: message.clone() })?
+        .Push { seen } => return w.set_out(thread, .Some(seen.clone()), .Push)?
+        .Pull { seen } => return w.set_out(thread, .Some(seen.clone()), .Pull)?
+        .Land { seen, mode, message } => return w.set_out(thread, seen, .Land { mode, message: message.clone() })?
+        .Clear { seen, force } => return w.set_out(thread, seen, .Clear { force })?
+        .Propose { seen, title, body, draft } => return w.propose(thread, seen, title, body, draft)?
         .DraftMessage { seen, paths } => return w.draft(thread, seen, paths)?
+        .DraftPr { seen } => return w.draft_pr(thread, seen)?
         .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?

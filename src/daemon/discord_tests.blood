@@ -81,7 +81,7 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, InMemory(config, seed) } {
@@ -116,7 +116,7 @@ test "bots on Discord talk to each other, and join in only where they just spoke
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, InMemory(config, seed) } {
@@ -144,7 +144,7 @@ test "a bot whose Discord connection keeps breaking hears everything once, in or
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(village()),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(village()),
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, InMemory(config, seed) } {

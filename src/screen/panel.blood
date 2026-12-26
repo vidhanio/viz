@@ -26,6 +26,10 @@ enum Shown { Nothing, Change(viz.change.Change), Trouble(str) }
 @derive(Eq, Show)
 enum Listed { File(viz.change.File), Commit(viz.git.CommitInfo) }
 
+/// Conflicting files from a dry-run merge, awaiting a key to ask the agent to resolve them.
+@derive(Eq, Show)
+struct Conflicts { base: viz.types.BranchName, files: Vec<str> }
+
 struct Panel {
     /// Whether it has the keys, and not the prompt.
     focused: bool = false
@@ -40,6 +44,10 @@ struct Panel {
     unticked: Vec<str> = []
     /// What went wrong with the last thing it did, shown in place of a file until the next one is looked at.
     trouble: str = ""
+    /// Conflicting files reported by a dry-run merge.
+    conflicts: Option<Conflicts> = .None
+    /// Offered right after landing a linked worktree.
+    offer_clear: bool = false
     checkout: Option<viz.git.Checkout> = .None
     /// `None` until the checkout tells which one suits it.
     source: Option<Source> = .None
@@ -123,6 +131,7 @@ fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.
     s.panel.checkout = .Some(checkout.clone())
     s.panel.looked_at = s.now
     s.panel.unticked.retain { path => checkout.uncommitted.contains(path) }
+    if !checkout.linked || !checkout.uncommitted.is_empty() || !checkout.is_merged() { s.panel.offer_clear = false }
     s.panel.stay_on(on)
     if !s.panel.fetched {
         s.panel.fetched = true
@@ -223,6 +232,12 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
         s.panel.top = 0
         if code == terminal.KEY_ESCAPE { return .Draw }
     }
+    if s.panel.conflicts.clone() is .Some(c) {
+        if code == terminal.KEY_ENTER || ((mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 && (letter_of(code) == 'a' || letter_of(code) == 'g')) {
+            return s.ask_resolve_conflicts(c)
+        }
+        if code == terminal.KEY_ESCAPE { s.panel.conflicts = .None; s.panel.top = 0; return .Draw }
+    }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
         if s.panel.inside { s.panel.move_line(way); return .Draw }
@@ -244,11 +259,15 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
     if code == terminal.KEY_PAGE_UP { s.panel.scroll(.Up, s.panel.pane.height); return .Draw }
     if code == terminal.KEY_PAGE_DOWN { s.panel.scroll(.Down, s.panel.pane.height); return .Draw }
     if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    let shifted = (mods & terminal.MOD_SHIFT) != 0 || (code >= 'A' && code <= 'Z')
     match letter_of(code) {
         ' ' => s.toggle_tick()
         'c' => s.write_message()
         'd' => s.draft_message()
         'p' => s.push_or_pull()
+        'm' => s.land(if shifted { .Merge } else { .Squash })
+        'x' => s.clear_worktree(shifted)
+        'r' => s.open_pr(shifted)
         'g' => s.next_step()
         'f' => { s.panel.full = !s.panel.full; .Draw }
         _ => .None
@@ -292,6 +311,10 @@ fn Panel.point_at(mut p: Panel, row: u64) {
 priv fn Screen.measure_panel(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: 0 }
     if !s.panel.trouble.is_empty() { t.write(s.panel.trouble, .Bad) }
+    else if s.panel.conflicts is .Some(c) {
+        for file in c.files { t.write("  $file", .Bad) }
+        t.write("Press enter or a to ask the agent to merge ${c.base} and resolve these conflicts.", .Aside)
+    }
     else { match s.panel.current() {
         .Some(.File(file)) => if s.panel.shown is .Change(change) {
             let one = change.only(file.path)
@@ -339,7 +362,11 @@ fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, he
         let start = window(s.panel.cursor, list.len(), n)
         for i in start..start + n { listed(s, mut v, list[i], i, room) }
         if gap > 0 { blank(mut v) }
-        label(mut v, if !s.panel.trouble.is_empty() { "That didn't work" } else if s.panel.current() is .Some(.File(file)) { ui.tokens.fit(terminal.sanitize(file.path), room, .Left) } else { "" }, .Text, true)
+        let heading = if !s.panel.trouble.is_empty() { "That didn't work" }
+            else if s.panel.conflicts is .Some(c) { "Merge conflicts with ${c.base}" }
+            else if s.panel.current() is .Some(.File(file)) { ui.tokens.fit(terminal.sanitize(file.path), room, .Left) }
+            else { "" }
+        label(mut v, heading, .Text, true)
         let end = std.num.min(s.panel.top + rows, s.panel.timeline.lines.len())
         s.panel.pane = Pane { x: x + 1, y: y + 2 + 2 * gap + n + 1, width: room, height: end - s.panel.top, top: s.panel.top }
         v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) }
@@ -352,7 +379,17 @@ priv fn route(p: Panel, mut v: tui.View<Msg>) {
     v.row(width: .Fill, height: cells(1)) { v =>
         let .Some(checkout) = p.checkout else { label(mut v, "Git", .Quiet, true); return }
         label(mut v, checkout.route(), .Text, true)
-        v.text(" ${checkout.drift().arrows()}", foreground: ink(v, .Accent))
+        let arrows = checkout.drift().arrows()
+        if !arrows.is_empty() { v.text(" $arrows", foreground: ink(v, .Accent)) }
+        if checkout.pr is .Some(pr) {
+            let meaning: ui.tokens.Ink = match pr.checks {
+                .Passing => .Ok
+                .Failing => .Danger
+                .Pending => .Warn
+                .None => match pr.state { .Merged => .Ok, .Closed => .Faint, _ => .Link }
+            }
+            v.text("  ${pr.line()}", foreground: ink(v, meaning))
+        }
     }
 }
 

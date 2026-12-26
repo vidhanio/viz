@@ -3,7 +3,31 @@
 namespace viz.workspace
 
 /// Something to do to the folder of `thread`.
-pub struct Chore { pub watch: viz.git.Watch, pub seen: viz.git.Seen, pub deed: viz.git.Deed, thread: viz.types.ThreadId, dir: str }
+pub struct Chore {
+    pub watch: viz.git.Watch
+    pub seen: viz.git.Seen
+    pub deed: viz.git.Deed
+    thread: viz.types.ThreadId
+    dir: str
+    /// Main repository root, used to relocate threads after clearing a linked worktree.
+    repo: str = ""
+    /// Another checkout affected by the deed (the base branch's checkout while landing).
+    also: Option<str> = .None
+}
+
+/// A pull request to open outside the daemon's lock.
+pub struct PrOrder {
+    pub thread: viz.types.ThreadId
+    pub watch: viz.git.Watch
+    pub seen: viz.git.Seen
+    pub dir: str
+    pub branch: viz.types.BranchName
+    pub base: viz.types.BranchName
+    pub push_first: bool
+    pub title: str
+    pub body: str
+    pub draft: bool
+}
 
 /// How long what was fetched counts as new.
 priv const FETCHED_MS: i64 = 60_000
@@ -20,26 +44,69 @@ fn Workspace.stand(mut w: Workspace, id: viz.types.ThreadId, fetch: bool, now: v
             return .Fetch { watch, request: .To { thread: id, ask: .Checkout {} } }
         }
     }
-    .Answered(w.checkout(id)?)
+    let reply = w.checkout(id)?
+    if reply is .Checkout { checkout } && checkout.seen.branch is .Some(branch) && (checkout.remote || checkout.base is .Some(_)) {
+        return .CheckPr { thread: id, dir: thread.cwd.clone(), branch: branch.clone(), checkout: checkout.clone() }
+    }
+    .Answered(reply)
+}
+
+/// Attaches the pull request found for a checkout and updates thread metadata.
+pub fn Workspace.saw_pr(mut w: Workspace, _thread: viz.types.ThreadId, dir: str, checkout: viz.git.Checkout, pr: Option<viz.forge.PullRequest>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    for changed in viz.store.note_pr(dir, pr)? { w.thread_changed(changed)? }
+    .Checkout { checkout: viz.git.Checkout { pr: pr.clone(), ..checkout.clone() } }
 }
 
 /// Begins `deed`, unless something else is going on in the folder.
-fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, seen: viz.git.Seen, deed: viz.git.Deed) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, given_seen: Option<viz.git.Seen>, deed: viz.git.Deed) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
     let watch = try { viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository } catch { e => return .Answered(refused(e.message())) }
     if deed is .Commit { message, .. } && std.text.trim(message).is_empty() { return .Answered(refused("say what the commit does")) }
     if w.deed_in(thread.cwd) is .Some(why) { return .Answered(refused(why)) }
     if w.worker_in(watch)? is .Some(busy) { return .Answered(refused("thread $busy is at work in that folder. Wait for it, or stop it")) }
+    let checkout: Option<viz.git.Checkout> = if given_seen is .None || deed is .Land { .. } {
+        .Some(viz.git.Git.checkout(watch) catch { e => return .Answered(refused(e.message())) })
+    } else { .None }
+    let seen = match given_seen {
+        .Some(s) => s
+        .None => match checkout { .Some(c) => c.seen.clone(), .None => return .Answered(refused("that is not in a Git repository")) }
+    }
+    let also: Option<str> = .None
+    if deed is .Land { .. } && checkout is .Some(c) && c.base is .Some(base) {
+        let holder = viz.git.Git.holder(watch, base.name) catch { e => return .Answered(refused(e.message())) }
+        if holder is .Some(bdir) {
+            if w.deed_in(bdir) is .Some(why) { return .Answered(refused(why)) }
+            if w.worker_in_dir(bdir)? is .Some(busy) { return .Answered(refused("thread $busy is at work in the ${base.name} checkout. Wait for it, or stop it")) }
+            also = .Some(bdir)
+        }
+    }
+    if deed is .Clear { force: false } {
+        if w.other_in(id, watch)? is .Some(other) {
+            return .Answered(refused("thread $other also lives in this worktree. Archive or delete it first, or pass --force"))
+        }
+    }
     viz.store.begin_deed(id, seen, deed)?
-    let chore = Chore { watch, seen: seen.clone(), deed: deed.clone(), thread: id, dir: thread.cwd.clone() }
+    let chore = Chore { watch, seen: seen.clone(), deed: deed.clone(), thread: id, dir: thread.cwd.clone(), repo: thread.repo.clone(), also }
     w.chores.push(chore.clone())
     .Act(chore)
 }
 
 /// Why nothing else can begin in `dir` now. `None` if it can.
 fn Workspace.deed_in(w: Workspace, dir: str) -> Option<str> {
-    let chore = w.chores.find({ chore => chore.dir == dir || chore.watch.holds(dir) }) ?? return .None
-    .Some("viz is ${match chore.deed { .Commit { .. } => "committing", .Push => "pushing", .Pull => "pulling" }} in that folder. Try again in a moment")
+    let chore = w.chores.find({ chore =>
+        chore.dir == dir || chore.watch.holds(dir)
+            || chore.also is .Some(other) && (other == dir || dir.starts_with("$other/"))
+    }) ?? return .None
+    let verb = match chore.deed {
+        .Commit { .. } => "committing"
+        .Push => "pushing"
+        .Pull => "pulling"
+        .Land { .. } => "merging"
+        .Clear { .. } => "clearing the worktree"
+    }
+    .Some("viz is $verb in that folder. Try again in a moment")
 }
 
 /// A thread whose agent is at work in the checkout.
@@ -51,24 +118,99 @@ priv fn Workspace.worker_in(w: Workspace, watch: viz.git.Watch) -> Option<viz.ty
     .None
 }
 
+/// A thread whose agent is at work in `dir` (a checkout directory).
+priv fn Workspace.worker_in_dir(w: Workspace, dir: str) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    for live in w.live {
+        let cwd = viz.store.thread(live.thread)?.map({ move thread => thread.cwd }) ?? ""
+        if cwd == dir || cwd.starts_with("$dir/") { return .Some(live.thread) }
+    }
+    .None
+}
+
+/// Another non-archived local thread living in the same checkout as `watch`.
+priv fn Workspace.other_in(_w: Workspace, id: viz.types.ThreadId, watch: viz.git.Watch) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    for thread in viz.store.threads()? {
+        if thread.id != id && thread.machine is .None && watch.holds(thread.cwd) { return .Some(thread.id) }
+    }
+    .None
+}
+
 /// The chore was done, or refused. Threads that waited for it go on.
-pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>, now: viz.types.Moment) -> viz.protocol.Reply
+pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>, now: viz.types.Moment) -> viz.protocol.Reply
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     w.chores.retain { one => one.thread != chore.thread }
     viz.store.end_deed(chore.thread)?
-    // Even one that failed may have run hooks that changed files.
-    w.note_branch(chore.dir)?
+    let cleared_dir = chore.deed is .Clear { .. } && (
+        outcome is .Ok(.Cleared(viz.git.Cleared { removed_worktree: true, .. }))
+            || (try viz.git.Git.follow(chore.dir, chore.thread)) == .Ok(.None)
+    )
+    if cleared_dir && !chore.repo.is_empty() && chore.repo != chore.dir {
+        for moved in viz.store.move_cwd(chore.dir, chore.repo)? {
+            w.forgetful.push(moved)
+            w.thread_changed(moved)?
+        }
+        w.note_branch(chore.repo)?
+    } else {
+        // Even one that failed may have run hooks that changed files.
+        w.note_branch(chore.dir)?
+    }
+    if chore.also is .Some(bdir) { w.note_branch(bdir)? }
     for (thread, cwd) in viz.store.places()? {
-        if cwd != chore.dir && !chore.watch.holds(cwd) { continue }
+        let hit = cwd == chore.dir || chore.watch.holds(cwd)
+            || (cleared_dir && cwd == chore.repo)
+            || (chore.also is .Some(bdir) && (cwd == bdir || cwd.starts_with("$bdir/")))
+        if !hit { continue }
         w.updates.push(.In { thread, event: .Folder })
         w.go_on(thread, now)?
     }
     match outcome {
-        .Ok(.Some(commit)) => .Committed { commit: commit.clone() }
-        .Ok(.None) => .Done
+        .Ok(.Committed(commit)) => .Committed { commit: commit.clone() }
+        .Ok(.Landed(res)) => .Landed { outcome: res.clone() }
+        .Ok(.Cleared(viz.git.Cleared { removed_worktree, deleted_branch })) => .Cleared { removed_worktree, deleted_branch }
+        .Ok(.Done) => .Done
         .Err(e) => refused(e.message())
     }
+}
+
+/// Validates and starts opening a pull request for `id`.
+fn Workspace.propose(mut w: Workspace, id: viz.types.ThreadId, seen: Option<viz.git.Seen>, title: str, body: str, draft: bool) -> Step
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    if std.text.trim(title).is_empty() { return .Answered(refused("say what the pull request is titled")) }
+    let watch = try { viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository } catch { e => return .Answered(refused(e.message())) }
+    if w.deed_in(thread.cwd) is .Some(why) { return .Answered(refused(why)) }
+    let c = viz.git.Git.checkout(watch) catch { e => return .Answered(refused(e.message())) }
+    if seen is .Some(s) && c.seen != s { return .Answered(refused(viz.git.Error.Moved.message())) }
+    let .Some(branch) = c.seen.branch.clone() else { return .Answered(refused(viz.git.Reason.NoBranch.message())) }
+    let .Some(base) = c.base.clone() else { return .Answered(refused(viz.git.Reason.NoBase.message())) }
+    if !c.remote { return .Answered(refused(viz.git.Reason.NoRemote.message())) }
+    if base.drift.ahead == 0 { return .Answered(refused("There are no commits to open a pull request for")) }
+    let push_first = match c.push() {
+        .Ok(_) => {
+            if w.worker_in(watch)? is .Some(busy) { return .Answered(refused("thread $busy is at work in that folder. Wait for it, or stop it")) }
+            true
+        }
+        .Err(.Pushed) => false
+        .Err(why) => return .Answered(refused(why.message()))
+    }
+    .Propose(PrOrder {
+        thread: id, watch, seen: c.seen.clone(), dir: thread.cwd.clone(), branch, base: base.name, push_first,
+        title: std.text.trim(title), body: body.clone(), draft,
+    })
+}
+
+/// Records the outcome of opening a pull request.
+pub fn Workspace.proposed(mut w: Workspace, order: PrOrder, outcome: std.Result<viz.forge.PullRequest, str>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let pr = match outcome { .Ok(pr) => pr.clone(), .Err(why) => return refused(why) }
+    for changed in viz.store.note_pr(order.dir, .Some(pr.clone()))? { w.thread_changed(changed)? }
+    for (thread, cwd) in viz.store.places()? {
+        if cwd == order.dir || order.watch.holds(cwd) { w.updates.push(.In { thread, event: .Folder }) }
+    }
+    .Proposed { pr }
 }
 
 /// Finishes or takes back what was cut short when viz last ended. What can't be mended is left as it is, and logged.
@@ -121,6 +263,56 @@ priv fn beginning(patch: str) -> str {
         out.push("\n")
     }
     out
+}
+
+/// Has the thread's harness draft a pull request title and description, in an isolated session.
+fn Workspace.draft_pr(w: Workspace, id: viz.types.ThreadId, seen: Option<viz.git.Seen>) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    let config = w.harnesses.get(thread.harness) catch { std.NotFound {} => return .Answered(refused("no harness is called ${thread.harness}")) }
+    let watch = try { viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository } catch { e => return .Answered(refused(e.message())) }
+    let c = viz.git.Git.checkout(watch) catch { e => return .Answered(refused(e.message())) }
+    if seen is .Some(s) && c.seen != s { return .Answered(refused(viz.git.Error.Moved.message())) }
+    let .Some(branch) = c.seen.branch.clone() else { return .Answered(refused(viz.git.Reason.NoBranch.message())) }
+    let .Some(base) = c.base.clone() else { return .Answered(refused(viz.git.Reason.NoBase.message())) }
+    if base.drift.ahead == 0 { return .Answered(refused("There are no commits to open a pull request for")) }
+    let change = try {
+        let from = viz.git.Git.files(watch, .Fork)?
+        let to = viz.git.Git.files(watch, .Head)?
+        viz.git.Git.compare(watch, from, to)?
+    } catch { e => return .Answered(refused(e.message())) }
+    let place = viz.run.Place { thread: .None, harness: thread.harness.clone(), config, cwd: w.home.clone(), origin: .New }
+    .Visit(Visit { place, picks: seat_in(id, thread.harness)?.picks, reason: .DraftPr, prompt: .Some(asking_pr(branch, base.name, change, c.commits)) })
+}
+
+priv fn asking_pr(branch: viz.types.BranchName, base: viz.types.BranchName, change: viz.change.Change, commits: Vec<viz.git.CommitInfo>) -> str {
+    let list = std.text.join(["- ${commit.summary}" for commit in commits], "\n")
+    let files = std.text.join(["- ${file.path} (${viz.change.describe([file.clone()])})" for file in change.files], "\n")
+    let patch = if change.patch.len() > PATCH_SHOWN { "${beginning(change.patch)}\n(and more)" } else { change.patch.clone() }
+    """
+    Write a GitHub pull request title and description for merging `$branch` into `$base`.
+    Put the concise title (at most 72 characters) on the first line, then a blank line, then a short summary of what changed and why.
+    Everything you need is here, so use no tools and change nothing.
+
+    Commits:
+    $list
+
+    Files:
+    $files
+
+    $patch
+
+    Reply with the pull request title and description only.
+    """
+}
+
+/// Splits a drafted PR message into `(title, body)`.
+fn pr_in(said: str) -> (str, str) {
+    let text = message_in(said)
+    let lines = std.text.lines(text)
+    if lines.is_empty() { return ("", "") }
+    let title = std.text.trim(lines[0])
+    let rest = if lines.len() > 1 { std.text.trim(std.text.join(lines[1..].to_vec(), "\n")) } else { "" }
+    (title, rest)
 }
 
 /// The message in what a harness replied, without the fence some put around it.

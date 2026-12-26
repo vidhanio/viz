@@ -195,6 +195,9 @@ priv fn Screen.box_hint(s: Screen) -> str {
         .Argument(_) => ""
         .Message { .. } => if s.doing is .Some(.To { ask: .DraftMessage { .. }, .. }) { "Writing a message…" }
             else { "What does the commit do?   ctrl+d writes it" }
+        .PullRequest { .. } => if s.doing is .Some(.To { ask: .DraftPr { .. }, .. }) { "Drafting pull request…" }
+            else { "Title on line 1, description below   ctrl+d drafts it" }
+        .DeleteWorktree { .. } => "Delete thread"
         .Commands => "Commands"
         .Threads => "Switch agent"
         .Harnesses => "Choose harness"
@@ -212,7 +215,7 @@ priv fn Screen.notice(s: Screen, nothing_fits: bool) -> Option<(str, ui.tokens.I
     if s.offline { .Some(("Offline", .Danger)) }
     else if s.model.is_stopping() { .Some(("Stopping…", .Warn)) }
     else if s.armed is .Some(.Stop) && s.busy() { .Some(("esc again to stop", .Warn)) }
-    else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_) | .Message { .. }) { .Some(("No matches", .Faint)) }
+    else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_) | .Message { .. } | .PullRequest { .. }) { .Some(("No matches", .Faint)) }
     else if s.scroll > 0 && s.chat_pane.height > 0 { .Some(("↓ Latest", .Faint)) }
     else { .None }
 }

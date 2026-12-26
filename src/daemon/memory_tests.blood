@@ -66,7 +66,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -93,7 +93,7 @@ test "a busy thread keeps a prompt until its tool is done, or cuts itself off fo
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -130,7 +130,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -156,7 +156,7 @@ test "undone turns are forgotten until redone, with what they did to files" (see
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -194,7 +194,7 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
@@ -217,7 +217,7 @@ test "a search finds old turns by their words and ignores what isn't one" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -234,7 +234,7 @@ test "a permission is granted without asking" (seed: u64) {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -249,7 +249,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -280,7 +280,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let ids: Vec<str> = []
@@ -307,7 +307,7 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -331,7 +331,7 @@ test "redo brings back what was last undone, never a branch that was given up" (
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -355,7 +355,7 @@ test "a thread whose harness lost the session carries on with what was said" (se
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -376,7 +376,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -412,7 +412,7 @@ test "threads never share a session, whoever else asks their harness something" 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         provide { Links.None, InMemory(config, seed) } {
@@ -432,7 +432,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let id = ""
@@ -482,7 +482,7 @@ test "a harness title names only a thread whose title nobody chose, in either ve
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
@@ -525,7 +525,7 @@ test "a notice reaches clients and is no part of the thread, in either version" 
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
@@ -565,7 +565,7 @@ test "new worktrees start at their chosen base with only the edits requested" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
         provide { Links.None, InMemory(config, 1) } {
@@ -600,7 +600,7 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         std.sys.write_text("/repo/old", "one\n")?
@@ -653,7 +653,7 @@ test "git failing while someone looks says so, and looking again works" (seed: u
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf(if seed % 2 == 0 { "Git.checkout" } else { "Git.files" }, seed / 2),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf(if seed % 2 == 0 { "Git.checkout" } else { "Git.files" }, seed / 2),
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
@@ -692,7 +692,7 @@ test "chosen files are committed, pushed and pulled, and everything else stays a
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let repo = half_done()?
@@ -735,7 +735,7 @@ test "a commit is refused when the folder isn't as it was seen, when a hook obje
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let repo = half_done()?
@@ -781,7 +781,7 @@ test "a harness writes a commit message, and the thread never hears of it" (seed
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
         let _ = half_done()?
@@ -813,7 +813,7 @@ test "a commit, a push and a pull lose nothing wherever git fails, and trying ag
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
             } {
                 let config = settings(seed / 8)?
                 let repo = half_done()?
@@ -852,7 +852,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
         let repo = half_done()?
@@ -928,6 +928,13 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
         .DraftMessage { .. } => .ByCli("draft-commit --seen main:c0ffee:beef 1 made src/old")
         .Push { .. } => .ByCli("push --seen main:c0ffee:beef 1")
         .Pull { .. } => .ByCli("pull --seen -:-:beef 1")
+        .Land { mode, .. } => .ByCli(match mode {
+            .Squash => "land -m 'Squash it' --seen main:c0ffee:beef 1"
+            .Merge => "land --keep-commits --seen main:c0ffee:beef 1"
+        })
+        .Clear { force, .. } => .ByCli(if force { "clear --force --seen main:c0ffee:beef 1" } else { "clear 1" })
+        .Propose { .. } => .ByCli("pr --title 'Fix login' --body 'Details' --draft --seen main:c0ffee:beef 1")
+        .DraftPr { .. } => .ByCli("draft-pr --seen main:c0ffee:beef 1")
         .Set { .. } => .ByCli("set --harness mock --model large --effort high --mode plan --option foo=bar 1")
         .Settings { .. } => .ByCli("settings --harness mock 1")
         .Answer { .. } => .ByCli("answer 1 2 teal")
@@ -994,7 +1001,13 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Commit { seen: seen.clone(), paths: ["made", "src/old"], message: "Say why" } },
         .To { thread, ask: .DraftMessage { seen: seen.clone(), paths: ["made", "src/old"] } },
         .To { thread, ask: .Push { seen: seen.clone() } },
-        .To { thread, ask: .Pull { seen: viz.git.Seen { branch: .None, head: .None, ..seen } } },
+        .To { thread, ask: .Pull { seen: viz.git.Seen { branch: .None, head: .None, ..seen.clone() } } },
+        .To { thread, ask: .Land { seen: .Some(seen.clone()), mode: .Squash, message: .Some("Squash it") } },
+        .To { thread, ask: .Land { seen: .Some(seen.clone()), mode: .Merge, message: .None } },
+        .To { thread, ask: .Clear { seen: .None, force: false } },
+        .To { thread, ask: .Clear { seen: .Some(seen.clone()), force: true } },
+        .To { thread, ask: .Propose { seen: .Some(seen.clone()), title: "Fix login", body: "Details", draft: true } },
+        .To { thread, ask: .DraftPr { seen: .Some(seen.clone()) } },
         .To { thread, ask: .Set { harness: .Some(mock.clone()), picks: [
             viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
             viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },
@@ -1027,7 +1040,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
         provide { Links.None, InMemory(config, 1) } {
@@ -1042,6 +1055,207 @@ test "every request has a CLI command (or reason not to) and round-trips through
             assert sh("threads")?.contains("Better title")
             assert sh("delete $id")? == ""
             assert !sh("threads")?.contains("Better title")
+        }
+    }
+}
+
+test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty base or busy agents, and clear cleans up safely" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        std.sys.write_text("/repo/shared", "base\n")?
+        std.sys.write_text("/repo/other", "stay\n")?
+        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+        provide { Links.None, InMemory(config, seed) } {
+            let main_t = sh("new main")?
+            // 1. Squash land on a linked worktree.
+            let sq = sh("new --branch feat/squash 'Squash work'")?
+            let sq_id = viz.types.ThreadId.new(std.num.parse_i64(sq)?)
+            let .Shown { thread: sq_thread, .. } = viz.client.Daemon.ask(.To { thread: sq_id, ask: .Show })? else { assert false; return }
+            let sq_dir = sq_thread.cwd.clone()
+            works_through(sq, ["echo a > one", "git commit One", "echo b > two", "git commit Two"])?
+
+            // Stale seen is refused.
+            let before_seen = seen_now(sq)?
+            std.sys.write_text("$sq_dir/extra", "dirty\n")?
+            assert sh("land --seen $before_seen $sq")? == "viz: the branch or its files changed since you looked"
+            // Uncommitted edits on the feature branch are refused.
+            assert sh("land $sq")? == "viz: Commit or discard uncommitted edits first"
+            std.sys.Fs.remove("$sq_dir/extra")?
+
+            // Uncommitted edits in the base folder are refused.
+            std.sys.write_text("/repo/other", "base dirty\n")?
+            assert sh("land $sq")? == "viz: The checkout holding the base branch has uncommitted edits in the way"
+            std.sys.write_text("/repo/other", "stay\n")?
+
+            // Running agent in the base folder is refused.
+            let _ = sh("send $main_t wait-cancel")?
+            settle()
+            assert sh("land $sq")? == "viz: thread $main_t is at work in the main checkout. Wait for it, or stop it"
+            let _ = sh("stop $main_t")?
+            settle()
+
+            // Clear refuses unmerged worktree without --force, and refuses main repo even with --force.
+            assert sh("clear $sq")? == "viz: This branch still has commits that aren't in its base"
+            assert sh("clear --force $main_t")? == "viz: Only a linked worktree can be cleared, not the main repository"
+
+            // Clean squash land updates main with 1 commit and both files.
+            let landed = sh("land -m 'Squashed feature' $sq")?
+            assert landed.len() == 40
+            assert std.sys.Fs.read_text("/repo/one")? == "a\n" && std.sys.Fs.read_text("/repo/two")? == "b\n"
+            let main_co = repo.checkout_now()?
+            assert main_co.commits.len() == 2 && main_co.commits[0].summary == "Squashed feature" && main_co.commits[0].id == viz.types.CommitId.new(landed)
+
+            // Clear refuses if another non-archived thread lives in the worktree, and if dirty.
+            let sibling = sh("new --dir $sq_dir sibling")?
+            assert sh("clear $sq")?.contains("also lives in this worktree")
+            assert sh("archive $sibling")? == ""
+            std.sys.write_text("$sq_dir/loose", "x\n")?
+            assert sh("clear $sq")? == "viz: Commit or discard uncommitted edits first"
+            std.sys.Fs.remove("$sq_dir/loose")?
+            // Now clean and merged -> clear removes worktree and deletes branch.
+            assert sh("clear $sq")? == "removed worktree and branch"
+            assert !std.sys.Fs.exists(sq_dir)?
+            assert !sh("branches")?.contains("feat/squash")
+
+            // 2. Keep-commits land (--keep-commits) preserves both commits.
+            let kc = sh("new --branch feat/keep 'Keep work'")?
+            works_through(kc, ["echo k1 > k1", "git commit Keep one", "echo k2 > k2", "git commit Keep two"])?
+            let kc_commit = sh("land --keep-commits $kc")?
+            assert kc_commit.len() == 40 && std.sys.Fs.read_text("/repo/k1")? == "k1\n" && std.sys.Fs.read_text("/repo/k2")? == "k2\n"
+            let after_kc = repo.checkout_now()?
+            assert after_kc.commits[0].summary == "Keep two" && after_kc.commits[1].summary == "Keep one"
+            assert sh("clear $kc")? == "removed worktree and branch"
+
+            // 3. Conflict detection returns conflicting files with ZERO files modified, and --force clears unmerged worktree.
+            let cf = sh("new --branch feat/conflict 'Conflict work'")?
+            let cf_id = viz.types.ThreadId.new(std.num.parse_i64(cf)?)
+            let .Shown { thread: cf_thread, .. } = viz.client.Daemon.ask(.To { thread: cf_id, ask: .Show })? else { assert false; return }
+            let cf_dir = cf_thread.cwd.clone()
+            works_through(cf, ["echo from-branch > shared", "git commit Branch edit"])?
+            std.sys.write_text("/repo/shared", "from-main\n")?
+            let main_head_before = repo.commit("Main edit", viz.types.Moment { ms: 1 })?
+            let conflict_out = sh("land $cf")?
+            assert conflict_out == "viz: conflicts in: shared"
+            assert repo.checkout_now()?.seen.head == .Some(main_head_before)
+            assert std.sys.Fs.read_text("/repo/shared")? == "from-main\n"
+            assert std.sys.Fs.read_text("$cf_dir/shared")? == "from-branch\n"
+            assert sh("clear --force $cf")? == "removed worktree and branch"
+            assert !std.sys.Fs.exists(cf_dir)?
+        }
+    }
+}
+
+test "land and clear lose nothing wherever git fails, and retrying succeeds" (seed: u64) {
+    let n = seed % 8
+    let failed = 0u64
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+            } {
+                let config = settings(seed / 8)?
+                std.sys.write_text("/repo/base", "start\n")?
+                let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+                let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+                let wt = ""
+                let wt_dir = ""
+                provide { Links.None, InMemory(config, seed) } {
+                    wt = sh("new --branch feat/fault Fault")?
+                    let wt_id = viz.types.ThreadId.new(std.num.parse_i64(wt)?)
+                    let .Shown { thread: wt_thread, .. } = viz.client.Daemon.ask(.To { thread: wt_id, ask: .Show })? else { assert false; return }
+                    wt_dir = wt_thread.cwd.clone()
+                    std.sys.write_text("$wt_dir/added", "hello\n")?
+                    let wt_repo = viz.git.MemRepo.around(wt_dir)? ?? fail std.NotFound {}
+                    let _ = wt_repo.commit("Add file", viz.types.Moment { ms: 1 })?
+                }
+                provide { viz.git.Git.Faulty } {
+                    provide { Links.None, InMemory(config, seed + 1) } {
+                        // Retry land until main has the landed file.
+                        let tries = 0u64
+                        while !std.sys.Fs.exists("/repo/added")? {
+                            assert tries < 6
+                            tries += 1
+                            let _ = sh("land -m 'Landed once' $wt")?
+                        }
+                        assert std.sys.Fs.read_text("/repo/added")? == "hello\n" && viz.store.deeds()?.is_empty()
+                        assert repo.checkout_now()?.commits.len() == 2
+
+                        // Retry clear until the worktree is removed.
+                        tries = 0
+                        while std.sys.Fs.exists(wt_dir)? {
+                            assert tries < 6
+                            tries += 1
+                            let _ = sh("clear $wt")?
+                        }
+                        assert viz.store.deeds()?.is_empty()
+                        assert std.sys.Fs.read_text("/repo/added")? == "hello\n"
+                    }
+                }
+                viz.fault.Fate.struck()
+            }
+            if !struck { break }
+            failed += 1
+            n += 8
+        }
+    }
+    assert failed > 3
+}
+
+test "viz pr creates a pull request via Forge.Memory and shows it in checkout; Forge.None never fails checkout" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let repo = half_done()?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new --branch fix/pr 'PR work'")?
+            works_through(id, ["echo ok > ready", "git commit Ready for PR"])?
+
+            // Draft PR title & description via harness in isolated session.
+            let drafted = sh("draft-pr $id")?
+            assert drafted.contains("Update ready")
+
+            // Create PR with explicit title/body/draft; pushes automatically if needed.
+            let opened = sh("pr --title 'Fix PR flow' --body 'Detailed body' --draft $id")?
+            assert opened == "#1\thttps://github.com/ava/viz/pull/1"
+            assert sh("checkout $id")?.contains("pr\t#1 · draft\thttps://github.com/ava/viz/pull/1")
+
+            // Update PR state & checks and confirm checkout reflects them.
+            let branch = viz.types.BranchName.new("fix/pr")
+            viz.forge.set_state("/repo", branch, .Open)?
+            viz.forge.set_checks("/repo", branch, .Passing)?
+            assert sh("checkout $id")?.contains("pr\t#1 · open · ✓\thttps://github.com/ava/viz/pull/1")
+            viz.forge.set_checks("/repo", branch, .Failing)?
+            assert sh("checkout $id")?.contains("pr\t#1 · open · ×\thttps://github.com/ava/viz/pull/1")
+            viz.forge.set_checks("/repo", branch, .Pending)?
+            assert sh("checkout $id")?.contains("pr\t#1 · open · •\thttps://github.com/ava/viz/pull/1")
+
+            // Opening without --title drafts automatically via the harness.
+            let second = sh("new --branch fix/auto 'Auto PR'")?
+            works_through(second, ["echo auto > autofile", "git commit Auto work"])?
+            let opened2 = sh("pr $second")?
+            assert opened2 == "#2\thttps://github.com/ava/viz/pull/2"
+            assert sh("checkout $second")?.contains("pr\t#2 · open\thttps://github.com/ava/viz/pull/2")
+            let _ = repo
+        }
+        // Forge.None refuses `viz pr` cleanly and never breaks `viz checkout`.
+        provide { viz.forge.Forge.None } {
+            provide { Links.None, InMemory(config, seed + 1) } {
+                let id = sh("new --branch fix/nogh 'No gh'")?
+                works_through(id, ["echo x > x", "git commit Add x"])?
+                assert sh("checkout $id")?.contains("branch\tfix/nogh")
+                assert sh("pr --title 'No gh' $id")? == "viz: pull requests need the GitHub CLI (gh)"
+            }
         }
     }
 }

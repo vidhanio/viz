@@ -1,0 +1,178 @@
+/// Merging a branch into its base (`land`) and removing linked worktrees (`clear`).
+///
+/// `land` always runs `git merge-tree --write-tree` first so a conflict leaves zero files modified.
+namespace viz.git
+
+priv enum DryMerge {
+    Clean(Tree)
+    Conflicts(Vec<str>)
+}
+
+/// Where `branch` is currently checked out (main repo or linked worktree), if anywhere.
+fn worktree_of_branch(dir: str, branch: viz.types.BranchName) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let said = asks(dir, ["for-each-ref", "--format=%(worktreepath)", "refs/heads/$branch"])? ?? return .None
+    let line = std.text.trim(std.text.lines(said)[0])
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+/// Whether `ancestor` is reachable from `descendant`.
+priv fn is_ancestor(dir: str, ancestor: viz.types.CommitId, descendant: viz.types.CommitId) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let out = std.sys.Process.run_status(command(dir, ["merge-base", "--is-ancestor", "$ancestor", "$descendant"]))?
+    is_exit_zero(out.status)
+}
+
+/// Whether `branch` at `head` was recorded as squash-landed into a commit still reachable from `base_tip`.
+fn is_recorded_landed(dir: str, branch: viz.types.BranchName, head: viz.types.CommitId, base_tip: viz.types.CommitId) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let .Some(val) = asks(dir, ["config", "--local", "--get", "branch.$branch.viz-landed"])? else { return false }
+    let parts = std.text.split_whitespace(val)
+    if parts.len() != 2 || parts[0] != "$head" { return false }
+    let landed = viz.types.CommitId.parse(parts[1]) catch { viz.types.BadName {} => return false }
+    is_ancestor(dir, landed, base_tip)?
+}
+
+/// Three-way merge completely in the object store without touching any file or index.
+priv fn merge_tree_dry(dir: str, base_tip: viz.types.CommitId, head: viz.types.CommitId) -> DryMerge
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let out = std.sys.Process.run_status(command(dir, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "$base_tip", "$head"]))?
+    let parts = [p.clone() for p in std.text.split(out.stdout, "\0") if !p.is_empty()]
+    if is_exit_zero(out.status) {
+        if parts.is_empty() { fail Error.InvalidOutput { what: "git merge-tree" } }
+        return .Clean(Tree { id: parts[0].clone() })
+    }
+    if out.status is .Code { code: 1 } {
+        let files: Vec<str> = []
+        for i in 1..parts.len() {
+            if !files.contains(parts[i]) { files.push(parts[i].clone()) }
+        }
+        files.sort()
+        return .Conflicts(files)
+    }
+    fail Error.Git { stderr: std.text.trim(out.stderr) }
+}
+
+/// Whether merging `head` into `base_name` produces the exact same tree as `base_name` already has.
+priv fn merge_tree_is_noop(dir: str, base_name: viz.types.BranchName, head: viz.types.CommitId) -> bool
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let .Some(base_tip) = commit_at(dir, "refs/heads/$base_name")? else { return false }
+    let base_tree = std.text.trim(run_git(dir, ["rev-parse", "--verify", "$base_tip^{tree}"])?.stdout)
+    match merge_tree_dry(dir, base_tip, head)? {
+        .Clean(tree) => tree.id == base_tree
+        .Conflicts(_) => false
+    }
+}
+
+priv fn commit_tree(dir: str, tree: Tree, parents: Vec<viz.types.CommitId>, message: str) -> viz.types.CommitId
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let args: Vec<str> = ["commit-tree", tree.id.clone()]
+    for parent in parents {
+        args.push("-p")
+        args.push("$parent")
+    }
+    args.push("-m")
+    args.push(message.clone())
+    let id = std.text.trim(run_git(dir, args)?.stdout)
+    viz.types.CommitId.parse(id) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git commit-tree" } }
+}
+
+/// Default message when squashing `branch` into `base_name`.
+fn default_squash_message(branch: viz.types.BranchName, base_name: viz.types.BranchName, commits: Vec<CommitInfo>) -> str {
+    if commits.len() == 1 { return commits[0].summary.clone() }
+    if commits.is_empty() { return "Merge $branch into $base_name" }
+    let body = std.text.join(["- ${c.summary}" for c in commits], "\n")
+    "Merge $branch into $base_name\n\n$body"
+}
+
+fn Watch.land(w: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let c = w.disk.checkout()?
+    let base = c.may_land(seen)?
+    let .Some(branch) = seen.branch.clone() else { fail Error.NotNow { why: .NoBranch } }
+    let .Some(head) = seen.head.clone() else { fail Error.NotNow { why: .NothingToMerge } }
+    let base_ref = "refs/heads/${base.name}"
+    let base_tip = commit_at(w.disk.top, base_ref)? ?? fail Error.Git { stderr: "no local branch called ${base.name}" }
+    let base_dir = worktree_of_branch(w.disk.top, base.name)?
+    if base_dir is .Some(bdir) {
+        let dirty = std.text.trim(run_git(bdir, ["status", "--porcelain"])?.stdout)
+        if !dirty.is_empty() { fail Error.NotNow { why: .BaseDirty } }
+    }
+    let merged_tree = match merge_tree_dry(w.disk.top, base_tip, head)? {
+        .Clean(tree) => tree
+        .Conflicts(files) => return .Conflicts { files }
+    }
+    let chosen_msg: Option<str> = if message is .Some(m) && !std.text.trim(m).is_empty() { .Some(m.clone()) } else { .None }
+    let new_commit = match mode {
+        .Merge => if chosen_msg is .None && is_ancestor(w.disk.top, base_tip, head)? {
+            head.clone()
+        } else {
+            let msg = chosen_msg ?? "Merge branch '$branch' into ${base.name}"
+            commit_tree(w.disk.top, merged_tree, [base_tip.clone(), head.clone()], msg)?
+        }
+        .Squash => {
+            let msg = chosen_msg ?? default_squash_message(branch, base.name, c.commits)
+            commit_tree(w.disk.top, merged_tree, [base_tip.clone()], msg)?
+        }
+    }
+    match base_dir {
+        .Some(bdir) => {
+            let base_watch = Watch { disk: Index { top: bdir.clone(), index: "${w.disk.index}.base" }, thread: w.thread }
+            base_watch.heavy(["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "$new_commit"], PULL_MS) catch {
+                e => {
+                    base_watch.free()?
+                    fail e
+                }
+            }
+        }
+        .None => {
+            let _ = run_git(w.disk.top, ["update-ref", base_ref, "$new_commit", "$base_tip"])?
+        }
+    }
+    if mode is .Squash {
+        let _ = run_git(w.disk.top, ["config", "--local", "branch.$branch.viz-landed", "$head $new_commit"])?
+    }
+    .Landed { commit: new_commit }
+}
+
+fn Watch.mend_land(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(w.disk.top)? { return }
+    let c = w.disk.checkout()?
+    let .Some(base) = c.base else { return }
+    let .Some(bdir) = worktree_of_branch(w.disk.top, base.name)? else { return }
+    let base_watch = Watch { disk: Index { top: bdir.clone(), index: "${w.disk.index}.base" }, thread: w.thread }
+    base_watch.free()?
+}
+
+fn Watch.clear(w: Watch, seen: Seen, force: bool) -> Cleared
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    let c = w.disk.checkout()?
+    if c.seen != seen { fail Error.Moved }
+    if !c.linked { fail Error.NotNow { why: .NotLinked } }
+    if !force && !c.uncommitted.is_empty() { fail Error.NotNow { why: .Dirty } }
+    let merged = c.is_merged()
+    if !merged && c.seen.head is .Some(head) && c.base is .Some(base) {
+        merged = merge_tree_is_noop(w.disk.top, base.name, head)?
+    }
+    if !force && !merged { fail Error.NotNow { why: .Unmerged } }
+    let root = main_root(w.disk.top)? ?? fail Error.OutsideRepository
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push("--")
+    args.push(w.disk.top.clone())
+    let _ = run_git(root, args)?
+    let deleted_branch = false
+    if (merged || force) && c.seen.branch is .Some(branch) {
+        let _ = run_git(root, ["branch", "-D", "$branch"])?
+        deleted_branch = true
+    }
+    Cleared { removed_worktree: true, deleted_branch }
+}

@@ -54,7 +54,7 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
 
 /// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
 fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
-    needs { Desk, Links, Pool, std.Log, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Desk, Links, Pool, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     let step = Desk.begin(request)?
     loop {
@@ -67,6 +67,11 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
                 Desk.hear_back(errand, outcome)?
             }
             .Act(chore) => return Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
+            .CheckPr { thread, dir, branch, checkout } => {
+                let pr = viz.forge.Forge.current(dir, branch)
+                return Desk.saw_pr(thread, dir, checkout, pr)?
+            }
+            .Propose(order) => return Desk.proposed(order, run_propose(order))?
             .Fetch { watch, request: again } => {
                 fetch(watch)
                 Desk.begin(again)?
@@ -74,6 +79,17 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
             .Visit(visit) => return Desk.opened(visit, try Pool.visit(visit))?
         }
     }
+}
+
+/// Pushes if needed, then opens a pull request via `Forge`.
+fn run_propose(order: viz.workspace.PrOrder) -> std.Result<viz.forge.PullRequest, str> needs { viz.forge.Forge, viz.git.Git } {
+    if order.push_first {
+        viz.git.Git.push(order.watch, order.seen) catch { e => return .Err(e.message()) }
+    }
+    let pr = viz.forge.Forge.propose(order.dir, order.branch, order.base, order.title, order.body, order.draft) catch {
+        e => return .Err(e.message())
+    }
+    .Ok(pr)
 }
 
 /// Asks a remote what is new. Without an answer, what was known of it still holds.
