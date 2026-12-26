@@ -13,8 +13,24 @@ priv fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daem
     let _ = dispatch(mut s, action)
 }
 
+/// Lets simulated time go by.
+priv fn pass_minutes(minutes: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(minutes * 60)) }
+
+/// Sends what takes its time, as the host does beside the screen, and shows what came of it.
+priv fn run_out(mut s: Screen) needs { Tty, viz.client.Daemon } {
+    while !s.errands.is_empty() {
+        for request in std.mem.take(mut s.errands) {
+            let reply = try viz.client.Daemon.ask(request)
+            let action = s.receive(.Answered { request: request.clone(), reply })
+            let _ = dispatch(mut s, action)
+            let _ = catch_up(mut s)
+        }
+    }
+}
+
 /// Shows whatever happens, until nothing more will.
 priv fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
+    run_out(mut s)
     let _ = try viz.client.Daemon.listen() { news =>
         let action = s.receive(news_for_screen(news))
         let _ = dispatch(mut s, action)
@@ -404,6 +420,132 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             assert s.side == .Git && s.panel.focused
             lead(mut s, 'g')
             assert_hides(mut s, ["fix-login → main"])
+        }
+    }
+}
+
+test "screen commits what is ticked with a message its owner saw, pushes and pulls, and shows what a hook says" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo_of(seed % 2 == 1)?
+        std.sys.write_text("/repo/old", "zero\n")?
+        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            for prompt in ["run echo a > made", "run echo one > old"] { say(mut s, prompt); watch(mut s) }
+            write(mut s, "half a thought")
+            lead(mut s, 'g')
+            watch(mut s)
+            assert_shows(mut s, ["✓ A made", "✓ M old", "Commit 2 files"])
+
+            // Every file is in the commit until it is unticked, and none is no commit.
+            act(mut s, ' ')
+            assert_shows(mut s, ["  A made", "✓ M old", "Commit 1 file"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, ' ')
+            assert_shows(mut s, ["Tick a file with space to commit it"])
+            act(mut s, 'c')
+            assert s.toast == .Some(.Bad("Tick a file with space first")) && s.popup is .None
+            act(mut s, ' ')
+
+            // Leaving the message keeps it, and what was in the box before.
+            act(mut s, 'c')
+            assert_shows(mut s, ["What does the commit do?", "Enter commits 1 file"])
+            write(mut s, "Shorten")
+            act(mut s, terminal.KEY_ESCAPE)
+            assert s.popup is .None && s.editor.text() == "half a thought" && s.panel.focused
+            act(mut s, 'g')
+            assert s.editor.text() == "Shorten"
+
+            // The harness writes one over it, which can be taken back. Nothing is committed before Enter, and the thread hears nothing.
+            let turns = s.model.turns.len()
+            act(mut s, 'd', terminal.MOD_CTRL)
+            assert_shows(mut s, ["Writing a message…"])
+            watch(mut s)
+            assert s.editor.text() == "Change old" && s.doing is .None
+            assert_shows(mut s, ["Change old", "✓ M old"])
+            act(mut s, 'z', terminal.MOD_CTRL)
+            assert s.editor.text() == "Shorten"
+            act(mut s, terminal.KEY_ESCAPE)
+            act(mut s, 'd')
+            watch(mut s)
+            write(mut s, " a bit")
+            assert s.editor.text() == "Change old a bit"
+
+            // A hook says why not, in full, until something else is looked at. The message waits.
+            std.sys.Fs.make_dir_all("/repo/.git/hooks")?
+            std.sys.write_text("/repo/.git/hooks/pre-commit", "old:1: too short\nrun the formatter\n")?
+            act(mut s, terminal.KEY_ENTER)
+            assert s.editor.text() == "half a thought"
+            assert_shows(mut s, ["Committing…"])
+            act(mut s, 'p')
+            assert s.toast == .Some(.Bad("Wait. Committing…"))
+            watch(mut s)
+            assert_shows(mut s, ["That didn't work", "old:1: too short", "run the formatter", "Commit 1 file"])
+            act(mut s, terminal.KEY_ESCAPE)
+            assert_hides(mut s, ["run the formatter"])
+            assert s.panel.focused
+            std.sys.Fs.remove("/repo/.git/hooks/pre-commit")?
+
+            act(mut s, 'c')
+            assert s.editor.text() == "Change old a bit"
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.toast is .Some(.Good(said)) && said.ends_with(": Change old a bit") && s.messages.is_empty()
+            assert repo.checkout_now()?.commits[0].summary == "Change old a bit" && std.sys.Fs.exists("/repo/made")?
+            assert s.model.turns.len() == turns && turns == 2
+            assert_hides(mut s, ["commit message only"])
+            // The next one begins with everything that is left.
+            assert_shows(mut s, ["  A made", "Tick a file"])
+            act(mut s, terminal.KEY_UP)
+            act(mut s, ' ')
+            act(mut s, 'g')
+            say(mut s, "Make it")
+            watch(mut s)
+            assert_shows(mut s, ["Push the branch for the first time"])
+            act(mut s, 'g')
+            assert_shows(mut s, ["Pushing…"])
+            watch(mut s)
+            assert s.toast == .Some(.Good("Pushed"))
+            assert_shows(mut s, ["Nothing to commit, push or merge"])
+            act(mut s, 'p')
+            assert s.toast == .Some(.Bad("Nothing to push"))
+
+            // Opening the panel again asks the remote, once a minute, and `p` then pulls.
+            repo.push_elsewhere("theirs", "hi\n", viz.types.Moment { ms: 1 })?
+            pass_minutes(2)
+            lead(mut s, 'g')
+            lead(mut s, 'g')
+            watch(mut s)
+            assert_shows(mut s, ["↓1", "Pull 1 commit"])
+            act(mut s, 'p')
+            watch(mut s)
+            assert s.toast == .Some(.Good("Pulled")) && std.sys.Fs.read_text("/repo/theirs")? == "hi\n"
+
+            // What changed behind its back shows on the first key after a while, and until then nothing is done to it.
+            std.sys.write_text("/repo/old", "behind\n")?
+            act(mut s, 'c')
+            assert s.toast == .Some(.Bad("Nothing to commit"))
+            s.now = viz.types.Moment { ms: s.panel.looked_at.ms + 6000 }
+            act(mut s, terminal.KEY_DOWN)
+            let _ = catch_up(mut s)
+            assert_shows(mut s, ["Commit 1 file"])
+            act(mut s, 'c')
+            std.sys.write_text("/repo/old", "and again\n")?
+            say(mut s, "Not this")
+            watch(mut s)
+            assert_shows(mut s, ["the branch or its files changed since you looked"])
+            act(mut s, 'c')
+            assert s.editor.text() == "Not this"
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert repo.checkout_now()?.uncommitted.is_empty()
         }
     }
 }

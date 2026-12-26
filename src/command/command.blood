@@ -17,7 +17,15 @@ pub fn run(typed: Cli, here: Here)
         .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show })?)? { print(line)? }
         .Watch => watch()?
         _ => {
-            let .Some(request) = typed.request(here)? else { return }
+            let known = typed.clone()
+            if typed.looks_at() is .Some(thread) {
+                match viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? {
+                    .Checkout { checkout } => known = typed.knowing(checkout)
+                    .Refused { why } => fail Refused { why: why.clone() }
+                    _ => {}
+                }
+            }
+            let .Some(request) = known.request(here)? else { return }
             if request is .To { ask: .Discord { .. }, .. } { print(call(request)?)? }
             else { for line in lines(viz.client.Daemon.ask(request)?)? { print(line)? } }
         }
@@ -48,6 +56,8 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
         }
         .Diff { change } => patch_lines(change)
         .Checkout { checkout } => checkout_lines(checkout)?
+        .Committed { commit } => ["$commit"]
+        .Drafted { message } => [message.clone()]
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Harnesses { harnesses, preferred, .. } => [
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
@@ -78,10 +88,11 @@ priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
 priv fn apart(d: viz.git.Drift) -> str { "${d.ahead} ahead, ${d.behind} behind" }
 
 priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
-    let out = ["branch\t${if c.branch is .Some(name) { "$name" } else { "-" }}"]
+    let out = ["branch\t${if c.seen.branch is .Some(name) { "$name" } else { "-" }}"]
     if c.base is .Some(base) { out.push("base\t${base.name}\t${apart(base.drift)}") }
     if c.upstream is .Some(drift) { out.push("upstream\t${apart(drift)}") }
     out.push("next\t${c.advice()}")
+    out.push("seen\t${c.seen.word()}")
     for one in c.commits { out.push("${one.id.short()}\t${local_time(one.at)?}\t${one.summary}") }
     out
 }

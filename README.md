@@ -113,11 +113,30 @@ prompt with its file and number. Write what you think under it, quote as many as
 `f` gives the panel the whole width and takes it back. Esc returns to the prompt and leaves the panel open, Ctrl+X G closes it, and
 Ctrl+R brings back the session pane. Below 100 columns it takes the place of the conversation.
 
+**Committing.** A `✓` marks the files that go into the next commit: at first every one that isn't committed, and Space changes that. `c` puts
+the prompt box to work as the commit's message, and Enter commits. `d`, or Ctrl+D while you write, has the thread's harness write the message
+in a session of its own. You always see it before it is used, and the thread never hears of it. Esc goes back to what was in the box, and
+keeps the message for later. Files are committed whole. What you staged yourself stays staged, and your hooks run: what one says when it
+refuses is shown in place of the diff.
+
+`p` pushes, or pulls when others were first. The first push sets the upstream. viz never forces one, and only pulls what is a plain
+fast-forward. `g`, or a click on the bottom line, does whatever is next. All of these are refused if the branch or the files changed since
+you looked, or while an agent works in that folder. The panel looks again when something happens in the folder, and on a key press if it last
+looked over five seconds ago. When it opens it asks the remote what is new, once a minute at most.
+
 ```console
 viz diff "$id"                 # since the thread began, as a patch
 viz diff "$id" --uncommitted   # or --branch, --commit ID, --turn TURN
-viz checkout "$id"             # branch, base, commits to push or pull, and the next step
+viz checkout "$id"             # branch, base, commits to push or pull, the next step and the commits
+viz checkout --fetch "$id"     # the same, after asking the remote what is new
+viz commit "$id" -m "Say what it does" src/login.blood   # or --all
+viz draft-commit "$id" --all   # have the harness suggest a message
+viz push "$id"
+viz pull "$id"
 ```
+
+`viz checkout` prints a word after `seen`. With `--seen WORD` these refuse if anything changed since then, and otherwise they take the folder
+as it is.
 
 A branch goes into what `branch.NAME.gh-merge-base` says in Git's configuration, or else into `main` or `master`.
 

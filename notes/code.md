@@ -78,6 +78,12 @@ A caller that sees `viz.client.Error.Lost` must look before it asks again: viz m
 Every request is decided in `src/workspace`. `begin` returns the answer, or the one thing to do first: ask another machine, or have a
 session ready (`src/workspace/step.blood`). A new request is a new arm there, never a branch in a daemon.
 
+What is slow and has to do with a folder is a step too, done outside the daemon's lock: `Step.Act` commits, pushes or pulls, `Step.Fetch` asks
+the remote. A `viz.git.Deed` is in the table `deeds` from before it starts until its result is known, and nothing else starts in its folder
+meanwhile (`src/workspace/deed.blood`). After a crash `Git.mend` tidies up what the table still has. In the terminal such requests are
+errands (`src/screen/commit.blood`), so that keys never wait for them. `Visit.prompt` asks a harness something in a session of its own, which
+no thread hears of.
+
 The real daemon and the in-memory one only move bytes. They share `beat` and `wrap_up` (`src/daemon/daemon.blood`) for turns, `prepare`
 for sessions and `Shelf` (`src/daemon/idle.blood`) for idle ones. A `viz.run.Session` runs whole turns by itself. A session that a thread
 has talked in is never given to another thread.

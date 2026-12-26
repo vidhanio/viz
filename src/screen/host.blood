@@ -11,6 +11,10 @@ enum Msg {
     /// Clicks in the Git panel: on a source, and on a row of its list.
     Look(Source)
     List(u64)
+    /// And on what to do next.
+    Next
+    /// What came of an errand.
+    Answered { request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
     /// A click on something to pick in a question.
     Choose(u64)
 }
@@ -29,6 +33,8 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
     defer std.sync.Channel.release(move changes)
+    let errands = std.sync.Channel.unbounded<viz.protocol.Request>()
+    defer std.sync.Channel.release(move errands)
     {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -37,17 +43,23 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
         scope {
             let listener = fork { follow(messages, waker) }
             let reporter = fork { viz.herdr.follow(changes) }
+            // One may wait for a remote while the other commits.
+            let runner = fork { run_errands(errands, messages, waker) }
+            let other = fork { run_errands(errands, messages, waker) }
             // The editor needs the terminal to itself, so the screen closes and opens again.
             loop {
                 let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
                 rt.set_theme(painted(palette, caps.color))
-                result = run_screen(mut rt, mut s, cfg, wake, messages, changes)
+                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands)
                 if !std.mem.replace(mut s.editing, false) { break }
                 write_outside(mut s)
             }
             messages.close()
             changes.close()
+            errands.close()
             std.tasks.Task.cancel(move listener)
+            std.tasks.Task.cancel(move runner)
+            std.tasks.Task.cancel(move other)
             std.tasks.Task.join_ok(move reporter)
         }
         if result == 0 { 0u8 } else { 1u8 }
@@ -63,6 +75,7 @@ priv const MINUTE_NS: u64 = 60_000_000_000
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
+    errands: std.sync.Channel<viz.protocol.Request>,
 ) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
     let h = tui.open_host(cfg)
     if !h.is_tty() { return terminal.Host.close(move h) }
@@ -79,6 +92,7 @@ priv fn run_screen(
         let (rx_quit, rx_dirty, more_rx) = drain_messages(messages, mut s, changes)
         if rx_dirty { rt.mark_dirty() }
         if rx_quit { break }
+        for request in std.mem.take(mut s.errands) { let _ = errands.send(request.clone()) }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
         if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; rt.mark_dirty() }
         let retry_dl = 0u64
@@ -169,6 +183,7 @@ priv fn apply_msg(mut s: Screen, move msg: Msg, changes: std.sync.Channel<viz.se
 priv fn apply_key(mut s: Screen, ev: terminal.Event, rx: [u8], changes: std.sync.Channel<viz.session.Attention>) -> tui.Action
     needs { Tty, std.sys.Clock, viz.client.Daemon }
 {
+    s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
     let next = dispatch(mut s, s.key(ev, rx, std.sys.Clock.now()))
     let _ = changes.send(s.model.attention())
     next
@@ -228,6 +243,31 @@ priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
 
 priv const RECONNECT: std.time.Duration = std.time.seconds(1)
 
+/// Sends what takes its time until the screen closes.
+priv fn run_errands(errands: std.sync.Channel<viz.protocol.Request>, messages: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { terminal.TermWakeSys, viz.client.Daemon }
+{
+    loop {
+        let next = try errands.recv()
+        let .Ok(request) = next else { return }
+        let reply = try viz.client.Daemon.ask(request)
+        let _ = messages.send(.Answered { request, reply })
+        let _ = waker.wake()
+    }
+}
+
+/// Takes in what came of `request`.
+fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>) -> Effect {
+    if s.doing == .Some(request.clone()) { s.doing = .None }
+    match reply {
+        .Ok(answer) => s.accept(request, answer)
+        .Err(.Lost) => s.lost(request)
+        .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
+        .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
+        .Err(.Confused { why }) | .Err(.Unreachable { why }) => s.accept(request, .Refused { why: why.clone() })
+    }
+}
+
 fn news_for_screen(news: viz.client.News) -> Msg {
     match news {
         .Behind => .Refresh
@@ -255,13 +295,7 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
             }
             .Ask(request) => {
                 let reply = try viz.client.Daemon.ask(request)
-                next = match reply {
-                    .Ok(answer) => s.accept(request, answer)
-                    .Err(.Lost) => s.lost(request)
-                    .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
-                    .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
-                    .Err(.Confused { why }) | .Err(.Unreachable { why }) => s.accept(request, .Refused { why: why.clone() })
-                }
+                next = s.answered(request, reply)
             }
         }
     }

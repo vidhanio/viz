@@ -1,0 +1,269 @@
+/// Committing, pushing and pulling: what changes a branch instead of only looking at it.
+///
+/// These run in the owner's own index and with their hooks, as `git` in a shell would. A `git` that is still running when viz
+/// dies has its process id kept beside the snapshots, so that whoever mends knows whose locks are left.
+namespace viz.git
+
+/// Something done to a checkout.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Deed {
+    Commit { paths: Vec<str>, message: str }
+    Push
+    Pull
+}
+
+/// Does `deed` to a checkout that is as in `seen`, and returns the commit if it made one.
+pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Option<viz.types.CommitId> needs { Git } fails { Error } {
+    match deed {
+        .Commit { paths, message } => {
+            let made = Git.commit(watch, seen, paths, message) catch {
+                e => {
+                    if e == .Moved { fail e }
+                    if since(watch, seen)? is .Some(id) { id } else { fail e }
+                }
+            }
+            return .Some(made)
+        }
+        .Push => Git.push(watch, seen)?
+        .Pull => Git.pull(watch, seen)?
+    }
+    .None
+}
+
+/// Whether the files that `w` follows are around `dir`, as far as their paths tell.
+pub fn Watch.holds(w: Watch, dir: str) -> bool { dir == w.top || dir.starts_with("${w.top}/") }
+
+/// Whether both follow the same checkout.
+pub fn Watch.beside(w: Watch, other: Watch) -> bool { w.top == other.top }
+
+pub fn Watch.place(w: Watch) -> str { w.top.clone() }
+
+/// What `paths` would bring into a commit that is made as things are in `seen`, and the latest commits, to write its message by.
+pub fn proposal(watch: Watch, seen: Seen, paths: Vec<str>) -> (viz.change.Change, Vec<CommitInfo>) needs { Git } fails { Error } {
+    let now = Git.checkout(watch)?
+    now.may_commit(seen, paths)?
+    let last = Git.files(watch, .Head)?
+    let after = Git.plan(watch, last, [Past { tree: seen.tree.clone(), paths: paths.clone() }])?
+    (Git.compare(watch, last, after)?, now.commits.clone())
+}
+
+/// The commit made since `seen`. A hook that hangs after it makes `git commit` fail, but it is there.
+priv fn since(watch: Watch, seen: Seen) -> Option<viz.types.CommitId> needs { Git } fails { Error } {
+    let now = Git.checkout(watch)?
+    if now.seen.branch == seen.branch && now.seen.head != seen.head { now.seen.head.clone() } else { .None }
+}
+
+/// Hooks may run every test there is.
+priv const COMMIT_MS: u64 = 10 * 60 * 1000
+/// So may those of a push.
+priv const PUSH_MS: u64 = 10 * 60 * 1000
+priv const PULL_MS: u64 = 5 * 60 * 1000
+priv const FETCH_MS: u64 = 30 * 1000
+priv const READ_SLICE_NS: u64 = 50_000_000
+/// How long a `git` that outlived viz gets to stop.
+priv const STOP_MS: u64 = 3000
+
+/// Refuses unless the checkout is as in `seen` and has something to commit in each of `paths`.
+fn Checkout.may_commit(c: Checkout, seen: Seen, paths: Vec<str>) fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if c.commit() is .Err(why) { fail Error.NotNow { why } }
+    if paths.is_empty() { fail Error.NotNow { why: .Clean } }
+    for path in paths { if !c.uncommitted.contains(path) { fail Error.Unchanged { path: path.clone() } } }
+}
+
+fn Checkout.may_push(c: Checkout, seen: Seen) fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if c.push() is .Err(why) { fail Error.NotNow { why } }
+}
+
+fn Checkout.may_pull(c: Checkout, seen: Seen) fails { Error } {
+    if c.seen != seen { fail Error.Moved }
+    if c.pull() is .Err(why) { fail Error.NotNow { why } }
+}
+
+fn Watch.commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    w.checkout()?.may_commit(seen, paths)?
+    // Git only commits files it has heard of. This tells it their names and stages nothing in them.
+    let unknown = set_of(std.text.split(run_git(w.top, ["ls-files", "--others", "--exclude-standard", "-z"])?.stdout, "\0"))
+    let fresh = [path.clone() for path in paths if unknown.contains(path)]
+    w.own(fresh, ["add", "--intent-to-add"])?
+    let list = w.listed(paths)?
+    w.heavy(["commit", "--quiet", "--only", "--message=$message", "--pathspec-from-file=$list", "--pathspec-file-nul"], COMMIT_MS) catch {
+        e => {
+            w.own(fresh, ["reset", "--quiet"])?
+            fail e
+        }
+    }
+    std.sys.Fs.remove(list)?
+    commit_at(w.top, "HEAD")? ?? fail Error.InvalidOutput { what: "git commit" }
+}
+
+fn Watch.push(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let c = w.checkout()?
+    c.may_push(seen)?
+    let (.Some(branch), .Some(remote)) = (seen.branch.clone(), w.remote()?) else { fail Error.NotNow { why: .NoRemote } }
+    let args: Vec<str> = ["push", "--quiet"]
+    if c.upstream is .None { args.push("--set-upstream") }
+    args.append_move([remote, "refs/heads/$branch:refs/heads/$branch"])
+    w.heavy(args, PUSH_MS) catch {
+        // Someone else was first. Fetching tells by how much.
+        Error.Git { stderr } if stderr.contains("[rejected]") => {
+            w.fetch()?
+            w.checkout()?.may_push(seen)?
+            fail Error.Git { stderr }
+        }
+        _ => ?
+    }
+}
+
+fn Watch.pull(w: Watch, seen: Seen) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    w.fetch()?
+    w.checkout()?.may_pull(seen)?
+    let .Some(branch) = seen.branch else { return }
+    let .Some(theirs) = followed_by(w.top, branch)? else { return }
+    w.heavy(["merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", theirs], PULL_MS) catch {
+        e => {
+            w.mend(seen, .Pull)?
+            fail e
+        }
+    }
+}
+
+fn Watch.fetch(w: Watch) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(remote) = w.remote()? else { return }
+    let cmd = command(w.top, ["fetch", "--quiet", "--no-write-fetch-head", remote])
+    cmd.timeout_ns = FETCH_MS * 1_000_000
+    let output = std.sys.Process.run_status(cmd)?
+    if !is_exit_zero(output.status) { fail Error.Git { stderr: std.text.trim(output.stderr) } }
+}
+
+priv fn Watch.remote(w: Watch) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if branch_of(w.top)? is .Some(branch) { remote_of(w.top, branch)? } else { .None }
+}
+
+fn Watch.mend(w: Watch, seen: Seen, deed: Deed) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    w.free()?
+    match deed {
+        .Commit { paths, .. } => w.settle(paths)?
+        // The branch moves last, so if it hasn't, some files may be ahead of it.
+        .Pull => if commit_at(w.top, "HEAD")? == seen.head { w.step_back(seen)? }
+        .Push => {}
+    }
+}
+
+/// Puts back the files that a pull got to. Those edited since are not as on the remote, and stay.
+priv fn Watch.step_back(w: Watch, seen: Seen) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(branch) = seen.branch else { return }
+    let .Some(theirs) = followed_by(w.top, branch)? else { return }
+    let now = w.take()?
+    let other = set_of(w.apart(now, w.files_of(commit_at(w.top, theirs)?)?)?)
+    let paths = [path.clone() for path in w.apart(seen.tree, now)? if !other.contains(path)]
+    if !paths.is_empty() { w.go(now, w.plan(now, [Past { tree: seen.tree.clone(), paths: paths.clone() }])?)? }
+    // The index may be ahead by files that never were.
+    w.settle(w.apart(seen.tree, w.files_of(commit_at(w.top, theirs)?)?)?)?
+}
+
+/// Paths that differ between two trees.
+priv fn Watch.apart(w: Watch, a: Tree, b: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    [path.clone() for path in std.text.split(w.diff(["--name-only", "-z", a.id.clone(), b.id.clone()])?, "\0") if !path.is_empty()]
+}
+
+/// Has the owner's index agree with the last commit about those of `paths` that are as committed, or that it only knows by name.
+priv fn Watch.settle(w: Watch, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let changed = set_of(w.apart(w.files_of(commit_at(w.top, "HEAD")?)?, w.now()?)?)
+    let named = set_of(std.text.split(run_git(w.top, ["diff", "--name-only", "--diff-filter=A", "-z"])?.stdout, "\0"))
+    w.own([path.clone() for path in paths if named.contains(path) || !changed.contains(path)], ["reset", "--quiet"])?
+}
+
+/// Runs a command on `paths` in the owner's index.
+priv fn Watch.own(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if paths.is_empty() { return }
+    let list = w.listed(paths)?
+    let all = args.clone()
+    all.append_move(["--pathspec-from-file=$list", "--pathspec-file-nul"])
+    let _ = run_git(w.top, all)?
+    std.sys.Fs.remove(list)?
+}
+
+/// Writes `paths` down for Git. `--literal-pathspecs` would do the same, but hooks inherit it.
+priv fn Watch.listed(w: Watch, paths: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list = "${w.index}.chosen"
+    std.sys.Fs.make_dir_all(std.path.parent(list) ?? ".")?
+    std.sys.Fs.write_atomic(list, std.text.join([":(top,literal)$path" for path in paths], "\0"))?
+    list
+}
+
+/// Runs `git`, which may take long and write to the checkout, and notes its process id for as long. It is stopped after `limit_ms`,
+/// or once viz closes.
+priv fn Watch.heavy(w: Watch, args: Vec<str>, limit_ms: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let child = std.sys.spawn_io(command(w.top, args), std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+    child.close_stdin()
+    let pid = "${child.pid()}"
+    let printed = std.bytes.Bytes.new()
+    let why: Option<str> = try { std.sys.Fs.write_atomic(w.pid_file(), pid)?; .None } catch { std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}") }
+    let status: Option<std.sys.Exit> = .None
+    while why is .None && status is .None {
+        // A hook may leave something running that still holds the pipe, so its end alone doesn't tell.
+        let got: Option<u64> = try child.read_stdout_within(mut printed, READ_SLICE_NS)
+        if got is .Some(0) { status = (try child.wait_within(READ_SLICE_NS)).ok() ?? .None }
+        else if got is .None { status = (try child.try_wait()).ok() ?? .None }
+        if std.tasks.scope_cancelled() { why = .Some("viz closed before git was done") }
+        else if std.sys.Clock.now() > until { why = .Some("git took too long, and was stopped") }
+    }
+    let .Some(exit) = status else {
+        let stopped = (try end_group(pid)) is .Ok(_) && (try child.wait_within(STOP_MS * 1_000_000)) is .Ok(.Some(_))
+        std.sys.IoChild.abort(move child)
+        w.free()?
+        let reason = why ?? "git was stopped"
+        fail Error.Git { stderr: if stopped { reason } else { "$reason. It had to be killed" } }
+    }
+    std.sys.IoChild.abort(move child)
+    std.sys.Fs.remove(w.pid_file())?
+    if !is_exit_zero(exit) { fail Error.Git { stderr: complaint(std.text.from_utf8_lossy(printed.view_of())) } }
+}
+
+/// Asks a process and all it started to stop, on which Git takes its locks along.
+priv fn end_group(pid: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["kill", "-TERM", "--", "-$pid"]))?
+}
+
+/// What Git and its hooks printed, wherever they printed it.
+priv fn complaint(printed: str) -> str {
+    let said = std.text.trim(printed)
+    if said.is_empty() { "a hook refused without saying why" } else { said }
+}
+
+priv fn Watch.pid_file(w: Watch) -> str { "${w.index}.pid" }
+
+/// Stops the `git` that was noted, if it outlived viz, and takes away the locks it held.
+priv fn Watch.free(w: Watch) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(w.pid_file())? { return }
+    let pid = std.text.trim(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(w.pid_file(), 64)?.view_of()))
+    let known: Option<u64> = try std.num.parse_u64(pid)
+    if known is .Some(_) {
+        let waited: u64 = 0
+        while w.runs(pid)? {
+            if waited == 0 { end_group(pid)? }
+            if waited >= STOP_MS { fail Error.Git { stderr: "git is still at work there, as process $pid" } }
+            std.sys.Clock.sleep(std.time.millis(20))
+            waited += 20
+        }
+        let dirs = std.text.lines(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-path", "next-index-$pid.lock", "--git-path", "index.lock"])?.stdout)
+        for lock in dirs { if std.sys.Fs.exists(lock)? { std.sys.Fs.remove(lock)? } }
+    }
+    std.sys.Fs.remove(w.pid_file())?
+}
+
+/// Whether process `pid` is still a `git` in this checkout, and not another program that got the number since.
+priv fn Watch.runs(w: Watch, pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ps")
+    for arg in ["-o", "args=", "-p", pid.clone()] { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run_status(cmd)?.stdout.contains("git -C ${w.top} ")
+}

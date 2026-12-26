@@ -23,6 +23,12 @@ pub enum Error {
     NoCommit { id: viz.types.CommitId },
     /// Putting files back would lose an edit.
     Edited { path: str },
+    /// The branch or the files aren't as they were seen.
+    Moved,
+    /// There is nothing in that file to commit.
+    Unchanged { path: str },
+    /// It can't be done as things stand.
+    NotNow { why: Reason },
     Git { stderr: str }, InvalidOutput { what: str }, Io { path: str, why: str },
 }
 
@@ -38,6 +44,9 @@ pub fn Error.message(e: Error) -> str {
         .WorktreeExists => "that branch already has a worktree"
         .NoCommit { id } => "there is no commit $id here"
         .Edited { path } => "$path was edited since, and that edit would be lost"
+        .Moved => "the branch or its files changed since you looked"
+        .Unchanged { path } => "there is nothing to commit in $path"
+        .NotNow { why } => why.message()
         .Git { stderr } => stderr.clone()
         .InvalidOutput { what } => "$what printed something unexpected"
         .Io { path, why } => "$path: $why"
@@ -134,7 +143,7 @@ priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {
     out
 }
 
-priv fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Command needs { std.sys.Env } {
+fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("git")
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, dir)
@@ -146,7 +155,8 @@ priv fn command(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys
         if keep { env.push("${key}=${value}") }
     }
     if index is .Some(path) { env.push("GIT_INDEX_FILE=$path") }
-    env.push("LC_ALL=C")
+    // Untranslated, and hooks can still read UTF-8.
+    env.push("LC_ALL=C.UTF-8")
     env.push("GIT_TERMINAL_PROMPT=0")
     cmd.env = .Some(env)
     cmd
@@ -160,7 +170,7 @@ fn run_git(dir: str, args: Vec<str>, index: Option<str> = .None) -> std.sys.Outp
     fail Error.Git { stderr }
 }
 
-priv fn is_exit_zero(status: std.sys.Exit) -> bool { status is .Code { code: 0 } }
+fn is_exit_zero(status: std.sys.Exit) -> bool { status is .Code { code: 0 } }
 
 /// The words of `text`, as many whole ones as fit, joined by dashes.
 priv fn slug(text: str, fallback: str) -> str {

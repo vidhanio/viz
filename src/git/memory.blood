@@ -11,7 +11,7 @@ priv struct Kept { trees: Vec<Listing>, refs: Map<str, str> }
 
 /// Git without Git, for tests: a repository is any directory with a `.git` in `Fs`, and a snapshot is a copy of its files.
 /// Knows no ignored files. `MemRepo` makes its commits. New worktrees go under `dir`.
-pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
+pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     let held: std.sync.Mutex<Kept> = nothing_kept()
     defer forget(move held)
     fn root(from: str) -> Option<str> fails { Error } {
@@ -40,11 +40,7 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
         try { if MemRepo.around(from)? is .Some(repo) { .Some(repo.branch()?) } else { .None } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
     fn checkout(w: Watch) -> Checkout fails { Error } {
-        try {
-            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
-            let now = repo.files(.Now)?
-            repo.checkout(held.with { mut k => k.hold(now) })?
-        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        try { stands(held, w)?.1 } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn files(w: Watch, at: Point) -> Tree fails { Error } {
         let found = try {
@@ -83,10 +79,54 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
             lay_out(w.top, old, new)?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
+    fn commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error } {
+        try {
+            let (repo, now) = stands(held, w)?
+            now.may_commit(seen, paths)?
+            repo.passes("pre-commit")?
+            repo.commit_only(paths, message, viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn push(w: Watch, seen: Seen) fails { Error } {
+        try {
+            let (repo, now) = stands(held, w)?
+            now.may_push(seen)?
+            repo.passes("pre-push")?
+            if !repo.is_ahead()? {
+                repo.fetch()?
+                stands(held, w)?.1.may_push(seen)?
+            }
+            repo.push()?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn pull(w: Watch, seen: Seen) fails { Error } {
+        try {
+            if MemRepo.around(w.top)? is .Some(repo) { repo.fetch()? }
+            let (repo, now) = stands(held, w)?
+            now.may_pull(seen)?
+            repo.catch_up()?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn fetch(w: Watch) fails { Error } {
+        try { if MemRepo.around(w.top)? is .Some(repo) { repo.fetch()? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
+    }
+    fn mend(w: Watch, seen: Seen, deed: Deed) fails { Error } {
+        try {
+            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+            if deed is .Pull && repo.head()? == seen.head { lay_out(w.top, listing(w.top)?, repo.files(.Head)?)? }
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
         held.with { mut k => k.refs.retain { name, _id => !name.starts_with("refs/viz/$thread/") } }
         true
     }
+}
+
+priv fn stands(held: std.sync.Mutex<Kept>, w: Watch) -> (MemRepo, Checkout) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+    let now = repo.files(.Now)?
+    let found = repo.checkout(held.with { mut k => k.hold(now) })?
+    (repo, found)
 }
 
 priv fn nothing_kept() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { trees: [], refs: Map.new() }) }
@@ -174,7 +214,7 @@ fn listing(top: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
     Listing { files }
 }
 
-priv fn Listing.text(l: Listing, path: str) -> Option<str> {
+fn Listing.text(l: Listing, path: str) -> Option<str> {
     l.files.find({ file => file.path == path }).map({ move file => file.text })
 }
 

@@ -54,7 +54,9 @@ pub const LOST: u16 = 504
 fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
+    // Hooks and harnesses are the daemon's to be impatient with.
+    let patience = http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0, ..http.ClientTimeout.default() }
+    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(if is_slow(request) { patience } else { http.ClientTimeout.default() }))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == LOST { fail Error.Lost }
@@ -62,6 +64,9 @@ fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.
     if !stream.is_ok() { fail Error.Confused { why: body } }
     std.json.decode<viz.protocol.Reply>(body) catch { e => fail Error.Confused { why: "$e" } }
 }
+
+/// Whether the answer may take minutes.
+priv fn is_slow(request: viz.protocol.Request) -> bool { request is .To { ask: .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. }, .. } }
 
 fn listen_over(move way: std.os.Fd, on: |News| -> bool)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }

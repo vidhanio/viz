@@ -95,7 +95,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
 
 /// `attend`, for a world.
 priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
-    needs { Links, sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     w.still = 0
     let step = w.workspace.begin(request, viz.types.StartKey.new("k${w.rng.below(std.u64.MAX)}"), now())?
@@ -104,6 +104,11 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             .Answered(reply) => break reply
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => w.workspace.hear_back(errand, try Links.ask(errand.machine, errand.request))?
+            .Act(chore) => .Answered(w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed), now())?)
+            .Fetch { watch, request: again } => {
+                fetch(watch)
+                w.workspace.begin(again, viz.types.StartKey.new("again"), now())?
+            }
             .Visit(visit) => {
                 let outcome = try w.visit(visit)
                 .Answered(w.workspace.opened(visit, outcome, now())?)
@@ -128,8 +133,11 @@ priv fn World.keep(mut w: World, move kept: Kept<viz.run.Scripted>) needs { std.
 
 priv fn World.visit(mut w: World, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
     let Kept { place, session, link, since } = w.open(visit.place)?
-    let outcome = try prepare(mut session, visit.picks, std.u64.MAX, { mut s => link.exchange(mut s) })
-    if !only_looked(place, session) { w.keep(Kept { place, session, link, since }) }
+    let outcome = try {
+        let ready = prepare(mut session, visit.picks, std.u64.MAX, { mut s => link.exchange(mut s) })?
+        viz.workspace.Opened { said: hear_out(mut session, visit, std.u64.MAX, { mut s => link.exchange(mut s) })?, ..ready }
+    }
+    if visit.prompt is .None && !only_looked(place, session) { w.keep(Kept { place, session, link, since }) }
     outcome?
 }
 
@@ -259,11 +267,12 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
 
 /// Does what an agent asks of viz. What it asks of Discord takes a while.
 priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
-    needs { Links, sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
+    needs { Links, sql.Db, std.Log, std.sys.Clock, viz.git.Git } fails { sql.Error }
 {
     let here = viz.command.Here { dir: p.with.place.cwd.clone(), thread: p.with.place.thread }
     let printed = try {
         let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
+        if typed.looks_at() is .Some(thread) && w.attend(.To { thread, ask: .Checkout {} })? is .Checkout { checkout } { typed = typed.knowing(checkout) }
         let .Some(request) = typed.request(here)? else { p.with.link.ran("viz: not in this shell"); return }
         let reply = w.attend(request)?
         if reply is .Calling { call } { p.calling = .Some(call); return }

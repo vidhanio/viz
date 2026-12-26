@@ -1,5 +1,5 @@
 /// The Git panel: how the open thread's folder stands, what changed there from wherever one wants to look, and one file of it at a
-/// time. It keeps rows of its own, so its lines are selected, copied and quoted without touching the conversation.
+/// time. What it does about that is in `commit.blood`. It keeps rows of its own, so its lines are selected, copied and quoted without touching the conversation.
 namespace viz.screen
 
 /// What is beside the conversation.
@@ -32,6 +32,14 @@ struct Panel {
     full: bool = false
     /// Set when something happened since it last looked.
     stale: bool = false
+    /// When that was.
+    looked_at: viz.types.Moment = viz.types.Moment { ms: 0 }
+    /// Whether the remote was asked what is new since it opened.
+    fetched: bool = false
+    /// Files that stay out of the next commit.
+    unticked: Vec<str> = []
+    /// What went wrong with the last thing it did, shown in place of a file until the next one is looked at.
+    trouble: str = ""
     checkout: Option<viz.git.Checkout> = .None
     /// `None` until the checkout tells which one suits it.
     source: Option<Source> = .None
@@ -57,6 +65,9 @@ priv const SLIMMEST: u64 = 44
 priv const WIDEST: u64 = 90
 priv const BESIDE: u64 = 100
 
+/// What it shows may be older than this when a key is pressed.
+priv const OLD_MS: i64 = 5000
+
 /// Whether there is something for the panel to show.
 fn Screen.shows_git(s: Screen) -> bool { s.side is .Git && s.model.active is .Some }
 
@@ -75,6 +86,7 @@ fn Screen.toggle_git(mut s: Screen) -> Effect {
     let open = s.side is .Git
     s.side = .Git
     s.panel.focused = true
+    if !open { s.panel.fetched = false }
     if open { .Draw } else { s.look_again() }
 }
 
@@ -82,7 +94,7 @@ fn Screen.toggle_git(mut s: Screen) -> Effect {
 fn Screen.look_again(mut s: Screen) -> Effect {
     s.panel.stale = false
     let .Some(thread) = s.model.active else { return .Draw }
-    if s.side is .Git { .Ask(.To { thread, ask: .Checkout }) } else { .Draw }
+    if s.side is .Git { .Ask(.To { thread, ask: .Checkout {} }) } else { .Draw }
 }
 
 /// Asks for what changed.
@@ -109,7 +121,13 @@ fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.
     if s.panel.source is .None { s.panel.source = .Some(if checkout.linked { .Branch } else { .Thread }) }
     let on = s.panel.current()
     s.panel.checkout = .Some(checkout.clone())
+    s.panel.looked_at = s.now
+    s.panel.unticked.retain { path => checkout.uncommitted.contains(path) }
     s.panel.stay_on(on)
+    if !s.panel.fetched {
+        s.panel.fetched = true
+        if checkout.remote { s.errands.push(.To { thread, ask: .Checkout { fetch: true } }) }
+    }
     s.look()
 }
 
@@ -123,7 +141,7 @@ fn Screen.saw_change(mut s: Screen, thread: viz.types.ThreadId, view: viz.git.Vi
 /// It couldn't look, because of `why`.
 fn Screen.saw_nothing(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, why: str) {
     if s.model.active != .Some(thread) { return }
-    if ask is .Checkout { s.panel.checkout = .None }
+    if ask is .Checkout { .. } { s.panel.checkout = .None }
     s.panel.shown = .Trouble(why.clone())
 }
 
@@ -136,7 +154,7 @@ fn Panel.list(p: Panel) -> Vec<Listed> {
     out
 }
 
-priv fn Panel.current(p: Panel) -> Option<Listed> {
+fn Panel.current(p: Panel) -> Option<Listed> {
     let list = p.list()
     if p.cursor < list.len() { .Some(list[p.cursor].clone()) } else { .None }
 }
@@ -199,6 +217,12 @@ priv fn Screen.enter(mut s: Screen) -> Effect {
 
 /// Takes a key while the panel has them. `selected` is what the mouse had selected in it.
 fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.Selection>) -> Effect {
+    if s.now.ms - s.panel.looked_at.ms > OLD_MS { s.panel.stale = true }
+    let paging = code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN
+    if !paging && std.mem.take(mut s.panel.trouble) != "" {
+        s.panel.top = 0
+        if code == terminal.KEY_ESCAPE { return .Draw }
+    }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
         if s.panel.inside { s.panel.move_line(way); return .Draw }
@@ -219,8 +243,16 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
     if code == terminal.KEY_ESCAPE { s.panel.focused = selected is .Some(_); return .Draw }
     if code == terminal.KEY_PAGE_UP { s.panel.scroll(.Up, s.panel.pane.height); return .Draw }
     if code == terminal.KEY_PAGE_DOWN { s.panel.scroll(.Down, s.panel.pane.height); return .Draw }
-    if letter_of(code) == 'f' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.panel.full = !s.panel.full; return .Draw }
-    .None
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    match letter_of(code) {
+        ' ' => s.toggle_tick()
+        'c' => s.write_message()
+        'd' => s.draft_message()
+        'p' => s.push_or_pull()
+        'g' => s.next_step()
+        'f' => { s.panel.full = !s.panel.full; .Draw }
+        _ => .None
+    }
 }
 
 /// Drawing keeps it from going past the end.
@@ -259,7 +291,8 @@ fn Panel.point_at(mut p: Panel, row: u64) {
 /// Writes what the list is on as rows of `width` cells.
 priv fn Screen.measure_panel(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: 0 }
-    match s.panel.current() {
+    if !s.panel.trouble.is_empty() { t.write(s.panel.trouble, .Bad) }
+    else { match s.panel.current() {
         .Some(.File(file)) => if s.panel.shown is .Change(change) {
             let one = change.only(file.path)
             if one.patch.is_empty() { t.write(if file.binary { "Not text" } else if file.added + file.removed == 0 { "No lines changed" } else { "Too long to show" }, .Aside) }
@@ -274,7 +307,7 @@ priv fn Screen.measure_panel(mut s: Screen, width: u64) {
             .Trouble(why) => t.write(why, .Aside)
             .Nothing => {}
         }
-    }
+    } }
     if s.panel.timeline.marked is .Some(marked) {
         t.marked = .Some(marked)
         if t.selected() != s.panel.timeline.selected() { t.marked = .None; s.held = .None }
@@ -306,11 +339,12 @@ fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, he
         let start = window(s.panel.cursor, list.len(), n)
         for i in start..start + n { listed(s, mut v, list[i], i, room) }
         if gap > 0 { blank(mut v) }
-        label(mut v, if s.panel.current() is .Some(.File(file)) { ui.tokens.fit(terminal.sanitize(file.path), room, .Left) } else { "" }, .Text, true)
+        label(mut v, if !s.panel.trouble.is_empty() { "That didn't work" } else if s.panel.current() is .Some(.File(file)) { ui.tokens.fit(terminal.sanitize(file.path), room, .Left) } else { "" }, .Text, true)
         let end = std.num.min(s.panel.top + rows, s.panel.timeline.lines.len())
         s.panel.pane = Pane { x: x + 1, y: y + 2 + 2 * gap + n + 1, width: room, height: end - s.panel.top, top: s.panel.top }
         v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) }
-        label(mut v, if s.panel.checkout is .Some(checkout) { checkout.advice() } else { "" }, .Quiet)
+        v.row_keyed("next", width: .Fill, height: cells(1), hover_background: v.theme.selected) { v => label(mut v, s.next_line(), if s.doing is .Some { .Warn } else { .Quiet }) }
+        v.on_click(.Next)
     }
 }
 
@@ -348,9 +382,12 @@ priv fn listed(s: Screen, mut v: tui.View<Msg>, one: Listed, i: u64, width: u64)
         match one {
             .File(file) => {
                 let count = if file.binary { "  binary" } else { viz.change.count_lines([file.clone()]) }
+                // Nothing to tick, no room for ticks.
+                let ticks = s.panel.checkout is .Some(checkout) && !checkout.uncommitted.is_empty()
+                if ticks { v.text(if s.panel.ticked(file.path) == .Some(true) { "✓ " } else { "  " }, foreground: ink(v, .Accent)) }
                 v.text("${file.fate.letter()} ", foreground: ink(v, match file.fate { .Added => .Ok, .Deleted => .Danger, .Modified => .Warn }))
                 // The end of a path says more than its start.
-                label(mut v, ui.tokens.fit(terminal.sanitize(file.path), std.u64.saturating_sub(width, 2 + count.str_width()), .Left), meaning, on)
+                label(mut v, ui.tokens.fit(terminal.sanitize(file.path), std.u64.saturating_sub(width, 2 + if ticks { 2u64 } else { 0u64 } + count.str_width()), .Left), meaning, on)
                 v.text(count, foreground: ink(v, .Faint))
             }
             .Commit(commit) => {

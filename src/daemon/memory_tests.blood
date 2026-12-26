@@ -573,7 +573,8 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
             let id = sh("new t")?
             // Before the first commit everything is new.
             assert patched(sh("diff --uncommitted $id")?) == "old" && sh("diff --branch $id")? == sh("diff --uncommitted $id")?
-            assert sh("checkout $id")? == "branch\tmain\nnext\tCommit 1 file"
+            let bare = sh("checkout $id")?
+            assert bare.starts_with("branch\tmain\nnext\tCommit 1 file\nseen\tmain:-:") && std.text.lines(bare).len() == 3
             assert sh("diff $id")?.starts_with("viz: viz has no snapshots of that")
             works_through(id, ["git commit Begin", "git push"])?
             assert sh("diff --uncommitted $id")? == "" && sh("checkout $id")?.contains("next\tNothing to commit, push or merge")
@@ -636,6 +637,215 @@ test "git failing while someone looks says so, and looking again works" (seed: u
     }
 }
 
+/// The repository the tests are in, with a commit, somewhere to push it, and edits to two files and a new one.
+priv fn half_done() -> viz.git.MemRepo needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
+    for name in ["one", "two"] { std.sys.write_text("/repo/$name", "$name\n")? }
+    let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+    std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+    for name in ["one", "two", "new"] { std.sys.write_text("/repo/$name", "$name, changed\n")? }
+    repo
+}
+
+/// The word for how the folder is now, for `--seen`.
+priv fn seen_now(id: str) -> str needs { viz.client.Daemon, std.sys.Clock } fails { cli.Usage, std.Malformed } {
+    for line in std.text.lines(sh("checkout $id")?) { if line.starts_with("seen\t") { return line["seen\t".len..].clone() } }
+    ""
+}
+
+test "chosen files are committed, pushed and pulled, and everything else stays as it was" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let repo = half_done()?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("commit -m 'Say so' $id")? == "viz: name the files to commit, or say --all if there are any"
+            assert sh("commit -m 'Say so' $id one nowhere")? == "viz: there is nothing to commit in nowhere"
+            assert sh("commit -m ' ' $id one")? == "viz: say what the commit does"
+            let made = sh("commit -m 'Say so' $id one new")?
+            assert made.len() == 40 && sh("checkout $id")?.contains("next\tCommit 1 file\n") && sh("checkout $id")?.contains("\tSay so\n")
+            assert patched(sh("diff --commit $made $id")?) == "new one" && patched(sh("diff --uncommitted $id")?) == "two"
+
+            // A branch that was never pushed, then one that was.
+            assert sh("pull $id")? == "viz: Nothing to pull"
+            assert sh("push $id")? == "" && sh("push $id")? == "viz: Nothing to push"
+            assert sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
+            assert sh("commit --all -m 'The rest' $id")?.len() == 40 && sh("commit --all -m Nothing $id")? == "viz: name the files to commit, or say --all if there are any"
+            assert sh("checkout $id")?.contains("next\tPush 1 commit\n") && sh("push $id")? == ""
+
+            // Someone else was first. That is only known once someone asks the remote.
+            repo.push_elsewhere("theirs", "hi\n", viz.types.Moment { ms: 1 })?
+            assert sh("checkout $id")?.contains("0 behind") && sh("checkout --fetch $id")?.contains("0 ahead, 1 behind\nnext\tPull 1 commit\n")
+            assert sh("push $id")? == "viz: Pull first: 1 commit on the remote isn't here yet"
+            std.sys.write_text("/repo/one", "mine\n")?
+            assert sh("pull $id")? == "viz: Commit first: pulling wants every file as in the last commit"
+            std.sys.write_text("/repo/one", "one, changed\n")?
+            assert sh("pull $id")? == "" && std.sys.Fs.read_text("/repo/theirs")? == "hi\n"
+
+            // A push finds out by itself, and what went apart is left to its owner. The remote isn't asked again within a minute.
+            repo.push_elsewhere("theirs", "ho\n", viz.types.Moment { ms: 2 })?
+            std.sys.write_text("/repo/one", "mine\n")?
+            assert sh("commit --all -m Mine $id")?.len() == 40 && sh("checkout --fetch $id")?.contains("1 ahead, 0 behind")
+            assert sh("push $id")?.starts_with("viz: It went apart from what was pushed") && sh("pull $id")?.starts_with("viz: It went apart")
+            assert std.sys.Fs.read_text("/repo/theirs")? == "hi\n" && std.sys.Fs.read_text("/repo/one")? == "mine\n"
+        }
+    }
+}
+
+test "a commit is refused when the folder isn't as it was seen, when a hook objects, and while an agent works there" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let repo = half_done()?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            let before = seen_now(id)?
+            std.sys.write_text("/repo/two", "edited since\n")?
+            let moved = "viz: the branch or its files changed since you looked"
+            assert sh("commit --seen $before -m No $id one")? == moved && sh("push --seen $before $id")? == moved && sh("pull --seen $before $id")? == moved
+            assert sh("draft-commit --seen $before $id one")? == moved
+            // The same commit and files, on another branch.
+            let on_main = seen_now(id)?
+            repo.switch(viz.types.BranchName.new("aside"))?
+            assert sh("commit --seen $on_main -m No $id one")? == moved
+            repo.switch(viz.types.BranchName.new("main"))?
+            assert sh("commit --seen $on_main -m Yes $id one")?.len() == 40
+
+            std.sys.Fs.make_dir_all("/repo/.git/hooks")?
+            std.sys.write_text("/repo/.git/hooks/pre-commit", "two: too long\nfix it first\n")?
+            assert sh("commit --all -m No $id")? == "viz: two: too long\nfix it first"
+            std.sys.Fs.remove("/repo/.git/hooks/pre-commit")?
+            assert patched(sh("diff --uncommitted $id")?) == "new two"
+
+            // Any thread in the folder counts, and none in a worktree of its own.
+            let other = sh("new other")?
+            let apart = sh("new --branch apart apart")?
+            std.sys.write_text("/state/worktrees/${std.sys.Fs.list("/state/worktrees")?[0].name}/x", "")?
+            let _ = sh("send $other wait-cancel")?
+            settle()
+            for line in ["commit --all -m No $id", "push $id", "pull $id", "commit --all -m No $other"] {
+                assert sh(line)? == "viz: thread $other is at work in that folder. Wait for it, or stop it"
+            }
+            let .Checkout { checkout } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(apart)?), ask: .Checkout {} })? else { assert false; return }
+            assert checkout.uncommitted.is_empty() && sh("push $apart")? == ""
+            let _ = sh("stop $other")?
+            settle()
+            assert sh("commit --all -m Yes $id")?.len() == 40
+        }
+    }
+}
+
+test "a harness writes a commit message, and the thread never hears of it" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let _ = half_done()?
+        provide { Links.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            let _ = sh("send $id hello")?
+            settle()
+            let (said, listed) = (sh("show $id")?, sh("threads")?)
+            // It is shown what would be committed, and nothing else.
+            assert sh("draft-commit $id two")? == "Change two" && sh("draft-commit --all $id")? == "Change new"
+            settle()
+            assert sh("show $id")? == said && sh("threads")? == listed && patched(sh("diff --uncommitted $id")?) == "new one two"
+            assert sh("draft-commit $id nowhere")? == "viz: there is nothing to commit in nowhere"
+            // The thread's session goes on as if nothing had happened.
+            let _ = sh("send $id options")?
+            settle()
+            assert sh("show $id")?.contains("model=small") && !sh("show $id")?.contains("Change")
+        }
+    }
+}
+
+test "a commit, a push and a pull lose nothing wherever git fails, and trying again works" (seed: u64) {
+    // Eight seeds split the failures between them.
+    let n = seed % 8
+    let failed = 0u64
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+            } {
+                let config = settings(seed / 8)?
+                let repo = half_done()?
+                provide { viz.git.Git.Faulty } {
+                    provide { Links.None, InMemory(config, seed) } {
+                        let id = sh("new t")?
+                        if id.starts_with("viz: ") { id = sh("new t")? }
+                        // Each is tried until the folder says that it is done. That takes one more try at most.
+                        for (line, done) in [("commit -m 'Say so' $id one new", "next\tCommit 1 file\n"), ("commit --all -m Rest $id", "next\tPush the branch"), ("push $id", "next\tNothing")] {
+                            let tries = 0u64
+                            while !sh("checkout $id")?.contains(done) { assert tries < 4; tries += 1; let _ = sh(line)? }
+                            assert std.sys.Fs.read_text("/repo/new")? == "new, changed\n" && viz.store.deeds()?.is_empty()
+                        }
+                        repo.push_elsewhere("theirs", "hi\n", viz.types.Moment { ms: 1 })?
+                        let tries = 0u64
+                        while !std.sys.Fs.exists("/repo/theirs")? { assert tries < 4; tries += 1; let _ = sh("pull $id")? }
+                        let stands = sh("checkout $id")?
+                        if !stands.contains("branch") { stands = sh("checkout $id")? }
+                        // Every commit was made once, with its files.
+                        let lines = std.text.lines(stands)
+                        assert lines.len() == 8 && stands.contains("upstream\t0 ahead, 0 behind") && lines[4].ends_with("theirs from elsewhere") && lines[5].ends_with("Rest") && lines[6].ends_with("Say so")
+                        for name in ["one", "two", "new"] { assert std.sys.Fs.read_text("/repo/$name")? == "$name, changed\n" }
+                    }
+                }
+                viz.fault.Fate.struck()
+            }
+            if !struck { break }
+            failed += 1
+            n += 8
+        }
+    }
+    assert failed > 5
+}
+
+test "a restart takes back a pull that was cut short, keeps a commit that was made, and frees the folder" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        let repo = half_done()?
+        let seen = ""
+        let id = ""
+        provide { Links.None, InMemory(config, 1) } {
+            id = sh("new t")?
+            seen = seen_now(id)?
+            assert sh("commit --all -m Done $id")?.len() == 40 && sh("push $id")? == ""
+        }
+        let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+        // The commit was there, and viz went before it could say so.
+        viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Commit { paths: ["one", "two", "new"], message: "Done" })?
+        provide { Links.None, InMemory(config, 2) } {
+            assert viz.store.deeds()?.is_empty() && sh("checkout $id")?.contains("\tDone\n") && sh("checkout $id")?.contains("next\tNothing")
+            repo.push_elsewhere("one", "theirs\n", viz.types.Moment { ms: 1 })?
+            assert sh("checkout --fetch $id")?.contains("next\tPull 1 commit")
+            seen = seen_now(id)?
+        }
+        viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Pull)?
+        std.sys.write_text("/repo/one", "theirs\n")?
+        provide { Links.None, InMemory(config, 3) } {
+            assert viz.store.deeds()?.is_empty() && std.sys.Fs.read_text("/repo/one")? == "one, changed\n"
+            assert sh("checkout $id")?.contains("next\tPull 1 commit") && sh("pull $id")? == "" && std.sys.Fs.read_text("/repo/one")? == "theirs\n"
+        }
+    }
+}
+
 priv enum Asked {
     ByCli(str)
     Internal(str)
@@ -674,7 +884,11 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
             .Uncommitted => "diff --uncommitted 1"
             .Commit { .. } => "diff --commit c0ffee 1"
         })
-        .Checkout => .ByCli("checkout 1")
+        .Checkout { fetch } => .ByCli(if fetch { "checkout --fetch 1" } else { "checkout 1" })
+        .Commit { .. } => .ByCli("commit -m 'Say why' --seen main:c0ffee:beef 1 made src/old")
+        .DraftMessage { .. } => .ByCli("draft-commit --seen main:c0ffee:beef 1 made src/old")
+        .Push { .. } => .ByCli("push --seen main:c0ffee:beef 1")
+        .Pull { .. } => .ByCli("pull --seen -:-:beef 1")
         .Set { .. } => .ByCli("set --harness mock --model large --effort high --mode plan --option foo=bar 1")
         .Settings { .. } => .ByCli("settings --harness mock 1")
         .Answer { .. } => .ByCli("answer 1 2 teal")
@@ -695,6 +909,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
     let mock = viz.types.HarnessName.new("mock")
     let laptop = viz.types.MachineName.new("laptop")
     let here = viz.command.Here { dir: "/repo", thread: .Some(thread) }
+    let seen = viz.git.Seen.parse("main:c0ffee:beef") ?? fail std.NotFound {}
     let samples: Vec<viz.protocol.Request> = [
         .Threads,
         .Create { wish: viz.protocol.Wish {
@@ -728,7 +943,12 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Look { view: .Branch } },
         .To { thread, ask: .Look { view: .Uncommitted } },
         .To { thread, ask: .Look { view: .Commit { commit: viz.types.CommitId.new("c0ffee") } } },
-        .To { thread, ask: .Checkout },
+        .To { thread, ask: .Checkout {} },
+        .To { thread, ask: .Checkout { fetch: true } },
+        .To { thread, ask: .Commit { seen: seen.clone(), paths: ["made", "src/old"], message: "Say why" } },
+        .To { thread, ask: .DraftMessage { seen: seen.clone(), paths: ["made", "src/old"] } },
+        .To { thread, ask: .Push { seen: seen.clone() } },
+        .To { thread, ask: .Pull { seen: viz.git.Seen { branch: .None, head: .None, ..seen } } },
         .To { thread, ask: .Set { harness: .Some(mock.clone()), picks: [
             viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" },
             viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: "high" },

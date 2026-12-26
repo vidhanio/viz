@@ -2,6 +2,8 @@ namespace viz.daemon
 
 /// How long a harness may take to open a session and be set.
 priv const HANDSHAKE_NS: u64 = 30_000_000_000
+/// How long a harness may take to answer a prompt that is about no thread.
+priv const ERRAND_NS: u64 = 120_000_000_000
 /// How long a closing session may take to say that it closed.
 priv const CLOSE_NS: u64 = 200_000_000
 
@@ -50,8 +52,15 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Proces
     fn keep(move kept: Kept<viz.run.Process>) { keep_on(shelf, move kept) }
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened } {
         let Kept { place, session, link, since } = open_on(shelf, visit.place)?
-        let outcome = try prepare(mut session, visit.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })
-        if only_looked(place, session) { end(Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
+        let outcome = try {
+            let ready = prepare(mut session, visit.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })?
+            let said = hear_out(mut session, visit, std.sys.Clock.now() + ERRAND_NS) { mut s =>
+                if std.tasks.scope_cancelled() { s.hung_up() }
+                link.exchange(mut s)
+            }?
+            viz.workspace.Opened { said, ..ready }
+        }
+        if visit.prompt is .Some || only_looked(place, session) { end(Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
         outcome?
     }
     fn forget(thread: viz.types.ThreadId) {
@@ -110,4 +119,37 @@ fn prepare(mut session: viz.run.Session, picks: [viz.settings.Pick], until: u64,
     session.tune(picks)
     if session.get_ready(until, { mut s => exchange(mut s) }) is .Some(why) { fail viz.workspace.NotOpened { why } }
     viz.workspace.Opened { session: session.id(), settings: session.settings() }
+}
+
+/// Gives a session that is ready the prompt of `visit`, if it has one. Returns the last thing the harness says to it by `until`.
+@inline
+fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64, exchange: |mut viz.run.Session| -> ()) -> str
+    needs { std.sys.Clock } fails { viz.workspace.NotOpened }
+{
+    let .Some(prompt) = visit.prompt else { return "" }
+    let heard = viz.transcript.Transcript {}
+    session.run(viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: prompt.clone(), afresh: prompt.clone(), first: true })
+    loop {
+        exchange(mut session)
+        for step in session.take_steps() { if step is .Heard(news) { brush_off(mut session, news); let _ = heard.apply(news) } }
+        let now = std.sys.Clock.now()
+        match session.take_end(now) {
+            .Some(.Completed) => break
+            .Some(.Failed { error }) => fail viz.workspace.NotOpened { why: error }
+            .Some(_) => fail viz.workspace.NotOpened { why: "the harness stopped" }
+            .None => if now >= until { fail viz.workspace.NotOpened { why: "the harness took too long" } }
+        }
+    }
+    let said = ""
+    for entry in heard.entries() { if entry is .Text { text } { said = text.clone() } }
+    said
+}
+
+/// Declines whatever is asked by a harness that nobody watches.
+priv fn brush_off(mut session: viz.run.Session, news: viz.bridge.News) needs { std.sys.Clock } {
+    match news {
+        .Permission { id, .. } => session.order(.Choose { id: id.clone(), choice: .None }, std.sys.Clock.now())
+        .Form { id, .. } | .Url { id, .. } => session.order(.Submit { id: id.clone(), answer: .Decline }, std.sys.Clock.now())
+        _ => {}
+    }
 }

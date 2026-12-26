@@ -133,6 +133,15 @@ priv const TITLE_LOCKED: str = "ALTER TABLE threads ADD COLUMN title_locked INTE
 
 priv const BRANCH: str = "ALTER TABLE threads ADD COLUMN branch TEXT;"
 
+/// What is being done to a thread's folder. A row that is still here when viz starts was cut short.
+priv const DEEDS: str = r#"
+CREATE TABLE deeds (
+    thread    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    seen      TEXT NOT NULL,
+    deed      TEXT NOT NULL
+) STRICT;
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -166,5 +175,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 9, name: "drop_shown", up: DROP_SHOWN.clone() },
         sql.Migration { version: 10, name: "title_locked", up: TITLE_LOCKED.clone() },
         sql.Migration { version: 11, name: "branch", up: BRANCH.clone() },
+        sql.Migration { version: 12, name: "deeds", up: DEEDS.clone() },
     ]
 }

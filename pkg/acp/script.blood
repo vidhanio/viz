@@ -28,7 +28,7 @@
 ///   crash          exits in the middle of the turn
 ///   run COMMAND    runs a shell command and says what it printed
 ///   work COMMAND   the same, then goes on until it is cancelled
-/// Anything else is repeated back.
+/// Asked for "the commit message only", it says `Change PATH` of the first file in the patch above, in a fence. Anything else is repeated back.
 namespace acp
 
 /// What the script can't do itself.
@@ -194,12 +194,20 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "title" => [.Title("Tidying up"), done]
         "break" => [.Say("Wait."), .Fail { why: "the model is gone" }]
         "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
+        "Reply with the commit message only." => [.Say("```\nChange ${patched_first(lines)}\n```"), done]
         "wait-cancel" => []
         "hang" => { a.deaf = true; [] }
         "crash" => return ([], .Exit)
         _ => [.Say("echo: $text"), done]
     }
     (beats, .Nothing)
+}
+
+/// The first file that a patch in `lines` is about.
+priv fn patched_first(lines: Vec<str>) -> str {
+    let mark = "diff --git a/"
+    for line in lines { if line.starts_with(mark) { let paths = line[mark.len..].clone(); return paths[..std.text.find(paths, " b/") ?? paths.len()].clone() } }
+    "nothing"
 }
 
 priv fn steps_to_fix() -> Plan {

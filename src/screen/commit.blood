@@ -1,0 +1,153 @@
+/// Committing, pushing and pulling from the Git panel. Hooks, the network and a harness that writes a message all take their time,
+/// so these are errands: the screen goes on, and hears the answer when there is one.
+namespace viz.screen
+
+/// Whether `file` goes into the next commit. `None` if there is nothing in it to commit.
+fn Panel.ticked(p: Panel, path: str) -> Option<bool> {
+    let .Some(checkout) = p.checkout else { return .None }
+    if checkout.uncommitted.contains(path) { .Some(!p.unticked.contains(path)) } else { .None }
+}
+
+/// The files that go into the next commit. All of them do, unless the owner said otherwise.
+fn Panel.chosen(p: Panel) -> Vec<str> {
+    if p.checkout is .Some(checkout) { [path.clone() for path in checkout.uncommitted if !p.unticked.contains(path)] } else { [] }
+}
+
+/// The bottom line: what is being done, the next step, or why there is none.
+fn Screen.next_line(s: Screen) -> str {
+    if s.doing is .Some(request) { return doing(request) }
+    if s.popup is .Some(Popup { menu: .Message { paths, .. }, .. }) { return "Enter commits ${counted(paths.len())}" }
+    let .Some(checkout) = s.panel.checkout else { return "" }
+    if viz.git.next(checkout) is .Ok(.Commit { .. }) {
+        let files = s.panel.chosen().len()
+        return if files == 0 { "Tick a file with space to commit it" } else { viz.git.Act.message(.Commit { files }) }
+    }
+    checkout.advice()
+}
+
+fn counted(files: u64) -> str { "$files ${if files == 1 { "file" } else { "files" }}" }
+
+priv fn doing(request: viz.protocol.Request) -> str {
+    match request {
+        .To { ask: .Commit { .. }, .. } => "Committing…"
+        .To { ask: .Push { .. }, .. } => "Pushing…"
+        .To { ask: .Pull { .. }, .. } => "Pulling…"
+        .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
+        _ => ""
+    }
+}
+
+fn is_deed(ask: viz.protocol.Ask) -> bool { ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. } }
+
+/// Has the thread's folder changed by `ask`, and says so until that is over. One at a time.
+priv fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask) -> Effect {
+    let .Some(thread) = s.model.active else { return .Draw }
+    if s.doing is .Some(request) { s.toast = .Some(.Bad("Wait. ${doing(request)}")); return .Draw }
+    let request = viz.protocol.Request.To { thread, ask: ask.clone() }
+    s.panel.trouble = ""
+    s.doing = .Some(request.clone())
+    s.errands.push(request)
+    .Draw
+}
+
+fn Screen.toggle_tick(mut s: Screen) -> Effect {
+    let .Some(.File(file)) = s.panel.current() else { return .Draw }
+    match s.panel.ticked(file.path) {
+        .Some(true) => s.panel.unticked.push(file.path.clone())
+        .Some(false) => s.panel.unticked.retain { path => path != file.path }
+        .None => s.toast = .Some(.Bad("Nothing to commit in ${file.path}"))
+    }
+    .Draw
+}
+
+/// A key came before the first look at the folder did.
+priv fn Screen.not_seen(mut s: Screen) -> Effect {
+    s.toast = .Some(.Bad("The panel hasn't loaded yet"))
+    .Draw
+}
+
+/// Has the prompt box take the message for a commit of the ticked files, as they are now.
+fn Screen.write_message(mut s: Screen) -> Effect {
+    let .Some(thread) = s.model.active else { return .Draw }
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if checkout.commit() is .Err(why) { s.toast = .Some(.Bad(why.message())); return .Draw }
+    let paths = s.panel.chosen()
+    if paths.is_empty() { s.toast = .Some(.Bad("Tick a file with space first")); return .Draw }
+    let shown = s.menu(.Message { seen: checkout.seen.clone(), paths })
+    s.editor = Editor.new(s.messages.get(thread) ?? "")
+    shown
+}
+
+/// Has the thread's harness write the message. The owner still has to send it.
+fn Screen.draft_message(mut s: Screen) -> Effect {
+    if !(s.popup is .Some(Popup { menu: .Message { .. }, .. })) { let _ = s.write_message() }
+    if s.popup is .Some(Popup { menu: .Message { seen, paths }, .. }) { return s.set_out(.DraftMessage { seen: seen.clone(), paths: paths.clone() }) }
+    .Draw
+}
+
+/// Enter in the message.
+fn Screen.commit(mut s: Screen, seen: viz.git.Seen, paths: Vec<str>) -> Effect {
+    let message = std.text.trim(s.editor.text())
+    if message.is_empty() { s.toast = .Some(.Bad("Say what the commit does, or press ctrl+d to have that written")); return .Draw }
+    if s.doing is .None { s.dismiss() }
+    s.set_out(.Commit { seen: seen.clone(), paths: paths.clone(), message })
+}
+
+/// Pushes, or pulls if others were first.
+fn Screen.push_or_pull(mut s: Screen) -> Effect {
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    if checkout.pull() is .Ok(_) { return s.set_out(.Pull { seen: checkout.seen.clone() }) }
+    if checkout.push() is .Ok(_) { return s.set_out(.Push { seen: checkout.seen.clone() }) }
+    // Behind, and with something in the way of pulling.
+    let why: viz.git.Reason = if checkout.pull() is .Err(.Uncommitted) { .Uncommitted } else if checkout.push() is .Err(why) { why } else { .Done }
+    s.toast = .Some(.Bad(why.message()))
+    .Draw
+}
+
+/// Does what the bottom line says.
+fn Screen.next_step(mut s: Screen) -> Effect {
+    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    match viz.git.next(checkout) {
+        .Ok(.Commit { .. }) => return s.write_message()
+        .Ok(.Push { .. } | .Publish | .Pull { .. }) => return s.push_or_pull()
+        .Ok(.Merge { .. }) => s.toast = .Some(.Bad("viz can't merge yet. Ask the agent to"))
+        .Err(why) => s.toast = .Some(.Bad(why.message()))
+    }
+    .Draw
+}
+
+/// Keeps a message that isn't sent for the next time.
+fn Screen.keep_message(mut s: Screen, text: str) { if s.model.active is .Some(thread) { s.messages.insert(thread, text.clone()) } }
+
+/// The errand is over: `reply` is what came of it.
+fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, reply: viz.protocol.Reply) -> Effect {
+    let here = s.model.active == .Some(thread)
+    if here { s.panel.stale = true }
+    match (ask, reply) {
+        (_, .Refused { why }) => {
+            // A hook may have a lot to say. The panel has room for it.
+            if here { s.panel.trouble = why.clone() }
+            let lines = std.text.lines(std.text.trim(why))
+            let first = if lines.is_empty() { "That didn't work" } else { lines[0].clone() }
+            s.toast = .Some(.Bad(if lines.len() > 1 { "$first …" } else { first }))
+        }
+        (.Commit { message, .. }, .Committed { commit }) => {
+            // A message that was begun since is another one.
+            if (s.messages.get(thread) ?? "") == message { let _ = s.messages.remove(thread) }
+            s.toast = .Some(.Good("Committed ${commit.short()}: ${std.text.lines(message)[0]}"))
+        }
+        (.DraftMessage { .. }, .Drafted { message }) => {
+            if here && s.popup is .Some(Popup { menu: .Message { .. }, .. }) {
+                s.editor.select(ui.doc.Selection { anchor: 0, caret: s.editor.text().len() })
+                let _ = s.editor.insert(message)
+            } else {
+                s.messages.insert(thread, message.clone())
+                s.toast = .Some(.Good("The commit message is written. Press c in the Git panel to see it"))
+            }
+        }
+        (.Push { .. }, _) => s.toast = .Some(.Good("Pushed"))
+        (.Pull { .. }, _) => s.toast = .Some(.Good("Pulled"))
+        _ => {}
+    }
+    .Draw
+}

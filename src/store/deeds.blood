@@ -1,0 +1,35 @@
+/// What is being done to threads' folders, written down before it begins.
+namespace viz.store
+
+/// A deed that was begun, and the folder as whoever asked for it saw it.
+@derive(Eq, Show)
+pub struct Begun { pub thread: viz.types.ThreadId, pub cwd: str, pub seen: viz.git.Seen, pub deed: viz.git.Deed }
+
+@derive(sql.Row)
+priv struct DeedRow { thread: viz.types.ThreadId, cwd: str, seen: str, deed: str }
+
+pub fn begin_deed(thread: viz.types.ThreadId, seen: viz.git.Seen, deed: viz.git.Deed) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO deeds (thread, seen, deed) VALUES ($thread, ${std.json.encode(seen)}, ${std.json.encode(deed)})".exec()?
+}
+
+/// It is over, however it went.
+pub fn end_deed(thread: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM deeds WHERE thread = $thread".exec()? }
+
+/// Every deed that was begun and isn't over.
+pub fn deeds() -> Vec<Begun> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Begun> = []
+    for row in sql"SELECT d.thread, t.cwd, d.seen, d.deed FROM deeds d JOIN threads t ON t.id = d.thread ORDER BY d.thread".query_as<DeedRow>()? {
+        let seen = std.json.decode<viz.git.Seen>(row.seen) catch { _ => fail sql.Error.Decode }
+        let deed = std.json.decode<viz.git.Deed>(row.deed) catch { _ => fail sql.Error.Decode }
+        out.push(Begun { thread: row.thread, cwd: row.cwd.clone(), seen, deed })
+    }
+    out
+}
+
+/// Every thread of this machine, by where it works.
+pub fn places() -> Vec<(viz.types.ThreadId, str)> needs { sql.Db } fails { sql.Error } {
+    [(row.thread, row.cwd.clone()) for row in sql"SELECT t.id AS thread, t.cwd FROM threads t WHERE t.id NOT IN (SELECT a.thread FROM away a) ORDER BY t.id".query_as<PlaceRow>()?]
+}
+
+@derive(sql.Row)
+priv struct PlaceRow { thread: viz.types.ThreadId, cwd: str }

@@ -9,6 +9,10 @@ pub enum Step {
     Ask(Errand)
     /// Have a session with a harness ready, and pass it on to `opened`.
     Visit(Visit)
+    /// Do this with `viz.git.act`, and tell `acted` how it went.
+    Act(Chore)
+    /// Have Git ask the remote what is new, and begin on `request` whether it could or not.
+    Fetch { watch: viz.git.Watch, request: viz.protocol.Request }
     /// It was asked, but the answer was lost, and nobody can know whether it was done.
     Unknown
 }
@@ -26,12 +30,14 @@ enum Purpose {
     Search(Hunt)
 }
 
-/// A session that is needed at `place`, with the harness set to `picks`.
-pub struct Visit { pub place: viz.run.Place, pub picks: Vec<viz.settings.Pick>, reason: Reason }
+/// A session that is needed at `place`, with the harness set to `picks`. One with a `prompt` is only for that, and is ended after it.
+pub struct Visit { pub place: viz.run.Place, pub picks: Vec<viz.settings.Pick>, reason: Reason, pub prompt: Option<str> = .None }
 
 enum Reason {
     /// Someone wants to know what there is to choose.
     Look
+    /// Someone wants a commit message.
+    Draft
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
     /// This number is reserved for the thread.
@@ -39,7 +45,12 @@ enum Reason {
 }
 
 /// What a session that was visited says of itself.
-pub struct Opened { pub session: Option<acp.SessionId>, pub settings: Vec<viz.settings.Setting> }
+pub struct Opened {
+    pub session: Option<acp.SessionId>
+    pub settings: Vec<viz.settings.Setting>
+    /// The last thing it said to the prompt.
+    pub said: str = ""
+}
 
 /// There is no session, because of `why`.
 @derive(Eq, Show)
@@ -92,7 +103,11 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Undo { from } => w.undo_turns(thread, from)?
         .Redo => w.redo_turns(thread)?
         .Look { view } => w.look(thread, view)?
-        .Checkout => w.checkout(thread)?
+        .Checkout { fetch } => return w.stand(thread, fetch, now)?
+        .Commit { seen, paths, message } => return w.set_out(thread, seen, .Commit { paths: paths.clone(), message: message.clone() })?
+        .Push { seen } => return w.set_out(thread, seen, .Push)?
+        .Pull { seen } => return w.set_out(thread, seen, .Pull)?
+        .DraftMessage { seen, paths } => return w.draft(thread, seen, paths)?
         .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?
