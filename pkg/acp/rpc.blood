@@ -1,0 +1,145 @@
+/// The envelope around both versions: it numbers requests, remembers what waits for an answer, and answers nothing twice.
+namespace acp
+
+@derive(Copy, Eq)
+enum QuestionKind { Form, Permission }
+
+/// Something the agent asked and still waits for. `session` is where, unless it is about a request.
+struct Question { id: jsonrpc.Id, kind: QuestionKind, session: Option<SessionId> }
+
+/// `S` tells what was sent, for when the answer comes.
+struct Rpc<S> {
+    out: std.bytes.Bytes
+    next: i64 = 1
+    waiting: Map<i64, S>
+    questions: Vec<Question> = []
+}
+
+/// What a line from the agent is.
+enum Heard<S> {
+    Answer { request: jsonrpc.Id, sent: S, result: str }
+    Refusal { request: jsonrpc.Id, sent: S, error: jsonrpc.RpcError }
+    Request(jsonrpc.Request)
+    Notification { method: str, params: str }
+    /// The answer to nothing we asked.
+    Stray
+}
+
+fn Rpc.new<S>() -> Rpc<S> { Rpc { out: std.bytes.Bytes.new(), waiting: Map.new() } }
+
+fn Rpc.take_output<S>(mut r: Rpc<S>) -> std.bytes.Bytes { std.mem.replace(mut r.out, std.bytes.Bytes.new()) }
+
+fn Rpc.awaits<S>(r: Rpc<S>, wanted: S -> bool) -> bool { r.waiting.values_view().any(wanted) }
+
+/// Sends a request and returns its id.
+fn Rpc.send<S, P: std.Json>(mut r: Rpc<S>, method: str, params: P, move sent: S) -> jsonrpc.Id fails { Error } {
+    let id = jsonrpc.Id.int(r.next)
+    jsonrpc.encode_request_typed_into(id, method, params, mut r.out) catch { jsonrpc.Error { message, .. } => fail .Protocol { message } }
+    r.sent(id, sent)
+}
+
+/// Sends a request that has nothing to add.
+fn Rpc.send_bare<S>(mut r: Rpc<S>, method: str, move sent: S) -> jsonrpc.Id {
+    let id = jsonrpc.Id.int(r.next)
+    jsonrpc.encode_request_no_params_into(id, method, mut r.out)
+    r.sent(id, sent)
+}
+
+priv fn Rpc.sent<S>(mut r: Rpc<S>, id: jsonrpc.Id, move sent: S) -> jsonrpc.Id {
+    r.out.push_byte('\n')
+    r.waiting.insert(r.next, sent)
+    r.next += 1
+    id.clone()
+}
+
+fn Rpc.notify<S, P: std.Json>(mut r: Rpc<S>, method: str, params: P) fails { Error } {
+    jsonrpc.encode_notification_typed_into(method, params, mut r.out) catch { jsonrpc.Error { message, .. } => fail .Protocol { message } }
+    r.out.push_byte('\n')
+}
+
+/// Tells the agent not to bother with a request. It is still answered, if only with `REQUEST_CANCELLED`.
+fn Rpc.cancel_request<S>(mut r: Rpc<S>, id: jsonrpc.Id) fails { Error } {
+    let .Some(number) = id.as_i64() else { return }
+    if r.waiting.contains(number) { r.notify("$$/cancel_request", OfRequest { request_id: Raw { text: "$number" } })? }
+}
+
+fn Rpc.answer<S, R: std.Json>(mut r: Rpc<S>, id: jsonrpc.Id, result: R) {
+    jsonrpc.encode_result_into(id, result, mut r.out)
+    r.out.push_byte('\n')
+}
+
+fn Rpc.refuse<S>(mut r: Rpc<S>, id: jsonrpc.Id, code: i32, why: str) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(code, why.clone()), mut r.out)
+    r.out.push_byte('\n')
+}
+
+/// Reads a line, and matches an answer to its request.
+fn Rpc.hear<S>(mut r: Rpc<S>, line: [u8]) -> Heard<S> fails { Error } {
+    let message = jsonrpc.parse_message_bytes(line) catch { jsonrpc.Error { message, .. } => fail .Protocol { message } }
+    match move message {
+        .Notification(note) => .Notification { method: note.method.clone(), params: note.params ?? "{}" }
+        .Request(request) => .Request(request)
+        .Response(response) => {
+            let request = response.id.clone()
+            let number = request.as_i64() ?? return .Stray
+            let sent = r.waiting.remove(number) ?? return .Stray
+            match move response.outcome {
+                .Result(result) => .Answer { request, sent, result }
+                .Error(error) => .Refusal { request, sent, error }
+            }
+        }
+    }
+}
+
+/// Answers a permission request, unless it was answered already.
+fn Rpc.choose<S>(mut r: Rpc<S>, id: jsonrpc.Id, choice: Option<ChoiceId>) {
+    if r.take_question(id, .Permission) { r.answer(id, PermissionResult.of(choice)) }
+}
+
+/// Answers a question, unless it was answered already.
+fn Rpc.submit<S>(mut r: Rpc<S>, id: jsonrpc.Id, answer: ElicitationAnswer) {
+    if r.take_question(id, .Form) { r.answer(id, answer.result()) }
+}
+
+/// Whether `id` is a question of this kind that still waits. It no longer does.
+priv fn Rpc.take_question<S>(mut r: Rpc<S>, id: jsonrpc.Id, kind: QuestionKind) -> bool {
+    let at = r.questions.find_index({ q => q.id == id && q.kind == kind }) ?? return false
+    r.questions.try_remove(at) is .Some(_)
+}
+
+/// Gives up on the questions of a session.
+fn Rpc.drop_questions<S>(mut r: Rpc<S>, session: SessionId) {
+    for q in std.mem.take(mut r.questions) {
+        if q.session != .Some(session.clone()) { r.questions.push(q.clone()); continue }
+        r.give_up(q)
+    }
+}
+
+/// The agent no longer wants an answer. It still gets one, as every request does.
+fn Rpc.withdraw<S>(mut r: Rpc<S>, params: str) -> Option<jsonrpc.Id> fails { Error } {
+    let raw = read<OfRequest>(params)?.request_id.text
+    let id = jsonrpc.parse_id(raw) catch { jsonrpc.Error { message, .. } => fail .Protocol { message } }
+    let at = r.questions.find_index({ q => q.id == id }) ?? return .None
+    let q = r.questions.try_remove(at) ?? return .None
+    r.give_up(q)
+    .Some(id)
+}
+
+priv fn Rpc.give_up<S>(mut r: Rpc<S>, q: Question) {
+    match q.kind {
+        .Permission => r.answer(q.id, PermissionResult.of(.None))
+        .Form => r.answer(q.id, ElicitationAnswer.Cancel.result())
+    }
+}
+
+/// What a refusal means to the caller.
+fn refusal(request: jsonrpc.Id, method: str, error: jsonrpc.RpcError, methods: Vec<AuthMethod>) -> Error {
+    if error.code == AUTH_REQUIRED { return .AuthRequired { request: request.clone(), methods: methods.clone() } }
+    .Refused { request: request.clone(), method: method.clone(), code: error.code, message: error.message.clone() }
+}
+
+/// Whether a line is several messages at once, which only JSON-RPC itself allows.
+fn is_batch(line: [u8]) -> bool {
+    let at = std.json.skip_ws(line, 0)
+    at < line.len() && line[at] == '['
+}

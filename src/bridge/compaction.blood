@@ -11,12 +11,12 @@ struct Room {
 }
 
 /// The harness says how a compaction is going.
-fn Room.compacting(mut r: Room, c: acp.Compaction) -> News {
+fn Room.compacting(mut r: Room, id: acp.CompactionId, status: acp.CompactionStatus, error: Option<str>) -> News {
     r.tells = true
-    .Compaction { id: c.id.clone(), state: match c.status {
+    .Compaction { id: id.clone(), state: match status {
         .Completed => .Done
         .Cancelled => .Cancelled
-        .Failed => .Failed { error: c.error.clone() }
+        .Failed => .Failed { error: error.clone() }
         .InProgress | .Other(_) => .Running
     } }
 }

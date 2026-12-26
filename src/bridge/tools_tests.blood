@@ -5,11 +5,10 @@ namespace viz.bridge
 priv struct Sent { name: str = "", title: str, kind: acp.ToolKind, input: str = "", at: str = "" }
 
 priv fn Sent.title(s: Sent) -> str {
-    act_of(acp.ToolCall {
-        id: acp.ToolCallId.new("1"), title: s.title.clone(), name: if s.name.is_empty() { .None } else { .Some(s.name.clone()) },
-        kind: s.kind.clone(), status: .Completed, content: [],
-        locations: if s.at.is_empty() { [] } else { [acp.ToolLocation { path: s.at.clone(), line: .None }] },
-        raw_input: if s.input.is_empty() { .None } else { .Some(s.input.clone()) }, raw_output: .None,
+    act_of(Call {
+        id: acp.ToolCallId.new("1"), title: s.title.clone(), name: if s.name.is_empty() { .None } else { .Some(s.name.clone()) }
+        kind: s.kind.clone(), status: .Completed, paths: if s.at.is_empty() { [] } else { [s.at.clone()] }
+        raw_input: if s.input.is_empty() { .None } else { .Some(s.input.clone()) }
     }, "/work").title()
 }
 
@@ -31,10 +30,9 @@ test "a command looks the same from every harness" {
 }
 
 priv fn returned_as(text: str, raw: str) -> acp.ToolStatus {
-    let call = acp.ToolCall {
-        id: acp.ToolCallId.new("1"), title: "bash", name: .None, kind: .Other("other"), status: .Completed,
-        content: [.Text(text.clone())], locations: [], raw_input: .Some(r#"{"command":"ls missing"}"#),
-        raw_output: if raw.is_empty() { .None } else { .Some(raw.clone()) },
+    let call = Call {
+        id: acp.ToolCallId.new("1"), title: "bash", status: .Completed, words: .Some(text.clone())
+        raw_input: .Some(r#"{"command":"ls missing"}"#), raw_output: if raw.is_empty() { .None } else { .Some(raw.clone()) }
     }
     status_of(call, act_of(call, "/work"))
 }

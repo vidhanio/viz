@@ -11,7 +11,7 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - A direct dependency's capabilities go on its `Dep`; only indirect ones take a `Grant`.
 
 **Language**
-- `"$name"` interpolates in every ordinary string. Use `r#"..."#` for JSON and shell. There is no `+` on strings.
+- `"$name"` interpolates in every ordinary string, and `$$` is one `$`. Use `r#"..."#` for JSON and shell. There is no `+` on strings.
 - `BorrowedWrite` from `blood test`, not from `check`: a payload bound in the same condition as a later `is .Some(x)` was used.
   Move the second half into a function.
 - `totality_violation` at an `ensures`: what it calls builds a string, and `"$x"` may not run there. Compare slices instead.
@@ -19,6 +19,12 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - `LenderKilled` from `blood test`, not from `check`: a list comprehension made values that borrow from what it walks. Fill a `Vec` in an
   indexed loop, as `viz.journal.write` does.
 - Match arms on one line are separated by commas.
+- What `match` binds is a copy, so a value in an enum can't be changed in its place. Take the enum apart with `match move`, change the
+  value and put it back, as `Harness.on` does.
+- A derived `std.Json` needs a written default on a field whose own type may be absent (`= .Keep`), and `omit_empty` only knows
+  `Option`, `str`, `Vec` and `Map`.
+- `try f()` is a `Result`, and `??` doesn't take one. Write `f() ?? other`.
+- `Vec.append` is called `append_move`, `append_cloned` or `append_copy`.
 - A `priv` method stays in its file, and a `priv` type's methods can't be called from sibling files. Leave both bare to share
   them within the namespace.
 - `Vec.pop`, `remove` and `swap_remove` can fail: they need `?` or `??`.

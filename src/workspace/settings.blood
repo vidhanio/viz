@@ -15,7 +15,7 @@ fn seat_in(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> viz.st
 
 /// Where `thread` talks to `harness`, which has `seat` in it. Bots read about viz in their own directory.
 fn Workspace.place_in(w: Workspace, thread: viz.store.Thread, harness: viz.types.HarnessName, config: viz.config.Harness, seat: viz.store.Seat) -> viz.run.Place {
-    let origin: acp.Origin = if seat.session is .Some(session) { .Resume(session.clone()) } else { .New }
+    let origin: viz.bridge.Origin = if seat.session is .Some(session) { .Resume(session.clone()) } else { .New }
     viz.run.Place { thread: .Some(thread.id), harness: harness.clone(), config: config.clone(), cwd: thread.cwd.clone(), origin, brief: if thread.bot is .None { .Some(about_viz(thread.id, w.machines)) } else { .None } }
 }
 

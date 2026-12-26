@@ -1,0 +1,160 @@
+/// Where ACP v1's JSON has another shape than the values in `schema.blood`.
+namespace acp.v1
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitializedWire {
+    protocol_version: i64
+    agent_capabilities: AgentCapabilities = AgentCapabilities {}
+    auth_methods: Option<Vec<acp.Open<AuthMethodWire>>>
+    agent_info: Option<acp.Implementation>
+}
+
+@derive(std.Json)
+priv struct AuthMethodWire {
+    id: acp.AuthMethodId
+    name: str
+    description: Option<str>
+    @std.Json(rename: "type") kind: str = "agent"
+    args: Vec<str> = []
+    env: Map<str, str> = Map.new()
+}
+
+priv fn AuthMethodWire.value(w: AuthMethodWire) -> acp.AuthMethod {
+    let kind: acp.AuthKind = match w.kind {
+        "agent" => .Agent
+        "terminal" => .Terminal { args: w.args.clone(), env: [acp.EnvVariable { name: name.clone(), value: value.clone() } for (name, value) in w.env.entries()] }
+        other => .Other(other.clone())
+    }
+    acp.AuthMethod { id: w.id.clone(), name: w.name.clone(), description: w.description.clone(), kind }
+}
+
+fn Initialized.read(json: str) -> Initialized fails { acp.Error } {
+    let InitializedWire { protocol_version, agent_capabilities, auth_methods, agent_info } = acp.read<InitializedWire>(json)?
+    if protocol_version != 1 { fail .UnsupportedVersion { offered: [protocol_version] } }
+    Initialized { capabilities: agent_capabilities, auth_methods: [m.value() for m in acp.Open.known(auth_methods ?? [])], info: agent_info }
+}
+
+@derive(std.Json)
+priv struct McpServerWire {
+    @std.Json(rename: "type", omit_empty) kind: str = ""
+    name: str
+    @std.Json(omit_empty) url: Option<str> = .None
+    @std.Json(omit_empty) headers: Option<Vec<acp.HttpHeader>> = .None
+    @std.Json(omit_empty) command: Option<str> = .None
+    @std.Json(omit_empty) args: Option<Vec<str>> = .None
+    @std.Json(omit_empty) env: Option<Vec<acp.EnvVariable>> = .None
+}
+
+/// Only a server that is a process has no type.
+impl std.Json for McpServer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(match x {
+            .Http { name, url, headers } => McpServerWire { kind: "http", name: name.clone(), url: .Some(url.clone()), headers: .Some(headers.clone()) }
+            .Sse { name, url, headers } => McpServerWire { kind: "sse", name: name.clone(), url: .Some(url.clone()), headers: .Some(headers.clone()) }
+            .Stdio { name, command, args, env } => McpServerWire { name: name.clone(), command: .Some(command.clone()), args: .Some(args.clone()), env: .Some(env.clone()) }
+        }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> McpServer fails { std.json.Bad } { std.Json.from_json_at<McpServer>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> McpServer fails { std.json.Bad } {
+        let McpServerWire { kind, name, url, headers, command, args, env } = std.Json.from_json_at<McpServerWire>(bytes, mut at, depth)?
+        match kind {
+            "http" => .Http { name, url: url ?? fail acp.missing("a url"), headers: headers ?? [] }
+            "sse" => .Sse { name, url: url ?? fail acp.missing("a url"), headers: headers ?? [] }
+            _ => .Stdio { name, command: command ?? fail acp.missing("a command"), args: args ?? [], env: env ?? [] }
+        }
+    }
+    fn absent() -> McpServer fails { std.json.Bad } { fail acp.missing("a server") }
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+priv enum ConfigOptionWire {
+    Select { id: acp.ConfigId, name: str, description: Option<str>, category: Option<acp.ConfigCategory>, current_value: str, options: ConfigChoicesWire }
+    Boolean { id: acp.ConfigId, name: str, description: Option<str>, category: Option<acp.ConfigCategory>, current_value: bool }
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct ConfigChoicesWire { all: acp.Open<Vec<ConfigChoice>> }
+
+priv fn ConfigChoicesWire.value(w: ConfigChoicesWire) -> ConfigChoices fails { std.json.Bad } {
+    match w.all {
+        .Known(flat) => .Ungrouped(flat.clone())
+        .Other(raw) => .Grouped(std.json.decode<Vec<ConfigGroup>>(raw)?)
+    }
+}
+
+impl std.Json for ConfigOption {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let (id, name, description, category) = (x.id.clone(), x.name.clone(), x.description.clone(), x.category.clone())
+        let wire: ConfigOptionWire = match x.kind {
+            .Boolean { current } => .Boolean { id, name, description, category, current_value: current }
+            .Select { current, options } => .Select { id, name, description, category, current_value: current.clone(), options: ConfigChoicesWire { all: match options {
+                .Ungrouped(flat) => .Known(flat.clone())
+                .Grouped(groups) => .Other(std.json.encode(groups))
+            } } }
+        }
+        std.Json.to_json(wire, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ConfigOption fails { std.json.Bad } { std.Json.from_json_at<ConfigOption>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ConfigOption fails { std.json.Bad } {
+        match std.Json.from_json_at<ConfigOptionWire>(bytes, mut at, depth)? {
+            .Select { id, name, description, category, current_value, options } =>
+                ConfigOption { id: id.clone(), name: name.clone(), description: description.clone(), category: category.clone(), kind: .Select { current: current_value.clone(), options: options.value()? } }
+            .Boolean { id, name, description, category, current_value } =>
+                ConfigOption { id: id.clone(), name: name.clone(), description: description.clone(), category: category.clone(), kind: .Boolean { current: current_value } }
+        }
+    }
+    fn absent() -> ConfigOption fails { std.json.Bad } { fail acp.missing("an option") }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SetConfigOption { session_id: acp.SessionId, @std.Json(flatten) option: InitialOption }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SetMode { session_id: acp.SessionId, mode_id: acp.ModeId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ConfigOptions { config_options: Vec<acp.Open<ConfigOption>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Commands { available_commands: Vec<acp.Open<AvailableCommand>> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CurrentMode { current_mode_id: acp.ModeId }
+
+@derive(std.Json)
+priv struct Checklist { entries: Vec<acp.PlanStep> }
+
+/// Reads an update. One of an unknown kind is kept, but a broken one of a known kind breaks the protocol.
+fn SessionUpdate.read(json: str) -> SessionUpdate fails { acp.Error } {
+    match acp.read<acp.UpdateKind>(json)?.session_update {
+        "user_message_chunk" => .UserMessageChunk(acp.read<ContentChunk>(json)?)
+        "agent_message_chunk" => .AgentMessageChunk(acp.read<ContentChunk>(json)?)
+        "agent_thought_chunk" => .AgentThoughtChunk(acp.read<ContentChunk>(json)?)
+        "tool_call" => .ToolCall(acp.read<ToolCall>(json)?)
+        "tool_call_update" => .ToolCallUpdate(acp.read<ToolCallUpdate>(json)?)
+        "plan" => .Plan(acp.read<Checklist>(json)?.entries)
+        "plan_update" => .PlanUpdate(acp.read<acp.PlanUpdateWire>(json)?.plan)
+        "plan_removed" => .PlanRemoved(acp.read<acp.PlanRemovedWire>(json)?.plan_id)
+        "available_commands_update" => .AvailableCommandsUpdate(acp.read<Commands>(json)?.available_commands)
+        "current_mode_update" => .CurrentModeUpdate(acp.read<CurrentMode>(json)?.current_mode_id)
+        "config_option_update" => .ConfigOptionUpdate(acp.read<ConfigOptions>(json)?.config_options)
+        "session_info_update" => .SessionInfoUpdate(acp.read<acp.SessionInfoUpdate>(json)?)
+        "usage_update" => .UsageUpdate(acp.read<acp.Usage>(json)?)
+        "notice" => .Notice(acp.read<acp.Notice>(json)?)
+        "compaction_update" => .CompactionUpdate(acp.read<CompactionUpdate>(json)?)
+        "compaction_summary_chunk" => .CompactionSummaryChunk(acp.read<acp.CompactionSummaryChunk>(json)?)
+        "subagent_update" => .SubagentUpdate(acp.read<acp.SubagentUpdate>(json)?)
+        "session_message" => .SessionMessage(acp.read<acp.SessionMessage>(json)?)
+        "session_message_chunk" => .SessionMessageChunk(acp.read<acp.SessionMessageChunk>(json)?)
+        "token_usage" => .TokenUsage(acp.read<acp.TokenUsage>(json)?)
+        kind => .Other { kind: kind.clone(), json: json.clone() }
+    }
+}

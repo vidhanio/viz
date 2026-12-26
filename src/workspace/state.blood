@@ -127,9 +127,9 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
     let .Some(i) = w.find_turn(turn) else { return }
     match news {
         // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
-        .Permission { id, title, choices } => match acp.grant(choices) {
+        .Permission { id, title, description, choices } => match acp.grant(choices) {
             .Some(choice) => w.live[i].commands.push(.Choose { id: id.clone(), choice: .Some(choice) })
-            .None => w.ask(i, id, title, .Choice { choices: choices.clone() })
+            .None => w.ask(i, id, if description is .Some(more) { "$title\n\n$more" } else { title.clone() }, .Choice { choices: choices.clone() })
         }
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
         _ => {}

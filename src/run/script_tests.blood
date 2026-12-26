@@ -6,9 +6,12 @@ priv const TICK_NS: u64 = 20_000_000
 @derive(Eq, Show)
 priv struct Went { end: viz.store.End, said: str, took_ns: u64 }
 
+/// An agent that speaks ACP v2, or for an odd `seed` v1, so whoever tries many tries both.
+fn either(seed: u64, takes_instructions: bool = true) -> Scripted { Scripted.new(seed, takes_instructions, if seed % 2 == 0 { .V2 } else { .V1 }) }
+
 /// Plays a turn against the script, a tick at a time, cancelling it `cancel_after` it began.
 priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: Vec<viz.settings.Pick> = []) -> Went fails { acp.Error } {
-    let agent = Scripted.new(seed)
+    let agent = either(seed)
     let spec = harness("")
     spec.prompt = prompt.clone()
     spec.picks = picks.clone()
@@ -73,4 +76,39 @@ test "an agent without the model asked for is never prompted" (seed: u64) {
 test "a tool that may have written files says so once it is done, and one that read them doesn't" (seed: u64) {
     assert converse_with("run jq", seed, .None)?.said == "small,low,build|wrote run|ran jq"
     assert !converse_with("preview", seed, .None)?.said.contains("wrote")
+}
+
+priv fn all_of(bytes: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(bytes.view_of()) }
+
+test "an agent that only speaks v1 is started again and asked in v1, with everything a v1 client can do" {
+    let spec = harness("")
+    spec.prompt = "hello"
+    let session = Session.open(spec.place)?
+    session.run(spec)
+    assert session.version() == .V2 && all_of(session.take_output()).contains(r#""protocolVersion":2"#)
+    // What follows the answer comes from an agent that is as good as gone.
+    session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\nnonsense\nnon")
+    assert session.version() == .V1 && session.take_redial() && !session.take_redial()
+    let asked = all_of(session.take_output())
+    assert asked.contains(r#""method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"viz","#)
+    assert std.text.lines(asked).len() == 1 && session.take_end(0) is .None
+
+    // The new one takes it from there.
+    let script = acp.Script.new(.V1)
+    let _ = script.receive(asked)
+    let said: Vec<str> = []
+    for _ in 0..10 {
+        session.receive(script.take_output().view_of())
+        for line in std.text.lines(all_of(session.take_output())) { let _ = script.receive(line) }
+        for step in session.take_steps() { if step is .Heard(.Text(text)) { said.push(text.clone()) } }
+    }
+    assert said == ["echo: hello"] && session.take_end(0) == .Some(.Completed) && !session.take_redial()
+}
+
+test "an agent known to speak v1 is asked in v1 at once" (seed: u64) {
+    let session = Session.open(harness("").place, .V1)?
+    let agent = Scripted.new(seed, true, .V1)
+    session.tune([])
+    for _ in 0..1000 { assert !session.redial; agent.exchange(mut session) }
+    assert session.is_idle() && session.version() == .V1
 }

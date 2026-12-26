@@ -8,7 +8,21 @@ priv const MOST_IDLE: u64 = 8
 /// A session, and the `link` that reaches its harness.
 struct Kept<L> { place: viz.run.Place, session: viz.run.Session, link: L, since: u64 }
 
-struct Shelf<L> { kept: Vec<Kept<L>> }
+struct Shelf<L> {
+    kept: Vec<Kept<L>>
+    /// Those that only speak ACP v1, as far as this daemon has seen. Each knows only by being started for v2 first.
+    old: Set<viz.types.HarnessName> = Set.new()
+}
+
+/// What to speak to `harness`.
+fn Shelf.version<L: ?Discard>(s: Shelf<L>, harness: viz.types.HarnessName) -> acp.ProtocolVersion { if s.old.contains(harness) { .V1 } else { .V2 } }
+
+/// Remembers what `one` turned out to speak. A harness that no longer opens in v1 may have been replaced by a newer one.
+fn Shelf.learn<L: ?Discard>(mut s: Shelf<L>, one: Kept<L>) {
+    let harness = one.place.harness
+    if one.session.version() is .V2 { return }
+    if one.session.id() is .Some(_) { let _ = s.old.insert(harness.clone()) } else { let _ = s.old.remove(harness) }
+}
 
 /// The session wanted for `place`: the very one it names, or for no thread, one that was opened just to look.
 fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept<L>> {

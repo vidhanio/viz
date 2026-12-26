@@ -1,7 +1,7 @@
 /// The `viz` program.
 namespace viz
 
-priv const VERSION: str = "0.2.0"
+const VERSION: str = "0.2.0"
 
 /// What the screen needs of a real terminal.
 priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }

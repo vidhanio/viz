@@ -5,20 +5,29 @@ namespace viz.run
 priv const READ_SLICE_NS: u64 = 20_000_000
 
 /// A harness process of its own. Nothing it started outlives `stop`.
-pub linear struct Process { priv child: std.sys.IoChild }
+pub linear struct Process {
+    priv child: std.sys.IoChild
+    /// What it was started with.
+    priv command: std.sys.Command
+}
 
 pub fn Process.start(place: Place) -> Process needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.argv_command(place.config.command)
     std.sys.in_dir(mut command, place.cwd)
     command.env = .Some(environment(place))
-    let options = std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
-    Process { child: std.sys.spawn_io(command, options)? }
+    Process { child: spawn(command)?, command }
 }
 
-/// Sends what the session has to say, then waits a moment for an answer and hands it over.
-pub fn Process.exchange(mut p: Process, mut session: Session) {
+priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// Sends what the session has to say, then waits a moment for an answer and hands it over. Starts the harness again if that is
+/// what the session needs.
+pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Process } {
     let more = std.bytes.Bytes.new()
     let got = try {
+        if session.take_redial() { std.sys.IoChild.abort(std.mem.replace(mut p.child, spawn(p.command)?)) }
         p.child.write_all(session.take_output().view_of())?
         p.child.read_stdout_within(mut more, READ_SLICE_NS)?
     } catch {
@@ -28,7 +37,7 @@ pub fn Process.exchange(mut p: Process, mut session: Session) {
 }
 
 pub fn Process.stop(move p: Process) needs { std.sys.Process } {
-    let Process { child } = move p
+    let Process { child, .. } = move p
     std.sys.IoChild.abort(move child)
 }
 

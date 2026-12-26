@@ -24,8 +24,9 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
 - When a second thing looks almost like the first, change the first; don't add a twin. A field that every arm of an enum repeats
   belongs around the enum (`Request.To { thread, ask }`), `XOn { machine }` beside `X` is one `X` with an optional machine, an enum
   with one arm is that arm, and a flag that other fields already tell is a function of them. Fix it when you see it.
-- Harnesses differ, and only `src/bridge` may know how. `viz.bridge.Harness` is the one wrapper around `acp.Client`; what comes out of
-  it is `viz.bridge.News`, the same for every harness. When some harnesses say a thing as ACP has it and others don't, the
+- Harnesses differ, and only `src/bridge` may know how. viz speaks ACP v2, and `viz.bridge.Harness` is the one wrapper around
+  `acp.v2.Client` and, for harnesses that only have v1, `acp.v1.Client`; what comes out of it is `viz.bridge.Said`, the same for every
+  harness. Nothing else in `src/` names `acp.v1` or `acp.v2`. When some harnesses say a thing as ACP has it and others don't, the
   gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and a
   test that both ways read the same. A name of a harness anywhere else is a mistake.
 - Log with `viz.journal.write(.Info, .Turn, "what happened", [fields])`: a fixed sentence, and what varies in fields. Lines written
@@ -33,6 +34,20 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
   `viz.journal.THREAD`, or `viz logs ID` can't find them. Never log what people or agents wrote.
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Never touch `~/.local/state/viz` or a running viz.
+
+## ACP
+
+`pkg/acp` is ACP as its schemas have it, and decides nothing. `acp` holds what v1 and v2 share, `acp.v1` and `acp.v2` each their own
+messages (`schema`), where the JSON looks different (`wire`), a `Client` with one method for each request, and a `Script` that plays an
+agent. It never turns one version into the other, and what to do after a refusal is up to the caller: both are for `src/bridge/v1.blood`.
+
+- A newer agent may say more. A word becomes `Other`, an item of a list `Open.Other`, an update `SessionUpdate.Other`. Only what is
+  broken in a known update is an error.
+- v2 updates patch: `Patch.Keep` was left out, `Clear` was `null`, `Set` has a value. v1 mostly can't clear.
+- A v2 prompt is answered once it is part of the conversation. The turn ends with an idle state after that, and only if the session
+  was working: agents repeat states, stop reasons and all.
+- A connection can't change its version. Asked for v2, a harness of v1 answers with 1, and the client fails with `DowngradeToV1`. The
+  `Session` then starts over in v1 and has its link start the harness again. `Shelf` remembers that, until the daemon ends.
 
 ## Derives, requests and machines
 

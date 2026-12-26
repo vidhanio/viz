@@ -29,11 +29,12 @@ test "a tool event replaces the entry it started" {
     assert entries[0] == .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "Read a file" }, status: .Completed }
 }
 
-test "a turn keeps only the latest plan" {
+test "a turn keeps only the latest of each plan" {
+    let (id, other) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
     let step = acp.PlanStep { content: "x", status: .Pending }
-    let (touched, entries) = fold([.Plan([step]), .Text("t"), .Plan([])])
-    assert touched == [0, 1, 0]
-    assert entries[0] == .Plan { steps: [] }
+    let (touched, entries) = fold([.Plan { id: id.clone(), steps: [step.clone()] }, .Text("t"), .Plan { id: id.clone(), steps: [] }, .Plan { id: other.clone(), steps: [step.clone()] }])
+    assert touched == [0, 1, 0, 2]
+    assert entries[0] == .Plan { id: .Some(id), steps: [] } && entries[2] == .Plan { id: .Some(other), steps: [step] }
 }
 
 priv fn used(n: u64) -> viz.bridge.News { .Context(acp.Usage { used: n, size: 100, cost: .None }) }
@@ -46,7 +47,7 @@ test "a turn keeps its latest usage, and the first one after every compaction" {
 }
 
 test "questions leave no entry" {
-    let (touched, _) = fold([.Form { id: .Int(1), message: "Which?", schema: "{}" }, .Permission { id: .Int(2), title: "May I?", choices: [] }])
+    let (touched, _) = fold([.Form { id: .Int(1), message: "Which?", schema: "{}" }, .Permission { id: .Int(2), title: "May I?", description: .None, choices: [] }])
     assert touched.is_empty()
 }
 
@@ -60,6 +61,7 @@ priv const STORED: str = r#"{"kind":"usage","context":{"used":5,"size":10,"cost"
 {"kind":"tool","id":"2","act":{"kind":"edit","paths":["a"]},"status":"in_progress"}
 {"kind":"changed","change":{"files":[],"patch":""}}
 {"kind":"plan","steps":[{"content":"x","status":"in_progress"}]}
+{"kind":"plan","id":"p","steps":[{"content":"x","priority":"high","status":"completed"}]}
 {"kind":"discord","call":5,"action":{"act":"send","channel":"7","text":"hi"},"outcome":{"ok":true,"text":"sent","link":null}}
 {"kind":"said","text":"s"}
 {"kind":"told","bot":"ben","text":"t"}"#

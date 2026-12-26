@@ -1,0 +1,72 @@
+/// How ACP's JSON is read: what may be left out, what a newer agent may add, and what is passed on as it was written.
+namespace acp
+
+/// Any JSON, kept as it was written.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Raw { @std.Json(raw) pub text: str }
+
+/// `{}`: something is supported. Nothing or `null` means it isn't.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Marker {}
+
+/// A field of an update. Left out it changes nothing, `null` clears it, and a value takes the place of the old one.
+/// One that can't be read changes nothing either. Such fields only ever come from agents: a derived writer can't leave
+/// one out, so `Keep` would be written as `null`.
+@derive(Copy, Eq, Show)
+pub enum Patch<T> { Keep, Clear, Set(T) }
+
+/// Applies the patch to a value that may be missing.
+pub fn Patch.onto<T>(move p: Patch<T>, mut place: Option<T>) {
+    match move p { .Keep => {}, .Clear => place = .None, .Set(value) => place = .Some(value) }
+}
+
+/// Applies the patch to a value that is `reset` when cleared.
+pub fn Patch.over<T>(move p: Patch<T>, mut place: T, move reset: T) {
+    match move p { .Keep => {}, .Clear => place = reset, .Set(value) => place = value }
+}
+
+impl<T: std.Json> std.Json for Patch<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x { .Set(value) => T.to_json(value, mut out, mut at), .Keep | .Clear => std.json.put(mut out, mut at, "null") }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Patch<T> fails { std.json.Bad } { std.Json.from_json_at<Patch<T>>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Patch<T> fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        if raw == "null" { return .Clear }
+        try { .Set(std.json.decode<T>(raw)?) } catch { std.json.Bad { .. } => .Keep }
+    }
+    fn absent() -> Patch<T> fails { std.json.Bad } { .Keep }
+}
+
+/// Something newer agents may send in a shape this client doesn't know. That is kept as it was written, and never refused.
+@derive(Eq, Show)
+pub enum Open<T> { Known(T), Other(str) }
+
+impl<T: std.Json> std.Json for Open<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x { .Known(value) => T.to_json(value, mut out, mut at), .Other(raw) => std.json.put_raw_or_null(mut out, mut at, raw) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Open<T> fails { std.json.Bad } { std.Json.from_json_at<Open<T>>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Open<T> fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        try { .Known(std.json.decode<T>(raw)?) } catch { std.json.Bad { .. } => .Other(raw) }
+    }
+    fn absent() -> Open<T> fails { std.json.Bad } { fail missing("a value") }
+}
+
+/// The items this client knows. The others are left out.
+pub fn Open.known<T>(move items: Vec<Open<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for item in move items { if move item is .Known(one) { out.push(one) } }
+    out
+}
+
+fn missing(what: str) -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: what.clone(), found: .Missing } }
+
+/// Reads what an agent sent.
+fn read<T: std.Json>(json: str) -> T fails { Error } {
+    std.json.decode<T>(json) catch {
+        std.json.Bad { field, expected, .. } => fail .Protocol { message: "expected $expected in ${field ?? "message"}" }
+    }
+}

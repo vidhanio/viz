@@ -1,0 +1,175 @@
+/// The agent's side of ACP v2, for tests. `pkg/acp/script.blood` lists what a prompt can ask for.
+///
+/// Asked for a version before 2 it refuses, as an agent has to that has nothing older.
+namespace acp.v2
+
+pub struct Script {
+    priv actor: acp.Actor
+    /// It works on a prompt.
+    priv busy: bool = false
+    /// Waits for an answer to `q`.
+    priv asking: bool = false
+    /// How many messages there were.
+    priv messages: u64 = 0
+    /// The keys of prompts it took, and the messages they became.
+    priv taken: Map<str, str>
+}
+
+pub fn Script.new(takes_instructions: bool = true) -> Script { Script { actor: acp.Actor.new(takes_instructions), taken: Map.new() } }
+
+/// Everything to send, one message to a line.
+pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { s.actor.take_output() }
+
+/// Takes one line from the client.
+pub fn Script.receive(mut s: Script, line: [u8]) -> acp.Effect {
+    if acp.is_batch(line) { s.actor.refuse(jsonrpc.Id.null(), jsonrpc.ERR_INVALID_REQUEST, "ACP v2 has no batches"); return .Nothing }
+    let message = jsonrpc.parse_message_bytes(line) catch { jsonrpc.Error { .. } => return .Nothing }
+    match message {
+        .Request(request) => return s.asked(request)
+        .Notification(note) => if note.method == "session/cancel" && !s.actor.deaf {
+            if s.asking { s.actor.line(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#); s.asking = false }
+            s.end(.Cancelled)
+        }
+        .Response(response) => if s.asking {
+            s.asking = false
+            s.state("running")
+            s.say(acp.answered(response))
+            s.end(.EndTurn)
+        }
+    }
+    .Nothing
+}
+
+/// Finishes the tool that ran a command, says what it printed, and ends the turn unless it was told to go on.
+pub fn Script.ran(mut s: Script, printed: str) {
+    s.play(.ToolDone { id: "run" })
+    s.say(printed)
+    if !s.actor.tireless { s.end(.EndTurn) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Wanted { protocol_version: i64 = 0, replay_from: Option<ReplayFrom> = .None, idempotency_key: str = "" }
+
+priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
+    let told = acp.Told.of(request)
+    let wanted = std.json.decode<Wanted>(request.params ?? "{}") ?? Wanted {}
+    let here = told.session_id == s.actor.session
+    match request.method {
+        "initialize" => {
+            if wanted.protocol_version < 2 {
+                let data = "{\"requested\":${wanted.protocol_version},\"supported\":[2]}"
+                jsonrpc.encode_error_into(request.id, jsonrpc.RpcError { code: acp.VERSION_UNSUPPORTED, message: "Unsupported protocol version", data: .Some(data) }, mut s.actor.out)
+                s.actor.out.push_byte('\n')
+                return .Nothing
+            }
+            let instructed = if s.actor.takes_instructions { r#","systemPrompt":{}"# } else { "" }
+            s.actor.reply(request.id, "{\"protocolVersion\":2,\"info\":{\"name\":\"scripted\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{},\"delete\":{},\"options\":{},\"title\":{}$instructed},\"auth\":{\"status\":{}}}}")
+        }
+        "session/new" => {
+            if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            s.actor.reset()
+            s.actor.reply(request.id, "{\"sessionId\":${std.json.encode(s.actor.session)},${s.offers()}}")
+        }
+        "session/resume" => {
+            if !here { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session"); return .Nothing }
+            if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
+            if wanted.replay_from is .Some(_) {
+                s.say("replayed history")
+                s.actor.update(r#"{"sessionUpdate":"replay_complete"}"#)
+            }
+            s.state(if s.busy { "running" } else { "idle" })
+            s.actor.reply(request.id, "{${s.offers()}}")
+        }
+        "session/options" => s.actor.reply(request.id, "{${s.offers()}}")
+        "session/set_config_option" => match s.actor.set(told.config_id, told.value) {
+            .Some(why) => s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why)
+            .None => s.actor.reply(request.id, "{\"configOptions\":${s.actor.options("configId")}}")
+        }
+        "session/set_title" => s.actor.reply(request.id, "{\"title\":${std.json.encode(std.text.trim(told.title))}}")
+        "session/close" | "session/delete" | "tool_call/cancel" | "terminal/cancel" | "auth/logout" => s.actor.reply(request.id, "{}")
+        "auth/status" => s.actor.reply(request.id, r#"{"state":"not_required"}"#)
+        "session/prompt" => {
+            if !wanted.idempotency_key.is_empty() && s.taken.get_view(wanted.idempotency_key) is .Some(message) {
+                s.actor.reply(request.id, "{\"messageId\":\"$message\"}")
+                return .Nothing
+            }
+            let words = told.words()
+            let message = s.next_message()
+            if !wanted.idempotency_key.is_empty() { s.taken.insert(wanted.idempotency_key.clone(), message.clone()) }
+            s.actor.reply(request.id, "{\"messageId\":\"$message\"}")
+            s.actor.update("{\"sessionUpdate\":\"user_message\",\"messageId\":\"$message\",\"content\":[${acp.text_block(words)}]}")
+            s.busy = true
+            s.state("running")
+            let (beats, effect) = s.actor.act(words)
+            for beat in beats { s.play(beat) }
+            return effect
+        }
+        _ => s.actor.refuse(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "not in the script")
+    }
+    .Nothing
+}
+
+priv fn Script.offers(s: Script) -> str { "\"configOptions\":${s.actor.options("configId")},\"availableCommands\":[{\"type\":\"command\",\"name\":\"compact\",\"description\":\"Sums up the conversation\"}]" }
+
+priv fn Script.next_message(mut s: Script) -> str {
+    s.messages += 1
+    "m${s.messages}"
+}
+
+priv fn Script.state(mut s: Script, name: str) { s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"$name\"}") }
+
+priv fn Script.say(mut s: Script, text: str) {
+    let message = s.next_message()
+    s.actor.update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$message\",\"content\":${acp.text_block(text)}}")
+}
+
+priv fn Script.play(mut s: Script, beat: acp.Beat) {
+    match beat {
+        .Say(text) => s.say(text)
+        .Plan(steps) => s.actor.update("{\"sessionUpdate\":\"plan_update\",\"plan\":{\"type\":\"items\",\"planId\":\"default\",\"entries\":${std.json.encode(steps)}}}")
+        .Tool { id, title, kind, status } =>
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\"}")
+        .Terminal { id, title, returned } => {
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"command\":\"$title\",\"capabilities\":{\"cancel\":{}}}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"$title\"},\"content\":[{\"type\":\"terminal\",\"terminalId\":\"$id\"}]}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_output_chunk\",\"terminalId\":\"$id\",\"data\":\"bm8K\"}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"exitStatus\":{\"exitCode\":$returned},\"capabilities\":null}")
+            s.play(.ToolDone { id: id.clone() })
+        }
+        .ToolDone { id } => s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\"}")
+        .Usage(usage) => s.actor.update("{\"sessionUpdate\":\"usage_update\",${acp.members(usage)}}")
+        .Compaction(status) => s.actor.update("{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c1\",\"status\":\"${status.as_str()}\"}")
+        .Options => s.actor.update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${s.actor.options("configId")}}")
+        .Notice { severity, title } => s.actor.update("{\"sessionUpdate\":\"notice\",\"severity\":\"${severity.as_str()}\",\"title\":\"$title\"}")
+        .Title(title) => s.actor.update("{\"sessionUpdate\":\"session_info_update\",\"title\":\"$title\"}")
+        .Form { message, schema } => {
+            s.ask()
+            s.actor.request("elicitation/create", "\"mode\":\"form\",\"message\":\"$message\",\"requestedSchema\":$schema")
+        }
+        .Permission { title } => {
+            s.ask()
+            s.actor.request("session/request_permission", "\"title\":\"$title\",\"subject\":{\"type\":\"tool_call\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"$title\"}},\"options\":${acp.YES_OR_NO}")
+        }
+        .Fail { why } => {
+            s.busy = false
+            s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"error\",\"error\":{\"code\":-32603,\"message\":\"$why\"}}")
+        }
+        .End { took } => {
+            if took is .Some(tokens) { s.actor.update("{\"sessionUpdate\":\"token_usage\",\"usage\":${std.json.encode(tokens)}}") }
+            s.end(.EndTurn)
+        }
+    }
+}
+
+/// The work waits for the owner.
+priv fn Script.ask(mut s: Script) {
+    s.asking = true
+    s.state("requires_action")
+}
+
+priv fn Script.end(mut s: Script, reason: acp.StopReason) {
+    if !s.busy { return }
+    s.busy = false
+    s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"${reason.as_str()}\"}")
+}

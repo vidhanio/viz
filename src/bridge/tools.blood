@@ -2,25 +2,51 @@
 /// gives it. Add names and input keys to the tables here, and what the harness really sent to `tools_tests.blood`.
 namespace viz.bridge
 
+/// All that is known of a tool call, whichever version of ACP told it.
+struct Call {
+    id: acp.ToolCallId
+    title: str = ""
+    name: Option<str> = .None
+    kind: acp.ToolKind = .Other("other")
+    status: acp.ToolStatus = .Pending
+    /// The last thing it made, if that is text.
+    words: Option<str> = .None
+    paths: Vec<str> = []
+    raw_input: Option<str> = .None
+    raw_output: Option<str> = .None
+    /// The last terminal it shows, and what that returned.
+    terminal: Option<acp.TerminalId> = .None
+    exit: Option<i64> = .None
+}
+
+/// What to say of `call` as it is now. `root` is where the agent works.
+fn Call.told(call: Call, root: str) -> Vec<Said> {
+    let act = act_of(call, root)
+    let status = status_of(call, act)
+    let news = Said.News(.Tool { id: call.id.clone(), act, status })
+    if may_have_written(call) { [news, .Wrote(call.id.clone())] } else { [news] }
+}
+
 /// The tools harnesses have in common.
 @derive(Copy)
 priv enum Tool { Shell, Read, Write, Edit, Grep, Glob, Dir, Web, WebSearch }
 
 /// What `call` does, as far as it has said. `root` is where the agent works.
-fn act_of(call: acp.ToolCall, root: str) -> viz.tool.Act {
+fn act_of(call: Call, root: str) -> viz.tool.Act {
     let given = Given.of(call, root)
     // Some harnesses send a tool's name only as its title.
     given.act(tool_named(call.name ?? call.title)) ?? from_title(call.title, root) ?? given.act(tool_like(call.kind))
-        ?? .Other { title: call.title.clone() }
+        ?? .Other { title: if call.title.is_empty() { call.name.clone() ?? "A tool" } else { call.title.clone() } }
 }
 
 /// How far `call`, which does `act`, has got. Some harnesses call a command completed whatever it returned; here one that returned an error failed.
-fn status_of(call: acp.ToolCall, act: viz.tool.Act) -> acp.ToolStatus {
+fn status_of(call: Call, act: viz.tool.Act) -> acp.ToolStatus {
     if call.status is .Completed && act is .Run { .. } && returned(call) is .Some(code) && code != 0 { return .Failed }
     call.status.clone()
 }
 
-priv fn returned(call: acp.ToolCall) -> Option<i64> {
+priv fn returned(call: Call) -> Option<i64> {
+    if call.exit is .Some(code) { return .Some(code) }
     if call.raw_output is .Some(raw) {
         let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
         if !doc.is_empty() {
@@ -29,14 +55,10 @@ priv fn returned(call: acp.ToolCall) -> Option<i64> {
             if root.get("metadata") is .Some(more) && more.get("exit") is .Some(code) { return code.as_i64() }
         }
     }
-    if call.content.is_empty() { return .None }
-    match call.content[call.content.len() - 1] {
-        .Text(text) if text.ends_with("]") => {
-            let last = std.text.rsplit_once(text[0..text.len() - 1], "\n[exit code: ") ?? return .None
-            .Some(std.num.parse_i64(last.after) ?? return .None)
-        }
-        _ => .None
-    }
+    let text = call.words?
+    if !text.ends_with("]") { return .None }
+    let last = std.text.rsplit_once(text[0..text.len() - 1], "\n[exit code: ") ?? return .None
+    .Some(std.num.parse_i64(last.after) ?? return .None)
 }
 
 priv fn tool_like(kind: acp.ToolKind) -> Option<Tool> {
@@ -76,7 +98,7 @@ priv const WORDS: [str; 2] = ["pattern", "query"]
 /// What a tool was given: the texts in its input, and the files the harness says it touches.
 priv struct Given { title: str, texts: Vec<(str, str)>, places: Vec<str>, root: str }
 
-priv fn Given.of(call: acp.ToolCall, root: str) -> Given {
+priv fn Given.of(call: Call, root: str) -> Given {
     let texts: Vec<(str, str)> = []
     if call.raw_input is .Some(raw) {
         let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
@@ -87,7 +109,7 @@ priv fn Given.of(call: acp.ToolCall, root: str) -> Given {
             }
         }
     }
-    Given { title: call.title.clone(), texts, places: [within(place.path, root) for place in call.locations], root: root.clone() }
+    Given { title: call.title.clone(), texts, places: [within(path, root) for path in call.paths], root: root.clone() }
 }
 
 /// What `tool` does with this, if it is enough to say.
@@ -162,6 +184,6 @@ priv fn within(path: str, root: str) -> str {
 }
 
 /// Whether a tool is done and could have changed files. Anything a harness calls by an unknown kind could.
-fn may_have_written(call: acp.ToolCall) -> bool {
-    call.status is .Completed | .Failed && !(call.kind is .Read | .Search | .Think | .Fetch)
+fn may_have_written(call: Call) -> bool {
+    call.status is .Completed | .Failed | .Cancelled && !(call.kind is .Read | .Search | .Think | .Fetch)
 }

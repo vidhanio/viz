@@ -16,7 +16,8 @@ pub enum Entry {
     Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, @std.Json(omit_empty) changes: Vec<viz.change.Change> = [] }
     /// Files that changed during the turn, but not while any one tool ran.
     Changed { change: viz.change.Change }
-    Plan { steps: Vec<acp.PlanStep> }
+    /// One of the plans of the turn, all of it. A plan that was dropped has no steps, and an old one no id.
+    Plan { @std.Json(omit_empty) id: Option<acp.PlanId> = .None, steps: Vec<acp.PlanStep> }
     /// Something done on Discord. No outcome yet means it is on its way.
     Discord { call: viz.types.CallId, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
     /// A message from a bot to its owner, who sees the rest of what it writes only when asking for details.
@@ -53,7 +54,7 @@ pub fn Entry.words(entry: Entry) -> str {
     match entry {
         .Text { text } | .Thought { text } | .Said { text } => text.clone()
         .Tool { act, .. } => act.title()
-        .Plan { steps } => std.text.join([step.content.clone() for step in steps], "\n")
+        .Plan { steps, .. } => std.text.join([step.content.clone() for step in steps], "\n")
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
         .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } => ""
     }
@@ -66,7 +67,7 @@ pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
 /// Whether nothing is running that a new prompt would cut off: a tool, or a compaction.
 pub fn Transcript.at_rest(t: Transcript) -> bool {
-    !t.entries.any({ e => e is .Tool { status, .. } && !(status is .Completed | .Failed) || e is .Compacted { state: .Running, .. } })
+    !t.entries.any({ e => e is .Tool { status, .. } && !status.is_over() || e is .Compacted { state: .Running, .. } })
 }
 
 /// Whether the bot wrote to its owner.
@@ -108,8 +109,8 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Option<u64>
             let changes: Vec<viz.change.Change> = if place is .Some(at) && t.entries[at] is .Tool { changes, .. } { changes.clone() } else { [] }
             t.put(place, .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes })
         }
-        // A harness resends its whole plan each time, so a turn keeps one.
-        .Plan(steps) => t.put(t.entries.find_index({ e => e is .Plan { .. } }), .Plan { steps: steps.clone() })
+        // A harness resends a whole plan each time.
+        .Plan { id, steps } => t.put(t.entries.find_index({ e => e is .Plan { id: known, .. } && known == .Some(id.clone()) }), .Plan { id: .Some(id.clone()), steps: steps.clone() })
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
         .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })

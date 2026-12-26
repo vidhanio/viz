@@ -115,7 +115,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     let said = ""
     for entry in past.entries {
         match entry {
-            .Tool { act, status, .. } => { calls += 1; doing = if status is .Completed | .Failed { "" } else { viz.transcript.short_title(act) } }
+            .Tool { act, status, .. } => { calls += 1; doing = if status.is_over() { "" } else { viz.transcript.short_title(act) } }
             .Text { text } => { words = std.text.trim(text); doing = "" }
             .Said { text } => { said = std.text.trim(text); doing = "" }
             _ => {}
@@ -204,7 +204,7 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
                 else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
             }
             .Changed { change } => "- ${viz.change.describe(change.files)}"
-            .Plan { steps } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
+            .Plan { steps, .. } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
             .Discord { action, outcome, .. } => discord_text(action, outcome)
             .Said { text } => "→ owner: $text"
             .Told { bot, text } => "→ $bot: $text"

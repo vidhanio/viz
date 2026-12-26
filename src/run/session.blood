@@ -16,6 +16,11 @@ priv enum Stage {
 
 pub struct Session {
     priv harness: viz.bridge.Harness
+    priv place: Place
+    /// The version of ACP it talks in.
+    priv version: acp.ProtocolVersion
+    /// The harness is to be started again, to be talked to in another version.
+    priv redial: bool = false
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     /// What to run once the harness is ready.
@@ -30,11 +35,18 @@ pub struct Session {
     priv ended: Option<viz.store.End> = .None
 }
 
-pub fn Session.open(place: Place) -> Session fails { acp.Error } {
+/// `version` is what the harness is known to speak. One of v2 that turns out to speak only v1 is started again.
+pub fn Session.open(place: Place, version: acp.ProtocolVersion = .V2) -> Session fails { acp.Error } {
     let resumed: Option<acp.SessionId> = if place.origin is .Resume(id) { .Some(id.clone()) } else { .None }
-    let harness = viz.bridge.Harness.open(place.cwd, place.origin, place.brief)?
-    Session { harness, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
+    let harness = viz.bridge.Harness.open(place.cwd, place.origin, place.brief, version)?
+    Session { harness, place: place.clone(), version, unread: std.bytes.Bytes.new(), tuner: viz.settings.Tuner.new([]), resumed }
 }
+
+/// Whether the harness has to be started again before anything else is sent or read. True once each time.
+fn Session.take_redial(mut s: Session) -> bool { std.mem.replace(mut s.redial, false) }
+
+/// What the harness speaks, as far as is known: until it has opened a session this is only what was tried last.
+pub fn Session.version(s: Session) -> acp.ProtocolVersion { s.version }
 
 /// Brings the harness to `picks`, now or once it is open.
 pub fn Session.tune(mut s: Session, picks: [viz.settings.Pick]) requires s.is_free() {
@@ -66,8 +78,8 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
             }
             .Idle | .Stopping { .. } | .Dead => {}
         }
-        .Choose { id, choice } => s.harness.choose(id, choice)
-        .Submit { id, content } => s.harness.submit(id, content)
+        .Choose { id, choice } => s.hear(s.harness.choose(id, choice))
+        .Submit { id, content } => s.hear(s.harness.submit(id, content))
     }
 }
 
@@ -78,12 +90,20 @@ pub fn Session.take_output(mut s: Session) -> std.bytes.Bytes { s.harness.take_o
 pub fn Session.receive(mut s: Session, bytes: [u8]) {
     s.unread.push_bytes(bytes)
     let at: u64 = 0
-    while !(s.stage is .Dead) && line_end(s.unread, at) is .Some(end) {
+    while !(s.stage is .Dead) && !s.redial && line_end(s.unread, at) is .Some(end) {
         let line = s.unread.view_range(at, end).to_vec()
         at = end + 1
-        s.read(line) catch { e => s.break_off(why(e)) }
+        s.read(line) catch { acp.Error.DowngradeToV1 => s.downgrade(), e => s.break_off(why(e)) }
     }
-    s.unread.consume(at)
+    // What else a harness said that is to be started again doesn't matter.
+    if s.redial { s.unread.clear() } else { s.unread.consume(at) }
+}
+
+/// Begins again in v1, with the same wishes. ACP can't change the version of a connection.
+priv fn Session.downgrade(mut s: Session) {
+    s.harness = viz.bridge.Harness.open(s.place.cwd, s.place.origin, s.place.brief, .V1) catch { e => { s.break_off(why(e)); return } }
+    s.version = .V1
+    s.redial = true
 }
 
 /// The agent is gone. A turn that hadn't ended failed.
@@ -134,8 +154,13 @@ priv fn Session.die(mut s: Session, move end: viz.store.End) {
 }
 
 priv fn Session.read(mut s: Session, line: [u8]) fails { acp.Error } {
+    s.hear(s.harness.receive(line)?)
+    if s.stage is .Tuning && !s.harness.is_setting() { s.advance()? }
+}
+
+priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
     let in_turn = s.stage is .Working | .Stopping { .. }
-    for said in s.harness.receive(line)? {
+    for said in all {
         match said {
             .Opened(session) if s.stage is .Opening => {
                 s.id = .Some(session.clone())
@@ -147,13 +172,14 @@ priv fn Session.read(mut s: Session, line: [u8]) fails { acp.Error } {
             .News(news) => s.steps.push(.Heard(news.clone()))
             .Wrote(tool) => s.steps.push(.Wrote(tool.clone()))
             .Settings => if in_turn { s.steps.push(.Settled(s.settings())) }
-            .Ended { cancelled } => if in_turn {
+            .State(.Idle { cancelled }) => if in_turn {
                 s.ended = .Some(if cancelled { .Cancelled } else { .Completed })
                 s.stage = .Idle
             }
+            // The turn goes on. What it waits for is in the news.
+            .State(.Running) | .State(.RequiresAction) => {}
         }
     }
-    if s.stage is .Tuning && !s.harness.is_setting() { s.advance()? }
 }
 
 /// Makes the next change to the harness, or gets to work once there are none left.
@@ -164,7 +190,8 @@ priv fn Session.advance(mut s: Session) fails { acp.Error } {
     s.steps.push(.Settled(now))
     s.stage = .Idle
     let .Some(spec) = s.next.take() else { return }
-    s.harness.prompt(if s.lost { spec.afresh } else { spec.prompt }, s.lost || spec.first)?
+    let said = s.harness.prompt(if s.lost { spec.afresh } else { spec.prompt }, s.lost || spec.first)?
     s.lost = false
     s.stage = .Working
+    s.hear(said)
 }

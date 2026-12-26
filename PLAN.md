@@ -5,7 +5,7 @@ Persistent terminal workspace for coding agents, written in Blood. Open a direct
 ## Architecture & invariants
 
 - **Strict client–server boundary:** The daemon owns SQLite, Git, worktrees, blobs, live ACP harness sessions, timers, and connectors. Clients (`viz.screen`, `viz.session`, `viz.command`, `viz.client`) hold zero repo/Fs/Git/SQL capabilities — enforced by Blood's effect checker.
-- **Plain ACP for execution:** All harnesses share one ACP lifecycle with live warm sessions (`initialize` → `session/new|load` → idle pool, evicted on idle TTL/LRU/undo/shutdown; no cached `usual` settings table). Only the bridge (`src/bridge`) may know harnesses apart.
+- **Plain ACP for execution:** viz speaks ACP v2, and v1 to harnesses that have nothing newer. All share one lifecycle with live warm sessions (`initialize` → `session/new|resume` → idle pool, evicted on idle TTL/LRU/undo/shutdown; no cached `usual` settings table). Only the bridge (`src/bridge`) may know harnesses apart.
 - **HTTP + SSE transport:** Clients use the Unix socket of the viz next door. Only daemons talk to other machines, over the same socket forwarded by the owner's `ssh`. A fingerprint of every message type, derived while compiling, keeps two different builds from misunderstanding each other.
 - **One test world:** `Daemon`, `Git`, `Clock`, `Fs`, `Tty`, `sql.Db`, and `discord.Town` are Blood effects, so full multi-agent and TUI scenarios replay deterministically from a seed in memory.
 
@@ -73,8 +73,9 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
 | dsh | yes | no | no | a smaller context afterwards |
 | agy | yes | no | per turn | a smaller context afterwards |
 
-- **Never add up usage or guess at a missing number.** Most of T3 Code's fixes here were for counting twice. Cached tokens come from a
-  `usage` that ACP has dropped for a draft called `token_usage`; read that too once it is stable.
+- **Never add up usage or guess at a missing number.** Most of T3 Code's fixes here were for counting twice. In ACP v1, cached tokens
+  come from a `usage` that the schema has dropped. v2 only has a draft called `token_usage`: it tells of each call of a model once, so
+  a turn's are added up, and nothing else is. Look at it again once it is stable.
 - **Not worth taking from T3 Code:** compacting idle threads by itself, countdowns to when a cache expires, and reading harnesses' own
   history files.
 - **Subscription usage limits:** 5-hour and weekly limits in the bottom-left, behind one Blood service (one layer per provider, fake for tests).

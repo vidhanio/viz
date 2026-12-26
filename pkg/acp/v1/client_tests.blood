@@ -1,0 +1,281 @@
+namespace acp.v1
+
+priv const SHAKEN: str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{},"list":null}},"authMethods":[{"id":"key","name":"API key","description":"Paste a key"},{"type":"terminal","id":"tui","name":"Terminal login","args":["auth"],"env":{"TERM":"xterm"}}]}}"#
+
+priv fn feed(mut c: Client, line: str) -> Option<Event> fails { acp.Error } { c.receive(std.bytes.of_str(line))? }
+
+priv fn sent(mut c: Client) -> str { std.text.trim(c.take_output().to_str() ?? "not utf-8") }
+
+/// What a request says after its method, without the newline.
+priv fn params(mut c: Client, method: str) -> str {
+    let line = sent(mut c)
+    let head = ",\"method\":\"$method\",\"params\":"
+    let at = std.text.find(line, head) ?? return "no $method in $line"
+    let end = std.text.find(line, ",\"id\":") ?? return "no id in $line"
+    line[at + head.len()..end].clone()
+}
+
+/// A client past the handshake, with nothing left to send.
+priv fn shaken() -> Client fails { acp.Error } {
+    let c = Client.new()
+    let _ = c.initialize(Initialize {})?
+    let _ = feed(mut c, SHAKEN)?
+    let _ = sent(mut c)
+    c
+}
+
+priv fn here() -> acp.SessionId { acp.SessionId.new("s1") }
+
+priv fn updated(body: str) -> SessionUpdate fails { acp.Error } {
+    let c = Client.new()
+    match feed(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":$body}}")? {
+        .Some(.Update { session, update }) => { assert session == here(); update.clone() }
+        _ => fail .Protocol { message: "no update" }
+    }
+}
+
+test "the handshake says what the client can do, and what the agent can" {
+    let c = Client.new()
+    let able = ClientCapabilities {
+        session: .Some(ClientSession { config_options: .Some(ConfigToggles { boolean: .Some(acp.Marker {}) }), compaction: .Some(acp.Marker {}) })
+        elicitation: .Some(Elicitations { form: .Some(acp.Marker {}) })
+    }
+    let id = c.initialize(Initialize { client_capabilities: able, client_info: .Some(acp.Implementation { name: "me", version: "3" }) })?
+    assert sent(mut c) == r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"me","version":"3"}},"id":1}"#
+    let early = try { c.new_session(NewSession { cwd: "/" })?; false } catch { acp.Error.Busy => true, _ => ? }
+    assert early && sent(mut c) == ""
+
+    let .Some(.Answered { request, answer: .Initialized(agent) }) = feed(mut c, SHAKEN)? else { assert false; return }
+    assert request == id && c.agent() == .Some(agent.clone())
+    assert agent.capabilities.load_session && agent.capabilities.prompt_capabilities.image && !agent.capabilities.prompt_capabilities.audio
+    assert agent.capabilities.session_capabilities.resume is .Some(_) && agent.capabilities.session_capabilities.list is .None
+    assert agent.auth_methods == [
+        acp.AuthMethod { id: acp.AuthMethodId.new("key"), name: "API key", description: .Some("Paste a key") },
+        acp.AuthMethod { id: acp.AuthMethodId.new("tui"), name: "Terminal login", kind: .Terminal { args: ["auth"], env: [acp.EnvVariable { name: "TERM", value: "xterm" }] } },
+    ]
+}
+
+test "an agent of another version is refused" {
+    let c = Client.new()
+    let _ = c.initialize(Initialize {})?
+    let offered = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":7}}"#)?; [] } catch { acp.Error.UnsupportedVersion { offered } => offered, _ => ? }
+    assert offered == [7]
+}
+
+test "each method is one request, as the schema spells it" {
+    let c = shaken()?
+    let _ = c.new_session(NewSession { cwd: "/work" })?
+    assert params(mut c, "session/new") == r#"{"cwd":"/work","mcpServers":[]}"#
+    let told = acp.SystemPrompt { mode: .Append, content: [.Text { text: "be kind" }] }
+    let servers: Vec<McpServer> = [
+        .Stdio { name: "a", command: "/a", args: ["x"], env: [acp.EnvVariable { name: "K", value: "v" }] },
+        .Http { name: "b", url: "http://b", headers: [acp.HttpHeader { name: "H", value: "v" }] },
+        .Sse { name: "c", url: "http://c", headers: [] },
+    ]
+    let _ = c.load_session(LoadSession { session_id: here(), cwd: "/work", mcp_servers: servers, system_prompt: .Some(told) })?
+    assert params(mut c, "session/load") == r#"{"sessionId":"s1","cwd":"/work","mcpServers":[{"name":"a","command":"/a","args":["x"],"env":[{"name":"K","value":"v"}]},{"type":"http","name":"b","url":"http://b","headers":[{"name":"H","value":"v"}]},{"type":"sse","name":"c","url":"http://c","headers":[]}],"systemPrompt":{"mode":"append","content":[{"type":"text","text":"be kind"}]}}"#
+    let _ = c.resume_session(ResumeSession { session_id: here(), cwd: "/work", config_options: [InitialOption.new(acp.ConfigId.new("model"), .Value("big"))] })?
+    assert params(mut c, "session/resume") == r#"{"sessionId":"s1","cwd":"/work","configOptions":[{"configId":"model","value":"big"}]}"#
+    let _ = c.session_options(acp.SessionOptions { cwd: "/work", session_id: .Some(here()) })?
+    assert params(mut c, "session/options") == r#"{"cwd":"/work","sessionId":"s1"}"#
+    let _ = c.set_config_option(here(), acp.ConfigId.new("model"), .Value("big"))?
+    assert params(mut c, "session/set_config_option") == r#"{"sessionId":"s1","configId":"model","value":"big"}"#
+    let _ = c.set_config_option(here(), acp.ConfigId.new("loud"), .Boolean(true))?
+    assert params(mut c, "session/set_config_option") == r#"{"sessionId":"s1","configId":"loud","type":"boolean","value":true}"#
+    let _ = c.set_mode(here(), acp.ModeId.new("plan"))?
+    assert params(mut c, "session/set_mode") == r#"{"sessionId":"s1","modeId":"plan"}"#
+    let _ = c.set_title(here(), "New")?
+    assert params(mut c, "session/set_title") == r#"{"sessionId":"s1","title":"New"}"#
+    let _ = c.close_session(here())?
+    assert params(mut c, "session/close") == r#"{"sessionId":"s1"}"#
+    let _ = c.delete_session(here())?
+    assert params(mut c, "session/delete") == r#"{"sessionId":"s1"}"#
+    let _ = c.list_sessions(acp.ListSessions { cwd: .Some("/work") })?
+    assert params(mut c, "session/list") == r#"{"cwd":"/work"}"#
+    let _ = c.authenticate(acp.AuthMethodId.new("key"))?
+    assert params(mut c, "authenticate") == r#"{"methodId":"key"}"#
+    let _ = c.logout()?
+    assert params(mut c, "logout") == "{}"
+    let _ = c.auth_status()?
+    assert params(mut c, "auth/status") == "{}"
+}
+
+test "answers find their requests, in whatever order they come" {
+    let c = shaken()?
+    let made = c.new_session(NewSession { cwd: "/" })?
+    let titled = c.set_title(here(), " New ")?
+    let set = c.set_mode(here(), acp.ModeId.new("plan"))?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)? == .Some(.Answered { request: set, answer: .ModeSet })
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"title":"New"}}"#)? == .Some(.Answered { request: titled, answer: .TitleSet("New") })
+    let modes = Modes { current: acp.ModeId.new("a"), available: [Mode { id: acp.ModeId.new("a"), name: "A", description: .None }] }
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"}]}}}"#)?
+        == .Some(.Answered { request: made, answer: .Created(SessionCreated { session_id: here(), offers: Offers { modes: .Some(modes), config_options: .None } }) })
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)? == .None
+}
+
+test "options come flat, grouped or as a switch, and those of a newer agent are kept" {
+    let json = r#"{"sessionUpdate":"config_option_update","configOptions":[{"type":"select","id":"mode","name":"Access","description":"Who decides","category":"mode","currentValue":"ask","options":[{"value":"ask","name":"Ask"}]},{"type":"select","id":"model","name":"Model","category":"_mine","currentValue":"echo","options":[{"group":"fast","name":"Fast","options":[{"value":"echo","name":"Echo"}]}]},{"type":"boolean","id":"loud","name":"Loud","currentValue":true},{"type":"radio","id":"future"}]}"#
+    let .ConfigOptionUpdate(options) = updated(json)? else { assert false; return }
+    assert options == [
+        .Known(ConfigOption {
+            id: acp.ConfigId.new("mode"), name: "Access", description: .Some("Who decides"), category: .Some(.Mode)
+            kind: .Select { current: "ask", options: .Ungrouped([ConfigChoice { value: "ask", name: "Ask", description: .None }]) }
+        }),
+        .Known(ConfigOption {
+            id: acp.ConfigId.new("model"), name: "Model", category: .Some(.Other("_mine"))
+            kind: .Select { current: "echo", options: .Grouped([ConfigGroup { id: "fast", name: "Fast", options: [ConfigChoice { value: "echo", name: "Echo", description: .None }] }]) }
+        }),
+        .Known(ConfigOption { id: acp.ConfigId.new("loud"), name: "Loud", kind: .Boolean { current: true } }),
+        .Other(r#"{"type":"radio","id":"future"}"#),
+    ]
+    assert acp.Open.known(options).len() == 3
+}
+
+test "a turn lasts until its answer, and a session has one at a time" {
+    let c = shaken()?
+    let turn = c.prompt(here(), [.Text { text: "hi \"there\"" }])?
+    assert params(mut c, "session/prompt") == r#"{"sessionId":"s1","prompt":[{"type":"text","text":"hi \"there\""}]}"#
+    let busy = try { c.prompt(here(), [])?; false } catch { acp.Error.Busy => true, _ => ? }
+    assert busy
+    let _ = c.prompt(acp.SessionId.new("s2"), [])?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"paused","usage":{"totalTokens":9,"inputTokens":5}}}"#)?
+        == .Some(.Answered { request: turn, answer: .Prompted(Prompted { stop_reason: .Other("paused"), usage: .Some(.Known(acp.Tokens { total_tokens: 9, input_tokens: .Some(5) })) }) })
+    let _ = c.prompt(here(), [.Image { data: "aGk=", mime_type: "image/png" }, .ResourceLink { name: "x", uri: "file:///x", size: .Some(3) }])?
+    assert sent(mut c).contains(r#""prompt":[{"type":"image","data":"aGk=","mimeType":"image/png"},{"type":"resource_link","name":"x","uri":"file:///x","size":3}]"#)
+}
+
+test "an agent that sees no images gets none" {
+    let c = Client.new()
+    let _ = c.initialize(Initialize {})?
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)?
+    let _ = sent(mut c)
+    let refused = try { c.prompt(here(), [.Image { data: "", mime_type: "image/png" }])?; false } catch { acp.Error.ImageUnsupported => true, _ => ? }
+    assert refused && sent(mut c) == ""
+}
+
+test "cancelling a turn answers what the session still asks, once" {
+    let c = shaken()?
+    let _ = c.prompt(here(), [])?
+    let .Some(.Permission { id, permission }) = feed(mut c, r#"{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}"#)? else { assert false; return }
+    assert permission.tool_call.title is .None && permission.options == [acp.Choice { id: acp.ChoiceId.new("yes"), name: "Allow", kind: .AllowOnce }]
+    let _ = sent(mut c)
+    c.cancel(here())?
+    assert sent(mut c) == r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}
+{"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}},"id":"p"}"#
+    c.choose(id, .Some(acp.ChoiceId.new("yes")))
+    assert sent(mut c) == ""
+}
+
+test "a choice and a form are answered once, each as what it is" {
+    let c = shaken()?
+    let .Some(.Permission { id, .. }) = feed(mut c, r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[]}}"#)? else { assert false; return }
+    c.submit(id, .Decline)
+    assert sent(mut c) == ""
+    c.choose(id, .Some(acp.ChoiceId.new("yes")))
+    assert sent(mut c).contains(r#""result":{"outcome":{"outcome":"selected","optionId":"yes"}}"#)
+    let .Some(.Elicitation { id: form, elicitation }) = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"sessionId":"s1","toolCallId":"t","mode":"form","message":"Which?","requestedSchema":{"type":"object"}}}"#)? else { assert false; return }
+    assert elicitation == acp.Elicitation { message: "Which?", scope: .Session { session: here(), tool: .Some(acp.ToolCallId.new("t")) }, mode: .Form { schema: r#"{"type":"object"}"# } }
+    c.submit(form, .Accept(.Some(r#"{"a":1}"#)))
+    assert sent(mut c).contains(r#""result":{"action":"accept","content":{"a":1}}"#)
+    c.submit(form, .Decline)
+    assert sent(mut c) == ""
+}
+
+test "a page to go to is a question too, and the agent says when it is done" {
+    let c = shaken()?
+    let .Some(.Elicitation { id, elicitation }) = feed(mut c, r#"{"jsonrpc":"2.0","id":4,"method":"elicitation/create","params":{"requestId":7,"mode":"url","message":"Sign in","elicitationId":"e","url":"https://x"}}"#)? else { assert false; return }
+    assert elicitation.scope == .Request("7") && elicitation.mode == .Url { id: acp.ElicitationId.new("e"), url: "https://x" }
+    c.submit(id, .Accept(.None))
+    assert sent(mut c).contains(r#""result":{"action":"accept"}"#)
+    assert feed(mut c, r#"{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e"}}"#)? == .Some(.ElicitationComplete(acp.ElicitationId.new("e")))
+}
+
+test "either side can give up on a request" {
+    let c = shaken()?
+    let turn = c.prompt(here(), [])?
+    let _ = sent(mut c)
+    c.cancel_request(turn)?
+    assert sent(mut c) == r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":2}}"#
+    let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":"q","method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Which?","requestedSchema":{}}}"#)?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#)? == .Some(.Withdrawn(jsonrpc.Id.str("q")))
+    assert sent(mut c).contains(r#""result":{"action":"cancel"}"#)
+    assert feed(mut c, r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#)? == .None
+}
+
+test "a refusal names the request, and one for a login the ways to log in" {
+    let c = shaken()?
+    let made = c.new_session(NewSession { cwd: "/" })?
+    let why = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#)?; "" } catch {
+        acp.Error.AuthRequired { request, methods } => "${request == made} ${methods.len()}"
+        _ => ?
+    }
+    assert why == "true 2"
+    let _ = c.delete_session(here())?
+    let why = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"gone"}}"#)?; "" } catch { acp.Error.Refused { method, code, message, .. } => "$method $code $message", _ => ? }
+    assert why == "session/delete -32002 gone"
+}
+
+test "what the client can't do is refused, not ignored" {
+    let c = shaken()?
+    assert feed(mut c, r#"{"jsonrpc":"2.0","id":4,"method":"fs/read_text_file","params":{}}"#)? == .None
+    assert sent(mut c).contains("-32601")
+}
+
+priv fn block(text: str) -> acp.Open<acp.ContentBlock> { .Known(.Text { text: text.clone() }) }
+
+test "messages, plans and commands are told as they came" {
+    assert updated(r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"yo"},"messageId":"m"}"#)? == .UserMessageChunk(ContentChunk { content: block("yo"), message_id: .Some(acp.MessageId.new("m")) })
+    assert updated(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"yo"}}"#)? == .AgentMessageChunk(ContentChunk { content: block("yo"), message_id: .None })
+    assert updated(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"smell","of":1}}"#)? == .AgentThoughtChunk(ContentChunk { content: .Other(r#"{"type":"smell","of":1}"#), message_id: .None })
+    assert updated(r#"{"sessionUpdate":"plan","entries":[{"content":"a","priority":"high","status":"in_progress"},{"content":"b","status":"stuck"}]}"#)? == .Plan([
+        acp.PlanStep { content: "a", priority: .Some(.High), status: .InProgress },
+        acp.PlanStep { content: "b", status: .Other("stuck") },
+    ])
+    assert updated(r##"{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"p","content":"# Do"}}"##)? == .PlanUpdate(.Known(.Markdown { plan_id: acp.PlanId.new("p"), content: "# Do" }))
+    assert updated(r#"{"sessionUpdate":"plan_removed","planId":"p"}"#)? == .PlanRemoved(acp.PlanId.new("p"))
+    assert updated(r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact","input":{"hint":"what to keep"}},{"name":"review","description":"Review"}]}"#)? == .AvailableCommandsUpdate([
+        .Known(AvailableCommand { name: "compact", description: "Compact", input: .Some(CommandInput { hint: "what to keep" }) }),
+        .Known(AvailableCommand { name: "review", description: "Review", input: .None }),
+    ])
+    assert updated(r#"{"sessionUpdate":"current_mode_update","currentModeId":"plan"}"#)? == .CurrentModeUpdate(acp.ModeId.new("plan"))
+}
+
+test "a tool call is told whole, and an update only what changed" {
+    let json = r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"edit","kind":"edit","status":"in_progress","locations":[{"path":"a.rs","line":12}],"rawInput":{ "file": "n.rs" },"rawOutput":null,"content":[{"type":"diff","path":"n.rs","oldText":"old","newText":"new"},{"type":"content","content":{"type":"text","text":"hi"}},{"type":"terminal","terminalId":"b"},{"type":"hologram"}]}"#
+    let .ToolCall(call) = updated(json)? else { assert false; return }
+    assert call == ToolCall {
+        tool_call_id: acp.ToolCallId.new("t"), title: "edit", name: .None, kind: .Some(.Edit), status: .Some(.InProgress)
+        content: .Some([
+            .Known(.Diff { path: "n.rs", old_text: .Some("old"), new_text: "new" }),
+            .Known(.Content { content: block("hi") }),
+            .Known(.Terminal { terminal_id: acp.TerminalId.new("b") }),
+            .Other(r#"{"type":"hologram"}"#),
+        ])
+        locations: .Some([.Known(acp.ToolLocation { path: "a.rs", line: .Some(12) })])
+        raw_input: .Some(acp.Raw { text: r#"{ "file": "n.rs" }"# }), raw_output: .None
+    }
+    let .ToolCallUpdate(change) = updated(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","kind":"warp","status":"sleeping","content":[]}"#)? else { assert false; return }
+    assert change.title is .None && change.kind == .Some(.Other("warp")) && change.status == .Some(.Other("sleeping"))
+    assert change.content is .Some(none) && none.is_empty() && change.locations is .None
+}
+
+test "what a session is about is told as it came" {
+    assert updated(r#"{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":0.25,"currency":"USD"}}"#)? == .UsageUpdate(acp.Usage { used: 10, size: 100, cost: .Some(acp.Cost { amount: 0.25, currency: "USD" }) })
+    assert updated(r#"{"sessionUpdate":"session_info_update","title":null}"#)? == .SessionInfoUpdate(acp.SessionInfoUpdate { title: .Clear })
+    assert updated(r#"{"sessionUpdate":"session_info_update","title":"x","updatedAt":"now"}"#)? == .SessionInfoUpdate(acp.SessionInfoUpdate { title: .Set("x"), updated_at: .Set("now") })
+    assert updated(r#"{"sessionUpdate":"notice","severity":"warning","title":"Slow"}"#)? == .Notice(acp.Notice { severity: .Warning, title: "Slow", description: .None })
+    assert updated(r#"{"sessionUpdate":"compaction_update","compactionId":"c","status":"failed","error":"no"}"#)? == .CompactionUpdate(CompactionUpdate { compaction_id: acp.CompactionId.new("c"), status: .Failed, error: .Set("no") })
+    assert updated(r#"{"sessionUpdate":"compaction_summary_chunk","compactionId":"c","content":{"type":"text","text":"so"}}"#)? == .CompactionSummaryChunk(acp.CompactionSummaryChunk { compaction_id: acp.CompactionId.new("c"), content: block("so") })
+    assert updated(r#"{"sessionUpdate":"token_usage","usage":{"totalTokens":4}}"#)? == .TokenUsage(acp.TokenUsage { usage: acp.Tokens { total_tokens: 4 }, model: .None })
+    assert updated(r#"{"sessionUpdate":"subagent_update","sessionId":"sub","title":"Look","state":{"state":"running"}}"#)? is .SubagentUpdate(sub) && sub.title == .Set("Look") && sub.state == .Set(acp.StateUpdate { state: .Running })
+    assert updated(r#"{"sessionUpdate":"session_message","messageId":"m","senderSessionId":"s1","recipientSessionId":"sub","content":[{"type":"text","text":"go"}]}"#)? is .SessionMessage(note) && note.recipient_session_id == .Set(acp.SessionId.new("sub"))
+    assert updated(r#"{"sessionUpdate":"session_message_chunk","messageId":"m","content":{"type":"text","text":"on"}}"#)? == .SessionMessageChunk(acp.SessionMessageChunk { message_id: acp.MessageId.new("m"), content: block("on") })
+    assert updated(r#"{"sessionUpdate":"something_new","x":1}"#)? == .Other { kind: "something_new", json: r#"{"sessionUpdate":"something_new","x":1}"# }
+}
+
+test "a broken message is the agent's fault, and the client goes on" {
+    let c = shaken()?
+    let why = try { let _ = feed(mut c, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call"}}}"#)?; "" } catch { acp.Error.Protocol { message } => message, _ => ? }
+    assert why.contains("toolCallId")
+    let _ = c.prompt(here(), [])?
+}

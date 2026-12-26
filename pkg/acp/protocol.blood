@@ -1,75 +1,209 @@
-/// The ACP values a client sees and sends.
+/// The values that ACP v1 and v2 have in common. `_meta` is nowhere in this package: nothing in it means anything to the protocol.
 namespace acp
 
-/// Why the agent stopped processing a prompt turn.
+/// The versions of ACP this package speaks. Each has a namespace of its own, `acp.v1` and `acp.v2`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProtocolVersion { V1, V2 }
+
+/// Who a client or an agent is.
+@derive(Eq, Show, std.Json)
+pub struct Implementation {
+    pub name: str
+    @std.Json(omit_empty) pub title: Option<str> = .None
+    pub version: str
+}
+
+/// What went wrong with an agent. Whatever it was, the client can still be used.
+@derive(Eq, Show)
+pub enum Error {
+    /// The agent broke the protocol.
+    Protocol { message: str }
+    /// The agent refused a request.
+    Refused { request: jsonrpc.Id, method: str, code: i32, message: str }
+    /// The agent wants to know who it works for before it answers the request. These are the ways to tell it.
+    AuthRequired { request: jsonrpc.Id, methods: Vec<AuthMethod> }
+    /// The protocol doesn't allow this request now.
+    Busy
+    /// An image was sent to an agent that doesn't take any.
+    ImageUnsupported
+    /// Asked for v2, the agent answered that it only has v1. Talk to it as v1, over a new connection.
+    DowngradeToV1
+    /// The agent has none of the versions this package speaks.
+    UnsupportedVersion { offered: Vec<i64> }
+}
+
+/// What agents refuse requests with.
+pub const AUTH_REQUIRED: i32 = -32000i32
+pub const NOT_FOUND: i32 = -32002i32
+pub const VERSION_UNSUPPORTED: i32 = -32022i32
+pub const REQUEST_CANCELLED: i32 = -32800i32
+
+/// What an agent says of something that failed.
+@derive(Eq, Show, std.Json)
+pub struct Fault { pub code: i32, pub message: str }
+
+/// Why the agent stopped. Only v2 has `Error`.
 @derive(Eq, Show, Word)
-pub enum StopReason { EndTurn, MaxTokens, MaxTurnRequests, Refusal, Cancelled, Other(str) }
+pub enum StopReason { EndTurn, MaxTokens, MaxTurnRequests, Refusal, Cancelled, Error, Other(str) }
 
 /// What kind of action a tool performs.
 @derive(Eq, Show, Word)
 pub enum ToolKind { Read, Edit, Delete, Move, Search, Execute, Think, Fetch, SwitchMode, Other(str) }
 
-/// How far a tool call has got.
+/// How far a tool call has got. Only v2 has `Paused` and `Cancelled`.
 @derive(Eq, Show, Word)
-pub enum ToolStatus { Pending, InProgress, Completed, Failed, Other(str) }
+pub enum ToolStatus { Pending, InProgress, Paused, Completed, Failed, Cancelled, Other(str) }
+
+/// Whether nothing more will come of it.
+pub fn ToolStatus.is_over(s: ToolStatus) -> bool { s is .Completed | .Failed | .Cancelled }
 
 /// The broad purpose of a session configuration option.
 @derive(Eq, Show, Word)
 pub enum ConfigCategory { Mode, Model, ModelConfig, Speed, ThoughtLevel, Other(str) }
 
-/// One content block sent in a prompt.
+@derive(Eq, Show, Word)
+pub enum Role { Assistant, User, Other(str) }
+
+/// Whom a content block is for, and how much it matters.
 @derive(Eq, Show, std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
+@std.Json(rename_all: "camelCase")
+pub struct Annotations {
+    @std.Json(omit_empty) pub audience: Option<Vec<Role>> = .None
+    @std.Json(omit_empty) pub last_modified: Option<str> = .None
+    @std.Json(omit_empty) pub priority: Option<f64> = .None
+}
+
+/// Something people, agents and tools say or show.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
 pub enum ContentBlock {
     Text {
-        text: str,
-    },
+        text: str
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None
+    }
     Image {
-        data: str,
-        @std.Json(rename: "mimeType")
-        mime_type: str,
-        @std.Json(omit_empty: true)
-        uri: Option<str> = .None,
-    },
+        data: str
+        mime_type: str
+        @std.Json(omit_empty) uri: Option<str> = .None
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None
+    }
+    Audio {
+        data: str
+        mime_type: str
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None
+    }
     ResourceLink {
-        name: str,
-        uri: str,
-        @std.Json(omit_empty: true)
-        description: Option<str> = .None,
-        @std.Json(rename: "mimeType", omit_empty: true)
-        mime_type: Option<str> = .None,
-        @std.Json(omit_empty: true)
-        title: Option<str> = .None,
-        @std.Json(omit_empty: true)
-        size: Option<i64> = .None,
-    },
+        name: str
+        uri: str
+        @std.Json(omit_empty) title: Option<str> = .None
+        @std.Json(omit_empty) description: Option<str> = .None
+        @std.Json(omit_empty) mime_type: Option<str> = .None
+        @std.Json(omit_empty) size: Option<u64> = .None
+        /// Only v2 has icons.
+        @std.Json(omit_empty) icons: Option<Raw> = .None
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None
+    }
+    Resource {
+        resource: ResourceContents
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None
+    }
 }
 
-/// The value written by `set_config_option`.
+/// What is in a resource: text, or bytes in base64.
 @derive(Eq, Show)
-pub enum ConfigValue {
-    Value(str),
-    Boolean(bool),
+pub enum ResourceContents {
+    Text { uri: str, mime_type: Option<str>, text: str }
+    Blob { uri: str, mime_type: Option<str>, blob: str }
 }
 
-/// One way the agent offers to authenticate.
-@derive(Eq, Show, std.Json)
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ResourceWire {
+    uri: str
+    @std.Json(omit_empty) mime_type: Option<str> = .None
+    @std.Json(omit_empty) text: Option<str> = .None
+    @std.Json(omit_empty) blob: Option<str> = .None
+}
+
+impl std.Json for ResourceContents {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(match x {
+            .Text { uri, mime_type, text } => ResourceWire { uri: uri.clone(), mime_type: mime_type.clone(), text: .Some(text.clone()) }
+            .Blob { uri, mime_type, blob } => ResourceWire { uri: uri.clone(), mime_type: mime_type.clone(), blob: .Some(blob.clone()) }
+        }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ResourceContents fails { std.json.Bad } { std.Json.from_json_at<ResourceContents>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ResourceContents fails { std.json.Bad } {
+        let ResourceWire { uri, mime_type, text, blob } = std.Json.from_json_at<ResourceWire>(bytes, mut at, depth)?
+        if move text is .Some(words) { return .Text { uri, mime_type, text: words } }
+        .Blob { uri, mime_type, blob: blob ?? fail missing("text or a blob") }
+    }
+    fn absent() -> ResourceContents fails { std.json.Bad } { fail missing("a resource") }
+}
+
+/// One way to tell an agent who it works for.
+@derive(Eq, Show)
 pub struct AuthMethod {
     pub id: AuthMethodId
     pub name: str
-    pub description: Option<str>
+    pub description: Option<str> = .None
+    pub kind: AuthKind = .Agent
 }
+
+/// Who does the authenticating.
+@derive(Eq, Show)
+pub enum AuthKind {
+    /// The agent itself.
+    Agent
+    /// The agent's own program, run in a terminal with these arguments and variables.
+    Terminal { args: Vec<str>, env: Vec<EnvVariable> }
+    Other(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvVariable { pub name: str, pub value: str }
+
+/// Whether an agent can start a session without anybody signing in first.
+@derive(Eq, Show, Word)
+pub enum AuthState { Authenticated, Unauthenticated, NotRequired, Unknown, Other(str) }
+
+/// One of the accounts an agent has, to show to people.
+@derive(Eq, Show, std.Json)
+pub struct AuthAccount {
+    pub label: str
+    pub description: Option<str>
+    pub active: Option<bool>
+    pub name: Option<str>
+    pub email: Option<str>
+    pub organization: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthStatus { pub state: AuthState, pub accounts: Vec<AuthAccount> = [] }
 
 /// One entry of an agent's plan.
 @derive(std.Json, Eq, Show)
 pub struct PlanStep {
     pub content: str
+    /// Agents have to say, but not all do.
+    @std.Json(omit_empty) pub priority: Option<PlanPriority> = .None
     pub status: PlanStatus
 }
 
-/// How far one plan step has got.
+/// How far one plan step has got. Only v2 has `Cancelled`.
 @derive(Eq, Show, Word)
-pub enum PlanStatus { Pending, InProgress, Completed, Other(str) }
+pub enum PlanStatus { Pending, InProgress, Completed, Cancelled, Other(str) }
+
+@derive(Eq, Show, Word)
+pub enum PlanPriority { High, Medium, Low, Other(str) }
+
+/// A plan, all of it.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum Plan {
+    Items { plan_id: PlanId, entries: Vec<PlanStep> }
+    Markdown { plan_id: PlanId, content: str, @std.Json(omit_empty) path: Option<str> = .None }
+}
 
 /// What picking a choice means for the request, and for ones like it.
 @derive(Copy, Eq, Show, Word)
@@ -110,117 +244,42 @@ pub struct ToolLocation {
     pub line: Option<u32>
 }
 
-/// Content a tool call produced.
-@derive(Eq, Show)
-pub enum ToolContent {
-    Text(str),
-    Diff { path: str, old: Option<str>, new: str },
-    Terminal(str),
-}
-
-/// A tool call as it currently stands.
-@derive(Eq, Show)
-pub struct ToolCall {
-    pub id: ToolCallId,
-    pub title: str,
-    pub name: Option<str>,
-    pub kind: ToolKind,
-    pub status: ToolStatus,
-    pub content: Vec<ToolContent>,
-    pub locations: Vec<ToolLocation>,
-    /// The tool input as raw JSON text.
-    pub raw_input: Option<str>,
-    /// The tool output as raw JSON text.
-    pub raw_output: Option<str>,
-}
-
-/// One selectable value of a session configuration option.
-@derive(Eq, Show, std.Json)
-pub struct ConfigChoice {
-    pub value: str
-    pub name: str
-    pub description: Option<str>
-}
-
-/// A named group of configuration choices.
-@derive(Eq, Show, std.Json)
-pub struct ConfigGroup {
-    @std.Json(rename: "group")
-    pub id: str
-    pub name: str
-    pub options: Vec<ConfigChoice>
-}
-
-/// The choices a select option offers, flat or grouped as the agent sent them.
-@derive(Eq, Show)
-pub enum ConfigChoices {
-    Ungrouped(Vec<ConfigChoice>),
-    Grouped(Vec<ConfigGroup>),
-}
-
-/// The kind and current value of a configuration option.
-@derive(Eq, Show)
-pub enum ConfigKind {
-    Select { current: str, options: ConfigChoices },
-    Boolean { current: bool },
-}
-
-/// One session configuration option and its current value.
-@derive(Eq, Show)
-pub struct ConfigOption {
-    pub id: ConfigId,
-    pub name: str,
-    pub description: Option<str>,
-    pub category: Option<ConfigCategory>,
-    pub kind: ConfigKind,
-}
-
-/// One mode the agent can work in.
-@derive(Eq, Show, std.Json)
-pub struct Mode {
-    pub id: ModeId
-    pub name: str
-    pub description: Option<str>
-}
-
-/// The agent's modes and which one is current.
-@derive(Eq, Show, std.Json)
-pub struct Modes {
-    @std.Json(rename: "currentModeId")
-    pub current: ModeId
-    @std.Json(rename: "availableModes")
-    pub available: Vec<Mode>
-}
-
 /// How a compaction is going: the agent sums up the conversation so far, to make room for more.
 @derive(Eq, Show, Word)
 pub enum CompactionStatus { InProgress, Completed, Failed, Cancelled, Other(str) }
 
+/// How many tokens were used. How `input_tokens` counts what was cached differs between agents.
 @derive(Eq, Show, std.Json)
-pub struct Compaction {
-    @std.Json(rename: "compactionId")
-    pub id: CompactionId
-    pub status: CompactionStatus
-    /// Why it failed.
-    pub error: Option<str>
-}
-
-/// What a turn took. ACP has dropped this, and agents still send it. How `input` counts what was cached differs between them,
-/// so this keeps only what they agree on.
-@derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Tokens {
     pub total_tokens: u64
-    pub output_tokens: u64
-    pub cached_read_tokens: Option<u64>
+    @std.Json(omit_empty) pub input_tokens: Option<u64> = .None
+    @std.Json(omit_empty) pub output_tokens: Option<u64> = .None
+    @std.Json(omit_empty) pub thought_tokens: Option<u64> = .None
+    @std.Json(omit_empty) pub cached_read_tokens: Option<u64> = .None
+    @std.Json(omit_empty) pub cached_write_tokens: Option<u64> = .None
 }
 
-/// How much of what the turn read came from the cache, in percent.
+/// How much of what was read came from the cache, in percent.
 pub fn Tokens.cached(t: Tokens) -> Option<u64> {
-    let read = std.u64.saturating_sub(t.total_tokens, t.output_tokens)
+    let read = std.u64.saturating_sub(t.total_tokens, t.output_tokens?)
     if read == 0 { return .None }
     .Some(std.num.min(100, std.u64.saturating_mul(t.cached_read_tokens?, 100) / read))
 }
+
+/// Both together. What only one of them counted isn't counted at all.
+pub fn Tokens.plus(t: Tokens, more: Tokens) -> Tokens {
+    Tokens {
+        total_tokens: std.u64.saturating_add(t.total_tokens, more.total_tokens)
+        input_tokens: both(t.input_tokens, more.input_tokens)
+        output_tokens: both(t.output_tokens, more.output_tokens)
+        thought_tokens: both(t.thought_tokens, more.thought_tokens)
+        cached_read_tokens: both(t.cached_read_tokens, more.cached_read_tokens)
+        cached_write_tokens: both(t.cached_write_tokens, more.cached_write_tokens)
+    }
+}
+
+priv fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> { .Some(std.u64.saturating_add(a?, b?)) }
 
 /// Money or credits spent in a session.
 @derive(Eq, Show, std.Json)
@@ -235,12 +294,4 @@ pub struct Usage {
     pub used: u64,
     pub size: u64,
     pub cost: Option<Cost>,
-}
-
-/// A command the agent can run.
-@derive(Eq, Show)
-pub struct AvailableCommand {
-    pub name: str,
-    pub description: str,
-    pub hint: Option<str>,
 }

@@ -1,0 +1,105 @@
+namespace acp.v1
+
+/// Moves every line between the client and the script until both are quiet. A refusal is among the events.
+priv fn pump(mut c: Client, mut s: Script) -> Vec<Event> fails { acp.Error } {
+    let events: Vec<Event> = []
+    while true {
+        let up = lines(c.take_output())
+        for line in up { let _ = s.receive(std.bytes.of_str(line)) }
+        let down = lines(s.take_output())
+        for line in down { if c.receive(std.bytes.of_str(line))? is .Some(event) { events.push(event.clone()) } }
+        if up.is_empty() && down.is_empty() { break }
+    }
+    events
+}
+
+priv fn lines(bytes: std.bytes.Bytes) -> Vec<str> { [line.clone() for line in std.text.split(bytes.to_str() ?? "not utf-8", "\n") if !line.is_empty()] }
+
+priv fn stage() -> acp.SessionId { acp.SessionId.new("scripted") }
+
+/// What each option is set to: model, effort and mode.
+priv fn currents(options: [acp.Open<ConfigOption>]) -> str {
+    std.text.join([if o is .Known(known) && known.kind is .Select { current, .. } { current.clone() } else { "a switch" } for o in options], " ")
+}
+
+priv fn open() -> (Client, Script) fails { acp.Error } {
+    let (c, s) = (Client.new(), Script.new())
+    let _ = c.initialize(Initialize {})?
+    let _ = pump(mut c, mut s)?
+    let _ = c.new_session(NewSession { cwd: "/" })?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Created(made), .. } && currents(made.offers.config_options ?? []) == "small low build" })
+    (c, s)
+}
+
+/// What the script says to a prompt.
+priv fn told(mut c: Client, mut s: Script, words: str) -> Vec<str> fails { acp.Error } {
+    let _ = c.prompt(stage(), [.Text { text: words.clone() }])?
+    let said: Vec<str> = []
+    for event in pump(mut c, mut s)? {
+        match event {
+            .Update { update: .AgentMessageChunk(chunk), .. } => if chunk.content is .Known(.Text { text, .. }) { said.push(text.clone()) }
+            .Update { update: .ConfigOptionUpdate(options), .. } => said.push("[${currents(options)}]")
+            .Answered { answer: .Prompted(end), .. } => said.push(end.stop_reason.as_str())
+            _ => {}
+        }
+    }
+    said
+}
+
+priv fn set(mut c: Client, mut s: Script, option: str, value: str) -> str fails { acp.Error } {
+    try {
+        let _ = c.set_config_option(stage(), acp.ConfigId.new(option), .Value(value.clone()))?
+        for event in pump(mut c, mut s)? { if event is .Answered { answer: .ConfigSet(options), .. } { return currents(options) } }
+        "no answer"
+    } catch { acp.Error.Refused { message, .. } => message.clone(), _ => ? }
+}
+
+test "a scripted session remembers its options, and a new model resets the effort" {
+    let (c, s) = open()?
+    assert told(mut c, mut s, "options")? == ["model=small effort=low mode=build", "end_turn"]
+    assert set(mut c, mut s, "effort", "high")? == "small high build"
+    assert set(mut c, mut s, "model", "large")? == "large low build"
+    assert set(mut c, mut s, "bogus", "x")? == "unknown config option: bogus"
+    assert set(mut c, mut s, "model", "huge")? == "unknown value for model: huge"
+    assert told(mut c, mut s, "@you replan")? == ["[large low plan]", "end_turn"]
+    assert told(mut c, mut s, "options")? == ["model=large effort=low mode=plan", "end_turn"]
+}
+
+test "a question holds the turn until it is answered" {
+    let (c, s) = open()?
+    let _ = c.prompt(stage(), [.Text { text: "choose" }])?
+    let events = pump(mut c, mut s)?
+    let .Permission { id, .. } = events[events.len() - 1] else { assert false; return }
+    c.choose(id, .Some(acp.ChoiceId.new("yes")))
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Prompted(end), .. } && end.stop_reason == .EndTurn })
+}
+
+test "a turn that runs until it is cancelled ends then, and a deaf one doesn't" {
+    let (c, s) = open()?
+    assert told(mut c, mut s, "wait-cancel")? == []
+    c.cancel(stage())?
+    assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Prompted(end), .. } && end.stop_reason == .Cancelled })
+    assert told(mut c, mut s, "hang")? == []
+    c.cancel(stage())?
+    assert pump(mut c, mut s)? == []
+}
+
+test "the script leaves what it can't do to whoever plays it" {
+    let (c, s) = open()?
+    let _ = c.prompt(stage(), [.Text { text: "run make it" }])?
+    assert s.receive(std.bytes.of_str(lines(c.take_output())[0])) == .Run { command: "make it" }
+    s.ran("made")
+    assert pump(mut c, mut s)?.len() == 4
+    let _ = c.prompt(stage(), [.Text { text: "crash" }])?
+    assert s.receive(std.bytes.of_str(lines(c.take_output())[0])) == .Exit
+}
+
+test "a loaded session tells its history before it answers, and one it doesn't know is refused" {
+    let (c, s) = open()?
+    let _ = c.load_session(LoadSession { session_id: stage(), cwd: "/" })?
+    let events = pump(mut c, mut s)?
+    assert events.len() == 2 && events[0] is .Update { .. } && events[1] is .Answered { answer: .Loaded(offers), .. } && offers.modes is .Some(_)
+    let _ = c.load_session(LoadSession { session_id: acp.SessionId.new("old"), cwd: "/" })?
+    let code = try { let _ = pump(mut c, mut s)?; 0i32 } catch { acp.Error.Refused { code, .. } => code, _ => ? }
+    assert code == acp.NOT_FOUND
+}

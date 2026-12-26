@@ -99,6 +99,25 @@ test "a harness that dies mid-turn is reported" {
     }
 }
 
+test "an agent that only speaks v1 is started again in place of the one that said so" {
+    provide { std.sys.Host } {
+        // Each one leaves its number behind, and the one that ran the turn tells the last.
+        let place = std.r#test.TempDir.with_prefix("viz-redial")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let file = "${std.r#test.TempDir.path(place)}/pids"
+        let spec = harness(r#"say $$; end end_turn"#)
+        spec.place.config.command[2] = "echo $$$$ >>'$file'\n$HARNESS"
+        let session = Session.open(spec.place)?
+        session.run(spec)
+        let process = Process.start(spec.place)?
+        defer Process.stop(move process)
+        while session.take_end(0) is .None { process.exchange(mut session) }
+        let pids = std.text.lines(std.text.trim(std.sys.Fs.read_text(file)?))
+        assert pids.len() == 2 && is_gone_within(std.num.parse_u64(pids[0])?, 100)
+        assert session.take_steps().any({ step => step is .Heard(.Text(pid)) && pid == pids[1] })
+    }
+}
+
 test "a flood of output arrives complete" {
     provide { std.sys.Host } {
         let (_, said) = play(r#"i=0; while [ $i -lt 5000 ]; do say $i; i=$((i+1)); done; end end_turn"#, "")?
@@ -129,7 +148,7 @@ priv fn ask(mut agent: Scripted, mut session: Session, prompt: str, picks: Vec<v
 
 test "a session opens and is set without a prompt, and then runs turn after turn" (seed: u64) {
     provide { std.sim.SimClockStore(), std.sim.SimClock } {
-        let agent = Scripted.new(seed)
+        let agent = either(seed)
         let session = Session.open(harness("").place)?
         session.tune([pick("model", "large")])
         assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .None
@@ -142,7 +161,7 @@ test "a session opens and is set without a prompt, and then runs turn after turn
 
 test "a harness that can't be set as asked says why, and one that never answers is given up on" (seed: u64) {
     provide { std.sim.SimClockStore(), std.sim.SimClock } {
-        let agent = Scripted.new(seed)
+        let agent = either(seed)
         let session = Session.open(harness("").place)?
         session.tune([pick("model", "huge")])
         assert session.get_ready(1, { mut s => agent.exchange(mut s) }) is .Some(why) && why.starts_with("no single model matches \"huge\"")
@@ -152,8 +171,8 @@ test "a harness that can't be set as asked says why, and one that never answers 
 }
 
 /// What the agent hears of "be kind" when it is asked for `prompt`, in a session where `first` tells whether that is the first.
-priv fn heard(seed: u64, takes: bool, prompt: str, first: bool, origin: acp.Origin = .New) -> str fails { acp.Error } {
-    let agent = Scripted.new(seed, takes)
+priv fn heard(seed: u64, takes: bool, prompt: str, first: bool, origin: viz.bridge.Origin = .New) -> str fails { acp.Error } {
+    let agent = either(seed, takes)
     let spec = harness("")
     spec.place.brief = .Some("be kind")
     spec.place.origin = origin.clone()
@@ -172,8 +191,8 @@ priv fn heard(seed: u64, takes: bool, prompt: str, first: bool, origin: acp.Orig
 
 test "an agent learns where it runs from its instructions, or else from its first prompt" (seed: u64) {
     let above = "<about_viz>\nbe kind\n</about_viz>\n\n"
-    let known = acp.Origin.Resume(acp.SessionId.new("scripted"))
-    let lost = acp.Origin.Resume(acp.SessionId.new("gone"))
+    let known = viz.bridge.Origin.Resume(acp.SessionId.new("scripted"))
+    let lost = viz.bridge.Origin.Resume(acp.SessionId.new("gone"))
     assert heard(seed, true, "brief", true)? == "told: be kind" && heard(seed, true, "brief", false, known)? == "told: be kind"
     assert heard(seed, true, "hello", true)? == "echo: hello"
 

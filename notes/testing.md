@@ -47,13 +47,13 @@ Reach for one before a real process, socket or clock. None of them is Rust.
 
 | Stand-in | Use it for |
 |---|---|
-| `acp.Script` | The agent's side of ACP, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `compact`, `shrink`, `run CMD`, `work CMD` |
-| `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
+| `acp.Script.new(version)` | The agent's side of ACP v2 or v1, as a pure value. The prompt says what it does: `ask`, `wait-cancel`, `hang`, `crash`, `brief`, `compact`, `shrink`, `run CMD`, `work CMD`. `pkg/acp/script.blood` has the whole list. What a prompt newly does goes there once, and both versions say it: `src/bridge/harness_tests.blood` holds them to the same story |
+| `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, with scripts for harnesses, of ACP v1 if the command has `--v1`. Drive it with `sh("send $id hi")` or the real screen. Provide it twice over one database for a restart |
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines. `src/daemon/machines_tests.blood` shows how |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
-| `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed |
+| `viz.run.Scripted` | One turn in memory: the agent's words come late and cut anywhere, by seed. Tests use `either(seed)`, which is v1 for odd seeds |
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first |
-| `tools/fake-agent` | The same script as a process, for `tools/tui` and `src/daemon/ssh_tests.blood` |
+| `tools/fake-agent` | The same script as a process, of v1 with `--v1`, for `tools/tui` and `src/daemon/ssh_tests.blood` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots. `src/daemon/discord_tests.blood` shows how. `pkg/discord/contract_tests.blood` holds it and the real one to the same promises; extend that first |
 | `discord.Client.Memory` | REST calls against `http.StubRoute` values without a network, token or clock |
 | `std.sim`, `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, `sql.sqlite.Memory`, `std.sys.Dns.Memory`, `*.Test`, `*.Fixed` | Clock, scheduler, files, database, names, processes, environment |

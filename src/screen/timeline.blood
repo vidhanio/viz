@@ -114,16 +114,16 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }
         .Changed { change } => t.change(change, details)
         .Tool { act, status, changes, .. } => {
-            let mark = match status { .Completed => "✓", .Failed => "×", _ => "•" }
+            let mark = match status { .Completed => "✓", .Failed => "×", .Cancelled => "–", _ => "•" }
             let ink: Ink = if status is .Failed { .Bad } else { .Aside }
             let files = viz.change.files_of(changes)
             let named = act.only_changed(files)
             let title = if named is .Some { "${act.title()}${viz.change.count_lines(files)}" }
                 else if details { act.title() } else { viz.transcript.short_title(act) }
-            if !details && status is .Completed | .Failed { t.write_row("$mark  $title", ink) } else { t.write("$mark  $title", ink) }
+            if !details && status.is_over() { t.write_row("$mark  $title", ink) } else { t.write("$mark  $title", ink) }
             for change in changes { t.change(change, details, named) }
         }
-        .Plan { steps } => {
+        .Plan { steps, .. } => {
             if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
         }
         // `write_turns` says these, as it takes the turns around them.

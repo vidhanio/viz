@@ -1,0 +1,170 @@
+/// The parts of requests and their answers that are the same in ACP v1 and v2.
+namespace acp
+
+/// Instructions for the agent, from its client.
+@derive(Eq, Show, std.Json)
+pub struct SystemPrompt { pub mode: SystemPromptMode, pub content: Vec<ContentBlock> }
+
+/// Whether they join the agent's own instructions or take their place.
+@derive(Eq, Show, Word)
+pub enum SystemPromptMode { Append, Override, Other(str) }
+
+@derive(Eq, Show, std.Json)
+pub struct HttpHeader { pub name: str, pub value: str }
+
+/// What a configuration option is set to.
+@derive(Eq, Show)
+pub enum ConfigValue {
+    Value(str),
+    Boolean(bool),
+}
+
+fn ConfigValue.json(v: ConfigValue) -> str { match v { .Value(id) => std.json.encode(id), .Boolean(on) => "$on" } }
+
+/// Which sessions to list: those in `cwd`, from `cursor` on.
+@derive(Eq, Show, std.Json)
+pub struct ListSessions {
+    @std.Json(omit_empty) pub cwd: Option<str> = .None
+    @std.Json(omit_empty) pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionList { pub sessions: Vec<Open<SessionInfo>>, pub next_cursor: Option<str> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionInfo {
+    pub session_id: SessionId
+    pub cwd: str
+    pub additional_directories: Vec<str> = []
+    pub title: Option<str>
+    pub updated_at: Option<str>
+}
+
+/// Where the options are asked for: in `cwd`, for a new session or for one there is.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionOptions {
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty) pub session_id: Option<SessionId> = .None
+}
+
+/// The agent asks its owner something.
+@derive(Eq, Show)
+pub struct Elicitation {
+    pub message: str
+    pub scope: ElicitationScope
+    pub mode: ElicitationMode
+}
+
+/// What a question is about.
+@derive(Eq, Show)
+pub enum ElicitationScope {
+    Session { session: SessionId, tool: Option<ToolCallId> }
+    /// A request the client made, by its id as raw JSON.
+    Request(str)
+}
+
+@derive(Eq, Show)
+pub enum ElicitationMode {
+    /// A form to fill in, as a JSON schema.
+    Form { schema: str }
+    /// A page to go to. `ElicitationComplete` says when the owner is done there.
+    Url { id: ElicitationId, url: str }
+    Other(str)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ElicitationWire {
+    message: str
+    mode: str = "form"
+    session_id: Option<SessionId>
+    tool_call_id: Option<ToolCallId>
+    request_id: Option<Raw>
+    @std.Json(raw) requested_schema: str = "null"
+    elicitation_id: Option<ElicitationId>
+    url: Option<str>
+}
+
+fn Elicitation.read(params: str) -> Elicitation fails { Error } {
+    let wire = read<ElicitationWire>(params)?
+    let scope: ElicitationScope = if wire.session_id is .Some(session) { .Session { session, tool: wire.tool_call_id.clone() } }
+        else { .Request((wire.request_id ?? fail .Protocol { message: "a question belongs to a session or a request" }).text) }
+    let mode: ElicitationMode = match wire.mode {
+        "form" => .Form { schema: wire.requested_schema.clone() }
+        "url" => .Url {
+            id: wire.elicitation_id.clone() ?? fail .Protocol { message: "expected a string in elicitationId" }
+            url: wire.url.clone() ?? fail .Protocol { message: "expected a string in url" }
+        }
+        other => .Other(other.clone())
+    }
+    Elicitation { message: wire.message.clone(), scope, mode }
+}
+
+/// How the owner took a question.
+@derive(Eq, Show)
+pub enum ElicitationAnswer {
+    /// With a JSON object, if there was something to fill in.
+    Accept(Option<str>)
+    Decline
+    Cancel
+}
+
+@derive(std.Json)
+struct ElicitationResult {
+    action: str
+    @std.Json(raw, omit_empty) content: str = ""
+}
+
+fn ElicitationAnswer.result(answer: ElicitationAnswer) -> ElicitationResult {
+    match answer {
+        .Accept(content) => ElicitationResult { action: "accept", content: content.clone() ?? "" }
+        .Decline => ElicitationResult { action: "decline" }
+        .Cancel => ElicitationResult { action: "cancel" }
+    }
+}
+
+@derive(std.Json)
+@std.Json(tag: "outcome", rename_all: "camelCase")
+priv enum PermissionOutcome { Selected { @std.Json(rename: "optionId") option_id: ChoiceId }, Cancelled }
+
+@derive(std.Json)
+struct PermissionResult { outcome: PermissionOutcome }
+
+/// What to tell the agent of a choice, or of none.
+fn PermissionResult.of(choice: Option<ChoiceId>) -> PermissionResult {
+    PermissionResult { outcome: if choice is .Some(picked) { .Selected { option_id: picked.clone() } } else { .Cancelled } }
+}
+
+@derive(Copy, std.Json)
+struct Nothing {}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfSession { session_id: SessionId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfMethod { method_id: AuthMethodId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfElicitation { elicitation_id: ElicitationId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OfRequest { request_id: Raw }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct SetTitle { session_id: SessionId, title: str }
+
+@derive(std.Json)
+struct Titled { title: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Prompt { session_id: SessionId, prompt: Vec<ContentBlock>, @std.Json(omit_empty) idempotency_key: Option<str> = .None }

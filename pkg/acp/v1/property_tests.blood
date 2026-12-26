@@ -1,0 +1,20 @@
+namespace acp.v1
+
+test "receive never traps on arbitrary or truncated bytes" {
+    verify.property(name: "acp_v1_receive_never_traps", seed: 0xAC9u64, trials: 250u64) { mut t =>
+        let c = Client.new()
+        let _ = try c.initialize(Initialize {})
+        let _ = try c.receive(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#))
+        let raw = t.bytes(512)
+        let _ = try c.receive(raw)
+        let lines: Vec<str> = [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"x","rawInput":{"a":1},"content":[{"type":"diff","path":"a","newText":"b"}]}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"config_option_update","configOptions":[{"type":"select","id":"m","name":"M","currentValue":"d","options":[{"group":"g","name":"G","options":[{"value":"d","name":"D"}]}]}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t","title":"rm"},"options":[]}}"#,
+        ]
+        let full = std.bytes.of_str(lines[t.pick(lines.len())])
+        let cut = t.uint_span(0, full.len())
+        let _ = try c.receive(full[0..cut])
+        true
+    }
+}

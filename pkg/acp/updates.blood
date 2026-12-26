@@ -1,0 +1,150 @@
+/// The parts of a session's updates that are the same in ACP v1 and v2.
+namespace acp
+
+/// Something the owner should know now. It is no part of the conversation.
+@derive(Eq, Show, std.Json)
+pub struct Notice {
+    pub severity: NoticeSeverity
+    pub title: str
+    pub description: Option<str>
+}
+
+@derive(Eq, Show, Word)
+pub enum NoticeSeverity { Info, Warning, Error, Other(str) }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionInfoUpdate {
+    pub title: Patch<str> = .Keep
+    pub updated_at: Patch<str> = .Keep
+}
+
+/// Adds a block to what a compaction made of the conversation. One that isn't known yet begins with this.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompactionSummaryChunk {
+    pub compaction_id: CompactionId
+    pub content: Open<ContentBlock>
+}
+
+/// What an agent is doing in a session.
+@derive(Eq, Show)
+pub enum SessionState {
+    Running
+    /// Nothing, and why it stopped, if it says so.
+    Idle { reason: Option<StopReason>, error: Option<Fault> }
+    /// Waiting for the owner.
+    RequiresAction
+    /// The agent can't tell.
+    Unknown
+    /// A state from the future. It is not `Idle`.
+    Other(str)
+}
+
+/// The state of a session, all of it.
+@derive(Eq, Show)
+pub struct StateUpdate {
+    pub state: SessionState
+    /// What goes on beside the conversation. `None` if the agent doesn't say, as in v1.
+    pub background: Option<Vec<Open<BackgroundWork>>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum BackgroundWork {
+    Terminal { terminal_id: TerminalId }
+    ToolCall { tool_call_id: ToolCallId }
+    Subagent { session_id: SessionId }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StateWire {
+    state: str
+    @std.Json(omit_empty) stop_reason: Option<StopReason> = .None
+    @std.Json(omit_empty) error: Option<Fault> = .None
+    @std.Json(omit_empty) background: Option<Vec<Open<BackgroundWork>>> = .None
+}
+
+impl std.Json for StateUpdate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let (stop_reason, error): (Option<StopReason>, Option<Fault>) = if x.state is .Idle { reason, error } { (reason.clone(), error.clone()) } else { (.None, .None) }
+        let state: str = match x.state {
+            .Running => "running"
+            .Idle { .. } => "idle"
+            .RequiresAction => "requires_action"
+            .Unknown => "unknown"
+            .Other(name) => name.clone()
+        }
+        std.Json.to_json(StateWire { state, stop_reason, error, background: x.background.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> StateUpdate fails { std.json.Bad } { std.Json.from_json_at<StateUpdate>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> StateUpdate fails { std.json.Bad } {
+        let StateWire { state, stop_reason, error, background } = std.Json.from_json_at<StateWire>(bytes, mut at, depth)?
+        let now: SessionState = match state {
+            "running" => .Running
+            "idle" => .Idle { reason: stop_reason, error }
+            "requires_action" => .RequiresAction
+            "unknown" => .Unknown
+            _ => .Other(state.clone())
+        }
+        StateUpdate { state: now, background }
+    }
+    fn absent() -> StateUpdate fails { std.json.Bad } { fail missing("a state") }
+}
+
+/// What the client may do to something an agent runs.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Controls { @std.Json(omit_empty) pub cancel: Option<Marker> = .None }
+
+/// A session that works for this one. The first update about it introduces it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SubagentUpdate {
+    pub session_id: SessionId
+    pub title: Patch<str> = .Keep
+    pub description: Patch<str> = .Keep
+    pub capabilities: Patch<Controls> = .Keep
+    pub state: Patch<StateUpdate> = .Keep
+    pub cwd: Patch<str> = .Keep
+    pub additional_directories: Patch<Vec<str>> = .Keep
+}
+
+/// A message from one session to another.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionMessage {
+    pub message_id: MessageId
+    pub sender_session_id: Patch<SessionId> = .Keep
+    pub recipient_session_id: Patch<SessionId> = .Keep
+    pub sender_message_id: Patch<MessageId> = .Keep
+    pub recipient_message_id: Patch<MessageId> = .Keep
+    pub content: Patch<Vec<Open<ContentBlock>>> = .Keep
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionMessageChunk {
+    pub message_id: MessageId
+    pub content: Open<ContentBlock>
+}
+
+/// A draft, not in the stable schema of either version. What some calls of a model used that no earlier update counted.
+@derive(Eq, Show, std.Json)
+pub struct TokenUsage { pub usage: Tokens, pub model: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlanUpdateWire { plan: Open<Plan> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct PlanRemovedWire { plan_id: PlanId }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UpdateParams { session_id: SessionId, update: Raw }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct UpdateKind { session_update: str }

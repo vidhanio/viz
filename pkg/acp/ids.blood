@@ -56,3 +56,43 @@ pub struct CompactionId { priv raw: str }
 pub fn CompactionId.new(raw: str) -> CompactionId { CompactionId { raw: raw.clone() } }
 
 pub fn CompactionId.as_str(id: CompactionId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct MessageId { priv raw: str }
+
+pub fn MessageId.new(raw: str) -> MessageId { MessageId { raw: raw.clone() } }
+
+pub fn MessageId.as_str(id: MessageId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct TerminalId { priv raw: str }
+
+pub fn TerminalId.new(raw: str) -> TerminalId { TerminalId { raw: raw.clone() } }
+
+pub fn TerminalId.as_str(id: TerminalId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct PlanId { priv raw: str }
+
+pub fn PlanId.new(raw: str) -> PlanId { PlanId { raw: raw.clone() } }
+
+pub fn PlanId.as_str(id: PlanId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ElicitationId { priv raw: str }
+
+pub fn ElicitationId.new(raw: str) -> ElicitationId { ElicitationId { raw: raw.clone() } }
+
+pub fn ElicitationId.as_str(id: ElicitationId) -> str { id.raw.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct CursorId { priv raw: str }
+
+pub fn CursorId.new(raw: str) -> CursorId { CursorId { raw: raw.clone() } }
+
+pub fn CursorId.as_str(id: CursorId) -> str { id.raw.clone() }

@@ -1,5 +1,5 @@
-/// The agent's side of the protocol, for tests: an agent that does what its prompt says. It does no I/O, so the same
-/// script can sit in a process or in memory.
+/// The part of a scripted agent that doesn't depend on the version of ACP: what it does for which prompt, and what it is set to.
+/// `acp.v1.Script` and `acp.v2.Script` say it in their own ways. It does no I/O, so a script can sit in a process or in memory.
 ///
 /// The last line of a prompt, without a leading `@name`, picks what happens:
 ///   preview        emits a sample plan, tool call, Markdown and context report
@@ -12,6 +12,9 @@
 ///   options        says the current values: model, effort and mode
 ///   brief          repeats the instructions its client gave it
 ///   replan         switches mode to plan and sends a config_option_update, then ends the turn
+///   announce       sends a notice, and gives the session a title
+///   break          fails, and says why
+///   terminal       runs something in a terminal that returns 2. Only v2 has those; in v1 the tool says it itself
 ///   wait-cancel    runs until it is cancelled
 ///   hang           runs forever, ignoring a cancel
 ///   crash          exits in the middle of the turn
@@ -30,314 +33,236 @@ pub enum Effect {
     Run { command: str }
 }
 
-pub struct Script {
-    priv output: std.bytes.Bytes
-    priv session: str
-    /// The prompt being answered.
-    priv turn: Option<jsonrpc.Id>
-    /// Goes on after the command it runs.
-    priv tireless: bool
-    priv deaf: bool
-    priv model: str
-    priv effort: str
-    priv mode: str
+/// One thing a scripted agent does.
+enum Beat {
+    Say(str)
+    Plan(Vec<PlanStep>)
+    /// A tool call begins, or is over at once.
+    Tool { id: str, title: str, kind: ToolKind, status: ToolStatus }
+    /// It ran in a terminal of the agent's.
+    Terminal { id: str, title: str, returned: i64 }
+    ToolDone { id: str }
+    Usage(Usage)
+    Compaction(CompactionStatus)
+    /// Its options, which have changed.
+    Options
+    Notice { severity: NoticeSeverity, title: str }
+    Title(str)
+    Form { message: str, schema: str }
+    Permission { title: str }
+    Fail { why: str }
+    End { took: Option<Tokens> }
+}
+
+/// Who plays the agent.
+struct Actor {
+    out: std.bytes.Bytes
+    session: str = "scripted"
+    model: str = "small"
+    effort: str = "low"
+    mode: str = "build"
     /// Whether it takes instructions from its client, and those it got.
-    priv takes_instructions: bool
-    priv instructions: str = ""
+    takes_instructions: bool
+    instructions: str = ""
+    /// Goes on after the command it runs.
+    tireless: bool = false
+    deaf: bool = false
 }
-
-@derive(std.Json)
-priv struct ScriptPrompt { sessionId: str = "", prompt: Vec<ScriptBlock> = [] }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ScriptOpening { system_prompt: Option<ScriptInstructions> = .None }
+struct Told { session_id: str = "", prompt: Vec<Block> = [], config_id: str = "", @std.Json(raw) value: str = "null", title: str = "", mode_id: str = "", cwd: str = "" }
 
 @derive(std.Json)
-priv struct ScriptInstructions { mode: str, content: Vec<ScriptBlock> }
-
-@derive(std.Json)
-priv struct ScriptBlock { text: str = "" }
+struct Block { text: str = "" }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct ScriptConfigSet { config_id: str = "", value: str = "" }
+priv struct Opening { system_prompt: Option<Instructions> = .None }
 
 @derive(std.Json)
-priv struct ScriptChoice { value: str, name: str }
+priv struct Instructions { mode: str, content: Vec<Block> }
 
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct ScriptConfigOption {
-    id: str
-    name: str
-    category: str
-    @std.Json(rename: "type")
-    kind: str
-    current_value: str
-    options: Vec<ScriptChoice>
+fn Actor.new(takes_instructions: bool) -> Actor { Actor { out: std.bytes.Bytes.new(), takes_instructions } }
+
+fn Actor.take_output(mut a: Actor) -> std.bytes.Bytes { std.mem.replace(mut a.out, std.bytes.Bytes.new()) }
+
+fn Told.of(request: jsonrpc.Request) -> Told { try { std.json.decode<Told>(request.params ?? "{}")? } catch { std.json.Bad { .. } => Told {} } }
+
+/// The prompt as one text.
+fn Told.words(t: Told) -> str { std.text.join([b.text.clone() for b in t.prompt], "\n") }
+
+fn Actor.reset(mut a: Actor) {
+    a.model = "small"
+    a.effort = "low"
+    a.mode = "build"
 }
 
-pub fn Script.new(takes_instructions: bool = true) -> Script {
-    Script {
-        output: std.bytes.Bytes.new()
-        session: "scripted"
-        turn: .None
-        tireless: false
-        deaf: false
-        model: "small"
-        effort: "low"
-        mode: "build"
-        takes_instructions
-    }
+/// Takes the instructions that come with a session, or says why it doesn't.
+fn Actor.instruct(mut a: Actor, request: jsonrpc.Request) -> Option<str> {
+    let opening = std.json.decode<Opening>(request.params ?? "{}") catch { std.json.Bad { .. } => return .Some("those are no instructions") }
+    let .Some(given) = opening.system_prompt else { return .None }
+    if !a.takes_instructions || given.mode != "append" || given.content.is_empty() { return .Some("it doesn't take such instructions") }
+    a.instructions = std.text.join([b.text.clone() for b in given.content], "\n")
+    .None
 }
 
-/// Everything to send, one message to a line.
-pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { std.mem.replace(mut s.output, std.bytes.Bytes.new()) }
-
-/// Takes one line from the client.
-pub fn Script.receive(mut s: Script, line: [u8]) -> Effect {
-    let message = jsonrpc.parse_message_bytes(line) catch { jsonrpc.Error { .. } => return .Nothing }
-    match message {
-        .Request { request } => return s.asked(request)
-        .Notification { notification } => {
-            if notification.method == "session/cancel" && !s.deaf { s.end("cancelled") }
-        }
-        .Response { response } => {
-            let said = match response.outcome {
-                .Result { raw } => raw.clone()
-                .Error { error } => error.message.clone()
-            }
-            s.say("answered: $said")
-            s.end("end_turn")
-        }
-    }
-    .Nothing
-}
-
-/// Finishes the tool that ran a command, says what it printed, and ends the turn unless it was told to go on.
-pub fn Script.ran(mut s: Script, printed: str) {
-    s.update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"run","status":"completed"}"#)
-    s.say(printed)
-    if !s.tireless { s.end("end_turn") }
-}
-
-priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> Effect {
-    let params = std.json.decode<ScriptPrompt>(request.params ?? "{}") catch { std.json.Bad { .. } => ScriptPrompt {} }
-    match request.method {
-        "initialize" => {
-            let extra = if s.takes_instructions { r#","sessionCapabilities":{"systemPrompt":{}}"# } else { "" }
-            s.reply(request.id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true$extra},\"authMethods\":[]}")
-        }
-        "session/new" => {
-            if !s.instruct(request) { return .Nothing }
-            s.reset_options()
-            s.reply(request.id, "{\"sessionId\":\"scripted\",\"configOptions\":${s.config_options()}}")
-        }
-        "session/load" => {
-            if params.sessionId != s.session {
-                s.refuse(request.id, -32002, "no such session")
-                return .Nothing
-            }
-            if !s.instruct(request) { return .Nothing }
-            s.say("replayed history")
-            s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
-        }
-        "session/set_config_option" => {
-            let change = std.json.decode<ScriptConfigSet>(request.params ?? "{}") catch {
-                std.json.Bad { .. } => ScriptConfigSet {}
-            }
-            match s.set_option(change.config_id, change.value) {
-                .Some(message) => s.refuse(request.id, -32602, message)
-                .None => s.reply(request.id, "{\"configOptions\":${s.config_options()}}")
-            }
-        }
-        "session/prompt" => {
-            s.turn = .Some(request.id.clone())
-            let text = std.text.join([b.text.clone() for b in params.prompt], "\n")
-            return s.act(text)
-        }
-        _ => s.refuse(request.id, -32601, "not in the script")
-    }
-    .Nothing
-}
-
-/// Takes the instructions that come with a session. False if it refused to open it because of them.
-priv fn Script.instruct(mut s: Script, request: jsonrpc.Request) -> bool {
-    let opening = std.json.decode<ScriptOpening>(request.params ?? "{}") catch {
-        std.json.Bad { .. } => { s.refuse(request.id, -32602, "those are no instructions"); return false }
-    }
-    let .Some(given) = opening.system_prompt else { return true }
-    if !s.takes_instructions || given.mode != "append" || given.content.is_empty() {
-        s.refuse(request.id, -32602, "it doesn't take such instructions")
-        return false
-    }
-    s.instructions = std.text.join([b.text.clone() for b in given.content], "\n")
-    true
-}
-
-priv fn Script.act(mut s: Script, text: str) -> Effect {
+/// What it does for `text`.
+fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
     let lines = std.text.split(text, "\n")
     let order: str = std.text.trim(lines[lines.len() - 1])
     if order.starts_with("@") {
         let at = std.text.find(order, " ") ?? 0
         if at > 0 { order = order[at + 1..].clone() }
     }
-    s.tireless = order.starts_with("work ")
-    if s.tireless || order.starts_with("run ") {
-        s.update(r#"{"sessionUpdate":"tool_call","toolCallId":"run","title":"Run a command","kind":"execute","status":"in_progress"}"#)
-        return .Run { command: std.text.trim(order[4..]) }
+    a.tireless = order.starts_with("work ")
+    if a.tireless || order.starts_with("run ") {
+        return ([.Tool { id: "run", title: "Run a command", kind: .Execute, status: .InProgress }], .Run { command: std.text.trim(order[4..]) })
     }
-    match order {
-        "preview" => {
-            s.update(r#"{"sessionUpdate":"plan","entries":[{"content":"Trace the request","priority":"medium","status":"completed"},{"content":"Verify the fix","priority":"medium","status":"in_progress"}]}"#)
-            s.update(r#"{"sessionUpdate":"tool_call","toolCallId":"read","title":"Read src/client.blood","kind":"read","status":"completed"}"#)
-            s.say("The client now reconnects after a dropped stream. **All checks passed.**")
-            s.update(r#"{"sessionUpdate":"usage_update","used":12800,"size":64000,"cost":{"amount":0.08,"currency":"USD"}}"#)
-            s.end("end_turn")
-        }
-        "compact" | "shrink" | "/compact" => {
-            s.update(r#"{"sessionUpdate":"usage_update","used":180000,"size":200000}"#)
-            if order != "shrink" {
-                s.update(r#"{"sessionUpdate":"compaction_update","compactionId":"c1","status":"in_progress"}"#)
-                s.update(r#"{"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed"}"#)
-            }
-            s.update(r#"{"sessionUpdate":"usage_update","used":12000,"size":200000}"#)
-            if order == "/compact" {
-                s.end("end_turn", r#","usage":{"totalTokens":0,"inputTokens":0,"outputTokens":0,"cachedReadTokens":0}"#)
-            } else {
-                s.say("Where were we?")
-                s.update(r#"{"sessionUpdate":"usage_update","used":14000,"size":200000}"#)
-                s.end("end_turn", r#","usage":{"totalTokens":195000,"inputTokens":5000,"outputTokens":5000,"cachedReadTokens":180500}"#)
-            }
-        }
-        "ask" => s.request("elicitation/create", r#""mode":"form","message":"Which colour?","requestedSchema":{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#)
-        "survey" => s.request("elicitation/create", r#""mode":"form","message":"How should I set up the store?","requestedSchema":{"type":"object","properties":{"store":{"type":"string","title":"Which database?","oneOf":[{"const":"sqlite","title":"SQLite","description":"One file, no server to run"},{"const":"postgres","title":"Postgres","description":"Shared between machines"}]},"extras":{"type":"array","title":"What else should it have?","items":{"type":"string","enum":["search","backups","metrics"],"enumNames":["Full-text search","Nightly backups","Metrics"]}},"name":{"type":"string","title":"What should it be called?"},"seed":{"type":"boolean","title":"Fill it with sample data?"}},"required":["store","name"]}"#)
-        "choose" => s.request("session/request_permission", r#""toolCall":{"toolCallId":"t1","title":"Paint"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#)
-        "options" => {
-            s.say("model=${s.model} effort=${s.effort} mode=${s.mode}")
-            s.end("end_turn")
-        }
-        "brief" => {
-            s.say("told: ${s.instructions}")
-            s.end("end_turn")
-        }
-        "replan" => {
-            s.mode = "plan"
-            s.update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${s.config_options()}}")
-            s.end("end_turn")
-        }
-        "wait-cancel" => {}
-        "hang" => s.deaf = true
-        "crash" => return .Exit
-        _ => {
-            s.say("echo: $text")
-            s.end("end_turn")
-        }
+    let done = Beat.End { took: .None }
+    let beats: Vec<Beat> = match order {
+        "preview" => [
+            .Plan([
+                PlanStep { content: "Trace the request", priority: .Some(.High), status: .Completed },
+                PlanStep { content: "Verify the fix", priority: .Some(.Medium), status: .InProgress },
+            ]),
+            .Tool { id: "read", title: "Read src/client.blood", kind: .Read, status: .Completed },
+            .Say("The client now reconnects after a dropped stream. **All checks passed.**"),
+            .Usage(Usage { used: 12800, size: 64000, cost: .Some(Cost { amount: 0.08, currency: "USD" }) }),
+            done,
+        ]
+        "compact" => [
+            full(180_000), .Compaction(.InProgress), .Compaction(.Completed), full(12_000),
+            .Say("Where were we?"), full(14_000), .End { took: .Some(long_turn()) },
+        ]
+        "shrink" => [full(180_000), full(12_000), .Say("Where were we?"), full(14_000), .End { took: .Some(long_turn()) }]
+        "/compact" => [
+            full(180_000), .Compaction(.InProgress), .Compaction(.Completed), full(12_000),
+            .End { took: .Some(Tokens { total_tokens: 0, input_tokens: .Some(0), output_tokens: .Some(0), cached_read_tokens: .Some(0) }) },
+        ]
+        "ask" => [.Form { message: "Which colour?", schema: COLOUR.clone() }]
+        "survey" => [.Form { message: "How should I set up the store?", schema: SURVEY.clone() }]
+        "choose" => [.Permission { title: "Paint" }]
+        "options" => [.Say("model=${a.model} effort=${a.effort} mode=${a.mode}"), done]
+        "brief" => [.Say("told: ${a.instructions}"), done]
+        "replan" => { a.mode = "plan"; [.Options, done] }
+        "announce" => [.Notice { severity: .Warning, title: "The disk is nearly full" }, .Title("Tidying up"), done]
+        "break" => [.Say("Wait."), .Fail { why: "the model is gone" }]
+        "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
+        "wait-cancel" => []
+        "hang" => { a.deaf = true; [] }
+        "crash" => return ([], .Exit)
+        _ => [.Say("echo: $text"), done]
     }
-    .Nothing
+    (beats, .Nothing)
 }
 
-priv fn Script.reset_options(mut s: Script) {
-    s.model = "small"
-    s.effort = "low"
-    s.mode = "build"
-}
+priv const COLOUR: str = r#"{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#
+priv const SURVEY: str = r#"{"type":"object","properties":{"store":{"type":"string","title":"Which database?","oneOf":[{"const":"sqlite","title":"SQLite","description":"One file, no server to run"},{"const":"postgres","title":"Postgres","description":"Shared between machines"}]},"extras":{"type":"array","title":"What else should it have?","items":{"type":"string","enum":["search","backups","metrics"],"enumNames":["Full-text search","Nightly backups","Metrics"]}},"name":{"type":"string","title":"What should it be called?"},"seed":{"type":"boolean","title":"Fill it with sample data?"}},"required":["store","name"]}"#
 
-/// Applies a select option, returning why it was refused when it is unknown.
-priv fn Script.set_option(mut s: Script, config_id: str, value: str) -> Option<str> {
-    if config_id == "model" {
-        if value != "small" && value != "large" { return .Some("unknown value for model: $value") }
-        s.model = value.clone()
-        s.effort = "low"
-        return .None
+priv fn full(used: u64) -> Beat { .Usage(Usage { used, size: 200_000, cost: .None }) }
+
+priv fn long_turn() -> Tokens { Tokens { total_tokens: 195_000, input_tokens: .Some(190_000), output_tokens: .Some(5000), cached_read_tokens: .Some(180_500) } }
+
+/// Sets an option to a value as it is in JSON, or says why it can't.
+fn Actor.set(mut a: Actor, option: str, json: str) -> Option<str> {
+    let value = std.json.decode<str>(json) catch { std.json.Bad { .. } => return .Some("that is no value for $option") }
+    let known = match option {
+        "model" => value == "small" || value == "large"
+        "effort" => value == "low" || value == "high"
+        "mode" => value == "build" || value == "plan"
+        _ => return .Some("unknown config option: $option")
     }
-    if config_id == "effort" {
-        if value != "low" && value != "high" { return .Some("unknown value for effort: $value") }
-        s.effort = value.clone()
-        return .None
+    if !known { return .Some("unknown value for $option: $value") }
+    match option {
+        // Another model starts at its own effort.
+        "model" => { a.model = value; a.effort = "low" }
+        "effort" => a.effort = value
+        _ => a.mode = value
     }
-    if config_id == "mode" {
-        if value != "build" && value != "plan" { return .Some("unknown value for mode: $value") }
-        s.mode = value.clone()
-        return .None
+    .None
+}
+
+/// Its options. The versions name an option's id by another `key`.
+fn Actor.options(a: Actor, key: str) -> str {
+    let model = option(key, "model", .Model, a.model, ["small", "large"])
+    let effort = option(key, "effort", .ThoughtLevel, a.effort, ["low", "high"])
+    let mode = option(key, "mode", .Mode, a.mode, ["build", "plan"])
+    "[$model,$effort,$mode]"
+}
+
+/// `word` with a capital, as people read it.
+priv fn shown(word: str) -> str { "${std.text.upper(word[0..1])}${word[1..]}" }
+
+priv fn option(key: str, id: str, category: ConfigCategory, current: str, values: [str]) -> str {
+    let choices = std.text.join(["{\"value\":\"$v\",\"name\":\"${shown(v)}\"}" for v in values], ",")
+    "{\"$key\":\"$id\",\"name\":\"${shown(id)}\",\"category\":\"${category.as_str()}\",\"type\":\"select\",\"currentValue\":\"$current\",\"options\":[$choices]}"
+}
+
+/// `text` as a content block.
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+fn Actor.line(mut a: Actor, text: str) {
+    a.out.push_str(text)
+    a.out.push_byte('\n')
+}
+
+fn Actor.update(mut a: Actor, body: str) {
+    a.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(a.session)},\"update\":$body}}")
+}
+
+/// Asks the client something, always as `q`.
+fn Actor.request(mut a: Actor, method: str, params: str) {
+    a.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(a.session)},$params}}")
+}
+
+fn Actor.reply(mut a: Actor, id: jsonrpc.Id, result: str) {
+    let known = std.bytes.Bytes.new()
+    jsonrpc.encode_id_into(id, mut known)
+    a.line("{\"jsonrpc\":\"2.0\",\"id\":${std.text.from_utf8_lossy(known.view_of())},\"result\":$result}")
+}
+
+fn Actor.refuse(mut a: Actor, id: jsonrpc.Id, code: i32, message: str) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(code, message.clone()), mut a.out)
+    a.out.push_byte('\n')
+}
+
+/// What the client answered to `q`, as the agent repeats it.
+fn answered(response: jsonrpc.Response) -> str {
+    match response.outcome { .Result(raw) => "answered: $raw", .Error(error) => "answered: ${error.message}" }
+}
+
+const YES_OR_NO: str = r#"[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]"#
+
+/// The members of an object, to put beside others.
+fn members<T: std.Json>(value: T) -> str {
+    let json = std.json.encode(value)
+    json[1..json.len() - 1].clone()
+}
+
+/// A scripted agent that speaks one version.
+pub enum Script { V2(acp.v2.Script), V1(acp.v1.Script) }
+
+pub fn Script.new(version: ProtocolVersion = .V2, takes_instructions: bool = true) -> Script {
+    match version { .V2 => .V2(acp.v2.Script.new(takes_instructions)), .V1 => .V1(acp.v1.Script.new(takes_instructions)) }
+}
+
+pub fn Script.version(s: Script) -> ProtocolVersion { if s is .V1(_) { .V1 } else { .V2 } }
+
+/// Everything to send, one message to a line.
+pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { s.on({ mut one => one.take_output() }, { mut one => one.take_output() }) }
+
+/// Takes one line from the client.
+pub fn Script.receive(mut s: Script, line: [u8]) -> Effect { s.on({ mut one => one.receive(line) }, { mut one => one.receive(line) }) }
+
+/// Answers `Effect.Run` with what it printed.
+pub fn Script.ran(mut s: Script, printed: str) { s.on({ mut one => one.ran(printed) }, { mut one => one.ran(printed) }) }
+
+/// Hands the script to the one of the two that fits. A value in an enum can't be changed in its place.
+@inline
+priv fn Script.on<R>(mut s: Script, v2: |mut acp.v2.Script| -> R, v1: |mut acp.v1.Script| -> R) -> R {
+    match move s {
+        .V2(one) => { let done = v2(mut one); s = .V2(one); done }
+        .V1(one) => { let done = v1(mut one); s = .V1(one); done }
     }
-    .Some("unknown config option: $config_id")
-}
-
-priv fn Script.config_options(s: Script) -> str {
-    let options: Vec<ScriptConfigOption> = [
-        ScriptConfigOption {
-            id: "model"
-            name: "Model"
-            category: "model"
-            kind: "select"
-            current_value: s.model.clone()
-            options: [
-                ScriptChoice { value: "small", name: "Small" },
-                ScriptChoice { value: "large", name: "Large" },
-            ]
-        },
-        ScriptConfigOption {
-            id: "effort"
-            name: "Effort"
-            category: "thought_level"
-            kind: "select"
-            current_value: s.effort.clone()
-            options: [
-                ScriptChoice { value: "low", name: "Low" },
-                ScriptChoice { value: "high", name: "High" },
-            ]
-        },
-        ScriptConfigOption {
-            id: "mode"
-            name: "Mode"
-            category: "mode"
-            kind: "select"
-            current_value: s.mode.clone()
-            options: [
-                ScriptChoice { value: "build", name: "Build" },
-                ScriptChoice { value: "plan", name: "Plan" },
-            ]
-        },
-    ]
-    std.json.encode(options)
-}
-
-priv fn Script.request(mut s: Script, method: str, params: str) {
-    s.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(s.session)},$params}}")
-}
-
-priv fn Script.update(mut s: Script, body: str) {
-    s.line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(s.session)},\"update\":$body}}")
-}
-
-priv fn Script.say(mut s: Script, text: str) {
-    s.update("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
-}
-
-/// `more` is what else the answer says.
-priv fn Script.end(mut s: Script, reason: str, more: str = "") {
-    let id = std.mem.take(mut s.turn) ?? { return }
-    s.reply(id, "{\"stopReason\":\"$reason\"$more}")
-}
-
-priv fn Script.reply(mut s: Script, id: jsonrpc.Id, result: str) {
-    s.line("{\"jsonrpc\":\"2.0\",\"id\":${jsonrpc_id(id)},\"result\":$result}")
-}
-
-priv fn Script.refuse(mut s: Script, id: jsonrpc.Id, code: i32, message: str) {
-    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut s.output)
-    s.output.push_byte('\n')
-}
-
-priv fn Script.line(mut s: Script, text: str) {
-    s.output.push_str(text)
-    s.output.push_byte('\n')
-}
-
-priv fn jsonrpc_id(id: jsonrpc.Id) -> str {
-    let out = std.bytes.Bytes.new()
-    jsonrpc.encode_id_into(id, mut out)
-    std.text.from_utf8_lossy(out.view_of())
 }

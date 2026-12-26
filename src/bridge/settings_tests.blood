@@ -1,16 +1,16 @@
 namespace viz.bridge
 
-test "a report has one list whichever way a harness offers things" {
-    let modes = acp.Modes { current: acp.ModeId.new("ask"), available: [acp.Mode { id: acp.ModeId.new("ask"), name: "Ask", description: .None }] }
-    let options: Vec<acp.ConfigOption> = [
-        acp.ConfigOption {
-            id: acp.ConfigId.new("llm"), name: "LLM", description: .None, category: .Some(.Model),
-            kind: .Select { current: "a", options: .Grouped([acp.ConfigGroup { id: "g", name: "G", options: [acp.ConfigChoice { value: "a", name: "A", description: .None }] }]) },
+test "an option has the same key whatever a harness calls it, and one key is one option" {
+    let options: Vec<acp.v2.ConfigOption> = [
+        acp.v2.ConfigOption {
+            config_id: acp.ConfigId.new("llm"), name: "LLM", category: .Some(.Model)
+            kind: .Select { current: "a", options: .Grouped([acp.v2.ConfigGroup { group_id: "g", name: "G", options: [acp.v2.ConfigChoice { value: "a", name: "A", description: .None }] }]) }
         },
-        acp.ConfigOption { id: acp.ConfigId.new("fast"), name: "Fast", description: .None, category: .None, kind: .Boolean { current: true } },
+        acp.v2.ConfigOption { config_id: acp.ConfigId.new("small"), name: "Small LLM", category: .Some(.Model), kind: .Select { current: "b", options: .Ungrouped([]) } },
+        acp.v2.ConfigOption { config_id: acp.ConfigId.new("fast"), name: "Fast", kind: .Boolean { current: true } },
     ]
-    let all = settings_of(.Some(modes), options)
-    assert [s.key.clone() for s in all] == ["model", "fast", "mode"]
-    assert [s.current.clone() for s in all] == ["a", "true", "ask"]
-    assert [s.control for s in all] == [viz.settings.Control.Select, .Switch, .Mode]
+    let all = settings_of(options)
+    assert [s.key.clone() for s in all] == ["model", "small", "fast"]
+    assert [s.current.clone() for s in all] == ["a", "b", "true"]
+    assert [s.control for s in all] == [viz.settings.Control.Select, .Select, .Switch]
 }

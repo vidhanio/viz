@@ -17,7 +17,7 @@ pub fn Model.summary(s: Model) -> Summary {
                 .Tool { .. } => summary.tools += 1
                 .Usage { context } => summary.usage = .Some(context.clone())
                 .Took { tokens } => summary.cached = tokens.cached()
-                .Plan { steps } => summary.plan = steps.clone()
+                .Plan { steps, .. } => summary.plan = steps.clone()
                 _ => {}
             }
         }

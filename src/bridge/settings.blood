@@ -1,11 +1,11 @@
-/// Harnesses offer what there is to choose as config options, as modes, or as both. Here it is one list, with the same keys for all.
+/// Harnesses call the same options by their own names. Here they have the same keys for all.
 namespace viz.bridge
 
-/// Everything the harness offers, from both of the ways it can say so.
-fn settings_of(modes: Option<acp.Modes>, options: [acp.ConfigOption]) -> Vec<viz.settings.Setting> {
+/// Everything the harness offers.
+fn settings_of(options: [acp.v2.ConfigOption]) -> Vec<viz.settings.Setting> {
     let out: Vec<viz.settings.Setting> = []
     for option in options {
-        let id = option.id.as_str()
+        let id = option.config_id.as_str()
         let common = key_of(option.category, id)
         let key = if out.any({ s => s.key == common }) { id.clone() } else { common }
         match option.kind {
@@ -15,13 +15,6 @@ fn settings_of(modes: Option<acp.Modes>, options: [acp.ConfigOption]) -> Vec<viz
                 choices: [viz.settings.Choice { value: "true", name: "On" }, viz.settings.Choice { value: "false", name: "Off" }]
             })
         }
-    }
-    // A harness that has both keeps its modes only for older clients.
-    if modes is .Some(all) && !out.any({ s => s.key == viz.settings.MODE }) {
-        out.push(viz.settings.Setting {
-            key: viz.settings.MODE.clone(), name: "Mode", current: all.current.as_str(), id: "", control: .Mode
-            choices: [viz.settings.Choice { value: m.id.as_str(), name: m.name.clone(), hint: m.description.clone() } for m in all.available]
-        })
     }
     out
 }
@@ -35,7 +28,7 @@ priv fn key_of(category: Option<acp.ConfigCategory>, id: str) -> str {
     }
 }
 
-priv fn flat(choices: acp.ConfigChoices) -> Vec<viz.settings.Choice> {
+priv fn flat(choices: acp.v2.ConfigChoices) -> Vec<viz.settings.Choice> {
     match choices {
         .Ungrouped(all) => [choice(c) for c in all]
         .Grouped(groups) => {
@@ -46,4 +39,4 @@ priv fn flat(choices: acp.ConfigChoices) -> Vec<viz.settings.Choice> {
     }
 }
 
-priv fn choice(c: acp.ConfigChoice) -> viz.settings.Choice { viz.settings.Choice { value: c.value.clone(), name: c.name.clone(), hint: c.description.clone() } }
+priv fn choice(c: acp.v2.ConfigChoice) -> viz.settings.Choice { viz.settings.Choice { value: c.value.clone(), name: c.name.clone(), hint: c.description.clone() } }

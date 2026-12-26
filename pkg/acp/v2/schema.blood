@@ -1,0 +1,372 @@
+/// What ACP v2's messages hold, as its schema has it. The names of fields and values are those on the wire.
+///
+/// v2 tells of an entity by its id: the first update about one creates it, and later ones patch it.
+namespace acp.v2
+
+/// The first thing a client says.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Initialize {
+    pub protocol_version: i64 = 2
+    pub info: acp.Implementation
+    pub capabilities: ClientCapabilities = ClientCapabilities {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClientCapabilities {
+    @std.Json(omit_empty) pub auth: Option<ClientAuth> = .None
+    @std.Json(omit_empty) pub elicitation: Option<Elicitations> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClientAuth { @std.Json(omit_empty) pub terminal: Option<acp.Marker> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Elicitations {
+    @std.Json(omit_empty) pub form: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub url: Option<acp.Marker> = .None
+}
+
+/// Who the agent is and what it can do.
+@derive(Eq, Show)
+pub struct Initialized {
+    pub info: acp.Implementation
+    pub capabilities: AgentCapabilities
+    pub auth_methods: Vec<acp.AuthMethod>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AgentCapabilities {
+    /// It has sessions at all.
+    @std.Json(omit_empty) pub session: Option<SessionCapabilities> = .None
+    @std.Json(omit_empty) pub auth: Option<AgentAuth> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCapabilities {
+    @std.Json(omit_empty) pub prompt: Option<PromptCapabilities> = .None
+    @std.Json(omit_empty) pub mcp: Option<McpCapabilities> = .None
+    @std.Json(omit_empty) pub delete: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub additional_directories: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub system_prompt: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub options: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub title: Option<acp.Marker> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptCapabilities {
+    @std.Json(omit_empty) pub image: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub audio: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub embedded_context: Option<acp.Marker> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct McpCapabilities {
+    @std.Json(omit_empty) pub stdio: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub http: Option<acp.Marker> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AgentAuth { @std.Json(omit_empty) pub status: Option<acp.Marker> = .None }
+
+/// A server of tools for the agent to connect to.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum McpServer {
+    Http { name: str, url: str, @std.Json(omit_empty) headers: Vec<acp.HttpHeader> = [] }
+    Stdio { name: str, command: str, @std.Json(omit_empty) args: Vec<str> = [], @std.Json(omit_empty) env: Vec<acp.EnvVariable> = [] }
+}
+
+/// What an option of a session is to begin with.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InitialOption {
+    priv config_id: acp.ConfigId
+    @std.Json(rename: "type") priv kind: str
+    @std.Json(raw) priv value: str
+}
+
+pub fn InitialOption.new(id: acp.ConfigId, value: acp.ConfigValue) -> InitialOption {
+    InitialOption { config_id: id.clone(), kind: if value is .Boolean(_) { "boolean" } else { "id" }, value: value.json() }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewSession {
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty) pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty) pub system_prompt: Option<acp.SystemPrompt> = .None
+    @std.Json(omit_empty) pub config_options: Vec<InitialOption> = []
+}
+
+/// Opens an old session. The agent only tells of it again with a `replay_from`.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResumeSession {
+    pub session_id: acp.SessionId
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty) pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty) pub replay_from: Option<ReplayFrom> = .None
+    @std.Json(omit_empty) pub system_prompt: Option<acp.SystemPrompt> = .None
+    @std.Json(omit_empty) pub config_options: Vec<InitialOption> = []
+}
+
+/// Where a replay begins. `ReplayComplete` says where it ends.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ReplayFrom { Start }
+
+/// What a session offers.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Offers {
+    pub config_options: Vec<acp.Open<ConfigOption>> = []
+    pub available_commands: Vec<acp.Open<AvailableCommand>> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCreated { pub session_id: acp.SessionId, @std.Json(flatten) pub offers: Offers }
+
+/// One session configuration option and its current value.
+@derive(Eq, Show)
+pub struct ConfigOption {
+    pub config_id: acp.ConfigId
+    pub name: str
+    pub description: Option<str> = .None
+    pub category: Option<acp.ConfigCategory> = .None
+    pub kind: ConfigKind
+}
+
+/// The kind and current value of a configuration option.
+@derive(Eq, Show)
+pub enum ConfigKind {
+    Select { current: str, options: ConfigChoices }
+    Boolean { current: bool }
+}
+
+/// The choices a select option offers, flat or grouped as the agent sent them.
+@derive(Eq, Show)
+pub enum ConfigChoices { Ungrouped(Vec<ConfigChoice>), Grouped(Vec<ConfigGroup>) }
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigChoice {
+    pub value: str
+    pub name: str
+    pub description: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConfigGroup {
+    pub group_id: str
+    pub name: str
+    pub options: Vec<ConfigChoice>
+}
+
+/// Something the owner can call the agent to do.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum AvailableCommand {
+    Command { name: str, description: str, @std.Json(omit_empty) input: Option<acp.Open<CommandInput>> = .None }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum CommandInput { Text { hint: str } }
+
+/// The agent wants to do something that needs a yes.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Permission {
+    pub session_id: acp.SessionId
+    pub title: str
+    pub description: Option<str>
+    pub subject: Option<acp.Open<PermissionSubject>>
+    pub options: Vec<acp.Choice>
+}
+
+/// What a permission is about.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum PermissionSubject {
+    ToolCall { tool_call: ToolCallUpdate }
+    Command { command: str, cwd: str, tool_call_id: Option<acp.ToolCallId>, terminal_id: Option<acp.TerminalId> }
+}
+
+/// Creates a tool call or patches it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallUpdate {
+    pub tool_call_id: acp.ToolCallId
+    pub name: acp.Patch<str> = .Keep
+    pub title: acp.Patch<str> = .Keep
+    /// `Other` when cleared.
+    pub kind: acp.Patch<acp.ToolKind> = .Keep
+    /// `Pending` when cleared.
+    pub status: acp.Patch<acp.ToolStatus> = .Keep
+    pub content: acp.Patch<Vec<acp.Open<ToolContent>>> = .Keep
+    pub locations: acp.Patch<Vec<acp.Open<acp.ToolLocation>>> = .Keep
+    pub raw_input: acp.Patch<acp.Raw> = .Keep
+    pub raw_output: acp.Patch<acp.Raw> = .Keep
+    pub capabilities: acp.Patch<acp.Controls> = .Keep
+}
+
+/// Adds something to what a tool made.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallContentChunk {
+    pub tool_call_id: acp.ToolCallId
+    pub content: acp.Open<ToolContent>
+}
+
+/// Something a tool made.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum ToolContent {
+    Content { content: acp.Open<acp.ContentBlock> }
+    Diff { changes: Vec<acp.Open<DiffChange>>, patch: Option<DiffPatch> }
+    Terminal { terminal_id: acp.TerminalId }
+    Session { session_id: acp.SessionId }
+}
+
+/// What happened to one file.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "operation", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum DiffChange {
+    Add { path: str, file_type: Option<DiffFileType>, mime_type: Option<str> }
+    Delete { path: str, file_type: Option<DiffFileType>, mime_type: Option<str> }
+    Modify { path: str, file_type: Option<DiffFileType>, mime_type: Option<str> }
+    Move { old_path: str, path: str, file_type: Option<DiffFileType>, mime_type: Option<str> }
+    Copy { old_path: str, path: str, file_type: Option<DiffFileType>, mime_type: Option<str> }
+}
+
+@derive(Eq, Show, acp.Word)
+pub enum DiffFileType { Text, Binary, Directory, Symlink, Other(str) }
+
+/// The changes as text.
+@derive(Eq, Show, std.Json)
+pub struct DiffPatch { pub format: DiffPatchFormat, pub text: str }
+
+@derive(Eq, Show, acp.Word)
+pub enum DiffPatchFormat { GitPatch, Other(str) }
+
+/// Creates a terminal of the agent's or patches it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TerminalUpdate {
+    pub terminal_id: acp.TerminalId
+    pub command: acp.Patch<str> = .Keep
+    pub cwd: acp.Patch<str> = .Keep
+    pub output: acp.Patch<TerminalOutput> = .Keep
+    /// Any value says that it has exited.
+    pub exit_status: acp.Patch<ExitStatus> = .Keep
+    pub size: acp.Patch<TerminalSize> = .Keep
+    pub capabilities: acp.Patch<acp.Controls> = .Keep
+}
+
+/// All that a terminal printed, in base64.
+@derive(Eq, Show, std.Json)
+pub struct TerminalOutput { pub data: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExitStatus { pub exit_code: Option<i64>, pub signal: Option<str> }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TerminalSize { pub cols: u16, pub rows: u16 }
+
+/// Adds to what a terminal printed: bytes in base64, on their own.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TerminalOutputChunk { pub terminal_id: acp.TerminalId, pub data: str }
+
+/// Creates a message or puts other content in place of what it had.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Message {
+    pub message_id: acp.MessageId
+    pub content: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
+}
+
+/// Adds to a message.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ContentChunk {
+    pub message_id: acp.MessageId
+    pub content: acp.Open<acp.ContentBlock>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageUpdate {
+    pub used: acp.Patch<u64> = .Keep
+    pub size: acp.Patch<u64> = .Keep
+    pub cost: acp.Patch<acp.Cost> = .Keep
+}
+
+/// Creates a compaction or patches it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompactionUpdate {
+    pub compaction_id: acp.CompactionId
+    /// `InProgress` when cleared.
+    pub status: acp.Patch<acp.CompactionStatus> = .Keep
+    pub summary: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
+    pub error: acp.Patch<str> = .Keep
+}
+
+/// A draft, not in the stable schema. A place in the conversation that a session can be forked from or taken back to.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CursorUpdate {
+    pub cursor_id: acp.CursorId
+    pub capabilities: acp.Patch<CursorCapabilities> = .Keep
+    /// Where it is. Only the first update has to say so.
+    pub anchor: Option<acp.Raw>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CursorCapabilities {
+    @std.Json(omit_empty) pub fork: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub rewind: Option<acp.Marker> = .None
+}
+
+/// What happened in a session.
+@derive(Eq, Show)
+pub enum SessionUpdate {
+    UserMessage(Message)
+    UserMessageChunk(ContentChunk)
+    AgentMessage(Message)
+    AgentMessageChunk(ContentChunk)
+    AgentThought(Message)
+    AgentThoughtChunk(ContentChunk)
+    StateUpdate(acp.StateUpdate)
+    ToolCallUpdate(ToolCallUpdate)
+    ToolCallContentChunk(ToolCallContentChunk)
+    TerminalUpdate(TerminalUpdate)
+    TerminalOutputChunk(TerminalOutputChunk)
+    PlanUpdate(acp.Open<acp.Plan>)
+    PlanRemoved(acp.PlanId)
+    AvailableCommandsUpdate(Vec<acp.Open<AvailableCommand>>)
+    ConfigOptionUpdate(Vec<acp.Open<ConfigOption>>)
+    SessionInfoUpdate(acp.SessionInfoUpdate)
+    UsageUpdate(UsageUpdate)
+    Notice(acp.Notice)
+    CompactionUpdate(CompactionUpdate)
+    CompactionSummaryChunk(acp.CompactionSummaryChunk)
+    /// All of the history that was asked for has been told.
+    ReplayComplete
+    SubagentUpdate(acp.SubagentUpdate)
+    SessionMessage(acp.SessionMessage)
+    SessionMessageChunk(acp.SessionMessageChunk)
+    /// A draft, not in the stable schema.
+    TokenUsage(acp.TokenUsage)
+    /// A draft, not in the stable schema.
+    CursorUpdate(CursorUpdate)
+    /// An update this client doesn't know, as it was written.
+    Other { kind: str, json: str }
+}

@@ -17,7 +17,7 @@ pub struct Place {
     pub harness: viz.types.HarnessName
     pub config: viz.config.Harness
     pub cwd: str
-    pub origin: acp.Origin
+    pub origin: viz.bridge.Origin
     /// What the agent should know about where it runs.
     pub brief: Option<str> = .None
 }
@@ -51,11 +51,14 @@ pub const PATIENCE_NS: u64 = 10_000_000_000
 /// What went wrong with a harness, for its owner.
 pub fn why(e: acp.Error) -> str {
     match e {
-        .Refused { method, message } => "the harness refused $method: $message"
+        .Refused { method: "session/prompt", message, .. } => "the harness gave up: $message"
+        .Refused { method, message, .. } => "the harness refused $method: $message"
         .Protocol { message } => "the harness broke the protocol: $message"
         .Busy => "the harness was still busy"
         .ImageUnsupported => "the harness doesn't accept images"
-        .AuthRequired { methods } => "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}"
+        .AuthRequired { methods, .. } => "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}"
+        .DowngradeToV1 => "the harness only speaks ACP v1"
+        .UnsupportedVersion { offered } => "the harness speaks no version of ACP that viz does, only ${std.text.join(["v$v" for v in offered], ", ")}"
     }
 }
 

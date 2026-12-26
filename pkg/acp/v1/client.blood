@@ -1,0 +1,216 @@
+/// The client's side of ACP v1, without I/O: call a method and send what `take_output` returns, then feed it the agent's lines.
+/// Each method is one message. What to do with the answers, and what to try instead of a refused request, is up to the caller.
+namespace acp.v1
+
+/// Something the agent said, in the order it said it.
+@derive(Eq, Show)
+pub enum Event {
+    /// It did what `request` asked. A refused one is an `acp.Error` instead.
+    Answered { request: jsonrpc.Id, answer: Answer }
+    Update { session: acp.SessionId, update: SessionUpdate }
+    /// Answer with `choose`.
+    Permission { id: jsonrpc.Id, permission: Permission }
+    /// Answer with `submit`.
+    Elicitation { id: jsonrpc.Id, elicitation: acp.Elicitation }
+    /// The owner is done at the page that a question sent them to.
+    ElicitationComplete(acp.ElicitationId)
+    /// It no longer waits for this answer, and was told so.
+    Withdrawn(jsonrpc.Id)
+    AuthStatus(acp.AuthStatus)
+}
+
+@derive(Eq, Show)
+pub enum Answer {
+    Initialized(Initialized)
+    Created(SessionCreated)
+    Loaded(Offers)
+    Resumed(Offers)
+    Options(Offers)
+    Sessions(acp.SessionList)
+    /// All the options, as they now are.
+    ConfigSet(Vec<acp.Open<ConfigOption>>)
+    ModeSet
+    /// The title as the agent took it.
+    TitleSet(str)
+    Closed
+    Deleted
+    Prompted(Prompted)
+    Authenticated
+    LoggedOut
+    AuthStatus(acp.AuthStatus)
+}
+
+/// A request the agent has yet to answer.
+@derive(Eq)
+priv enum Sent {
+    Initialize, New, Load, Resume, List, Options, SetConfigOption, SetMode, SetTitle, Close, Delete, Prompt(acp.SessionId)
+    Authenticate, Logout, AuthStatus
+}
+
+priv fn Sent.method(sent: Sent) -> str {
+    match sent {
+        .Initialize => "initialize"
+        .New => "session/new"
+        .Load => "session/load"
+        .Resume => "session/resume"
+        .List => "session/list"
+        .Options => "session/options"
+        .SetConfigOption => "session/set_config_option"
+        .SetMode => "session/set_mode"
+        .SetTitle => "session/set_title"
+        .Close => "session/close"
+        .Delete => "session/delete"
+        .Prompt(_) => "session/prompt"
+        .Authenticate => "authenticate"
+        .Logout => "logout"
+        .AuthStatus => "auth/status"
+    }
+}
+
+pub struct Client {
+    priv rpc: acp.Rpc<Sent>
+    /// What the agent said of itself, once it did.
+    priv agent: Option<Initialized> = .None
+}
+
+pub fn Client.new() -> Client { Client { rpc: acp.Rpc.new() } }
+
+/// Hands over the bytes to write to the agent, leaving none behind.
+pub fn Client.take_output(mut c: Client) -> std.bytes.Bytes { c.rpc.take_output() }
+
+/// The first request. The others wait until it is answered.
+pub fn Client.initialize(mut c: Client, params: Initialize) -> jsonrpc.Id fails { acp.Error } {
+    if c.agent is .Some(_) || c.rpc.awaits({ sent => sent is .Initialize }) { fail .Busy }
+    c.rpc.send("initialize", params, .Initialize)?
+}
+
+pub fn Client.new_session(mut c: Client, params: NewSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .New)? }
+
+pub fn Client.load_session(mut c: Client, params: LoadSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .Load)? }
+
+pub fn Client.resume_session(mut c: Client, params: ResumeSession) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .Resume)? }
+
+pub fn Client.list_sessions(mut c: Client, params: acp.ListSessions) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .List)? }
+
+pub fn Client.session_options(mut c: Client, params: acp.SessionOptions) -> jsonrpc.Id fails { acp.Error } { c.ask(params, .Options)? }
+
+pub fn Client.set_config_option(mut c: Client, session: acp.SessionId, option: acp.ConfigId, value: acp.ConfigValue) -> jsonrpc.Id fails { acp.Error } {
+    c.ask(SetConfigOption { session_id: session.clone(), option: InitialOption.new(option, value) }, .SetConfigOption)?
+}
+
+pub fn Client.set_mode(mut c: Client, session: acp.SessionId, mode: acp.ModeId) -> jsonrpc.Id fails { acp.Error } {
+    c.ask(SetMode { session_id: session.clone(), mode_id: mode.clone() }, .SetMode)?
+}
+
+pub fn Client.set_title(mut c: Client, session: acp.SessionId, title: str) -> jsonrpc.Id fails { acp.Error } {
+    c.ask(acp.SetTitle { session_id: session.clone(), title: title.clone() }, .SetTitle)?
+}
+
+pub fn Client.close_session(mut c: Client, session: acp.SessionId) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.OfSession { session_id: session.clone() }, .Close)? }
+
+pub fn Client.delete_session(mut c: Client, session: acp.SessionId) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.OfSession { session_id: session.clone() }, .Delete)? }
+
+/// Starts a turn, which lasts until the answer. A session has one at a time.
+pub fn Client.prompt(mut c: Client, session: acp.SessionId, blocks: Vec<acp.ContentBlock>) -> jsonrpc.Id fails { acp.Error } {
+    let .Some(agent) = c.agent else { fail .Busy }
+    if c.rpc.awaits({ sent => sent == .Prompt(session.clone()) }) { fail .Busy }
+    if !agent.capabilities.prompt_capabilities.image && blocks.any({ b => b is .Image { .. } }) { fail .ImageUnsupported }
+    c.ask(acp.Prompt { session_id: session.clone(), prompt: blocks.clone() }, .Prompt(session.clone()))?
+}
+
+/// Asks the agent to stop the session's turn, which still ends with an answer. The protocol wants every open question of the
+/// session answered as cancelled along with it.
+pub fn Client.cancel(mut c: Client, session: acp.SessionId) fails { acp.Error } {
+    if c.agent is .None { fail .Busy }
+    c.rpc.notify("session/cancel", acp.OfSession { session_id: session.clone() })?
+    c.rpc.drop_questions(session)
+}
+
+pub fn Client.authenticate(mut c: Client, method: acp.AuthMethodId) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.OfMethod { method_id: method.clone() }, .Authenticate)? }
+
+pub fn Client.logout(mut c: Client) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.Nothing {}, .Logout)? }
+
+pub fn Client.auth_status(mut c: Client) -> jsonrpc.Id fails { acp.Error } { c.ask(acp.Nothing {}, .AuthStatus)? }
+
+/// Tells the agent not to bother with a request. It still answers it.
+pub fn Client.cancel_request(mut c: Client, request: jsonrpc.Id) fails { acp.Error } { c.rpc.cancel_request(request)? }
+
+/// Answers a permission request; no choice declines it. A request is answered at most once.
+pub fn Client.choose(mut c: Client, id: jsonrpc.Id, choice: Option<acp.ChoiceId>) { c.rpc.choose(id, choice) }
+
+/// Answers a question. It is answered at most once.
+pub fn Client.submit(mut c: Client, id: jsonrpc.Id, answer: acp.ElicitationAnswer) { c.rpc.submit(id, answer) }
+
+/// Who the agent is and what it can do, once it was asked.
+pub fn Client.agent(c: Client) -> Option<Initialized> { c.agent.clone() }
+
+/// Reads one line from the agent. What it answers to nothing, or this client can't do, is no event.
+pub fn Client.receive(mut c: Client, line: [u8]) -> Option<Event> fails { acp.Error } {
+    match c.rpc.hear(line)? {
+        .Answer { request, sent, result } => .Some(.Answered { request: request.clone(), answer: c.settle(sent, result)? })
+        .Refusal { request, sent, error } => fail acp.refusal(request, sent.method(), error, if c.agent is .Some(agent) { agent.auth_methods.clone() } else { [] })
+        .Request(request) => c.asked(request)?
+        .Notification { method, params } => match method {
+            "session/update" => {
+                let acp.UpdateParams { session_id, update } = acp.read<acp.UpdateParams>(params)?
+                .Some(.Update { session: session_id, update: SessionUpdate.read(update.text)? })
+            }
+            "elicitation/complete" => .Some(.ElicitationComplete(acp.read<acp.OfElicitation>(params)?.elicitation_id))
+            "auth/status_update" => .Some(.AuthStatus(acp.read<acp.AuthStatus>(params)?))
+            "$$/cancel_request" => c.rpc.withdraw(params)?.map({ move id => Event.Withdrawn(id) })
+            _ => .None
+        }
+        .Stray => .None
+    }
+}
+
+priv fn Client.ask<P: std.Json>(mut c: Client, params: P, move sent: Sent) -> jsonrpc.Id fails { acp.Error } {
+    if c.agent is .None { fail .Busy }
+    c.rpc.send(sent.method(), params, sent.clone())?
+}
+
+priv fn Client.settle(mut c: Client, sent: Sent, result: str) -> Answer fails { acp.Error } {
+    match sent {
+        .Initialize => {
+            let agent = Initialized.read(result)?
+            c.agent = .Some(agent.clone())
+            .Initialized(agent)
+        }
+        .New => .Created(acp.read<SessionCreated>(result)?)
+        .Load => .Loaded(acp.read<Offers>(result)?)
+        .Resume => .Resumed(acp.read<Offers>(result)?)
+        .Options => .Options(acp.read<Offers>(result)?)
+        .List => .Sessions(acp.read<acp.SessionList>(result)?)
+        .SetConfigOption => .ConfigSet(acp.read<ConfigOptions>(result)?.config_options)
+        .SetMode => .ModeSet
+        .SetTitle => .TitleSet(acp.read<acp.Titled>(result)?.title)
+        .Close => .Closed
+        .Delete => .Deleted
+        .Prompt(_) => .Prompted(acp.read<Prompted>(result)?)
+        .Authenticate => .Authenticated
+        .Logout => .LoggedOut
+        .AuthStatus => .AuthStatus(acp.read<acp.AuthStatus>(result)?)
+    }
+}
+
+/// A request from the agent: a question for the owner, or something this client never said it can do.
+priv fn Client.asked(mut c: Client, request: jsonrpc.Request) -> Option<Event> fails { acp.Error } {
+    let params = request.params ?? "{}"
+    match request.method {
+        "session/request_permission" => {
+            let permission = acp.read<Permission>(params)?
+            c.rpc.questions.push(acp.Question { id: request.id.clone(), kind: .Permission, session: .Some(permission.session_id.clone()) })
+            .Some(.Permission { id: request.id.clone(), permission })
+        }
+        "elicitation/create" => {
+            let elicitation = acp.Elicitation.read(params)?
+            let session: Option<acp.SessionId> = if elicitation.scope is .Session { session, .. } { .Some(session.clone()) } else { .None }
+            c.rpc.questions.push(acp.Question { id: request.id.clone(), kind: .Form, session })
+            .Some(.Elicitation { id: request.id.clone(), elicitation })
+        }
+        method => {
+            c.rpc.refuse(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "the client does not offer $method")
+            .None
+        }
+    }
+}

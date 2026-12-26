@@ -69,10 +69,12 @@ priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
         let Kept { session, link, since, .. } = move kept
         return Kept { place: place.clone(), session, link, since }
     }
-    begin_session(place)?
+    let version = shelf.with_mutex { mut s => s.version(place.harness) }
+    begin_session(place, version)?
 }
 
 priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, move kept: Kept<viz.run.Process>) needs { std.Log, std.sys.Clock, std.sys.Process } {
+    shelf.with_mutex { mut s => s.learn(kept) }
     if !kept.session.is_idle() { end(move kept); return }
     let Kept { place, session, link, .. } = move kept
     let used = Kept { place, session, link, since: std.sys.Clock.now() }
@@ -80,8 +82,8 @@ priv fn keep_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
     end_all(move gone)
 }
 
-priv fn begin_session(place: viz.run.Place) -> Kept<viz.run.Process> needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
-    let session = viz.run.Session.open(place) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
+priv fn begin_session(place: viz.run.Place, version: acp.ProtocolVersion) -> Kept<viz.run.Process> needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
+    let session = viz.run.Session.open(place, version) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
     let link = viz.run.Process.start(place) catch { std.sys.IoError { kind, path } => fail viz.workspace.NotOpened { why: "$path: ${kind.message()}" } }
     log_harness("started", place)
     Kept { place: place.clone(), session, link, since: std.sys.Clock.now() }

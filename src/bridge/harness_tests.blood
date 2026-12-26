@@ -1,20 +1,42 @@
 namespace viz.bridge
 
-/// What a harness that does `order` says once it is open, one line at a time.
-priv fn hears(order: str) -> Vec<Said> fails { acp.Error } {
-    let h = Harness.open("/work", .New, .None)?
-    let script = acp.Script.new()
+/// Takes what the client sent, and returns the answers, one line each.
+priv fn reply(mut script: acp.Script, bytes: std.bytes.Bytes) -> Vec<str> {
+    for line in std.text.lines(std.text.from_utf8_lossy(bytes.view_of())) { if script.receive(line) is .Run { command } { script.ran("ran $command") } }
+    [line.clone() for line in std.text.lines(std.text.from_utf8_lossy(script.take_output().view_of()))]
+}
+
+/// Everything said until neither has anything to say.
+priv fn settle(mut h: Harness, mut p: acp.Script) -> Vec<Said> fails { acp.Error } {
     let out: Vec<Said> = []
-    let asked = false
-    // The handshake takes two rounds, and the prompt one more.
-    for _ in 0..4 {
-        for line in std.text.lines(std.text.from_utf8_lossy(h.take_output().view_of())) { let _ = script.receive(line) }
-        for line in std.text.lines(std.text.from_utf8_lossy(script.take_output().view_of())) {
-            for said in h.receive(line)? {
-                if said is .Opened(_) { h.prompt(order, true)?; asked = true } else if asked { out.push(said.clone()) }
-            }
+    loop {
+        let lines = reply(mut p, h.take_output())
+        if lines.is_empty() { return out }
+        for line in lines { out.append_move(h.receive(line)?) }
+    }
+}
+
+priv fn opened(version: acp.ProtocolVersion, origin: Origin = .New, brief: Option<str> = .None, takes_instructions: bool = true) -> (Harness, acp.Script, Vec<Said>) fails { acp.Error } {
+    let h = Harness.open("/work", origin, brief, version)?
+    let p = acp.Script.new(version, takes_instructions)
+    let said = settle(mut h, mut p)?
+    (h, p, said)
+}
+
+/// What a harness says to `order`, and to an owner who grants, fills in `{}` or, told to `cancel`, stops it.
+priv fn hears(order: str, version: acp.ProtocolVersion = .V2, cancel: bool = false) -> Vec<Said> fails { acp.Error } {
+    let (h, p, _) = opened(version)?
+    let out = h.prompt(order, true)?
+    out.append_move(settle(mut h, mut p)?)
+    if cancel { h.cancel()? }
+    else if !out.is_empty() {
+        match out[out.len() - 1] {
+            .News(.Permission { id, choices, .. }) => out.append_move(h.choose(id, .Some(choices[0].id.clone())))
+            .News(.Form { id, .. }) => out.append_move(h.submit(id, .Some("{}")))
+            _ => {}
         }
     }
+    out.append_move(settle(mut h, mut p)?)
     out
 }
 
@@ -36,6 +58,196 @@ priv fn reads(order: str) -> Vec<str> fails { acp.Error } {
     out
 }
 
+test "a harness says the same whichever version of ACP it speaks" {
+    for order in ["hello", "preview", "compact", "shrink", "/compact", "ask", "survey", "choose", "options", "brief", "replan", "announce", "terminal", "run jq", "work jq", "wait-cancel", "hang"] {
+        let (old, new) = (hears(order, .V1)?, hears(order, .V2)?)
+        assert "$order: $old" == "$order: $new"
+        assert !new.is_empty() && new[0] == .State(.Running)
+    }
+}
+
+test "a turn that is cancelled ends the same way in either version, also in the middle of a question" {
+    for order in ["wait-cancel", "ask", "choose", "work jq"] {
+        let (old, new) = (hears(order, .V1, true)?, hears(order, .V2, true)?)
+        assert old == new && new[new.len() - 1] == .State(.Idle { cancelled: true })
+    }
+}
+
+test "a question is told apart from work, and answering it goes on" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let states: Vec<State> = []
+        for said in hears("choose", version)? { if said is .State(state) { states.push(state) } }
+        assert states == [.Running, .RequiresAction, .Running, .Idle { cancelled: false }]
+    }
+}
+
+priv fn failure(version: acp.ProtocolVersion) -> str fails { acp.Error } { try { let _ = hears("break", version)?; "none" } catch { acp.Error.Refused { method, message, .. } => "$method: $message", _ => ? } }
+
+test "a turn that fails says why in either version" {
+    assert failure(.V1)? == "session/prompt: the model is gone" && failure(.V2)? == failure(.V1)?
+}
+
+test "a session opens, resumes or is replaced the same way in either version, and history isn't news" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let id = acp.SessionId.new("scripted")
+        let (_, _, fresh) = opened(version)?
+        let (h, _, known) = opened(version, .Resume(id.clone()))?
+        let (_, _, lost) = opened(version, .Resume(acp.SessionId.new("gone")))?
+        assert fresh == [.Opened(id.clone())] && known == fresh && lost == fresh
+        assert [s.key.clone() for s in h.settings()] == ["model", "effort", "mode"]
+    }
+}
+
+test "settings change the same way in either version" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, p, _) = opened(version)?
+        h.set(viz.settings.Step { id: "model", value: "large", control: .Select })?
+        assert h.is_setting()
+        assert settle(mut h, mut p)? == [.Settings] && !h.is_setting() && h.settings()[0].current == "large"
+    }
+}
+
+test "a harness only claims what its version has" {
+    let (old, _, _) = opened(.V1)?
+    let (new, _, _) = opened(.V2)?
+    assert old.capabilities() == Capabilities { instructions: true, titles: true }
+    assert new.capabilities() == Capabilities { instructions: true, titles: true, states: true, stops_tools: true }
+}
+
+test "instructions go where the harness takes them, in either version" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        let (h, p, _) = opened(version, .New, .Some("be kind"))?
+        let _ = h.prompt("brief", true)?
+        assert settle(mut h, mut p)?.contains(.News(.Text("told: be kind")))
+        let (h, p, _) = opened(version, .New, .Some("be kind"), false)?
+        let _ = h.prompt("hi", true)?
+        assert settle(mut h, mut p)?.contains(.News(.Text("echo: ${with_brief("hi", .Some("be kind"))}")))
+    }
+}
+
+/// A harness past its handshake, whose lines a test writes itself.
+priv fn by_hand(version: acp.ProtocolVersion, origin: Origin, agent: str) -> Harness fails { acp.Error } {
+    let h = Harness.open("/work", origin, .None, version)?
+    let _ = h.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$agent}")?
+    h
+}
+
+priv fn method_of(mut h: Harness) -> str {
+    let line = std.text.from_utf8_lossy(h.take_output().view_of())
+    let last = std.text.rsplit_once(line, "\"method\":\"") ?? return "none"
+    let end = std.text.find(last.after, "\"") ?? 0
+    last.after[..end].clone()
+}
+
+test "a v1 harness resumes, or else loads, or else starts anew" {
+    let old = Origin.Resume(acp.SessionId.new("old"))
+    let h = by_hand(.V1, old, r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}"#)?
+    assert method_of(mut h) == "session/resume"
+    assert h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}"#)? == [] && method_of(mut h) == "session/load"
+    assert h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"no"}}"#)? == [] && method_of(mut h) == "session/new"
+    assert h.receive(r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s2"}}"#)? == [.Opened(acp.SessionId.new("s2"))]
+    let h = by_hand(.V1, old, r#"{"protocolVersion":1}"#)?
+    assert method_of(mut h) == "session/new"
+}
+
+test "a v1 harness that is loading tells its settings, and its history is dropped" {
+    let h = by_hand(.V1, .Resume(acp.SessionId.new("old")), r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}"#)?
+    assert h.receive(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before"}}}}"#)? == []
+    assert h.receive(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"loud","name":"Loud","type":"boolean","currentValue":true},{"type":"radio"}]}}}"#)? == [.Settings]
+    assert h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)? == [.Opened(acp.SessionId.new("old"))]
+    assert [s.key.clone() for s in h.settings()] == ["loud"]
+}
+
+test "modes are a setting of their own, but only for a v1 harness that has no such option" {
+    let h = by_hand(.V1, .New, r#"{"protocolVersion":1}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"plan","name":"Plan"}]}}}"#)?
+    let _ = h.take_output()
+    assert h.settings().len() == 1 && h.settings()[0].key == viz.settings.MODE && h.settings()[0].control == .Mode
+    h.set(viz.settings.Step { id: "", value: "plan", control: .Mode })?
+    assert method_of(mut h) == "session/set_mode" && h.is_setting()
+    assert h.receive(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)? == [.Settings] && h.settings()[0].current == "plan" && !h.is_setting()
+}
+
+priv fn answers(agent: str) -> str fails { acp.Error } { try { let _ = by_hand(.V2, .New, agent)?; "fine" } catch { acp.Error.DowngradeToV1 => "v1", acp.Error.UnsupportedVersion { .. } => "none", _ => ? } }
+
+test "a harness of v2 that answers in v1 is to be asked again in v1, and any other version is refused" {
+    assert answers(r#"{"protocolVersion":1}"#)? == "v1" && answers(r#"{"protocolVersion":9}"#)? == "none"
+    let h = Harness.open("/work", .New, .None)?
+    let old = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"no","data":{"requested":2,"supported":[1]}}}"#)?; false } catch { acp.Error.DowngradeToV1 => true, _ => ? }
+    assert old
+}
+
+test "a lost v2 session is replaced, but no other refusal is hidden" {
+    let agent = r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("old")), agent)?
+    assert method_of(mut h) == "session/resume"
+    let refused = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"busy"}}"#)?; false } catch { acp.Error.Refused { .. } => true, _ => ? }
+    assert refused
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("old")), agent)?
+    let _ = h.take_output()
+    assert h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"gone"}}"#)? == [] && method_of(mut h) == "session/new"
+}
+
+/// A v2 harness with session `s` open, asked something as request 3.
+priv fn prompted() -> Harness fails { acp.Error } {
+    let h = by_hand(.V2, .New, r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+    let _ = h.prompt("go", true)?
+    let _ = h.take_output()
+    h
+}
+
+priv fn tells(mut h: Harness, update: str, session: str = "s") -> Vec<Said> fails { acp.Error } {
+    h.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":$update}}")?
+}
+
+priv const RUNNING: str = r#"{"sessionUpdate":"state_update","state":"running"}"#
+priv const IDLE: str = r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}"#
+priv const RECEIPT: str = r#"{"jsonrpc":"2.0","id":3,"result":{"messageId":"m"}}"#
+
+test "a v2 turn ends once its prompt was taken and the work on it is done, whichever is told first" {
+    let done: Vec<Said> = [.State(.Idle { cancelled: false })]
+    let h = prompted()?
+    // About something older.
+    assert tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, RUNNING)? == [] && tells(mut h, RUNNING, "helper")? == []
+    assert tells(mut h, IDLE, "helper")? == [] && tells(mut h, IDLE)? == done && tells(mut h, IDLE)? == []
+
+    let h = prompted()?
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == done
+}
+
+test "a state viz doesn't know is no rest" {
+    let h = prompted()?
+    let _ = h.receive(RECEIPT)?
+    assert tells(mut h, r#"{"sessionUpdate":"state_update","state":"dreaming"}"#)? == [.State(.Running)]
+    assert tells(mut h, r#"{"sessionUpdate":"state_update","state":"unknown"}"#)? == []
+}
+
+test "a v2 message is read once, whether it comes in parts, whole or both" {
+    let h = prompted()?
+    assert tells(mut h, r#"{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"Hel"}}"#)? == [.News(.Text("Hel"))]
+    assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#)? == [.News(.Text("lo"))]
+    assert tells(mut h, r#"{"sessionUpdate":"agent_message","messageId":"a","content":[{"type":"text","text":"Hello"}]}"#)? == []
+    assert tells(mut h, r#"{"sessionUpdate":"agent_thought","messageId":"b","content":[{"type":"text","text":"Hm"}]}"#)? == [.News(.Thought("Hm"))]
+}
+
+test "a v2 tool call is patched, and one whose terminal failed has failed" {
+    let h = prompted()?
+    let id = acp.ToolCallId.new("t")
+    let run = viz.tool.Act.Run { command: "make" }
+    assert tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"content":[{"type":"terminal","terminalId":"x"}]}"#)?
+        == [.News(.Tool { id: id.clone(), act: run.clone(), status: .InProgress })]
+    assert tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"x","exitStatus":{"exitCode":2}}"#)? == []
+    assert tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#)? == [.News(.Tool { id: id.clone(), act: run, status: .Failed }), .Wrote(id)]
+}
+
+test "a v2 usage is patched, and says nothing until it is whole" {
+    let h = prompted()?
+    assert tells(mut h, r#"{"sessionUpdate":"usage_update","used":10}"#)? == []
+    assert tells(mut h, r#"{"sessionUpdate":"usage_update","size":200000}"#)? == [.News(.Context(usage(10)))]
+}
+
 test "a compaction reads the same whether the harness tells or it only shows" {
     let story = ["Context compacted  180k → 12k", "Where were we?", "95% cached"]
     assert reads("compact")? == story
@@ -55,7 +267,7 @@ test "a harness that speaks of compactions is taken at its word" {
     assert r.now(usage(20_000)).len() == 2
     // One that says nothing useful is no sign of anything.
     assert r.now(usage(0)).len() == 1 && r.now(usage(20_000)).len() == 1
-    let _ = r.compacting(acp.Compaction { id: acp.CompactionId.new("c"), status: .InProgress, error: .None })
+    let _ = r.compacting(acp.CompactionId.new("c"), .InProgress, .None)
     assert r.now(usage(1000)).len() == 1
 }
 

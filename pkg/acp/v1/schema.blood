@@ -1,0 +1,326 @@
+/// What ACP v1's messages hold, as its schema has it. The names of fields and values are those on the wire.
+namespace acp.v1
+
+/// The first thing a client says.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Initialize {
+    pub protocol_version: i64 = 1
+    pub client_capabilities: ClientCapabilities = ClientCapabilities {}
+    @std.Json(omit_empty) pub client_info: Option<acp.Implementation> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClientCapabilities {
+    pub fs: FileSystem = FileSystem {}
+    pub terminal: bool = false
+    @std.Json(omit_empty) pub session: Option<ClientSession> = .None
+    @std.Json(omit_empty) pub subagents: Option<acp.Marker> = .None
+    /// It takes `PlanUpdate` and `PlanRemoved`. An agent sends the older `Plan` to one that doesn't.
+    @std.Json(omit_empty) pub plan: Option<acp.Marker> = .None
+    pub auth: ClientAuth = ClientAuth {}
+    @std.Json(omit_empty) pub elicitation: Option<Elicitations> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileSystem { pub read_text_file: bool = false, pub write_text_file: bool = false }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClientAuth { pub terminal: bool = false }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClientSession {
+    @std.Json(omit_empty) pub compaction: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub config_options: Option<ConfigToggles> = .None
+    @std.Json(omit_empty) pub notices: Option<acp.Marker> = .None
+    /// A draft, not in the stable schema: it takes `TokenUsage`.
+    @std.Json(omit_empty) pub token_usage: Option<acp.Marker> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ConfigToggles { @std.Json(omit_empty) pub boolean: Option<acp.Marker> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Elicitations {
+    @std.Json(omit_empty) pub form: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub url: Option<acp.Marker> = .None
+}
+
+/// Who the agent is and what it can do.
+@derive(Eq, Show)
+pub struct Initialized {
+    pub capabilities: AgentCapabilities
+    pub auth_methods: Vec<acp.AuthMethod>
+    pub info: Option<acp.Implementation>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AgentCapabilities {
+    pub load_session: bool = false
+    pub prompt_capabilities: PromptCapabilities = PromptCapabilities {}
+    pub mcp_capabilities: McpCapabilities = McpCapabilities {}
+    pub session_capabilities: SessionCapabilities = SessionCapabilities {}
+    pub auth: AgentAuth = AgentAuth {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptCapabilities { pub image: bool = false, pub audio: bool = false, pub embedded_context: bool = false }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct McpCapabilities { pub http: bool = false, pub sse: bool = false }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCapabilities {
+    @std.Json(omit_empty) pub list: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub delete: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub additional_directories: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub system_prompt: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub options: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub title: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub resume: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub close: Option<acp.Marker> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AgentAuth {
+    @std.Json(omit_empty) pub status: Option<acp.Marker> = .None
+    @std.Json(omit_empty) pub logout: Option<acp.Marker> = .None
+}
+
+/// A server of tools for the agent to connect to.
+@derive(Eq, Show)
+pub enum McpServer {
+    Http { name: str, url: str, headers: Vec<acp.HttpHeader> }
+    Sse { name: str, url: str, headers: Vec<acp.HttpHeader> }
+    Stdio { name: str, command: str, args: Vec<str>, env: Vec<acp.EnvVariable> }
+}
+
+/// What an option of a session is to begin with.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InitialOption {
+    priv config_id: acp.ConfigId
+    @std.Json(rename: "type", omit_empty) priv kind: str = ""
+    @std.Json(raw) priv value: str
+}
+
+/// Only a boolean says its type.
+pub fn InitialOption.new(id: acp.ConfigId, value: acp.ConfigValue) -> InitialOption {
+    InitialOption { config_id: id.clone(), kind: if value is .Boolean(_) { "boolean" } else { "" }, value: value.json() }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewSession {
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty) pub system_prompt: Option<acp.SystemPrompt> = .None
+    @std.Json(omit_empty) pub config_options: Vec<InitialOption> = []
+}
+
+/// Opens an old session. The agent tells all of it again before it answers.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LoadSession {
+    pub session_id: acp.SessionId
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty) pub system_prompt: Option<acp.SystemPrompt> = .None
+    @std.Json(omit_empty) pub config_options: Vec<InitialOption> = []
+}
+
+/// Opens an old session without telling any of it again.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResumeSession {
+    pub session_id: acp.SessionId
+    pub cwd: str
+    @std.Json(omit_empty) pub additional_directories: Vec<str> = []
+    @std.Json(omit_empty) pub mcp_servers: Vec<McpServer> = []
+    @std.Json(omit_empty) pub system_prompt: Option<acp.SystemPrompt> = .None
+    @std.Json(omit_empty) pub config_options: Vec<InitialOption> = []
+}
+
+/// What a session offers. `None` where the agent doesn't say.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Offers {
+    pub modes: Option<Modes>
+    pub config_options: Option<Vec<acp.Open<ConfigOption>>>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SessionCreated { pub session_id: acp.SessionId, @std.Json(flatten) pub offers: Offers }
+
+/// The agent's modes and which one is current.
+@derive(Eq, Show, std.Json)
+pub struct Modes {
+    @std.Json(rename: "currentModeId")
+    pub current: acp.ModeId
+    @std.Json(rename: "availableModes")
+    pub available: Vec<Mode>
+}
+
+/// One mode the agent can work in.
+@derive(Eq, Show, std.Json)
+pub struct Mode {
+    pub id: acp.ModeId
+    pub name: str
+    pub description: Option<str>
+}
+
+/// One session configuration option and its current value.
+@derive(Eq, Show)
+pub struct ConfigOption {
+    pub id: acp.ConfigId
+    pub name: str
+    pub description: Option<str> = .None
+    pub category: Option<acp.ConfigCategory> = .None
+    pub kind: ConfigKind
+}
+
+/// The kind and current value of a configuration option.
+@derive(Eq, Show)
+pub enum ConfigKind {
+    Select { current: str, options: ConfigChoices }
+    Boolean { current: bool }
+}
+
+/// The choices a select option offers, flat or grouped as the agent sent them.
+@derive(Eq, Show)
+pub enum ConfigChoices { Ungrouped(Vec<ConfigChoice>), Grouped(Vec<ConfigGroup>) }
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigChoice {
+    pub value: str
+    pub name: str
+    pub description: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigGroup {
+    @std.Json(rename: "group")
+    pub id: str
+    pub name: str
+    pub options: Vec<ConfigChoice>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Prompted {
+    pub stop_reason: acp.StopReason
+    /// What the turn took. The schema has dropped this, and agents still send it.
+    pub usage: Option<acp.Open<acp.Tokens>>
+}
+
+/// The agent wants to do something that needs a yes.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Permission {
+    pub session_id: acp.SessionId
+    pub tool_call: ToolCallUpdate
+    pub options: Vec<acp.Choice>
+}
+
+/// A tool call, all of it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCall {
+    pub tool_call_id: acp.ToolCallId
+    pub title: str
+    pub name: Option<str>
+    /// `Other` if it doesn't say.
+    pub kind: Option<acp.ToolKind>
+    /// `Pending` if it doesn't say.
+    pub status: Option<acp.ToolStatus>
+    pub content: Option<Vec<acp.Open<ToolContent>>>
+    pub locations: Option<Vec<acp.Open<acp.ToolLocation>>>
+    pub raw_input: Option<acp.Raw>
+    pub raw_output: Option<acp.Raw>
+}
+
+/// What changed about a tool call. `None` didn't: v1 can't clear anything.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolCallUpdate {
+    pub tool_call_id: acp.ToolCallId
+    pub title: Option<str>
+    pub name: Option<str>
+    pub kind: Option<acp.ToolKind>
+    pub status: Option<acp.ToolStatus>
+    pub content: Option<Vec<acp.Open<ToolContent>>>
+    pub locations: Option<Vec<acp.Open<acp.ToolLocation>>>
+    pub raw_input: Option<acp.Raw>
+    pub raw_output: Option<acp.Raw>
+}
+
+/// Something a tool made.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum ToolContent {
+    Content { content: acp.Open<acp.ContentBlock> }
+    Diff { path: str, old_text: Option<str>, new_text: str }
+    Terminal { terminal_id: acp.TerminalId }
+    Session { session_id: acp.SessionId }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ContentChunk {
+    pub content: acp.Open<acp.ContentBlock>
+    pub message_id: Option<acp.MessageId>
+}
+
+/// A command the agent can run. `input` is there if it takes any.
+@derive(Eq, Show, std.Json)
+pub struct AvailableCommand { pub name: str, pub description: str, pub input: Option<CommandInput> }
+
+@derive(Eq, Show, std.Json)
+pub struct CommandInput { pub hint: str = "" }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompactionUpdate {
+    pub compaction_id: acp.CompactionId
+    pub status: acp.CompactionStatus
+    pub summary: acp.Patch<Vec<acp.Open<acp.ContentBlock>>> = .Keep
+    pub error: acp.Patch<str> = .Keep
+}
+
+/// What happened in a session.
+@derive(Eq, Show)
+pub enum SessionUpdate {
+    UserMessageChunk(ContentChunk)
+    AgentMessageChunk(ContentChunk)
+    AgentThoughtChunk(ContentChunk)
+    ToolCall(ToolCall)
+    ToolCallUpdate(ToolCallUpdate)
+    /// The one plan of an agent whose client takes no `PlanUpdate`.
+    Plan(Vec<acp.PlanStep>)
+    PlanUpdate(acp.Open<acp.Plan>)
+    PlanRemoved(acp.PlanId)
+    AvailableCommandsUpdate(Vec<acp.Open<AvailableCommand>>)
+    CurrentModeUpdate(acp.ModeId)
+    ConfigOptionUpdate(Vec<acp.Open<ConfigOption>>)
+    SessionInfoUpdate(acp.SessionInfoUpdate)
+    UsageUpdate(acp.Usage)
+    Notice(acp.Notice)
+    CompactionUpdate(CompactionUpdate)
+    CompactionSummaryChunk(acp.CompactionSummaryChunk)
+    SubagentUpdate(acp.SubagentUpdate)
+    SessionMessage(acp.SessionMessage)
+    SessionMessageChunk(acp.SessionMessageChunk)
+    /// A draft, not in the stable schema.
+    TokenUsage(acp.TokenUsage)
+    /// An update this client doesn't know, as it was written.
+    Other { kind: str, json: str }
+}

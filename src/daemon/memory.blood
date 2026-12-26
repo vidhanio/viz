@@ -40,7 +40,7 @@ priv struct World {
     rng: std.rand.Rng
 }
 
-/// A whole daemon in memory, for tests: the real workspace, with `acp.Script` behind every harness. Time only passes
+/// A whole daemon in memory, for tests: the real workspace, with a script behind every harness, of ACP v1 if its command says `--v1`. Time only passes
 /// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
 /// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH` and use viz.
 /// Bots are on `discord.Town`, by the token in their config. Other machines are `Links.InMemory`, or there are none.
@@ -116,11 +116,12 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
 /// What `Pool` does with real harnesses.
 priv fn World.open(mut w: World, place: viz.run.Place) -> Kept<viz.run.Scripted> needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
     if w.idle.take(place) is .Some(kept) { return Kept { place: place.clone(), ..kept } }
-    let session = viz.run.Session.open(place) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
-    Kept { place: place.clone(), session, link: viz.run.Scripted.new(w.rng.below(std.u64.MAX)), since: std.sys.Clock.now() }
+    let session = viz.run.Session.open(place, w.idle.version(place.harness)) catch { e => fail viz.workspace.NotOpened { why: viz.run.why(e) } }
+    Kept { place: place.clone(), session, link: viz.run.Scripted.new(w.rng.below(std.u64.MAX), true, if place.config.command.contains("--v1") { .V1 } else { .V2 }), since: std.sys.Clock.now() }
 }
 
 priv fn World.keep(mut w: World, move kept: Kept<viz.run.Scripted>) needs { std.sys.Clock } {
+    w.idle.learn(kept)
     if kept.session.is_idle() { let _ = w.idle.put(Kept { since: std.sys.Clock.now(), ..kept }) }
 }
 
