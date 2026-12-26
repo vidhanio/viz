@@ -78,6 +78,8 @@ struct Screen {
     composer_top: u64 = 0
     asking: Option<Asking> = .None
     question_top: u64 = 0
+    /// Where the last frame drew the link of a question.
+    link_pane: Pane = Pane {}
     /// Where the last frame drew text that can be selected.
     chat_pane: Pane = Pane {}
     prompt_pane: Pane = Pane {}
@@ -165,8 +167,8 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             }
             if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Show }) }
         }
-        .Shown { thread, turns, questions, followup } => {
-            s.model.opened(thread, turns, questions, followup)
+        .Shown { thread, turns, questions, followup, commands } => {
+            s.model.opened(thread, turns, questions, followup, commands)
             s.sync_question()
             s.find_prompt()
             s.find_followup()

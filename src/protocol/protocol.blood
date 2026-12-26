@@ -89,8 +89,8 @@ pub enum Reply {
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
-    /// `followup` is what waits for the running turn.
-    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str> }
+    /// `followup` is what waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
+    Shown { thread: viz.store.Thread, turns: Vec<PastTurn>, questions: Vec<Question>, followup: Option<str>, commands: Vec<acp.AvailableCommand> = [] }
     /// This was waiting, and won't run now.
     Unsent { prompt: str }
     /// `prompt` is what the first of the undone turns was asked.
@@ -141,6 +141,8 @@ pub enum QuestionKind {
     Choice { choices: Vec<acp.Choice> }
     /// Answer with a JSON object that fits the schema.
     Form { schema: str }
+    /// Go to the page, and answer with anything once that is done.
+    Url { url: str, elicitation_id: acp.ElicitationId }
 }
 
 /// Something changed. Applying every update to a thread that was shown keeps it current.
@@ -169,4 +171,6 @@ pub enum Event {
     Questions { questions: Vec<Question> }
     /// What waits for the running turn is now this.
     Followup { prompt: Option<str> }
+    /// The thread's harness can now be called to do these, and nothing else.
+    Commands { commands: Vec<acp.AvailableCommand> }
 }

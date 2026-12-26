@@ -297,7 +297,7 @@ test "a form takes a JSON object, and stays open for one" {
             assert w.handle(.To { thread, ask: .Answer { question: viz.types.QuestionId.new(1), answer: .Some(bad.clone()) } }, at(3))? is .Refused { .. }
         }
         assert w.handle(.To { thread, ask: .Answer { question: viz.types.QuestionId.new(1), answer: .Some("{\n  \"color\": \"teal\"\n}") } }, at(3))? == .Done
-        assert w.take_commands(turn) == [.Submit { id: .Int(7), content: .Some("{\"color\":\"teal\"}") }]
+        assert w.take_commands(turn) == [.Submit { id: .Int(7), answer: .Accept(.Some("{\"color\":\"teal\"}")) }]
     }
 }
 
@@ -375,5 +375,85 @@ test "a question the agent withdraws is gone, and so is an answer on its way to 
         w.heard(turn, .Permission { id: id.clone(), title: "rm", description: .None, choices: [choice("yes", .AllowOnce)] })?
         w.heard(turn, .Withdrawn(id))?
         assert w.take_commands(turn).is_empty()
+    }
+}
+
+test "a page to go to is accepted, declined, or done without a word" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let page = acp.ElicitationId.new("page")
+        let ask = viz.bridge.News.Url { id: .Int(7), elicitation_id: page.clone(), message: "Sign in", url: "https://x" }
+        let id = viz.types.QuestionId.new(1)
+        for (answer, sent) in [(Option.Some("done"), acp.ElicitationAnswer.Accept(.None)), (.None, .Decline)] {
+            w.heard(turn, ask)?
+            assert w.handle(.To { thread, ask: .Answer { question: id, answer: answer.clone() } }, at(3))? == .Done
+            assert w.take_commands(turn) == [.Submit { id: .Int(7), answer: sent.clone() }]
+            id = id.next()
+        }
+        // The harness still wants an answer after it heard from the page.
+        w.heard(turn, ask)?
+        w.heard(turn, .Form { id: .Int(8), message: "Which?", schema: "{}" })?
+        let _ = w.take_updates()
+        w.heard(turn, .ElicitationComplete(acp.ElicitationId.new("other")))?
+        assert w.take_updates().is_empty() && w.take_commands(turn).is_empty()
+        w.heard(turn, .ElicitationComplete(page.clone()))?
+        assert w.take_updates() == [.In { thread, event: .Questions { questions: [viz.protocol.Question { id: id.next(), text: "Which?", kind: .Form { schema: "{}" } }] } }]
+        assert w.take_commands(turn) == [.Submit { id: .Int(7), answer: .Accept(.None) }]
+        assert viz.store.turns(thread, .None, 1)?[0].ending is .None
+        w.heard(turn, .ElicitationComplete(page))?
+        assert w.take_updates().is_empty() && w.take_commands(turn).is_empty()
+    }
+}
+
+priv fn move_to(thread: viz.types.ThreadId, harness: str) -> viz.protocol.Request { .To { thread, ask: .Set { harness: .Some(viz.types.HarnessName.new(harness)) } } }
+
+priv fn commands_shown(mut w: Workspace, thread: viz.types.ThreadId) -> Vec<str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    if w.handle(.To { thread, ask: .Show }, at(9))? is .Shown { commands, .. } { [c.name.clone() for c in commands] } else { ["not a thread"] }
+}
+
+test "a thread keeps what each of its harnesses can be called to do, also between turns" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.take_updates()
+        let all: Vec<acp.AvailableCommand> = [acp.AvailableCommand { name: "compact", description: "Sums up" }]
+        w.follow(turn, .Commands(all.clone()), .None)?
+        assert w.take_updates() == [.In { thread, event: .Commands { commands: all.clone() } }]
+        // Each session says it again.
+        w.follow(turn, .Commands(all.clone()), .None)?
+        assert w.take_updates().is_empty()
+        w.ended(turn, .Completed, at(3))?
+        assert commands_shown(mut w, thread)? == ["compact"]
+        let _ = w.take_updates()
+        let _ = w.handle(move_to(thread, "codex"), at(4))?
+        assert w.take_updates().contains(.In { thread, event: .Commands { commands: [] } }) && commands_shown(mut w, thread)?.is_empty()
+        let _ = w.handle(move_to(thread, "claude"), at(5))?
+        assert w.take_updates().contains(.In { thread, event: .Commands { commands: all } })
+        // One that moves on during a turn isn't told what its old harness says now.
+        let turn = send(mut w, thread, "go", false)?
+        let _ = w.handle(move_to(thread, "codex"), at(6))?
+        let _ = w.take_updates()
+        w.follow(turn, .Commands([]), .None)?
+        assert w.take_updates().is_empty()
+        w.ended(turn, .Completed, at(7))?
+        let _ = w.handle(move_to(thread, "claude"), at(8))?
+        assert commands_shown(mut w, thread)?.is_empty()
+    }
+}
+
+test "a plan can be dropped turns after it was made, and one nobody knows says nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/worktrees") } {
+        let (w, thread) = begin()?
+        let plan = acp.PlanId.new("p")
+        let first = send(mut w, thread, "one", false)?
+        w.heard(first, .Plan { id: plan.clone(), plan: .Markdown { content: "Go", path: .None } })?
+        w.ended(first, .Completed, at(3))?
+        let second = send(mut w, thread, "two", false)?
+        w.heard(second, .PlanRemoved(acp.PlanId.new("other")))?
+        w.heard(second, .PlanRemoved(plan.clone()))?
+        w.ended(second, .Completed, at(4))?
+        assert viz.store.entries(second)? == [.Plan { id: .Some(plan.clone()), plan: .Items([]) }]
+        assert viz.store.entries(first)? == [.Plan { id: .Some(plan), plan: .Markdown { content: "Go", path: .None } }]
     }
 }

@@ -57,8 +57,37 @@ priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
     }
 }
 
+/// How far a step of a plan is, as one sign.
+fn step_sign(status: acp.PlanStatus) -> (str, ui.tokens.Ink) {
+    match status {
+        .Completed => ("✓", .Ok)
+        .InProgress => ("•", .Warn)
+        .Cancelled => ("–", .Faint)
+        .Pending | .Other(_) => ("○", .Faint)
+    }
+}
+
+fn plan(plan: viz.transcript.Plan, mut v: tui.View<Msg>, width: u64) {
+    blank(mut v)
+    label(mut v, "Plan", .Text, true)
+    if plan is .Markdown { path: .Some(file), .. } { label(mut v, file, .Faint) }
+    blank(mut v)
+    match plan {
+        .Items(steps) => for step in steps {
+            let (mark, meaning) = step_sign(step.status)
+            v.row(width: .Fill) { v =>
+                v.text("$mark ", foreground: ink(v, meaning))
+                v.text_untrusted(step.content, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
+            }
+        }
+        .Markdown { content, .. } => for line in markdown(terminal.sanitize(content), width) { paint_line(mut v, line, 0, 0, 0, v.theme.raised) }
+    }
+}
+
 fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(if s.info_only() { 0 } else { 2 }), background: v.theme.raised, clip: true) { v =>
+    let pad = if s.info_only() { 0u64 } else { 2u64 }
+    let room = width - 2 * pad
+    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(pad.to_u8()), background: v.theme.raised, clip: true) { v =>
         label(mut v, "Session", .Quiet, true)
         blank(mut v)
         let summary = s.model.summary()
@@ -88,21 +117,6 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
         label(mut v, "Directory", .Text, true)
         let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
         v.text_untrusted(path, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-        if !summary.plan.is_empty() && !s.chatting() {
-            blank(mut v)
-            label(mut v, "Plan", .Text, true)
-            blank(mut v)
-            for step in summary.plan {
-                let (mark, meaning): (str, ui.tokens.Ink) = match step.status {
-                    .Completed => ("✓", .Ok)
-                    .InProgress => ("•", .Warn)
-                    _ => ("○", .Faint)
-                }
-                v.row(width: .Fill) { v =>
-                    v.text("$mark ", foreground: ink(v, meaning))
-                    v.text_untrusted(step.content, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-                }
-            }
-        }
+        if !s.chatting() { for one in summary.plans { plan(one.plan, mut v, room) } }
     }
 }

@@ -58,3 +58,33 @@ test "screen question fits every size, and one it can't show is still answered a
     odd.editor.set_text("{}")
     assert odd.asking is .None && answered(hit(mut odd, terminal.KEY_ENTER)) == .Some("{}")
 }
+
+priv fn page(url: str) -> viz.protocol.QuestionKind { .Url { url: url.clone(), elicitation_id: acp.ElicitationId.new("e") } }
+
+test "screen question links to a page, and hears whether its owner went" {
+    let s = asked(page("https://forge.test/login"))
+    s.osc8 = true
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let out = draw_with_links(mut app, mut s)
+    assert app.contains("Setup?") && app.contains("1  I went there, go on") && app.contains("2  Decline")
+    // Once in the conversation, to copy, and once in the box.
+    assert std.text.split(out, "\x1b]8;;https://forge.test/login\x1b\\https://forge.test/login").len() == 3
+    assert s.link_pane.height == 1 && app.row(s.link_pane.y).contains("https://forge.test/login")
+    assert answered(hit(mut s, terminal.KEY_ENTER)) is .Some(_) && answered(s.receive(.Choose(0))) is .Some(_)
+    for sent in [hit(mut s, '2'), s.receive(.Choose(1)), hit(mut s, terminal.KEY_ESCAPE)] { assert sent is .Ask(.To { ask: .Answer { answer: .None, .. }, .. }) }
+    let _ = s.receive(.Update(.In { thread: viz.types.ThreadId.new(3), event: .Questions { questions: [] } }))
+    let gone = draw_with_links(mut app, mut s)
+    assert s.asking is .None && s.link_pane.height == 0 && !gone.contains("forge.test") && s.editor.text() == "my draft"
+}
+
+test "screen question cuts a long link in the box but not in the conversation, and never links to a script" {
+    let long = "https://forge.test/login?state=${std.text.repeat("abcdefgh", 30)}"
+    let s = asked(page(long))
+    let app = tui.TestApp.new<Msg>(60, 30)
+    for (w, h) in [(28u16, 8u16), (60, 30)] { app.resize(w, h); let _ = draw_with_links(mut app, mut s) }
+    assert app.row(s.link_pane.y).contains("…")
+    assert std.text.join([line.text.clone() for line in s.timeline.lines if !line.links.is_empty()], "") == long
+    let bad = asked(page("javascript:alert(1)"))
+    let app = tui.TestApp.new<Msg>(80, 24)
+    assert !draw_with_links(mut app, mut bad).contains("\x1b]8;;javascript") && app.contains("javascript:alert(1)")
+}

@@ -27,6 +27,7 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     s.gutter = if width < NARROW { 0 } else { 2 }
     s.chat_pane = Pane {}
     s.prompt_pane = Pane {}
+    s.link_pane = Pane {}
     if s.info_only() {
         s.measure(width)
         session(s, mut v, width)
@@ -87,9 +88,9 @@ priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
 
 /// `x` is the column it starts in, for tracing clicks back to the text.
 priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, x: u64) {
-    let items = s.items()
     // One cell stays free for a caret at the end of a full row.
     s.wrap_width = width - 2 * s.gutter - 1
+    let items = s.items()
     s.width_method = v.width_method
     let wrapped = wrap(s.editor.text(), s.editor.caret(), s.wrap_width, s.width_method)
     let answering = s.popup is .None && s.asking is .Some
@@ -131,7 +132,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 let at: Option<Place> = if s.review is .Some(open) { open.at.clone() } else { .None }
                 for i in first..end {
                     let line = s.timeline.lines[i]
-                    paint_line(mut v, line, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), at is .Some && line.place == at)
+                    paint_line(mut v, line, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if at is .Some && line.place == at { v.theme.selected } else { v.theme.base })
                     start += line.text.len() + 1
                 }
             }
@@ -162,6 +163,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
             _ => Pane { top: s.composer_top, ..box }
         }
+        if answering && s.asking is .Some(open) && open.link() is .Some && lines > LINK_ROW { s.link_pane = Pane { x: box.x, y: box.y + LINK_ROW, width: s.wrap_width, height: 1 } }
     }
     if gap > 0 { blank(mut v) }
     v.col(width: .Fill, height: cells(1 + margin), padding: tui.Insets.x(s.gutter.to_u8())) { v =>
@@ -211,10 +213,33 @@ priv const PATCH_TINT: u8 = 45
 /// Bitmask of the OSC 8 link slot packed into a terminal cell's upper lane.
 priv const LINK_MASK: u64 = (1u64 << (64u64 - ui.tokens.CELL_FLAGS_SHIFT)) - 1u64
 
-/// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation.
-fn stamp_links(s: Screen, mut g: terminal.Grid) {
-    if s.chat_pane.height == 0 { return }
+/// The row of a question that has its link, under the title.
+priv const LINK_ROW: u64 = 1
+
+/// Makes `from..to` of row `y` a link to `url`.
+priv fn stamp(mut g: terminal.Grid, y: u64, from: u64, to: u64, url: str) {
+    if from >= to || y >= g.rows { return }
+    let slot = terminal.link_slot(mut g, url)
+    if slot == 0 { return }
     let keep: u64 = ~(LINK_MASK << ui.tokens.CELL_FLAGS_SHIFT)
+    let bits = (slot & LINK_MASK) << ui.tokens.CELL_FLAGS_SHIFT
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for col in from..to {
+        let cell = terminal.cell(g, col, y)
+        a.push((cell.a & keep) | bits)
+        b.push(cell.b)
+    }
+    let _ = terminal.put_lanes(mut g, y, from, a.view_of(), b.view_of())
+}
+
+/// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation, and of the question under it.
+fn stamp_links(s: Screen, mut g: terminal.Grid) {
+    if s.link_pane.height > 0 && s.asking is .Some(open) && open.link() is .Some(url) && safe_link(url) {
+        let (x, width) = (s.link_pane.x, std.num.min(ui.tokens.str_width_with(url, s.width_method), s.link_pane.width))
+        stamp(mut g, s.link_pane.y, x, std.num.min(x + width, g.cols), url)
+    }
+    if s.chat_pane.height == 0 { return }
     let right = std.num.min(s.chat_pane.x + s.chat_pane.width, g.cols)
     let end = std.num.min(s.chat_pane.top + s.chat_pane.height, s.timeline.lines.len())
     for i in s.chat_pane.top..end {
@@ -225,24 +250,13 @@ fn stamp_links(s: Screen, mut g: terminal.Grid) {
         for link in line.links {
             let c0 = s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.start], s.width_method)
             let c1 = std.num.min(s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.end], s.width_method), right)
-            if c0 >= c1 { continue }
-            let slot = terminal.link_slot(mut g, link.url)
-            if slot == 0 { continue }
-            let bits = (slot & LINK_MASK) << ui.tokens.CELL_FLAGS_SHIFT
-            let a: Vec<u64> = []
-            let b: Vec<u64> = []
-            for col in c0..c1 {
-                let cell = terminal.cell(g, col, sy)
-                a.push((cell.a & keep) | bits)
-                b.push(cell.b)
-            }
-            let _ = terminal.put_lanes(mut g, sy, c0, a.view_of(), b.view_of())
+            stamp(mut g, sy, c0, c1, link.url)
         }
     }
 }
 
-/// Draws a row. The bytes in `from..to` are selected.
-priv fn paint_line(mut v: tui.View<Msg>, line: Line, gutter: u64, from: u64, to: u64, current: bool) {
+/// Draws a row on `ground`. The bytes in `from..to` are selected.
+fn paint_line(mut v: tui.View<Msg>, line: Line, gutter: u64, from: u64, to: u64, ground: tui.Color) {
     let meaning: ui.tokens.Ink = match line.ink {
         .Body | .Prompt => .Text
         .From => .Link
@@ -253,7 +267,7 @@ priv fn paint_line(mut v: tui.View<Msg>, line: Line, gutter: u64, from: u64, to:
         .Kept => .Quiet
         .Added | .Removed => .Text
     }
-    let background = if current { v.theme.selected } else { match line.ink {
+    let background = if ground != v.theme.base { ground } else { match line.ink {
         .Prompt | .From => v.theme.raised
         .Added => tui.Color.tint(v.theme.base, ink(v, .Ok), PATCH_TINT)
         .Removed => tui.Color.tint(v.theme.base, ink(v, .Danger), PATCH_TINT)

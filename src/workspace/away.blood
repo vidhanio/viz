@@ -92,10 +92,10 @@ priv fn translate(away: viz.store.Away, reply: viz.protocol.Reply) -> viz.protoc
     let thread = away.thread
     match reply {
         .Created { .. } => .Created { thread }
-        .Shown { thread: there, turns, questions, followup } => {
+        .Shown { thread: there, turns, questions, followup, commands } => {
             viz.store.seen_away(thread, away.machine, there)?
             let .Some(here) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
-            .Shown { thread: here, turns: turns.clone(), questions: questions.clone(), followup: followup.clone() }
+            .Shown { thread: here, turns: turns.clone(), questions: questions.clone(), followup: followup.clone(), commands: commands.clone() }
         }
         _ => reply.clone()
     }

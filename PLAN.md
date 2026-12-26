@@ -88,7 +88,7 @@ until someone decides, and a field that gets lost on the way fails.
 - **To decide:** the shell can't rename, archive or delete a thread, or list the harnesses. The screen can't archive or delete either.
 
 ### 7. Polish
-- **Screen cleanup & comfort:** Expandable tool output; harness slash commands; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.
+- **Screen cleanup & comfort:** Expandable tool output; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.
 - **Start migrations afresh:** once every machine's database is at version 9, the schema can be one text again. Replaying nine steps is
   about half of what `blood test` does.
 

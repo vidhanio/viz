@@ -12,6 +12,12 @@
 ///   options        says the current values: model, effort and mode
 ///   brief          repeats the instructions its client gave it
 ///   replan         switches mode to plan and sends a config_option_update, then ends the turn
+///   plans          has a plan of steps and one in Markdown, and says so
+///   unplan         drops the one of steps
+///   teach          has other commands than when the session opened
+///   forget         has no commands any more
+///   visit          asks its owner to go to a page, and repeats whether they did
+///   visited        the same, and hears from the page itself that they were there
 ///   announce       sends a notice, and gives the session a title
 ///   break          fails, and says why
 ///   terminal       runs something in a terminal that returns 2. Only v2 has those; in v1 the tool says it itself
@@ -36,7 +42,10 @@ pub enum Effect {
 /// One thing a scripted agent does.
 enum Beat {
     Say(str)
-    Plan(Vec<PlanStep>)
+    Plan(Plan)
+    PlanRemoved(PlanId)
+    /// Its commands, which have changed.
+    Commands
     /// A tool call begins, or is over at once.
     Tool { id: str, title: str, kind: ToolKind, status: ToolStatus }
     /// It ran in a terminal of the agent's.
@@ -49,6 +58,9 @@ enum Beat {
     Notice { severity: NoticeSeverity, title: str }
     Title(str)
     Form { message: str, schema: str }
+    Url { id: str, message: str, url: str }
+    /// The owner is done at the page of this question.
+    Visited { id: str }
     Permission { title: str }
     Fail { why: str }
     End { took: Option<Tokens> }
@@ -61,6 +73,7 @@ struct Actor {
     model: str = "small"
     effort: str = "low"
     mode: str = "build"
+    commands: Vec<AvailableCommand> = first_commands()
     /// Whether it takes instructions from its client, and those it got.
     takes_instructions: bool
     instructions: str = ""
@@ -96,6 +109,14 @@ fn Actor.reset(mut a: Actor) {
     a.model = "small"
     a.effort = "low"
     a.mode = "build"
+    a.commands = first_commands()
+}
+
+priv fn first_commands() -> Vec<AvailableCommand> {
+    [
+        AvailableCommand { name: "compact", description: "Sums up the conversation" },
+        AvailableCommand { name: "review", description: "Looks for mistakes", hint: .Some("where to look") },
+    ]
 }
 
 /// Takes the instructions that come with a session, or says why it doesn't.
@@ -122,10 +143,7 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
     let done = Beat.End { took: .None }
     let beats: Vec<Beat> = match order {
         "preview" => [
-            .Plan([
-                PlanStep { content: "Trace the request", priority: .Some(.High), status: .Completed },
-                PlanStep { content: "Verify the fix", priority: .Some(.Medium), status: .InProgress },
-            ]),
+            .Plan(steps_to_fix()),
             .Tool { id: "read", title: "Read src/client.blood", kind: .Read, status: .Completed },
             .Say("The client now reconnects after a dropped stream. **All checks passed.**"),
             .Usage(Usage { used: 12800, size: 64000, cost: .Some(Cost { amount: 0.08, currency: "USD" }) }),
@@ -146,6 +164,16 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "options" => [.Say("model=${a.model} effort=${a.effort} mode=${a.mode}"), done]
         "brief" => [.Say("told: ${a.instructions}"), done]
         "replan" => { a.mode = "plan"; [.Options, done] }
+        "plans" => [
+            .Plan(steps_to_fix()),
+            .Plan(.Markdown { plan_id: PlanId.new("design"), content: "# Reconnect\n\nRetry with **backoff**.", path: .Some("docs/plan.md") }),
+            .Say("Two plans."), done,
+        ]
+        "unplan" => [.PlanRemoved(PlanId.new("default")), .Say("One plan less."), done]
+        "teach" => { a.commands = [AvailableCommand { name: "deploy", description: "Ships it", hint: .Some("") }]; [.Commands, done] }
+        "forget" => { a.commands = []; [.Commands, done] }
+        "visit" => [.Url { id: "page", message: "Sign in to the forge", url: "https://forge.test/login" }]
+        "visited" => [.Url { id: "page", message: "Sign in to the forge", url: "https://forge.test/login" }, .Visited { id: "page" }]
         "announce" => [.Notice { severity: .Warning, title: "The disk is nearly full" }, .Title("Tidying up"), done]
         "break" => [.Say("Wait."), .Fail { why: "the model is gone" }]
         "terminal" => [.Terminal { id: "term", title: "make", returned: 2 }, .Say("It broke."), done]
@@ -155,6 +183,13 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         _ => [.Say("echo: $text"), done]
     }
     (beats, .Nothing)
+}
+
+priv fn steps_to_fix() -> Plan {
+    .Items { plan_id: PlanId.new("default"), entries: [
+        .Known(PlanStep { content: "Trace the request", priority: .Some(.High), status: .Completed }),
+        .Known(PlanStep { content: "Verify the fix", priority: .Some(.Medium), status: .InProgress }),
+    ] }
 }
 
 priv const COLOUR: str = r#"{"type":"object","properties":{"color":{"type":"string","title":"Colour"}},"required":["color"]}"#
@@ -215,6 +250,8 @@ fn Actor.update(mut a: Actor, body: str) {
 fn Actor.request(mut a: Actor, method: str, params: str) {
     a.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(a.session)},$params}}")
 }
+
+fn Actor.visited(mut a: Actor, id: str) { a.line("{\"jsonrpc\":\"2.0\",\"method\":\"elicitation/complete\",\"params\":{\"elicitationId\":\"$id\"}}") }
 
 fn Actor.reply(mut a: Actor, id: jsonrpc.Id, result: str) {
     let known = std.bytes.Bytes.new()

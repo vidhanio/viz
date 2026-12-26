@@ -29,7 +29,7 @@ priv fn converse_with(prompt: str, seed: u64, cancel_after: Option<u64>, picks: 
         for step in session.take_steps() {
             match step {
                 .Heard(.Text { text, .. }) => said.push(text.clone())
-                .Heard(_) | .Opened(_) => {}
+                .Heard(_) | .Opened(_) | .Commands(_) => {}
                 .Settled(settings) => said.push(std.text.join([s.current.clone() for s in settings], ","))
                 .Wrote(tool) => said.push("wrote ${tool.as_str()}")
             }
@@ -90,7 +90,7 @@ test "an agent that only speaks v1 is started again and asked in v1, with everyt
     session.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\nnonsense\nnon")
     assert session.version() == .V1 && session.take_redial() && !session.take_redial()
     let asked = all_of(session.take_output())
-    assert asked.contains(r#""method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"viz","#)
+    assert asked.contains(r#""method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"viz","#)
     assert std.text.lines(asked).len() == 1 && session.take_end(0) is .None
 
     // The new one takes it from there.

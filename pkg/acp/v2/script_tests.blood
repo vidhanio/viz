@@ -118,3 +118,28 @@ test "a question of a cancelled turn is withdrawn by the agent" {
     c.cancel(stage())?
     assert pump(mut c, mut s)?.any({ e => e is .Withdrawn(_) })
 }
+
+/// What the script tells of plans, commands and pages after a prompt.
+priv fn shown(mut c: Client, mut s: Script, words: str) -> Vec<str> fails { acp.Error } {
+    let _ = c.prompt(stage(), [.Text { text: words.clone() }])?
+    let seen: Vec<str> = []
+    for event in pump(mut c, mut s)? {
+        match event {
+            .Update { update: .PlanUpdate(.Known(plan)), .. } => seen.push("${plan.id().as_str()} ${if plan is .Markdown { path, .. } { path ?? "nowhere" } else { "steps" }}")
+            .Update { update: .PlanRemoved(id), .. } => seen.push("no ${id.as_str()}")
+            .Update { update: .AvailableCommandsUpdate(commands), .. } => seen.push("${commands.len()} commands")
+            .Elicitation { elicitation, .. } => seen.push(if elicitation.mode is .Url { id, url } { "${id.as_str()} $url" } else { "a form" })
+            .ElicitationComplete(id) => seen.push("${id.as_str()} done")
+            _ => {}
+        }
+    }
+    seen
+}
+
+test "the script has plans, commands and pages" {
+    let (c, s) = open()?
+    assert shown(mut c, mut s, "plans")? == ["default steps", "design docs/plan.md"]
+    assert shown(mut c, mut s, "unplan")? == ["no default"]
+    assert shown(mut c, mut s, "teach")? == ["1 commands"] && shown(mut c, mut s, "forget")? == ["0 commands"]
+    assert shown(mut c, mut s, "visited")? == ["page https://forge.test/login", "page done"]
+}

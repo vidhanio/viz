@@ -85,10 +85,10 @@ priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
         }
     }?
     let reply = seen?
-    if reply is .Shown { thread: t, turns, questions, followup } {
+    if reply is .Shown { thread: t, turns, questions, followup, commands } {
         let last = turns.clone()
         if last.len() > 1 { last = [last[last.len() - 1].clone()] }
-        reply = .Shown { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone() }
+        reply = .Shown { thread: t.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone() }
     }
     reply
 }
@@ -205,7 +205,8 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
                 else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
             }
             .Changed { change } => "- ${viz.change.describe(change.files)}"
-            .Plan { steps, .. } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
+            .Plan { plan: .Markdown { content, path }, .. } => if path is .Some(file) { "*plan in $file*\n\n$content" } else { "*plan*\n\n$content" }
+            .Plan { plan: .Items(steps), .. } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
             .Discord { action, outcome, .. } => discord_text(action, outcome)
             .Said { text } => "→ owner: $text"
             .Told { bot, text } => "→ $bot: $text"
@@ -252,6 +253,7 @@ fn question_text(question: viz.protocol.Question) -> str {
     match question.kind {
         .Choice { choices } => for choice in choices { lines.push("  ${choice.id.as_str()}: ${choice.name}") }
         .Form { schema } => lines.push("  $schema")
+        .Url { url, .. } => { lines.push("  $url"); lines.push("  Go there, then answer with anything") }
     }
     std.text.join(lines, "\n")
 }

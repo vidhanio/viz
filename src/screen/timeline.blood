@@ -124,8 +124,16 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
             if !details && status.is_over() { t.write_row("$mark  $title", ink) } else { t.write("$mark  $title", ink) }
             for change in changes { t.change(change, details, named) }
         }
-        .Plan { steps, .. } => {
-            if details { for step in steps { t.write("·  ${step.content}", .Aside) } }
+        .Plan { plan: .Items(steps), .. } => {
+            let (done, all) = viz.transcript.progress(steps)
+            t.write_row("•  Plan  $done of $all done", .Aside)
+            if details {
+                for step in steps { t.write("   ${step_sign(step.status).0}  ${step.content}${if step.priority is .Some(.High) { "  (high)" } else { "" }}", .Aside) }
+            }
+        }
+        .Plan { plan: .Markdown { content, path }, .. } => {
+            t.write_row("•  Plan  ${path ?? headline(content)}", .Aside)
+            if details { t.markdown(content, links) }
         }
         // `write_turns` says these, as it takes the turns around them.
         .Compacted { .. } | .Usage { .. } | .Took { .. } => {}
@@ -233,10 +241,13 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
 priv fn Screen.write_questions(s: Screen, mut t: Timeline) {
     for q in s.model.questions {
         t.write(q.text, .Question)
+        // All of it, as a long one is cut in the box and can only be copied from here.
+        if q.kind is .Url { url, .. } { t.write_link(url, url, .Body) }
         if s.asking is .Some { continue }
         match q.kind {
             .Choice { choices } => for c in choices { t.write("${c.id.as_str()}  ·  ${c.name}", .Body) }
             .Form { schema } => t.write(schema, .Aside)
+            .Url { .. } => {}
         }
     }
 }

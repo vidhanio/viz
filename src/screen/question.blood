@@ -5,9 +5,19 @@ struct Asking {
     thread: viz.types.ThreadId
     question: viz.types.QuestionId
     form: viz.session.Form
-    /// A bare choice is answered with its id, a form with JSON.
-    bare: bool
+    answers: Answers
     editor: Editor
+}
+
+/// What the daemon wants for what was picked or typed.
+@derive(Copy, Eq, Show)
+enum Answers {
+    /// All of it as JSON.
+    Form
+    /// The id of what was picked.
+    Choice
+    /// Anything for the first pick, and nothing for the other. The form's hint is where to go.
+    Url
 }
 
 /// Opens the first question, unless it is open already. One no form can show is left to the prompt.
@@ -20,11 +30,12 @@ fn Screen.sync_question(mut s: Screen) {
         .Choice { choices } if choices.is_empty() => .None
         .Choice { choices } => .Some(viz.session.Form.choose("", [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices]))
         .Form { schema } => viz.session.Form.parse(schema)
+        .Url { url, .. } => .Some(viz.session.Form.choose(std.text.join(std.text.split_whitespace(q.text), " "), [viz.session.Pick { json: "done", name: "I went there, go on" }, viz.session.Pick { json: "", name: "Decline" }], terminal.sanitize(url)))
     }
-    let bare = q.kind is .Choice { .. }
+    let answers: Answers = match q.kind { .Choice { .. } => .Choice, .Form { .. } => .Form, .Url { .. } => .Url }
     let question = q.id
     s.asking = match form {
-        .Some(form) => .Some(Asking { thread, question, bare, editor: editor_for(form), form: form.clone() })
+        .Some(form) => .Some(Asking { thread, question, answers, editor: editor_for(form), form: form.clone() })
         .None => .None
     }
 }
@@ -49,8 +60,9 @@ priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
     let done = a.form.next() catch { missing => { a.editor = editor_for(a.form); fail missing } }
     a.editor = editor_for(a.form)
     let .Some(json) = done else { return .Draw }
-    let answer = if a.bare { a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone() } else { json }
-    .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: .Some(answer) } })
+    let answer = match a.answers { .Form => json, .Choice | .Url => a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone() }
+    let declines = a.answers == .Url && answer.is_empty()
+    .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: if declines { .None } else { .Some(answer) } } })
 }
 
 /// Picks by position, as a click or a digit does. A single choice needs no Enter after it.
@@ -108,6 +120,9 @@ fn Asking.height(a: Asking, width: u64) -> u64 {
     a.head() + body
 }
 
+/// The page this question sends its owner to. It is on the row under the title.
+fn Asking.link(a: Asking) -> Option<str> { if a.answers == .Url { .Some(a.form.fields[0].hint.clone()) } else { .None } }
+
 /// Rows for the title, the hint and the blank under them.
 fn Asking.head(a: Asking) -> u64 {
     let field = a.form.fields[a.form.at]
@@ -136,7 +151,8 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
                 if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: ink(v, .Faint)) }
             }
         }
-        if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
+        if a.link() is .Some(url) { v.text(ui.tokens.fit(url, width, .Right), width: .Fill, height: cells(1), foreground: ink(v, .Link), underline: safe_link(url)) }
+        else if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
         blank(mut v)
     }
     let rows = std.num.max(1u64, std.u64.saturating_sub(height, head))

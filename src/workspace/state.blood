@@ -7,6 +7,7 @@ pub struct Workspace {
     default_harness: Option<viz.types.HarnessName>
     zone: time.TimeZone
     live: Vec<Live>
+    callable: Vec<Callable>
     starts: Vec<Start>
     posts: Vec<Post>
     /// The bots that can use Discord.
@@ -35,7 +36,7 @@ pub fn Workspace.new(
     on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
 ) -> Workspace {
     Workspace {
-        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], starts: [],
+        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], callable: [], starts: [],
         posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }
@@ -118,6 +119,7 @@ pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.
         .Opened(session) => if w.find_turn(turn) is .Some(i) { viz.store.save_session(w.live[i].thread, w.live[i].harness, session, turn)? }
         .Heard(news) => w.heard(turn, news, now)?
         .Settled(settings) => w.settled(turn, settings)?
+        .Commands(commands) => w.commanded(turn, commands)?
         .Wrote(tool) => if change is .Some(done) { w.changed(turn, .Some(tool.clone()), done)? }
     }
 }
@@ -132,10 +134,13 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
             .None => w.ask(i, id, if description is .Some(more) { "$title\n\n$more" } else { title.clone() }, .Choice { choices: choices.clone() })
         }
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
+        .Url { id, elicitation_id, message, url } => w.ask(i, id, message, .Url { url: url.clone(), elicitation_id: elicitation_id.clone() })
+        .ElicitationComplete(page) => w.visited(i, page)
         .Withdrawn(id) => w.withdraw(i, id)
         _ => {}
     }
-    let places = w.live[i].transcript.apply(news)
+    let places: Vec<u64> = if news is .PlanRemoved(id) && w.is_older(i, id)? { [w.live[i].transcript.note(.Plan { id: .Some(id.clone()), plan: .Items([]) })] }
+        else { w.live[i].transcript.apply(news) }
     if places.is_empty() { return }
     for place in places {
         if w.live[i].unsaved != .Some(place) { w.save_streamed(i)? }
@@ -156,6 +161,15 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridg
         .Text { .. } | .Thought { .. } => if w.live[i].lane.spoke() { w.live[i].commands.push(.Cancel) }
         _ => {}
     }
+}
+
+/// Whether only an earlier turn has this plan. What was said then stays, so this turn has to note that the plan is dropped.
+priv fn Workspace.is_older(w: Workspace, i: u64, plan: acp.PlanId) -> bool needs { sql.Db } fails { sql.Error } {
+    if w.live[i].transcript.plan_place(plan) is .Some { return false }
+    for turn in viz.store.turns(w.live[i].thread, .None, SHOWN)? {
+        for entry in viz.store.entries(turn.id)? { if entry is .Plan { id: .Some(known), .. } && known == plan { return true } }
+    }
+    false
 }
 
 /// The harness running `turn` is ready for its prompt, or changed what it offers since.
@@ -221,6 +235,7 @@ fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protoco
     // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
     if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
     viz.store.delete_thread(thread)?
+    w.callable.retain { one => one.thread != thread }
     w.updates.push(.Deleted { thread })
     w.forgetful.push(thread)
     .Done
@@ -230,12 +245,15 @@ fn refused(why: str) -> viz.protocol.Reply { .Refused { why: why.clone() } }
 
 fn Workspace.find(w: Workspace, thread: viz.types.ThreadId) -> Option<u64> { w.live.find_index({ live => live.thread == thread }) }
 
-priv fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> { w.live.find_index({ live => live.turn == turn }) }
+fn Workspace.find_turn(w: Workspace, turn: viz.types.TurnId) -> Option<u64> { w.live.find_index({ live => live.turn == turn }) }
+
+/// How many of its latest turns a thread is shown with.
+priv const SHOWN: u64 = 50
 
 fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let turns: Vec<viz.protocol.PastTurn> = []
-    for turn in viz.store.turns(id, .None, 50)? {
+    for turn in viz.store.turns(id, .None, SHOWN)? {
         let entries = match w.find_turn(turn.id) {
             .Some(i) => w.live[i].transcript.entries().to_vec()
             .None => viz.store.entries(turn.id)?
@@ -246,7 +264,7 @@ fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply ne
         .Some(i) => (w.live[i].open_questions(), w.live[i].lane.followup.clone())
         .None => ([], .None)
     }
-    .Shown { thread, turns, questions, followup }
+    .Shown { commands: w.callable(id, thread.harness), thread, turns, questions, followup }
 }
 
 fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply

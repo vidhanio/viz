@@ -13,7 +13,8 @@
 /// | session says when it works      |                                                                            |
 /// | `session/resume`                | that, or `session/load`, which tells the whole history again               |
 /// | config options                  | those, or modes                                                            |
-/// | plans with ids                  | one plan                                                                   |
+/// | plans with ids                  | those too, from harnesses that know them, or one plan without an id        |
+/// | commands when a session opens   | an update after that                                                       |
 /// | `token_usage` for each call of  | `usage` in the answer to the prompt, which the schema has dropped and      |
 /// | a model, still a draft          | harnesses still send                                                       |
 /// | a permission has a title        | the title of its tool call                                                 |
@@ -74,7 +75,7 @@ pub enum News {
     /// A tool call started or changed. This is all of it, as it is now.
     Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus }
     /// All of a plan, as it is now.
-    Plan { id: acp.PlanId, steps: Vec<acp.PlanStep> }
+    Plan { id: acp.PlanId, plan: viz.transcript.Plan }
     /// This plan was dropped, if there was one.
     PlanRemoved(acp.PlanId)
     /// How full the context is, and what the session has cost.
@@ -84,7 +85,11 @@ pub enum News {
     Took(acp.Tokens)
     Permission { id: jsonrpc.Id, title: str, description: Option<str>, choices: Vec<acp.Choice> }
     Form { id: jsonrpc.Id, message: str, schema: str }
-    /// It no longer waits for an answer to this `Permission` or `Form`, and may use the id for another one.
+    /// It wants the owner to go to a page.
+    Url { id: jsonrpc.Id, elicitation_id: acp.ElicitationId, message: str, url: str }
+    /// The owner is done at that page, whether or not the question was answered. The turn goes on as before.
+    ElicitationComplete(acp.ElicitationId)
+    /// It no longer waits for an answer to this `Permission`, `Form` or `Url`, and may use the id for another one.
     Withdrawn(jsonrpc.Id)
 }
 
@@ -95,6 +100,8 @@ pub enum Said {
     Opened(acp.SessionId)
     /// What it offers, or what it is set to, changed.
     Settings
+    /// The owner can call it to do these now, and nothing else.
+    Commands(Vec<acp.AvailableCommand>)
     News(News)
     /// This tool is done and may have written files. Once, as long as it isn't started again.
     Wrote(acp.ToolCallId)
@@ -159,14 +166,16 @@ pub fn Harness.choose(mut h: Harness, id: jsonrpc.Id, choice: Option<acp.ChoiceI
     h.on({ mut c => { c.client.choose(id, choice); [] } }, { mut c => c.choose(id, choice) })
 }
 
-/// Answers a `Form` with a JSON object, and returns what that means already. No content declines it.
-pub fn Harness.submit(mut h: Harness, id: jsonrpc.Id, content: Option<str>) -> Vec<Said> {
-    let answer: acp.ElicitationAnswer = if content is .Some(_) { .Accept(content.clone()) } else { .Decline }
+/// Answers a `Form` or a `Url`, and returns what that means already.
+pub fn Harness.submit(mut h: Harness, id: jsonrpc.Id, answer: acp.ElicitationAnswer) -> Vec<Said> {
     h.on({ mut c => { c.client.submit(id, answer); [] } }, { mut c => c.submit(id, answer) })
 }
 
 /// Everything there is to choose, set as it now is.
 pub fn Harness.settings(h: Harness) -> Vec<viz.settings.Setting> { match h.conn { .V2(c) => settings_of(c.options), .V1(c) => c.settings() } }
+
+/// What the owner can call it to do, as it last said.
+pub fn Harness.commands(h: Harness) -> Vec<acp.AvailableCommand> { match h.conn { .V2(c) => c.commands.clone(), .V1(c) => c.commands.clone() } }
 
 /// Whether it has yet to answer the last `set`. Another one has to wait.
 pub fn Harness.is_setting(h: Harness) -> bool { match h.conn { .V2(c) => c.setting is .Some(_), .V1(c) => c.setting is .Some(_) } }
@@ -194,6 +203,14 @@ fn text_of(blocks: [acp.Open<acp.ContentBlock>]) -> str {
     let out = ""
     for block in blocks { if block is .Known(.Text { text, .. }) { out.push(text) } }
     out
+}
+
+/// A plan, all of it, in either form.
+fn planned(plan: acp.Plan) -> News {
+    .Plan { id: plan.id(), plan: match plan {
+        .Items { entries, .. } => .Items(acp.Open.known(entries.clone()))
+        .Markdown { content, path, .. } => .Markdown { content: content.clone(), path: path.clone() }
+    } }
 }
 
 /// What the turn took. Claude counts nothing for one that only compacts, which is no count at all.

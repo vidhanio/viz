@@ -422,3 +422,64 @@ test "screen starts a thread on another machine, and says where it is" {
         }
     }
 }
+
+test "screen calls an agent's commands, follows its plans, and sends its owner to a page" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(""), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        if seed % 2 == 1 {
+            std.sys.write_text("/config.toml", std.sys.Fs.read_text("/config.toml")?.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#))?
+            config = viz.config.load("/config.toml", "/")?
+        }
+        provide { viz.daemon.Links.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            write(mut s, "/rev")
+            assert_shows(mut s, ["/review", "Looks for mistakes   (agent)"])
+            act(mut s, terminal.KEY_ENTER)
+            say(mut s, "src")
+            watch(mut s)
+            assert_shows(mut s, ["echo: /review src"])
+            say(mut s, "/compact")
+            watch(mut s)
+            assert s.editor.is_empty()
+            assert_shows(mut s, ["Context compacted  180k → 12k"])
+            say(mut s, "teach")
+            watch(mut s)
+            assert [c.name.clone() for c in s.model.commands] == ["deploy"]
+            say(mut s, "/review src")
+            assert s.toast == .Some(.Bad("Unknown command"))
+            s.editor.clear()
+
+            say(mut s, "plans")
+            watch(mut s)
+            assert_shows(mut s, ["Verify the fix", "docs/plan.md", "Retry with backoff.", "Plan  1 of 2 done"])
+            // Of an earlier turn by now.
+            say(mut s, "unplan")
+            watch(mut s)
+            assert_hides(mut s, ["Verify the fix"])
+            assert_shows(mut s, ["Retry with backoff."])
+
+            say(mut s, "visit")
+            watch(mut s)
+            assert_shows(mut s, ["Sign in to the forge", "https://forge.test/login", "I went there, go on"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, [r#"answered: {"action":"accept"}"#])
+            say(mut s, "visit")
+            watch(mut s)
+            act(mut s, terminal.KEY_ESCAPE)
+            watch(mut s)
+            assert_shows(mut s, [r#"answered: {"action":"decline"}"#])
+            // The page itself says that its owner was there.
+            say(mut s, "visited")
+            watch(mut s)
+            assert s.asking is .None && s.model.questions.is_empty() && s.model.turns[s.model.turns.len() - 1].turn.ending is .Some
+        }
+    }
+}

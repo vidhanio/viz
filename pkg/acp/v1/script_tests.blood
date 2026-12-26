@@ -22,9 +22,9 @@ priv fn currents(options: [acp.Open<ConfigOption>]) -> str {
     std.text.join([if o is .Known(known) && known.kind is .Select { current, .. } { current.clone() } else { "a switch" } for o in options], " ")
 }
 
-priv fn open() -> (Client, Script) fails { acp.Error } {
+priv fn open(hello: Initialize = Initialize {}) -> (Client, Script) fails { acp.Error } {
     let (c, s) = (Client.new(), Script.new())
-    let _ = c.initialize(Initialize {})?
+    let _ = c.initialize(hello)?
     let _ = pump(mut c, mut s)?
     let _ = c.new_session(NewSession { cwd: "/" })?
     assert pump(mut c, mut s)?.any({ e => e is .Answered { answer: .Created(made), .. } && currents(made.offers.config_options ?? []) == "small low build" })
@@ -98,8 +98,40 @@ test "a loaded session tells its history before it answers, and one it doesn't k
     let (c, s) = open()?
     let _ = c.load_session(LoadSession { session_id: stage(), cwd: "/" })?
     let events = pump(mut c, mut s)?
-    assert events.len() == 2 && events[0] is .Update { .. } && events[1] is .Answered { answer: .Loaded(offers), .. } && offers.modes is .Some(_)
+    assert events.len() == 3 && events[0] is .Update { .. } && events[1] is .Answered { answer: .Loaded(offers), .. } && offers.modes is .Some(_)
+    assert events[2] is .Update { update: .AvailableCommandsUpdate(_), .. }
     let _ = c.load_session(LoadSession { session_id: acp.SessionId.new("old"), cwd: "/" })?
     let code = try { let _ = pump(mut c, mut s)?; 0i32 } catch { acp.Error.Refused { code, .. } => code, _ => ? }
     assert code == acp.NOT_FOUND
+}
+
+/// What the script tells of plans, commands and pages after a prompt.
+priv fn shown(mut c: Client, mut s: Script, words: str) -> Vec<str> fails { acp.Error } {
+    let _ = c.prompt(stage(), [.Text { text: words.clone() }])?
+    let seen: Vec<str> = []
+    for event in pump(mut c, mut s)? {
+        match event {
+            .Update { update: .PlanUpdate(.Known(plan)), .. } => seen.push("${plan.id().as_str()} ${if plan is .Markdown { path, .. } { path ?? "nowhere" } else { "steps" }}")
+            .Update { update: .Plan(entries), .. } => seen.push("${entries.len()} steps")
+            .Update { update: .PlanRemoved(id), .. } => seen.push("no ${id.as_str()}")
+            .Update { update: .AvailableCommandsUpdate(commands), .. } => seen.push("${commands.len()} commands")
+            .Elicitation { elicitation, .. } => seen.push(if elicitation.mode is .Url { id, url } { "${id.as_str()} $url" } else { "a form" })
+            .ElicitationComplete(id) => seen.push("${id.as_str()} done")
+            _ => {}
+        }
+    }
+    seen
+}
+
+test "the script has plans, commands and pages" {
+    let (c, s) = open(Initialize { client_capabilities: ClientCapabilities { plan: .Some(acp.Marker {}) } })?
+    assert shown(mut c, mut s, "plans")? == ["default steps", "design docs/plan.md"]
+    assert shown(mut c, mut s, "unplan")? == ["no default"]
+    assert shown(mut c, mut s, "teach")? == ["1 commands"] && shown(mut c, mut s, "forget")? == ["0 commands"]
+    assert shown(mut c, mut s, "visited")? == ["page https://forge.test/login", "page done"]
+}
+
+test "a client that takes one plan is told of the one with steps" {
+    let (c, s) = open()?
+    assert shown(mut c, mut s, "plans")? == ["2 steps"] && shown(mut c, mut s, "unplan")?.is_empty()
 }

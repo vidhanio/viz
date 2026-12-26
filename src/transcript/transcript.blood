@@ -17,7 +17,7 @@ pub enum Entry {
     /// Files that changed during the turn, but not while any one tool ran.
     Changed { change: viz.change.Change }
     /// One of the plans of the turn, all of it. A plan that was dropped has no steps, and an old one no id.
-    Plan { @std.Json(omit_empty) id: Option<acp.PlanId> = .None, steps: Vec<acp.PlanStep> }
+    Plan { @std.Json(omit_empty) id: Option<acp.PlanId> = .None, @std.Json(rename: "steps") plan: Plan }
     /// Something done on Discord. No outcome yet means it is on its way.
     Discord { call: viz.types.CallId, action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome> }
     /// A message from a bot to its owner, who sees the rest of what it writes only when asking for details.
@@ -29,6 +29,41 @@ pub enum Entry {
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Compaction { Running, Done, Cancelled, Failed { error: Option<str> } }
+
+/// What an agent means to do.
+@derive(Eq, Show)
+pub enum Plan {
+    Items(Vec<acp.PlanStep>)
+    /// `path` is the file it is in, if it is in one.
+    Markdown { content: str, path: Option<str> }
+}
+
+/// Whether nothing is left of it, as when its agent dropped it.
+pub fn Plan.is_empty(p: Plan) -> bool { match p { .Items(steps) => steps.is_empty(), .Markdown { content, .. } => std.text.trim(content).is_empty() } }
+
+/// How many of its steps are over, and how many there are.
+pub fn progress(steps: [acp.PlanStep]) -> (u64, u64) { ([s.status.clone() for s in steps if s.status is .Completed | .Cancelled].len(), steps.len()) }
+
+@derive(std.Json)
+priv struct Written { content: str, @std.Json(omit_empty) path: Option<str> = .None }
+
+/// Steps are a list, as in every old database, and Markdown is an object.
+impl std.Json for Plan {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Items(steps) => std.Json.to_json(steps, mut out, mut at)
+            .Markdown { content, path } => std.Json.to_json(Written { content: content.clone(), path: path.clone() }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Plan fails { std.json.Bad } { std.Json.from_json_at<Plan>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Plan fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        if raw.starts_with("[") { return .Items(std.json.decode<Vec<acp.PlanStep>>(raw)?) }
+        let Written { content, path } = std.json.decode<Written>(raw)?
+        .Markdown { content, path }
+    }
+    fn absent() -> Plan fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a plan", found: .Missing } }
+}
 
 /// What a tool does, on one line. Commands can be whole scripts, and paths can climb out of the directory step by step.
 pub fn short_title(act: viz.tool.Act) -> str {
@@ -54,16 +89,18 @@ pub fn Entry.words(entry: Entry) -> str {
     match entry {
         .Text { text } | .Thought { text } | .Said { text } => text.clone()
         .Tool { act, .. } => act.title()
-        .Plan { steps, .. } => std.text.join([step.content.clone() for step in steps], "\n")
+        .Plan { plan: .Items(steps), .. } => std.text.join([step.content.clone() for step in steps], "\n")
+        .Plan { plan: .Markdown { content, .. }, .. } => content.clone()
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
         .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } => ""
     }
 }
 
-/// Whether nothing is left of it: a message that its agent took back.
+/// Whether nothing is left of it: a message that its agent took back, or a plan that it dropped.
 pub fn Entry.is_blank(entry: Entry) -> bool {
     match entry {
         .Text { text } | .Thought { text } => text.is_empty()
+        .Plan { plan, .. } => plan.is_empty()
         _ => false
     }
 }
@@ -125,17 +162,20 @@ pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
             t.put(place, .Tool { id: id.clone(), act: act.clone(), status: status.clone(), changes })
         }
         // A harness resends a whole plan each time.
-        .Plan { id, steps } => t.put(t.entries.find_index({ e => e is .Plan { id: known, .. } && known == .Some(id.clone()) }), .Plan { id: .Some(id.clone()), steps: steps.clone() })
-        .PlanRemoved(id) => match t.entries.find_index({ e => e is .Plan { id: known, .. } && known == .Some(id.clone()) }) {
-            .Some(at) => t.put(.Some(at), .Plan { id: .Some(id.clone()), steps: [] })
+        .Plan { id, plan } => t.put(t.plan_place(id), .Plan { id: .Some(id.clone()), plan: plan.clone() })
+        .PlanRemoved(id) => match t.plan_place(id) {
+            .Some(at) => t.put(.Some(at), .Plan { id: .Some(id.clone()), plan: .Items([]) })
             .None => return []
         }
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
         .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })
-        .Permission { .. } | .Form { .. } | .Withdrawn(_) => return []
+        .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) => return []
     }]
 }
+
+/// Which entry has this plan.
+pub fn Transcript.plan_place(t: Transcript, id: acp.PlanId) -> Option<u64> { t.entries.find_index({ e => e is .Plan { id: .Some(known), .. } && known == id }) }
 
 /// The usage that a new one replaces, which is the latest. The first since a compaction stays, as it tells what that did.
 priv fn Transcript.old_usage(t: Transcript) -> Option<u64> {

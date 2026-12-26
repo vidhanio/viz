@@ -211,6 +211,18 @@ pub enum Plan {
     Markdown { plan_id: PlanId, content: str, @std.Json(omit_empty) path: Option<str> = .None }
 }
 
+/// Which plan it is.
+pub fn Plan.id(p: Plan) -> PlanId { match p { .Items { plan_id, .. } | .Markdown { plan_id, .. } => plan_id.clone() } }
+
+/// Something the owner can call the agent to do, with `/name` at the start of a prompt. It takes something after that if it has a
+/// `hint` of what, which may say nothing.
+@derive(Eq, Show, std.Json)
+pub struct AvailableCommand {
+    pub name: str
+    pub description: str
+    @std.Json(omit_empty) pub hint: Option<str> = .None
+}
+
 /// What picking a choice means for the request, and for ones like it.
 @derive(Copy, Eq, Show, Word)
 pub enum ChoiceKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Other }

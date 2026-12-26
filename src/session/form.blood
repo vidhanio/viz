@@ -67,8 +67,8 @@ pub fn Form.parse(schema: str) -> Option<Form> {
 }
 
 /// A form with one field to pick from, for a question that is only that.
-pub fn Form.choose(title: str, move picks: Vec<Pick>) -> Form {
-    Form { fields: [Field { key: "", title: title.clone(), required: true, kind: .One, picks }] }
+pub fn Form.choose(title: str, move picks: Vec<Pick>, hint: str = "") -> Form {
+    Form { fields: [Field { key: "", title: title.clone(), hint: hint.clone(), required: true, kind: .One, picks }] }
 }
 
 priv fn said(node: std.json.DocNode, key: str) -> Option<str> { node.get(key)?.as_str() }

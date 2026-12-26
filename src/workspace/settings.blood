@@ -37,7 +37,9 @@ priv fn Workspace.choose(mut w: Workspace, id: viz.types.ThreadId, harness: viz.
 {
     let seat = seat_in(id, harness)?
     let picks = settle_all(offered, seat.picks, more) catch { e => return refused(e.message()) }
+    let before = viz.store.thread(id)?.map({ move thread => thread.harness })
     viz.store.change_harness(id, harness)?
+    if before != .Some(harness.clone()) { w.tell_commands(id, harness) }
     w.learn(id, harness, offered, picks)?
     .Done
 }

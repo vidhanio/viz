@@ -32,9 +32,9 @@ test "a tool event replaces the entry it started" {
 test "a turn keeps only the latest of each plan" {
     let (id, other) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
     let step = acp.PlanStep { content: "x", status: .Pending }
-    let (touched, entries) = fold([.Plan { id: id.clone(), steps: [step.clone()] }, .Text { text: "t" }, .Plan { id: id.clone(), steps: [] }, .Plan { id: other.clone(), steps: [step.clone()] }])
+    let (touched, entries) = fold([.Plan { id: id.clone(), plan: .Items([step.clone()]) }, .Text { text: "t" }, .Plan { id: id.clone(), plan: .Items([]) }, .Plan { id: other.clone(), plan: .Items([step.clone()]) }])
     assert touched == [0, 1, 0, 2]
-    assert entries[0] == .Plan { id: .Some(id), steps: [] } && entries[2] == .Plan { id: .Some(other), steps: [step] }
+    assert entries[0] == .Plan { id: .Some(id), plan: .Items([]) } && entries[2] == .Plan { id: .Some(other), plan: .Items([step]) }
 }
 
 priv fn used(n: u64) -> viz.bridge.News { .Context(acp.Usage { used: n, size: 100, cost: .None }) }
@@ -62,6 +62,8 @@ priv const STORED: str = r#"{"kind":"usage","context":{"used":5,"size":10,"cost"
 {"kind":"changed","change":{"files":[],"patch":""}}
 {"kind":"plan","steps":[{"content":"x","status":"in_progress"}]}
 {"kind":"plan","id":"p","steps":[{"content":"x","priority":"high","status":"completed"}]}
+{"kind":"plan","id":"m","steps":{"content":"*Go*","path":"plan.md"}}
+{"kind":"plan","id":"m","steps":{"content":"*Go*"}}
 {"kind":"discord","call":5,"action":{"act":"send","channel":"7","text":"hi"},"outcome":{"ok":true,"text":"sent","link":null}}
 {"kind":"said","text":"s"}
 {"kind":"told","bot":"ben","text":"t"}"#
@@ -106,6 +108,23 @@ test "a message that a tool interrupted keeps what it still says where it was" {
 test "dropping a plan nobody knows says nothing" {
     let (id, other) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
     let step = acp.PlanStep { content: "x", status: .Pending }
-    let (touched, entries) = fold([.PlanRemoved(id.clone()), .Plan { id: id.clone(), steps: [step] }, .PlanRemoved(other), .PlanRemoved(id.clone())])
-    assert touched == [0, 0] && entries == [.Plan { id: .Some(id), steps: [] }]
+    let (touched, entries) = fold([.PlanRemoved(id.clone()), .Plan { id: id.clone(), plan: .Items([step]) }, .PlanRemoved(other), .PlanRemoved(id.clone())])
+    assert touched == [0, 0] && entries == [.Plan { id: .Some(id), plan: .Items([]) }]
+}
+
+test "a plan can turn into Markdown and back in its place, and leaves the others alone when it is dropped" {
+    let (a, b) = (acp.PlanId.new("a"), acp.PlanId.new("b"))
+    let words = Plan.Markdown { content: "Retry with *backoff*", path: .Some("plan.md") }
+    let steps = Plan.Items([acp.PlanStep { content: "x", priority: .Some(.High), status: .Completed }])
+    let (touched, entries) = fold([
+        .Plan { id: a.clone(), plan: steps }, .Plan { id: b.clone(), plan: words.clone() }, .Text { text: "t" }, .Plan { id: a.clone(), plan: words.clone() }, .PlanRemoved(a.clone()),
+    ])
+    assert touched == [0, 1, 2, 0, 0] && entries[0].is_blank()
+    assert entries[1] == .Plan { id: .Some(b), plan: words } && entries[1].words() == "Retry with *backoff*" && !entries[1].is_blank()
+}
+
+test "a plan from before plans had ids or Markdown reads as one of steps" {
+    let old = std.json.decode<Entry>(r#"{"kind":"plan","steps":[{"content":"x","status":"in_progress"}]}"#)?
+    assert old == .Plan { id: .None, plan: .Items([acp.PlanStep { content: "x", status: .InProgress }]) }
+    for broken in [r#"{"kind":"plan"}"#, r#"{"kind":"plan","steps":{}}"#, r#"{"kind":"plan","steps":7}"#] { assert (try std.json.decode<Entry>(broken)) is .Err(_) }
 }

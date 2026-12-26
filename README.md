@@ -54,7 +54,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Switch agent | Ctrl+X L, type a name, then Enter |
 | Next, previous, close tab | Tab, Ctrl+X P, Ctrl+W |
 | Write in `$VISUAL` or `$EDITOR`, copy the last reply | Ctrl+X E, Ctrl+X Y |
-| Commands | Ctrl+P or `/`, then ↑ ↓ and Enter |
+| Commands | Ctrl+P or `/`, then ↑ ↓ and Enter. After `/` the agent's own are there too |
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
 | Tell a working agent something, once its tool is done | Enter |
 | Cut it off for that instead | Enter again, with nothing written, or Ctrl+X S |
@@ -63,7 +63,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Review what the thread changed, or again for only its last turn | Ctrl+X G, `/diff` |
 | Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
 | Stop | Esc twice |
-| Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines |
+| Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines. One about a page has a link to click |
 | Rename, search saved conversations | `/rename title`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
 | Show thoughts, commands and long changes in full, or a row each | Ctrl+T, `/details` |
@@ -72,7 +72,16 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 
 What you send while an agent works waits until no tool is running, so nothing is cut off halfway. More messages join the one that
 waits. ACP can't add to a running turn, so viz then stops it and carries on in the same session with your message. Stopping the
-agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash. The session pane shows context, cost and how much came from the prompt cache when the agent reports them. When its context is compacted, the conversation says so: `Context compacted  180k → 12k`.
+agent yourself puts what was waiting back in the prompt. Use `//` to start a message with a literal slash.
+
+What the agent can be called to do is listed under `/` too, marked `(agent)`: one that takes something waits in the prompt for it,
+any other is sent at once. Where both have a command of the same name viz's own runs, and `//name` calls the agent's. viz knows them
+once the agent ran.
+
+The session pane shows context, cost and how much came from the prompt cache when the agent reports them. When its context is
+compacted, the conversation says so: `Context compacted  180k → 12k`. The pane also shows each plan the agent keeps, of steps or in
+Markdown. In the conversation a plan is a row, and all of it with `/details`.
+
 The conversation opens on the latest 50 turns. Narrow terminals hide sidebars automatically,
 and below 64 columns text goes right up to the edges. Ctrl+X lists every key.
 

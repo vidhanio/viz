@@ -1,12 +1,25 @@
 namespace viz.session
 
-/// The latest reported context, cache and plan, plus tools used across the loaded turns.
+/// The latest reported context and cache, every plan, plus tools used across the loaded turns.
 pub struct Summary {
     pub usage: Option<acp.Usage> = .None
     /// How much of what the last turn read came from the cache, in percent.
     pub cached: Option<u64> = .None
-    pub plan: Vec<acp.PlanStep> = []
+    /// Those that weren't dropped, in the order they came up.
+    pub plans: Vec<Planned> = []
     pub tools: u64 = 0
+}
+
+/// The latest of a plan. Those from before plans had ids are all the same one.
+@derive(Eq, Show)
+pub struct Planned { pub id: Option<acp.PlanId>, pub plan: viz.transcript.Plan }
+
+/// Takes in what a plan is now, or that it is no more.
+priv fn Summary.follow(mut s: Summary, id: Option<acp.PlanId>, plan: viz.transcript.Plan) {
+    let at = s.plans.find_index({ one => one.id == id })
+    if plan.is_empty() { s.plans.retain { one => one.id != id }; return }
+    let now = Planned { id: id.clone(), plan: plan.clone() }
+    if at is .Some(i) { s.plans[i] = now } else { s.plans.push(now) }
 }
 
 pub fn Model.summary(s: Model) -> Summary {
@@ -17,7 +30,7 @@ pub fn Model.summary(s: Model) -> Summary {
                 .Tool { .. } => summary.tools += 1
                 .Usage { context } => summary.usage = .Some(context.clone())
                 .Took { tokens } => summary.cached = tokens.cached()
-                .Plan { steps, .. } => summary.plan = steps.clone()
+                .Plan { id, plan } => summary.follow(id, plan)
                 _ => {}
             }
         }

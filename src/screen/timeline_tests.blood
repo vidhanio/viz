@@ -121,7 +121,7 @@ test "screen markdown leaves unstyled lines on the plain text path" {
     assert app.contains("just plain words here")
 }
 
-priv fn draw_with_links(mut app: tui.TestApp<Msg>, mut s: Screen) -> str {
+fn draw_with_links(mut app: tui.TestApp<Msg>, mut s: Screen) -> str {
     present_frame(mut app.rt, mut s, 0u64)
     app.ansi_str()
 }
@@ -207,4 +207,27 @@ test "screen stamps OSC 8 links on Discord sources and replies" {
     let out = draw_with_links(mut app, mut s)
     assert out.contains("\x1b]8;;https://discord.com/channels/7/1/2\x1b\\via Discord")
     assert out.contains("\x1b]8;;https://discord.com/channels/7/1/9\x1b\\via Discord")
+}
+
+test "screen shows every plan in the pane, and each in a row until details are asked for" {
+    let s = mark_screen("Hello", 80)
+    let steps: Vec<acp.PlanStep> = [acp.PlanStep { content: "Trace the request", priority: .Some(.High), status: .Completed }, acp.PlanStep { content: "Verify the fix", status: .InProgress }]
+    s.model.turns[0].entries.push(.Plan { id: .Some(acp.PlanId.new("a")), plan: .Items(steps) })
+    s.model.turns[0].entries.push(.Plan { id: .Some(acp.PlanId.new("b")), plan: .Markdown { content: "# Reconnect\n\nRetry with **backoff** \x1b[2Jand jitter.", path: .Some("docs/plan.md") } })
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let out = draw_with_links(mut app, mut s)
+    for word in ["•  Plan  1 of 2 done", "•  Plan  docs/plan.md", "✓ Trace the request", "• Verify the fix", "Reconnect", "Retry with backoff"] { assert app.contains(word) }
+    assert !app.contains("**") && !out.contains("\x1b[2Jand") && !app.contains("(high)")
+    // Without the pane there are only the rows, and all of it with details.
+    app.resize(80, 40)
+    let _ = draw_with_links(mut app, mut s)
+    assert app.contains("•  Plan  1 of 2 done") && !app.contains("Trace the request") && !app.contains("Reconnect")
+    s.details = true
+    let _ = draw_with_links(mut app, mut s)
+    for word in ["✓  Trace the request  (high)", "•  Verify the fix", "Reconnect", "Retry with backoff and jitter."] { assert app.contains(word) }
+    s.details = false
+    for i in 1..3u64 { if s.model.turns[0].entries[i] is .Plan { id, .. } { s.model.turns[0].entries[i] = .Plan { id: id.clone(), plan: .Items([]) } } }
+    app.resize(140, 40)
+    let _ = draw_with_links(mut app, mut s)
+    assert !app.contains("Plan")
 }

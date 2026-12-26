@@ -1,0 +1,24 @@
+/// What harnesses can be called to do. They say so each time a session opens, so it is only kept in memory.
+namespace viz.workspace
+
+/// What `harness` last said in this thread.
+struct Callable { thread: viz.types.ThreadId, harness: viz.types.HarnessName, commands: Vec<acp.AvailableCommand> }
+
+fn Workspace.callable(w: Workspace, thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Vec<acp.AvailableCommand> {
+    if w.callable.find_index({ one => one.thread == thread && one.harness == harness }) is .Some(i) { w.callable[i].commands.clone() } else { [] }
+}
+
+/// The harness running `turn` said what it can be called to do. The thread may be about to move to another one.
+fn Workspace.commanded(mut w: Workspace, turn: viz.types.TurnId, commands: Vec<acp.AvailableCommand>) needs { sql.Db } fails { sql.Error } {
+    let .Some(i) = w.find_turn(turn) else { return }
+    let (thread, harness) = (w.live[i].thread, w.live[i].harness.clone())
+    if w.callable(thread, harness) == commands { return }
+    w.callable.retain { one => one.thread != thread || one.harness != harness }
+    w.callable.push(Callable { thread, harness: harness.clone(), commands: commands.clone() })
+    if viz.store.thread(thread)? is .Some(now) && now.harness == harness { w.tell_commands(thread, harness) }
+}
+
+/// Tells clients what the thread's harness can be called to do.
+fn Workspace.tell_commands(mut w: Workspace, thread: viz.types.ThreadId, harness: viz.types.HarnessName) {
+    w.updates.push(.In { thread, event: .Commands { commands: w.callable(thread, harness) } })
+}

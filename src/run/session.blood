@@ -59,8 +59,8 @@ pub fn Session.tune(mut s: Session, picks: [viz.settings.Pick]) requires s.is_fr
 
 /// Runs a turn, now or once the harness is ready.
 pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
-    // What it said while nobody had asked it anything is no part of a turn.
-    s.steps.clear()
+    // What it said while nobody had asked it anything is no part of a turn, but what it can be asked still holds.
+    s.steps.retain { step => step is .Commands(_) }
     if s.id is .Some(id) { s.steps.push(.Opened(id.clone())) }
     s.next = .Some(spec.clone())
     s.tune(spec.picks)
@@ -79,7 +79,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
             .Idle | .Stopping { .. } | .Dead => {}
         }
         .Choose { id, choice } => s.hear(s.harness.choose(id, choice))
-        .Submit { id, content } => s.hear(s.harness.submit(id, content))
+        .Submit { id, answer } => s.hear(s.harness.submit(id, answer))
     }
 }
 
@@ -174,6 +174,7 @@ priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
             .Opened(_) => {}
             .News(news) => s.steps.push(.Heard(news.clone()))
             .Wrote(tool) => s.steps.push(.Wrote(tool.clone()))
+            .Commands(commands) => s.steps.push(.Commands(commands.clone()))
             .Settings => if in_turn { s.steps.push(.Settled(s.settings())) }
             .State(.Idle { cancelled }) => if in_turn {
                 s.ended = .Some(if cancelled { .Cancelled } else { .Completed })

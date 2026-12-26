@@ -7,7 +7,7 @@ namespace viz.run
 pub enum Command {
     Cancel
     Choose { id: jsonrpc.Id, choice: Option<acp.ChoiceId> }
-    Submit { id: jsonrpc.Id, content: Option<str> }
+    Submit { id: jsonrpc.Id, answer: acp.ElicitationAnswer }
 }
 
 /// The session to talk in: a new one, or one a harness still has.
@@ -41,6 +41,8 @@ pub enum Step {
     Heard(viz.bridge.News)
     /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
     Settled(Vec<viz.settings.Setting>)
+    /// The owner can call the harness to do these now, and nothing else.
+    Commands(Vec<acp.AvailableCommand>)
     /// This tool is done and may have written files.
     Wrote(acp.ToolCallId)
 }

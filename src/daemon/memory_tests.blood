@@ -424,3 +424,53 @@ test "threads never share a session, whoever else asks their harness something" 
         }
     }
 }
+
+test "a shell can follow plans, call an agent's command and answer for a page, whichever ACP the harness speaks" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let id = ""
+        provide { Links.None, InMemory(config, seed) } {
+            id = sh("new t")?
+            assert callable(id)? == ""
+            let _ = sh("send $id plans")?
+            let shown = sh("wait $id")?
+            assert shown.contains("- Trace the request (completed)\n- Verify the fix (in_progress)") && shown.contains("*plan in docs/plan.md*\n\n# Reconnect")
+            assert callable(id)? == "compact review"
+            let _ = sh("send $id unplan")?
+            assert sh("wait $id")?.contains("One plan less.")
+            let _ = sh("send $id /compact")?
+            assert sh("wait $id")?.contains("Context compacted")
+            let _ = sh("send $id visit")?
+            assert sh("wait $id")?.contains("Sign in to the forge\n  https://forge.test/login\n")
+            assert sh("answer $id 1 done")? == "" && sh("wait $id")?.contains(r#"answered: {"action":"accept"}"#)
+            let _ = sh("send $id visit")?
+            let _ = sh("wait $id")?
+            assert sh("answer $id 1")? == "" && sh("wait $id")?.contains(r#"answered: {"action":"decline"}"#)
+            let _ = sh("send $id visited")?
+            settle()
+            assert statuses(id)? == "completed completed completed completed completed completed"
+            let _ = sh("send $id forget")?
+            settle()
+            assert callable(id)? == ""
+        }
+        // Commands are only known again once the harness ran. Plans were stored.
+        provide { Links.None, InMemory(config, seed) } {
+            assert callable(id)? == "" && sh("show $id")?.contains("*plan in docs/plan.md*")
+            let _ = sh("send $id hello")?
+            settle()
+            assert callable(id)? == "compact review"
+        }
+    }
+}
+
+/// What a thread's harness can be called to do.
+priv fn callable(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
+    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? {
+        .Shown { commands, .. } => std.text.join([c.name.clone() for c in commands], " ")
+        _ => "not a thread"
+    }
+}

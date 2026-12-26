@@ -17,6 +17,7 @@ pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, text: str) -
     s.turns.clear()
     s.questions.clear()
     s.followup = .None
+    s.commands.clear()
     s.active = next
     if next is .Some(id) { s.created(id) }
     let kept = s.drafts.find_index({ draft => draft.thread == next }) ?? return ""

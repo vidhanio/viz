@@ -101,6 +101,18 @@ fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind
     w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
 }
 
+/// The owner is done at a page. The harness still waits to hear so, if they never said it here.
+fn Workspace.visited(mut w: Workspace, i: u64, page: acp.ElicitationId) {
+    let left: Vec<Asked> = []
+    for asked in w.live[i].questions.clone() {
+        if asked.question.kind is .Url { elicitation_id, .. } && elicitation_id == page { w.live[i].commands.push(.Submit { id: asked.rpc.clone(), answer: .Accept(.None) }) }
+        else { left.push(asked.clone()) }
+    }
+    if left.len() == w.live[i].questions.len() { return }
+    w.live[i].questions = left
+    w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: w.live[i].open_questions() } })
+}
+
 /// The harness no longer waits for an answer. One on its way to it could reach another question with the same id.
 fn Workspace.withdraw(mut w: Workspace, i: u64, rpc: jsonrpc.Id) {
     w.live[i].commands = [c.clone() for c in w.live[i].commands if !(c is .Choose { id, .. } && id == rpc) && !(c is .Submit { id, .. } && id == rpc)]
@@ -124,8 +136,9 @@ fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.
             }
             .Form { .. } => {
                 let content = try { form_content(answer)? } catch { NotAnObject {} => return refused("a form's answer is a JSON object") }
-                .Submit { id: w.live[i].questions[n].rpc.clone(), content }
+                .Submit { id: w.live[i].questions[n].rpc.clone(), answer: if content is .Some(_) { .Accept(content) } else { .Decline } }
             }
+            .Url { .. } => .Submit { id: w.live[i].questions[n].rpc.clone(), answer: if answer is .Some(_) { .Accept(.None) } else { .Decline } }
         }
         let _ = w.live[i].questions.remove(n) ?? { return .Done }
         w.live[i].commands.push(command)

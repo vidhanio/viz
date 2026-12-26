@@ -12,6 +12,7 @@ struct V2Conn {
     /// The change of an option that it has yet to answer.
     setting: Option<jsonrpc.Id> = .None
     options: Vec<acp.v2.ConfigOption> = []
+    commands: Vec<acp.AvailableCommand> = []
     /// What the harness says it does.
     now: State = .Idle { cancelled: false }
     /// It was at work when it last could tell.
@@ -51,7 +52,7 @@ struct Turn {
 
 fn V2Conn.open(root: str, origin: Origin, brief: Option<str>) -> V2Conn fails { acp.Error } {
     let client = acp.v2.Client.new()
-    let able = acp.v2.ClientCapabilities { elicitation: .Some(acp.v2.Elicitations { form: .Some(acp.Marker {}) }) }
+    let able = acp.v2.ClientCapabilities { elicitation: .Some(acp.v2.Elicitations { form: .Some(acp.Marker {}), url: .Some(acp.Marker {}) }) }
     let _ = client.initialize(acp.v2.Initialize { info: this_client(), capabilities: able })?
     V2Conn { client, root: root.clone(), origin: origin.clone(), brief: brief.clone() }
 }
@@ -102,13 +103,15 @@ fn V2Conn.receive(mut c: V2Conn, line: [u8]) -> Vec<Said> fails { acp.Error } {
             if !is_ours(elicitation.scope, c.session, { request => c.client.is_waiting(request) }) { c.client.submit(id, .Cancel); return [] }
             match elicitation.mode {
                 .Form { schema } => [.News(.Form { id: id.clone(), message: elicitation.message.clone(), schema: schema.clone() })]
-                // It was never told that it may ask in these ways.
-                .Url { .. } | .Other(_) => { c.client.submit(id, .Decline); [] }
+                .Url { id: page, url } => [.News(.Url { id: id.clone(), elicitation_id: page.clone(), message: elicitation.message.clone(), url: url.clone() })]
+                // It was never told that it may ask in other ways.
+                .Other(_) => { c.client.submit(id, .Decline); [] }
             }
         }
         .Withdrawn(id) => [.News(.Withdrawn(id.clone()))]
-        // Nothing shows these yet.
-        .ElicitationComplete(_) | .AuthStatus(_) => []
+        .ElicitationComplete(page) => [.News(.ElicitationComplete(page.clone()))]
+        // Nothing shows this yet.
+        .AuthStatus(_) => []
     }
 }
 
@@ -127,14 +130,12 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
         }
         .Created(made) => {
             c.session = .Some(made.session_id.clone())
-            c.options = acp.Open.known(made.offers.config_options.clone())
-            [.Opened(made.session_id.clone())]
+            c.opened(made.session_id, made.offers)
         }
         .Resumed(offers) => {
             c.resuming = .None
-            c.options = acp.Open.known(offers.config_options.clone())
             let .Some(session) = c.session else { return [] }
-            let said: Vec<Said> = [.Opened(session.clone())]
+            let said = c.opened(session, offers)
             // It said before this whether it is at work.
             said.append_move(c.told.become(c.now))
             said
@@ -158,6 +159,25 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
     }
 }
 
+/// The session is open, with all it offers. If it names no commands, those stand that it told before.
+priv fn V2Conn.opened(mut c: V2Conn, session: acp.SessionId, offers: acp.v2.Offers) -> Vec<Said> {
+    c.options = acp.Open.known(offers.config_options.clone())
+    let named = commands(offers.available_commands)
+    if !named.is_empty() { c.commands = named }
+    [.Opened(session.clone()), .Commands(c.commands.clone())]
+}
+
+priv fn commands(all: [acp.Open<acp.v2.AvailableCommand>]) -> Vec<acp.AvailableCommand> {
+    let out: Vec<acp.AvailableCommand> = []
+    for one in all {
+        let .Known(.Command { name, description, input }) = one else { continue }
+        // What it takes may be of a kind that only a newer agent knows.
+        let hint: Option<str> = match input { .None => .None, .Some(.Known(.Text { hint })) => .Some(hint.clone()), .Some(.Other(_)) => .Some("") }
+        out.push(acp.AvailableCommand { name: name.clone(), description: description.clone(), hint })
+    }
+    out
+}
+
 priv fn V2Conn.start(mut c: V2Conn) fails { acp.Error } {
     let system_prompt = instructions(c.brief, c.capabilities().instructions)
     let _ = c.client.new_session(acp.v2.NewSession { cwd: c.root.clone(), system_prompt })?
@@ -173,6 +193,7 @@ priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Err
             c.now = .Idle { cancelled: false }
             c.active = false
             c.background = .None
+            c.commands = []
             c.start()?
             return []
         }
@@ -209,8 +230,12 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
             said
         }
         .TerminalUpdate(terminal) => c.returned_now(terminal)
-        .PlanUpdate(.Known(.Items { plan_id, entries })) => [.News(.Plan { id: plan_id.clone(), steps: acp.Open.known(entries.clone()) })]
+        .PlanUpdate(.Known(plan)) => [.News(planned(plan))]
         .PlanRemoved(id) => [.News(.PlanRemoved(id.clone()))]
+        .AvailableCommandsUpdate(all) => {
+            c.commands = commands(all)
+            [.Commands(c.commands.clone())]
+        }
         .ConfigOptionUpdate(options) => {
             c.options = acp.Open.known(options.clone())
             [.Settings]
@@ -246,7 +271,7 @@ priv fn V2Conn.updated(mut c: V2Conn, update: acp.v2.SessionUpdate) -> Vec<Said>
         // viz has the history, and never asks for it.
         .ReplayComplete => []
         // Nothing shows these yet.
-        .PlanUpdate(_) | .TerminalOutputChunk(_) | .AvailableCommandsUpdate(_) | .SessionInfoUpdate(_) | .Notice(_) | .SubagentUpdate(_)
+        .PlanUpdate(.Other(_)) | .TerminalOutputChunk(_) | .SessionInfoUpdate(_) | .Notice(_) | .SubagentUpdate(_)
             | .SessionMessage(_) | .SessionMessageChunk(_) | .CursorUpdate(_) | .Other { .. } => []
     }
 }
