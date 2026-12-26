@@ -76,6 +76,12 @@ fn main_root(dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.P
     .Some(common.strip_suffix("/.git") ?? common.clone())
 }
 
+/// Tracked files, and new ones that aren't ignored.
+fn files_under(dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run_git(dir, ["ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate", "-z"]) catch { Error.OutsideRepository => return [], _ => ? }
+    [path.clone() for path in std.text.split(output.stdout, "\0") if !path.is_empty()]
+}
+
 /// Local branches, most recently committed first, with whether each is checked out anywhere.
 fn branches(dir: str) -> Vec<Branch> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let output = run_git(dir, [

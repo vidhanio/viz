@@ -48,21 +48,21 @@ fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u6
 
 /// Replaces the draft with an older or newer prompt of this thread. The draft comes back after the newest.
 fn Screen.recall(mut s: Screen, older: bool) {
-    let prompts = [past.turn.prompt.clone() for past in s.model.turns if past.turn.source is .None]
+    let prompts = [past.turn.asked() for past in s.model.turns if past.turn.source is .None]
     let at = if s.recalled is .Some(one) { one.at } else { prompts.len() }
     if older && at == 0 || !older && at >= prompts.len() { return }
-    let draft = if s.recalled.take() is .Some(one) { one.draft } else { s.editor.text() }
+    let draft = if s.recalled.take() is .Some(one) { one.draft } else { s.editor.written() }
     let next = if older { at - 1 } else { at + 1 }
-    if next == prompts.len() { s.editor.set_text(draft); return }
+    if next == prompts.len() { s.editor.load(draft); return }
     s.recalled = .Some(Recalled { at: next, draft })
-    s.editor.set_text(prompts[next])
+    s.editor.load(prompts[next])
 }
 
 /// Puts `prompt` back in the box to be changed, before anything written since.
-fn Screen.bring_back(mut s: Screen, prompt: str) {
-    let draft = if s.popup is .Some(open) { open.draft.text() } else { s.editor.text() }
-    let all = if std.text.trim(draft).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
-    if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: Editor.new(all) }) } else { s.editor.set_text(all) }
+fn Screen.bring_back(mut s: Screen, prompt: viz.protocol.Written) {
+    let draft = if s.popup is .Some(open) { open.draft.written() } else { s.editor.written() }
+    let all = if std.text.trim(draft.text).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
+    if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: Editor.of(all) }) } else { s.editor.load(all) }
     s.recalled = .None
 }
 
@@ -71,7 +71,7 @@ priv const WAITING: u64 = 3
 
 /// The rows that show what waits for the running turn.
 fn Screen.waiting(s: Screen, width: u64) -> Vec<str> {
-    let .Some(prompt) = s.model.followup else { return [] }
+    let .Some(viz.protocol.Written { text: prompt, .. }) = s.model.followup else { return [] }
     let all = [r for r in wrap(prompt, 0, width, s.width_method).rows if r.start < r.end]
     let rows = [prompt[r.start..r.end].clone() for r in all[0..std.num.min(all.len(), WAITING)]]
     if all.len() > WAITING { rows[WAITING - 1] = ui.tokens.fit("${rows[WAITING - 1]} …", width, .Right) }
@@ -104,6 +104,10 @@ fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, he
     let (from, to) = ends(editor.picked)
     let start = 0u64
     for r in wrapped.rows {
+        for pill in editor.pills {
+            let (first, last) = (std.num.max(pill.start, r.start), std.num.min(pill.end, r.end))
+            if first < last { v.input_span((start + first - r.start).to_u32(), (last - first).to_u32(), foreground: ink(v, .Link), background: v.theme.raised) }
+        }
         let (first, last) = (std.num.max(from, r.start), std.num.min(to, r.end))
         if first < last {
             v.input_span((start + first - r.start).to_u32(), (last - first).to_u32(), foreground: ink(v, .Text), background: v.theme.selected)

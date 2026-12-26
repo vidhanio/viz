@@ -7,9 +7,14 @@ pub struct Refused { pub why: str }
 
 /// Does what was typed, short of opening the terminal workspace or serving.
 pub fn run(typed: Cli, here: Here)
-    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     match typed {
+        .Send { attach, now, thread, prompt } if !attach.is_empty() => {
+            let said = viz.protocol.Written.plain(prompt)
+            for path in attach { said.attach(upload(std.path.join(here.dir, path))?) }
+            for line in lines(viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: said.text, hurry: now, anchors: said.anchors } })?)? { print(line)? }
+        }
         .Wait { brief, thread } => {
             let reply = wait(thread)?
             for line in if brief { brief_lines(reply)? } else { lines(reply)? } { print(line)? }
@@ -43,6 +48,16 @@ pub fn run(typed: Cli, here: Here)
     }
 }
 
+/// Has the daemon keep the file at `path`, to be attached.
+priv fn upload(path: str) -> viz.protocol.Target needs { viz.client.Daemon, std.sys.Fs } fails { viz.client.Error, std.sys.IoError, Refused } {
+    let name = std.path.file_name_view(path).map({ move name => name.clone() })
+    if std.sys.Fs.stat(path)?.len > viz.blobs.MAX_BYTES { fail Refused { why: "$path is over ${viz.blobs.MAX_BYTES >> 20} MiB, the most viz attaches" } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, viz.blobs.MAX_BYTES)?.into_vec()
+    let mime = std.mime.from_path(path) ?? std.mime.sniff(bytes)
+    let meta = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes, mime: mime.clone(), name })?
+    .Blob { digest: meta.digest, mime: meta.mime, name: meta.name }
+}
+
 /// A reply as what a shell prints. What is only done prints nothing.
 pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
@@ -68,11 +83,11 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             }
             out
         }
-        .Unsent { prompt } => [prompt.clone()]
+        .Unsent { prompt } => [prompt.text.clone()]
         .Shown { turns, questions, followup, .. } => {
             let out = [turn_text(turns, i) for i in 0..turns.len()]
             for question in questions { out.push(question_text(question)) }
-            if followup is .Some(prompt) { out.push("*waiting:* $prompt") }
+            if followup is .Some(prompt) { out.push("*waiting:* ${prompt.text}") }
             out
         }
         .Diff { change } => patch_lines(change)
@@ -90,6 +105,7 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
         .Proposed { pr } => ["#${pr.number}\t${pr.url}"]
         .Drafted { message } => [message.clone()]
         .DraftedPr { title, body } => if body.is_empty() { [title.clone()] } else { ["$title\n\n$body"] }
+        .Files { paths } => paths.clone()
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Harnesses { harnesses, preferred, .. } => [
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"

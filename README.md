@@ -27,6 +27,8 @@ id=$(viz new "First thread")
 viz send "$id" "What is in this directory?"
 viz wait "$id"
 viz show "$id"
+viz send --attach shot.png --attach notes.txt "$id" "What is wrong here?"
+viz files scr/edi                 # files whose path fits these letters, best first
 viz search directory
 viz remind --thread "$id" 1h30m "Check again"
 viz watch                         # Ctrl-C stops watching
@@ -56,6 +58,8 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Switch agent | Ctrl+X L, type a name, then Enter |
 | Next, previous, close tab | Tab, Ctrl+X P, Ctrl+W |
 | Write in `$VISUAL` or `$EDITOR`, copy the last reply | Ctrl+X E, Ctrl+X Y |
+| Attach a file of the repository | `@` and some letters of its path, then ↑ ↓ and Enter. Esc leaves it as text |
+| Paste a picture, or text | Ctrl+V |
 | Commands | Ctrl+P or `/`, then ↑ ↓ and Enter. After `/` the agent's own are there too |
 | Send, insert a newline | Enter, Shift+Enter or Alt+Enter |
 | Tell a working agent something, once its tool is done | Enter |
@@ -71,6 +75,11 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Show thoughts, commands and long changes in full, or a row each | Ctrl+T, `/details` |
 | Toggle agents, session | Ctrl+B, Ctrl+R |
 | Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
+
+An attachment is one piece in the prompt: the arrows step over it and Backspace takes all of it. Each can have 20 MiB, and all of a
+prompt's 40 MiB. Agents get pictures as such if they take them, and a link to the file otherwise. In Kitty, Ghostty and others with
+Kitty's graphics the conversation shows the picture itself, elsewhere a coarse one. Pasting works over `ssh` in terminals with
+Kitty's clipboard protocol (OSC 5522); others need `wl-paste` or `xclip` for pictures.
 
 What you send while an agent works waits until no tool is running, so nothing is cut off halfway. More messages join the one that
 waits. ACP can't add to a running turn, so viz then stops it and carries on in the same session with your message. Stopping the

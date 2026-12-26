@@ -1,0 +1,49 @@
+namespace viz.run
+
+/// The prompt as a harness takes it, in the order it was written: words, pictures, and links to files it can read. What stands
+/// for an attachment in the text makes way for the attachment.
+pub fn Spec.blocks(spec: Spec) -> Vec<acp.ContentBlock> needs { viz.blobs.Blobs } fails { std.sys.IoError } {
+    let text = spec.prompt.text
+    let blocks: Vec<acp.ContentBlock> = []
+    let from: u64 = 0
+    for a in spec.prompt.anchors {
+        say(mut blocks, text[from..a.start].clone())
+        blocks.push(match a.target {
+            .File { path } => .ResourceLink { uri: file_uri(std.path.join(spec.place.cwd, path)), name: path.clone(), mime_type: std.mime.from_path(path) }
+            .Blob { digest, mime, name } => {
+                let path = viz.blobs.Blobs.path(digest)
+                let uri = file_uri(path)
+                if viz.blobs.is_picture(mime) {
+                    let .Some(bytes) = viz.blobs.Blobs.get(digest)? else { fail std.sys.io(.NotFound, path) }
+                    .Image { data: std.enc.base64_str(bytes, .Standard), mime_type: mime.clone(), uri: .Some(uri) }
+                } else { .ResourceLink { uri, name: name.clone() ?? "attachment", mime_type: .Some(mime.clone()) } }
+            }
+        })
+        from = a.end
+    }
+    say(mut blocks, text[from..].clone())
+    // A prompt that is only blank still has to say something.
+    if blocks.is_empty() { blocks.push(.Text { text: text.clone() }) }
+    blocks
+}
+
+/// Words between two attachments, unless they only keep those apart.
+priv fn say(mut blocks: Vec<acp.ContentBlock>, words: str) {
+    if !std.text.trim(words).is_empty() { blocks.push(.Text { text: words.clone() }) }
+}
+
+priv fn file_uri(path: str) -> str {
+    let uri = "file://"
+    std.enc.push_percent(mut uri, path, .Path)
+    uri
+}
+
+/// `blocks` with `lead` above them.
+fn below(lead: str, blocks: Vec<acp.ContentBlock>) -> Vec<acp.ContentBlock> {
+    if lead.is_empty() { return blocks.clone() }
+    let out: Vec<acp.ContentBlock> = []
+    let rest = blocks.clone()
+    if rest[0] is .Text { text, .. } { out.push(.Text { text: "$lead$text" }); let _ = rest.remove(0) ?? { return out } } else { out.push(.Text { text: lead.clone() }) }
+    for block in rest { out.push(block.clone()) }
+    out
+}

@@ -9,7 +9,7 @@ pub const SETTLE_MS: i64 = 400
 @derive(Eq, Hash, Show)
 pub struct Lane {
     /// What to ask next. It waits until a tool batch settles, or the turn ends.
-    followup: Option<str> = .None
+    followup: Option<viz.protocol.Written> = .None
     /// When the last tool finished and no other has started yet.
     rested_at: Option<viz.types.Moment> = .None
     /// Another tool started before what waits could go in. That happens to it once.
@@ -19,10 +19,10 @@ pub struct Lane {
 }
 
 /// Says something more, after whatever is waiting already.
-pub fn Lane.add(mut lane: Lane, more: str) { lane.followup = .Some(viz.protocol.joined(lane.followup, more)) }
+pub fn Lane.add(mut lane: Lane, more: viz.protocol.Written) { lane.followup = .Some(viz.protocol.joined(lane.followup, more)) }
 
 /// Takes back what is waiting. Once the turn is over, this is what to run.
-pub fn Lane.take_back(mut lane: Lane) -> Option<str> {
+pub fn Lane.take_back(mut lane: Lane) -> Option<viz.protocol.Written> {
     lane.passed_over = false
     lane.followup.take()
 }

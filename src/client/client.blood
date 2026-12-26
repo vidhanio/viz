@@ -12,6 +12,8 @@ pub enum Error {
     Confused { why: str }
     /// It is on another machine, and there was no getting there.
     Unreachable { why: str }
+    /// It understood, and won't take what it was given.
+    Refused { why: str }
     /// It speaks another protocol, so it or this program is out of date.
     Foreign
 }
@@ -33,6 +35,10 @@ pub enum News {
 @derive(viz.fault.Faulty)
 pub service Daemon {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error }
+    /// Has it keep something, for a prompt to attach by its digest.
+    fn put_blob(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { Error }
+    /// `None` if it never got that.
+    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error }
     /// Passes on every update until `on` returns false or the daemon goes away.
     fn listen(on: |News| -> bool) fails { Error }
 }
@@ -40,6 +46,11 @@ pub service Daemon {
 /// The one serving the Unix socket at `path`.
 pub layer Daemon.Socket(path: str): Daemon needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_over(next_door(path)?, request)? }
+    fn put_blob(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { Error } {
+        weigh(blob)?
+        put_over(next_door(path)?, blob)?
+    }
+    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(next_door(path)?, digest)? }
     fn listen(on: |News| -> bool) fails { Error } { listen_over(next_door(path)?, on)? }
 }
 
@@ -50,6 +61,12 @@ pub const DIALECT: str = "viz-dialect"
 pub const FOREIGN: u16 = 426
 /// The daemon asked another machine's, which never answered: `Error.Lost`.
 pub const LOST: u16 = 504
+/// The body was more than the daemon takes.
+pub const TOO_LARGE: u16 = 413
+/// The daemon has no such blob.
+pub const NOT_FOUND: u16 = 404
+/// What a blob is called, percent-encoded as headers are ASCII.
+pub const NAME: str = "viz-name"
 
 /// A thread that moves takes its time to pack, send and lay out, and then its worktree is set up.
 priv const MOVING: http.ClientTimeout = http.ClientTimeout { headers_ms: 900_000, total_ms: 900_000, idle_ms: 900_000 }
@@ -72,6 +89,48 @@ fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.
 /// Whether the answer may take minutes.
 priv fn is_slow(request: viz.protocol.Request) -> bool { request is .To { ask: .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. }, .. } }
 
+/// What a daemon says to a blob that is too big, before anyone has to send it.
+pub fn weigh(blob: viz.blobs.Blob) fails { Error } {
+    if blob.bytes.len() > viz.blobs.MAX_BYTES { fail Error.Refused { why: "${blob.name ?? "that"} is over ${viz.blobs.MAX_BYTES >> 20} MiB, the most viz attaches" } }
+}
+
+fn put_over(move way: std.os.Fd, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let name = ""
+    std.enc.push_percent(mut name, blob.name ?? "", .Component)
+    let request = headed(headed(http.ClientRequest.post("http://viz/blobs").with_bytes_body(blob.bytes.clone()), "content-type", blob.mime), NAME, name)
+    let stream = open(move way, move request)?
+    defer http.HttpStream.close(move stream)
+    if stream.status() == FOREIGN { fail Error.Foreign }
+    let body = stream.read_all_text() catch { _ => fail Error.Lost }
+    if stream.status() == TOO_LARGE { fail Error.Refused { why: "the daemon takes no attachment that big" } }
+    if !stream.is_ok() { fail Error.Confused { why: body } }
+    std.json.decode<viz.blobs.BlobMeta>(body) catch { e => fail Error.Confused { why: "$e" } }
+}
+
+fn get_over(move way: std.os.Fd, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob>
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let stream = open(move way, http.ClientRequest.get("http://viz/blobs/$digest"), .Some(viz.blobs.MAX_BYTES))?
+    defer http.HttpStream.close(move stream)
+    if stream.status() == FOREIGN { fail Error.Foreign }
+    if stream.status() == NOT_FOUND { return .None }
+    let mime = stream.header("content-type") ?? ""
+    let name = named(stream.header(NAME))
+    let bytes = stream.read_all_bytes() catch { _ => fail Error.Lost }
+    if !stream.is_ok() { fail Error.Confused { why: std.text.from_utf8_lossy(bytes) } }
+    if viz.blobs.Digest.of(bytes) != digest { fail Error.Confused { why: "that is another blob" } }
+    .Some(viz.blobs.Blob { bytes, mime, name })
+}
+
+/// A name from its header. `None` if it had none.
+pub fn named(header: Option<str>) -> Option<str> {
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, header ?? "")
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
 fn listen_over(move way: std.os.Fd, on: |News| -> bool)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
@@ -93,13 +152,15 @@ fn listen_over(move way: std.os.Fd, on: |News| -> bool)
     }
 }
 
-priv fn spoken(move request: http.ClientRequest) -> http.ClientRequest {
-    // Only a malformed name or value is refused, and both are ours.
-    (move request).with_header(DIALECT, viz.protocol.dialect()) catch { _ => assert false }
+/// With a header, unless it would be empty. Only a malformed name or value is refused, and viz has made both sound.
+priv fn headed(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    if value.is_empty() { return request }
+    (move request).with_header(name, value) catch { _ => assert false }
 }
 
-priv fn open(move way: std.os.Fd, move request: http.ClientRequest) -> http.HttpStream
+/// An answer of more than `most` bytes is refused. Without it the limit is 8 MiB at once, and none on updates.
+priv fn open(move way: std.os.Fd, move request: http.ClientRequest, most: Option<u64> = .None) -> http.HttpStream
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    http.HttpStream.open_fd(move way, spoken(move request), http.StreamConfig.default()) catch { _ => fail Error.Lost }
+    http.HttpStream.open_fd(move way, headed(move request, DIALECT, viz.protocol.dialect()), http.StreamConfig { max_body_bytes: most }) catch { _ => fail Error.Lost }
 }

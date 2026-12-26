@@ -28,7 +28,7 @@
 ///   crash          exits in the middle of the turn
 ///   run COMMAND    runs a shell command and says what it printed
 ///   work COMMAND   the same, then goes on until it is cancelled
-/// Asked for "the commit message only", it says `Change PATH` of the first file in the patch above, in a fence. Anything else is repeated back.
+/// Asked for "the commit message only", it says `Change PATH` of the first file in the patch above, in a fence. Anything else is repeated back, with a line for each image and link in it: `[image image/png, 70 bytes]`, `[link a.txt file:///a.txt]`.
 namespace acp
 
 /// What the script can't do itself.
@@ -68,6 +68,15 @@ enum Beat {
     End { took: Option<Tokens> }
 }
 
+/// What a scripted agent can take.
+@derive(Copy, Eq, Show)
+pub struct Skills {
+    /// Instructions from its client.
+    pub instructions: bool = true
+    /// Images in a prompt.
+    pub images: bool = true
+}
+
 /// Who plays the agent.
 struct Actor {
     out: std.bytes.Bytes
@@ -76,8 +85,8 @@ struct Actor {
     effort: str = "low"
     mode: str = "build"
     commands: Vec<AvailableCommand> = first_commands()
-    /// Whether it takes instructions from its client, and those it got.
-    takes_instructions: bool
+    skills: Skills
+    /// Those it got from its client.
     instructions: str = ""
     /// Goes on after the command it runs.
     tireless: bool = false
@@ -97,8 +106,22 @@ struct Told {
     cwd: str = ""
 }
 
+/// Any content block, by what this agent looks at.
 @derive(std.Json)
-struct Block { text: str = "" }
+@std.Json(rename_all: "camelCase")
+struct Block { type: str = "text", text: str = "", data: str = "", mime_type: str = "", name: str = "", uri: str = "" }
+
+/// What the agent got, as it repeats it.
+priv fn Block.words(b: Block) -> str {
+    match b.type {
+        "image" => {
+            let .Ok(bytes) = try std.enc.base64_decode_vec(b.data, .Standard) else { return "[image that isn't base64]" }
+            "[image ${b.mime_type}, ${bytes.len()} bytes]"
+        }
+        "resource_link" => "[link ${b.name} ${b.uri}]"
+        _ => b.text.clone()
+    }
+}
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -111,14 +134,14 @@ priv struct Opening { system_prompt: Option<Instructions> = .None }
 @derive(std.Json)
 priv struct Instructions { mode: str, content: Vec<Block> }
 
-fn Actor.new(takes_instructions: bool) -> Actor { Actor { out: std.bytes.Bytes.new(), takes_instructions } }
+fn Actor.new(skills: Skills) -> Actor { Actor { out: std.bytes.Bytes.new(), skills } }
 
 fn Actor.take_output(mut a: Actor) -> std.bytes.Bytes { std.mem.replace(mut a.out, std.bytes.Bytes.new()) }
 
 fn Told.of(request: jsonrpc.Request) -> Told { try { std.json.decode<Told>(request.params ?? "{}")? } catch { std.json.Bad { .. } => Told {} } }
 
 /// The prompt as one text.
-fn Told.words(t: Told) -> str { std.text.join([b.text.clone() for b in t.prompt], "\n") }
+fn Told.words(t: Told) -> str { std.text.join([b.words() for b in t.prompt], "\n") }
 
 fn Actor.reset(mut a: Actor) {
     a.model = "small"
@@ -138,7 +161,7 @@ priv fn first_commands() -> Vec<AvailableCommand> {
 fn Actor.instruct(mut a: Actor, request: jsonrpc.Request) -> Option<str> {
     let opening = std.json.decode<Opening>(request.params ?? "{}") catch { std.json.Bad { .. } => return .Some("those are no instructions") }
     let .Some(given) = opening.system_prompt else { return .None }
-    if !a.takes_instructions || given.mode != "append" || given.content.is_empty() { return .Some("it doesn't take such instructions") }
+    if !a.skills.instructions || given.mode != "append" || given.content.is_empty() { return .Some("it doesn't take such instructions") }
     a.instructions = std.text.join([b.text.clone() for b in given.content], "\n")
     .None
 }
@@ -314,8 +337,8 @@ fn members<T: std.Json>(value: T) -> str {
 /// A scripted agent that speaks one version.
 pub enum Script { V2(acp.v2.Script), V1(acp.v1.Script) }
 
-pub fn Script.new(version: ProtocolVersion = .V2, takes_instructions: bool = true) -> Script {
-    match version { .V2 => .V2(acp.v2.Script.new(takes_instructions)), .V1 => .V1(acp.v1.Script.new(takes_instructions)) }
+pub fn Script.new(version: ProtocolVersion = .V2, skills: Skills = .{}) -> Script {
+    match version { .V2 => .V2(acp.v2.Script.new(skills)), .V1 => .V1(acp.v1.Script.new(skills)) }
 }
 
 pub fn Script.version(s: Script) -> ProtocolVersion { if s is .V1(_) { .V1 } else { .V2 } }

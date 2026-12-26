@@ -14,6 +14,9 @@ priv enum Stage {
     Dead
 }
 
+/// A turn to run, with its prompt as the harness takes it.
+priv struct Next { spec: Spec, blocks: Vec<acp.ContentBlock> }
+
 pub struct Session {
     priv harness: viz.bridge.Harness
     priv place: Place
@@ -24,7 +27,7 @@ pub struct Session {
     priv unread: std.bytes.Bytes
     priv tuner: viz.settings.Tuner
     /// What to run once the harness is ready.
-    priv next: Option<Spec> = .None
+    priv next: Option<Next> = .None
     priv id: Option<acp.SessionId> = .None
     priv resumed: Option<acp.SessionId>
     /// The harness opened another session than the one it was to resume.
@@ -56,12 +59,12 @@ pub fn Session.tune(mut s: Session, picks: [viz.settings.Pick]) requires s.is_fr
     }
 }
 
-/// Runs a turn, now or once the harness is ready.
-pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
+/// Runs a turn, now or once the harness is ready. `blocks` are the spec's prompt, from `Spec.blocks`.
+pub fn Session.run(mut s: Session, spec: Spec, blocks: Vec<acp.ContentBlock>) requires s.is_free() {
     // What it said while nobody had asked it anything is no part of a turn, but what it can be asked still holds.
     s.steps.retain { step => step is .Commands(_) }
     if s.id is .Some(id) { s.steps.push(.Opened(id.clone())) }
-    s.next = .Some(spec.clone())
+    s.next = .Some(Next { spec: spec.clone(), blocks: blocks.clone() })
     s.tune(spec.picks)
 }
 
@@ -208,8 +211,8 @@ priv fn Session.advance(mut s: Session) fails { acp.Error } {
     if step is .Some(change) { return s.harness.set(change)? }
     s.steps.push(.Settled(now))
     s.stage = .Idle
-    let .Some(spec) = s.next.take() else { return }
-    let said = s.harness.prompt(if s.lost { spec.afresh } else { spec.prompt }, s.lost || spec.first)?
+    let .Some(Next { spec, blocks }) = s.next.take() else { return }
+    let said = s.harness.prompt_blocks(below(if s.lost { spec.whole } else { spec.missed }, blocks), s.lost || spec.first)?
     s.lost = false
     s.stage = .Working
     s.hear(said)

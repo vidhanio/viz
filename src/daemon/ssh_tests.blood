@@ -83,14 +83,14 @@ kill -9 "$pid"; echo late"#, [side.clone()]).is_empty()
 
 /// Types `viz` and `line` on `side`.
 fn Site.sh(s: Site, side: str, line: str) -> str
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { sh(line)? }
 }
 
 /// Types it until it prints `want`, and returns that, or what it said after half a minute.
 fn Site.until(s: Site, side: str, line: str, want: str) -> str
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     let said = ""
     for _ in 0..600 {
@@ -103,7 +103,7 @@ fn Site.until(s: Site, side: str, line: str, want: str) -> str
 
 /// Works on `far` from `near`, through everything that can happen to a connection. Returns what was seen.
 priv fn Site.story(s: Site) -> Vec<str>
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     let slow = "--dir ${s.dir}/work slow"
     let out: Vec<str> = [s.connect()]

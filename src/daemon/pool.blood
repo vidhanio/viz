@@ -128,7 +128,10 @@ fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64
 {
     let .Some(prompt) = visit.prompt else { return "" }
     let heard = viz.transcript.Transcript {}
-    session.run(viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: prompt.clone(), afresh: prompt.clone(), first: true })
+    session.run(
+        viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: viz.protocol.Written.plain(prompt), first: true },
+        [.Text { text: prompt.clone() }],
+    )
     loop {
         exchange(mut session)
         for step in session.take_steps() { if step is .Heard(news) { brush_off(mut session, news); let _ = heard.apply(news) } }

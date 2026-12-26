@@ -39,6 +39,11 @@ pub layer Daemon.Remote(machine: viz.types.MachineName, room: str): Daemon
     needs { Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix }
 {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } { ask_over(dial(machine, room)?, request)? }
+    fn put_blob(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { Error } {
+        weigh(blob)?
+        put_over(dial(machine, room)?, blob)?
+    }
+    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(dial(machine, room)?, digest)? }
     fn listen(on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, on)? }
 }
 

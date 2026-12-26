@@ -137,7 +137,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 let (from, to): (u64, u64) = if s.timeline.marked is .Some(marked) { ends(marked) } else { (0, 0) }
                 for i in first..end {
                     let line = s.timeline.lines[i]
-                    paint_line(mut v, line, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), v.theme.base)
+                    paint_line(mut v, line, s.pictures, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), v.theme.base)
                     start += line.text.len() + 1
                 }
             }
@@ -274,7 +274,7 @@ priv fn stamp_rows(mut g: terminal.Grid, t: Timeline, pane: Pane, method: ui.tok
 }
 
 /// Draws a row on `ground`. The bytes in `from..to` are selected.
-fn paint_line(mut v: tui.View<Msg>, line: Line, gutter: u64, from: u64, to: u64, ground: tui.Color) {
+fn paint_line(mut v: tui.View<Msg>, line: Line, pictures: Pictures, gutter: u64, from: u64, to: u64, ground: tui.Color) {
     let meaning: ui.tokens.Ink = match line.ink {
         .Body | .Prompt => .Text
         .From => .Link
@@ -292,14 +292,16 @@ fn paint_line(mut v: tui.View<Msg>, line: Line, gutter: u64, from: u64, to: u64,
         _ => v.theme.base
     } }
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(gutter.to_u8()), background: background) { v =>
-        if line.spans.is_empty() && from >= to {
+        if line.art is .Some(art) && pictures.find(art.digest) is .Some(picture) {
+            v.rich(width: .Fill, height: cells(1)) { v => picture.paint(mut v, art.row, pictures.kitty, background) }
+        } else if line.spans.is_empty() && from >= to {
             label(mut v, line.text, meaning, line.ink == .Question)
         } else {
             v.rich(width: .Fill, height: cells(1), foreground: ink(v, meaning), bold: line.ink == .Question) { v =>
                 for piece in line.pieces(from, to) {
                     let face = piece.face
                     v.span(line.text[piece.start..piece.end],
-                        foreground: ink(v, if face.code { .Link } else { meaning }),
+                        foreground: ink(v, if face.code || face.pill { .Link } else { meaning }),
                         background: if piece.picked { v.theme.selected } else { background },
                         bold: face.bold,
                         dim: face.dim,

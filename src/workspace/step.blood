@@ -85,6 +85,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Settings { on: .None, harness } => return w.offers(harness)
         .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })
         .SearchHere { query } => found_here(query)?
+        .Files { dir, query } => files_in(dir, query)
         .Threads => .Threads { threads: viz.store.threads()?, silent: w.silent.clone() }
         .Repos { on: .Some(machine) } => return browse(machine, .Repos {})
         .Repos { on: .None } => .Repos { repos: [viz.protocol.Repo {
@@ -116,8 +117,9 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Set { harness, picks } => return w.set(thread, harness, picks)?
         .Settings { harness } => return w.settings(thread, harness)?
         .Show => w.show(thread)?
-        .Send { prompt, hurry } => {
-            if w.find(thread) is .Some(i) { w.add(i, prompt, hurry, now)?; .Done } else { w.start(thread, viz.store.Prompt.new(prompt, .None), now)? }
+        .Send { prompt, hurry, anchors } => match settle_anchors(prompt, anchors)? {
+            .Err(why) => refused(why)
+            .Ok(said) => if w.find(thread) is .Some(i) { w.add(i, said, hurry, now)?; .Done } else { w.start(thread, viz.store.Prompt.new(said, .None), now)? }
         }
         .Hurry => {
             if w.find(thread) is .Some(i) { w.hurry(i) }
@@ -140,6 +142,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Propose { seen, title, body, draft } => return w.propose(thread, seen, title, body, draft)?
         .DraftMessage { seen, paths } => return w.draft(thread, seen, paths)?
         .DraftPr { seen } => return w.draft_pr(thread, seen)?
+        .Files { query } => if viz.store.thread(thread)? is .Some(found) { files_in(found.cwd, query) } else { refused("there is no thread $thread") }
         .Rename { title } => {
             viz.store.rename_thread(thread, title)?
             w.thread_changed(thread)?

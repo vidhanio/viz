@@ -1,0 +1,14 @@
+namespace viz.store
+
+/// Notes what is known of a blob. One attached again goes by its latest name.
+pub fn save_blob(meta: viz.blobs.BlobMeta, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO blobs (digest, mime, size, name, width, height, created_at)
+        VALUES (${meta.digest}, ${meta.mime}, ${meta.size}, ${meta.name}, ${meta.width}, ${meta.height}, $now)
+        ON CONFLICT (digest) DO UPDATE SET mime = excluded.mime, name = excluded.name
+    """.exec()?
+}
+
+pub fn blob(digest: viz.blobs.Digest) -> Option<viz.blobs.BlobMeta> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT digest, mime, size, name, width, height FROM blobs WHERE digest = $digest".query_opt<viz.blobs.BlobMeta>()?
+}

@@ -37,6 +37,7 @@
 /// | `compaction`        | `compaction_update`          | a context that shrank                         |
 /// | `terminals`         | live output bytes, bounded   | nothing; v1 has no terminals of the agent's   |
 /// | `subagents`         | announced child sessions     | nothing; a foreign session stays out          |
+/// | `pictures`          | images in a prompt           | links to their files                          |
 ///
 /// A new gap is a new row here. Both connections match every update of their version, so a new one can't go unnoticed.
 namespace viz.bridge
@@ -173,16 +174,11 @@ pub fn Harness.take_output(mut h: Harness) -> std.bytes.Bytes { h.on({ mut c => 
 pub fn Harness.capabilities(h: Harness) -> Capabilities { match h.conn { .V2(c) => c.capabilities(), .V1(c) => c.capabilities() } }
 
 /// Starts a turn, which ends with `State.Idle`, and returns what that means already. `opening` says that nothing was asked in
-/// the session yet.
-pub fn Harness.prompt(mut h: Harness, words: str, opening: bool) -> Vec<Said> fails { acp.Error } {
-    Harness.prompt_blocks(mut h, [.Text { text: words.clone() }], opening)?
-}
-
-/// Starts a turn with content blocks. When the agent doesn't take instructions, the brief goes above the first text block, or
+/// the session yet. When the agent doesn't take instructions, the brief goes above the first text block, or
 /// as a leading text block of its own; a command stays as it is.
 pub fn Harness.prompt_blocks(mut h: Harness, blocks: Vec<acp.ContentBlock>, opening: bool) -> Vec<Said> fails { acp.Error } {
     let missing: Option<str> = if opening && !h.capabilities().instructions { h.brief.clone() } else { .None }
-    let prepared = with_brief_blocks(blocks, missing)
+    let prepared = with_brief_blocks(if h.capabilities().images { blocks } else { linked(blocks) }, missing)
     let said: Result<Vec<Said>, acp.Error> = h.on(
         { mut c => try c.prompt(prepared.clone()) },
         { mut c => try c.prompt(prepared.clone()) },

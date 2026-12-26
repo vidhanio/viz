@@ -61,7 +61,7 @@ priv fn Site.drag(s: Site, text: str) needs { std.sys.Process } {
 
 /// Uses viz as someone at a terminal would. Returns what went otherwise than it should.
 priv fn Site.sitting(s: Site) -> Vec<str>
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     s.start("near")
     let id = s.sh("near", "new --dir ${s.dir}/work Reconnect")?

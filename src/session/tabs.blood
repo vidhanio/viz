@@ -1,6 +1,6 @@
 namespace viz.session
 
-struct Draft { thread: Option<viz.types.ThreadId>, text: str }
+struct Draft { thread: Option<viz.types.ThreadId>, said: viz.protocol.Written }
 
 /// Tabs live in one client. Closing a tab never changes a thread on the server.
 pub fn Model.tab_index(s: Model) -> Option<u64> { s.tabs.find_index({ id => s.active == .Some(id) }) }
@@ -11,18 +11,18 @@ pub fn Model.created(mut s: Model, id: viz.types.ThreadId) {
 }
 
 /// Trade the current editor contents for the draft belonging to the new selection.
-pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, text: str) -> str {
-    if s.active == next { return text.clone() }
-    if !text.is_empty() { s.drafts.push(Draft { thread: s.active, text: text.clone() }) }
+pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, said: viz.protocol.Written) -> viz.protocol.Written {
+    if s.active == next { return said.clone() }
+    if !said.text.is_empty() { s.drafts.push(Draft { thread: s.active, said: said.clone() }) }
     s.turns.clear()
     s.questions.clear()
     s.followup = .None
     s.commands.clear()
     s.active = next
     if next is .Some(id) { s.created(id) }
-    let kept = s.drafts.find_index({ draft => draft.thread == next }) ?? return ""
-    let draft = s.drafts.swap_remove(kept) ?? return ""
-    draft.text
+    let kept = s.drafts.find_index({ draft => draft.thread == next }) ?? return viz.protocol.Written.plain("")
+    let draft = s.drafts.swap_remove(kept) ?? return viz.protocol.Written.plain("")
+    draft.said
 }
 
 pub fn Model.neighbor(s: Model, back: bool) -> Option<viz.types.ThreadId> {

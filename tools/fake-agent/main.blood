@@ -1,4 +1,4 @@
-/// A scripted agent as a process: of ACP v2, or with `--v1` of v1. `pkg/acp/script.blood` lists what a prompt can ask for.
+/// A scripted agent as a process: of ACP v2, or with `--v1` of v1. With `--blind` it takes no images. `pkg/acp/script.blood` lists what a prompt can ask for.
 namespace fake_agent
 
 pub fn main() -> u8 {
@@ -16,7 +16,7 @@ priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
-    let script = acp.Script.new(if std.os.args().contains("--v1") { .V1 } else { .V2 })
+    let script = acp.Script.new(if std.os.args().contains("--v1") { .V1 } else { .V2 }, .{ images: !std.os.args().contains("--blind") })
     let input = std.io.StdinLineReader.new(std.io.Options.default())
     while input.next_line()? is .Some(line) {
         match script.receive(std.bytes.of_str(line)) {
