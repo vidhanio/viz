@@ -90,7 +90,7 @@ fn waiting_box(mut v: tui.View<Msg>, rows: [str], gutter: u64) {
 
 /// Draws editable text over `height` rows, keeping the caret in view. `top` is the first row shown. An `idle` one has no caret, as
 /// the keys go elsewhere.
-fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str, idle: bool = false) {
+fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str, marks: [Mark] = [], idle: bool = false) {
     let text = editor.text()
     let highest = std.u64.saturating_sub(wrapped.rows.len(), height)
     let lowest = std.u64.saturating_sub(wrapped.row + 1, height)
@@ -101,6 +101,7 @@ fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, he
         cursor_col: wrapped.col.to_u32(), cursor_row: wrapped.row.to_u32(), scroll_y: top.to_u32(),
         multiline: true, is_placeholder: text.is_empty(), disabled: idle,
     })
+    paint_spans(mut v, wrapped, marks)
     let (from, to) = ends(editor.picked)
     let start = 0u64
     for r in wrapped.rows {
@@ -111,6 +112,27 @@ fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, he
         let (first, last) = (std.num.max(from, r.start), std.num.min(to, r.end))
         if first < last {
             v.input_span((start + first - r.start).to_u32(), (last - first).to_u32(), foreground: ink(v, .Text), background: v.theme.selected)
+        }
+        start += r.end - r.start + 1
+    }
+}
+
+/// Resolves a draft look through the view's theme without naming a colour.
+priv fn mark_style(v: tui.View<Msg>, look: Look) -> tui.Style {
+    let style = tui.Style { bold: look.bold, dim: look.dim, italic: look.italic, underline: look.underline, strike: look.strike }
+    let styled = if look.ink is .Some(meaning) { tui.Style { foreground: ink(v, meaning), ..style } } else { style }
+    if look.ground is .Some(tone) { tui.Style { background: v.theme.tone(tone), ..styled } } else { styled }
+}
+
+/// Splits each Markdown mark over the wrapped rows it covers.
+priv fn paint_spans(mut v: tui.View<Msg>, wrapped: Wrapped, marks: [Mark]) {
+    let start = 0u64
+    for r in wrapped.rows {
+        for mark in marks {
+            let (first, last) = (std.num.max(mark.start, r.start), std.num.min(mark.end, r.end))
+            if first < last {
+                v.input_span((start + first - r.start).to_u32(), (last - first).to_u32(), mark_style(v, mark.look))
+            }
         }
         start += r.end - r.start + 1
     }

@@ -1,0 +1,298 @@
+/// Live Markdown styling and list/quote continuation while a prompt is being written.
+/// `md` says which blocks are headings or code; the rest is scanned over the draft's own bytes.
+namespace viz.screen
+
+/// A semantic look for a run of the prompt, resolved by the composer against the theme.
+@derive(Copy, Eq, Show)
+struct Look {
+    ink: Option<ui.tokens.Ink> = .None
+    ground: Option<ui.tokens.Tone> = .None
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+    strike: bool = false
+}
+
+/// A styled half-open byte range of the draft.
+@derive(Copy, Eq, Show)
+struct Mark { start: u64, end: u64, look: Look }
+
+/// The bytes to put at `caret`: `from..caret` becomes `text`.
+@derive(Eq, Show)
+struct Newline { from: u64, text: str }
+
+@derive(Copy, Eq, Show)
+enum Marker {
+    None
+    Bullet(u8)
+    Ordered { n: u64, delim: u8 }
+}
+
+/// What a line starts with: indentation, a quote prefix and maybe a list marker.
+@derive(Eq, Show)
+struct Prefix {
+    indent_end: u64
+    quote_start: u64
+    quote_end: u64
+    marker_start: u64
+    marker_end: u64
+    content_start: u64
+    marker: Marker
+    content: bool
+}
+
+/// The prompt's Markdown spans, in source byte offsets.
+fn draft(text: str) -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    let code: Vec<md.Span> = []
+    md.parse_events(text, .Document) { batch, mut _ =>
+        for i in 0..batch.events.len {
+            let source = batch.sources[i]
+            let event = batch.events[i]
+            if event is .Heading { text: heading, .. } {
+                let body = batch.source_span(heading)
+                marks.push(Mark { start: source.start, end: source.end, look: Look { ink: .Some(.Faint) } })
+                marks.push(Mark { start: body.start, end: body.end, look: Look { ink: .Some(.Accent), bold: true } })
+            } else if event is .Code { .. } {
+                code.push(source)
+            }
+        }
+    }
+    let pos = 0u64
+    while pos < text.len {
+        let end = line_end(text, pos)
+        decorate_line(text, pos, end, code, mut marks)
+        pos = if end < text.len { end + 1 } else { end }
+    }
+    marks
+}
+
+/// The newline to put at `caret`, continuing a list or quote and clearing an empty one.
+fn draft_newline(text: str, caret: u64) -> Newline {
+    let (line_start, _) = line_at(text, caret)
+    if in_fence(text, line_start) { return Newline { from: caret, text: "\n" } }
+    let bytes: [u8] = text
+    let p = prefix_of(bytes, line_start, caret)
+    let indent = text[line_start..p.indent_end].clone()
+    let quote = text[p.quote_start..p.quote_end].clone()
+    if p.quote_end > p.quote_start && p.marker is .None {
+        return if p.content { Newline { from: caret, text: "\n$indent$quote" } }
+            else { Newline { from: p.quote_start, text: "" } }
+    }
+    let marker = match p.marker {
+        .None => return Newline { from: caret, text: "\n" },
+        .Bullet(_) if p.content => text[p.marker_start..p.marker_end].clone(),
+        .Ordered { n, delim } if p.content => "${n + 1}${std.text.from_scalar(delim.to_u32())} ",
+        _ => return Newline { from: p.marker_start, text: "" },
+    }
+    Newline { from: caret, text: "\n$indent$quote$marker" }
+}
+
+priv fn line_end(text: str, from: u64) -> u64 { std.bytes.find_byte(text, from, text.len, 10u8) }
+
+priv fn add(mut marks: Vec<Mark>, start: u64, end: u64, look: Look) {
+    if start < end { marks.push(Mark { start, end, look }) }
+}
+
+priv fn in_code(code: [md.Span], start: u64, end: u64) -> bool {
+    for block in code {
+        if start < block.end && (start >= block.start || end > block.start) { return true }
+    }
+    false
+}
+
+priv fn decorate_line(text: str, start: u64, end: u64, code: [md.Span], mut marks: Vec<Mark>) {
+    let bytes: [u8] = text
+    if in_code(code, start, end) {
+        add(mut marks, start, end, Look { ink: .Some(.Link), ground: .Some(.Sunken) })
+        if fence_line(bytes, start, end) { add(mut marks, start, end, Look { ink: .Some(.Faint) }) }
+        return
+    }
+    let p = prefix_of(bytes, start, end)
+    if p.quote_end > p.quote_start {
+        add(mut marks, p.quote_start, p.quote_end, Look { ink: .Some(.Faint) })
+        add(mut marks, p.quote_end, end, Look { ink: .Some(.Quiet) })
+    }
+    if p.marker is .Bullet(_) | .Ordered { .. } {
+        add(mut marks, p.marker_start, p.marker_end, Look { ink: .Some(.Faint) })
+    }
+    scan_inline(text, p.content_start, end, mut marks)
+}
+
+priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
+    let pos = start
+    while pos < limit && (bytes[pos] == ' ' || bytes[pos] == '\t') { pos += 1 }
+    let indent_end = pos
+    let quote_start = pos
+    while pos < limit && bytes[pos] == '>' {
+        pos += 1
+        if pos < limit && (bytes[pos] == ' ' || bytes[pos] == '\t') { pos += 1 }
+    }
+    let quote_end = pos
+    let marker_start = pos
+    let marker = Marker.None
+    let marker_end = pos
+    if pos < limit && (bytes[pos] == '-' || bytes[pos] == '*' || bytes[pos] == '+')
+        && pos + 1 < limit && (bytes[pos + 1] == ' ' || bytes[pos + 1] == '\t') {
+        marker = .Bullet(bytes[pos])
+        marker_end = pos + 2
+    } else if pos < limit && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        let at = pos
+        let n = 0u64
+        while at < limit && bytes[at] >= '0' && bytes[at] <= '9' {
+            n = n * 10 + (bytes[at] - 48u8).to_u64()
+            at += 1
+        }
+        if at < limit && (bytes[at] == '.' || bytes[at] == ')')
+            && at + 1 < limit && (bytes[at + 1] == ' ' || bytes[at + 1] == '\t') {
+            marker = .Ordered { n, delim: bytes[at] }
+            marker_end = at + 2
+        }
+    }
+    let content_start = marker_end
+    let content = false
+    let q = content_start
+    while q < limit {
+        let b = bytes[q]
+        if b != ' ' && b != '\t' && b != '\r' { content = true }
+        q += 1
+    }
+    Prefix {
+        indent_end, quote_start, quote_end,
+        marker_start: if marker is .None { marker_end } else { marker_start },
+        marker_end, content_start, marker, content,
+    }
+}
+
+priv fn run_len(bytes: [u8], from: u64, to: u64, ch: u8) -> u64 {
+    let i = from
+    while i < to && bytes[i] == ch { i += 1 }
+    i - from
+}
+
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+priv fn scan_inline(text: str, from: u64, to: u64, mut marks: Vec<Mark>) {
+    let bytes: [u8] = text
+    let pos = from
+    while pos < to {
+        let b = bytes[pos]
+        if b == '\\' {
+            pos = std.num.min(pos + 2, to)
+        } else if b == '`' {
+            let run = run_len(bytes, pos, to, b)
+            add(mut marks, pos, pos + run, Look { ink: .Some(.Faint) })
+            let close = find_run(bytes, pos + run, to, b, run)
+            if close is .Some(at) {
+                add(mut marks, at, at + run, Look { ink: .Some(.Faint) })
+                add(mut marks, pos + run, at, Look { ink: .Some(.Link), ground: .Some(.Sunken) })
+                pos = at + run
+            } else {
+                pos = pos + run
+            }
+        } else if b == '*' || b == '_' {
+            let run = run_len(bytes, pos, to, b)
+            let width = if run >= 3 { 3u64 } else if run >= 2 { 2u64 } else { 1u64 }
+            let opens = pos + run < to && bytes[pos + run] != ' ' && bytes[pos + run] != '\t'
+                && !(b == '_' && pos > 0 && is_word(bytes[pos - 1]))
+            let close: Option<u64> = if opens { find_emphasis(bytes, pos + width, to, b, width) } else { .None }
+            if close is .Some(at) {
+                add(mut marks, pos, pos + width, Look { ink: .Some(.Faint) })
+                add(mut marks, at, at + width, Look { ink: .Some(.Faint) })
+                let look = Look { bold: width >= 2, italic: width == 1 || width >= 3 }
+                add(mut marks, pos + width, at, look)
+                scan_inline(text, pos + width, at, mut marks)
+                pos = at + width
+            } else {
+                pos = pos + run
+            }
+        } else {
+            pos += 1
+        }
+    }
+}
+
+priv fn find_run(bytes: [u8], from: u64, to: u64, ch: u8, want: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        if bytes[i] == ch {
+            let run = run_len(bytes, i, to, ch)
+            if run == want { return .Some(i) }
+            i += run
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn find_emphasis(bytes: [u8], from: u64, to: u64, ch: u8, width: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        if bytes[i] == '\\' {
+            i = std.num.min(i + 2, to)
+        } else if bytes[i] == '`' {
+            let run = run_len(bytes, i, to, '`')
+            let close = find_run(bytes, i + run, to, '`', run)
+            i = if close is .Some(at) { at + run } else { i + run }
+        } else if bytes[i] == ch {
+            let run = run_len(bytes, i, to, ch)
+            let matches = if width > 1 { run >= width } else { run == 1 }
+            let closes = i > from && bytes[i - 1] != ' ' && bytes[i - 1] != '\t'
+                && !(ch == '_' && i + run < to && is_word(bytes[i + run]))
+            if matches && closes { return .Some(i) }
+            i += run
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn fence_line(bytes: [u8], start: u64, end: u64) -> bool {
+    let (ch, run, _) = fence_run(bytes, start, end)
+    run >= 3 && (ch == '`' || ch == '~')
+}
+
+priv fn fence_run(bytes: [u8], start: u64, end: u64) -> (u8, u64, u64) {
+    let at = start
+    let spaces = 0u64
+    while at < end && spaces < 3 && bytes[at] == ' ' { at += 1; spaces += 1 }
+    if at >= end { return (0u8, 0u64, at) }
+    let ch = bytes[at]
+    if ch != '`' && ch != '~' { return (0u8, 0u64, at) }
+    let q = at
+    while q < end && bytes[q] == ch { q += 1 }
+    (ch, q - at, q)
+}
+
+priv fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if bytes[i] != ' ' && bytes[i] != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn in_fence(text: str, line_start: u64) -> bool {
+    let bytes: [u8] = text
+    let open: u8 = 0
+    let want: u64 = 0
+    let pos = 0u64
+    while pos < line_start {
+        let end = line_end(text, pos)
+        let (ch, run, rest) = fence_run(bytes, pos, end)
+        if run >= 3 {
+            if want == 0 {
+                open = ch
+                want = if ch == '`' && std.bytes.find_byte(bytes, rest, end, 96u8) < end { 0 } else { run }
+            } else if ch == open && run >= want && fence_tail_blank(bytes, rest, end) {
+                want = 0
+            }
+        }
+        pos = if end < text.len { end + 1 } else { text.len }
+    }
+    want > 0
+}
