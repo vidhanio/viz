@@ -243,9 +243,10 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
 
 fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if w.find(thread) is .Some { return refused("stop the thread before deleting it") }
+    let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
     // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
-    if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
-    viz.store.delete_thread(thread)?
+    let _ = viz.git.Git.forget(found.cwd, thread)
+    let _ = viz.store.delete_thread(thread)?
     w.callable.retain { one => one.thread != thread }
     w.updates.push(.Deleted { thread })
     w.forgetful.push(thread)

@@ -93,13 +93,13 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Redo => w.redo_turns(thread)?
         .Diff { turn } => w.changes(thread, turn)?
         .Rename { title } => {
-            viz.store.rename_thread(thread, title)?
+            if !viz.store.rename_thread(thread, title)? { return .Answered(refused("there is no thread $thread")) }
             w.thread_changed(thread)?
             if w.find(thread) is .Some(i) { w.live[i].commands.push(.SetTitle { title: title.clone() }) }
             .Done
         }
         .Archive { archived } => {
-            viz.store.archive_thread(thread, archived)?
+            if !viz.store.archive_thread(thread, archived)? { return .Answered(refused("there is no thread $thread")) }
             w.thread_changed(thread)?
             .Done
         }

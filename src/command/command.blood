@@ -48,8 +48,12 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
         }
         .Diff { change } => patch_lines(change)
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
+        .Harnesses { harnesses, preferred, .. } => [
+            "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
+            for h in harnesses
+        ]
         .Refused { why } => fail Refused { why: why.clone() }
-        .Harnesses { .. } | .Found { .. } | .Done | .Calling { .. } => []
+        .Found { .. } | .Done | .Calling { .. } => []
     }
 }
 

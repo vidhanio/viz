@@ -44,6 +44,10 @@ enum Command {
     Search
     @Bound(hint: "Rename thread", after: "r")
     Rename
+    @Bound(hint: "Archive thread", after: "a")
+    Archive
+    @Bound(hint: "Delete thread")
+    Delete
     @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "t")
     Details
     @Bound(hint: "Agents pane", after: "b", ctrl: "b")

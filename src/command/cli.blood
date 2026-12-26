@@ -10,6 +10,11 @@ pub enum Cli {
     Serve
     @cli.Command(help: "List threads: id, status, harness, title, whose child it is and what its harness is set to")
     Threads
+    @cli.Command(help: "List available harnesses: id, name and whether it is the default")
+    Harnesses {
+        @cli.Command(value_name: "MACHINE", help: "List harnesses on another machine from the config")
+        on: Option<viz.types.MachineName>
+    }
     @cli.Command(help: "Start a thread in the current directory, and print its id. An agent's threads are its children")
     New {
         @cli.Command(value_name: "NAME", help: "The harness to use, instead of the default")
@@ -119,6 +124,25 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
+    @cli.Command(help: "Give a thread a new title")
+    Rename {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, help: "Its new title")
+        title: str
+    }
+    @cli.Command(help: "Hide a thread from the list, or bring it back with --undo")
+    Archive {
+        @cli.Command(help: "Bring an archived thread back")
+        undo: bool
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Permanently delete a thread")
+    Delete {
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
     @cli.Command(help: "Print what the daemon wrote down about itself, or about one thread: what started, stopped and went wrong")
     Logs {
         @cli.Command(value_name: "COUNT", help: "How many lines, 50 if not given")
@@ -190,6 +214,7 @@ pub struct Here {
 pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
     .Some(match c {
         .Threads => .Threads
+        .Harnesses { on } => .Harnesses { on: on.clone() }
         .New { harness, model, effort, mode, branch, on, dir, title } => .Create { wish: viz.protocol.Wish {
             on: on.clone(), from: here.dir.clone(), dir: dir.clone(), branch: branch.clone(), harness: harness.clone(), title: title.clone(),
             parent: here.thread, picks: picks(model, effort, mode),
@@ -205,6 +230,9 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Forget { timer } => .Forget { timer }
         .Search { words } => .Search { query: std.text.join(words, " ") }
         .Show { thread, .. } => .To { thread, ask: .Show }
+        .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }
+        .Archive { undo, thread } => .To { thread, ask: .Archive { archived: !undo } }
+        .Delete { thread } => .To { thread, ask: .Delete }
         .Send { now, thread, prompt } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
         .Unsend { thread } => .To { thread, ask: .Unsend }
         .Hurry { thread } => .To { thread, ask: .Hurry }

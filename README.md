@@ -64,7 +64,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Undo the last turn and its edits, redo | Ctrl+X U, Ctrl+X Z |
 | Stop | Esc twice |
 | Answer a question | ↑ ↓ or 1–9, Space where several fit, Enter; Tab moves between fields, Esc declines. One about a page has a link to click |
-| Rename, search saved conversations | `/rename title`, `/search words` |
+| Rename, archive, delete, search saved conversations | `/rename title`, `/archive`, `/delete`, `/search words` |
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc |
 | Show thoughts, commands and long changes in full, or a row each | Ctrl+T, `/details` |
 | Toggle agents, session | Ctrl+B, Ctrl+R |
@@ -121,10 +121,14 @@ The line under the prompt shows how the agent is doing, what the next turn runs 
 turn, and is where new threads start. viz learns what a harness offers when it first runs.
 
 ```sh
+viz harnesses                                      # configured harnesses
 viz settings "$id"                                 # what there is to choose
 viz new --harness dsh --model flash --effort high "Small fix"
 viz set "$id" --model pro                          # any part of a name that fits only one
 viz set "$id" --harness codex                      # carries on there
+viz rename "$id" "Better title"                    # rename, archive, or remove a thread
+viz archive "$id" && viz archive --undo "$id"
+viz delete "$id"
 ```
 
 A thread can move between harnesses. Each keeps its own session, and the next prompt tells it what was said without it:

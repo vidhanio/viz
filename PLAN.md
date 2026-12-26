@@ -32,8 +32,7 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 - [ ] Watch one succeed in Codex, once its quota is back, and one that dsh and agy do by themselves. To them `/compact` is only text.
 - [x] How long an idle session stays open is a setting, for all harnesses and for each.
 - [x] `vidhanix` sets `name` and `idle_timeout`, with the viz that knows them.
-
-**Then:** every request typed (roadmap 6).
+- [x] Every request mapped to a CLI command (or explicit internal reason) with compile-time exhaustive check + CLI `rename`/`archive`/`delete`/`harnesses` and TUI `/archive`/`/delete`.
 
 ## Roadmap (what's next)
 
@@ -79,13 +78,6 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
 - **Not worth taking from T3 Code:** compacting idle threads by itself, countdowns to when a cache expires, and reading harnesses' own
   history files.
 - **Subscription usage limits:** 5-hour and weekly limits in the bottom-left, behind one Blood service (one layer per provider, fake for tests).
-
-### 6. One list of what can be asked
-The command line stays written by hand: `new` joins paths, knows its thread and turns three options into settings, and a derive that is told
-all that is longer than what it replaces. What did go wrong is requests that no command sends. So a test has one exhaustive `match` from a request to
-the line that asks it, or to why there is none, and checks that typing the line gives the request back. A new request then doesn't compile
-until someone decides, and a field that gets lost on the way fails.
-- **To decide:** the shell can't rename, archive or delete a thread, or list the harnesses. The screen can't archive or delete either.
 
 ### 7. Polish
 - **Screen cleanup & comfort:** Expandable tool output; elapsed time; recent models; paginate past the latest 50 turns; fork a thread; live test against Claude, Codex, and real Discord bots.
