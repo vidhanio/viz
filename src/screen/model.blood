@@ -87,7 +87,7 @@ struct Screen {
     clicked: Option<Click> = .None
     cursor: u64 = 0
     left: bool = true
-    show_info: Option<bool> = .None
+    side: Side = .Auto
     info_visible: bool = false
     /// Shows thoughts, long titles, plans, links and long changes in full.
     details: bool = false
@@ -98,8 +98,7 @@ struct Screen {
     scroll: u64 = 0
     page: u64 = 10
     timeline: Timeline = Timeline {}
-    /// Set while changes are shown in place of the conversation.
-    review: Option<Review> = .None
+    panel: Panel = Panel {}
 }
 
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
@@ -115,10 +114,9 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
                 return .Draw
             }
             match s.model.update(update) {
-                .Conversation if update is .In { event: .Turn { turn }, .. } && turn.ending is .Some && s.review is .Some => { s.review_again() }
                 .None => .None
                 .Threads => .Draw
-                .Conversation => { s.sync_question(); s.find_prompt(); .Draw }
+                .Conversation => { if may_touch_files(update) { s.panel.stale = true }; s.sync_question(); s.find_prompt(); .Draw }
                 .Reload => .Ask(.Threads)
                 .Reopen(thread) => .Ask(.To { thread, ask: .Show })
             }
@@ -126,7 +124,20 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Choose(i) => s.answer(.Pick(i))
         .New => s.new_chat()
         .Pick(id) => s.pick(id)
+        .Look(source) => s.pick_source(source)
+        .List(row) => s.pick_row(row)
         .Select(i) => { s.cursor = i; s.submit(false) }
+    }
+}
+
+/// Whether a tool or a turn ended, after which files, commits and branches may not be what they were.
+priv fn may_touch_files(update: viz.protocol.Update) -> bool {
+    let .In { event, .. } = update else { return false }
+    match event {
+        .Turn { turn } => turn.ending is .Some
+        .Entry { entry: .Tool { status, .. }, .. } => status.is_over()
+        .Entry { entry: .Changed { .. }, .. } => true
+        _ => false
     }
 }
 
@@ -145,7 +156,7 @@ fn Screen.reset_view(mut s: Screen) {
     s.held = .None
     s.unsure = .None
     s.toast = .None
-    s.review = .None
+    s.panel = Panel { full: s.panel.full }
     s.timeline = Timeline {}
 }
 
@@ -163,7 +174,14 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
     if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
     match reply {
-        .Refused { why } => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())); return .Draw }
+        .Refused { why } => {
+            // The panel has room to say so itself.
+            match request {
+                .To { thread, ask } if ask is .Checkout | .Look { .. } => s.saw_nothing(thread, ask, why)
+                _ => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())) }
+            }
+            return .Draw
+        }
         .Threads { threads, silent } => {
             s.model.replace_threads(threads, silent)
             if s.unsure is .Some(.Thread { .. }) && s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
@@ -182,7 +200,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.find_prompt()
             s.find_followup()
             s.timeline = Timeline {}
-            return s.review_again()
+            return s.look_again()
         }
         .Created { thread } => {
             // Keep the first prompt visible if sending it fails.
@@ -213,7 +231,6 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             if request is .To { thread, ask: .Send { .. } } {
                 s.editor.clear()
                 s.recalled = .None
-                s.close_review()
                 s.scroll = 0
                 if s.model.index(thread) is .None { return .Ask(.To { thread, ask: .Show }) }
             }
@@ -222,7 +239,8 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
                 s.editor.clear()
             }
         }
-        .Diff { change } => if request is .To { thread, ask: .Diff { turn } } { s.show_review(thread, turn, change) }
+        .Checkout { checkout } => if request is .To { thread, .. } { return s.saw_checkout(thread, checkout) }
+        .Diff { change } => if request is .To { thread, ask: .Look { view } } { s.saw_change(thread, view, change) }
         .Undone { prompt, restored } => {
             // The prompt comes back to be said better, unless something else is being written.
             if s.popup is .None && s.editor.text().is_empty() { s.editor.set_text(prompt.clone()) }

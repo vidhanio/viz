@@ -64,7 +64,7 @@ and `terminal_tests` for real OS/process boundaries.
 | `viz.daemon.InMemory(config, seed)` | A whole viz behind `viz.client.Daemon`: the real workspace, store, bridge, git, timers and scripts (ACP v1 when the command has `--v1`). Drive it with `sh("send $id hi")` or the real `Screen`. Provide it twice over one database for a restart |
 | `viz.daemon.Links.InMemory(machine, config, seed)` | Another machine's whole viz, with its own database and files, for an `InMemory` to be linked with. `Links.None` is no other machines |
 | `viz.screen.Tty.Memory(pen)` | The clipboard and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
-| `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs` |
+| `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `viz.git.MemRepo.around(dir)` commits, switches, pushes and sets a base; a scripted agent does so with `run git commit SUMMARY`, `run git switch BRANCH` and `run git push` |
 | `tools/fake-agent` | The same ACP script as a real process (v1 with `--v1`), for `tools/tui`, `ssh_tests.blood` and `terminal_tests.blood` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots |
 | `viz.fault.Fate` + `*.Faulty` | Injects failures at every call step in E2E fault-sweep tests (`machines_tests.blood`, `world_tests.blood`, `memory_tests.blood`) |

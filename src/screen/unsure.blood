@@ -22,7 +22,7 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
         }
         .Create { wish } => s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
         // Asking for these again does no harm.
-        .To { ask: .Show | .Diff { .. } | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
+        .To { ask: .Show | .Look { .. } | .Checkout | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
         _ => {}
     }
     .Ask(.Threads)

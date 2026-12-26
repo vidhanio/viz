@@ -6,7 +6,8 @@
 namespace viz.git
 
 /// How every file Git tracks, or would add, was at one moment.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(transparent)
 pub struct Tree { priv id: str }
 
 @derive(Copy, Eq, Show)
@@ -47,14 +48,18 @@ fn Watch.take(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process
     try { w.capture()? } catch {
         // A killed Git leaves a lock or half an index behind. The index is only a cache, so start it again.
         Error.Git { .. } => {
-            for path in [w.index.clone(), "${w.index}.lock"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+            w.drop_index()?
             w.capture()?
         }
         _ => ?
     }
 }
 
-priv fn Watch.capture(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.drop_index(w: Watch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in [w.index.clone(), "${w.index}.lock"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+}
+
+fn Watch.capture(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(w.index)? { w.seed()? }
     let _ = w.git(["add", "-u"])?
     let fresh: Vec<str> = []
@@ -84,8 +89,8 @@ fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
     if from == to { return viz.change.Change { files: [], patch: "" } }
-    let files = viz.change.parse_files(w.diff(["--numstat", "-z", from.id.clone(), to.id.clone()])?) catch {
-        viz.change.NotAList {} => fail Error.InvalidOutput { what: "git diff --numstat" }
+    let files = viz.change.parse_files(w.diff(["--raw", "--numstat", "-z", from.id.clone(), to.id.clone()])?) catch {
+        viz.change.NotAList {} => fail Error.InvalidOutput { what: "git diff --raw --numstat" }
         _ => ?
     }
     let shown = viz.change.worth_showing(files)
@@ -96,7 +101,7 @@ fn Watch.compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change
     viz.change.Change { files, patch: if patch.len() > PATCH_MAX { "" } else { patch } }
 }
 
-priv fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.diff(w: Watch, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let all: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
     all.append_move(args.clone())
     w.git(all)?.stdout.clone()

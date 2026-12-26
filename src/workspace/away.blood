@@ -183,6 +183,9 @@ pub fn settle_threads(machines: Vec<viz.types.MachineName>) needs { sql.Db, viz.
         // A folder that is gone was still cloned from where it was.
         if (try viz.git.Git.origin(repo)) is .Ok(origin) { let _ = viz.store.note_origin(repo, origin)? }
     }
+    for dir in viz.store.directories()? {
+        if (try viz.git.Git.branch(dir)) is .Ok(branch) { let _ = viz.store.note_branch(dir, branch)? }
+    }
 }
 
 /// What other machines still have to be told, until `hear_back` hears that they were.

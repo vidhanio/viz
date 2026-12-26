@@ -47,6 +47,7 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             out
         }
         .Diff { change } => patch_lines(change)
+        .Checkout { checkout } => checkout_lines(checkout)?
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Harnesses { harnesses, preferred, .. } => [
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
@@ -71,6 +72,17 @@ priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
     let out = ["# ${viz.change.describe([file.clone()])}, not shown" for file in change.files if !shown.contains(file.path)]
     // Printing ends it with a newline again.
     if change.patch.ends_with("\n") { out.push(change.patch[..change.patch.len() - 1].clone()) }
+    out
+}
+
+priv fn apart(d: viz.git.Drift) -> str { "${d.ahead} ahead, ${d.behind} behind" }
+
+priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let out = ["branch\t${if c.branch is .Some(name) { "$name" } else { "-" }}"]
+    if c.base is .Some(base) { out.push("base\t${base.name}\t${apart(base.drift)}") }
+    if c.upstream is .Some(drift) { out.push("upstream\t${apart(drift)}") }
+    out.push("next\t${c.advice()}")
+    for one in c.commits { out.push("${one.id.short()}\t${local_time(one.at)?}\t${one.summary}") }
     out
 }
 

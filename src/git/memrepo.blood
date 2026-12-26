@@ -1,0 +1,148 @@
+/// Branches and commits for `Git.Memory`: files under `.git`, so that they last as long as the rest of a test's disk.
+namespace viz.git
+
+/// A checkout in memory, and what an agent would do in it with `git`.
+pub struct MemRepo { priv top: str, priv root: str }
+
+/// A commit as it is kept. All of its files are in it.
+@derive(std.Json)
+priv struct Saved { parent: Option<viz.types.CommitId>, summary: str, at: viz.types.Moment, files: Listing }
+
+/// The checkout around `dir`. `None` if there is none.
+pub fn MemRepo.around(dir: str) -> Option<MemRepo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(top) = top_of(dir)? else { return .None }
+    .Some(MemRepo { root: owner_of(top)?, top })
+}
+
+/// Commits every file, and returns the commit.
+pub fn MemRepo.commit(r: MemRepo, summary: str, at: viz.types.Moment) -> viz.types.CommitId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(Saved { parent: r.head()?, summary: summary.clone(), at, files: listing(r.top)? })
+    let id = std.enc.hex_str(std.crypto.sha256(text).to_vec())[0..40].clone()
+    r.write("commits/$id", text)?
+    r.write("heads/${r.branch()?}", id)?
+    viz.types.CommitId.new(id)
+}
+
+/// Moves to `branch` with the files of its last commit, or starts it here.
+pub fn MemRepo.switch(r: MemRepo, branch: viz.types.BranchName) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let from = r.head()?
+    r.write(r.head_file(), "$branch")?
+    match (r.head()?, from) {
+        (.Some(there), here) => if here != .Some(there.clone()) { lay_out(r.top, listing(r.top)?, r.saved(there)?.files)? }
+        (.None, .Some(here)) => r.write("heads/$branch", "$here")?
+        (.None, .None) => {}
+    }
+}
+
+/// Remembers where the branch is now as what was pushed.
+pub fn MemRepo.push(r: MemRepo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.head()? is .Some(head) { r.write("pushed/${r.branch()?}", "$head")? }
+}
+
+/// Has the branch go into `base` instead of the main one.
+pub fn MemRepo.aim(r: MemRepo, base: viz.types.BranchName) needs { std.sys.Fs } fails { std.sys.IoError } { r.write("bases/${r.branch()?}", "$base")? }
+
+/// Lays a new worktree out at `path`, on `branch`.
+fn MemRepo.spread(r: MemRepo, path: str, branch: viz.types.BranchName) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let known = r.at("heads/$branch")?
+    let old = if known is .Some(_) { known } else { r.head()? }
+    write_in(path, Held { path: ".git", text: "gitdir: ${r.root}" })?
+    let new = MemRepo { top: path.clone(), root: r.root.clone() }
+    new.write(new.head_file(), "$branch")?
+    if old is .Some(id) { new.write("heads/$branch", "$id")? }
+    // Without any commit there is only what lies around.
+    lay_out(path, Listing { files: [] }, if old is .Some(id) { r.saved(id)?.files } else { listing(r.root)? })?
+}
+
+fn MemRepo.branch(r: MemRepo) -> viz.types.BranchName needs { std.sys.Fs } fails { std.sys.IoError } {
+    viz.types.BranchName.new(r.read(r.head_file())? ?? "main")
+}
+
+/// The last commit.
+fn MemRepo.head(r: MemRepo) -> Option<viz.types.CommitId> needs { std.sys.Fs } fails { std.sys.IoError } { r.at("heads/${r.branch()?}")? }
+
+/// What the branch goes into, and the commit it left from.
+fn MemRepo.joins(r: MemRepo) -> Option<(Base, viz.types.CommitId)> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let branch = r.branch()?
+    let .Some(head) = r.head()? else { return .None }
+    for name in goals(r.read("bases/$branch")?) {
+        if name == "$branch" { return .None }
+        let .Some(tip) = r.at("heads/$name")? else { continue }
+        let (mine, theirs) = (r.line(head)?, r.line(tip)?)
+        let .Some(ahead) = mine.find_index({ id => theirs.contains(id) }) else { continue }
+        return .Some((Base { name: viz.types.BranchName.new(name), drift: drift_of(mine, theirs) }, mine[ahead].clone()))
+    }
+    .None
+}
+
+fn MemRepo.checkout(r: MemRepo, tree: Tree) -> Checkout needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let branch = r.branch()?
+    let head = r.head()?
+    let joined = r.joins()?
+    let mine: Vec<viz.types.CommitId> = if head is .Some(id) { r.line(id)? } else { [] }
+    let commits: Vec<CommitInfo> = []
+    for id in mine {
+        if commits.len() == LISTED || joined is .Some(j) && j.1 == id { break }
+        let saved = r.saved(id)?
+        commits.push(CommitInfo { id: id.clone(), summary: saved.summary.clone(), at: saved.at })
+    }
+    Checkout {
+        upstream: if r.at("pushed/$branch")? is .Some(tip) { .Some(drift_of(mine, r.line(tip)?)) } else { .None }
+        base: if joined is .Some(j) { .Some(j.0.clone()) } else { .None }
+        uncommitted: changes(r.files_of(head)?, listing(r.top)?).files.len()
+        linked: r.top != r.root, branch: .Some(branch), seen: Seen { head, tree: tree.clone() }, commits
+    }
+}
+
+fn MemRepo.files(r: MemRepo, at: Point) -> Listing needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    match at {
+        .Now => listing(r.top)?
+        .Head => r.files_of(r.head()?)?
+        .Fork => r.files_of(if r.joins()? is .Some((_, fork)) { .Some(fork) } else { r.head()? })?
+        .At(id) => r.saved(id)?.files
+        .Before(id) => r.files_of(r.saved(id)?.parent)?
+    }
+}
+
+priv fn MemRepo.files_of(r: MemRepo, commit: Option<viz.types.CommitId>) -> Listing needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if commit is .Some(id) { r.saved(id)?.files } else { Listing { files: [] } }
+}
+
+/// A commit by its whole hash, or its first digits.
+priv fn MemRepo.saved(r: MemRepo, id: viz.types.CommitId) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let all = "${r.root}/.git/commits"
+    if std.sys.Fs.exists(all)? {
+        for entry in std.sys.Fs.list(all)? {
+            if entry.name.starts_with("$id") { return std.json.decode<Saved>(read("$all/${entry.name}")?) catch { _ => fail Error.InvalidOutput { what: "a commit" } } }
+        }
+    }
+    fail Error.NoCommit { id: id.clone() }
+}
+
+/// A commit and all before it, the latest first.
+priv fn MemRepo.line(r: MemRepo, from: viz.types.CommitId) -> Vec<viz.types.CommitId> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let out: Vec<viz.types.CommitId> = []
+    let next: Option<viz.types.CommitId> = .Some(from.clone())
+    while next is .Some(id) { out.push(id.clone()); next = r.saved(id)?.parent.clone() }
+    out
+}
+
+priv fn drift_of(mine: Vec<viz.types.CommitId>, theirs: Vec<viz.types.CommitId>) -> Drift {
+    Drift { ahead: [id.clone() for id in mine if !theirs.contains(id)].len(), behind: [id.clone() for id in theirs if !mine.contains(id)].len() }
+}
+
+/// Which file under `.git` names the branch of this checkout.
+priv fn MemRepo.head_file(r: MemRepo) -> str { if r.top == r.root { "HEAD" } else { "worktrees/${short_hash(r.top)}" } }
+
+priv fn MemRepo.at(r: MemRepo, name: str) -> Option<viz.types.CommitId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.read(name)? is .Some(id) { .Some(viz.types.CommitId.new(id)) } else { .None }
+}
+
+priv fn MemRepo.read(r: MemRepo, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${r.root}/.git/$name"
+    if std.sys.Fs.exists(path)? { .Some(read(path)?) } else { .None }
+}
+
+priv fn MemRepo.write(r: MemRepo, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_in("${r.root}/.git", Held { path: name.clone(), text: text.clone() })?
+}

@@ -1,0 +1,46 @@
+/// What changed, seen from wherever someone wants to look.
+namespace viz.git
+
+/// What to look at. New files that nobody added yet count too, everywhere but in a commit.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum View {
+    /// Everything since the thread began, whoever did it.
+    Thread
+    /// What one turn did.
+    Turn { turn: viz.types.TurnId }
+    /// Everything since the branch left its base, committed or not.
+    Branch
+    /// What isn't committed yet.
+    Uncommitted
+    /// What one commit did.
+    Commit { commit: viz.types.CommitId }
+}
+
+/// What `view` shows of the files around `dir`. `turns` are those of `thread`, oldest first. `None` if it is about turns that have
+/// no snapshots.
+pub fn look(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId], view: View) -> Option<viz.change.Change> needs { Git } fails { Error } {
+    let watch = Git.follow(dir, thread)? ?? fail Error.OutsideRepository
+    let (from, to) = match view {
+        .Thread => {
+            let .Some(start) = first_start(watch, turns)? else { return .None }
+            (start, Git.files(watch, .Now)?)
+        }
+        .Turn { turn } => {
+            let .Some(start) = Git.kept(watch, .Turn(turn), .Start)? else { return .None }
+            // An end is only kept once something changed.
+            let end = Git.kept(watch, .Turn(turn), .End)? ?? start.clone()
+            (start, end)
+        }
+        .Branch => (Git.files(watch, .Fork)?, Git.files(watch, .Now)?)
+        .Uncommitted => (Git.files(watch, .Head)?, Git.files(watch, .Now)?)
+        .Commit { commit } => (Git.files(watch, .Before(commit.clone()))?, Git.files(watch, .At(commit.clone()))?)
+    }
+    .Some(Git.compare(watch, from, to)?)
+}
+
+/// How the files were when the first of `turns` that has a snapshot began.
+priv fn first_start(watch: Watch, turns: [viz.types.TurnId]) -> Option<Tree> needs { Git } fails { Error } {
+    for turn in turns { if Git.kept(watch, .Turn(turn), .Start)? is .Some(start) { return .Some(start) } }
+    .None
+}

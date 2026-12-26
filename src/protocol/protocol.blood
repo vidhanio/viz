@@ -39,8 +39,10 @@ pub enum Ask {
     Undo { from: Option<viz.types.TurnId> = .None }
     /// Takes back the latest undo, unless there was a turn since.
     Redo
-    /// What `turn` did to files, or everything since the thread began.
-    Diff { turn: Option<viz.types.TurnId> = .None }
+    /// What changed in its folder, as `view` has it.
+    Look { view: viz.git.View }
+    /// How its folder stands in Git: the branch, what that goes into, and what isn't committed or pushed.
+    Checkout
     /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
     Set { harness: Option<viz.types.HarnessName> = .None, picks: Vec<viz.settings.Pick> = [] }
     /// What there is to choose, on its own harness or if it moved to `harness`.
@@ -70,7 +72,7 @@ pub struct Wish {
     /// Where it works instead: as seen from `from`, or a whole path on the other machine.
     pub dir: Option<str> = .None
     /// Works in a new worktree of the repository, on this branch.
-    pub branch: Option<str> = .None
+    pub branch: Option<viz.types.BranchName> = .None
     pub harness: Option<viz.types.HarnessName> = .None
     pub title: str
     /// Whether the title was chosen explicitly, and no harness may replace it.
@@ -98,7 +100,9 @@ pub enum Reply {
     /// `prompt` is what the first of the undone turns was asked.
     Undone { prompt: str, restored: viz.git.Restored }
     Redone { prompt: str, restored: viz.git.Restored }
+    /// The answer to `Look`.
     Diff { change: viz.change.Change }
+    Checkout { checkout: viz.git.Checkout }
     Timers { timers: Vec<viz.store.Timer> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }

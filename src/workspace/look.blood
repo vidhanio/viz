@@ -1,0 +1,34 @@
+/// What Git has to say about a thread's folder.
+namespace viz.workspace
+
+fn Workspace.look(w: Workspace, id: viz.types.ThreadId, view: viz.git.View) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
+    let turns = [t.id for t in viz.store.turns(id, .None, std.i64.MAX.to_u64())?]
+    let found = viz.git.look(thread.cwd, id, turns, view) catch { e => return refused(e.message()) }
+    let .Some(change) = found else { return refused("viz has no snapshots of that. It takes them around each turn") }
+    .Diff { change }
+}
+
+fn Workspace.checkout(mut w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
+    let checkout = try {
+        viz.git.Git.checkout(viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository)?
+    } catch { e => return refused(e.message()) }
+    w.on_branch(thread.cwd, checkout.branch)?
+    .Checkout { checkout }
+}
+
+/// Looks up which branch `turn` leaves its folder on.
+pub fn Workspace.look_around(mut w: Workspace, turn: viz.types.TurnId) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(i) = w.find_turn(turn) else { return }
+    if viz.store.thread(w.live[i].thread)? is .Some(thread) { w.note_branch(thread.cwd)? }
+}
+
+/// Looks up which branch is checked out in `dir`. What Git can't tell now stays as it was last seen.
+fn Workspace.note_branch(mut w: Workspace, dir: str) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    if (try viz.git.Git.branch(dir)) is .Ok(branch) { w.on_branch(dir, branch)? }
+}
+
+priv fn Workspace.on_branch(mut w: Workspace, dir: str, branch: Option<viz.types.BranchName>) needs { sql.Db } fails { sql.Error } {
+    for thread in viz.store.note_branch(dir, branch)? { w.thread_changed(thread)? }
+}

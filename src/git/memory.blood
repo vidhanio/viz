@@ -1,16 +1,16 @@
 namespace viz.git
 
 /// Files of one snapshot, by path.
-@derive(Eq)
-priv struct Listing { files: Vec<Held> }
+@derive(Eq, std.Json)
+struct Listing { files: Vec<Held> }
 
-@derive(Eq)
-priv struct Held { path: str, text: str }
+@derive(Eq, std.Json)
+struct Held { path: str, text: str }
 
 priv struct Kept { trees: Vec<Listing>, refs: Map<str, str> }
 
 /// Git without Git, for tests: a repository is any directory with a `.git` in `Fs`, and a snapshot is a copy of its files.
-/// Knows no commits and no ignored files. New worktrees go under `dir`.
+/// Knows no ignored files. `MemRepo` makes its commits. New worktrees go under `dir`.
 pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
     let held: std.sync.Mutex<Kept> = nothing_kept()
     defer forget(move held)
@@ -27,17 +27,31 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
             if std.sys.Fs.exists(said)? { Origin.parse(read(said)?) } else { .None }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
-    fn add_worktree(from: str, branch: str) -> Worktree fails { Error } {
-        if branch.is_empty() || branch.starts_with("-") || branch.contains(" ") { fail Error.InvalidBranch }
-        let top = try { top_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) } ?? fail Error.OutsideRepository
+    fn add_worktree(from: str, branch: viz.types.BranchName) -> Worktree fails { Error } {
         try {
-            let root = owner_of(top)?
-            let path = worktree_path(dir, root, branch)
+            let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            let path = worktree_path(dir, repo.root, branch)
             if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
-            for file in listing(root)?.files { write_in(path, file)? }
-            write_in(path, Held { path: ".git", text: "gitdir: $root" })?
-            Worktree { path, root }
+            repo.spread(path, branch)?
+            Worktree { path, root: repo.root.clone() }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
+        try { if MemRepo.around(from)? is .Some(repo) { .Some(repo.branch()?) } else { .None } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
+    }
+    fn checkout(w: Watch) -> Checkout fails { Error } {
+        try {
+            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+            let now = repo.files(.Now)?
+            repo.checkout(held.with { mut k => k.hold(now) })?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn files(w: Watch, at: Point) -> Tree fails { Error } {
+        let found = try {
+            let repo = MemRepo.around(w.top)? ?? fail Error.OutsideRepository
+            repo.files(at)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        held.with { mut k => k.hold(found) }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
         try {
@@ -66,8 +80,7 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Fs } {
         let (old, new) = held.with { mut k => (k.find(now)?, k.find(goal)?) }
         try {
             if listing(w.top)? != old { fail Error.Git { stderr: "files changed meanwhile" } }
-            for file in old.files { if new.text(file.path) is .None { std.sys.Fs.remove(std.path.join(w.top, file.path))? } }
-            for file in new.files { if old.text(file.path) != .Some(file.text.clone()) { write_in(w.top, file)? } }
+            lay_out(w.top, old, new)?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(_from: str, thread: viz.types.ThreadId) -> bool {
@@ -108,7 +121,7 @@ priv fn Kept.find(k: Kept, tree: Tree) -> Listing fails { Error } {
 }
 
 /// The checkout `dir` is in.
-priv fn top_of(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn top_of(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let at = dir.clone()
     loop {
         if std.sys.Fs.exists(std.path.join(at, ".git"))? { return .Some(at) }
@@ -119,25 +132,31 @@ priv fn top_of(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 /// The main repository of the checkout at `top`. A worktree's `.git` is a file that names it.
-priv fn owner_of(top: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+fn owner_of(top: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let link = std.path.join(top, ".git")
     if std.sys.Fs.stat(link)?.kind is .Dir { return top.clone() }
     let text = read(link)?
     text["gitdir: ".len..].clone()
 }
 
-priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => "(binary)", e => fail e }
 }
 
-priv fn write_in(top: str, file: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_in(top: str, file: Held) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(top, file.path)
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
     std.sys.write_text(path, file.text)?
 }
 
+/// Makes the files at `top`, which are those of `old`, like `new`.
+fn lay_out(top: str, old: Listing, new: Listing) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in old.files { if new.text(file.path) is .None { std.sys.Fs.remove(std.path.join(top, file.path))? } }
+    for file in new.files { if old.text(file.path) != .Some(file.text.clone()) { write_in(top, file)? } }
+}
+
 /// Every file under `top` but Git's own, by path.
-priv fn listing(top: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
+fn listing(top: str) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<Held> = []
     let dirs: Vec<str> = [""]
     while !dirs.is_empty() {
@@ -159,7 +178,7 @@ priv fn Listing.text(l: Listing, path: str) -> Option<str> {
     l.files.find({ file => file.path == path }).map({ move file => file.text })
 }
 
-priv fn changes(old: Listing, new: Listing) -> viz.change.Change {
+fn changes(old: Listing, new: Listing) -> viz.change.Change {
     let paths: Vec<str> = [f.path.clone() for f in old.files]
     for file in new.files { if old.text(file.path) is .None { paths.push(file.path.clone()) } }
     paths.sort()
@@ -171,7 +190,7 @@ priv fn changes(old: Listing, new: Listing) -> viz.change.Change {
         let from = if before is .Some(_) { "a/$path" } else { "/dev/null" }
         let to = if after is .Some(_) { "b/$path" } else { "/dev/null" }
         let made = diff.format_unified(std.bytes.of_str(before ?? ""), std.bytes.of_str(after ?? ""), from, to, 3)
-        let file = viz.change.File { path: path.clone() }
+        let file = viz.change.File { path: path.clone(), fate: if before is .None { .Added } else if after is .None { .Deleted } else { .Modified } }
         let rows = diff.patch_rows(made.view_of())
         while rows.next() is .Some(row) {
             match row { .Add { .. } => file.added += 1, .Delete { .. } => file.removed += 1, _ => {} }
