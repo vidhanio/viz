@@ -1,7 +1,8 @@
 /// The daemon as `viz serve` runs it: a real socket, database and Git, harnesses that are processes, and signals.
 namespace viz.daemon
 
-/// Answers every prompt, except that it lingers over one that says so until it is cancelled. Writes down who it is.
+/// Answers every prompt, except that it lingers over one that says so until it is cancelled. It writes a file when told to scribble,
+/// and always writes down who it is.
 priv const AGENT: str = r#"
 echo $$ >>pids
 answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
@@ -12,10 +13,122 @@ while read -r line; do
     *'"session/new"'*) answer "$id" '{"sessionId":"s"}';;
     *'"session/cancel"'*) answer "$asked" '{"stopReason":"cancelled"}';;
     *linger*) asked=$id;;
+    *scribble*) echo scribbled >scribble; answer "$id" '{"stopReason":"end_turn"}';;
     *'"session/prompt"'*) answer "$id" '{"stopReason":"end_turn"}';;
   esac
 done
 "#
+
+/// A repository with a branch that has commits, and edits of every kind that aren't committed.
+priv const REPOSITORY: str = r#"
+set -e
+mkdir "$1/work"; cd "$1/work"
+git init -q -b main
+save() { git add -A; git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm "$1"; }
+seq 40 >long; echo gone >gone; echo same >same; printf 'big\n' >"with space"; echo skipped >.gitignore
+save Begin
+git switch -qc fix/login
+sed -i 's/^20$/twenty/' long; echo new >new; save "Make it"
+git switch -q main; echo more >>same; save "Meanwhile"; git switch -q fix/login
+sed -i 's/^3$/three/' long; rm gone; echo staged >staged; git add staged; echo later >>staged; echo loose >loose; echo no >skipped
+"#
+
+/// What Git itself says of `$2` in a copy of the repository, where new files count as well.
+priv const ORACLE: str = r#"
+set -e
+rm -rf "$1/copy"; cp -a "$1/work" "$1/copy"; cd "$1/copy"; git add -AN
+base=$(git merge-base main HEAD)
+case $2 in uncommitted) set -- HEAD;; branch) set -- "$base";; commit) set -- HEAD~1 HEAD;; esac
+git diff --no-ext-diff --no-color --no-renames --unified=3 --src-prefix=a/ --dst-prefix=b/ "$@"
+"#
+
+/// Runs `script` in a shell, and returns what it printed, or its complaint.
+priv fn shell_out(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let command = std.sys.command("sh")
+    command.args = ["-c", script.clone(), "sh"]
+    for arg in args { command.args.push(arg.clone()) }
+    let done = std.sys.Process.run_status(command) catch { std.sys.IoError { kind, .. } => return kind.message() }
+    "${done.stdout}${done.stderr}"
+}
+
+/// Looks at a real repository from every side. Returns where that isn't what `git diff` says.
+priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let made = shell_out(REPOSITORY, [dir.clone()])
+    if !made.is_empty() { return [made] }
+    let index = shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()])
+    let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/work", title: "t" } })? else { return ["no thread"] }
+    let .Checkout { checkout: c } = viz.client.Daemon.ask(.To { thread, ask: .Checkout })? else { return ["no checkout"] }
+    let head = c.seen.head ?? { return ["no commit"] }
+    if c.route() != "fix/login → main" || c.linked || c.upstream is .Some || c.uncommitted != 4 { out.push("$c") }
+    if !(c.base is .Some(base)) || base.drift != (viz.git.Drift { ahead: 1, behind: 1 }) { out.push("$c") }
+    if [one.summary.clone() for one in c.commits] != ["Make it"] || c.commits[0].id != head { out.push("$c") }
+    let views: Vec<(str, viz.git.View)> = [("uncommitted", .Uncommitted), ("branch", .Branch), ("commit", .Commit { commit: head.clone() })]
+    for (name, view) in views {
+        let .Diff { change } = viz.client.Daemon.ask(.To { thread, ask: .Look { view: view.clone() } })? else { out.push("$name: no change"); continue }
+        let want = shell_out(ORACLE, [dir.clone(), name.clone()])
+        if change.patch != want { out.push("$name:\n${change.patch}\nbut git says\n$want") }
+        if name == "uncommitted" {
+            let said = std.text.join(["${file.fate.letter()} ${file.path}" for file in change.files], ", ")
+            if said != "D gone, M long, A loose, A staged" { out.push(said) }
+        }
+    }
+    // Looking leaves nothing behind, and the owner's index as it was.
+    if shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()]) != index { out.push("the index changed") }
+    if shell_out(r#"cd "$1/work/.git"; ls -A viz 2>/dev/null; true"#, [dir.clone()]) != "" { out.push("something is left of looking") }
+    let _ = shell_out(r#"cd "$1/work"; git reset -q --hard; git clean -qfd; git checkout -q --detach"#, [dir.clone()])
+    let .Checkout { checkout: alone } = viz.client.Daemon.ask(.To { thread, ask: .Checkout })? else { return ["no checkout"] }
+    if alone.branch is .Some || alone.uncommitted != 0 || viz.git.next(alone) != .Err(.NoBranch) { out.push("$alone") }
+    // A worktree of its own, on a branch that begins here.
+    let apart = viz.protocol.Wish { from: "$dir/work", title: "t", branch: .Some(viz.types.BranchName.new("apart")) }
+    let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: apart })? else { out.push("no worktree"); return out }
+    let .Checkout { checkout: there } = viz.client.Daemon.ask(.To { thread: other, ask: .Checkout })? else { return ["no checkout"] }
+    if !there.linked || there.route() != "apart → main" { out.push("$there") }
+    out
+}
+
+/// A branch whose base is only known from the remote.
+priv const TOPIC: str = r#"
+set -e
+git init -q -b main "$1/topic"; cd "$1/topic"
+git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath /dev/null
+echo old >old; git add old; git commit -qm Begin
+echo pids >.git/info/exclude; git update-ref refs/remotes/origin/main HEAD; git switch -qc topic; git branch -qD main
+echo more >more; git add more; git commit -qm More
+"#
+
+/// What one of them sees, unless it is what it should be.
+priv fn glance(thread: viz.types.ThreadId, all: bool) -> str needs { viz.client.Daemon } {
+    let ask: viz.protocol.Ask = if all { .Checkout } else { .Look { view: .Uncommitted } }
+    match try viz.client.Daemon.ask(.To { thread, ask }) {
+        .Ok(.Checkout { checkout }) => {
+            let committed = viz.git.Checkout { uncommitted: 0, ..checkout.clone() }
+            if checkout.uncommitted == 2 && viz.git.next(committed) == .Err(.BaseElsewhere) { "" } else { "$checkout" }
+        }
+        .Ok(.Diff { change }) => { let seen = std.text.join(["${file.fate.letter()} ${file.path}" for file in change.files], ", "); if seen == "D old, A scribble" { "" } else { seen } }
+        other => "$other"
+    }
+}
+
+/// Many clients look at once at a folder that a pipe took a file's place in, and what an older viz left there locks nobody out.
+priv fn crowds(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let made = shell_out(TOPIC, [dir.clone()])
+    if !made.is_empty() { return [made] }
+    let thread = starts("$dir/topic", "scribble")?
+    if went(thread, "completed")? != "completed" { return ["nothing was scribbled"] }
+    let stale = shell_out(r#"cd "$1/topic"; rm old; mkfifo old fresh; for kind in look plan; do touch ".git/viz/$2.index.$kind" ".git/viz/$2.index.$kind.lock"; done"#, [dir.clone(), "$thread"])
+    if !stale.is_empty() { return [stale] }
+    scope {
+        let crowd = [fork { glance(thread, i % 2 == 0) } for i in 0u64..12]
+        crowd.drain_with { move one => let seen = std.tasks.Task.join_ok(move one); if seen != "" { out.push("in a crowd: $seen") } }
+    }
+    let undone = viz.client.Daemon.ask(.To { thread, ask: .Undo {} })?
+    if !(undone is .Undone { restored, .. }) || restored.summary() != "scribble  +0 −1" { out.push("undone: $undone") }
+    let left = shell_out(r#"cd "$1/topic"; ls; ls -A .git/viz | grep -v 'look\|plan'"#, [dir.clone()])
+    if left != "fresh\nmore\nold\npids\n$thread.index\n" { out.push("after a crowd: $left") }
+    out
+}
 
 /// Waits until the daemon answers.
 priv fn arrive() needs { viz.client.Daemon, std.sys.Clock } {
@@ -68,9 +181,10 @@ priv fn claimed(dir: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix }
 /// How many files, sockets and pipes this process has open.
 priv fn open_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
 
-/// What a client sees while the daemon works: turns that end, wait, and are stopped at every stage of a harness starting.
+/// What a client sees while the daemon works: turns that end, wait, are stopped at every stage of a harness starting, and
+/// folders that are looked at.
 priv fn works(dir: str) -> Vec<str>
-    needs { http.Tls, viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
+    needs { http.Tls, viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.tasks.Tasks } fails { viz.client.Error }
 {
     arrive()
     let out: Vec<str> = [went(starts(dir, "hello")?, "completed")?]
@@ -83,6 +197,10 @@ priv fn works(dir: str) -> Vec<str>
         let how = went(thread, "cancelled")?
         if how != "cancelled" { out.push("stopped, but $how") }
     }
+    let odd = looks(dir)?
+    out.append_move(move odd)
+    let jammed = crowds(dir)?
+    out.append_move(move jammed)
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
@@ -137,8 +255,11 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                     ended = try serve(places, config)
                     seen = std.tasks.Task.join_ok(move client)
                 }
-                assert seen? == if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
+                let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
                     "another daemon: taken", "another protocol: 426", "nonsense: 422"] }
+                let found = seen?
+                for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
+                assert found == want
                 // Every thread after the first thirteen lingers until it is told to stop.
                 let told = std.text.join(viz.journal.read(dir, .Some(viz.types.ThreadId.new(20)), 50)?, "\n")
                 let parts = ["turn  started", "asked to stop", "told_before=false", "turn  telling the harness to stop", "turn  stopped", "harness=sh"]

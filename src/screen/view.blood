@@ -23,18 +23,23 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     let width = v.width().to_u64()
     let height = v.height().to_u64()
     if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", .Faint); return }
-    s.info_visible = s.show_info ?? (width >= if s.left { 108 } else { 84 })
+    s.info_visible = match s.side { .Auto => width >= if s.left { 108 } else { 84 }, .Session => true, .Closed | .Git => false }
     s.gutter = if width < NARROW { 0 } else { 2 }
     s.chat_pane = Pane {}
     s.prompt_pane = Pane {}
     s.link_pane = Pane {}
+    s.panel.area = Pane {}
+    s.panel.pane = Pane {}
     if s.info_only() {
         s.measure(width)
         session(s, mut v, width)
         return
     }
-    let right = if s.info_visible { if width >= 130 { 29u64 } else { 25u64 } } else { 0u64 }
-    let left = if s.left && width - right >= 80 { if width >= 130 { 32u64 } else { 26u64 } } else { 0u64 }
+    let docked: Option<u64> = if s.shows_git() { s.git_width(width) } else { .None }
+    // Without a place of its own the panel takes the conversation's.
+    let inside = s.shows_git() && docked is .None
+    let right = if docked is .Some(columns) { columns } else if s.info_visible { if width >= 130 { 29u64 } else { 25u64 } } else { 0u64 }
+    let left = if s.left && !(inside && s.panel.full) && width - right >= 80 { if width >= 130 { 32u64 } else { 26u64 } } else { 0u64 }
     let center = width - left - right
     let pad = if width < NARROW { 0u64 } else if center > 55 { 3u64 } else { 1u64 }
     let inner = center - 2 * pad
@@ -44,10 +49,10 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
         v.col(width: .Fill, height: .Fill) { v =>
             tabs(s, mut v, center)
             v.col(width: .Fill, height: .Fill, padding: tui.Insets.x(pad.to_u8()), clip: true) { v =>
-                conversation(mut s, mut v, inner, height - TABS, left + pad)
+                conversation(mut s, mut v, inner, height - TABS, left + pad, inside)
             }
         }
-        if right > 0 { session(s, mut v, right) }
+        if docked is .Some(_) { git_panel(mut s, mut v, left + center, 0, right, height) } else if right > 0 { session(s, mut v, right) }
     }
 }
 
@@ -86,8 +91,8 @@ priv fn tabs(s: Screen, mut v: tui.View<Msg>, width: u64) {
     }
 }
 
-/// `x` is the column it starts in, for tracing clicks back to the text.
-priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, x: u64) {
+/// `x` is the column it starts in, for tracing clicks back to the text. With `git`, the panel is where the turns would be.
+priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, x: u64, git: bool) {
     // One cell stays free for a caret at the end of a full row.
     s.wrap_width = width - 2 * s.gutter - 1
     let items = s.items()
@@ -112,7 +117,8 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     s.scroll = std.num.min(s.scroll, std.u64.saturating_sub(count, rows))
     let end = count - s.scroll
     let first = std.u64.saturating_sub(end, rows)
-    if rows > 0 {
+    if rows > 0 && git { git_panel(mut s, mut v, x, TABS, width, rows) }
+    else if rows > 0 {
         v.col(width: .Fill, height: cells(rows), clip: true) { v =>
             if count == 0 {
                 if rows >= 5 {
@@ -129,10 +135,9 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 s.chat_pane = Pane { x: x + s.gutter, y: TABS + above, width: width - s.gutter, height: end - first, top: first }
                 let start = s.timeline.start_of(first)
                 let (from, to): (u64, u64) = if s.timeline.marked is .Some(marked) { ends(marked) } else { (0, 0) }
-                let at: Option<Place> = if s.review is .Some(open) { open.at.clone() } else { .None }
                 for i in first..end {
                     let line = s.timeline.lines[i]
-                    paint_line(mut v, line, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if at is .Some && line.place == at { v.theme.selected } else { v.theme.base })
+                    paint_line(mut v, line, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), v.theme.base)
                     start += line.text.len() + 1
                 }
             }
@@ -158,7 +163,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     v.col(width: .Fill, height: cells(lines + 2 * AIR), padding: tui.Insets { top: AIR.to_u8(), left: s.gutter.to_u8(), right: s.gutter.to_u8() }, background: v.theme.raised) { v =>
         if answering && s.asking is .Some(open) {
             v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top) }
-        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint) }
+        } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint, s.in_panel()) }
         s.prompt_pane = match s.asking {
             .Some(open) if answering => if open.typing() { Pane { y: box.y + open.head(), height: std.u64.saturating_sub(lines, open.head()), top: s.question_top, ..box } } else { Pane {} }
             _ => Pane { top: s.composer_top, ..box }
@@ -203,7 +208,7 @@ priv fn Screen.notice(s: Screen, nothing_fits: bool) -> Option<(str, ui.tokens.I
     else if s.model.is_stopping() { .Some(("Stopping…", .Warn)) }
     else if s.armed is .Some(.Stop) && s.busy() { .Some(("esc again to stop", .Warn)) }
     else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_)) { .Some(("No matches", .Faint)) }
-    else if s.scroll > 0 && s.review is .None { .Some(("↓ Latest", .Faint)) }
+    else if s.scroll > 0 && s.chat_pane.height > 0 { .Some(("↓ Latest", .Faint)) }
     else { .None }
 }
 
@@ -233,23 +238,26 @@ priv fn stamp(mut g: terminal.Grid, y: u64, from: u64, to: u64, url: str) {
     let _ = terminal.put_lanes(mut g, y, from, a.view_of(), b.view_of())
 }
 
-/// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation, and of the question under it.
+/// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation and the Git panel, and of the question under it.
 fn stamp_links(s: Screen, mut g: terminal.Grid) {
     if s.link_pane.height > 0 && s.asking is .Some(open) && open.link() is .Some(url) && safe_link(url) {
         let (x, width) = (s.link_pane.x, std.num.min(ui.tokens.str_width_with(url, s.width_method), s.link_pane.width))
         stamp(mut g, s.link_pane.y, x, std.num.min(x + width, g.cols), url)
     }
-    if s.chat_pane.height == 0 { return }
-    let right = std.num.min(s.chat_pane.x + s.chat_pane.width, g.cols)
-    let end = std.num.min(s.chat_pane.top + s.chat_pane.height, s.timeline.lines.len())
-    for i in s.chat_pane.top..end {
-        let sy = s.chat_pane.y + (i - s.chat_pane.top)
+    stamp_rows(mut g, s.timeline, s.chat_pane, s.width_method)
+    stamp_rows(mut g, s.panel.timeline, s.panel.pane, s.width_method)
+}
+
+priv fn stamp_rows(mut g: terminal.Grid, t: Timeline, pane: Pane, method: ui.tokens.WidthMethod) {
+    let right = std.num.min(pane.x + pane.width, g.cols)
+    let end = std.num.min(pane.top + pane.height, t.lines.len())
+    for i in pane.top..end {
+        let sy = pane.y + (i - pane.top)
         if sy >= g.rows { break }
-        let line = s.timeline.lines[i]
-        if line.links.is_empty() { continue }
+        let line = t.lines[i]
         for link in line.links {
-            let c0 = s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.start], s.width_method)
-            let c1 = std.num.min(s.chat_pane.x + ui.tokens.str_width_with(line.text[0..link.end], s.width_method), right)
+            let c0 = pane.x + ui.tokens.str_width_with(line.text[0..link.start], method)
+            let c1 = std.num.min(pane.x + ui.tokens.str_width_with(line.text[0..link.end], method), right)
             stamp(mut g, sy, c0, c1, link.url)
         }
     }

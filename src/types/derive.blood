@@ -28,8 +28,18 @@ priv fn wrap(s: std.meta.Schema, kind: str, inner: str) -> std.meta.DerivePlan f
     let out = if named { quote { $read.clone() } } else { read }
     let name = std.meta.def_info(s, s.target).name
     let given = std.meta.ParamSig { name: inner.clone(), ty: field.ty, convention: .Read, attrs: [], refined: .None }
+    let own: Vec<std.meta.ImplFn> = [method("of", of), method(inner, out)]
+    if named {
+        let attrs = std.meta.def_attrs(s, s.target)
+        let like = std.meta.attr_str(attrs, "like", "name")?
+        own.push(method("allows", std.meta.push_expr(mut b, .Call {
+            callee: std.meta.declared_use(s, "viz.types.is_$like")?, type_args: [], has_member: false, member: "",
+            args: [std.meta.CallArg { convention: .Read, value: std.meta.param(mut b, 0) }],
+        })))
+        own.push(method("what", std.meta.str_lit(mut b, std.meta.attr_str(attrs, "what", "a name made of letters, digits, - and _")?)))
+    }
     let items: Vec<std.meta.Item> = [
-        .Impl { trait_def: s.trait_def, self_type: me, fns: [method("of", of), method(inner, out)] },
+        .Impl { trait_def: s.trait_def, self_type: me, fns: own },
         .Fn { name: "$name.new", params: [given.clone()], return_type: me, needs: [], overflow: .Default, body: call(mut b, s, me, "${kind}_new", [.Read])? },
         .Impl { trait_def: std.meta.declared_use(s, "std.Show")?, self_type: me, fns: [method("show", call(mut b, s, me, "${kind}_show", [.Read, .Inout])?)] },
         .Impl { trait_def: std.meta.declared_use(s, "std.Json")?, self_type: me, fns: [

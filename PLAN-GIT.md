@@ -1,6 +1,7 @@
 # Git panel
 
-Plan for reviewing, committing and finishing work without leaving viz. Nothing here is built yet. Delete each stage once it is.
+Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first, the panel for
+looking, is: [README.md](README.md#review) tells how it is used. What follows builds on it.
 
 ## What others do
 
@@ -29,7 +30,8 @@ It has **no local merge**: work is finished through a pull request. You work alo
 
 ## The panel
 
-`Ctrl+X G` opens it on the right **instead of** the session pane, and `/diff` goes away. `Ctrl+R` brings the session pane back.
+`Ctrl+X G` opens it on the right **instead of** the session pane. `Ctrl+R` brings the session pane back. The pull request, the ticks and the
+keys Space, g, c, p, m and r come with the stages below.
 
 ```
  Agents                    +  • Fix login   • Search            +  search → main              ↑3
@@ -72,12 +74,6 @@ focus. The mouse works throughout.
 
 Each can be merged and used by itself.
 
-### 1. The panel, for looking
-Branch, base, ahead and behind, files, the four sources, commits, full width. Replaces `/diff` and reviews in the conversation.
-Also shows the branch in the sidebar and lets `viz diff` take `--uncommitted`, `--branch` and `--commit ID`.
-
-*Done when* it shows the same as `git diff` for every source, for threads here and on another machine, and quoting works from it.
-
 ### 2. Commit and push
 - Commits the ticked files whole, runs your hooks and leaves anything you staged yourself alone (`git commit --only`).
 - The message is written in the prompt box. One key drafts it with the thread's harness, in a session of its own so that the
@@ -116,14 +112,13 @@ switching branches, and waking an agent when a check fails.
 ## How it is built
 
 - **Everything goes through the daemon** and names a thread, so `relay` makes the panel work for other machines without more code.
-- **`Changes { thread, turn }` becomes `Look { thread, view }`**, where `View` is `Thread`, `Turn(id)`, `Branch`, `Uncommitted` or `Commit(id)`. New
-  requests: `Checkout`, `Commit`, `Push`, `Land`, `Clear`, `Propose`. Agents get the same as `viz commit`, `viz push` and `viz land`.
-- **`viz.git.Git` grows by what viz wants**: `checkout`, `look`, `log`, `commit`, `push`, `land`, `clear`, implemented in both `Git.Memory` and the real `Git` layer and verified end-to-end (in `memory_tests`, `world_tests`, `machines_tests`, and `serve_tests`). A separate `Forge` service has `gh` and a memory layer.
-- **The next step is a pure function** of the checkout: `next(Checkout) -> std.Result<Act, Reason>`. The panel, the command line and the
-  daemon's refusal all use it, so they can't disagree.
-- **Types:** `BranchName` and `CommitId` are parsed. What you looked at travels with the act, `Seen { head, tree }`, and the daemon compares it.
+- **New requests** beside `Look` and `Checkout`: `Commit`, `Push`, `Land`, `Clear`, `Propose`. Agents get the same as `viz commit`, `viz push`
+  and `viz land`.
+- **`viz.git.Git` grows by what viz wants**: `commit`, `push`, `land`, `clear`, in both `Git.Memory` and the real layer, and tested end to end
+  in both. A separate `Forge` service has `gh` and a memory layer.
+- **The next step stays a pure function** of the checkout, `viz.git.next`. The panel and `viz checkout` show it, and the daemon refuses by it, so
+  they can't disagree.
+- **What you looked at travels with the act**: `Seen { head, tree }`, which every `Checkout` already has, and the daemon compares it.
 - **Acting is remembered** in the database before it starts, as with undo, so a crash halfway is finished or taken back.
-- **The screen:** `show_info: Option<bool>` becomes `Side { Auto, Closed, Session, Git }`. The panel gets a `Timeline` of its own, so drag to
-  copy, links and quoting come along, and `Review` stops taking over the conversation.
-- **No polling.** It looks again when it opens, when a turn or tool ends, after an act, and on a key press if what it shows is over
-  five seconds old. It fetches when it opens, once a minute at most.
+- **No polling.** It looks again after an act too, and on a key press if what it shows is over five seconds old. It fetches when it opens,
+  once a minute at most.

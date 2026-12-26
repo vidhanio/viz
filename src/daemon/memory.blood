@@ -42,7 +42,8 @@ priv struct World {
 
 /// A whole daemon in memory, for tests: the real workspace, with a script behind every harness, of ACP v1 if its command says `--v1`. Time only passes
 /// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
-/// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH` and use viz.
+/// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH`, `git switch BRANCH`,
+/// `git commit SUMMARY`, `git push` and use viz.
 /// Bots are on `discord.Town`, by the token in their config. Other machines are `Links.InMemory`, or there are none.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
     needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
@@ -249,7 +250,7 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, now()), { mut s => p.with.link.exchange(mut s) },
         { step, change => w.workspace.follow(id, step, change, now())? })
     if p.with.link.take_command() is .Some(command) {
-        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command)) }
+        if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
     }
     let .Some(how) = end else { return false }
     wrap_up(mut w.workspace, id, how, p.trail.changed())?
@@ -332,19 +333,30 @@ fn words(line: str) -> Vec<str> {
     out
 }
 
-/// Just enough of a shell for an agent to change files.
-priv fn shell(cwd: str, command: str) -> str needs { std.sys.Fs } {
-    try { run_command(cwd, command)? } catch { std.sys.IoError { kind, path } => "$path: ${kind.message()}" }
+/// Just enough of a shell for an agent to change files and commit them.
+priv fn shell(cwd: str, command: str, at: viz.types.Moment) -> str needs { std.sys.Fs } {
+    try { run_command(cwd, command, at)? } catch {
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        viz.types.BadName {} => "fatal: not a branch name"
+        e => e.message()
+    }
 }
 
-priv fn run_command(cwd: str, command: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn run_command(cwd: str, command: str, at: viz.types.Moment) -> str needs { std.sys.Fs } fails { std.sys.IoError, viz.git.Error, viz.types.BadName } {
+    if command.starts_with("git ") {
+        let repo = viz.git.MemRepo.around(cwd)? ?? fail viz.git.Error.OutsideRepository
+        let said = command["git ".len..].clone()
+        if said == "push" { repo.push()?; return "" }
+        if said.starts_with("switch ") { repo.switch(viz.types.BranchName.parse(said["switch ".len..].clone())?)?; return "" }
+        if said.starts_with("commit ") { return "${repo.commit(said["commit ".len..].clone(), at)?}" }
+    }
     if command.starts_with("rm ") {
         std.sys.Fs.remove(std.path.join(cwd, command["rm ".len..].clone()))?
         return ""
     }
-    let at = std.text.find(command, " > ") ?? 0
-    if command.starts_with("echo ") && at > 0 {
-        std.sys.write_text(std.path.join(cwd, command[at + 3..].clone()), "${command["echo ".len..at]}\n")?
+    let arrow = std.text.find(command, " > ") ?? 0
+    if command.starts_with("echo ") && arrow > 0 {
+        std.sys.write_text(std.path.join(cwd, command[arrow + 3..].clone()), "${command["echo ".len..arrow]}\n")?
         return ""
     }
     "$command: not found"

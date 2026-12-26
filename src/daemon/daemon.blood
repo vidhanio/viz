@@ -232,9 +232,10 @@ priv fn over(mut session: viz.run.Session) -> Option<viz.store.End> needs { std.
 
 /// Records how a turn went, and what happened to files after its last step.
 fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>)
-    needs { sql.Db, std.sys.Clock } fails { sql.Error }
+    needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
 {
     if change is .Some(done) { w.changed(turn, .None, done)? }
+    w.look_around(turn)?
     w.ended(turn, end, now())?
 }
 

@@ -66,7 +66,7 @@ A derive must save a mistake or four copies, and only connects a type to ordinar
 
 | Derive | On | Gives |
 |---|---|---|
-| `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one checked `str` | `new` (and `parse`), printing, JSON, SQL and the command line |
+| `viz.types.Id`, `viz.types.Name` | A struct around one `i64`, or one `str` that `@Name(like: "a check", what: "a name for people")` checks | `new` (and `parse`), printing, JSON, SQL and the command line |
 | `viz.fault.Faulty` | A service | `Git.Faulty`, `Links.Faulty` and `Daemon.Faulty`, layers that go around another one and fail where `viz.fault.Fate` says: before the call (`Broken.broken`), or after it with the answer lost (`Broken.lost`) |
 | `viz.wire.Shape` | `Request`, `Reply`, `Update` | Everything a message can hold, as text. `viz.protocol.dialect()` is its hash: builds that differ refuse each other |
 | `acp.Word` | An enum of words ACP defines | `as_str` and JSON, each word spelled like its arm. Unknown ones become `Other` |

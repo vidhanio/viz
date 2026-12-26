@@ -26,7 +26,7 @@ pub enum Cli {
         @cli.Command(value_name: "TEXT", help: "The mode to work in")
         mode: Option<str>
         @cli.Command(value_name: "BRANCH", help: "Work in a new worktree on BRANCH")
-        branch: Option<str>
+        branch: Option<viz.types.BranchName>
         @cli.Command(value_name: "MACHINE", help: "Work on another machine from the config, in its checkout of this repository")
         on: Option<viz.types.MachineName>
         @cli.Command(value_name: "PATH", help: "Work in PATH instead of here. With --on, the whole path over there")
@@ -70,10 +70,21 @@ pub enum Cli {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
-    @cli.Command(help: "Print what a thread changed since it began, as a patch")
+    @cli.Command(help: "Print what changed in a thread's folder since the thread began, as a patch")
     Diff {
+        @cli.Command(help: "What isn't committed yet, new files included")
+        uncommitted: bool
+        @cli.Command(help: "Everything since the branch left the one it goes into")
+        branch: bool
+        @cli.Command(value_name: "ID", help: "Only what this commit did. viz checkout lists some")
+        commit: Option<viz.types.CommitId>
         @cli.Command(value_name: "TURN", help: "Only what this turn did. viz show has the numbers")
         turn: Option<viz.types.TurnId>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Print how a thread's folder stands in Git: its branch, what that goes into, the next step and the commits")
+    Checkout {
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -239,7 +250,8 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Stop { thread } => .To { thread, ask: .Stop }
         .Undo { thread, from } => .To { thread, ask: .Undo { from } }
         .Redo { thread } => .To { thread, ask: .Redo }
-        .Diff { thread, turn } => .To { thread, ask: .Diff { turn } }
+        .Diff { uncommitted, branch, commit, turn, thread } => .To { thread, ask: .Look { view: view(uncommitted, branch, commit, turn)? } }
+        .Checkout { thread } => .To { thread, ask: .Checkout }
         .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
         .Set { harness, model, effort, mode, option, thread } => {
             let chosen = picks(model, effort, mode)
@@ -261,6 +273,16 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
 }
 
 priv fn Here.bot(h: Here) -> viz.types.ThreadId fails { Refused } { h.thread ?? fail Refused { why: "only bots can do this" } }
+
+priv fn view(uncommitted: bool, branch: bool, commit: Option<viz.types.CommitId>, turn: Option<viz.types.TurnId>) -> viz.git.View fails { Refused } {
+    let asked: Vec<viz.git.View> = []
+    if uncommitted { asked.push(.Uncommitted) }
+    if branch { asked.push(.Branch) }
+    if commit is .Some(id) { asked.push(.Commit { commit: id.clone() }) }
+    if turn is .Some(id) { asked.push(.Turn { turn: id }) }
+    if asked.len() > 1 { fail Refused { why: "choose one of --uncommitted, --branch, --commit and --turn" } }
+    if asked.is_empty() { .Thread } else { asked[0].clone() }
+}
 
 priv fn picks(model: Option<str>, effort: Option<str>, mode: Option<str>) -> Vec<viz.settings.Pick> {
     let out: Vec<viz.settings.Pick> = []

@@ -8,6 +8,9 @@ enum Msg {
     Pick(viz.types.ThreadId)
     New
     Select(u64)
+    /// Clicks in the Git panel: on a source, and on a row of its list.
+    Look(Source)
+    List(u64)
     /// A click on something to pick in a question.
     Choose(u64)
 }
@@ -146,7 +149,13 @@ priv fn drain_messages(
             .Err(_) => break
         }
     }
+    if catch_up(mut s) is .Redraw { dirty = true }
     (false, dirty, count == MAX_RX_BATCH)
+}
+
+/// Looks at Git again if something happened there, once for everything that came in together.
+fn catch_up(mut s: Screen) -> tui.Action needs { Tty, viz.client.Daemon } {
+    if s.panel.stale { dispatch(mut s, s.look_again()) } else { .None }
 }
 
 priv fn apply_msg(mut s: Screen, move msg: Msg, changes: std.sync.Channel<viz.session.Attention>) -> tui.Action

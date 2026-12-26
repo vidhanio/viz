@@ -1,0 +1,376 @@
+/// The Git panel: how the open thread's folder stands, what changed there from wherever one wants to look, and one file of it at a
+/// time. It keeps rows of its own, so its lines are selected, copied and quoted without touching the conversation.
+namespace viz.screen
+
+/// What is beside the conversation.
+@derive(Copy, Eq, Show)
+enum Side {
+    /// The session, if there is room.
+    Auto
+    Closed
+    Session
+    Git
+}
+
+/// Where the panel looks from.
+@derive(Copy, Eq, Show, std.Enum)
+enum Source { Branch, Uncommitted, Thread, Turn }
+
+priv const SOURCES: [Source; 4] = [.Branch, .Uncommitted, .Thread, .Turn]
+
+/// What came of looking.
+@derive(Eq, Show)
+enum Shown { Nothing, Change(viz.change.Change), Trouble(str) }
+
+/// A row of the list.
+@derive(Eq, Show)
+enum Listed { File(viz.change.File), Commit(viz.git.CommitInfo) }
+
+struct Panel {
+    /// Whether it has the keys, and not the prompt.
+    focused: bool = false
+    full: bool = false
+    /// Set when something happened since it last looked.
+    stale: bool = false
+    checkout: Option<viz.git.Checkout> = .None
+    /// `None` until the checkout tells which one suits it.
+    source: Option<Source> = .None
+    /// Shown by itself, until the source is chosen again.
+    commit: Option<viz.git.CommitInfo> = .None
+    shown: Shown = .Nothing
+    /// The row of the list whose file is shown.
+    cursor: u64 = 0
+    /// Whether the arrows go from line to line in that file.
+    inside: bool = false
+    /// The line they are on.
+    at: Option<Place> = .None
+    timeline: Timeline = Timeline {}
+    /// The first of its rows that is drawn.
+    top: u64 = 0
+    /// Where the last frame drew all of it, and those rows.
+    area: Pane = Pane {}
+    pane: Pane = Pane {}
+}
+
+/// Columns it takes beside the conversation, and how many the screen needs for both.
+priv const SLIMMEST: u64 = 44
+priv const WIDEST: u64 = 90
+priv const BESIDE: u64 = 100
+
+/// Whether there is something for the panel to show.
+fn Screen.shows_git(s: Screen) -> bool { s.side is .Git && s.model.active is .Some }
+
+/// How many columns the panel takes beside the conversation. `None` when it takes the conversation's place instead.
+fn Screen.git_width(s: Screen, width: u64) -> Option<u64> {
+    if s.panel.full || width < BESIDE { .None } else { .Some(std.num.clamp(width * 2 / 5, SLIMMEST, WIDEST)) }
+}
+
+/// Whether keys go to the panel.
+fn Screen.in_panel(s: Screen) -> bool { s.shows_git() && s.panel.focused && s.popup is .None }
+
+/// Opens the panel, goes to it if it is open, or closes it if the keys are there already.
+fn Screen.toggle_git(mut s: Screen) -> Effect {
+    if s.model.active is .None { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
+    if s.side is .Git && s.panel.focused { s.side = .Auto; s.panel.focused = false; return .Draw }
+    let open = s.side is .Git
+    s.side = .Git
+    s.panel.focused = true
+    if open { .Draw } else { s.look_again() }
+}
+
+/// Asks for everything the panel shows. What it is about comes back first, and then what changed.
+fn Screen.look_again(mut s: Screen) -> Effect {
+    s.panel.stale = false
+    let .Some(thread) = s.model.active else { return .Draw }
+    if s.side is .Git { .Ask(.To { thread, ask: .Checkout }) } else { .Draw }
+}
+
+/// Asks for what changed.
+priv fn Screen.look(mut s: Screen) -> Effect {
+    let .Some(thread) = s.model.active else { return .Draw }
+    let .Some(view) = s.view() else { s.panel.shown = .Trouble("There was no turn yet"); return .Draw }
+    .Ask(.To { thread, ask: .Look { view } })
+}
+
+/// What the panel is to show.
+priv fn Screen.view(s: Screen) -> Option<viz.git.View> {
+    if s.panel.commit is .Some(one) { return .Some(.Commit { commit: one.id.clone() }) }
+    .Some(match s.panel.source ?? .Branch {
+        .Branch => .Branch
+        .Uncommitted => .Uncommitted
+        .Thread => .Thread
+        .Turn => .Turn { turn: s.last_turn()? }
+    })
+}
+
+fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.git.Checkout) -> Effect {
+    if s.model.active != .Some(thread) { return .Draw }
+    // Others work in a shared folder too, so there the branch says less about this thread.
+    if s.panel.source is .None { s.panel.source = .Some(if checkout.linked { .Branch } else { .Thread }) }
+    let on = s.panel.current()
+    s.panel.checkout = .Some(checkout.clone())
+    s.panel.stay_on(on)
+    s.look()
+}
+
+fn Screen.saw_change(mut s: Screen, thread: viz.types.ThreadId, view: viz.git.View, change: viz.change.Change) {
+    if s.model.active != .Some(thread) || s.view() != .Some(view.clone()) { return }
+    let on = s.panel.current()
+    s.panel.shown = .Change(change.clone())
+    s.panel.stay_on(on)
+}
+
+/// It couldn't look, because of `why`.
+fn Screen.saw_nothing(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, why: str) {
+    if s.model.active != .Some(thread) { return }
+    if ask is .Checkout { s.panel.checkout = .None }
+    s.panel.shown = .Trouble(why.clone())
+}
+
+/// Files first, then the branch's commits where they belong.
+fn Panel.list(p: Panel) -> Vec<Listed> {
+    let out: Vec<Listed> = if p.shown is .Change(change) { [.File(file.clone()) for file in change.files] } else { [] }
+    if p.source is .Some(.Branch) && p.commit is .None && p.checkout is .Some(checkout) {
+        for one in checkout.commits { out.push(.Commit(one.clone())) }
+    }
+    out
+}
+
+priv fn Panel.current(p: Panel) -> Option<Listed> {
+    let list = p.list()
+    if p.cursor < list.len() { .Some(list[p.cursor].clone()) } else { .None }
+}
+
+/// Keeps to the same file or commit after the list changed.
+priv fn Panel.stay_on(mut p: Panel, on: Option<Listed>) {
+    let same = p.list().find_index({ one => match (one, on) {
+        (.File(a), .Some(.File(b))) => a.path == b.path
+        (.Commit(a), .Some(.Commit(b))) => a.id == b.id
+        _ => false
+    } })
+    if same is .Some(i) { p.cursor = i } else { p.go_to(std.num.min(p.cursor, std.u64.saturating_sub(p.list().len(), 1))) }
+}
+
+priv fn Panel.go_to(mut p: Panel, row: u64) {
+    p.cursor = row
+    p.inside = false
+    p.at = .None
+    p.top = 0
+    p.timeline = Timeline {}
+}
+
+fn Screen.pick_source(mut s: Screen, source: Source) -> Effect {
+    s.panel.focused = true
+    s.panel.source = .Some(source)
+    s.panel.commit = .None
+    s.panel.shown = .Nothing
+    s.panel.go_to(0)
+    s.look()
+}
+
+/// The source `step` places on. From a commit it is the one that lists it.
+priv fn Screen.next_source(mut s: Screen, step: u64) -> Effect {
+    let now = s.panel.source ?? .Branch
+    let i = SOURCES.to_vec().find_index({ one => one == now }) ?? 0
+    s.pick_source(if s.panel.commit is .Some { now } else { SOURCES[(i + step) % SOURCES.len()] })
+}
+
+/// A click on a row of the list.
+fn Screen.pick_row(mut s: Screen, row: u64) -> Effect {
+    s.panel.focused = true
+    if s.panel.cursor != row { s.panel.go_to(row) }
+    if s.panel.current() is .Some(.Commit(_)) { s.enter() } else { .Draw }
+}
+
+/// Goes into a file, or back out of it. A commit is shown by itself.
+priv fn Screen.enter(mut s: Screen) -> Effect {
+    match s.panel.current() {
+        .Some(.File(_)) => s.panel.inside = !s.panel.inside && s.panel.at is .Some
+        .Some(.Commit(one)) => {
+            s.panel.commit = .Some(one)
+            s.panel.shown = .Nothing
+            s.panel.go_to(0)
+            return s.look()
+        }
+        .None => {}
+    }
+    .Draw
+}
+
+/// Takes a key while the panel has them. `selected` is what the mouse had selected in it.
+fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.Selection>) -> Effect {
+    if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+        let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
+        if s.panel.inside { s.panel.move_line(way); return .Draw }
+        let last = std.u64.saturating_sub(s.panel.list().len(), 1)
+        let row = if way == .Up { std.u64.saturating_sub(s.panel.cursor, 1) } else { std.num.min(s.panel.cursor + 1, last) }
+        if row != s.panel.cursor { s.panel.go_to(row) }
+        return .Draw
+    }
+    if code == terminal.KEY_ENTER { return s.enter() }
+    if code == terminal.KEY_LEFT { return s.next_source(SOURCES.len() - 1) }
+    if code == terminal.KEY_RIGHT { return s.next_source(1) }
+    if code == terminal.KEY_TAB {
+        if (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
+        s.quote(s.panel.quoted(selected))
+        return .Draw
+    }
+    // What was selected goes first.
+    if code == terminal.KEY_ESCAPE { s.panel.focused = selected is .Some(_); return .Draw }
+    if code == terminal.KEY_PAGE_UP { s.panel.scroll(.Up, s.panel.pane.height); return .Draw }
+    if code == terminal.KEY_PAGE_DOWN { s.panel.scroll(.Down, s.panel.pane.height); return .Draw }
+    if letter_of(code) == 'f' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { s.panel.full = !s.panel.full; return .Draw }
+    .None
+}
+
+/// Drawing keeps it from going past the end.
+fn Panel.scroll(mut p: Panel, way: Way, rows: u64) { p.top = if way == .Up { std.u64.saturating_sub(p.top, rows) } else { p.top + rows } }
+
+/// The selected lines, or else the one the arrows are on.
+priv fn Panel.quoted(p: Panel, selected: Option<ui.doc.Selection>) -> str {
+    if selected is .Some(marked) {
+        let (from, to) = ends(marked)
+        let text = p.timeline.quoted(from, to)
+        if !text.is_empty() { return text }
+    }
+    let .Some(row) = p.timeline.row_of(p.at) else { return "" }
+    let at = p.timeline.start_of(row)
+    p.timeline.quoted(at, at + 1)
+}
+
+/// Moves to the next line of the file that is in sight, and brings it into view.
+priv fn Panel.move_line(mut p: Panel, way: Way) {
+    let rows = std.num.max(p.pane.height, 1)
+    let end = std.num.min(p.top + rows, p.timeline.lines.len())
+    let now = p.timeline.row_of(p.at)
+    let next: Option<u64> = if now is .Some(row) && row >= p.top && row < end { p.timeline.line_past(row, way) }
+        else if way is .Down { p.timeline.line_past(std.u64.saturating_sub(p.top, 1), .Down) } else { p.timeline.line_past(end, .Up) }
+    let .Some(row) = next else { return }
+    p.point_at(row)
+    if row < p.top { p.top = row }
+    if row >= p.top + rows { p.top = row + 1 - rows }
+}
+
+/// Marks the line of a file that is drawn on `row`, if one is.
+fn Panel.point_at(mut p: Panel, row: u64) {
+    if row < p.timeline.lines.len() && p.timeline.lines[row].place is .Some { p.at = p.timeline.lines[row].place.clone() }
+}
+
+/// Writes what the list is on as rows of `width` cells.
+priv fn Screen.measure_panel(mut s: Screen, width: u64) {
+    let t = Timeline { width, gutter: 0 }
+    match s.panel.current() {
+        .Some(.File(file)) => if s.panel.shown is .Change(change) {
+            let one = change.only(file.path)
+            if one.patch.is_empty() { t.write(if file.binary { "Not text" } else if file.added + file.removed == 0 { "No lines changed" } else { "Too long to show" }, .Aside) }
+            else { t.change(one, true, .Some(file.path)) }
+        }
+        .Some(.Commit(one)) => {
+            t.write(one.summary, .Body)
+            t.write("${one.id.short()}  ·  ${viz.session.ago(one.at, s.now)}", .Aside)
+        }
+        .None => match s.panel.shown {
+            .Change(_) => t.write("Nothing changed", .Aside)
+            .Trouble(why) => t.write(why, .Aside)
+            .Nothing => {}
+        }
+    }
+    if s.panel.timeline.marked is .Some(marked) {
+        t.marked = .Some(marked)
+        if t.selected() != s.panel.timeline.selected() { t.marked = .None; s.held = .None }
+    }
+    s.panel.timeline = t
+    // It starts on the first line that changed, and starts again there when its line is gone.
+    if s.panel.timeline.row_of(s.panel.at) is .None {
+        s.panel.at = .None
+        if s.panel.timeline.lines.find_index({ line => line.ink is .Added | .Removed }) is .Some(row) { s.panel.point_at(row) } else { s.panel.inside = false }
+    }
+}
+
+/// Draws the panel in `width` columns and `height` rows, from column `x` and row `y` of the screen.
+fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, height: u64) {
+    let room = width - 2
+    s.measure_panel(room)
+    s.panel.area = Pane { x, y, width, height }
+    let list = s.panel.list()
+    // The branch, the sources, the file's name and the next step always have a row. Empty ones come when there are enough.
+    let gap = if height >= 14 { 1u64 } else { 0u64 }
+    let free = std.u64.saturating_sub(height, 4 + 2 * gap)
+    let n = std.num.min(list.len(), std.num.max(1u64, free / 3))
+    let rows = std.u64.saturating_sub(free, n)
+    s.panel.top = std.num.min(s.panel.top, std.u64.saturating_sub(s.panel.timeline.lines.len(), rows))
+    v.col(width: cells(width), height: cells(height), padding: tui.Insets.x(1), background: v.theme.raised, clip: true) { v =>
+        route(s.panel, mut v)
+        sources(s.panel, mut v)
+        if gap > 0 { blank(mut v) }
+        let start = window(s.panel.cursor, list.len(), n)
+        for i in start..start + n { listed(s, mut v, list[i], i, room) }
+        if gap > 0 { blank(mut v) }
+        label(mut v, if s.panel.current() is .Some(.File(file)) { ui.tokens.fit(terminal.sanitize(file.path), room, .Left) } else { "" }, .Text, true)
+        let end = std.num.min(s.panel.top + rows, s.panel.timeline.lines.len())
+        s.panel.pane = Pane { x: x + 1, y: y + 2 + 2 * gap + n + 1, width: room, height: end - s.panel.top, top: s.panel.top }
+        v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) }
+        label(mut v, if s.panel.checkout is .Some(checkout) { checkout.advice() } else { "" }, .Quiet)
+    }
+}
+
+priv fn route(p: Panel, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: cells(1)) { v =>
+        let .Some(checkout) = p.checkout else { label(mut v, "Git", .Quiet, true); return }
+        label(mut v, checkout.route(), .Text, true)
+        v.text(" ${checkout.drift().arrows()}", foreground: ink(v, .Accent))
+    }
+}
+
+/// The accent follows the keys.
+priv fn sources(p: Panel, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: cells(1)) { v =>
+        if p.commit is .Some(one) {
+            label(mut v, "${one.id.short()}  ${one.summary}", if p.focused { .Accent } else { .Text }, true)
+            return
+        }
+        for source in SOURCES {
+            let on = p.source == .Some(source)
+            let name = title_case(std.Name.name(source))
+            v.row_keyed("source-$name", width: cells(name.len() + 2), height: cells(1), hover_background: v.theme.selected) { v =>
+                label(mut v, name, if !on { .Faint } else if p.focused { .Accent } else { .Text }, on)
+            }
+            v.on_click(.Look(source))
+        }
+    }
+}
+
+priv fn listed(s: Screen, mut v: tui.View<Msg>, one: Listed, i: u64, width: u64) {
+    let on = i == s.panel.cursor
+    let lit = on && s.panel.focused && !s.panel.inside
+    v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: if lit { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+        let meaning: ui.tokens.Ink = if on { .Text } else { .Quiet }
+        match one {
+            .File(file) => {
+                let count = if file.binary { "  binary" } else { viz.change.count_lines([file.clone()]) }
+                v.text("${file.fate.letter()} ", foreground: ink(v, match file.fate { .Added => .Ok, .Deleted => .Danger, .Modified => .Warn }))
+                // The end of a path says more than its start.
+                label(mut v, ui.tokens.fit(terminal.sanitize(file.path), std.u64.saturating_sub(width, 2 + count.str_width()), .Left), meaning, on)
+                v.text(count, foreground: ink(v, .Faint))
+            }
+            .Commit(commit) => {
+                v.text("${commit.id.short()} ", foreground: ink(v, .Link))
+                label(mut v, commit.summary, meaning, on)
+                v.text(" ${viz.session.ago(commit.at, s.now)}", foreground: ink(v, .Faint))
+            }
+        }
+    }
+    v.on_click(.List(i))
+}
+
+priv fn file_rows(s: Screen, mut v: tui.View<Msg>, first: u64, end: u64) {
+    let p = s.panel
+    let (from, to): (u64, u64) = if p.timeline.marked is .Some(marked) { ends(marked) } else { (0, 0) }
+    let start = p.timeline.start_of(first)
+    for i in first..end {
+        let line = p.timeline.lines[i]
+        let on = p.focused && line.place is .Some && line.place == p.at
+        paint_line(mut v, line, 0, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if on { v.theme.selected } else { v.theme.base })
+        start += line.text.len() + 1
+    }
+}

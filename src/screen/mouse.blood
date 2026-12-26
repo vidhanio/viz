@@ -1,4 +1,4 @@
-/// Selecting text with the mouse, in the prompt and in the conversation. A drag goes on in the pane it began in.
+/// Selecting text with the mouse, in the prompt, the conversation and the Git panel. A drag goes on in the pane it began in.
 namespace viz.screen
 
 /// Where text was last drawn: its cells, and which of its rows is at the top. An empty one is nowhere.
@@ -9,7 +9,7 @@ struct Pane { x: u64 = 0, y: u64 = 0, width: u64 = 0, height: u64 = 0, top: u64 
 struct Cell { col: u64, row: u64 }
 
 @derive(Copy, Eq, Show)
-enum Side { Chat, Prompt }
+enum Area { Chat, Panel, Prompt }
 
 /// How much one click takes, by how often it was clicked.
 @derive(Copy, Eq, Show)
@@ -17,7 +17,7 @@ enum Grain { Place, Word, Line }
 
 /// The button is down. What the first click took stays selected however far the drag goes.
 @derive(Copy, Eq, Show)
-struct Held { side: Side, grain: Grain, from: u64, to: u64, cell: Cell, moved: bool = false }
+struct Held { area: Area, grain: Grain, from: u64, to: u64, cell: Cell, moved: bool = false }
 
 @derive(Copy, Eq, Show)
 struct Click { cell: Cell, at_ns: u64, grain: Grain }
@@ -33,13 +33,15 @@ fn Pane.holds(p: Pane, c: Cell) -> bool { c.col >= p.x && c.col < p.x + p.width 
 priv fn Pane.row(p: Pane, c: Cell, rows: u64) -> u64 { std.num.min(std.u64.saturating_sub(p.top + c.row, p.y), std.u64.saturating_sub(rows, 1)) }
 
 fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_ns: u64) -> Effect {
+    if s.panel.area.holds(cell) && kind == terminal.MOUSE_SCROLL_UP { s.panel.scroll(.Up, WHEEL); return .Draw }
+    if s.panel.area.holds(cell) && kind == terminal.MOUSE_SCROLL_DOWN { s.panel.scroll(.Down, WHEEL); return .Draw }
     if kind == terminal.MOUSE_SCROLL_UP { s.scroll += WHEEL; return .Draw }
     if kind == terminal.MOUSE_SCROLL_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, WHEEL); return .Draw }
     if kind == terminal.MOUSE_DRAG && s.held is .Some(held) { s.drag(held, cell); return .Draw }
     if kind == terminal.MOUSE_RELEASE && s.held is .Some(held) {
         s.held = .None
-        let text = s.timeline.selected()
-        return if held.side is .Chat && !text.is_empty() { .Copy(text) } else { .Draw }
+        let text = s.selected()
+        return if held.area != .Prompt && !text.is_empty() { .Copy(text) } else { .Draw }
     }
     if kind != terminal.MOUSE_PRESS || button != 0 { return .None }
     s.grab(cell, (mods & terminal.MOD_SHIFT) != 0, now_ns)
@@ -47,30 +49,38 @@ fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_n
 }
 
 priv fn Screen.grab(mut s: Screen, cell: Cell, extend: bool, now_ns: u64) {
-    let marked = s.timeline.marked.take()
-    let side: Side = if s.chat_pane.holds(cell) { .Chat } else if s.prompt_pane.holds(cell) { .Prompt } else { s.clicked = .None; return }
-    if side is .Chat { s.point_at(s.chat_pane.row(cell, s.timeline.lines.len())) }
+    let marks = (s.timeline.marked, s.panel.timeline.marked)
+    s.unmark()
+    // The keys go where the mouse does.
+    s.panel.focused = s.panel.area.holds(cell)
+    let area: Area = if s.chat_pane.holds(cell) { .Chat } else if s.panel.pane.holds(cell) { .Panel } else if s.prompt_pane.holds(cell) { .Prompt } else { s.clicked = .None; return }
+    let marked: Option<ui.doc.Selection> = match area { .Chat => marks.0, .Panel => marks.1, .Prompt => .None }
+    if area is .Panel { s.panel.point_at(s.panel.pane.row(cell, s.panel.timeline.lines.len())) }
     let again = s.clicked is .Some(last) && last.cell == cell && now_ns - last.at_ns <= DOUBLE_CLICK_NS
     let grain: Grain = if !again || extend { .Place } else { match s.clicked { .Some(Click { grain: .Place, .. }) => .Word, .Some(Click { grain: .Word, .. }) => .Line, _ => .Place } }
     s.clicked = .Some(Click { cell, at_ns: now_ns, grain })
-    let anchor: Option<u64> = if !extend { .None } else if side is .Prompt { .Some(s.with_editor() { mut e => e.picked.anchor }) }
+    let anchor: Option<u64> = if !extend { .None } else if area is .Prompt { .Some(s.with_editor() { mut e => e.picked.anchor }) }
         else if marked is .Some(m) { .Some(m.anchor) } else { .None }
     if anchor is .Some(at) {
-        let held = Held { side, grain, from: at, to: at, cell }
+        let held = Held { area, grain, from: at, to: at, cell }
         s.held = .Some(held)
         s.reach(held, cell)
         return
     }
-    let (from, to) = s.grasp(side, grain, cell)
-    s.held = .Some(Held { side, grain, from, to, cell })
-    if side is .Prompt || grain != .Place { s.pick_text(side, ui.doc.Selection { anchor: from, caret: to }) }
+    let (from, to) = s.grasp(area, grain, cell)
+    s.held = .Some(Held { area, grain, from, to, cell })
+    if area is .Prompt || grain != .Place { s.pick_text(area, ui.doc.Selection { anchor: from, caret: to }) }
 }
 
 priv fn Screen.drag(mut s: Screen, held: Held, cell: Cell) {
     // A hand that shakes on a click selects nothing.
     if !held.moved && cell == held.cell { return }
     s.held = .Some(Held { moved: true, ..held })
-    if held.side is .Chat {
+    if held.area is .Panel {
+        if cell.row < s.panel.pane.y { s.panel.scroll(.Up, 1) }
+        if cell.row >= s.panel.pane.y + s.panel.pane.height { s.panel.scroll(.Down, 1) }
+    }
+    if held.area is .Chat {
         if cell.row < s.chat_pane.y { s.scroll += 1 }
         if cell.row >= s.chat_pane.y + s.chat_pane.height { s.scroll = std.u64.saturating_sub(s.scroll, 1) }
     }
@@ -79,23 +89,38 @@ priv fn Screen.drag(mut s: Screen, held: Held, cell: Cell) {
 
 /// Selects from what is held to the pointer.
 priv fn Screen.reach(mut s: Screen, held: Held, cell: Cell) {
-    let (from, to) = s.grasp(held.side, held.grain, cell)
+    let (from, to) = s.grasp(held.area, held.grain, cell)
     let picked = if from < held.from { ui.doc.Selection { anchor: held.to, caret: from } }
         else { ui.doc.Selection { anchor: held.from, caret: std.num.max(to, held.to) } }
-    s.pick_text(held.side, picked)
+    s.pick_text(held.area, picked)
 }
 
-priv fn Screen.pick_text(mut s: Screen, side: Side, picked: ui.doc.Selection) {
-    match side {
+fn Screen.selected(s: Screen) -> str {
+    let text = s.timeline.selected()
+    if text.is_empty() { s.panel.timeline.selected() } else { text }
+}
+
+fn Screen.unmark(mut s: Screen) {
+    s.timeline.marked = .None
+    s.panel.timeline.marked = .None
+}
+
+priv fn Screen.pick_text(mut s: Screen, area: Area, picked: ui.doc.Selection) {
+    match area {
         .Chat => s.timeline.marked = .Some(picked)
+        .Panel => s.panel.timeline.marked = .Some(picked)
         .Prompt => s.with_editor() { mut e => e.select(picked) }
     }
 }
 
-/// What lies at a cell. The prompt has a caret between letters, and the conversation takes the letter itself.
-priv fn Screen.grasp(mut s: Screen, side: Side, grain: Grain, cell: Cell) -> (u64, u64) {
+/// What lies at a cell. The prompt has a caret between letters, and the other two take the letter itself.
+priv fn Screen.grasp(mut s: Screen, area: Area, grain: Grain, cell: Cell) -> (u64, u64) {
     let method = s.width_method
-    if side is .Chat {
+    if area is .Panel {
+        let row = s.panel.pane.row(cell, s.panel.timeline.lines.len())
+        return s.panel.timeline.grasp(row, std.u64.saturating_sub(cell.col, s.panel.pane.x), grain, method)
+    }
+    if area is .Chat {
         let row = s.chat_pane.row(cell, s.timeline.lines.len())
         return s.timeline.grasp(row, std.u64.saturating_sub(cell.col, s.chat_pane.x), grain, method)
     }

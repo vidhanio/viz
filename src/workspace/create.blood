@@ -45,6 +45,7 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
     if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
         for sibling in viz.store.note_origin(at.root, origin)? { if sibling != id { w.thread_changed(sibling)? } }
     }
+    w.note_branch(at.path)?
     w.learn(id, harness, settings, picks)?
     // A session can't move to the worktree that was only made now.
     if ready is .Some(all) && all.said.session is .Some(session) && at.path == dir { viz.store.save_warm_session(id, harness, session)? }
@@ -52,7 +53,7 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
 }
 
 /// The repository and directory for a new thread, in a worktree if it asked for a branch of its own.
-priv fn place(dir: str, branch: Option<str>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
+priv fn place(dir: str, branch: Option<viz.types.BranchName>) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
     if branch is .Some(name) { return viz.git.Git.add_worktree(dir, name)? }
     viz.git.Worktree { root: viz.git.Git.root(dir)? ?? dir.clone(), path: dir.clone() }
 }

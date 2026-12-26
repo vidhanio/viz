@@ -44,7 +44,7 @@ priv fn Timeline.file(mut t: Timeline, files: [viz.change.File], path: str) {
 
 /// One line of a file, with what doesn't fit carried under it.
 priv fn Timeline.row(mut t: Timeline, place: Place, sign: str, text: str, ink: Ink) {
-    let width = std.num.max(8u64, std.u64.saturating_sub(t.width, 4 + GUTTER))
+    let width = std.num.max(8u64, std.u64.saturating_sub(t.room(), GUTTER))
     let line = std.text.replace(terminal.sanitize(std.text.replace(text, "\t", "    ")), "\n", "")
     let number = "${place.line}"
     let start = "${" ".repeat(std.u64.saturating_sub(GUTTER - 3, number.len()))}$number $sign "

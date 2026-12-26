@@ -37,6 +37,17 @@ pub struct MachineName { priv text: str }
 @derive(Eq, Hash, Name)
 pub struct StartKey { priv text: str }
 
+@derive(Eq, Hash, Name)
+@Name(like: "branch", what: "a branch name")
+pub struct BranchName { priv text: str }
+
+@derive(Eq, Hash, Name)
+@Name(like: "commit", what: "a commit's hash")
+pub struct CommitId { priv text: str }
+
+/// As much of it as people need to tell it from others.
+pub fn CommitId.short(id: CommitId) -> str { id.text[..std.num.min(id.text.len(), 8)].clone() }
+
 /// Milliseconds since 1970, by the wall clock.
 @derive(Copy, Eq, Hash, Ord, Show, std.Json)
 @std.Json(transparent)

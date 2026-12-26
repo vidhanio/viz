@@ -30,8 +30,8 @@ enum Command {
     Undo
     @Bound(hint: "Redo", after: "z")
     Redo
-    @Bound(hint: "What changed: all of it, or the last turn", after: "g")
-    Diff
+    @Bound(hint: "Git panel: what changed", after: "g")
+    Git
     @Bound(hint: "Send now, without waiting", after: "s")
     Now
     @Bound(hint: "Edit what is waiting", after: "k")
@@ -161,13 +161,15 @@ fn Screen.last_reply(s: Screen) -> Option<str> {
 /// A key and what it does.
 priv struct Hint { key: str, does: str }
 
-/// Every key that does something here: those that follow Ctrl+X, then those that work without it.
+/// Every key that does something here: those of the panel that has them, those that follow Ctrl+X, then those that work without it.
 priv fn Screen.hints(s: Screen) -> Vec<Hint> {
-    let all = [Hint { key: letter(b.after), does: b.hint.clone() } for b in Command.binds() if b.after != 0]
-    let direct: Vec<(str, str)> = if s.asking is .Some {
+    let panel: Vec<(str, str)> = if s.in_panel() {
+        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("tab", "Quote the line"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
+    } else { [] }
+    let all = [Hint { key: key.clone(), does: does.clone() } for (key, does) in panel]
+    for b in Command.binds() { if b.after != 0 { all.push(Hint { key: letter(b.after), does: b.hint.clone() }) } }
+    let direct: Vec<(str, str)> = if s.in_panel() { [] } else if s.asking is .Some {
         [("enter", "Accept"), ("tab", "Next field"), ("space", "Pick one of several"), ("esc", "Decline")]
-    } else if s.review is .Some {
-        [("↑ ↓", "Go to a line"), ("tab", "Quote it"), ("enter", "Send"), ("esc", "Back")]
     } else {
         [("enter", "Send"), ("enter enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
     }

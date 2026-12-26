@@ -86,7 +86,7 @@ pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, the
     let parent: Option<viz.types.ThreadId> = if there.parent is .Some(far) { thread_there(machine, far)? } else { .None }
     let _ = sql"UPDATE away SET status = ${there.status}, shown = $shown, bot = ${there.bot} WHERE thread = $thread".exec()?
     let _ = sql"""
-        UPDATE threads SET title = ${there.title}, repo = ${there.repo}, cwd = ${there.cwd}, origin = ${there.origin}, harness = ${there.harness},
+        UPDATE threads SET title = ${there.title}, repo = ${there.repo}, cwd = ${there.cwd}, origin = ${there.origin}, branch = ${there.branch}, harness = ${there.harness},
             parent = COALESCE($parent, parent), archived = ${there.archived}, updated_at = ${there.updated_at}
         WHERE id = $thread
     """.exec()?
