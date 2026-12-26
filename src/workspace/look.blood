@@ -14,7 +14,7 @@ fn Workspace.checkout(mut w: Workspace, id: viz.types.ThreadId) -> viz.protocol.
     let checkout = try {
         viz.git.Git.checkout(viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository)?
     } catch { e => return refused(e.message()) }
-    w.on_branch(thread.cwd, checkout.branch)?
+    w.on_branch(thread.cwd, checkout.seen.branch)?
     .Checkout { checkout }
 }
 

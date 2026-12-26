@@ -1,4 +1,5 @@
 /// A scripted agent as a process: of ACP v2, or with `--v1` of v1. `pkg/acp/script.blood` lists what a prompt can ask for.
+/// It repeats anything else.
 namespace fake_agent
 
 pub fn main() -> u8 {
@@ -23,6 +24,7 @@ priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fail
             .Nothing => {}
             .Exit => return 3
             .Run { command } => script.ran(output_of(command))
+            .Improvise { prompt } => script.reply("echo: $prompt")
         }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(script.take_output().view_of())?
     }

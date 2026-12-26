@@ -240,7 +240,7 @@ fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.stor
 }
 
 /// Tells the workspace what a connector had to say.
-fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error } {
     match note {
         .Message { bot, text, source } => w.deliver_to(bot, text, source, now())?
         .Did { call, outcome } => w.did(call, outcome)?

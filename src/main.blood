@@ -127,6 +127,6 @@ priv fn serve(program: str, dir: str, socket: str)
 }
 
 priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("viz: $message")
+    std.sys.Stdio.eprintln("viz: ${terminal.sanitize(message)}")
     1
 }

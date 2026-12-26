@@ -87,6 +87,10 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
             }
             .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
         }
+        .Draft => {
+            let message = message_in(said.said)
+            if message.is_empty() { refused("$harness had nothing to say") } else { .Drafted { message } }
+        }
         .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
         .Create { thread, wish, key } => w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
     }

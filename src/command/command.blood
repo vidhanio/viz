@@ -5,6 +5,13 @@ namespace viz.command
 @derive(Eq, Show)
 pub struct Refused { pub why: str }
 
+/// The daemon's no. It may quote a hook, a remote or a harness.
+priv fn no(why: str) -> Refused { Refused { why: safe(why) } }
+
+/// `text` without anything that a terminal would take for more than text. What others named or wrote, as files, commits, hooks and
+/// agents do, can't clear the screen, recolour it or pass for viz. Tabs and line breaks stay.
+priv fn safe(text: str) -> str { std.text.join([terminal.sanitize(part) for part in std.text.split(text, "\t")], "\t") }
+
 /// Does what was typed, short of opening the terminal workspace or serving.
 pub fn run(typed: Cli, here: Here)
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
@@ -17,15 +24,28 @@ pub fn run(typed: Cli, here: Here)
         .Show { brief: true, thread } => for line in brief_lines(viz.client.Daemon.ask(.To { thread, ask: .Show })?)? { print(line)? }
         .Watch => watch()?
         _ => {
-            let .Some(request) = typed.request(here)? else { return }
-            if request is .To { ask: .Discord { .. }, .. } { print(call(request)?)? }
+            let known = typed.clone()
+            if typed.looks_at() is .Some(thread) {
+                match viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? {
+                    .Checkout { checkout } => known = typed.knowing(checkout)
+                    .Refused { why } => fail no(why)
+                    _ => {}
+                }
+            }
+            let .Some(request) = known.request(here)? else { return }
+            if request is .To { ask: .Discord { .. }, .. } { print(safe(call(request)?))? }
             else { for line in lines(viz.client.Daemon.ask(request)?)? { print(line)? } }
         }
     }
 }
 
-/// A reply as what a shell prints. What is only done prints nothing.
+/// A reply as what a shell prints, `safe` for a terminal. Only a patch is as Git has it, or it wouldn't apply.
 pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+    if reply is .Diff { change } { patch_lines(change) } else { [safe(line) for line in raw_lines(reply)?] }
+}
+
+/// What is only done prints nothing.
+priv fn raw_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
     match reply {
         .Threads { threads, silent } => [thread_line(t, t.machine is .Some(machine) && silent.contains(machine)) for t in threads]
         .Created { thread } => ["$thread"]
@@ -46,15 +66,16 @@ pub fn lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fail
             if followup is .Some(prompt) { out.push("*waiting:* $prompt") }
             out
         }
-        .Diff { change } => patch_lines(change)
         .Checkout { checkout } => checkout_lines(checkout)?
+        .Committed { commit } => ["$commit"]
+        .Drafted { message } => [message.clone()]
         .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
         .Harnesses { harnesses, preferred, .. } => [
             "${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}"
             for h in harnesses
         ]
-        .Refused { why } => fail Refused { why: why.clone() }
-        .Found { .. } | .Done | .Calling { .. } => []
+        .Refused { why } => fail no(why)
+        .Diff { .. } | .Found { .. } | .Done | .Calling { .. } => []
     }
 }
 
@@ -69,7 +90,7 @@ priv fn thread_line(t: viz.store.Thread, lost: bool) -> str {
 /// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
 priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
     let shown = if change.patch.is_empty() { [] } else { viz.change.worth_showing(change.files) }
-    let out = ["# ${viz.change.describe([file.clone()])}, not shown" for file in change.files if !shown.contains(file.path)]
+    let out = ["# ${safe(viz.change.describe([file.clone()])).replace("\n", " ")}, not shown" for file in change.files if !shown.contains(file.path)]
     // Printing ends it with a newline again.
     if change.patch.ends_with("\n") { out.push(change.patch[..change.patch.len() - 1].clone()) }
     out
@@ -78,10 +99,11 @@ priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
 priv fn apart(d: viz.git.Drift) -> str { "${d.ahead} ahead, ${d.behind} behind" }
 
 priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
-    let out = ["branch\t${if c.branch is .Some(name) { "$name" } else { "-" }}"]
+    let out = ["branch\t${if c.seen.branch is .Some(name) { "$name" } else { "-" }}"]
     if c.base is .Some(base) { out.push("base\t${base.name}\t${apart(base.drift)}") }
     if c.upstream is .Some(drift) { out.push("upstream\t${apart(drift)}") }
     out.push("next\t${c.advice()}")
+    out.push("seen\t${c.seen.word()}")
     for one in c.commits { out.push("${one.id.short()}\t${local_time(one.at)?}\t${one.summary}") }
     out
 }
@@ -112,11 +134,11 @@ priv fn wait(thread: viz.types.ThreadId) -> viz.protocol.Reply
 /// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.
 fn brief_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
     match reply {
-        .Refused { why } => fail Refused { why: why.clone() }
+        .Refused { why } => fail no(why)
         .Shown { turns, questions, .. } => {
-            let out: Vec<str> = if turns.is_empty() { ["nothing yet"] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
-            for question in questions { out.push(question_text(question)) }
-            out
+            let raw: Vec<str> = if turns.is_empty() { ["nothing yet"] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
+            for question in questions { raw.push(question_text(question)) }
+            [safe(line) for line in raw]
         }
         _ => []
     }
@@ -178,9 +200,9 @@ priv fn call(request: viz.protocol.Request) -> str needs { viz.client.Daemon } f
             _ => true
         }
     }?
-    if asked is .Some(reply) && reply? is .Refused { why } { fail Refused { why: why.clone() } }
+    if asked is .Some(reply) && reply? is .Refused { why } { fail no(why) }
     let .Some(done) = outcome else { fail Refused { why: "lost track of it; read the channel to see whether it worked" } }
-    if !done.ok { fail Refused { why: done.text.clone() } }
+    if !done.ok { fail no(done.text) }
     done.text.clone()
 }
 

@@ -45,6 +45,12 @@ pub fn Script.ran(mut s: Script, printed: str) {
     if !s.actor.tireless { s.end(.EndTurn) }
 }
 
+/// Says that, and ends the turn.
+pub fn Script.reply(mut s: Script, text: str) {
+    s.say(text)
+    s.end(.EndTurn)
+}
+
 priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
     let told = acp.Told.of(request)
     let here = told.session_id == s.actor.session

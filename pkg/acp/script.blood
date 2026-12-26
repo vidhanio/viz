@@ -28,7 +28,7 @@
 ///   crash          exits in the middle of the turn
 ///   run COMMAND    runs a shell command and says what it printed
 ///   work COMMAND   the same, then goes on until it is cancelled
-/// Anything else is repeated back.
+/// Whoever runs the script improvises an answer to anything else.
 namespace acp
 
 /// What the script can't do itself.
@@ -39,6 +39,8 @@ pub enum Effect {
     Exit
     /// Run this, then call `Script.ran` with what it printed.
     Run { command: str }
+    /// This prompt isn't in the script. Call `Script.reply` with what the agent says to it.
+    Improvise { prompt: str }
 }
 
 /// One thing a scripted agent does.
@@ -197,7 +199,7 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         "wait-cancel" => []
         "hang" => { a.deaf = true; [] }
         "crash" => return ([], .Exit)
-        _ => [.Say("echo: $text"), done]
+        _ => return ([], .Improvise { prompt: text.clone() })
     }
     (beats, .Nothing)
 }
@@ -319,6 +321,9 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> Effect { s.on({ mut one => o
 
 /// Answers `Effect.Run` with what it printed.
 pub fn Script.ran(mut s: Script, printed: str) { s.on({ mut one => one.ran(printed) }, { mut one => one.ran(printed) }) }
+
+/// Answers `Effect.Improvise` with what the agent says, which ends the turn.
+pub fn Script.reply(mut s: Script, text: str) { s.on({ mut one => one.reply(text) }, { mut one => one.reply(text) }) }
 
 /// Hands the script to the one of the two that fits. A value in an enum can't be changed in its place.
 @inline

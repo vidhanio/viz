@@ -26,12 +26,23 @@ pub service Git {
     fn plan(watch: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error }
     /// Makes the files as in `goal`. Changes nothing if they aren't as in `now` any more.
     fn go(watch: Watch, now: Tree, goal: Tree) fails { Error }
+    /// Commits `paths` whole, with everything the owner staged left as it is, and runs their hooks. What a hook said comes with the error.
+    /// This, `push` and `pull` do nothing unless the checkout is still as in `seen`.
+    fn commit(watch: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error }
+    /// Pushes the branch, and never by force.
+    fn push(watch: Watch, seen: Seen) fails { Error }
+    /// Moves on to what is on the remote, if nothing here is in the way.
+    fn pull(watch: Watch, seen: Seen) fails { Error }
+    /// Asks the remote what is new. Nothing happens without one.
+    fn fetch(watch: Watch) fails { Error }
+    /// Tidies up after a `deed` that was cut short: it was either done, or leaves nothing behind.
+    fn mend(watch: Watch, seen: Seen, deed: Deed) fails { Error }
     /// Lets go of every snapshot of a thread. False when Git couldn't.
     fn forget(dir: str, thread: viz.types.ThreadId) -> bool
 }
 
 /// The `git` program. New worktrees go under `dir`.
-pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer Git.Program(dir: str): Git needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     fn root(from: str) -> Option<str> fails { Error } {
         try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
@@ -70,6 +81,21 @@ pub layer Git.Program(dir: str): Git needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     }
     fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
         try { w.go(now, goal)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error } {
+        try { w.commit(seen, paths, message)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn push(w: Watch, seen: Seen) fails { Error } {
+        try { w.push(seen)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn pull(w: Watch, seen: Seen) fails { Error } {
+        try { w.pull(seen)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn fetch(w: Watch) fails { Error } {
+        try { w.fetch()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn mend(w: Watch, seen: Seen, deed: Deed) fails { Error } {
+        try { w.mend(seen, deed)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(from: str, thread: viz.types.ThreadId) -> bool {
         let done: Option<()> = try { if watch(from, thread)? is .Some(w) { w.forget()? } }

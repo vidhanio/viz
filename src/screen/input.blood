@@ -23,7 +23,7 @@ fn Screen.items(s: Screen) -> Vec<Item> {
 /// Everything there is to choose in `menu`.
 priv fn Screen.choices(s: Screen, menu: Menu) -> Vec<Item> {
     match menu {
-        .Argument(_) => []
+        .Argument(_) | .Message { .. } => []
         .Commands => palette()
         .Threads => [s.thread_item(node.index) for node in viz.session.outline(s.model.threads)]
         .Harnesses => [Item { title: s.model.name_of(id), hint: "$id", choice: .Harness(id.clone()) } for id in s.harnesses]
@@ -65,7 +65,10 @@ fn Screen.menu(mut s: Screen, move menu: Menu) -> Effect {
 }
 
 fn Screen.dismiss(mut s: Screen) {
-    if s.popup.take() is .Some(Popup { draft, .. }) { s.editor = draft }
+    if s.popup.take() is .Some(Popup { menu, draft }) {
+        if menu is .Message { .. } { s.keep_message(s.editor.text()) }
+        s.editor = draft
+    }
     s.cursor = 0
 }
 
@@ -127,6 +130,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         if arg.is_empty() { return .Draw }
         return s.run_command(cmd, arg)
     }
+    if s.popup is .Some(Popup { menu: .Message { seen, paths }, .. }) { return s.commit(seen.clone(), paths.clone()) }
     let items = s.items()
     if s.popup is .Some || !items.is_empty() {
         if s.cursor >= items.len() { return .Draw }
@@ -241,6 +245,9 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
     for bind in Command.binds() {
         if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
     }
+    let writing = s.popup is .Some(Popup { menu: .Message { .. }, .. })
+    if writing && tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev) { return s.draft_message() }
+    if writing && code == terminal.KEY_TAB { return .Draw }
     if s.in_panel() { return s.panel_key(code, mods, quotable) }
     if s.popup is .None && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
         if s.typing_answer() && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) { let _ = s.move_row(if code == terminal.KEY_UP { .Up } else { .Down }, (mods & terminal.MOD_SHIFT) != 0); return .Draw }

@@ -41,8 +41,17 @@ pub enum Ask {
     Redo
     /// What changed in its folder, as `view` has it.
     Look { view: viz.git.View }
-    /// How its folder stands in Git: the branch, what that goes into, and what isn't committed or pushed.
-    Checkout
+    /// How its folder stands in Git: the branch, what that goes into, and what isn't committed or pushed. With `fetch` it asks
+    /// the remote first, unless it did within the last minute.
+    Checkout { fetch: bool = false }
+    /// Commits those files whole. This, `Push` and `Pull` are refused if its folder isn't as in `seen` any more, or while an agent works there.
+    Commit { seen: viz.git.Seen, paths: Vec<str>, message: str }
+    /// Pushes the branch. Never by force.
+    Push { seen: viz.git.Seen }
+    /// Moves on to what was pushed by others, if nothing is in the way.
+    Pull { seen: viz.git.Seen }
+    /// Has its harness write a message for such a commit, in a session of its own that the thread never hears of.
+    DraftMessage { seen: viz.git.Seen, paths: Vec<str> }
     /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
     Set { harness: Option<viz.types.HarnessName> = .None, picks: Vec<viz.settings.Pick> = [] }
     /// What there is to choose, on its own harness or if it moved to `harness`.
@@ -103,6 +112,9 @@ pub enum Reply {
     /// The answer to `Look`.
     Diff { change: viz.change.Change }
     Checkout { checkout: viz.git.Checkout }
+    Committed { commit: viz.types.CommitId }
+    /// The answer to `DraftMessage`. Nothing was committed.
+    Drafted { message: str }
     Timers { timers: Vec<viz.store.Timer> }
     /// `silent` machines couldn't be asked.
     Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
@@ -170,6 +182,8 @@ pub enum Event {
     Turn { turn: viz.store.Turn }
     /// Turns were undone or redone. Ask for the thread again to see which are left.
     Rewound
+    /// Something was committed, pushed or pulled in its folder. Look again.
+    Folder
     /// Something the harness wants the owner to know now. It is no part of the conversation.
     Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
     /// The entry at `place` in the turn is now this.

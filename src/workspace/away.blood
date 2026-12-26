@@ -176,8 +176,9 @@ pub fn Workspace.lost(mut w: Workspace, machine: viz.types.MachineName) {
 pub fn Workspace.hears(w: Workspace, machine: viz.types.MachineName) -> bool { !w.silent.contains(machine) }
 
 /// Brings the threads in the database in line with the config and their repositories, before anything runs.
-pub fn settle_threads(machines: Vec<viz.types.MachineName>) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+pub fn settle_threads(machines: Vec<viz.types.MachineName>) needs { sql.Db, std.Log, viz.git.Git } fails { sql.Error } {
     viz.store.restart_away()?
+    mend_folders()?
     viz.store.keep_machines(machines)?
     for repo in viz.store.repositories()? {
         // A folder that is gone was still cloned from where it was.

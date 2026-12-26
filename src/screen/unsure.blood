@@ -21,8 +21,10 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request) -> Effect {
             s.unsure = .Some(.Followup { text: text.clone(), after: s.last_turn() })
         }
         .Create { wish } => s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
+        // The folder tells what came of it, and the message is still there.
+        .To { ask, .. } if is_deed(ask) => { s.panel.stale = true; return .Draw }
         // Asking for these again does no harm.
-        .To { ask: .Show | .Look { .. } | .Checkout | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
+        .To { ask: .Show | .Look { .. } | .Checkout { .. } | .Settings { .. }, .. } | .Threads | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } => return .Draw
         _ => {}
     }
     .Ask(.Threads)

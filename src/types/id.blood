@@ -35,7 +35,7 @@ struct NameAttrs { like: str = "", what: str = "" }
         viz.types.wire.name_show, viz.types.wire.name_to_json, viz.types.wire.name_from_json, viz.types.wire.name_from_json_at,
         viz.types.wire.name_absent, viz.types.wire.name_read, viz.types.wire.one, viz.types.wire.no_choices,
         viz.types.wire.name_to_val, viz.types.wire.name_from_val, viz.types.wire.name_write_sql,
-        viz.types.is_name, viz.types.is_branch, viz.types.is_commit, viz.types.is_object,
+        viz.types.is_name, viz.types.is_branch, viz.types.is_commit, viz.types.is_object, viz.types.is_remote,
     ],
 )
 pub trait Name {
@@ -77,6 +77,13 @@ pub fn is_commit(text: str) -> bool { text.len >= 4 && text.len <= 64 && is_hex(
 
 /// The whole hash of something Git keeps, by SHA-1 or SHA-256.
 pub fn is_object(text: str) -> bool { (text.len == 40 || text.len == 64) && is_hex(text) }
+
+/// A name or an address that Git can be given as a remote. One that starts with a dash would be an option.
+pub fn is_remote(text: str) -> bool {
+    if text.len == 0 || text.byte(0) == '-' { return false }
+    for i in 0..text.len { if text.byte(i) < ' ' || text.byte(i) == 0x7F { return false } }
+    true
+}
 
 priv fn is_hex(text: str) -> bool {
     for i in 0..text.len { let b = text.byte(i); if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }

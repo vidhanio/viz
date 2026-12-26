@@ -7,6 +7,10 @@ pub struct Workspace {
     default_harness: Option<viz.types.HarnessName>
     zone: time.TimeZone
     live: Vec<Live>
+    /// What is being done to folders. No turn runs in one of those.
+    chores: Vec<Chore>
+    /// When the remotes of checkouts were last asked what is new.
+    fetched: Map<str, viz.types.Moment>
     callable: Vec<Callable>
     starts: Vec<Start>
     posts: Vec<Post>
@@ -36,7 +40,7 @@ pub fn Workspace.new(
     on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
 ) -> Workspace {
     Workspace {
-        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], callable: [], starts: [],
+        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], chores: [], fetched: Map.new(), callable: [], starts: [],
         posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }
@@ -74,9 +78,10 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
 
 /// Gives a thread a prompt that waits for the whole turn, unlike one from a client, which goes in between tools.
 pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    if w.find(thread) is .Some {
+    let waits = w.find(thread) is .Some || viz.store.thread(thread)? is .Some(found) && w.deed_in(found) is .Some
+    if waits {
         viz.store.enqueue(thread, prompt, source, now)?
         return
     }
@@ -84,7 +89,7 @@ pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: s
 }
 
 /// Gives every due timer's prompt to its thread. Returns when the next one is due.
-pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<viz.types.Moment> needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<viz.types.Moment> needs { sql.Db, viz.git.Git } fails { sql.Error } {
     for timer in viz.store.timers()? {
         if timer.due_at > now { break }
         let cron = timer.repeat.clone().map({ move repeat => repeat.cron })
@@ -100,7 +105,7 @@ pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<
     if left.is_empty() { .None } else { .Some(left[0].due_at) }
 }
 
-priv fn Workspace.fire(mut w: Workspace, timer: viz.store.Timer, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+priv fn Workspace.fire(mut w: Workspace, timer: viz.store.Timer, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     w.deliver(timer.thread, timer.prompt, .Some(timer.source()), now)?
 }
 
@@ -206,7 +211,7 @@ pub fn Workspace.changed(mut w: Workspace, turn: viz.types.TurnId, tool: Option<
 }
 
 /// The run of `turn` is over and its process is gone.
-pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.End, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     w.save_streamed(i)?
     viz.store.end_turn(turn, end, now)?
@@ -222,8 +227,13 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge is .Some(text) { viz.store.enqueue(thread, text, .Some(.Nudge), now)? }
+    w.go_on(thread, now)?
+}
+
+/// Starts what waits for the thread to be free.
+fn Workspace.go_on(mut w: Workspace, thread: viz.types.ThreadId, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     // One that can't start leaves the thread free for the one behind it.
-    while w.find(thread) is .None {
+    while w.find(thread) is .None && !(viz.store.thread(thread)? is .Some(found) && w.deed_in(found) is .Some) {
         let .Some(next) = viz.store.waiting(thread)? else { return }
         w.dispatch(thread, next, now)?
     }
@@ -231,7 +241,7 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
 
 /// A prompt nobody is waiting on couldn't start. Keep the failure and tell the sender.
 priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt: viz.store.Prompt, now: viz.types.Moment)
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let .Refused { why } = w.start(thread, prompt, now)? else { return }
     let turn = prompt.start(thread, now) catch { viz.store.Busy {} => fail sql.Error.Busy, _ => ? }
@@ -244,6 +254,8 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
 fn Workspace.delete(mut w: Workspace, thread: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if w.find(thread) is .Some { return refused("stop the thread before deleting it") }
     let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
+    // What is written down about a deed goes with its thread, and is needed until it is over.
+    if w.deed_in(found) is .Some(why) { return refused(why) }
     // Snapshots left behind only take up room, so a folder that is gone doesn't keep its thread.
     let _ = viz.git.Git.forget(found.cwd, thread)
     let _ = viz.store.delete_thread(thread)?
@@ -280,10 +292,11 @@ fn Workspace.show(w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply ne
 }
 
 fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store.Prompt, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let harness = w.harnesses.get(thread.harness) catch { std.NotFound {} => return refused("no harness is called ${thread.harness}") }
+    if w.deed_in(thread) is .Some(why) { return refused(why) }
     let prompt = incoming.text
     let source = incoming.source
     let turn = try { incoming.start(id, now)? } catch {

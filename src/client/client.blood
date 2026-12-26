@@ -54,13 +54,50 @@ pub const LOST: u16 = 504
 fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)))?
+    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(pace(request).patience()))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == LOST { fail Error.Lost }
     let body = stream.read_all_text() catch { _ => fail Error.Lost }
     if !stream.is_ok() { fail Error.Confused { why: body } }
     std.json.decode<viz.protocol.Reply>(body) catch { e => fail Error.Confused { why: "$e" } }
+}
+
+/// How long the answer to a request may take.
+@derive(Copy)
+priv enum Pace {
+    /// The daemon answers from what it knows, or asks Git to read a little.
+    Default
+    /// It has files to move, or a harness, a remote or another machine to ask. Each has a limit of its own, well below this one.
+    Moving
+    /// Somebody's hooks or a model run first, for as long as they need. The daemon decides when to give up on them.
+    Slow
+}
+
+priv const MOVING_MS: u64 = 300_000
+
+priv fn Pace.patience(p: Pace) -> http.ClientTimeout {
+    let usual = http.ClientTimeout.default()
+    match p {
+        .Default => usual
+        .Moving => http.ClientTimeout { headers_ms: MOVING_MS, total_ms: MOVING_MS, idle_ms: MOVING_MS, ..usual }
+        .Slow => http.ClientTimeout { headers_ms: 0, total_ms: 0, idle_ms: 0, ..usual }
+    }
+}
+
+/// Every request has its pace here, with no arm for the rest: a new one has to say how long it takes before it compiles.
+priv fn pace(request: viz.protocol.Request) -> Pace {
+    match request {
+        .To { ask, .. } => match ask {
+            .Commit { .. } | .Push { .. } | .Pull { .. } | .DraftMessage { .. } => .Slow
+            .Undo { .. } | .Redo | .Set { .. } | .Settings { .. } => .Moving
+            .Checkout { fetch } => if fetch { .Moving } else { .Default }
+            .Show | .Send { .. } | .Hurry | .Unsend | .Stop | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete
+                | .Remind { .. } | .Say { .. } | .Message { .. } | .Discord { .. } => .Default
+        }
+        .Create { .. } | .Host { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } => .Moving
+        .Threads | .Timers | .Forget { .. } | .SearchHere { .. } => .Default
+    }
 }
 
 fn listen_over(move way: std.os.Fd, on: |News| -> bool)

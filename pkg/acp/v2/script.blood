@@ -47,6 +47,12 @@ pub fn Script.ran(mut s: Script, printed: str) {
     if !s.actor.tireless { s.end(.EndTurn) }
 }
 
+/// Says that, and ends the turn.
+pub fn Script.reply(mut s: Script, text: str) {
+    s.say(text)
+    s.end(.EndTurn)
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Wanted { protocol_version: i64 = 0, replay_from: Option<ReplayFrom> = .None, idempotency_key: str = "" }

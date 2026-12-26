@@ -182,12 +182,12 @@ fn Watch.go(w: Watch, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Proces
 }
 
 /// Paths that are in `to`, and not the same in `from`.
-priv fn Watch.names(w: Watch, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.names(w: Watch, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let raw = w.diff(["--name-only", "--diff-filter=d", "-z", from.id.clone(), to.id.clone(), "--"])?
     [path.clone() for path in std.text.split(raw, "\0") if !path.is_empty()]
 }
 
-priv fn set_of(paths: Vec<str>) -> Set<str> {
+fn set_of(paths: Vec<str>) -> Set<str> {
     let out: Set<str> = Set.new()
     for path in paths { let _ = out.insert(path.clone()) }
     out
@@ -208,7 +208,14 @@ priv fn Watch.each_of(w: Watch, paths: Vec<str>, args: Vec<str>) needs { std.sys
 fn Watch.forget(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let names = w.git(["for-each-ref", "--format=%(refname)", "refs/viz/${w.thread}/"])?.stdout
     for name in std.text.lines(names) { let _ = w.git(["update-ref", "-d", name.clone()])? }
-    if std.sys.Fs.exists(w.index)? { std.sys.Fs.remove(w.index)? }
+    // Rooms of the thread's are only left by a viz that was killed.
+    let beside = std.path.parent(w.index) ?? "."
+    let index = std.path.file_name(w.index) ?? return
+    if !std.sys.Fs.exists(beside)? { return }
+    for entry in std.sys.Fs.list(beside)? {
+        if entry.name == index { std.sys.Fs.remove(w.index)? }
+        else if entry.name.starts_with(".$index.") { std.sys.Fs.remove_tree(std.path.join(beside, entry.name))? }
+    }
 }
 
 fn ref_name(thread: viz.types.ThreadId, stretch: Stretch, edge: Edge) -> str {

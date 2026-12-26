@@ -3,7 +3,7 @@ namespace viz.workspace
 
 /// Gives a bot a message from outside viz. One that is no longer set up hears nothing.
 pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: str, source: viz.connector.Source, now: viz.types.Moment)
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     if viz.store.bot_thread(bot)? is .Some(thread) { w.deliver(thread.id, prompt, .Some(source.clone()), now)? }
 }
@@ -20,7 +20,7 @@ fn Workspace.say(mut w: Workspace, thread: viz.types.ThreadId, text: str) -> viz
 }
 
 fn Workspace.message(mut w: Workspace, from: viz.types.ThreadId, to: viz.types.BotName, text: str, now: viz.types.Moment) -> viz.protocol.Reply
-    needs { sql.Db } fails { sql.Error }
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let .Some(sender) = viz.store.thread(from)? else { return refused("there is no thread $from") }
     let .Some(name) = sender.bot else { return refused("only bots can message bots") }
