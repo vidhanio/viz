@@ -104,7 +104,7 @@ Also shows the branch in the sidebar and lets `viz diff` take `--uncommitted`, `
 - Then offers to remove the worktree, and the branch if all of it was merged. Deleting a thread offers the same. A worktree with
   uncommitted or unmerged work, or another thread in it, stays unless you say so.
 
-*Done when* no order of crashes, edits and failures loses a commit or an edit. This gets a `verify` model, with a planted bug.
+*Done when* no order of crashes, edits and failures loses a commit or an edit, verified by an E2E fault-injection sweep.
 
 ### 5. Pull requests
 Create one through `gh`, with a drafted title and text you can edit. Its number, state and checks show in the panel and the sidebar. GitHub only.
@@ -118,8 +118,7 @@ switching branches, and waking an agent when a check fails.
 - **Everything goes through the daemon** and names a thread, so `relay` makes the panel work for other machines without more code.
 - **`Changes { thread, turn }` becomes `Look { thread, view }`**, where `View` is `Thread`, `Turn(id)`, `Branch`, `Uncommitted` or `Commit(id)`. New
   requests: `Checkout`, `Commit`, `Push`, `Land`, `Clear`, `Propose`. Agents get the same as `viz commit`, `viz push` and `viz land`.
-- **`viz.git.Git` grows by what viz wants**: `checkout`, `look`, `log`, `commit`, `push`, `land`, `clear`. `Git.Memory` learns each first, under
-  the one contract in `effect_tests.blood`. A separate `Forge` service has `gh` and a memory layer.
+- **`viz.git.Git` grows by what viz wants**: `checkout`, `look`, `log`, `commit`, `push`, `land`, `clear`, implemented in both `Git.Memory` and the real `Git` layer and verified end-to-end (in `memory_tests`, `world_tests`, `machines_tests`, and `serve_tests`). A separate `Forge` service has `gh` and a memory layer.
 - **The next step is a pure function** of the checkout: `next(Checkout) -> std.Result<Act, Reason>`. The panel, the command line and the
   daemon's refusal all use it, so they can't disagree.
 - **Types:** `BranchName` and `CommitId` are parsed. What you looked at travels with the act, `Seen { head, tree }`, and the daemon compares it.

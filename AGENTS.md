@@ -17,7 +17,7 @@ Blood, with no accounts and no central hub.
 
 1. Read the note below that fits the task. New to Blood? `blood guide list`, then `language`, `style` and `traps`.
 2. Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`.
-3. `blood check`, then `blood test -k TEXT` for the tests nearby. What a client can see gets a test.
+3. `blood check`, then `blood test -k TEXT` for the tests nearby. **Zero unit tests — only end-to-end tests in Blood.** Every behaviour is tested through a real user/system boundary (CLI, TUI, daemon, machines, Discord, SSH, tmux).
 4. `tools/tui` opens a private viz to try, and `tools/tui --capture 140 34 C-p` prints a frame of it.
 5. `tools/gate` before every commit: every line must say `ok`. Add `--deep` for changes to tasks, processes or storage.
 

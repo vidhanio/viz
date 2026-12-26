@@ -176,3 +176,70 @@ priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.cli
     }
     out
 }
+
+priv const DISCORD_PATIENCE_NS: u64 = 15_000_000_000
+
+priv fn discord_secret(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    std.sys.Fs.read_text("$dir/$name")?.trim()
+}
+
+/// Exercises the real Discord gateway and REST API when `DISCORD_TEST_DIR` provides `ava.token`, `ben.token` and `channel`.
+priv fn live_discord_e2e(dir: str)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { discord.Error, discord.InvalidEmoji, discord.InvalidId, discord.TooLong, std.Malformed, std.sys.IoError }
+{
+    let ava = std.Redacted.new(discord_secret(dir, "ava.token")?)
+    let ben = std.Redacted.new(discord_secret(dir, "ben.token")?)
+    let ch = discord.ChannelId.from_str(discord_secret(dir, "channel")?)?
+    let events = std.sync.Channel.unbounded<discord.Event>()
+    defer std.sync.Channel.release(move events)
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let listener = fork {
+            let _ = discord.run(ben, discord.Intents { guild_messages: true, direct_messages: true, message_content: true }, stop) { event =>
+                let _ = events.send(event.clone())
+            }
+        }
+        defer {
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join(move listener)
+        }
+        let me: Option<discord.UserId> = .None
+        while me is .None {
+            match events.recv_timeout(DISCORD_PATIENCE_NS) {
+                .Ok(.Ready { me: id }) => me = .Some(id)
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+        assert me is .Some(_)
+        let .Some(id) = me else { return }
+        provide { discord.Client.Live(ava, discord.API) } {
+            let place = discord.Client.get_channel(ch)?
+            assert place.kind == .Other(0) && place.guild_id is .Some && place.name is .Some && place.recipients.is_empty()
+            let hello = discord.Client.create_message(ch, discord.Content.from_str("<@$id> hello 👋 from a test")?, .None)?
+            let first: Option<discord.Message> = .None
+            while first is .None {
+                match events.recv_timeout(DISCORD_PATIENCE_NS) {
+                    .Ok(.MessageCreate(m)) => if m.id == hello { first = .Some(m.clone()) }
+                    .Ok(_) => {}
+                    .Err(_) => break
+                }
+            }
+            assert first is .Some(m) && m.channel_id == ch && m.author.bot && m.is_for(id)
+            discord.Client.add_reaction(ch, hello, discord.Emoji.parse("👍")?)?
+            discord.Client.trigger_typing(ch)?
+            let back = discord.Client.read_messages(ch, 1, .None)?
+            assert [m.id for m in back] == [hello]
+        }
+    }
+}
+
+test "the real Discord keeps the promises a town makes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+        let dir = std.sys.Env.var_strict("DISCORD_TEST_DIR")?
+        if dir is .Some(given) { live_discord_e2e(given)? }
+    }
+}

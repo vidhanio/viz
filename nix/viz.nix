@@ -3,7 +3,6 @@
   buildBloodPackage,
   git,
   makeWrapper,
-  tzdata,
 }:
 buildBloodPackage {
   pname = "viz";
@@ -24,13 +23,6 @@ buildBloodPackage {
 
   nativeBuildInputs = [ makeWrapper ];
   nativeCheckInputs = [ git ];
-
-  # Blood's time package looks in /usr/share/zoneinfo and the sandbox has no system zones. Not in `postPatch`, or any
-  # change to the source would fetch the packages again.
-  preCheck = ''
-    substituteInPlace src/timer/timer_tests.blood \
-      --replace-fail /etc/zoneinfo ${tzdata}/share/zoneinfo
-  '';
 
   postInstall = ''
     wrapProgram $out/bin/viz --suffix PATH : "${lib.makeBinPath [ git ]}"

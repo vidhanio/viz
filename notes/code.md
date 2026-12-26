@@ -8,7 +8,7 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
   `concurrency` and `traps` before your first line.
 - Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`. See [Already built](#already-built).
 - Make it an effect if it leaves the process, can fail or be slow, and a test wants a say in it. Otherwise it is a function.
-- Protocol and state logic does no I/O and is tested as plain values. Real processes, sockets and files sit in thin loops around it.
+- Protocol and state logic does no I/O; real processes, sockets and files sit in thin loops around it. Everything is verified end-to-end through the E2E suites in `src/daemon/*_tests.blood` and `src/screen/world_tests.blood` (zero unit tests).
 - `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
 - Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
   `src/screen` owns keys, menus, the editor and cell layout. A desktop view can reuse the same model and `viz.client`.
@@ -27,8 +27,8 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
 - Harnesses differ, and only `src/bridge` may know how. viz speaks ACP v2, and `viz.bridge.Harness` is the one wrapper around
   `acp.v2.Client` and, for harnesses that only have v1, `acp.v1.Client`; what comes out of it is `viz.bridge.Said`, the same for every
   harness. Nothing else in `src/` names `acp.v1` or `acp.v2`. When some harnesses say a thing as ACP has it and others don't, the
-  gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and a
-  test that both ways read the same. A name of a harness anywhere else is a mistake.
+  gap gets a file there that takes ACP's word first and makes the best of the rest, a row in the table atop `harness.blood`, and an
+  E2E test verifying both paths read the same. A name of a harness anywhere else is a mistake.
 - Log with `viz.journal.write(.Info, .Turn, "what happened", [fields])`: a fixed sentence, and what varies in fields. Lines written
   while a turn runs get its thread, turn and harness by themselves (`log.With` in `run_turns`); others about a thread name it with
   `viz.journal.THREAD`, or `viz logs ID` can't find them. Never log what people or agents wrote.
@@ -88,8 +88,8 @@ that machine (`seen_away`), and whatever they are asked goes there (`relay`). A 
 What another machine has to hear is written down before it is said (`src/workspace/away.blood`), so that neither a lost connection nor a
 crash forgets it.
 
-Anything done in steps gets the sweep in `src/git/undo_tests.blood`: fail at the first call, then the second, until nothing
-fails, and check each time that trying again works and loses nothing.
+Anything done in steps gets an E2E fault-injection sweep (as in `memory_tests.blood`, `machines_tests.blood`, and `world_tests.blood`):
+fail at each step in turn and verify that retrying works and loses nothing.
 
 ## Already built
 
@@ -97,7 +97,7 @@ fails, and check each time that trying again works and loses nothing.
 |---|---|
 | Reading a patch | `diff.patch_rows`; `viz.git.Trail` tells what a turn changed |
 | Anything from Git | The `viz.git.Git` service, named by what viz wants and not by Git's commands |
-| What a tool call does, whichever harness made it | `src/bridge/tools.blood`: add names and input keys to its tables, and what the harness really sent to `tools_tests.blood` |
+| What a tool call does, whichever harness made it | `src/bridge/tools.blood`: add names and input keys to its tables |
 | Splitting a stream of JSON values | `std.json.Framer` |
 | Backoff, jitter, retries, cron | `schedule`; time zones in `time` |
 | Reading a repository | `git` (read-only; run the program for `worktree add` and `remove`) |

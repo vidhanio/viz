@@ -136,6 +136,21 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
 }
 
+@derive(sql.Row)
+priv struct Table { name: str }
+
+/// Makes the database like new. E2E tests that run many rounds against one database take this instead of opening another.
+pub fn wipe_for_tests() needs { sql.Db } fails { sql.Error } {
+    migrate()?
+    let tables = sql"""
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name NOT LIKE '%_fts_%' AND name NOT IN ('schema_migrations', 'sqlite_sequence')
+    """.query_as<Table>()?
+    sql.Db.exec_script("PRAGMA foreign_keys = OFF;")?
+    for table in tables { sql.Db.exec_script("DELETE FROM ${table.name};")? }
+    sql.Db.exec_script("DELETE FROM sqlite_sequence; PRAGMA foreign_keys = ON;")?
+}
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },

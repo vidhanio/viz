@@ -101,7 +101,7 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - `sql.migrate` doesn't understand `CREATE TRIGGER` bodies (read in its README).
 
 **Terminal**
-- `blood test -k "screen "` runs the headless resize and input tests with `tui.TestApp` in `src/screen/view_tests.blood`.
+- `blood test -k "screen "` runs the headless E2E screen tests with `tui.TestApp` in `src/screen/world_tests.blood`.
 - `terminal.caps_from_env()` honours `NO_COLOR`. A monochrome capture can mean the calling shell exported it.
 - `tui.run` can call draw repeatedly to settle layout. Keep socket requests out of draw. Send to the channel
   before calling `Waker.wake()`, then close the channel before cancelling a listener blocked on a send.
@@ -109,7 +109,7 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
   cells and hides where lines wrapped. A `Line` keeps what is only drawn (`lead`) and what wrapping dropped (`gap`), so that copying
   gives the text as written.
 - `tui.TextInputState` has no selection and hides its caret. `src/screen/editor.blood` does both over `ui.doc`. A click is traced to
-  text through the `Pane`s that `draw` leaves behind; `src/screen/mouse_tests.blood` finds words on the real frame to check them.
+  text through the `Pane`s that `draw` leaves behind.
 - The `preview` prompt in `acp.Script` emits a plan, tool, reply and context update.
 
 **Toolchain**

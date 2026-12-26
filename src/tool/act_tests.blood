@@ -1,9 +1,0 @@
-namespace viz.tool
-
-test "a change names its file once" {
-    let made = [viz.change.File { path: "a", added: 1 }]
-    assert Act.Edit { paths: ["a"] }.only_changed(made) == .Some("a") && Act.Write { path: "a" }.only_changed(made) == .Some("a")
-    assert Act.Edit { paths: ["a", "b"] }.only_changed(made) is .None && Act.Edit { paths: ["b"] }.only_changed(made) is .None
-    assert Act.Run { command: "a" }.only_changed(made) is .None
-    assert Act.Edit { paths: ["a"] }.only_changed([viz.change.File { path: "a" }, viz.change.File { path: "b" }]) is .None
-}

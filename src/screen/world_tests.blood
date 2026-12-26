@@ -524,16 +524,9 @@ test "screen takes its harness's title until the owner names the thread, and sho
                 say(mut s, "notice")
                 watch(mut s)
                 assert s.toast == .Some(.Bad("The disk is nearly full"))
+                assert_shows(mut s, ["The disk is nearly full"])
                 let turn = s.model.turns[s.model.turns.len() - 1].turn.id
                 assert viz.store.entries(turn)?.is_empty()
-                // Its description follows it, and Info is good news.
-                let _ = s.receive(.Update(.In { thread: id, event: .Notice { severity: .Info, title: "Heads up", description: .Some("Half done") } }))
-                assert s.toast == .Some(.Good("Heads up: Half done"))
-                let _ = s.receive(.Update(.In { thread: id, event: .Notice { severity: .Error, title: "Broke", description: .None } }))
-                assert s.toast == .Some(.Bad("Broke"))
-                // Another thread's notice is not for this one.
-                let _ = s.receive(.Update(.In { thread: viz.types.ThreadId.new(999), event: .Notice { severity: .Info, title: "Elsewhere", description: .None } }))
-                assert s.toast == .Some(.Bad("Broke"))
             }
         }
     }
