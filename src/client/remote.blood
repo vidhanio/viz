@@ -53,6 +53,8 @@ priv fn dial(machine: viz.types.MachineName, room: str) -> std.os.Fd needs { Ssh
 pub fn reach(machine: viz.types.MachineName, room: str) -> Welcome needs { Ssh } fails { Error } {
     let said = Ssh.run(greeting(machine, room)) catch { SshFailed { said } => fail Error.Unreachable { why: "$machine: $said" } }
     let welcome = std.json.decode<Welcome>(said) catch { _ => fail Error.Unreachable { why: "$machine: viz greet said something else: $said" } }
+    // It goes into an argument that is split at colons.
+    if !std.path.is_abs(welcome.socket) || welcome.socket.contains(":") { fail Error.Unreachable { why: "$machine: viz greet named a socket that ssh can't lead to: ${welcome.socket}" } }
     let _ = Ssh.run(forwarding(machine, room, welcome.socket)) catch { SshFailed { said } => fail Error.Unreachable { why: "$machine: $said" } }
     welcome
 }
@@ -75,8 +77,10 @@ fn forwarding(machine: viz.types.MachineName, room: str, far: str) -> Vec<str> {
 /// and notices within 15 seconds that the other side is gone.
 priv fn shared(machine: viz.types.MachineName, room: str) -> Vec<str> {
     let args: Vec<str> = ["-a", "-x", "-T"]
+    // `ssh` puts something else in the place of a `%`.
+    let control = std.text.replace("$room/$machine.ssh", "%", "%%")
     for option in [
-        "BatchMode=yes", "ControlMaster=auto", "ControlPath=$room/$machine.ssh", "ControlPersist=600", "ConnectTimeout=5",
+        "BatchMode=yes", "ControlMaster=auto", "ControlPath=$control", "ControlPersist=600", "ConnectTimeout=5",
         "ServerAliveInterval=5", "ServerAliveCountMax=2", "StreamLocalBindUnlink=yes",
     ] {
         args.push("-o")

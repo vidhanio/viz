@@ -13,6 +13,8 @@ pub struct Chore {
     repo: str
     /// Another checkout affected by the deed (the base branch's checkout while landing).
     also: Option<str> = .None
+    /// The thread moves to another machine after this.
+    leave: Option<Leave> = .None
 }
 
 /// The remote of `thread`'s folder has to be asked what is new, before someone hears how the folder stands.
@@ -94,10 +96,14 @@ fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, ask: viz.protocol
         }
         _ => return .Answered(refused("expected a Git action"))
     }
-    viz.store.begin_deed(id, seen, deed)?
-    let chore = Chore { watch, seen, deed, thread: id, dir: thread.cwd.clone(), repo: thread.repo.clone(), also }
+    w.begin_chore(Chore { watch, seen, deed, thread: id, dir: thread.cwd.clone(), repo: thread.repo.clone(), also })?
+}
+
+/// Writes it down, and keeps others out of the folder until it is over.
+fn Workspace.begin_chore(mut w: Workspace, chore: Chore) -> Step needs { sql.Db } fails { sql.Error } {
+    viz.store.begin_deed(chore.thread, chore.seen, chore.deed)?
     w.chores.push(chore.clone())
-    .Act(chore)
+    .Act(chore.clone())
 }
 
 /// Why nobody else may change the files where `thread` works now: viz is doing something to them, or an agent is. `None` if they may.
@@ -113,7 +119,7 @@ fn Workspace.deed_in(w: Workspace, thread: viz.store.Thread) -> Option<str> need
     let place = try viz.git.Git.follow(thread.cwd, thread.id)
     for chore in w.chores {
         if !chore.is_in(thread.cwd, place) { continue }
-        return .Some("viz is ${match chore.deed { .Commit { .. } => "committing", .Push => "pushing", .Pull => "pulling", .Land { .. } => "merging", .Clear { .. } => "removing a worktree", .Propose { .. } => "opening a pull request" }} in that folder. Try again in a moment")
+        return .Some("viz is ${match chore.deed { .Commit { .. } => "committing", .Push => "pushing", .Pack => "packing a thread up", .Pull => "pulling", .Land { .. } => "merging", .Clear { .. } => "removing a worktree", .Propose { .. } => "opening a pull request" }} in that folder. Try again in a moment")
     }
     .None
 }
@@ -162,7 +168,7 @@ fn Workspace.folder_changed(mut w: Workspace, thread: viz.store.Thread) -> Vec<v
 }
 
 /// The chore was done, or refused. Threads that waited for it go on.
-pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>, now: viz.types.Moment) -> viz.protocol.Reply
+pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let result = outcome.clone()
@@ -170,7 +176,7 @@ pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.g
         match try viz.git.Git.mend(chore.watch, chore.seen, chore.deed) {
             .Ok(.Some(done)) => result = .Ok(.Cleared(done))
             .Ok(.None) => {}
-            .Err(e) => return refused("Couldn't finish recovery: ${e.message()}")
+            .Err(e) => return .Answered(refused("Couldn't finish recovery: ${e.message()}"))
         }
     }
     if result is .Ok(.Cleared(_)) && chore.deed is .Clear { root, repo, .. } {
@@ -190,7 +196,8 @@ pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.g
         w.updates.push(.In { thread: id, event: .Folder })
         w.go_on(id, now)?
     }
-    match result {
+    .Answered(match result {
+        .Ok(.Packed(bundle)) => return if chore.leave is .Some(leave) { w.depart(chore.thread, leave, .Some(bundle))? } else { .Answered(.Done) }
         .Ok(.Proposed(pr)) => {
             if chore.seen.branch is .Some(branch) {
                 let _ = w.checked.remove("${chore.repo}\0$branch")
@@ -203,7 +210,7 @@ pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.g
         .Ok(.Cleared(viz.git.Cleared { removed_worktree, deleted_branch })) => .Cleared { removed_worktree, deleted_branch }
         .Ok(.Done) => .Done
         .Err(e) => refused(e.message())
-    }
+    })
 }
 
 priv fn relocate(id: viz.types.ThreadId, root: str, repo: str) -> Vec<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {

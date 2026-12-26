@@ -95,6 +95,8 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - A package cannot implement `sql.FromVal` for another package’s type (`orphan_impl`). Wrap it locally like
   `viz.store.Session` to keep the protocol package independent of SQL.
 - `check` can't see a mistake in a query; test every one.
+- `Error.Usage` from an `INSERT .. VALUES` that is sound SQL: a parameter in a subquery among its values isn't counted. Ask for that
+  value first.
 - FTS5 `MATCH` takes only quoted words, `AND` and a trailing `*`; quote what people type. FTS tables can't be `UPDATE`d:
   delete and insert.
 - `bm25()` and `rank` don't work. Order search results by time.

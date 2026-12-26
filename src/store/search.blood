@@ -33,6 +33,7 @@ pub fn search(query: str, limit: u64) -> Vec<Hit> needs { sql.Db } fails { sql.E
             JOIN threads th ON th.id = t.thread
             WHERE entry_fts MATCH $pattern AND t.undone IS NULL
         )
+        WHERE thread NOT IN (SELECT a.thread FROM away a)
         GROUP BY turn
         ORDER BY started_at DESC, turn DESC
         LIMIT $limit

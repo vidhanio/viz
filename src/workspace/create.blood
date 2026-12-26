@@ -26,10 +26,26 @@ fn Workspace.create(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.t
 /// The number reserved for a thread, and the session its harness opened for it.
 struct Ready { thread: viz.types.ThreadId, said: Opened }
 
-/// A thread that is wanted, and where it was asked for. Everything about it is settled but the worktree it is to work in.
-pub struct Plot { pub dir: str, pub worktree: viz.git.NewWorktree, wish: viz.protocol.Wish, key: Option<viz.types.StartKey>, harness: viz.types.HarnessName, ready: Option<Ready> }
+/// A worktree in the repository around `dir`, for a thread that is settled but for that. `key` is the order it comes by.
+pub struct Plot { dir: str, key: Option<viz.types.StartKey>, tenant: Tenant }
 
-pub fn Plot.title(p: Plot) -> str { p.wish.title.clone() }
+enum Tenant {
+    /// A thread that is wanted.
+    New { worktree: viz.git.NewWorktree, wish: viz.protocol.Wish, harness: viz.types.HarnessName, ready: Option<Ready> }
+    /// A thread of another machine, whose branch goes to `at`.
+    Moved { parcel: viz.protocol.Parcel, at: viz.git.Worktree }
+}
+
+/// Has Git make the worktree, or leave nothing behind.
+pub fn Plot.build(p: Plot) -> viz.git.Worktree needs { viz.git.Git } fails { viz.git.Error } {
+    match p.tenant {
+        .New { worktree, wish, .. } => viz.git.Git.add_worktree(p.dir, worktree, wish.title)?
+        .Moved { parcel, at } => {
+            if parcel.bundle is .Some(bundle) { viz.git.Git.unbundle(bundle, at)? }
+            at.clone()
+        }
+    }
+}
 
 /// What came of a worktree. If nobody `lives` in it, it has to go. Someone may even if the `reply` failed.
 pub struct Housed { pub reply: std.Result<viz.protocol.Reply, sql.Error>, pub lives: bool }
@@ -49,7 +65,7 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
         // Nothing is made for a wish that can't be granted.
         if seat_for(wish, harness, ready)? is .Err(why) { return .Answered(refused(why)) }
         if key is .Some(given) { w.building.push(given.clone()) }
-        return .MakeWorktree(Plot { dir, worktree: worktree.clone(), wish: wish.clone(), key: key.clone(), harness: harness.clone(), ready: ready.clone() })
+        return .MakeWorktree(Plot { dir, key: key.clone(), tenant: .New { worktree: worktree.clone(), wish: wish.clone(), harness: harness.clone(), ready: ready.clone() } })
     }
     let at = viz.git.here(dir) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
     .Answered(match enter(wish, key, harness, ready, at, now)? {
@@ -62,11 +78,18 @@ fn Workspace.make(mut w: Workspace, wish: viz.protocol.Wish, key: Option<viz.typ
 pub fn Workspace.worktree_made(mut w: Workspace, plot: Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>, now: viz.types.Moment) -> Housed needs { sql.Db, viz.git.Git } fails { sql.Error } {
     w.building.retain { key => plot.key != .Some(key.clone()) }
     // The session that told what the harness offers began in the old folder, and can't move.
-    if plot.ready is .Some(all) { w.forgetful.push(all.thread) }
-    match outcome {
-        .Err(e) => Housed { reply: .Ok(refused("${plot.dir}: ${e.message()}")), lives: false }
-        .Ok(at) => match enter(plot.wish, plot.key, plot.harness, plot.ready, at, now)? {
-            .Ok(id) => Housed { reply: try w.settle_down(id, plot.wish, plot.harness, plot.ready, at), lives: true }
+    if plot.tenant is .New { ready: .Some(all), .. } { w.forgetful.push(all.thread) }
+    let at = match outcome {
+        .Ok(at) => at
+        .Err(e) => {
+            if plot.tenant is .Moved { parcel, .. } { viz.store.end_arrival(parcel.key)? }
+            return Housed { reply: .Ok(refused("${plot.dir}: ${e.message()}")), lives: false }
+        }
+    }
+    match plot.tenant {
+        .Moved { parcel, .. } => w.move_in(parcel, at, now)?
+        .New { wish, harness, ready, .. } => match enter(wish, plot.key, harness, ready, at, now)? {
+            .Ok(id) => Housed { reply: try w.settle_down(id, wish, harness, ready, at), lives: true }
             .Err(why) => Housed { reply: .Ok(refused(why)), lives: false }
         }
     }

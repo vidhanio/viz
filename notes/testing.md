@@ -14,7 +14,7 @@ failure mode end-to-end through one of the E2E suites:
 | `src/screen/world_tests.blood` | Full TUI (`viz.screen` keys + rendered frames via `tui.TestApp`) → `viz.daemon.InMemory` |
 | `src/daemon/machines_tests.blood` | Full multi-machine E2E (two `InMemory` daemons linked via `Links.InMemory`, plus fault-injection sweeps) |
 | `src/daemon/discord_tests.blood` | Full Discord E2E (`discord.Town.Memory` + `InMemory` daemon + bots + CLI, plus optional live Discord E2E) |
-| `src/daemon/serve_tests.blood` | Real `viz serve` daemon: real Unix socket, SQLite, Git, subprocess harnesses, signals, restarts |
+| `src/daemon/serve_tests.blood` | Real `viz serve` daemon: real Unix socket, SQLite, Git, subprocess harnesses, signals, restarts. Also two `InMemory` daemons over real repositories (`Git.Program`) |
 | `src/daemon/ssh_tests.blood` | Two built `viz` binaries talking through a private `sshd` (runs as gate `ssh` step) |
 | `src/daemon/terminal_tests.blood` | Built `viz` TUI in a real private `tmux`: theme, clipboard, `$EDITOR`, mouse drag, resize, Herdr (gate `tui` step) |
 

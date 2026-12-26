@@ -1,0 +1,148 @@
+/// Threads on their way to another machine. What was sent is kept until that machine has it, so that sending it again sends the same.
+namespace viz.store
+
+/// Writes down what `thread` leaves with. Until it arrived or came back, nothing here can change it.
+pub fn prepare_move(thread: viz.types.ThreadId, machine: viz.types.MachineName, parcel: viz.protocol.Parcel) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.encode(parcel)
+    let _ = sql"INSERT INTO moves (thread, machine, key, body) VALUES ($thread, $machine, ${parcel.key}, $body)".exec()?
+}
+
+/// The machine it is on its way to.
+pub fn leaving_for(thread: viz.types.ThreadId) -> Option<viz.types.MachineName> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT machine FROM moves WHERE thread = $thread".scalar_opt<viz.types.MachineName>()?
+}
+
+/// The thread that left for `machine` under `key`.
+pub fn moving_to(machine: viz.types.MachineName, key: viz.types.StartKey) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT thread FROM moves WHERE machine = $machine AND key = $key".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// What `thread` left for `machine` with.
+pub fn pending(thread: viz.types.ThreadId, machine: viz.types.MachineName) -> Option<viz.protocol.Parcel> needs { sql.Db } fails { sql.Error } {
+    let .Some(body) = sql"SELECT body FROM moves WHERE thread = $thread AND machine = $machine".scalar_opt<str>()? else { return .None }
+    .Some(read<viz.protocol.Parcel>(body)?)
+}
+
+/// Threads that `machine` may or may not have got.
+pub fn retry_moves(machine: viz.types.MachineName) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.column<viz.types.ThreadId>(sql"SELECT thread FROM moves WHERE machine = $machine AND retry = 1")?
+}
+
+/// Nobody knows whether it arrived, so it is sent again until someone does.
+pub fn retry_move(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE moves SET retry = 1 WHERE key = $key".exec()?
+}
+
+/// It never arrived, and stays here.
+pub fn abandon_move(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM moves WHERE key = $key".exec()?
+}
+
+/// It arrived as `far`. Here it keeps its number, parent and children, and how it was last seen. All else is there now, and what was
+/// said is found there.
+pub fn moved(thread: viz.types.ThreadId, machine: viz.types.MachineName, key: viz.types.StartKey, far: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        if tx.exec(sql"DELETE FROM moves WHERE thread = $thread AND key = $key")? == 1 {
+            let status = tx.scalar_opt<Status>(sql"SELECT status FROM turns WHERE thread = $thread AND undone IS NULL ORDER BY id DESC LIMIT 1")?
+            let _ = tx.exec(sql"INSERT INTO away (thread, machine, standing, far, key, status) VALUES ($thread, $machine, 'there', $far, $key, $status)")?
+            empty_out(tx, thread)?
+        }
+    }?
+}
+
+/// Drops everything that is kept about what a thread did and has yet to do.
+priv fn empty_out(tx: sql.Tx, thread: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    forget_words(tx, thread)?
+    let _ = tx.exec(sql"DELETE FROM turns WHERE thread = $thread")?
+    let _ = tx.exec(sql"DELETE FROM inbox WHERE thread = $thread")?
+    let _ = tx.exec(sql"DELETE FROM timers WHERE thread = $thread")?
+    let _ = tx.exec(sql"DELETE FROM seats WHERE thread = $thread")?
+}
+
+/// The thread here that left under `key` for wherever it now comes back from.
+pub fn left_as(key: Option<viz.types.StartKey>) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    let .Some(was) = key else { return .None }
+    sql"SELECT thread FROM away WHERE key = $was UNION SELECT thread FROM moves WHERE key = $was LIMIT 1".scalar_opt<viz.types.ThreadId>()?
+}
+
+/// Whether what `key` started elsewhere came here since. Whatever is still heard of it there is old.
+pub fn came_from(key: viz.types.StartKey) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT EXISTS (SELECT 1 FROM threads WHERE was = $key)".scalar<bool>()?
+}
+
+@derive(sql.Row)
+priv struct Arrival { key: viz.types.StartKey, root: str, path: str, branch: viz.types.BranchName }
+
+/// Writes down where a thread that is on its way here is about to be laid out.
+pub fn expect_arrival(key: viz.types.StartKey, at: viz.git.Worktree) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO arrivals (key, root, path, branch) VALUES ($key, ${at.root}, ${at.path}, ${at.new_branch})
+        ON CONFLICT (key) DO UPDATE SET root = excluded.root, path = excluded.path, branch = excluded.branch
+    """.exec()?
+}
+
+/// Nobody is about to live there any more.
+pub fn end_arrival(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM arrivals WHERE key = $key".exec()? }
+
+/// Everything that was begun for threads on their way here, and isn't lived in yet.
+pub fn arrivals() -> Vec<(viz.types.StartKey, viz.git.Worktree)> needs { sql.Db } fails { sql.Error } {
+    [(row.key.clone(), viz.git.Worktree { root: row.root.clone(), path: row.path.clone(), new_branch: .Some(row.branch.clone()) })
+        for row in sql"SELECT key, root, path, branch FROM arrivals ORDER BY key".query_as<Arrival>()?]
+}
+
+/// Branches that are about to be made for others than `key`.
+pub fn awaited(key: viz.types.StartKey) -> Vec<viz.types.BranchName> needs { sql.Db } fails { sql.Error } {
+    sql.column<viz.types.BranchName>(sql"SELECT branch FROM arrivals WHERE key <> $key")?
+}
+
+/// Whether its owner named it.
+pub fn locked(thread: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT title_locked FROM threads WHERE id = $thread".scalar<bool>()?
+}
+
+/// Takes in a thread of another machine, to work in `at`: all of it, or nothing. No harness here has a session for it yet. If it
+/// `came_back`, it is the thread that stood here for it.
+pub fn import_thread(p: viz.protocol.Parcel, at: viz.git.Worktree, came_back: Option<viz.types.ThreadId>, now: viz.types.Moment) -> viz.types.ThreadId
+    needs { sql.Db } fails { sql.Error }
+{
+    sql.tx_write { tx =>
+        let _ = tx.exec(sql"DELETE FROM arrivals WHERE key = ${p.key}")?
+        if came_back is .Some(old) {
+            empty_out(tx, old)?
+            let _ = tx.exec(sql"DELETE FROM away WHERE thread = $old")?
+            let _ = tx.exec(sql"DELETE FROM moves WHERE thread = $old")?
+        }
+        let thread = tx.scalar<viz.types.ThreadId>(sql"""
+            INSERT INTO threads (id, title, title_locked, repo, cwd, harness, started_as, was, updated_at)
+            VALUES ($came_back, ${p.title}, ${p.title_locked}, ${at.root}, ${at.path}, ${p.harness}, ${p.key}, ${p.was}, $now)
+            ON CONFLICT (id) DO UPDATE SET title = excluded.title, title_locked = excluded.title_locked, repo = excluded.repo, cwd = excluded.cwd,
+                harness = excluded.harness, started_as = excluded.started_as, was = excluded.was, updated_at = excluded.updated_at,
+                origin = NULL, branch = NULL, pr = NULL, archived = 0
+            RETURNING id
+        """)?
+        let picks = std.json.encode(p.picks)
+        let _ = tx.exec(sql"INSERT INTO seats (thread, harness, picks) VALUES ($thread, ${p.harness}, $picks)")?
+        for past in p.turns {
+            let t = past.turn
+            let .Some(end) = t.ending else { fail sql.Error.Decode }
+            let status = end.how.status()
+            let error: Option<str> = if end.how is .Failed { error: why } { .Some(why.clone()) } else { .None }
+            let source: Option<str> = if t.source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
+            let turn = tx.scalar<viz.types.TurnId>(sql"""
+                INSERT INTO turns (thread, status, prompt, source, started_at, ended_at, error)
+                VALUES ($thread, $status, ${t.prompt}, $source, ${t.started_at}, ${end.at}, $error) RETURNING id
+            """)?
+            let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, ${t.prompt})")?
+            for place in 0..past.entries.len() {
+                let body = std.json.encode(past.entries[place])
+                let words = past.entries[place].words()
+                let id = tx.scalar<i64>(sql"INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body) RETURNING id")?
+                let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
+            }
+        }
+        for timer in p.reminders {
+            let _ = tx.exec(sql"INSERT INTO timers (thread, due_at, prompt) VALUES ($thread, ${timer.due_at}, ${timer.prompt})")?
+        }
+        thread
+    }?
+}

@@ -33,6 +33,8 @@ pub struct Cleared {
 pub enum Deed {
     Commit { paths: Vec<str>, message: str }
     Push
+    /// Bundles the branch for another machine.
+    Pack
     Propose { title: str, body: str, draft: bool, push_first: bool }
     Pull
     Land { mode: LandMode = .Squash, message: Option<str> = .None }
@@ -47,6 +49,7 @@ pub enum Acted {
     Landed(LandOutcome)
     Proposed(viz.forge.PullRequest)
     Cleared(Cleared)
+    Packed(Bundle)
 }
 
 /// Does `deed` to a checkout that is as in `seen`.
@@ -71,6 +74,7 @@ pub fn act(watch: Watch, seen: Seen, deed: Deed) -> Acted needs { Git, viz.forge
             .Proposed(pr)
         }
         .Push => { Git.push(watch, seen)?; .Done }
+        .Pack => .Packed(Git.bundle(watch)?)
         .Pull => { Git.pull(watch, seen)?; .Done }
         .Land { mode, message } => .Landed(Git.land(watch, seen, mode, message)?)
         .Clear { force, .. } => .Cleared(Git.clear(watch, seen, force)?)
@@ -231,6 +235,7 @@ fn Watch.mend(w: Watch, seen: Seen, deed: Deed) -> Option<Cleared> needs { std.s
         // The branch moves last, so if it hasn't, some files may be ahead of it.
         .Pull => if !made { w.step_back(seen)? }
         .Land { mode, .. } => w.mend_land(seen, mode)?
+        .Pack => w.drop_pack()
         .Push | .Clear { .. } | .Propose { .. } => {}
     }
     .None

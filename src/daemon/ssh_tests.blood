@@ -12,28 +12,36 @@ mkdir -m 700 bin near far run work
 cp "$2/viz" "$2/harness" bin
 config() { printf '%s\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$1" "$PWD"; }
 config 'machines = ["far", "nobody"]' >near/config.toml
-config '' >far/config.toml
-for key in host key; do ssh-keygen -qt ed25519 -N '' -f $key; done
+config 'machines = ["near"]' >far/config.toml
+for key in host key back; do ssh-keygen -qt ed25519 -N '' -f $key; done
 echo "[127.0.0.1]:$port $(cut -d' ' -f1,2 host.pub)" >known
 cat >sshd.conf <<C
 ListenAddress 127.0.0.1:$port
 HostKey $PWD/host
-AuthorizedKeysFile $PWD/key.pub
+AuthorizedKeysFile $PWD/key.pub $PWD/back.pub
 PidFile $PWD/sshd.pid
 StrictModes no
 UsePAM no
-SetEnv PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/far
+SetEnv PATH=$PWD/bin:$PATH
+AcceptEnv VIZ_DIR
 C
 cat >ssh.conf <<C
 Host nobody
   Port 1
+Host near
+  IdentityFile $PWD/back
+  SetEnv VIZ_DIR=$PWD/near
 Host far nobody
+  IdentityFile $PWD/key
+  SetEnv VIZ_DIR=$PWD/far
+Host *
   HostName 127.0.0.1
   Port $port
-  IdentityFile $PWD/key
   IdentitiesOnly yes
   UserKnownHostsFile $PWD/known
 C
+git init -q -b main theirs; git -C theirs -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m Begin
+git clone -q theirs mine; head -c 3000000 /dev/zero | tr '\0' x >mine/big
 printf '#!/bin/sh\nexec %s -F %s/ssh.conf "$@"\n' "$(command -v ssh)" "$PWD" >bin/ssh
 chmod +x bin/ssh
 "#
@@ -59,8 +67,8 @@ priv fn Site.hang_up(s: Site) needs { std.sys.Process } {
     let _ = s.run(r#"kill "$(cat sshd.pid)"; rm -f sshd.pid; bin/ssh -o ControlPath="$PWD/run/viz/far.ssh" -O exit far"#)
 }
 
-/// How often someone came in by `ssh`.
-priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run("grep -c 'Accepted publickey' sshd.log") }
+/// How often `near` came in by `ssh`.
+priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run(r#"grep -c "Accepted publickey.*$(ssh-keygen -lf key.pub | cut -d' ' -f2)" sshd.log"#) }
 
 /// Starts the viz in `side`, and waits until it answers.
 fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
@@ -121,6 +129,22 @@ priv fn Site.story(s: Site) -> Vec<str>
     out.push(s.until("near", "threads", "@far\ttheirs")?)
     out.push(if s.arrivals() == arrivals { "one connection" } else { "$arrivals connections, then ${s.arrivals()}" })
 
+    // All of it goes over the one connection, more than a request usually may hold.
+    let moves = s.sh("near", "new --dir ${s.dir}/mine moves")?
+    out.push(s.sh("near", "move --dir ${s.dir}/theirs $moves far")?)
+    let _ = s.sh("near", "send $moves 'run wc -c <big; pwd'")?
+    let landed = s.until("near", "show $moves", "3000000\n${s.dir}/far/worktrees/theirs-")?
+    out.push(if landed.starts_with("3000000") { "moved" } else { landed })
+    // Its machine sends it back, and it is the thread that left.
+    let lines = [std.text.split(line, "\t")[0].clone() for line in std.text.lines(s.sh("far", "threads")?) if line.contains("\tmoves\t") && !line.contains("@")]
+    if lines.len() != 1 { out.push(s.sh("far", "threads")?); return out }
+    out.push(s.sh("far", "move --dir ${s.dir}/mine ${lines[0]} near")?)
+    let _ = s.sh("near", "send $moves 'run wc -c <big; pwd; echo again'")?
+    let back = s.until("near", "show $moves", "3000000\n${s.dir}/near/worktrees/mine-")?
+    out.push(if back.starts_with("3000000") { "and back" } else { back })
+    out.push(s.until("far", "threads", "@near\tmoves")?)
+    out.push(std.text.join([line.clone() for line in std.text.lines(s.sh("near", "threads")?) if line.contains("\tmoves\t") && (line.contains("@") || !line.starts_with("$moves\t"))], "\n"))
+
     out.push(if s.stop("far") { "far stops" } else { "far lingers" })
     s.start("far")
     out.push(s.until("near", "send $id hang", "")?)
@@ -148,7 +172,7 @@ priv fn troubles(built: str) -> Vec<str>
     let seen: Vec<str> = site.story() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
     site.hang_up()
     let want = [
-        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "far stops", "", "\trunning\t",
+        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "", "moved", "", "and back", "@near\tmoves", "", "far stops", "", "\trunning\t",
         "as soon as it can", "offline", "\trunning\t", "", "\tcancelled\t", "\tcancelled\t",
     ]
     let out = ["step $i: ${seen[i]}" for i in 0..seen.len() if i >= want.len() || seen[i] != want[i]]

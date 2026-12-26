@@ -20,7 +20,7 @@ pub struct Thread {
     pub bot: Option<viz.types.BotName>
     /// The machine it belongs to, if not this one. `cwd` and `repo` are over there.
     pub machine: Option<viz.types.MachineName> = .None
-    /// The order it was started by, if that came from another machine.
+    /// The order it was started by if that came from another machine, or a key of its own.
     pub started_as: Option<viz.types.StartKey> = .None
     pub archived: bool
     pub updated_at: viz.types.Moment
@@ -55,11 +55,16 @@ priv fn select_threads(rest: sql.Query) -> sql.Query {
 }
 
 pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    insert_thread(new, now).scalar<viz.types.ThreadId>()?
+}
+
+/// Returns its number. One that no order started gets a key too, as machines know a thread that moves by it.
+fn insert_thread(new: NewThread, now: viz.types.Moment) -> sql.Query {
     sql"""
         INSERT INTO threads (id, title, title_locked, repo, cwd, harness, parent, bot, started_as, updated_at)
-        VALUES (${new.id}, ${new.title}, ${new.title_locked}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, ${new.started_as}, $now)
+        VALUES (${new.id}, ${new.title}, ${new.title_locked}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, COALESCE(${new.started_as}, lower(hex(randomblob(16)))), $now)
         RETURNING id
-    """.scalar<viz.types.ThreadId>()?
+    """
 }
 
 /// A number for a thread that isn't there yet. No other thread ever gets it.
@@ -173,14 +178,19 @@ pub fn archive_thread(id: viz.types.ThreadId, archived: bool) -> bool needs { sq
 /// Deletes a thread and everything said in it. Its children stay, without a parent.
 pub fn delete_thread(id: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        let _ = tx.exec(sql"""
-            DELETE FROM entry_fts WHERE rowid IN (
-                SELECT e.id FROM entries e JOIN turns t ON t.id = e.turn WHERE t.thread = $id
-            )
-        """)?
-        let _ = tx.exec(sql"""
-            DELETE FROM prompt_fts WHERE rowid IN (SELECT t.id FROM turns t WHERE t.thread = $id)
-        """)?
+        forget_words(tx, id)?
         tx.exec(sql"DELETE FROM threads WHERE id = $id")? > 0
     }?
+}
+
+/// Has no search find what was said in a thread. Its turns must still be there, as they tell what that is.
+fn forget_words(tx: sql.Tx, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        DELETE FROM entry_fts WHERE rowid IN (
+            SELECT e.id FROM entries e JOIN turns t ON t.id = e.turn WHERE t.thread = $id
+        )
+    """)?
+    let _ = tx.exec(sql"""
+        DELETE FROM prompt_fts WHERE rowid IN (SELECT t.id FROM turns t WHERE t.thread = $id)
+    """)?
 }

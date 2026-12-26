@@ -37,11 +37,11 @@ What is being worked on, in order. Tick an item when its checks pass. A new idea
 
 ## Roadmap (what's next)
 
-### 1. Several machines, continued
-Threads run on other machines with `viz new --on NAME` or Ctrl+X O. Next, as use shows the need:
-- **What a machine offers:** its own repositories to choose from. It offers its harnesses and models already.
-- **Moving a thread to another machine:** with its conversation, commits nobody pushed and uncommitted work. Builds on the Git panel.
-- **Reminders:** `viz timers` over every machine. It only knows this one's now.
+### 1. Several machines, continued — done
+- [x] **What a machine offers:** its own repositories to choose from, with `viz repos --on NAME` and `/repo`.
+- [x] **Moving a thread to another machine:** with its conversation, commits nobody pushed, uncommitted work and reminders
+  (`viz move`, `/move`). It keeps its number here, and `moves` holds what was sent until the other machine has it.
+- [x] **Reminders:** `viz timers` over every machine, and `viz forget --on NAME`.
 - **Avoid:** a hub, a relay, accounts, pairing codes, capability flags, and clients that talk to any viz but the one next door.
 
 ### 2. Attachments, `@file`, Kitty Paste & Inline Images

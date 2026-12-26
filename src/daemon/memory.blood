@@ -104,7 +104,7 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             .Answered(reply) => break reply
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => w.workspace.hear_back(errand, try Links.ask(errand.machine, errand.request))?
-            .Act(chore) => .Answered(w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed), now())?)
+            .Act(chore) => w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed), now())?
             .Fetch(enquiry) => .Answered(w.workspace.enquired(enquiry, fetch(enquiry.watch), now())?)
             .Visit(visit) => {
                 let outcome = try w.visit(visit)
@@ -116,9 +116,12 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
     for check in w.workspace.take_checks() {
         w.workspace.saw_pr(check, try viz.forge.Forge.current(check.dir, check.branch))?
     }
-    for thread in w.workspace.take_forgetful() { let _ = w.idle.of_thread(thread) }
+    w.forget_sessions()
     reply
 }
+
+/// Ends the sessions of threads that remember what is no longer so.
+priv fn World.forget_sessions(mut w: World) { for thread in w.workspace.take_forgetful() { let _ = w.idle.of_thread(thread) } }
 
 /// What `Pool` does with real harnesses.
 priv fn World.open(mut w: World, place: viz.run.Place) -> Kept<viz.run.Scripted> needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
@@ -143,7 +146,7 @@ priv fn World.visit(mut w: World, visit: viz.workspace.Visit) -> viz.workspace.O
 }
 
 /// Lets a moment pass on every other machine, and takes in what is heard of it. False once nothing is left to happen there.
-priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db } fails { sql.Error } {
+priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, viz.git.Git } fails { sql.Error } {
     let busy = false
     for machine in w.neighbours.clone() {
         let heard: Vec<viz.client.News> = []
@@ -165,10 +168,11 @@ priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db } fail
         let outcome = try Links.ask(errand.machine, errand.request)
         if outcome is .Ok(_) { let _ = w.workspace.hear_back(errand, outcome)? }
     }
+    w.forget_sessions()
     busy
 }
 
-priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs { Links, sql.Db } fails { sql.Error } {
+priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs { Links, sql.Db, viz.git.Git } fails { sql.Error } {
     let listed = try Links.ask(machine, .Threads)
     if listed is .Ok(.Threads { threads, .. }) { w.workspace.reunited(machine, threads)? }
 }

@@ -46,6 +46,24 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     fn drop_worktree(made: Worktree) fails { Error } {
         try { if MemRepo.around(made.path)? is .Some(repo) { repo.drop_tree(made)? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
+    fn bundle(w: Watch) -> Bundle fails { Error } {
+        try {
+            let repo = MemRepo.around(w.disk.top)? ?? fail Error.OutsideRepository
+            repo.pack()?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn place(from: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error } {
+        try {
+            let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
+            bundle.place(dir, repo.root, repo.branches()?, awaited)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn unbundle(bundle: Bundle, at: Worktree) fails { Error } {
+        try {
+            let repo = MemRepo.around(at.root)? ?? fail Error.OutsideRepository
+            repo.unpack(bundle, at)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
     fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
         try { if MemRepo.around(from)? is .Some(repo) { .Some(repo.branch()?) } else { .None } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }

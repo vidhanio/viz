@@ -91,7 +91,7 @@ priv fn publishing(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Cloc
             if (try std.sys.Fs.exists("$dir/creating")) == .Ok(true) { break }
             std.sys.Clock.sleep(std.time.millis(10))
         }
-        for ask in [viz.protocol.Ask.Send { prompt: "hello" }, .Push { seen: seen.clone() }, .Delete] {
+        for ask in [viz.protocol.Ask.Send { prompt: "hello" }, .Push { seen: seen.clone() }, .Move { to: viz.types.MachineName.new("laptop") }, .Delete] {
             let reply = try viz.client.Daemon.ask(.To { thread, ask: ask.clone() })
             if !(reply is .Ok(.Refused { why }) && why.contains("opening a pull request")) { out.push("during gh: $reply") }
         }
@@ -180,6 +180,8 @@ priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, st
     out.append_move(move copies)
     let odd = sets_up(dir)?
     out.append_move(move odd)
+    let lost = receives(dir)?
+    out.append_move(move lost)
     // Looking leaves nothing behind, and the owner's index as it was.
     if shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()]) != index { out.push("the index changed") }
     if shell_out(r#"cd "$1/work/.git"; ls -A viz 2>/dev/null; true"#, [dir.clone()]) != "" { out.push("something is left of looking") }
@@ -507,6 +509,10 @@ priv fn cut_short(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock
 /// Leaves behind what a `git commit`, a `git merge` and viz would if the computer lost power in the middle. In another folder viz was
 /// pushing while someone else's `git` had the index.
 priv fn lose_power(dir: str) needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    // A thread from another machine was being laid out.
+    let _ = shell_out(r#"cd "$1/work"; git worktree add -q -b arriving "$1/worktrees/half/arriving-1" main"#, [dir.clone()])
+    let half = viz.git.Worktree { root: "$dir/work", path: "$dir/worktrees/half/arriving-1", new_branch: .Some(viz.types.BranchName.new("arriving")) }
+    viz.store.expect_arrival(viz.types.StartKey.new("half"), half)?
     for known in viz.store.threads()? {
         let thread = known.id
         if known.cwd == "$dir/recover-land" {
@@ -611,6 +617,7 @@ home=${0%/*}
 case $(git branch --show-current) in
   broken) echo half >half; echo 'setup error' >&2; exit 1;;
   slow) touch "$home/setting-up"; until test -e "$home/go"; do sleep 0.01; done;;
+  crawls) touch "$home/crawling"; until test -e "$home/walk"; do sleep 0.01; done;;
   hangs) sleep 60 & echo $! >"$home/sleeper"; wait;;
 esac
 if test -f loose; then cp loose ready; fi
@@ -619,6 +626,54 @@ if test -f loose; then cp loose ready; fi
 /// Asks for a thread in a new worktree of its own, on a branch named after `title`.
 priv fn branches_off(dir: str, title: str, picks: Vec<viz.settings.Pick> = []) -> std.Result<viz.protocol.Reply, viz.client.Error> needs { viz.client.Daemon } {
     try viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/work", title: title.clone(), worktree: .Some(viz.git.NewWorktree {}), picks: picks.clone() } })
+}
+
+/// Bundles a branch as another machine's viz would, with one commit, and nothing staged or edited above it.
+priv const PACKED: str = r#"
+set -e
+cd "$1/work"
+commit() { git -c user.name=t -c user.email=t@example.com commit-tree "$(git rev-parse main^{tree})" -p "$1" -m "$2"; }
+git update-ref refs/packed "$(commit "$(commit "$(commit main Travelled)" staged)" edited)"
+git bundle create -q "$1/packed" refs/packed ^main; git update-ref -d refs/packed
+base64 -w0 "$1/packed"
+"#
+
+/// Threads from another machine are laid out while everybody else goes on, and arrive once. Of those that can't stay nothing is left.
+priv fn receives(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let data = shell_out(PACKED, [dir.clone()])
+    let parcels: Map<str, viz.protocol.Parcel> = Map.new()
+    for (branch, title) in [("broken", "Broken"), ("crowded", "No room"), ("crawls", "Crawls")] {
+        let bundle = std.json.decode<viz.git.Bundle>("{\"branch\":\"$branch\",\"base\":\"main\",\"data\":\"$data\"}") catch { e => return ["$e: $data"] }
+        parcels.insert(branch.clone(), viz.protocol.Parcel {
+            key: viz.types.StartKey.new("parcel-$branch"), site: .Directory { path: "$dir/work" }, title: title.clone(), title_locked: true, harness: viz.types.HarnessName.new("sh"),
+            picks: [], turns: [], reminders: [], bundle: .Some(bundle),
+        })
+    }
+    let broken = viz.client.Daemon.ask(.ReceiveMove { parcel: parcels.get("broken") ?? return ["no parcel"] })?
+    if !(broken is .Refused { why }) || !why.contains("setup error") || left_of(dir, "broken") != "" { out.push("a broken arrival: $broken ${left_of(dir, "broken")}") }
+    let crowded = try viz.client.Daemon.ask(.ReceiveMove { parcel: parcels.get("crowded") ?? return ["no parcel"] })
+    if crowded is .Ok(_) || left_of(dir, "crowded") != "" { out.push("an arrival without its thread: $crowded ${left_of(dir, "crowded")}") }
+    let crawls = parcels.get("crawls") ?? return ["no parcel"]
+    scope {
+        let first = fork { try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() }) }
+        for _ in 0..500 {
+            if (try std.sys.Fs.exists("$dir/crawling")) == .Ok(true) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let listed = try viz.client.Daemon.ask(.Threads)
+        if !(listed is .Ok(.Threads { threads, .. })) || threads.any({ one => one.title == "Crawls" }) { out.push("during an arrival: $listed") }
+        let again = try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() })
+        if again != .Err(.Lost) { out.push("the same parcel meanwhile: $again") }
+        let _ = shell_out(r#"touch "$1/walk""#, [dir.clone()])
+        let came = std.tasks.Task.join_ok(move first)
+        let after = try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() })
+        if !(came is .Ok(.Created { .. })) || after != came { out.push("a slow arrival: $came, then $after") }
+    }
+    if left_of(dir, "crawls") == "" || left_of(dir, "crawls-moved") != "" { out.push("it arrived twice: ${left_of(dir, "crawls-moved")}") }
+    let log = shell_out(r#"cd "$1/work"; git log --format=%s main..crawls"#, [dir.clone()])
+    if log != "Travelled\n" { out.push("what arrived: $log") }
+    out
 }
 
 /// What Git and the disk still have of the worktree for `branch`.
@@ -808,6 +863,7 @@ priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, 
         let moved = [t.id for t in threads if t.title.starts_with("recover-clear") && t.cwd == "$dir/recover"]
         if moved.len() != 2 { out.push("moved $moved") }
     }
+    if left_of(dir, "arriving") != "" { out.push("half an arrival: ${left_of(dir, "arriving")}") }
     let numbers = numeric(dir, true)?
     out.append_move(move numbers)
     let published = publishing(dir)?
@@ -873,6 +929,99 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 assert [part.clone() for part in parts if !told.contains(part)] == []
                 if !again { lose_power(dir)? }
                 assert ended is .Some && agents_left(dir)? == 0 && open_files()? == before
+            }
+        }
+    }
+}
+
+/// `far` was cloned before the last push, so a branch that moves there builds on something it lacks. In `near` a file is staged
+/// and then edited again, another is staged and then as before, and others are deleted, new, linked, ignored, and bigger than a
+/// request usually may be. `cp` fails once there is a file `$1/full`.
+priv const TRAVELS: str = r#"
+set -e
+cd "$1"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+save() { git add -A; git -c user.name=t -c user.email=t@example.com commit -qm "$1"; }
+git init -q --bare -b main origin
+git init -q -b main near; cd near; git remote add origin "$1/origin"
+seq 40 >long; echo gone >gone; echo '*.log' >.gitignore; save Begin; git push -q origin main
+git clone -q "$1/origin" ../far
+echo more >more; save Meanwhile; git push -q origin main
+git switch -qc fix/login; git config branch.fix/login.gh-merge-base main
+sed -i 's/^20$/twenty/' long; save "Make it"; echo again >again; save "And again"
+echo staged >both; git add both; echo later >>both
+echo indexed >again; git add again; git show HEAD:again >again
+mkdir ../bin; printf '#!/bin/sh\ntest -e "%s/full" && { echo "no space left" >&2; exit 1; }\nexec %s "$@"\n' "$1" "$(command -v cp)" >../bin/cp; chmod +x ../bin/cp
+rm gone; chmod +x again; ln -s long link; echo loose >"with space"; echo no >skipped.log; head -c 3000000 /dev/zero | tr '\0' x >big
+"#
+
+/// All there is to know about a checkout: its branch and what that goes into, its commits, what is staged, and every file.
+priv const PORTRAIT: str = r#"
+cd "$1"
+git status --porcelain --branch; git config branch.fix/login.gh-merge-base; git log --format='%H %s'; git diff --no-ext-diff --cached; git diff --no-ext-diff
+find . -name .git -prune -o -name '*.log' -prune -o -type f -exec sha256sum {} + | sort -k2; readlink link
+"#
+
+test "a branch moves between real repositories with its commits, and staged and other edits as they were" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-move")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        assert shell_out(TRAVELS, [dir.clone()]) == ""
+        let environment = std.sys.Env.snapshot()
+        let path = environment.get("PATH") ?? ""
+        environment = std.sys.EnvMap.set(move environment, "PATH", "$dir/bin:$path")?
+        // Setup sees the files that came along, and may not like them.
+        std.sys.write_text("$dir/setup", "if test -e refuse; then echo 'setup error' >&2; exit 1; fi")?
+        std.sys.write_text("$dir/config.toml", "machines = [\"laptop\"]\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("$dir/config.toml", "/")?
+        provide {
+            std.sys.Env.Fixed(move environment), std.sim.SimClockStore(), std.sim.SimClock, std.Log.Null, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
+            sql.sqlite.Memory, viz.git.Git.Program("$dir/there", .Some(viz.git.Setup { command: ["sh", "$dir/setup"], limit: viz.timer.Span.parse("1m")? })),
+        } {
+            provide { viz.forge.Forge.None, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
+                provide { sql.sqlite.Memory, viz.git.Git.Program("$dir/here", .None) } {
+                    provide { InMemory(config, 2) } {
+                        let id = sh("new --dir $dir/near traveller")?
+                        let _ = sh("send $id hello")?
+                        settle()
+                        let before = shell_out(PORTRAIT, ["$dir/near"])
+                        assert before.contains("AM both") && before.contains("MM again") && before.contains(" D gone") && before.contains("?? big") && before.contains("And again")
+                        // Without the index nobody knows what was staged, so it stays. So does what is too big, before anyone reads it.
+                        std.sys.write_text("$dir/full", "")?
+                        let unread = sh("move --dir $dir/far $id laptop")?
+                        assert unread == "viz: couldn't read what is staged: no space left"
+                        assert shell_out(PORTRAIT, ["$dir/near"]) == before
+                        std.sys.Fs.remove("$dir/full")?
+                        assert shell_out(r#"cd "$1"; git config core.compression 0; truncate -s 100M huge"#, ["$dir/near"]) == ""
+                        assert sh("move --dir $dir/far $id laptop")? .contains("MiB, and at most 96 can move")
+                        assert shell_out(r#"cd "$1"; git config --unset core.compression; rm huge"#, ["$dir/near"]) == ""
+                        assert shell_out(PORTRAIT, ["$dir/near"]) == before && !sh("threads")?.contains("@laptop")
+                        assert sh("move --dir $dir/far $id laptop")? == ""
+                        settle()
+                        let .Shown { thread, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show })? else { assert false; return }
+                        assert thread.cwd.starts_with("$dir/there/worktrees/") && thread.repo == "$dir/far"
+                        assert shell_out(PORTRAIT, [thread.cwd.clone()]) == before
+                        assert shell_out(r#"test -e "$1/skipped.log" && echo ignored"#, [thread.cwd.clone()]) == ""
+                        // Nothing is left of it on either side but the work itself.
+                        assert shell_out(PORTRAIT, ["$dir/near"]) == before
+                        assert shell_out(r#"cd "$1"; git for-each-ref refs/viz; ls .git/viz | grep move"#, ["$dir/near"]) == ""
+                        // What it builds on was fetched, but the main branch over there is its owner's to move.
+                        assert sh("checkout $id")?.contains("branch\tfix/login\nbase\tmain\t3 ahead, 0 behind")
+
+                        // One that can't be set up there leaves nothing there, and stays.
+                        let other = sh("new --dir $dir/near other")?
+                        std.sys.write_text("$dir/near/refuse", "")?
+                        let refused = sh("move --dir $dir/far $other laptop")?
+                        assert refused.contains("setup error") && !sh("threads")?.contains("@laptop\tother")
+                        assert shell_out(r#"cd "$1"; git worktree list | wc -l; git branch --format='%(refname:short)'"#, ["$dir/far"]) == "2\nfix/login\nmain\n"
+                        std.sys.Fs.remove("$dir/near/refuse")?
+                        // Its branch is there already, with work of its own by now.
+                        assert sh("move --dir $dir/far $other laptop")? == ""
+                        assert sh("checkout $other")?.starts_with("branch\tfix-login-moved\nbase\tmain")
+                        assert shell_out(PORTRAIT, [thread.cwd.clone()]) == before
+                    }
+                }
             }
         }
     }

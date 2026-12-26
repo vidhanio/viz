@@ -63,10 +63,12 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
             .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => {
                 let outcome = try Links.ask(errand.machine, errand.request)
+                let next = Desk.hear_back(errand, outcome)?
+                // Only now is it written down that something is owed.
                 if outcome is .Err(_) { let _ = owing.send(()) }
-                Desk.hear_back(errand, outcome)?
+                next
             }
-            .Act(chore) => return Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
+            .Act(chore) => Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
             .Fetch(enquiry) => return Desk.enquired(enquiry, fetch(enquiry.watch))?
             .Visit(visit) => Desk.opened(visit, try Pool.visit(visit))?
             .MakeWorktree(plot) => return house(plot) { made => try Desk.worktree_made(plot, made) }?
@@ -79,7 +81,7 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
 fn house(plot: viz.workspace.Plot, made: |std.Result<viz.git.Worktree, viz.git.Error>| -> std.Result<viz.workspace.Housed, sql.Error>) -> viz.protocol.Reply
     needs { std.Log, viz.git.Git } fails { sql.Error }
 {
-    let place = try viz.git.Git.add_worktree(plot.dir, plot.worktree, plot.title())
+    let place = try plot.build()
     let housed = made(place)
     if place is .Ok(at) && !(housed is .Ok(answer) && answer.lives) {
         if (try viz.git.Git.drop_worktree(at)) is .Err(e) { viz.journal.write(.Error, .Git, "a worktree nobody works in is left", [log.OwnedField.str("path", at.path), log.OwnedField.str("why", e.message())]) }
@@ -109,16 +111,16 @@ priv fn pause(mut retries: schedule.Driver) -> u64 needs { std.sys.Clock } {
     }
 }
 
+/// How long to trust that nobody owes anything. What is owed is in the database, and `owing` only spares it the asking.
+priv const RECHECK_NS: u64 = 60_000_000_000
+
 /// Tells other machines what they still have to hear, whenever `owing` says there may be something, until the daemon closes.
 fn keep_reminding(owing: std.sync.Channel<()>) needs { Desk, Links, std.Log, std.sys.Clock } {
     let retries = patience()
     loop {
         let settled = remind() catch { e => { viz.journal.write(.Error, .Machine, "what others have to hear was lost", [log.OwnedField.str("why", "$e")]); false } }
-        if settled {
-            retries.reset()
-            let next = try owing.recv()
-            if next is .Err(_) { return }
-        } else if owing.recv_timeout(pause(mut retries)) is .Err(.Closed) { return }
+        if settled { retries.reset() }
+        if owing.recv_timeout(if settled { RECHECK_NS } else { pause(mut retries) }) is .Err(.Closed) { return }
     }
 }
 

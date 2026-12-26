@@ -14,6 +14,15 @@ pub service Git {
     fn add_worktree(dir: str, new: NewWorktree, title: str) -> Worktree fails { Error }
     /// Takes one away that nobody worked in, with the branch that was made for it.
     fn drop_worktree(made: Worktree) fails { Error }
+    /// The branch checked out there, with what nobody pushed and what isn't committed. This reads every file that changed, so it may
+    /// take long.
+    fn bundle(watch: Watch) -> Bundle fails { Error }
+    /// Where a bundle is to be laid out in the repository around `dir`: in a new worktree, on a branch that is neither there yet nor
+    /// `awaited`. Nothing is made.
+    fn place(dir: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error }
+    /// Lays a bundle out there. This may ask the remote and runs the owner's setup command, so it takes long. If it fails nothing is
+    /// left of it.
+    fn unbundle(bundle: Bundle, at: Worktree) fails { Error }
     /// The branch checked out around `dir`. `None` outside Git, and when a commit is checked out by itself.
     fn branch(dir: str) -> Option<viz.types.BranchName> fails { Error }
     /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
@@ -66,6 +75,18 @@ pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock
     }
     fn drop_worktree(made: Worktree) fails { Error } {
         try { drop_worktree(made)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn bundle(w: Watch) -> Bundle fails { Error } {
+        try { w.pack()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn place(from: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error } {
+        try {
+            let root = main_root(from)? ?? fail Error.OutsideRepository
+            bundle.place(dir, root, branches(root)?, awaited)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
+    fn unbundle(bundle: Bundle, at: Worktree) fails { Error } {
+        try { bundle.unpack(at, setup)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
         try { branch_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }

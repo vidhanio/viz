@@ -16,7 +16,7 @@ service Desk {
     fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error }
     fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.workspace.Step fails { sql.Error }
     fn worktree_made(plot: viz.workspace.Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>) -> viz.workspace.Housed fails { sql.Error }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error }
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.workspace.Step fails { sql.Error }
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
@@ -69,7 +69,7 @@ layer OpenDesk(
             let out = s.workspace.begin(request, new_key(), now())?
             for check in s.workspace.take_checks() { let _ = checks.send(check.clone()) }
             s.pass_on(config, mail, starts, server)
-            if request is .To { ask: .Remind { .. }, .. } { let _ = notes.send(.TimersChanged) }
+            if request is .To { ask: .Remind { .. }, .. } | .ReceiveMove { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
     }
@@ -77,6 +77,8 @@ layer OpenDesk(
         state.with_mutex { mut s =>
             let out = s.workspace.hear_back(errand, outcome)?
             s.pass_on(config, mail, starts, server)
+            // One that couldn't move has its reminders back.
+            if errand.request is .ReceiveMove { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
     }
@@ -91,10 +93,12 @@ layer OpenDesk(
         state.with_mutex { mut s =>
             let out = s.workspace.worktree_made(plot, outcome, now())?
             s.pass_on(config, mail, starts, server)
+            // One that moved in brought its reminders along.
+            let _ = notes.send(.TimersChanged)
             out
         }
     }
-    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.protocol.Reply fails { sql.Error } {
+    fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
             let out = s.workspace.acted(chore, outcome, now())?
             s.pass_on(config, mail, starts, server)
@@ -112,13 +116,13 @@ layer OpenDesk(
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.overheard(machine, update)?
-            s.tell_clients(server)
+            s.pass_on(config, mail, starts, server)
         }
     }
     fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.reunited(machine, threads)?
-            s.tell_clients(server)
+            s.pass_on(config, mail, starts, server)
         }
     }
     fn lost(machine: viz.types.MachineName) {

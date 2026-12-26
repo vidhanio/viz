@@ -42,12 +42,14 @@ priv fn doing(request: viz.protocol.Request) -> str {
         .To { ask: .Propose { .. }, .. } => "Opening pull request…"
         .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
         .To { ask: .DraftPr { .. }, .. } => "Drafting pull request…"
+        .To { ask: .Move { to, .. }, .. } => "Moving to $to…"
         _ => ""
     }
 }
 
 fn is_deed(ask: viz.protocol.Ask) -> bool {
     ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftMessage { .. } | .DraftPr { .. }
+        | .Move { .. }
 }
 
 /// Has the thread's folder changed by `ask`, and says so until that is over. One at a time.
@@ -60,6 +62,14 @@ fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask, after: After = .Nothing)
     s.doing = .Some(request.clone())
     s.errands.push(Errand { request, after })
     .Draw
+}
+
+/// Has the open thread carry on `to` another machine. The panel may be closed, so this is said below the prompt too.
+fn Screen.move_away(mut s: Screen, to: viz.types.MachineName) -> Effect {
+    let free = s.doing is .None
+    let shown = s.set_out(.Move { to: to.clone() })
+    if free && s.doing is .Some(request) { s.toast = .Some(.Good(doing(request))) }
+    shown
 }
 
 fn Screen.toggle_tick(mut s: Screen) -> Effect {
@@ -211,7 +221,7 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
     match (ask, reply) {
         (_, .Refused { why }) => {
             // A hook may have a lot to say. The panel has room for it.
-            if here { s.panel.trouble = why.clone() }
+            if here && !(ask is .Move { .. }) { s.panel.trouble = why.clone() }
             let lines = std.text.lines(std.text.trim(why))
             let first = if lines.is_empty() { "That didn't work" } else { lines[0].clone() }
             s.toast = .Some(.Bad(if lines.len() > 1 { "$first …" } else { first }))
@@ -270,6 +280,11 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
         (.Propose { .. }, .Proposed { pr }) => {
             let _ = s.pr_drafts.remove(thread)
             s.toast = .Some(.Good("Opened pull request #${pr.number}"))
+        }
+        (.Move { .. }, _) => {
+            // The thread itself says where it is.
+            s.toast = .None
+            return .Ask(.Threads)
         }
         (.Push { .. }, _) => s.toast = .Some(.Good("Pushed"))
         (.Pull { .. }, _) => s.toast = .Some(.Good("Pulled"))

@@ -70,6 +70,12 @@ fn Index.drop_index(w: Index) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 fn Index.capture(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     if !std.sys.Fs.exists(w.index)? { w.seed()? }
+    w.add_all(.Some(UNTRACKED_MAX))?
+    tree_id(w.git(["write-tree"])?.stdout)?
+}
+
+/// Has the index hold every file as it is now, with untracked ones of up to `most` bytes.
+fn Index.add_all(w: Index, most: Option<u64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let _ = w.git(["add", "-u"]) catch {
         Error.Git { .. } => {
             w.drop_odd()?
@@ -82,10 +88,9 @@ fn Index.capture(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         // A repository inside this one ends in a slash. A name that isn't UTF-8 couldn't be handed back to Git.
         if path.is_empty() || path.ends_with("/") || path.contains("\u{fffd}") { continue }
         let size: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(w.top, path))
-        if size is .Some(stat) && stat.kind is .File | .Symlink && stat.len <= UNTRACKED_MAX { fresh.push(path.clone()) }
+        if size is .Some(stat) && stat.kind is .File | .Symlink && !(most is .Some(limit) && stat.len > limit) { fresh.push(path.clone()) }
     }
     w.each_of(fresh, ["add"])?
-    tree_id(w.git(["write-tree"])?.stdout)?
 }
 
 /// Takes files out of the index that sockets or pipes stand in for now. Git can't add those, and gives up on all others with them.
@@ -119,13 +124,18 @@ fn Index.inside(w: Index, room: std.r#test.TempDir) -> Index {
 
 /// Starts from a copy of the owner's index, which knows the tracked files already. `-p` keeps its time, by which Git
 /// tells that a file may have changed since. Without a copy the first snapshot only takes longer.
-priv fn Index.seed(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Index.seed(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(w.index) ?? ".")?
+    let _faster: Option<()> = try w.copy_own()
+}
+
+/// Copies the owner's index, or fails. What they staged is nowhere else, so whoever wants that can't do without the copy.
+fn Index.copy_own(w: Index) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let index = std.text.trim_end(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.stdout)
-    let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", "-p", "--", index, w.index.clone()])) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return
-        _ => ?
-    }
+    let cmd = std.sys.argv_command([std.sys.which("cp", .BinaryOnly) ?? "cp", "-p", "--", index, w.index.clone()])
+    cmd.stderr = .Capture
+    let copied = std.sys.Process.run_status(cmd)?
+    if !is_exit_zero(copied.status) { fail Error.Git { stderr: "couldn't read what is staged: ${std.text.trim(copied.stderr)}" } }
 }
 
 /// What changed from one snapshot to another.
