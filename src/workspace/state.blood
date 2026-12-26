@@ -7,6 +7,10 @@ pub struct Workspace {
     default_harness: Option<viz.types.HarnessName>
     zone: time.TimeZone
     live: Vec<Live>
+    /// What is being done to folders. No turn runs in one of those.
+    chores: Vec<Chore>
+    /// When the remotes of checkouts were last asked what is new.
+    fetched: Map<str, viz.types.Moment>
     callable: Vec<Callable>
     starts: Vec<Start>
     posts: Vec<Post>
@@ -36,7 +40,7 @@ pub fn Workspace.new(
     on_discord: Vec<viz.types.BotName> = [], machines: Vec<viz.types.MachineName> = [], home: str = "/",
 ) -> Workspace {
     Workspace {
-        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], callable: [], starts: [],
+        harnesses: harnesses.clone(), default_harness: default_harness.clone(), zone: zone.clone(), live: [], chores: [], fetched: Map.new(), callable: [], starts: [],
         posts: [], on_discord: on_discord.clone(), machines: machines.clone(), silent: machines.clone(), last_call: viz.types.CallId.new(0), updates: [], forgetful: [], home: home.clone(),
     }
 }
@@ -76,7 +80,8 @@ pub fn Workspace.take_updates(mut w: Workspace) -> Vec<viz.protocol.Update> {
 pub fn Workspace.deliver(mut w: Workspace, thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
-    if w.find(thread) is .Some {
+    let dir = viz.store.thread(thread)?.map({ move found => found.cwd }) ?? ""
+    if w.find(thread) is .Some || w.deed_in(dir) is .Some {
         viz.store.enqueue(thread, prompt, source, now)?
         return
     }
@@ -222,6 +227,11 @@ pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.
     let _ = w.live.swap_remove(i) ?? { return }
     w.turn_changed(thread)?
     if nudge is .Some(text) { viz.store.enqueue(thread, text, .Some(.Nudge), now)? }
+    w.go_on(thread, now)?
+}
+
+/// Starts what waits for the thread to be free.
+fn Workspace.go_on(mut w: Workspace, thread: viz.types.ThreadId, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     // One that can't start leaves the thread free for the one behind it.
     while w.find(thread) is .None {
         let .Some(next) = viz.store.waiting(thread)? else { return }
@@ -283,6 +293,7 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     let harness = w.harnesses.get(thread.harness) catch { std.NotFound {} => return refused("no harness is called ${thread.harness}") }
+    if w.deed_in(thread.cwd) is .Some(why) { return refused(why) }
     let prompt = incoming.text
     let source = incoming.source
     let turn = try { incoming.start(id, now)? } catch {

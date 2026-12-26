@@ -164,7 +164,7 @@ priv struct Hint { key: str, does: str }
 /// Every key that does something here: those of the panel that has them, those that follow Ctrl+X, then those that work without it.
 priv fn Screen.hints(s: Screen) -> Vec<Hint> {
     let panel: Vec<(str, str)> = if s.in_panel() {
-        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("tab", "Quote the line"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
+        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("tab", "Quote the line"), ("space", "Tick for the commit"), ("g", "Do the next step"), ("c", "Commit what is ticked"), ("d", "Have the message written"), ("p", "Push or pull"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
     } else { [] }
     let all = [Hint { key: key.clone(), does: does.clone() } for (key, does) in panel]
     for b in Command.binds() { if b.after != 0 { all.push(Hint { key: letter(b.after), does: b.hint.clone() }) } }

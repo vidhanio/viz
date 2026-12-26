@@ -101,6 +101,7 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
 priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protocol.Event) -> Change {
     match event {
         .Rewound => return .Reopen(thread)
+        .Folder => {}
         .Notice { .. } => return .None
         .Questions { questions } => s.questions = questions.clone()
         .Followup { prompt } => s.followup = prompt.clone()

@@ -16,24 +16,39 @@ pub struct CommitInfo { pub id: viz.types.CommitId, pub summary: str, pub at: vi
 /// What someone looked at, to tell later whether it is still so.
 @derive(Eq, Show, std.Json)
 pub struct Seen {
+    /// `None` when a commit is checked out by itself.
+    pub branch: Option<viz.types.BranchName>
     /// `None` before the first commit.
     pub head: Option<viz.types.CommitId>
     /// The files, committed or not.
     pub tree: Tree
 }
 
+/// One word, to type or to pass on: `main:BRANCH'S COMMIT:TREE`, with `-` for what there isn't.
+pub fn Seen.word(s: Seen) -> str {
+    "${if s.branch is .Some(name) { "$name" } else { "-" }}:${if s.head is .Some(id) { "$id" } else { "-" }}:${s.tree.id}"
+}
+
+pub fn Seen.parse(word: str) -> Option<Seen> {
+    let parts = std.text.split(word, ":")
+    if parts.len() != 3 || parts[2].is_empty() { return .None }
+    let branch: Option<viz.types.BranchName> = if parts[0] == "-" { .None } else { .Some(viz.types.BranchName.parse(parts[0]) catch { viz.types.BadName {} => return .None }) }
+    let head: Option<viz.types.CommitId> = if parts[1] == "-" { .None } else { .Some(viz.types.CommitId.parse(parts[1]) catch { viz.types.BadName {} => return .None }) }
+    .Some(Seen { branch, head, tree: Tree { id: parts[2].clone() } })
+}
+
 @derive(Eq, Show, std.Json)
 pub struct Checkout {
-    /// `None` when a commit is checked out by itself.
-    pub branch: Option<viz.types.BranchName>
     /// Whether it is a worktree beside the repository's main one.
     pub linked: bool
     /// `None` for the main branch, which goes nowhere.
     pub base: Option<Base>
     /// How far the branch is from what was last pushed and fetched. `None` if it never was.
     pub upstream: Option<Drift>
-    /// How many files aren't as in the last commit.
-    pub uncommitted: u64
+    /// Whether there is anywhere to push it.
+    pub remote: bool
+    /// The files that aren't as in the last commit.
+    pub uncommitted: Vec<str>
     pub seen: Seen
     /// Those that aren't in the base yet, or without one simply the latest. Newest first, and no more than fit a list.
     pub commits: Vec<CommitInfo>
@@ -44,31 +59,60 @@ pub struct Checkout {
 pub enum Act {
     Commit { files: u64 }
     Push { commits: u64 }
+    /// A push that sets the upstream.
+    Publish
     Pull { commits: u64 }
     Merge { commits: u64, into: viz.types.BranchName }
 }
 
-/// Why there is nothing to do.
+/// Why something can't be done.
 @derive(Copy, Eq, Show)
-pub enum Reason { NoBranch, WentApart(Drift), Done }
+pub enum Reason {
+    NoBranch, WentApart(Drift), Done,
+    Clean, NoRemote, Pushed, Behind(u64), Pulled, Uncommitted,
+}
 
 /// The one next step.
 pub fn next(c: Checkout) -> std.Result<Act, Reason> {
-    if c.branch is .None { return .Err(.NoBranch) }
-    if c.uncommitted > 0 { return .Ok(.Commit { files: c.uncommitted }) }
-    if c.upstream is .Some(drift) {
-        if drift.ahead > 0 && drift.behind > 0 { return .Err(.WentApart(drift)) }
-        if drift.behind > 0 { return .Ok(.Pull { commits: drift.behind }) }
-        if drift.ahead > 0 { return .Ok(.Push { commits: drift.ahead }) }
-    }
+    if c.seen.branch is .None { return .Err(.NoBranch) }
+    if c.commit() is .Ok(act) { return .Ok(act) }
+    let pull = c.pull()
+    if pull is .Ok(_) || pull is .Err(.WentApart(_)) { return pull }
+    let push = c.push()
+    if push is .Ok(.Push { commits }) { return .Ok(.Push { commits }) }
     if c.base is .Some(base) && base.drift.ahead > 0 { return .Ok(.Merge { commits: base.drift.ahead, into: base.name.clone() }) }
-    .Err(.Done)
+    if push is .Ok(.Publish) && c.base is .None { .Ok(.Publish) } else { .Err(.Done) }
+}
+
+/// Whether there is something to commit.
+pub fn Checkout.commit(c: Checkout) -> std.Result<Act, Reason> {
+    if c.seen.branch is .None { return .Err(.NoBranch) }
+    if c.uncommitted.is_empty() { .Err(.Clean) } else { .Ok(.Commit { files: c.uncommitted.len() }) }
+}
+
+/// Whether the branch can be pushed, as far as was last fetched.
+pub fn Checkout.push(c: Checkout) -> std.Result<Act, Reason> {
+    if c.seen.branch is .None { return .Err(.NoBranch) }
+    if c.seen.head is .None { return .Err(.Pushed) }
+    let .Some(drift) = c.upstream else { return if c.remote { .Ok(.Publish) } else { .Err(.NoRemote) } }
+    if drift.behind > 0 { return .Err(if drift.ahead > 0 { .WentApart(drift) } else { .Behind(drift.behind) }) }
+    if drift.ahead > 0 { .Ok(.Push { commits: drift.ahead }) } else { .Err(.Pushed) }
+}
+
+/// Whether what was fetched can simply be moved on to.
+pub fn Checkout.pull(c: Checkout) -> std.Result<Act, Reason> {
+    if c.seen.branch is .None { return .Err(.NoBranch) }
+    let drift = c.upstream ?? Drift {}
+    if drift.behind == 0 { return .Err(.Pulled) }
+    if drift.ahead > 0 { return .Err(.WentApart(drift)) }
+    if c.uncommitted.is_empty() { .Ok(.Pull { commits: drift.behind }) } else { .Err(.Uncommitted) }
 }
 
 pub fn Act.message(a: Act) -> str {
     match a {
         .Commit { files } => "Commit ${counted(files, "file")}"
         .Push { commits } => "Push ${counted(commits, "commit")}"
+        .Publish => "Push the branch for the first time"
         .Pull { commits } => "Pull ${counted(commits, "commit")}"
         .Merge { commits, into } => "Merge ${counted(commits, "commit")} into $into"
     }
@@ -79,6 +123,12 @@ pub fn Reason.message(r: Reason) -> str {
         .NoBranch => "No branch is checked out"
         .WentApart(drift) => "It went apart from what was pushed: $drift"
         .Done => "Nothing to commit, push or merge"
+        .Clean => "Nothing to commit"
+        .NoRemote => "There is nowhere to push: the repository has no origin"
+        .Pushed => "Nothing to push"
+        .Behind(commits) => "Pull first: ${counted(commits, "commit")} on the remote ${if commits == 1 { "isn't" } else { "aren't" }} here yet"
+        .Pulled => "Nothing to pull"
+        .Uncommitted => "Commit first: pulling wants every file as in the last commit"
     }
 }
 
@@ -90,7 +140,7 @@ pub fn Checkout.drift(c: Checkout) -> Drift { if c.upstream is .Some(drift) { dr
 
 /// `fix-login → main`.
 pub fn Checkout.route(c: Checkout) -> str {
-    let from = if c.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
+    let from = if c.seen.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
     if c.base is .Some(base) { "$from → ${base.name}" } else { from }
 }
 
@@ -140,14 +190,14 @@ priv fn Watch.known(w: Watch, id: viz.types.CommitId) -> viz.types.CommitId need
     commit_at(w.top, "$id")? ?? fail Error.NoCommit { id: id.clone() }
 }
 
-priv fn Watch.files_of(w: Watch, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.files_of(w: Watch, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let args: Vec<str> = if commit is .Some(id) { ["rev-parse", "--verify", "$id^{tree}"] } else { ["hash-object", "-t", "tree", "/dev/null"] }
     Tree { id: std.text.trim(run_git(w.top, args)?.stdout) }
 }
 
 /// A snapshot apart from the thread's own, whose index is busy while a turn runs. It begins from the owner's index every time, as
 /// that knows best which files Git tracks now.
-priv fn Watch.now(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.now(w: Watch) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let apart = Watch { top: w.top.clone(), index: "${w.index}.look", thread: w.thread }
     apart.drop_index()?
     let tree = apart.capture()?
@@ -166,9 +216,10 @@ fn Watch.checkout(w: Watch) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys
         linked: dirs.len() == 2 && dirs[0] != dirs[1]
         base: if joined is .Some(j) { .Some(Base { name: j.name.clone(), drift: drift_from(w.top, "${j.tip}")? }) } else { .None }
         upstream: if branch is .Some(name) { upstream_of(w.top, name)? } else { .None }
-        uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()].len()
+        remote: if branch is .Some(name) { remote_of(w.top, name)? is .Some(_) } else { false }
+        uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()]
         commits: if head is .Some(_) { log(w.top, if joined is .Some(j) { .Some(j.fork) } else { .None })? } else { [] }
-        branch, seen: Seen { head, tree }
+        seen: Seen { branch, head, tree }
     }
 }
 
@@ -195,10 +246,25 @@ fn branch_of(dir: str) -> Option<viz.types.BranchName> needs { std.sys.Env, std.
     .Some(viz.types.BranchName.parse(name) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git symbolic-ref" } })
 }
 
+/// How far the branch is from its namesake on the remote. One that follows another branch, as one started from `origin/main` does, was never pushed.
 priv fn upstream_of(dir: str, branch: viz.types.BranchName) -> Option<Drift> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let .Some(place) = asks(dir, ["for-each-ref", "--format=%(upstream)", "refs/heads/$branch"])? else { return .None }
+    let .Some(place) = followed_by(dir, branch)? else { return .None }
     // One that was deleted over there is still named here.
-    if commit_at(dir, place)? is .Some(tip) && commit_at(dir, "HEAD")? is .Some { .Some(drift_from(dir, "$tip")?) } else { .None }
+    if commit_at(dir, place)? is .Some(tip) && commit_at(dir, "HEAD")? is .Some(_) { .Some(drift_from(dir, "$tip")?) } else { .None }
+}
+
+/// The ref that remembers where the branch is on the remote.
+fn followed_by(dir: str, branch: viz.types.BranchName) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let format = "%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)"
+    let .Some(said) = asks(dir, ["for-each-ref", "--format=$format", "refs/heads/$branch"])? else { return .None }
+    let parts = std.text.split(std.text.lines(said)[0], "\0")
+    if parts.len() == 3 && !parts[0].is_empty() && parts[1] != "." && parts[2] == "refs/heads/$branch" { .Some(parts[0].clone()) } else { .None }
+}
+
+/// Where the branch is pushed: the remote it follows, or else `origin`.
+fn remote_of(dir: str, branch: viz.types.BranchName) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if asks(dir, ["config", "--get", "branch.$branch.remote"])? is .Some(name) && name != "." { return .Some(name) }
+    if asks(dir, ["config", "--get", "remote.origin.url"])? is .Some(_) { .Some("origin") } else { .None }
 }
 
 /// How far the last commit is from `tip`.
@@ -224,7 +290,7 @@ priv fn log(dir: str, since: Option<viz.types.CommitId>) -> Vec<CommitInfo> need
 }
 
 /// The commit that `rev` names, if there is one.
-priv fn commit_at(dir: str, rev: str) -> Option<viz.types.CommitId> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn commit_at(dir: str, rev: str) -> Option<viz.types.CommitId> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     if asks(dir, ["rev-parse", "--verify", "--quiet", "$rev^{commit}"])? is .Some(id) { .Some(commit_id(id)?) } else { .None }
 }
 

@@ -1,7 +1,7 @@
 # Git panel
 
-Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first, the panel for
-looking, is: [README.md](README.md#review) tells how it is used. What follows builds on it.
+Plan for reviewing, committing and finishing work without leaving viz. Each stage is deleted once it is built. The first two, looking
+and then committing and pushing, are: [README.md](README.md#review) tells how they are used. What follows builds on them.
 
 ## What others do
 
@@ -30,8 +30,8 @@ It has **no local merge**: work is finished through a pull request. You work alo
 
 ## The panel
 
-`Ctrl+X G` opens it on the right **instead of** the session pane. `Ctrl+R` brings the session pane back. The pull request, the ticks and the
-keys Space, g, c, p, m and r come with the stages below.
+`Ctrl+X G` opens it on the right **instead of** the session pane. `Ctrl+R` brings the session pane back. The pull request and the keys m and r
+come with the stages below.
 
 ```
  Agents                    +  • Fix login   • Search            +  search → main              ↑3
@@ -66,22 +66,14 @@ focus. The mouse works throughout.
 | ← → | Next source |
 | f | Full width and back |
 | g | Do the next step |
-| c, p, m, r | Commit, push, merge, pull request |
+| c, p, m, r | Commit, push or pull, merge, pull request |
+| d | Have the commit message written |
 
 **Width:** 40% of the screen, from 44 to 90 columns. Below 100 columns it takes the conversation's place, and side by side starts at 100.
 
 ## Stages
 
 Each can be merged and used by itself.
-
-### 2. Commit and push
-- Commits the ticked files whole, runs your hooks and leaves anything you staged yourself alone (`git commit --only`).
-- The message is written in the prompt box. One key drafts it with the thread's harness, in a session of its own so that the
-  conversation doesn't see it.
-- Refuses when the branch or the files changed since you looked, or when an agent is at work in that folder.
-- Push sets the upstream the first time. It never forces. Behind means pull first, fast-forward only.
-
-*Done when* failing at each step in turn loses nothing and trying again works, and a failing hook shows its output.
 
 ### 3. Worktrees from the terminal workspace
 - A new thread chooses *here* or *new worktree*, as it chooses a machine. The branch is named after the title.
@@ -112,13 +104,11 @@ switching branches, and waking an agent when a check fails.
 ## How it is built
 
 - **Everything goes through the daemon** and names a thread, so `relay` makes the panel work for other machines without more code.
-- **New requests** beside `Look` and `Checkout`: `Commit`, `Push`, `Land`, `Clear`, `Propose`. Agents get the same as `viz commit`, `viz push`
-  and `viz land`.
-- **`viz.git.Git` grows by what viz wants**: `commit`, `push`, `land`, `clear`, in both `Git.Memory` and the real layer, and tested end to end
+- **New requests** beside `Commit`, `Push` and `Pull`: `Land`, `Clear`, `Propose`. Agents get the same as `viz land`.
+- **`viz.git.Git` grows by what viz wants**: `land`, `clear`, in both `Git.Memory` and the real layer, and tested end to end
   in both. A separate `Forge` service has `gh` and a memory layer.
 - **The next step stays a pure function** of the checkout, `viz.git.next`. The panel and `viz checkout` show it, and the daemon refuses by it, so
   they can't disagree.
-- **What you looked at travels with the act**: `Seen { head, tree }`, which every `Checkout` already has, and the daemon compares it.
-- **Acting is remembered** in the database before it starts, as with undo, so a crash halfway is finished or taken back.
-- **No polling.** It looks again after an act too, and on a key press if what it shows is over five seconds old. It fetches when it opens,
-  once a minute at most.
+- **What you looked at travels with the act**: `Seen { branch, head, tree }`, which every `Checkout` has, and `viz.git` compares it.
+- **Acting is a `viz.git.Deed`**: written down in the database, done outside the daemon's lock, then crossed out. A new one needs its case in
+  `viz.git.act` and in `Git.mend`, which tidies up after a crash.

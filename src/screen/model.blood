@@ -15,6 +15,8 @@ enum Menu {
     Values { key: str }
     Results { hits: Vec<viz.store.Hit> }
     Argument(Command)
+    /// The message of a commit of these files, as they were seen when it was begun.
+    Message { seen: viz.git.Seen, paths: Vec<str> }
 }
 
 /// An open menu has the prompt box. What was being written waits in `draft`.
@@ -99,6 +101,12 @@ struct Screen {
     page: u64 = 10
     timeline: Timeline = Timeline {}
     panel: Panel = Panel {}
+    /// Requests that take their time, for the host to send while the screen goes on.
+    errands: Vec<viz.protocol.Request> = []
+    /// The one of them that changes a folder or writes a message, until it is answered.
+    doing: Option<viz.protocol.Request> = .None
+    /// Commit messages that were begun and not sent.
+    messages: Map<viz.types.ThreadId, str> = Map.new()
 }
 
 fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
@@ -126,6 +134,8 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Pick(id) => s.pick(id)
         .Look(source) => s.pick_source(source)
         .List(row) => s.pick_row(row)
+        .Next => { s.panel.focused = true; s.next_step() }
+        .Answered { request, reply } => s.answered(request, reply)
         .Select(i) => { s.cursor = i; s.submit(false) }
     }
 }
@@ -135,6 +145,7 @@ priv fn may_touch_files(update: viz.protocol.Update) -> bool {
     let .In { event, .. } = update else { return false }
     match event {
         .Turn { turn } => turn.ending is .Some
+        .Folder => true
         .Entry { entry: .Tool { status, .. }, .. } => status.is_over()
         .Entry { entry: .Changed { .. }, .. } => true
         _ => false
@@ -173,11 +184,12 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Effect {
     if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
+    if request is .To { thread, ask } && is_deed(ask) { return s.did(thread, ask, reply) }
     match reply {
         .Refused { why } => {
             // The panel has room to say so itself.
             match request {
-                .To { thread, ask } if ask is .Checkout | .Look { .. } => s.saw_nothing(thread, ask, why)
+                .To { thread, ask } if ask is .Checkout { .. } | .Look { .. } => s.saw_nothing(thread, ask, why)
                 _ => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())) }
             }
             return .Draw
@@ -270,7 +282,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.cursor = at
         }
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
-        .Timers { .. } | .Calling { .. } | .Found { .. } => {}
+        .Committed { .. } | .Drafted { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw
 }

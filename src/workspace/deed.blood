@@ -1,0 +1,131 @@
+/// Committing, pushing and pulling in a thread's folder. Hooks and the network take their time, so whoever drives the workspace does
+/// the deed itself, without holding anything up. Until it is over no turn starts there, and it is written down for the next start.
+namespace viz.workspace
+
+/// Something to do to the folder of `thread`.
+pub struct Chore { pub watch: viz.git.Watch, pub seen: viz.git.Seen, pub deed: viz.git.Deed, thread: viz.types.ThreadId, dir: str }
+
+/// How long what was fetched counts as new.
+priv const FETCHED_MS: i64 = 60_000
+/// How much of a patch a harness is shown to write a message by.
+priv const PATCH_SHOWN: u64 = 48 * 1024
+
+/// How the thread's folder stands in Git. A remote that has to be asked first takes a step of its own.
+fn Workspace.stand(mut w: Workspace, id: viz.types.ThreadId, fetch: bool, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    if fetch && (try viz.git.Git.follow(thread.cwd, id)) is .Ok(.Some(watch)) {
+        let last: Option<viz.types.Moment> = try w.fetched.get(watch.place())
+        if !(last is .Some(at)) || now.ms - at.ms >= FETCHED_MS {
+            w.fetched.insert(watch.place(), now)
+            return .Fetch { watch, request: .To { thread: id, ask: .Checkout {} } }
+        }
+    }
+    .Answered(w.checkout(id)?)
+}
+
+/// Begins `deed`, unless something else is going on in the folder.
+fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, seen: viz.git.Seen, deed: viz.git.Deed) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    let watch = try { viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository } catch { e => return .Answered(refused(e.message())) }
+    if deed is .Commit { message, .. } && std.text.trim(message).is_empty() { return .Answered(refused("say what the commit does")) }
+    if w.deed_in(thread.cwd) is .Some(why) { return .Answered(refused(why)) }
+    if w.worker_in(watch)? is .Some(busy) { return .Answered(refused("thread $busy is at work in that folder. Wait for it, or stop it")) }
+    viz.store.begin_deed(id, seen, deed)?
+    let chore = Chore { watch, seen: seen.clone(), deed: deed.clone(), thread: id, dir: thread.cwd.clone() }
+    w.chores.push(chore.clone())
+    .Act(chore)
+}
+
+/// Why nothing else can begin in `dir` now. `None` if it can.
+fn Workspace.deed_in(w: Workspace, dir: str) -> Option<str> {
+    let chore = w.chores.find({ chore => chore.dir == dir || chore.watch.holds(dir) }) ?? return .None
+    .Some("viz is ${match chore.deed { .Commit { .. } => "committing", .Push => "pushing", .Pull => "pulling" }} in that folder. Try again in a moment")
+}
+
+/// A thread whose agent is at work in the checkout.
+priv fn Workspace.worker_in(w: Workspace, watch: viz.git.Watch) -> Option<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    for live in w.live {
+        let cwd = viz.store.thread(live.thread)?.map({ move thread => thread.cwd }) ?? ""
+        if (try viz.git.Git.follow(cwd, live.thread)) is .Ok(.Some(there)) && there.beside(watch) { return .Some(live.thread) }
+    }
+    .None
+}
+
+/// The chore was done, or refused. Threads that waited for it go on.
+pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<Option<viz.types.CommitId>, viz.git.Error>, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db, viz.git.Git } fails { sql.Error }
+{
+    w.chores.retain { one => one.thread != chore.thread }
+    viz.store.end_deed(chore.thread)?
+    // Even one that failed may have run hooks that changed files.
+    w.note_branch(chore.dir)?
+    for (thread, cwd) in viz.store.places()? {
+        if cwd != chore.dir && !chore.watch.holds(cwd) { continue }
+        w.updates.push(.In { thread, event: .Folder })
+        w.go_on(thread, now)?
+    }
+    match outcome {
+        .Ok(.Some(commit)) => .Committed { commit: commit.clone() }
+        .Ok(.None) => .Done
+        .Err(e) => refused(e.message())
+    }
+}
+
+/// Finishes or takes back what was cut short when viz last ended. What can't be mended is left as it is, and logged.
+fn mend_folders() needs { sql.Db, std.Log, viz.git.Git } fails { sql.Error } {
+    for begun in viz.store.deeds()? {
+        let mended = try { if viz.git.Git.follow(begun.cwd, begun.thread)? is .Some(watch) { viz.git.Git.mend(watch, begun.seen, begun.deed)? } }
+        let fields: Vec<log.OwnedField> = [log.OwnedField.int(viz.journal.THREAD, viz.types.Id.number(begun.thread))]
+        if mended is .Err(e) { fields.push(log.OwnedField.str("why", e.message())) }
+        viz.journal.write(.Warn, .Git, if mended is .Ok(_) { "tidied up after a commit, push or pull that was cut short" } else { "couldn't tidy up after a commit, push or pull that was cut short" }, fields)
+        viz.store.end_deed(begun.thread)?
+    }
+}
+
+/// Has the thread's harness write a commit message, somewhere the thread doesn't hear of it.
+fn Workspace.draft(w: Workspace, id: viz.types.ThreadId, seen: viz.git.Seen, paths: Vec<str>) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(thread) = viz.store.thread(id)? else { return .Answered(refused("there is no thread $id")) }
+    let config = w.harnesses.get(thread.harness) catch { std.NotFound {} => return .Answered(refused("no harness is called ${thread.harness}")) }
+    let (change, before) = try {
+        viz.git.proposal(viz.git.Git.follow(thread.cwd, id)? ?? fail viz.git.Error.OutsideRepository, seen, paths)?
+    } catch { e => return .Answered(refused(e.message())) }
+    let place = viz.run.Place { thread: .None, harness: thread.harness.clone(), config, cwd: w.home.clone(), origin: .New }
+    .Visit(Visit { place, picks: seat_in(id, thread.harness)?.picks, reason: .Draft, prompt: .Some(asking(change, before)) })
+}
+
+/// What to ask for a commit message.
+priv fn asking(change: viz.change.Change, before: Vec<viz.git.CommitInfo>) -> str {
+    let latest = std.text.join(["- ${commit.summary}" for commit in before], "\n")
+    let files = std.text.join(["- ${file.path} (${viz.change.describe([file.clone()])})" for file in change.files], "\n")
+    let patch = if change.patch.len() > PATCH_SHOWN { "${beginning(change.patch)}\n(and more)" } else { change.patch.clone() }
+    let style = if latest.is_empty() { "" } else { "The latest commits, for the style:\n$latest\n\n" }
+    """
+    Write the message of a Git commit: one line of at most 72 characters that says what it does, and a short body only if the reason isn't plain from it.
+    Everything you need is here, so use no tools and change nothing.
+
+    ${style}Files:
+    $files
+
+    $patch
+
+    Reply with the commit message only.
+    """
+}
+
+/// The lines that fit into `PATCH_SHOWN`.
+priv fn beginning(patch: str) -> str {
+    let out = ""
+    for line in std.text.lines(patch) {
+        if out.len() + line.len() >= PATCH_SHOWN { break }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// The message in what a harness replied, without the fence some put around it.
+fn message_in(said: str) -> str {
+    let lines = [std.text.trim_end(line) for line in std.text.lines(std.text.trim(said))]
+    if lines.len() >= 2 && lines[0].starts_with("```") && lines[lines.len() - 1] == "```" { lines = lines[1..lines.len() - 1].to_vec() }
+    std.text.trim(std.text.join(lines, "\n"))
+}

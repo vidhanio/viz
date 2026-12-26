@@ -16,11 +16,33 @@ pub fn MemRepo.around(dir: str) -> Option<MemRepo> needs { std.sys.Fs } fails { 
 
 /// Commits every file, and returns the commit.
 pub fn MemRepo.commit(r: MemRepo, summary: str, at: viz.types.Moment) -> viz.types.CommitId needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = std.json.encode(Saved { parent: r.head()?, summary: summary.clone(), at, files: listing(r.top)? })
+    let id = r.save(Saved { parent: r.head()?, summary: summary.clone(), at, files: listing(r.top)? })?
+    r.write("heads/${r.branch()?}", "$id")?
+    id
+}
+
+/// Commits `paths` and leaves every other file uncommitted.
+fn MemRepo.commit_only(r: MemRepo, paths: Vec<str>, message: str, at: viz.types.Moment) -> viz.types.CommitId needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let head = r.head()?
+    let files = r.files_of(head)?.patched(listing(r.top)?, paths)
+    let id = r.save(Saved { parent: head, summary: std.text.split(message, "\n")[0].clone(), at, files })?
+    r.write("heads/${r.branch()?}", "$id")?
+    id
+}
+
+priv fn MemRepo.save(r: MemRepo, saved: Saved) -> viz.types.CommitId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(saved)
     let id = std.enc.hex_str(std.crypto.sha256(text).to_vec())[0..40].clone()
     r.write("commits/$id", text)?
-    r.write("heads/${r.branch()?}", id)?
     viz.types.CommitId.new(id)
+}
+
+/// These files, but `paths` as they are in `other`.
+priv fn Listing.patched(l: Listing, other: Listing, paths: Vec<str>) -> Listing {
+    let files: Vec<Held> = [file.clone() for file in l.files if !paths.contains(file.path)]
+    for file in other.files { if paths.contains(file.path) { files.push(file.clone()) } }
+    files.sort_by_key { f => f.path.clone() }
+    Listing { files }
 }
 
 /// Moves to `branch` with the files of its last commit, or starts it here.
@@ -34,9 +56,48 @@ pub fn MemRepo.switch(r: MemRepo, branch: viz.types.BranchName) needs { std.sys.
     }
 }
 
-/// Remembers where the branch is now as what was pushed.
+/// Has the remote, and what is known of it, follow the branch.
 pub fn MemRepo.push(r: MemRepo) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if r.head()? is .Some(head) { r.write("pushed/${r.branch()?}", "$head")? }
+    let .Some(head) = r.head()? else { return }
+    r.write("remote/${r.branch()?}", "$head")?
+    r.fetch()?
+}
+
+/// Adds a commit to the branch on the remote, as someone else would. It has `text` in the file at `path`.
+pub fn MemRepo.push_elsewhere(r: MemRepo, path: str, text: str, at: viz.types.Moment) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let tip = r.at("remote/${r.branch()?}")?
+    let files = r.files_of(tip)?.patched(Listing { files: [Held { path: path.clone(), text: text.clone() }] }, [path.clone()])
+    let id = r.save(Saved { parent: tip, summary: "$path from elsewhere", at, files })?
+    r.write("remote/${r.branch()?}", "$id")?
+}
+
+/// How it stands, for a test to compare with what clients are told.
+pub fn MemRepo.checkout_now(r: MemRepo) -> Checkout needs { std.sys.Fs } fails { std.sys.IoError, Error } { r.checkout(Tree { id: "" })? }
+
+/// Learns where the branch is on the remote.
+fn MemRepo.fetch(r: MemRepo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let branch = r.branch()?
+    if r.at("remote/$branch")? is .Some(tip) { r.write("pushed/$branch", "$tip")? }
+}
+
+/// Whether everything on the remote is here too.
+fn MemRepo.is_ahead(r: MemRepo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (.Some(tip), .Some(head)) = (r.at("remote/${r.branch()?}")?, r.head()?) else { return true }
+    r.line(head)?.contains(tip)
+}
+
+/// Moves on to what was fetched.
+fn MemRepo.catch_up(r: MemRepo) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let branch = r.branch()?
+    let .Some(tip) = r.at("pushed/$branch")? else { return }
+    lay_out(r.top, listing(r.top)?, r.saved(tip)?.files)?
+    r.write("heads/$branch", "$tip")?
+}
+
+/// A hook here is only the text it refuses with. An empty one has no objections.
+fn MemRepo.passes(r: MemRepo, hook: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let said = std.text.trim(r.read("hooks/$hook")? ?? "")
+    if !said.is_empty() { fail Error.Git { stderr: said } }
 }
 
 /// Has the branch go into `base` instead of the main one.
@@ -89,8 +150,9 @@ fn MemRepo.checkout(r: MemRepo, tree: Tree) -> Checkout needs { std.sys.Fs } fai
     Checkout {
         upstream: if r.at("pushed/$branch")? is .Some(tip) { .Some(drift_of(mine, r.line(tip)?)) } else { .None }
         base: if joined is .Some(j) { .Some(j.0.clone()) } else { .None }
-        uncommitted: changes(r.files_of(head)?, listing(r.top)?).files.len()
-        linked: r.top != r.root, branch: .Some(branch), seen: Seen { head, tree: tree.clone() }, commits
+        remote: std.sys.Fs.exists("${r.root}/.git/origin")?
+        uncommitted: [file.path.clone() for file in changes(r.files_of(head)?, listing(r.top)?).files]
+        linked: r.top != r.root, seen: Seen { branch: .Some(branch), head, tree: tree.clone() }, commits
     }
 }
 

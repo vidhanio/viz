@@ -6,6 +6,7 @@ fn Workspace.undo_turns(mut w: Workspace, id: viz.types.ThreadId, from: Option<v
 {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     if w.find(id) is .Some { return refused("stop the thread before undoing what it did") }
+    if w.deed_in(thread.cwd) is .Some(why) { return refused(why) }
     let turns = viz.store.turns_since(id, from)?
     if turns.is_empty() { return refused(if from is .Some(turn) { "the thread has no turn $turn" } else { "there is nothing to undo" }) }
     let ids = [turn.id for turn in turns]
@@ -19,6 +20,7 @@ fn Workspace.undo_turns(mut w: Workspace, id: viz.types.ThreadId, from: Option<v
 fn Workspace.redo_turns(mut w: Workspace, id: viz.types.ThreadId) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let .Some(thread) = viz.store.thread(id)? else { return refused("there is no thread $id") }
     if w.find(id) is .Some { return refused("the thread is busy") }
+    if w.deed_in(thread.cwd) is .Some(why) { return refused(why) }
     let .Some(first) = viz.store.redoable(id)? else { return refused("there is nothing to redo") }
     let restored = viz.git.redo(thread.cwd, id, first) catch { e => return refused(e.message()) }
     viz.store.mark_redone(id, first)?

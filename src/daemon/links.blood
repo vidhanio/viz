@@ -53,7 +53,9 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
 }
 
 /// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
-fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply needs { Desk, Links, Pool } fails { sql.Error, viz.away.Silence } {
+fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
+    needs { Desk, Links, Pool, std.Log, viz.git.Git } fails { sql.Error, viz.away.Silence }
+{
     let step = Desk.begin(request)?
     loop {
         step = match step {
@@ -64,9 +66,19 @@ fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.pro
                 if outcome is .Err(_) { let _ = owing.send(()) }
                 Desk.hear_back(errand, outcome)?
             }
+            .Act(chore) => return Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
+            .Fetch { watch, request: again } => {
+                fetch(watch)
+                Desk.begin(again)?
+            }
             .Visit(visit) => return Desk.opened(visit, try Pool.visit(visit))?
         }
     }
+}
+
+/// Asks a remote what is new. Without an answer, what was known of it still holds.
+fn fetch(watch: viz.git.Watch) needs { std.Log, viz.git.Git } {
+    viz.git.Git.fetch(watch) catch { e => viz.journal.write(.Info, .Git, "couldn't fetch", [log.OwnedField.str("why", e.message())]) }
 }
 
 /// How long to leave a silent machine alone: a second, then twice as long each time, up to a minute.

@@ -104,6 +104,14 @@ test "the folder of a thread on another machine is looked at like one here" (see
                     assert patched(sh("diff --commit ${std.text.split(lines[lines.len() - 1], "\t")[0]} $id")?) == "made"
                     let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
                     assert called(threads, "far")?.branch == .Some(viz.types.BranchName.new("fix"))
+
+                    // It is committed and pushed over there, by its files and its harness. Nothing happens here.
+                    std.sys.write_text("/repo/old", "mine\n")?
+                    assert sh("draft-commit --all $id")? == "Change old"
+                    let made = sh("commit --all -m 'From afar' $id")?
+                    assert made.len() == 40 && patched(sh("diff --commit $made $id")?) == "old" && sh("diff --commit $made $id")?.contains("+ho")
+                    assert sh("push $id")? == "" && sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
+                    assert sh("pull $id")? == "viz: Nothing to pull" && !std.sys.Fs.exists("/repo/.git/commits")?
                 }
             }
         }

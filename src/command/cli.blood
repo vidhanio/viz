@@ -85,6 +85,46 @@ pub enum Cli {
     }
     @cli.Command(help: "Print how a thread's folder stands in Git: its branch, what that goes into, the next step and the commits")
     Checkout {
+        @cli.Command(help: "Ask the remote what is new first, once a minute at most")
+        fetch: bool
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Commit files in a thread's folder whole, and print the commit. What you staged yourself stays staged. Refused while an agent works there")
+    Commit {
+        @cli.Command(short: "m", value_name: "TEXT", help: "What it does. viz draft-commit suggests something")
+        message: str
+        @cli.Command(help: "Every file that isn't as in the last commit, new ones too")
+        all: bool
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, help: "The files, as viz diff names them")
+        files: Vec<str>
+    }
+    @cli.Command(help: "Have a thread's harness write a message for such a commit, and print it. The thread doesn't hear of it")
+    DraftCommit {
+        @cli.Command(help: "Every file that isn't as in the last commit, new ones too")
+        all: bool
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, help: "The files, as viz diff names them")
+        files: Vec<str>
+    }
+    @cli.Command(help: "Push the branch in a thread's folder. Never by force")
+    Push {
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
+        @cli.Command(positional: true, help: "The thread's id")
+        thread: viz.types.ThreadId
+    }
+    @cli.Command(help: "Bring the branch in a thread's folder up to what others pushed, if nothing is in the way")
+    Pull {
+        @cli.Command(value_name: "WORD", help: "Refuse if the folder changed since viz checkout printed this")
+        seen: Option<viz.git.Seen>
         @cli.Command(positional: true, help: "The thread's id")
         thread: viz.types.ThreadId
     }
@@ -214,6 +254,38 @@ impl cli.Value for Whose {
     fn choices() -> Vec<str> { [] }
 }
 
+impl cli.Value for viz.git.Seen {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        if texts.len() != 1 { fail cli.ValueError { text: std.text.join(texts, " "), expected: "one word" } }
+        viz.git.Seen.parse(texts[0]) ?? fail cli.ValueError { text: texts[0].clone(), expected: "what viz checkout prints as seen" }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// The thread whose folder has to be looked at before the daemon can be asked for this. What is there then is what is meant.
+pub fn Cli.looks_at(c: Cli) -> Option<viz.types.ThreadId> {
+    match c {
+        .Commit { seen, all, thread, .. } | .DraftCommit { seen, all, thread, .. } if seen is .None || all => .Some(thread)
+        .Push { seen: .None, thread } | .Pull { seen: .None, thread } => .Some(thread)
+        _ => .None
+    }
+}
+
+/// The same, now that its folder was found to be like `checkout`.
+pub fn Cli.knowing(c: Cli, checkout: viz.git.Checkout) -> Cli {
+    let now = checkout.seen.clone()
+    match c {
+        .Commit { message, all, seen, thread, files } => .Commit {
+            message: message.clone(), all: false, seen: .Some(seen.clone() ?? now), thread, files: if all { checkout.uncommitted.clone() } else { files.clone() },
+        }
+        .DraftCommit { all, seen, thread, files } => .DraftCommit { all: false, seen: .Some(seen.clone() ?? now), thread, files: if all { checkout.uncommitted.clone() } else { files.clone() } }
+        .Push { seen, thread } => .Push { seen: .Some(seen.clone() ?? now), thread }
+        .Pull { seen, thread } => .Pull { seen: .Some(seen.clone() ?? now), thread }
+        _ => c.clone()
+    }
+}
+
 /// Where a command was typed.
 pub struct Here {
     pub dir: str
@@ -221,7 +293,7 @@ pub struct Here {
     pub thread: Option<viz.types.ThreadId>
 }
 
-/// What a command asks of the daemon. `None` for those that do more than ask once.
+/// What a command asks of the daemon, once it knows what it `looks_at`. `None` for those that do more than ask once.
 pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
     .Some(match c {
         .Threads => .Threads
@@ -251,7 +323,11 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Undo { thread, from } => .To { thread, ask: .Undo { from } }
         .Redo { thread } => .To { thread, ask: .Redo }
         .Diff { uncommitted, branch, commit, turn, thread } => .To { thread, ask: .Look { view: view(uncommitted, branch, commit, turn)? } }
-        .Checkout { thread } => .To { thread, ask: .Checkout }
+        .Checkout { fetch, thread } => .To { thread, ask: .Checkout { fetch } }
+        .Commit { message, seen, thread, files, .. } => .To { thread, ask: .Commit { seen: looked(seen)?, paths: named(files)?, message: message.clone() } }
+        .DraftCommit { seen, thread, files, .. } => .To { thread, ask: .DraftMessage { seen: looked(seen)?, paths: named(files)? } }
+        .Push { seen, thread } => .To { thread, ask: .Push { seen: looked(seen)? } }
+        .Pull { seen, thread } => .To { thread, ask: .Pull { seen: looked(seen)? } }
         .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
         .Set { harness, model, effort, mode, option, thread } => {
             let chosen = picks(model, effort, mode)
@@ -273,6 +349,13 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
 }
 
 priv fn Here.bot(h: Here) -> viz.types.ThreadId fails { Refused } { h.thread ?? fail Refused { why: "only bots can do this" } }
+
+priv fn looked(seen: Option<viz.git.Seen>) -> viz.git.Seen fails { Refused } { seen.clone() ?? fail Refused { why: "that is not in a Git repository" } }
+
+priv fn named(files: Vec<str>) -> Vec<str> fails { Refused } {
+    if files.is_empty() { fail Refused { why: "name the files to commit, or say --all if there are any" } }
+    files.clone()
+}
 
 priv fn view(uncommitted: bool, branch: bool, commit: Option<viz.types.CommitId>, turn: Option<viz.types.TurnId>) -> viz.git.View fails { Refused } {
     let asked: Vec<viz.git.View> = []

@@ -12,6 +12,9 @@ while read -r line; do
     *'"session/new"'*) answer "$id" '{"sessionId":"s"}';;
     *'"session/cancel"'*) answer "$asked" '{"stopReason":"cancelled"}';;
     *linger*) asked=$id;;
+    *'commit message only'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Drafted"}}}}\n'
+      answer "$id" '{"stopReason":"end_turn"}';;
     *'"session/prompt"'*) answer "$id" '{"stopReason":"end_turn"}';;
   esac
 done
@@ -40,6 +43,23 @@ case $2 in uncommitted) set -- HEAD;; branch) set -- "$base";; commit) set -- HE
 git diff --no-ext-diff --no-color --no-renames --unified=3 --src-prefix=a/ --dst-prefix=b/ "$@"
 "#
 
+/// A repository with a remote, and edits. The owner staged one of them, and wrote more in the same file since.
+priv const HOME: str = r#"
+set -e
+cd "$1"; git init -q --bare -b main remote.git; git init -q -b main acting; cd acting
+git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath .git/hooks
+git remote add origin "$1/remote.git"
+for f in a b gone; do echo $f >$f; done; git add -A; git commit -qm Begin
+echo more >>a; echo staged >>b; git add b; echo later >>b; rm gone; echo new >':new [x] *'; echo new >other
+"#
+
+/// What someone else pushes. `$2` is the file.
+priv const ELSEWHERE: str = r#"
+set -e
+rm -rf "$1/clone"; git clone -q "$1/remote.git" "$1/clone"; cd "$1/clone"
+echo theirs >"$2"; git add -A; git -c user.name=o -c user.email=o@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm "$2"; git push -q 2>&1
+"#
+
 /// Runs `script` in a shell, and returns what it printed, or its complaint.
 priv fn shell_out(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
     let command = std.sys.command("sh")
@@ -56,9 +76,9 @@ priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process }
     if !made.is_empty() { return [made] }
     let index = shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()])
     let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/work", title: "t" } })? else { return ["no thread"] }
-    let .Checkout { checkout: c } = viz.client.Daemon.ask(.To { thread, ask: .Checkout })? else { return ["no checkout"] }
+    let .Checkout { checkout: c } = viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? else { return ["no checkout"] }
     let head = c.seen.head ?? { return ["no commit"] }
-    if c.route() != "fix/login → main" || c.linked || c.upstream is .Some || c.uncommitted != 4 { out.push("$c") }
+    if c.route() != "fix/login → main" || c.linked || c.upstream is .Some || c.uncommitted.len() != 4 { out.push("$c") }
     if !(c.base is .Some(base)) || base.drift != (viz.git.Drift { ahead: 1, behind: 1 }) { out.push("$c") }
     if [one.summary.clone() for one in c.commits] != ["Make it"] || c.commits[0].id != head { out.push("$c") }
     let views: Vec<(str, viz.git.View)> = [("uncommitted", .Uncommitted), ("branch", .Branch), ("commit", .Commit { commit: head.clone() })]
@@ -75,13 +95,147 @@ priv fn looks(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process }
     if shell_out(r#"sha256sum "$1/work/.git/index""#, [dir.clone()]) != index { out.push("the index changed") }
     if shell_out(r#"cd "$1/work/.git"; ls viz 2>/dev/null; true"#, [dir.clone()]) != "" { out.push("something is left of looking") }
     let _ = shell_out(r#"cd "$1/work"; git reset -q --hard; git clean -qfd; git checkout -q --detach"#, [dir.clone()])
-    let .Checkout { checkout: alone } = viz.client.Daemon.ask(.To { thread, ask: .Checkout })? else { return ["no checkout"] }
-    if alone.branch is .Some || alone.uncommitted != 0 || viz.git.next(alone) != .Err(.NoBranch) { out.push("$alone") }
+    let .Checkout { checkout: alone } = viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? else { return ["no checkout"] }
+    if alone.seen.branch is .Some || !alone.uncommitted.is_empty() || viz.git.next(alone) != .Err(.NoBranch) { out.push("$alone") }
     // A worktree of its own, on a branch that begins here.
     let apart = viz.protocol.Wish { from: "$dir/work", title: "t", branch: .Some(viz.types.BranchName.new("apart")) }
     let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: apart })? else { out.push("no worktree"); return out }
-    let .Checkout { checkout: there } = viz.client.Daemon.ask(.To { thread: other, ask: .Checkout })? else { return ["no checkout"] }
+    let .Checkout { checkout: there } = viz.client.Daemon.ask(.To { thread: other, ask: .Checkout {} })? else { return ["no checkout"] }
     if !there.linked || there.route() != "apart → main" { out.push("$there") }
+    out
+}
+
+/// Runs `script` in the acting repository.
+priv fn within(dir: str, script: str, more: str = "") -> str needs { std.sys.Process } { shell_out("cd \"$$1/acting\"; $script", [dir.clone(), more.clone()]) }
+
+/// How the acting repository stands now.
+priv fn seen_in(thread: viz.types.ThreadId, fetch: bool = false) -> viz.git.Checkout needs { viz.client.Daemon } fails { viz.client.Error } {
+    let .Checkout { checkout } = viz.client.Daemon.ask(.To { thread, ask: .Checkout { fetch } })? else { fail viz.client.Error.Confused { why: "no checkout" } }
+    checkout
+}
+
+/// Commits, pushes and pulls in a real repository. Returns what went otherwise than it should.
+priv fn acts(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let made = shell_out(HOME, [dir.clone()])
+    if !made.is_empty() { return [made] }
+    let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/acting", title: "t" } })? else { return ["no thread"] }
+    let paths: Vec<str> = ["a", "gone", ":new [x] *"]
+
+    // A hook that objects is heard, whichever way it says so, and leaves the index as it was.
+    let _ = within(dir, r#"printf '#!/bin/sh\necho "lint: a${GIT_LITERAL_PATHSPECS:+ literal}"\necho "é is fine" >&2\nexit 1\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit"#)
+    let before = within(dir, "git status --porcelain; git diff --cached")
+    let refused = viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen_in(thread)?.seen, paths: paths.clone(), message: "Say so" } })?
+    if refused != (.Refused { why: "lint: a\né is fine" }) { out.push("the hook: $refused") }
+    let after = within(dir, "git status --porcelain; git diff --cached")
+    if after != before { out.push("a refused commit left\n$after\nand not\n$before") }
+
+    let _ = within(dir, "rm .git/hooks/pre-commit")
+    let drafted = viz.client.Daemon.ask(.To { thread, ask: .DraftMessage { seen: seen_in(thread)?.seen, paths: paths.clone() } })?
+    if drafted != (.Drafted { message: "Drafted" }) { out.push("$drafted") }
+    let staged = within(dir, "git diff --cached")
+    let done = viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen_in(thread)?.seen, paths: paths.clone(), message: "Say so\n\n# and why" } })?
+    if done != (.Committed { commit: seen_in(thread)?.seen.head ?? viz.types.CommitId.new("0") }) { out.push("$done") }
+    let took = within(dir, "git show --format=%B --name-status HEAD")
+    if took != "Say so\n\n# and why\n\n\nA\t:new [x] *\nM\ta\nD\tgone\n" { out.push("committed: $took") }
+    if within(dir, "git diff --cached") != staged || within(dir, "git status --porcelain") != "MM b\n?? other\n" { out.push("what was staged is ${within(dir, "git status --porcelain")}") }
+
+    // The first push sets the upstream.
+    let pushed = viz.client.Daemon.ask(.To { thread, ask: .Push { seen: seen_in(thread)?.seen } })?
+    if pushed != .Done || within(dir, "git rev-parse HEAD") != within(dir, "git -C ../remote.git rev-parse main") || within(dir, "git rev-parse --abbrev-ref '@{u}'") != "origin/main\n" { out.push("pushed: $pushed") }
+
+    // Others push, and then again. Only a fast-forward is taken, and nothing is forced.
+    let said = shell_out(ELSEWHERE, [dir.clone(), "theirs"])
+    if !said.is_empty() { out.push(said) }
+    if seen_in(thread, true)?.upstream != (.Some(viz.git.Drift { behind: 1 })) { out.push("not behind") }
+    let dirty = viz.client.Daemon.ask(.To { thread, ask: .Pull { seen: seen_in(thread)?.seen } })?
+    if dirty != (.Refused { why: viz.git.Reason.Uncommitted.message() }) { out.push("$dirty") }
+    let rest = viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen_in(thread)?.seen, paths: ["b", "other"], message: "Rest" } })?
+    if !(rest is .Committed { .. }) { out.push("$rest") }
+    let apart = viz.client.Daemon.ask(.To { thread, ask: .Push { seen: seen_in(thread)?.seen } })?
+    if !(apart is .Refused { why }) || !why.starts_with("It went apart") { out.push("$apart") }
+    let _ = within(dir, "git reset -q --hard HEAD~1")
+    let pulled = viz.client.Daemon.ask(.To { thread, ask: .Pull { seen: seen_in(thread)?.seen } })?
+    if pulled != .Done || within(dir, "cat theirs") != "theirs\n" { out.push("pulled: $pulled") }
+    let _ = shell_out(ELSEWHERE, [dir.clone(), "again"])
+    let _ = within(dir, "echo mine >mine; git add mine; git commit -qm Mine")
+    let late = viz.client.Daemon.ask(.To { thread, ask: .Push { seen: seen_in(thread)?.seen } })?
+    if !(late is .Refused { why }) || !why.starts_with("It went apart") || within(dir, "git -C ../remote.git log -1 --format=%s main") != "again\n" { out.push("pushed late: $late") }
+    if within(dir, "ls .git/viz") != "" { out.push("left behind: ${within(dir, "ls .git/viz")}") }
+    let _ = within(dir, "git reset -q --hard origin/main; echo once >>a")
+    // Another clone, one commit behind, for `lose_power`.
+    let cloned = within(dir, "git clone -q ../remote.git ../halfway; cd ../halfway; git reset -q --hard HEAD~1")
+    if !cloned.is_empty() { out.push(cloned) }
+    let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/halfway", title: "t" } })? else { return ["no thread"] }
+    let _ = shell_out(r#"echo "$2" >"$1/halfway.seen""#, [dir.clone(), seen_in(other)?.seen.word()])
+    out
+}
+
+/// The thread that works in `place`.
+priv fn worker(place: str) -> viz.types.ThreadId needs { viz.client.Daemon } fails { viz.client.Error } {
+    if viz.client.Daemon.ask(.Threads)? is .Threads { threads, .. } { for thread in threads { if thread.cwd == place { return thread.id } } }
+    fail viz.client.Error.Confused { why: "nobody acts" }
+}
+
+/// Stops the daemon while a hook runs. Until then nobody else can use the folder. Returns what is odd about that.
+priv fn cut_short(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    let thread = worker("$dir/acting")?
+    let _ = shell_out(r#"cd "$1/acting"; printf '#!/bin/sh\ntouch "$PWD/../hooked"\nsleep 60\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit"#, [dir.clone()])
+    let seen = seen_in(thread)?.seen
+    scope {
+        let commit = fork { try viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen.clone(), paths: ["a"], message: "Never" } }) }
+        for _ in 0..500 {
+            if (try std.sys.Fs.exists("$dir/hooked")) == .Ok(true) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        for ask in [viz.protocol.Ask.Send { prompt: "hello" }, .Undo {}, .Push { seen: seen.clone() }] {
+            let reply = try viz.client.Daemon.ask(.To { thread, ask: ask.clone() })
+            if !(reply is .Ok(.Refused { why })) || !why.contains("committing in that folder") { out.push("meanwhile: $reply") }
+        }
+        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
+        let _ = std.tasks.Task.join(move commit)
+    }
+    out
+}
+
+/// Leaves behind what a `git commit`, a `git merge` and viz would if the computer lost power in the middle.
+priv fn lose_power(dir: str) needs { sql.Db, std.sys.Process } fails { sql.Error } {
+    for (thread, cwd) in viz.store.places()? {
+        if cwd == "$dir/acting" {
+            let _ = within(dir, r#"
+                echo fresh >fresh; git add -N fresh
+                sh -c 'echo $$' >".git/viz/$2.index.pid"; touch .git/index.lock ".git/next-index-$(cat ".git/viz/$2.index.pid").lock"
+            "#, "$thread")
+            viz.store.begin_deed(thread, viz.git.Seen.parse("main:-:0") ?? return, .Commit { paths: ["a", "fresh"], message: "Never" })?
+        }
+        if cwd == "$dir/halfway" {
+            let _ = within(dir, "cd ../halfway; git checkout -q origin/main -- again; echo mine >mine")
+            let seen = std.text.trim(within(dir, "cat ../halfway.seen"))
+            viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? return, .Pull)?
+        }
+    }
+}
+
+/// The folder can be used again after `cut_short` and `lose_power`, with every edit in it.
+priv fn recovers(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
+    let out: Vec<str> = []
+    if within(dir, "git status --porcelain") != " M a\n?? fresh\n" || within(dir, "git log -1 --format=%s") != "again\n" { out.push("after the restart: ${within(dir, "git status --porcelain")}") }
+    if within(dir, "ls .git/*.lock .git/viz/*.pid 2>/dev/null") != "" { out.push("still locked") }
+    // The pull never happened, and what was written since is still there.
+    let halfway = within(dir, "cd ../halfway; git status --porcelain; git log -1 --format=%s")
+    if halfway != "?? mine\ntheirs\n" { out.push("after half a pull: $halfway") }
+    let _ = within(dir, "rm ../halfway/mine")
+    let other = worker("$dir/halfway")?
+    let pulled = viz.client.Daemon.ask(.To { thread: other, ask: .Pull { seen: seen_in(other)?.seen } })?
+    if pulled != .Done || within(dir, "cat ../halfway/again") != "theirs\n" { out.push("$pulled") }
+
+    let _ = within(dir, "rm .git/hooks/pre-commit")
+    let thread = worker("$dir/acting")?
+    let done = viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen_in(thread)?.seen, paths: ["a", "fresh"], message: "At last" } })?
+    if !(done is .Committed { .. }) { out.push("$done") }
+    let pushed = viz.client.Daemon.ask(.To { thread, ask: .Push { seen: seen_in(thread)?.seen } })?
+    if pushed != .Done || within(dir, "git -C ../remote.git log -1 --format=%s main") != "At last\n" { out.push("$pushed") }
     out
 }
 
@@ -154,19 +308,34 @@ priv fn works(dir: str) -> Vec<str>
     }
     let odd = looks(dir)?
     out.append_move(move odd)
+    let wrong = acts(dir)?
+    out.append_move(move wrong)
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
     out
 }
 
+/// The first time it stops the daemon by itself, in the middle of something.
+priv fn leaves(dir: str, again: bool) -> Vec<str>
+    needs { http.Tls, viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.tasks.Tasks } fails { viz.client.Error }
+{
+    if again { return returns(dir)? }
+    let out = works(dir)?
+    let odd = cut_short(dir)?
+    out.append_move(move odd)
+    out
+}
+
 /// What it sees when the daemon was stopped meanwhile, and started again.
-priv fn returns() -> Vec<str> needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
+priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Process } fails { viz.client.Error } {
     arrive()
     let cut_off = viz.types.ThreadId.new(2)
     let out: Vec<str> = [went(cut_off, "interrupted")?]
     let _ = viz.client.Daemon.ask(.To { thread: cut_off, ask: .Send { prompt: "hello again" } })?
     out.push(went(cut_off, "interrupted completed")?)
+    let wrong = recovers(dir)?
+    out.append_move(move wrong)
     out
 }
 
@@ -201,19 +370,23 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 let ended: Option<()> = .None
                 scope {
                     let client: std.tasks.Task<std.Result<Vec<str>, viz.client.Error>, std.tasks.NoError> = fork {
-                        let out = provide { viz.client.Daemon.Socket(places.socket) } { try { if again { returns()? } else { works(dir)? } } }
-                        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
+                        let out = provide { viz.client.Daemon.Socket(places.socket) } { try { leaves(dir, again)? } }
+                        if again || out is .Err(_) { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) }
                         out
                     }
                     ended = try serve(places, config)
                     seen = std.tasks.Task.join_ok(move client)
                 }
-                assert seen? == if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
+                let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", std.text.join(["running" for _ in 0..12], " "),
                     "another daemon: taken", "another protocol: 426", "nonsense: 422"] }
+                let found = seen?
+                for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
+                assert found == want
                 // Every thread after the first thirteen lingers until it is told to stop.
                 let told = std.text.join(viz.journal.read(dir, .Some(viz.types.ThreadId.new(20)), 50)?, "\n")
                 let parts = ["turn  started", "asked to stop", "told_before=false", "turn  telling the harness to stop", "turn  stopped", "harness=sh"]
                 assert [part.clone() for part in parts if !told.contains(part)] == []
+                if !again { lose_power(dir)? }
                 assert ended is .Some && agents_left(dir)? == 0 && open_files()? == before
             }
         }

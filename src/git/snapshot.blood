@@ -146,12 +146,12 @@ fn Watch.go(w: Watch, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Proces
 }
 
 /// Paths that are in `to`, and not the same in `from`.
-priv fn Watch.names(w: Watch, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Watch.names(w: Watch, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let raw = w.diff(["--name-only", "--diff-filter=d", "-z", from.id.clone(), to.id.clone()])?
     [path.clone() for path in std.text.split(raw, "\0") if !path.is_empty()]
 }
 
-priv fn set_of(paths: Vec<str>) -> Set<str> {
+fn set_of(paths: Vec<str>) -> Set<str> {
     let out: Set<str> = Set.new()
     for path in paths { let _ = out.insert(path.clone()) }
     out
