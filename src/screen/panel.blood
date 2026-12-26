@@ -135,7 +135,7 @@ fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.
     s.panel.stay_on(on)
     if !s.panel.fetched {
         s.panel.fetched = true
-        if checkout.remote { s.errands.push(Errand { request: .To { thread, ask: .Checkout { fetch: true } } }) }
+        if checkout.remote { s.errands.push(.Ask { request: .To { thread, ask: .Checkout { fetch: true } } }) }
     }
     s.look()
 }
@@ -451,7 +451,7 @@ priv fn file_rows(s: Screen, mut v: tui.View<Msg>, first: u64, end: u64) {
     for i in first..end {
         let line = p.timeline.lines[i]
         let on = p.focused && line.place is .Some && line.place == p.at
-        paint_line(mut v, line, 0, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if on { v.theme.selected } else { v.theme.base })
+        paint_line(mut v, line, Pictures {}, 0, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if on { v.theme.selected } else { v.theme.base })
         start += line.text.len() + 1
     }
 }

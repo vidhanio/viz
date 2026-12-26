@@ -89,14 +89,14 @@ kill -9 "$pid"; echo late"#, [side.clone()]).is_empty()
 
 /// Types `viz` and `line` on `side`.
 fn Site.sh(s: Site, side: str, line: str) -> str
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { sh(line)? }
 }
 
 /// Types it until it prints `want`, and returns that, or what it said after half a minute.
 fn Site.until(s: Site, side: str, line: str, want: str) -> str
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     let said = ""
     for _ in 0..600 {
@@ -109,7 +109,7 @@ fn Site.until(s: Site, side: str, line: str, want: str) -> str
 
 /// Works on `far` from `near`, through everything that can happen to a connection. Returns what was seen.
 priv fn Site.story(s: Site) -> Vec<str>
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     let slow = "--dir ${s.dir}/work slow"
     let out: Vec<str> = [s.connect()]
@@ -131,10 +131,16 @@ priv fn Site.story(s: Site) -> Vec<str>
 
     // All of it goes over the one connection, more than a request usually may hold.
     let moves = s.sh("near", "new --dir ${s.dir}/mine moves")?
+    let _ = s.run("echo kept >note")
+    let _ = s.sh("near", "send --attach ${s.dir}/note $moves look")?
+    out.push(s.until("near", "threads", "\tcompleted\tmock\tmoves")?)
     out.push(s.sh("near", "move --dir ${s.dir}/theirs $moves far")?)
     let _ = s.sh("near", "send $moves 'run wc -c <big; pwd'")?
     let landed = s.until("near", "show $moves", "3000000\n${s.dir}/far/worktrees/theirs-")?
     out.push(if landed.starts_with("3000000") { "moved" } else { landed })
+    out.push(s.attaches(moves)?)
+    // While it works it can't leave.
+    out.push(s.until("far", "threads", "\tcompleted\tmock\tmoves")?)
     // Its machine sends it back, and it is the thread that left.
     let lines = [std.text.split(line, "\t")[0].clone() for line in std.text.lines(s.sh("far", "threads")?) if line.contains("\tmoves\t") && !line.contains("@")]
     if lines.len() != 1 { out.push(s.sh("far", "threads")?); return out }
@@ -159,6 +165,21 @@ priv fn Site.story(s: Site) -> Vec<str>
     out
 }
 
+/// Attaches something to a thread that runs on `far`, and says of it what no header can carry. Returns all that `far` keeps then: what
+/// came with the thread, and this.
+priv fn Site.attaches(s: Site, thread: str) -> str needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { std.Malformed } {
+    let id = viz.types.ThreadId.new(std.num.parse_i64(thread) catch { std.Overflow { .. } => fail std.Malformed { at: 0 }, _ => ? })
+    provide { viz.client.Daemon.Socket("${s.dir}/near/viz.sock") } {
+        let answer: std.Result<viz.protocol.Reply, viz.client.Error> = try {
+            let meta = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: std.bytes.of_str("sent"), mime: "text/plain" })?
+            let lie = viz.protocol.Anchor { start: 0, end: 2, target: .Blob { digest: meta.digest, mime: "text/plain\r\nviz-dialect: 0", name: .Some("a\r\nb") } }
+            viz.client.Daemon.ask(.To { thread: id, ask: .Send { prompt: "it", anchors: [lie] } })?
+        }
+        if answer != .Ok(.Done) { return "$answer" }
+    }
+    s.run("cat far/blobs/sha256/*/* | sort | tr -d '\\n'")
+}
+
 /// Tells the story with the programs in `built`, and leaves nothing running. Returns what went otherwise than it should.
 priv fn troubles(built: str) -> Vec<str>
     needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { std.sys.IoError }
@@ -172,7 +193,8 @@ priv fn troubles(built: str) -> Vec<str>
     let seen: Vec<str> = site.story() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
     site.hang_up()
     let want = [
-        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "", "moved", "", "and back", "@near\tmoves", "", "far stops", "", "\trunning\t",
+        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "\tcompleted\tmock\tmoves", "", "moved", "keptsent",
+        "\tcompleted\tmock\tmoves", "", "and back", "@near\tmoves", "", "far stops", "", "\trunning\t",
         "as soon as it can", "offline", "\trunning\t", "", "\tcancelled\t", "\tcancelled\t",
     ]
     let out = ["step $i: ${seen[i]}" for i in 0..seen.len() if i >= want.len() || seen[i] != want[i]]

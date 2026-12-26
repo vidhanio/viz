@@ -4,7 +4,7 @@ namespace viz.run
 /// is unkind in the same way.
 pub struct Scripted {
     priv script: acp.Script
-    priv takes_instructions: bool
+    priv skills: acp.Skills
     priv unread: std.bytes.Bytes
     priv arriving: std.bytes.Bytes
     priv gone: bool
@@ -13,16 +13,16 @@ pub struct Scripted {
 }
 
 /// A harness that speaks only `version`.
-pub fn Scripted.new(seed: u64, takes_instructions: bool = true, version: acp.ProtocolVersion = .V2) -> Scripted {
+pub fn Scripted.new(seed: u64, version: acp.ProtocolVersion = .V2, skills: acp.Skills = .{}) -> Scripted {
     Scripted {
-        script: acp.Script.new(version, takes_instructions), takes_instructions, unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
+        script: acp.Script.new(version, skills), skills, unread: std.bytes.Bytes.new(), arriving: std.bytes.Bytes.new(), gone: false, rng: std.rand.seeded(seed),
     }
 }
 
 /// What `Process.exchange` does with a real harness.
 pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
     if session.take_redial() {
-        a.script = acp.Script.new(a.script.version(), a.takes_instructions)
+        a.script = acp.Script.new(a.script.version(), a.skills)
         a.unread.clear()
         a.arriving.clear()
         a.gone = false

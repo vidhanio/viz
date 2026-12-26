@@ -75,6 +75,9 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - A layer keeps mutable state in a `std.sync.Mutex`, even a linear one, with `into_inner` in its `defer` (`src/git/memory.blood`).
 - `cannot provide layer X in a non-entry function`: X needs a service provided in that same function. Provide that one from
   the test or `main` instead.
+- A route of `http` with a `:param` never gets to the worker lane, whatever its `BodyPlan`: the exchange itself has to answer. One that
+  ends in `*rest` does. `HttpStream` reads bodies up to 8 MiB unless `StreamConfig.max_body_bytes` says more; the request's own limit
+  can only lower that.
 - A `204` answer with a `Content-Length` is refused as malformed. The client is right.
 - Share state between tasks and request handlers with a service whose layer owns a `Shared<Mutex<..>>` (`src/daemon/desk.blood`).
   `sql.Db`, `SseHub` and `ServerHandle` all work from many tasks inside it.

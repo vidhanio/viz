@@ -51,7 +51,7 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
     }
     fn keep(move kept: Kept<viz.run.Process>) { keep_on(shelf, move kept) }
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened } {
-        if visit.prompt is .Some { return run_errand(shelf, visit)? }
+        if visit.prompt is .Some { return ask_aside(shelf, visit)? }
         let Kept { place, session, link, since } = open_on(shelf, visit.place)?
         let outcome = try {
             let ready = prepare(mut session, visit.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })?
@@ -77,7 +77,7 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
 
 /// Asks a harness something that is about no folder. It works in an empty one that is gone afterwards, so it finds nothing of the
 /// owner's, nor of viz's.
-priv fn run_errand(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { viz.workspace.NotOpened } {
+priv fn ask_aside(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { viz.workspace.NotOpened } {
     let scratch = std.r#test.TempDir.new_in(visit.place.cwd, "errand") catch { std.sys.IoError { kind, path } => fail viz.workspace.NotOpened { why: "$path: ${kind.message()}" } }
     defer std.r#test.TempDir.close_quiet(move scratch)
     let inside = viz.workspace.Visit { place: viz.run.Place { cwd: std.r#test.TempDir.path(scratch).clone(), ..visit.place.clone() }, ..visit.clone() }
@@ -144,8 +144,11 @@ fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64
 {
     let .Some(prompt) = visit.prompt else { return "" }
     let heard = viz.transcript.Transcript {}
-    session.run(viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: prompt.clone(), afresh: prompt.clone(), first: true })
+    session.run(
+        viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: viz.protocol.Written.plain(prompt), first: true },
+    )
     loop {
+        if session.is_ready() { session.prompt([.Text { text: prompt.clone() }]) }
         exchange(mut session)
         for step in session.take_steps() { if step is .Heard(news) { brush_off(mut session, news); let _ = heard.apply(news) } }
         let now = std.sys.Clock.now()

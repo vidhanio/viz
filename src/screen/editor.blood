@@ -6,9 +6,16 @@ struct Editor {
     picked: ui.doc.Selection
     /// A filter or a title: a newline becomes a space.
     one_line: bool
+    /// Words that stand for something attached, in order. They go as a whole, and the caret never lies within them.
+    pills: Vec<viz.protocol.Anchor> = []
+    /// The pills before each edit that can be taken back, and after each that can be repeated, the nearest last. The same words
+    /// typed by hand are only words.
+    past: Vec<Vec<viz.protocol.Anchor>> = []
+    future: Vec<Vec<viz.protocol.Anchor>> = []
 }
 
-priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 2_000 }
+priv const EDITS: u64 = 2_000
+priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: EDITS }
 
 @derive(Copy, Eq, Show)
 enum Way { Up, Down }
@@ -30,6 +37,111 @@ fn Editor.caret(e: Editor) -> u64 { e.picked.caret }
 
 fn Editor.is_empty(e: Editor) -> bool { e.doc.len() == 0 }
 
+fn Editor.of(said: viz.protocol.Written) -> Editor {
+    let e = Editor.new(said.text)
+    e.pills = said.anchors.clone()
+    e
+}
+
+/// Everything, with what is attached.
+fn Editor.written(e: Editor) -> viz.protocol.Written { viz.protocol.Written { text: e.text(), anchors: e.pills.clone() } }
+
+/// Replaces everything, attachments too, and forgets the history.
+fn Editor.load(mut e: Editor, said: viz.protocol.Written) { e = Editor { one_line: e.one_line, ..Editor.of(said) } }
+
+/// Replaces the text by what someone made of it elsewhere, and forgets the history. A pill whose words are still there stays one.
+fn Editor.rewrite(mut e: Editor, text: str) {
+    let old = e.text()
+    let pills = std.mem.take(mut e.pills)
+    e.set_text(text)
+    // Up to the first difference and from the last one on, everything is as it was.
+    let (head, tail) = common(old, text)
+    for p in pills {
+        if p.start < head && head < p.end { head = p.start }
+        if p.start < old.len() - tail && old.len() - tail < p.end { tail = old.len() - p.end }
+    }
+    let (old_tail, new_tail) = (old.len() - tail, text.len() - tail)
+    let from = head
+    for p in pills {
+        if p.end <= head { e.pills.push(p.clone()); continue }
+        if p.start >= old_tail { e.pills.push(viz.protocol.Anchor { start: p.start - old_tail + new_tail, end: p.end - old_tail + new_tail, target: p.target.clone() }); continue }
+        // In between, the same words may be there more than once: it is the one after as many others as before.
+        let words = old[p.start..p.end].clone()
+        let before = places(old, words, head, p.start).len()
+        let after = places(text, words, from, text.len())
+        if after.is_empty() { continue }
+        let start = after[std.num.min(before, after.len() - 1)]
+        // Whoever comes next belongs behind it.
+        from = start + words.len()
+        e.pills.push(viz.protocol.Anchor { start, end: from, target: p.target.clone() })
+    }
+    e.pills.sort_by_key { p => p.start }
+}
+
+/// How many bytes `a` and `b` have in common at the start, and how many after those at the end.
+priv fn common(a: str, b: str) -> (u64, u64) {
+    let least = std.num.min(a.len(), b.len())
+    let head = 0u64
+    while head < least && a.byte(head) == b.byte(head) { head += 1 }
+    head = a.floor_char_boundary(head)
+    let tail = 0u64
+    while tail < least - head && a.byte(a.len() - tail - 1) == b.byte(b.len() - tail - 1) { tail += 1 }
+    while a.floor_char_boundary(a.len() - tail) != a.len() - tail { tail -= 1 }
+    (head, tail)
+}
+
+/// Where `words` are in `text[from..to]`, none within another.
+priv fn places(text: str, words: str, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = from
+    while at + words.len() <= to && (try std.text.find(text[at..to], words)) is .Ok(next) {
+        out.push(at + next)
+        at += next + words.len()
+    }
+    out
+}
+
+/// Attaches `target` in place of `from..to`.
+fn Editor.attach(mut e: Editor, from: u64, to: u64, target: viz.protocol.Target) {
+    let words = e.words_for(target)
+    if !e.replace(from, to, words) { return }
+    let end = e.caret()
+    e.pills.push(viz.protocol.Anchor { start: end - words.len(), end, target: target.clone() })
+    e.pills.sort_by_key { p => p.start }
+}
+
+/// Takes away the first `bytes`.
+fn Editor.drop_first(mut e: Editor, bytes: u64) { let _ = e.replace(0, bytes, "") }
+
+/// What to call `target` here: another picture of the same name gets a number.
+priv fn Editor.words_for(e: Editor, target: viz.protocol.Target) -> str {
+    let text = e.text()
+    let label = target.label()
+    let words = label.clone()
+    let n = 1u64
+    while e.pills.any({ p => text[p.start..p.end] == words && p.target != target }) {
+        n += 1
+        words = "${label[..label.len() - 1]} $n]"
+    }
+    words
+}
+
+/// The nearest place that isn't within a pill: its end if `up`, or else its start.
+priv fn Editor.beside(e: Editor, at: u64, up: bool) -> u64 {
+    if e.pills.find({ p => p.start < at && at < p.end }) is .Some(p) { if up { p.end } else { p.start } } else { at }
+}
+
+/// Where a file is being named, and by what so far: `@` at the start of a word, up to the caret.
+fn Editor.mention(e: Editor) -> Option<(u64, str)> {
+    let text = e.text()
+    let caret = e.caret()
+    if e.picked.anchor != caret { return .None }
+    let start = caret
+    while start > 0 && !blank_at(text, before_letter(text, start)) { start = before_letter(text, start) }
+    if !text[start..caret].starts_with("@") || e.pills.any({ p => p.start < caret && p.end > start }) { return .None }
+    .Some((start, text[start + 1..caret].clone()))
+}
+
 /// Replaces everything and forgets the history.
 fn Editor.set_text(mut e: Editor, text: str) { e = Editor.new(text, e.one_line) }
 
@@ -45,12 +157,15 @@ fn ends(s: ui.doc.Selection) -> (u64, u64) { (std.num.min(s.anchor, s.caret), st
 
 fn Editor.select(mut e: Editor, picked: ui.doc.Selection) {
     let text = e.text()
-    e.picked = ui.doc.Selection { anchor: ui.doc.boundary(text, picked.anchor, .Before), caret: ui.doc.boundary(text, picked.caret, .After) }
+    let forward = picked.caret >= picked.anchor
+    // A selection takes a pill whole.
+    let caret = e.beside(ui.doc.boundary(text, picked.caret, .After), forward)
+    e.picked = ui.doc.Selection { anchor: if picked.anchor == picked.caret { caret } else { e.beside(ui.doc.boundary(text, picked.anchor, .Before), !forward) }, caret }
 }
 
 /// Puts the caret at `to`. With `extend` the text it passes over is selected.
 fn Editor.go(mut e: Editor, to: u64, extend: bool) {
-    let caret = ui.doc.boundary(e.text(), to, .Before)
+    let caret = e.beside(ui.doc.boundary(e.text(), to, .Before), to > e.picked.caret)
     e.picked = ui.doc.Selection { anchor: if extend { e.picked.anchor } else { caret }, caret }
 }
 
@@ -64,9 +179,18 @@ fn Editor.paste(mut e: Editor, raw: str) -> bool {
 }
 
 priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> bool {
-    let selection = ui.doc.Selection { anchor: from, caret: to }
+    let (first, last) = (std.num.min(from, to), std.num.max(from, to))
+    // What touches a pill takes all of it.
+    for p in e.pills { if p.start < last && p.end > first { first = std.num.min(first, p.start); last = std.num.max(last, p.end) } }
+    let selection = ui.doc.Selection { anchor: first, caret: last }
     let done = e.doc.apply(e.doc.rev(), .Replace { selection, text: text.clone() })
     let .Some(d) = done else { return false }
+    let gone = d.at + d.deleted_len
+    e.past.push(e.pills.clone())
+    if e.past.len() > EDITS { e.past.drop_front(1) }
+    e.future.clear()
+    e.pills = [if p.start >= gone { viz.protocol.Anchor { start: p.start - d.deleted_len + d.inserted_len, end: p.end - d.deleted_len + d.inserted_len, target: p.target.clone() } } else { p.clone() }
+        for p in e.pills if p.end <= d.at || p.start >= gone]
     e.go(d.at + d.inserted_len, false)
     true
 }
@@ -88,12 +212,11 @@ priv fn Editor.step(mut e: Editor, back: bool) -> bool {
     let last: Option<ui.doc.EditDelta> = .None
     loop {
         let before = e.text()
-        let step = e.doc.apply(e.doc.rev(), if back { .Undo } else { .Redo })
-        let .Some(d) = step else { break }
+        let .Some(d) = e.replay(back) else { break }
         let letter = if back { d.inserted_len == 0 && one_letter(before, d.at, d.deleted_len) } else { d.deleted_len == 0 && one_letter(e.text(), d.at, d.inserted_len) }
         if last is .Some(l) {
             let touches = if back { d.at + d.deleted_len == l.at } else { d.at == l.at + l.inserted_len }
-            if !letter || !touches { let _ = e.doc.apply(e.doc.rev(), if back { .Redo } else { .Undo }); break }
+            if !letter || !touches { let _ = e.replay(!back); break }
         }
         last = .Some(d)
         if !letter { break }
@@ -101,6 +224,15 @@ priv fn Editor.step(mut e: Editor, back: bool) -> bool {
     let .Some(d) = last else { return false }
     e.go(d.at + d.inserted_len, false)
     true
+}
+
+/// Takes back one edit, or repeats it, pills and all.
+priv fn Editor.replay(mut e: Editor, back: bool) -> Option<ui.doc.EditDelta> {
+    let done = e.doc.apply(e.doc.rev(), if back { .Undo } else { .Redo })
+    if done is .None { return .None }
+    let pills = std.mem.take(mut e.pills)
+    if back { e.pills = e.past.pop() ?? []; e.future.push(pills) } else { e.pills = e.future.pop() ?? []; e.past.push(pills) }
+    done
 }
 
 priv fn one_letter(text: str, at: u64, len: u64) -> bool {

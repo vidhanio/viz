@@ -11,7 +11,7 @@ pub struct Model {
     pub turns: Vec<viz.protocol.PastTurn> = []
     pub questions: Vec<viz.protocol.Question> = []
     /// What waits for the running turn.
-    pub followup: Option<str> = .None
+    pub followup: Option<viz.protocol.Written> = .None
     /// What the open thread's harness can be called to do.
     pub commands: Vec<acp.AvailableCommand> = []
     /// The turn that was told to stop.
@@ -41,7 +41,7 @@ pub fn Model.lost_sight(s: Model, thread: viz.store.Thread) -> bool { thread.mac
 
 pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
-pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question], followup: Option<str>, commands: [acp.AvailableCommand]) {
+pub fn Model.opened(mut s: Model, thread: viz.store.Thread, turns: [viz.protocol.PastTurn], questions: [viz.protocol.Question], followup: Option<viz.protocol.Written>, commands: [acp.AvailableCommand]) {
     if s.active != .Some(thread.id) { return }
     s.upsert(thread)
     s.turns = turns.to_vec()

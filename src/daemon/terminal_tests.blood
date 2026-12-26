@@ -11,7 +11,7 @@ printf 'default_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]
 for i in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >near/theme.toml
 printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$PWD" >bin/herdr
 printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
-printf '#!/bin/sh\nprintf "from the clipboard"\n' >bin/wl-paste
+printf '#!/bin/sh\n[ -e "%s/stuck" ] && exec sleep 30\nprintf "from the clipboard"\n' "$PWD" >bin/wl-paste
 chmod +x bin/herdr bin/pen bin/wl-paste
 "##
 
@@ -61,7 +61,7 @@ priv fn Site.drag(s: Site, text: str) needs { std.sys.Process } {
 
 /// Uses viz as someone at a terminal would. Returns what went otherwise than it should.
 priv fn Site.sitting(s: Site) -> Vec<str>
-    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
+    needs { http.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { cli.Usage, std.Malformed }
 {
     s.start("near")
     let id = s.sh("near", "new --dir ${s.dir}/work Reconnect")?
@@ -77,6 +77,18 @@ priv fn Site.sitting(s: Site) -> Vec<str>
     out.push(s.sees("Copied"))
     s.press(["C-v"])
     out.push(s.sees("from the clipboard"))
+    // A clipboard whose owner hangs is given up soon, and the keys pressed meanwhile are all there.
+    let _ = s.run("touch stuck")
+    s.press(["C-u", "C-v", "still here"])
+    out.push(s.sees("still here"))
+    let _ = s.run("rm stuck")
+    // Nor does an answer that nobody could want get into the prompt, however it arrives.
+    s.press(["C-u"])
+    s.press(["-l", "\u{1b}]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;"])
+    for _ in 0..12 { s.press(["-l", std.text.repeat("QUJD", 2_000)]) }
+    s.press(["-l", "\u{1b}\\all clear"])
+    out.push(s.sees("all clear"))
+    out.push(s.sees("QUJD", false))
     // The editor gets the terminal, and the prompt comes back changed.
     s.press(["C-u", "draft", "C-x", "e"])
     out.push(s.sees("draft, edited"))

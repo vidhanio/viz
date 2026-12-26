@@ -82,6 +82,7 @@ fn Workspace.take_in(mut w: Workspace, p: viz.protocol.Parcel, now: viz.types.Mo
     // It came again while its worktree is made. What will come of that can't be told yet.
     if w.building.contains(p.key) { return .Unknown }
     if w.harnesses.get_view(p.harness) is .None { return .Answered(refused("no harness is called ${p.harness}")) }
+    if p.turns.any({ past => !past.turn.asked().is_sound() }) { return .Answered(refused("what was attached to its prompts isn't where they say")) }
     let dir = match directory(p.site)? { .Ok(path) => path, .Err(why) => return .Answered(refused(why)) }
     let .Some(bundle) = p.bundle else {
         let at = viz.git.here(dir) catch { e => return .Answered(refused("$dir: ${e.message()}")) }

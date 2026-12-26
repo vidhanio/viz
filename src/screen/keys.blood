@@ -89,6 +89,8 @@ enum Choice {
     ForceClear { thread: viz.types.ThreadId, seen: viz.git.Seen }
     DeleteOnly(viz.types.ThreadId)
     DeleteAndClear(viz.types.ThreadId)
+    /// Attaches a file to the prompt, where it is being named.
+    File(str)
 }
 
 struct Bind {

@@ -2,15 +2,23 @@ namespace viz.daemon
 
 priv const ASK: u32 = 1
 priv const LISTEN: u32 = 2
+priv const KEEP: u32 = 3
+priv const FETCH: u32 = 4
+/// The longest request there is: a thread move can carry a whole repository bundle.
+priv const MAX_ASK: u64 = viz.protocol.LONGEST
 /// Blood's client gives up on a stream after a silent minute.
 priv const HEARTBEAT_MS: u64 = 15_000
 
 /// `POST /ask` takes a `Request` and answers with a `Reply`. `GET /updates` streams every `Update`,
-/// numbered: a client that sees a number skipped fell behind, and should open its thread again.
+/// numbered: a client that sees a number skipped fell behind, and should open its thread again. `POST /blobs` keeps its body and
+/// answers with a `BlobMeta`, and `GET /blobs/DIGEST` gives it back.
 layer Api: http.Exchange needs { http.SseHub } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         // An answer may have to wait for a harness or another machine, and nobody else should.
-        b.add_with_plan(.Post, "/ask", ASK, .Worker {})?
+        b.add_with_plan(.Post, "/ask", ASK, .Worker { max_bytes: .Some(MAX_ASK) })?
+        b.add_with_plan(.Post, "/blobs", KEEP, .Worker { max_bytes: .Some(viz.blobs.MAX_BYTES) })?
+        // With `:digest` it would never get to a worker.
+        b.add_with_plan(.Get, "/blobs/*digest", FETCH, .Worker {})?
         b.add(.Get, "/updates", LISTEN)?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -20,18 +28,36 @@ layer Api: http.Exchange needs { http.SseHub } {
     }
 }
 
-/// Answers `/ask`. The server's workers can't reach the desk, so they hand requests to clerks, who can.
+/// Answers everything else. The server's workers can't reach the desk, so they hand it to clerks, who can.
 layer Counter(jobs: std.sync.Channel<Job>): http.WorkerHandler {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if is_foreign(req) { return refuse_foreign() }
-        let request = req.json<viz.protocol.Request>() catch { http.Answered { answer } => return .Reply(answer) }
-        .Reply(match have_done(jobs, request) {
+        let wish = wish_of(meta.route_id, req) catch { http.Answered { answer } => return .Reply(answer) }
+        .Reply(match have_done(jobs, move wish) {
             .Some(.Reply(reply)) => http.Response.json(200, reply)
+            .Some(.Kept(kept)) => http.Response.json(200, kept)
+            .Some(.Fetched(.Some(blob))) => blob_response(blob)
+            .Some(.Fetched(.None)) => http.Response.error_json(viz.client.NOT_FOUND, "unknown", "there is no such blob")
             .Some(.Lost) => http.Response.error_json(viz.client.LOST, "lost", "another machine never answered")
             .Some(.Failed { why }) => http.Response.error_json(500, "storage", why)
             .None => http.Response.error_json(503, "closing", "viz is closing")
         })
     }
+}
+
+priv fn wish_of(route: u32, req: http.Request) -> Wish fails { http.Answered } {
+    match route {
+        KEEP => .Keep(viz.blobs.Blob { bytes: req.body_bytes().to_vec(), mime: req.header("content-type") ?? "", name: viz.client.named(req.header(viz.client.NAME)) })
+        FETCH => .Fetch(viz.blobs.Digest.parse(req.param(0) ?? "") catch { _ => fail http.Answered { answer: http.Response.error_json(400, "malformed", "a blob is called by its SHA-256 in hex") } })
+        _ => .Ask(req.json<viz.protocol.Request>()?)
+    }
+}
+
+priv fn blob_response(blob: viz.blobs.Blob) -> http.Response {
+    let name = ""
+    std.enc.push_percent(mut name, blob.name ?? "", .Component)
+    // Whatever a browser would make of it, it is only data.
+    http.Response.bytes(200, blob.bytes.clone()).with_content_type(blob.mime).with_header(viz.client.NAME, name).with_header("x-content-type-options", "nosniff")
 }
 
 /// Whether a client said it speaks another protocol. Those who don't say, like curl, are on their own.

@@ -8,6 +8,8 @@ priv enum Stage {
     /// Bringing the harness to the owner's picks.
     Tuning
     Idle
+    /// Set for a turn, and without its prompt yet.
+    Ready
     Working
     /// Told to stop, with until `kill_at` to do so.
     Stopping { kill_at: u64 }
@@ -56,7 +58,7 @@ pub fn Session.tune(mut s: Session, picks: [viz.settings.Pick]) requires s.is_fr
     }
 }
 
-/// Runs a turn, now or once the harness is ready.
+/// Runs a turn, now or once the harness is ready. It gets its prompt from `feed`.
 pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
     // What it said while nobody had asked it anything is no part of a turn, but what it can be asked still holds.
     s.steps.retain { step => step is .Commands(_) }
@@ -70,7 +72,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
     match command {
         .Cancel => match s.stage {
             // Without a prompt there is nothing to ask the harness to stop.
-            .Opening | .Tuning => s.die(.Cancelled)
+            .Opening | .Tuning | .Ready => s.die(.Cancelled)
             .Working => {
                 s.stage = .Stopping { kill_at: now + PATIENCE_NS }
                 s.hear(s.harness.cancel() catch { e => { s.break_off(why(e)); return } })
@@ -207,9 +209,24 @@ priv fn Session.advance(mut s: Session) fails { acp.Error } {
     let step = s.tuner.next(now) catch { e => { s.break_off(e.message()); return } }
     if step is .Some(change) { return s.harness.set(change)? }
     s.steps.push(.Settled(now))
-    s.stage = .Idle
+    s.stage = if s.next is .Some(_) { .Ready } else { .Idle }
+}
+
+/// Gives a harness that is ready for its turn the prompt. What that attaches is read only now that it is known what the harness takes.
+pub fn Session.feed(mut s: Session) needs { viz.blobs.Blobs } {
+    if !s.is_ready() { return }
+    let .Some(spec) = s.next else { return }
+    let blocks = spec.blocks(s.harness.capabilities().images) catch { std.sys.IoError { kind, path } => { s.break_off("$path: ${kind.message()}"); return } }
+    s.prompt(blocks)
+}
+
+/// Whether only the prompt is missing for the turn to begin.
+pub fn Session.is_ready(s: Session) -> bool { s.stage is .Ready }
+
+/// Begins the turn with `blocks` as its prompt.
+pub fn Session.prompt(mut s: Session, blocks: Vec<acp.ContentBlock>) requires s.is_ready() {
     let .Some(spec) = s.next.take() else { return }
-    let said = s.harness.prompt(if s.lost { spec.afresh } else { spec.prompt }, s.lost || spec.first)?
+    let said = s.harness.prompt_blocks(below(if s.lost { spec.whole } else { spec.missed }, blocks), s.lost || spec.first) catch { e => { s.break_off(why(e)); return } }
     s.lost = false
     s.stage = .Working
     s.hear(said)

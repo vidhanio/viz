@@ -128,3 +128,9 @@ fail at each step in turn and verify that retrying works and loses nothing.
 | Another machine's viz | The `viz.daemon.Links` service, only from the daemon: clients talk to the viz next door and nobody else. What may be asked of a thread there, and what silence means, is `viz.away` |
 | Logging | `viz.journal` over the `log` package. `log.Ring` catches lines in a test |
 | Secrets | `std.Redacted` |
+| Keeping bytes | `viz.blobs.Blobs`, by digest. `put_blob` and `get_blob` of `viz.client.Daemon` for clients. What is known of a blob is in the `blobs` table |
+| A prompt with things attached | `viz.protocol.Written`: text, and anchors to what some of its words stand for. `Spec.blocks` makes ACP's blocks of it, once the session is ready and says whether it takes images (`Session.feed`) |
+| Reading, scaling and measuring pictures | `image`. `viz.blobs.Blob.meta` tells what one is by its bytes, whatever its sender says |
+| Telling the terminal something that isn't a frame | `Screen.outbox`; what it answers comes out of `Replies.take` (`src/screen/replies.blood`), as the decoder drops long strings |
+| Doing something slow beside the screen | `Screen.errands`: a request (`.Ask`) or a picture to fetch and scale (`.Picture`). `run_errand` in `host.blood` does them, and tests call it too |
+| Asking another machine | `run_errand` in `src/daemon/links.blood`, also for what is owed: it brings along what the request attaches |

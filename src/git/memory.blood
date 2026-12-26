@@ -27,6 +27,11 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
             if std.sys.Fs.exists(said)? { Origin.parse(read(said)?) } else { .None }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
     }
+    fn list_files(from: str) -> Vec<str> fails { Error } {
+        try { if top_of(from)? is .Some(_) { [file.path.clone() for file in listing(from)?.files] } else { [] } } catch {
+            std.sys.IoError { kind, path } => fail unreadable(kind, path)
+        }
+    }
     fn branches(from: str) -> Vec<viz.types.BranchName> fails { Error } {
         try {
             let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository

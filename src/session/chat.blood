@@ -5,7 +5,7 @@ namespace viz.session
 @derive(Eq, Show)
 pub enum Remark {
     /// From the owner.
-    Asked { text: str }
+    Asked { said: viz.protocol.Written }
     /// From the bot to its owner.
     Said { text: str }
     /// What the bot heard or did elsewhere, in a few words.
@@ -23,7 +23,7 @@ pub fn Model.chat(s: Model) -> Vec<Remark> {
     for n in 0..s.turns.len() {
         let past = s.turns[n]
         match past.turn.source {
-            .None => out.push(.Asked { text: past.turn.prompt.clone() })
+            .None => out.push(.Asked { said: past.turn.asked() })
             .Some(source) => if heard(source, past.turn.prompt) is .Some(text) { out.push(.Elsewhere { text }) }
         }
         for entry in past.entries { if remark(entry, past.turn.source) is .Some(one) { out.push(one) } }

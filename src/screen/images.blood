@@ -1,0 +1,164 @@
+/// Pictures in the conversation. A terminal with Kitty's graphics gets the picture itself; any other terminal keeps it as a pill.
+namespace viz.screen
+
+/// The most cells one takes.
+priv const PICTURE_COLS: u64 = 48
+priv const PICTURE_ROWS: u64 = 12
+
+/// How many pixels a cell stands for. They vary, but a cell is about twice as high as it is wide everywhere.
+priv const CELL_WIDTH: u64 = 8
+priv const CELL_HEIGHT: u64 = 16
+
+/// Pixel density multiplier for pictures sent to a terminal that can show them.
+priv const DETAIL: u64 = 2
+
+/// The most base64 that fits one of Kitty's commands.
+priv const CHUNK: u64 = 4096
+
+/// Kitty reads the row and the column that a cell shows from these marks above it, in this order.
+priv const MARKS: [u32; 48] = [
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597, 0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+]
+
+/// Asks whether the terminal has Kitty's graphics, and whether it can put them in the place of text. Only newer ones know
+/// the second question.
+fn ask_graphics() -> Vec<str> { ["\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\", "\u{1b}_Ga=q,i=32,e=T,U=1\u{1b}\\"] }
+
+struct Pictures {
+    /// The terminal shows pictures itself.
+    kitty: bool = false
+    loaded: Vec<Picture> = []
+    /// Those that can't be had or shown.
+    broken: Vec<viz.blobs.Digest> = []
+    /// The one that was asked for last, until it is here.
+    awaited: Option<viz.blobs.Digest> = .None
+    /// What the terminal will know the next one by. Another viz in the same terminal should begin somewhere else.
+    next_id: u32 = 1
+}
+
+struct Picture {
+    digest: viz.blobs.Digest
+    /// What the terminal calls it, once it is one of the screen's.
+    id: u32 = 0
+    cols: u64
+    rows: u64
+    /// PNG payload waiting to be transmitted to the terminal.
+    unsent: Option<Vec<u8>>
+}
+
+fn Pictures.find(p: Pictures, digest: viz.blobs.Digest) -> Option<Picture> { p.loaded.find({ one => one.digest == digest }) }
+
+/// `bytes` as something to attach, if they are a picture that models take.
+fn picture_of(bytes: Vec<u8>) -> Option<viz.blobs.Blob> {
+    let header = image.probe(bytes, image.Caps.default())?
+    let mime = header.format.mime()
+    if viz.blobs.is_picture(mime) { .Some(viz.blobs.Blob { bytes: bytes.clone(), mime: mime.clone() }) } else { .None }
+}
+
+/// Asks for the next picture that the open thread shows, latest first, and forgets those of other threads. One at a time: it takes a
+/// while to come and to be scaled, and other errands wait behind it. Terminals without Kitty graphics keep pictures as pills.
+fn Screen.want_pictures(mut s: Screen) {
+    if !s.pictures.kitty { return }
+    let wanted: Vec<viz.blobs.Digest> = []
+    let n = s.model.turns.len()
+    while n > 0 {
+        n -= 1
+        for a in s.model.turns[n].turn.anchors { if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) && !wanted.contains(digest) { wanted.push(digest.clone()) } }
+    }
+    s.drop_pictures({ digest => !wanted.contains(digest) })
+    if s.pictures.awaited is .Some(_) { return }
+    let next = wanted.find({ digest => s.pictures.find(digest) is .None && !s.pictures.broken.contains(digest) })
+    let .Some(digest) = next else { return }
+    s.pictures.awaited = .Some(digest.clone())
+    s.errands.push(.Picture { digest })
+}
+
+/// Fetches a picture and makes it fit. `None` if it can't be had or shown.
+fn pictured(digest: viz.blobs.Digest) -> Option<Picture> needs { viz.client.Daemon } {
+    try {
+        let blob = viz.client.Daemon.get_blob(digest)? ?? fail std.NotFound {}
+        drawn(digest, blob.bytes)?
+    }
+}
+
+/// Takes in a fetched picture once the terminal supports Kitty graphics.
+fn Screen.got_picture(mut s: Screen, digest: viz.blobs.Digest, made: Option<Picture>) -> Effect {
+    if !s.pictures.kitty { return .None }
+    if s.pictures.awaited == .Some(digest.clone()) { s.pictures.awaited = .None }
+    if s.pictures.find(digest) is .Some { return .None }
+    if made is .Some(picture) { s.pictures.loaded.push(Picture { id: s.pictures.new_id(), ..picture.clone() }) } else { s.pictures.broken.push(digest.clone()) }
+    .Draw
+}
+
+/// The next number for a picture. It has to fit a colour, and 0 is none.
+priv fn Pictures.new_id(mut p: Pictures) -> u32 {
+    let id = p.next_id
+    p.next_id = id % 0xFFFFFF + 1
+    id
+}
+
+/// Forgets pictures, and has the terminal forget them.
+fn Screen.drop_pictures(mut s: Screen, which: |viz.blobs.Digest| -> bool) {
+    let left: Vec<Picture> = []
+    for picture in std.mem.take(mut s.pictures.loaded) {
+        if !which(picture.digest) { left.push(picture.clone()) }
+        else if picture.unsent is .None && s.pictures.kitty { s.outbox.push("\u{1b}_Ga=d,d=I,i=${picture.id},q=2\u{1b}\\") }
+    }
+    s.pictures.loaded = left
+}
+
+/// Hears what the terminal says of `ask_graphics`. `known` is one that has cells for pictures but may be too old to say so.
+fn Screen.hear_graphics(mut s: Screen, body: str, known: bool) -> Effect {
+    let able = body.starts_with("i=31;OK") && known || body.starts_with("i=32;OK") && body.contains("U=1")
+    if !able || s.pictures.kitty { return .None }
+    s.pictures = Pictures { kitty: true, next_id: s.pictures.next_id }
+    .Draw
+}
+
+/// What to tell the terminal before it can show what is on the screen, once for each picture.
+fn Screen.send_pictures(mut s: Screen) {
+    for picture in mut s.pictures.loaded {
+        if picture.unsent.take() is .Some(png) { sent(mut s.outbox, picture.id, picture.cols, picture.rows, png) }
+    }
+}
+
+/// The commands that hand the terminal a picture, each as long as it may be.
+priv fn sent(mut out: Vec<str>, id: u32, cols: u64, rows: u64, png: Vec<u8>) {
+    let data = std.enc.base64_str(png, .Standard)
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + CHUNK, data.len())
+        let head = if at == 0 { "a=T,U=1,i=$id,c=$cols,r=$rows,f=100,q=2," } else { "" }
+        out.push("\u{1b}_G${head}m=${if end < data.len() { 1u8 } else { 0u8 }};${data[at..end]}\u{1b}\\")
+        at = end
+    }
+}
+
+/// Scales a picture to the cells it gets. One that is small stays so.
+priv fn drawn(digest: viz.blobs.Digest, bytes: Vec<u8>) -> Picture fails { image.Error } {
+    let full = image.decode(bytes, image.Caps.default())?
+    let (w, h) = (full.w.to_u64(), full.h.to_u64())
+    // Whichever side is further over its share decides: `w / most_w` against `h / most_h`.
+    let (most_w, most_h) = (PICTURE_COLS * CELL_WIDTH, PICTURE_ROWS * CELL_HEIGHT)
+    let (part, whole) = if w <= most_w && h <= most_h { (1u64, 1u64) } else if w * most_h >= h * most_w { (most_w, w) } else { (most_h, h) }
+    let cols = in_cells(w * part, whole * CELL_WIDTH)
+    let rows = in_cells(h * part, whole * CELL_HEIGHT)
+    let (fine_w, fine_h) = (cols * CELL_WIDTH * DETAIL, rows * CELL_HEIGHT * DETAIL)
+    let png = image.png_encode(if w <= fine_w && h <= fine_h { full } else { image.resize(full, fine_w.to_u32(), fine_h.to_u32())? })?
+    Picture { digest: digest.clone(), cols, rows, unsent: .Some(png) }
+}
+
+/// `a / b` to the nearest whole cell, and never none.
+priv fn in_cells(a: u64, b: u64) -> u64 { std.num.max(1u64, (a + b / 2) / b) }
+
+/// Draws one row of Kitty Unicode placeholder cells on `ground`.
+fn Picture.paint(p: Picture, mut v: tui.View<Msg>, row: u64, ground: tui.Color) {
+    let cells = ""
+    for col in 0..p.cols {
+        cells.push("\u{10EEEE}")
+        for mark in [MARKS[row], MARKS[col]] { if std.text.Char.check(mark) is .Some(c) { cells.push_char(c) } }
+    }
+    v.span(cells, foreground: tui.Color.hex(p.id), background: ground)
+}

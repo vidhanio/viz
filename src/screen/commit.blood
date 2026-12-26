@@ -60,7 +60,7 @@ fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask, after: After = .Nothing)
     s.panel.trouble = ""
     s.panel.conflicts = .None
     s.doing = .Some(request.clone())
-    s.errands.push(Errand { request, after })
+    s.errands.push(.Ask { request, after })
     .Draw
 }
 
