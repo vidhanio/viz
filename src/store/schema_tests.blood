@@ -1,0 +1,235 @@
+/// Databases of older vizzes, brought up to date with what is in them, and what is left of one after a crash.
+namespace viz.store
+
+priv fn at(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
+/// Brings a new database as far as viz once had it, before migration `version`.
+priv fn migrate_before(version: i64) needs { sql.Db } fails { sql.Error } {
+    let older = [step.clone() for step in migrations() if step.version < version]
+    let _ = sql.migrate(older)?
+}
+
+/// A thread as every version could have stored it.
+priv fn old_thread(title: str) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ($title, '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
+}
+
+/// A turn that ended, as every version could have stored it.
+priv fn old_turn(thread: viz.types.ThreadId, prompt: str) -> viz.types.TurnId needs { sql.Db } fails { sql.Error } {
+    let turn = sql"INSERT INTO turns (thread, status, prompt, started_at, ended_at) VALUES ($thread, 'completed', $prompt, 2, 3) RETURNING id".scalar<viz.types.TurnId>()?
+    let _ = sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)".exec()?
+    turn
+}
+
+priv fn found(id: viz.types.ThreadId) -> viz.protocol.Thread needs { sql.Db } fails { sql.Error, std.NotFound } { thread(id)? ?? fail std.NotFound {} }
+
+/// Whether nothing in the database is broken or points nowhere.
+priv fn is_sound() -> bool needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"PRAGMA integrity_check")? == ["ok"] && sql.column<str>(sql"PRAGMA foreign_key_check")?.is_empty()
+}
+
+test "whichever version a database is from, all that was in it can still be read and carried on" {
+    for version in 2..migrations().len().to_i64() + 2 {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+            migrate_before(version)?
+            let thread = old_thread("old")?
+            let turn = old_turn(thread, "remember")?
+            let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, '{\"kind\":\"text\",\"text\":\"words\"}')".exec()?
+            let _ = sql"INSERT INTO timers (thread, due_at, name, cron, prompt) VALUES ($thread, 9, 'daily', '0 9 * * *', 'wake')".exec()?
+            migrate()?
+            assert is_sound()?
+            assert [(t.id, t.title.clone(), t.status) for t in threads()?] == [(thread, "old", .Some(viz.protocol.Status.Completed))]
+            let past = turns(thread, .None, 9)?
+            assert past.len() == 1 && past[0].asked() == viz.protocol.Written.plain("remember") && past[0].ending == .Some(viz.protocol.Ending { how: .Completed, at: at(3) })
+            assert entries(turn)? == [.Text { text: "words" }] && search("remember", 9)?.len() == 1
+            assert [t.prompt.clone() for t in timers()?] == ["wake"]
+            end_turn(start_turn(thread, "go on", .None, at(4))?, .Completed, at(5))?
+            assert turns(thread, .None, 9)?.len() == 2
+            // Being up to date already is fine.
+            migrate()?
+        }
+    }
+}
+
+test "a session from before each harness had its own goes on after an upgrade" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(3)?
+        let (used, fresh) = (old_thread("used")?, old_thread("fresh")?)
+        let _ = old_turn(used, "one")?
+        let last = old_turn(used, "two")?
+        let _ = sql"UPDATE threads SET session = 's1' WHERE id = $used".exec()?
+        migrate()?
+        let claude = viz.types.HarnessName.new("claude")
+        assert seat(used, claude)? is .Some(kept) && kept.session == .Some(acp.SessionId.new("s1")) && kept.seen == .Some(last)
+        assert seat(fresh, claude)? is .None
+    }
+}
+
+test "tools stored by their harness's title are still there after an upgrade" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(6)?
+        let turn = old_turn(old_thread("a")?, "go")?
+        let old = r#"{"kind":"tool","id":"1","title":"say \"hi\"","status":"completed"}"#
+        let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, $old)".exec()?
+        save_entry(turn, 1, .Text { text: "a title" })?
+        migrate()?
+        assert entries(turn)? == [
+            .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }, .Text { text: "a title" },
+        ]
+    }
+}
+
+test "a thread is listed with its settings after an upgrade that stops keeping how they are shown" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(9)?
+        let id = old_thread("a")?
+        let _ = sql"INSERT INTO seats (thread, harness, picks, shown) VALUES ($id, 'claude', '[{\"key\":\"model\",\"value\":\"big\"}]', '[{\"stale\":1}]')".exec()?
+        migrate()?
+        assert [s.value.clone() for s in found(id)?.settings.all] == ["big"]
+    }
+}
+
+test "a thread from before titles could be locked keeps the one its owner gave it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(10)?
+        let id = old_thread("named")?
+        migrate()?
+        assert !auto_rename_thread(id, "chosen")? && found(id)?.title == "named"
+    }
+}
+
+/// An order as it was written before threads could choose a base for their worktree.
+priv fn order_from_before(branch: str) -> str {
+    let rest = r#""site":{"is":"directory","path":"/there"},"harness":"claude","title":"far","picks":[]"#
+    "{\"key\":\"k\",\"branch\":$branch,$rest}"
+}
+
+test "an order that waited for another machine through an upgrade still asks for its branch" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(13)?
+        let (asked, plain) = (old_thread("asked")?, old_thread("plain")?)
+        let with_branch = order_from_before("\"fix/login\"")
+        let without = order_from_before("null")
+        let _ = sql"INSERT INTO away (thread, machine, standing, asked) VALUES ($asked, 'laptop', 'asked', $with_branch), ($plain, 'desk', 'asked', $without)".exec()?
+        migrate()?
+        for (thread, branch) in [(asked, true), (plain, false)] {
+            let due: Option<viz.git.NewWorktree> = if branch { .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) } else { .None }
+            assert away(thread)? is .Some(kept) && kept.standing is .Asked { order } && order.title == "far" && order.worktree == due
+        }
+    }
+}
+
+test "every thread has a key of its own to move by after an upgrade, and one that an order started keeps it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(15)?
+        let (a, b, ordered) = (old_thread("a")?, old_thread("b")?, old_thread("ordered")?)
+        let _ = sql"UPDATE threads SET started_as = 'order' WHERE id = $ordered".exec()?
+        migrate()?
+        let keys = [found(id)?.started_as.clone() for id in [a, b, ordered]]
+        assert keys[0] is .Some && keys[1] is .Some && keys[0] != keys[1]
+        assert keys[2] == .Some(viz.types.StartKey.new("order")) && thread_started_as(viz.types.StartKey.new("order"))? == .Some(ordered)
+    }
+}
+
+test "what waited through an upgrade has nothing attached, and a stop was for one thread" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(16)?
+        let (busy, far) = (old_thread("busy")?, old_thread("far")?)
+        let _ = sql"INSERT INTO inbox (thread, prompt, received_at, priority) VALUES ($busy, 'next', 3, 0)".exec()?
+        let _ = sql"INSERT INTO away (thread, machine, standing, far) VALUES ($far, 'laptop', 'stopping', 70)".exec()?
+        migrate()?
+        assert waiting(busy)? is .Some(next) && next.said == viz.protocol.Written.plain("next")
+        assert [one.standing.clone() for one in unsettled_away()?] == [viz.away.Standing.Stopping { far: viz.types.ThreadId.new(70), tree: false }]
+    }
+}
+
+@derive(sql.Row)
+priv struct Named { name: str, made: str }
+
+/// How a database is laid out, and how many rows are in each table. A new one has none but its migrations.
+priv fn dump() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for item in sql"SELECT name, COALESCE(sql, '') AS made FROM sqlite_master ORDER BY name".query_as<Named>()? {
+        out.push("${item.name}: ${item.made}")
+        // The index of words keeps its pages as it likes. That it finds nothing is in `traces`.
+        if !item.made.starts_with("CREATE") || !item.made.contains(" TABLE ") || item.name.contains("_fts_") { continue }
+        out.push("${item.name} has ${sql.unsafe_raw("SELECT count(*) FROM ${item.name}").scalar<i64>()?} rows")
+    }
+    out
+}
+
+/// What a story leaves behind in a database, and the numbers it was given.
+priv fn traces() -> Vec<str> needs { sql.Db } fails { sql.Error, Busy } {
+    let out: Vec<str> = ["${threads()?.len()} threads", "${timers()?.len()} timers", "${search("hello", 9)?.len()} hits"]
+    let new = NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("mock"), bot: .Some(viz.types.BotName.new("ava")) }
+    let id = create_thread(new, at(5))?
+    let turn = start_turn(id, "hello", .None, at(5))?
+    save_entry(turn, 0, .Text { text: "hello yourself" })?
+    let timer = add_reminder(id, at(5), "wake")?
+    enqueue(id, "next", .None, at(5))?
+    save_followup(id, .Some(viz.protocol.Written.plain("and this")), at(5))?
+    // A parent that isn't there is refused, so rows are still held to each other.
+    let orphan = try create_thread(NewThread { parent: .Some(viz.types.ThreadId.new(99)), bot: .None, ..new }, at(5))
+    out.push("$id $turn $timer ${search("hello", 9)?.len()} ${orphan is .Err}")
+    out
+}
+
+test "a wiped database is like a new one" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate()?
+        let fresh = dump()?
+        assert fresh.contains("threads has 0 rows") && fresh.contains("sqlite_sequence has 0 rows") && fresh.contains("prompt_fts has 0 rows")
+        let first = traces()?
+        for _ in 0..2 {
+            assert dump()? != fresh
+            wipe_for_tests()?
+            assert dump()? == fresh && is_sound()?
+            assert traces()? == first
+        }
+    }
+}
+
+/// How many turns ended in a database that is sound, each with its words.
+priv fn found_whole() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if !is_sound()? { return .None }
+    let ended = sql"SELECT count(*) FROM turns WHERE status = 'completed'".scalar<i64>()?
+    let whole = sql"SELECT count(*) FROM turns JOIN entries ON turn = turns.id WHERE status = 'completed'".scalar<i64>()?
+    if ended == whole { .Some(ended) } else { .None }
+}
+
+test "wherever a crash cuts off the log, the database is sound and has every turn that ended before" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-crash")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        // How long the log was when each turn had ended.
+        let saved: Vec<u64> = []
+        let base: Vec<u8> = []
+        let log: Vec<u8> = []
+        provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
+            migrate()?
+            let thread = create_thread(NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at(1))?
+            saved.push(std.sys.Fs.read("$dir/viz.db-wal")?.len())
+            for _ in 0..4 {
+                let turn = start_turn(thread, "prompt", .None, at(1))?
+                save_entry(turn, 0, .Text { text: "some words" })?
+                end_turn(turn, .Completed, at(1))?
+                saved.push(std.sys.Fs.read("$dir/viz.db-wal")?.len())
+            }
+            base = std.sys.Fs.read("$dir/viz.db")?
+            log = std.sys.Fs.read("$dir/viz.db-wal")?
+        }
+        let cut = saved[0]
+        while cut <= log.len() {
+            std.sys.Fs.write("$dir/cut.db", base)?
+            std.sys.Fs.write("$dir/cut.db-wal", log[..cut].to_vec())?
+            let _ = try std.sys.Fs.remove("$dir/cut.db-shm")
+            let whole = provide { sql.sqlite.Open("$dir/cut.db", .{}) } { found_whole()? }
+            let due = [len for len in saved[1..] if len <= cut].len()
+            assert whole == .Some(due.to_i64())
+            // Never a page's length, so that cuts fall in the middle of things.
+            cut += 1337
+        }
+        assert saved.len() == 5 && saved[4] == log.len()
+    }
+}
