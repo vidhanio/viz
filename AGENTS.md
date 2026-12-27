@@ -15,10 +15,11 @@ Blood, with no accounts and no central hub.
 
 ## Dev loop
 
-1. Read the note below that fits the task. New to Blood? `blood guide list`, then `language`, `style` and `traps`.
+1. New to Blood? `blood guide list`, then `language`, `style` and `traps`.
 2. Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`.
 3. `blood check`, then `blood test -k TEXT` for the tests nearby. **Test a promise at the lowest place that can break it. If the promise
-   is about parts working together, tell a story.** Every feature needs a story.
+   is about parts working together, tell a story.** Every feature needs a story. `foo_tests.blood` sits beside `foo.blood` and needs no
+   more of viz than it does; whole-viz stories are in `src/daemon/stories/` and `src/screen/stories/`.
 4. `tools/tui` opens a private viz to try, and `tools/tui --capture 140 34 C-p` prints a frame of it.
 5. `tools/gate` before every commit: every line must say `ok`. Add `--deep` for changes to tasks, processes or storage.
 
@@ -26,12 +27,5 @@ Never touch `~/.local/state/viz` or a running viz.
 
 ## Read when you need it
 
-| Note | When |
-|---|---|
-| [notes/code.md](notes/code.md) | Changing code: the rules, how requests and machines work, what is already built |
-| [notes/testing.md](notes/testing.md) | Writing a test, or the gate fails: fakes, proofs, real terminals, `ssh` and Discord |
-| [notes/blood.md](notes/blood.md) | Blood refuses something or acts strangely: pitfalls by topic |
-| [PLAN.md](PLAN.md) | Why it is built this way, what the owner decided, and what's next |
-| [README.md](README.md) | How it is used and configured |
-
-Something new to remember goes in the note it fits, not here. Delete what stops being true.
+- [PLAN.md](PLAN.md): why it is built this way, what the owner decided, and what's next.
+- [README.md](README.md): how it is used and configured.
