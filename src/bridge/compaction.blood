@@ -11,7 +11,7 @@ struct Room {
 }
 
 /// The harness says how a compaction is going.
-fn Room.compacting(mut r: Room, id: acp.CompactionId, status: acp.CompactionStatus, error: Option<str>) -> News {
+fn Room.compacting(mut r: Room, id: acp.CompactionId, status: acp.CompactionStatus, error: Option<str>) -> viz.transcript.News {
     r.tells = true
     .Compaction { id: id.clone(), state: match status {
         .Completed => .Done
@@ -22,7 +22,7 @@ fn Room.compacting(mut r: Room, id: acp.CompactionId, status: acp.CompactionStat
 }
 
 /// The harness says how full the context is. Nothing but a compaction takes more than half out of it.
-fn Room.now(mut r: Room, usage: acp.Usage) -> Vec<News> {
+fn Room.now(mut r: Room, usage: acp.Usage) -> Vec<viz.transcript.News> {
     let before = std.mem.replace(mut r.used, .Some(usage.used)) ?? 0
     if r.tells || usage.used == 0 || usage.used >= before / 2 { return [.Context(usage.clone())] }
     r.noticed += 1

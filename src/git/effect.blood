@@ -6,7 +6,7 @@ pub service Git {
     /// Root of the main repository around `dir`, even from one of its worktrees. `None` outside Git.
     fn root(dir: str) -> Option<str> fails { Error }
     /// Where the repository around `dir` was cloned from. `None` if it wasn't.
-    fn origin(dir: str) -> Option<Origin> fails { Error }
+    fn origin(dir: str) -> Option<viz.types.Origin> fails { Error }
     /// Every file under `dir` that isn't ignored, as seen from there. None outside Git.
     fn list_files(dir: str) -> Vec<str> fails { Error }
     /// Local branches that can serve as bases.
@@ -66,7 +66,7 @@ pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock
     fn root(from: str) -> Option<str> fails { Error } {
         try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn origin(from: str) -> Option<Origin> fails { Error } {
+    fn origin(from: str) -> Option<viz.types.Origin> fails { Error } {
         try { cloned_from(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn list_files(from: str) -> Vec<str> fails { Error } {

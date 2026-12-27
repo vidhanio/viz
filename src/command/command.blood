@@ -154,7 +154,7 @@ priv fn window_text(window: Option<viz.limits.Window>) -> str needs { std.sys.Cl
 }
 
 /// A thread in the list. If its machine was `lost`, nobody knows how it is doing.
-priv fn thread_line(t: viz.store.Thread, lost: bool) -> str {
+priv fn thread_line(t: viz.protocol.Thread, lost: bool) -> str {
     let status = if lost { "offline" } else if t.status is .Some(status) { "$status" } else { "new" }
     let harness = if t.machine is .Some(machine) { "${t.harness}@$machine" } else { "${t.harness}" }
     let parent = if t.parent is .Some(id) { "$id" } else { "-" }
@@ -163,7 +163,7 @@ priv fn thread_line(t: viz.store.Thread, lost: bool) -> str {
     "${t.id}\t$status\t$harness\t${t.title}\t$parent\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}$suffix"
 }
 
-priv fn cost_line(costs: viz.store.Costs) -> str {
+priv fn cost_line(costs: viz.protocol.Costs) -> str {
     let parts: Vec<str> = []
     if costs.own is .Some(cost) { parts.push("Cost: ${viz.session.cost_amount(cost.amount)} ${cost.currency}") }
     if !costs.tree.is_empty() { parts.push("Tree cost: ${viz.session.tree_cost(costs)}") }
@@ -252,7 +252,7 @@ fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
     if !said.is_empty() { words = said }
     let until = if past.turn.ending is .Some(ending) { ending.at } else { now }
     let took = viz.session.elapsed_text(until.ms - past.turn.started_at.ms)
-    let why = if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { ": $error" } else { "" }
+    let why = if past.turn.ending is .Some(viz.protocol.Ending { how, .. }) && how.owner_error() is .Some(error) { ": $error" } else { "" }
     let now_doing = if doing.is_empty() { "" } else { " · $doing" }
     let head = "*${past.turn.status()}$why · $took · $calls ${if calls == 1 { "tool" } else { "tools" }}$now_doing*"
     if words.is_empty() { head } else { "$head\n\n$words" }
@@ -345,8 +345,8 @@ fn turn_text(turns: [viz.protocol.PastTurn], n: u64) -> str {
         })
     }
     match past.turn.ending {
-        .Some(viz.store.Ending { how: .Completed, .. }) => {}
-        .Some(viz.store.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { parts.push("**Failed:** $error") }
+        .Some(viz.protocol.Ending { how: .Completed, .. }) => {}
+        .Some(viz.protocol.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { parts.push("**Failed:** $error") }
         _ => parts.push("*${past.turn.status()}*")
     }
     "${std.text.join(parts, "\n\n")}\n"

@@ -1231,7 +1231,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Search { query: "hello world" },
         .Files { from: "/repo", on: .Some(laptop.clone()), dir: .Some("/repo"), query: "screen" },
         .FilesHere { site: .Directory { path: "/repo" }, query: "screen" },
-        .Host { order: viz.away.Order {
+        .Host { order: viz.protocol.Order {
             key: viz.types.StartKey.new("k"), site: .Directory { path: "/repo" }, worktree: .Some(worktree),
             harness: .Some(mock.clone()), title: "t", picks: [],
         } },

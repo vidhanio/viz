@@ -87,45 +87,6 @@ pub struct Capabilities {
     pub delete: bool = false
 }
 
-/// What happens in a turn.
-@derive(Eq, Show)
-pub enum News {
-    /// More of a message, if it says which. Without an id it goes on with whatever was said last.
-    Text { id: Option<acp.MessageId> = .None, text: str }
-    /// The same for what it thinks. A thought may have the id of a message, and is another thing.
-    Thought { id: Option<acp.MessageId> = .None, text: str }
-    /// A message or a thought now says this instead, or nothing any more.
-    Rewritten { id: acp.MessageId, thinking: bool, text: str }
-    /// A tool call started or changed. This is all of it, as it is now. It has `output` once it is over, only the end of it if `truncated`.
-    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, output: Option<str> = .None, truncated: bool = false }
-    /// All of a plan, as it is now.
-    Plan { id: acp.PlanId, plan: viz.transcript.Plan }
-    /// This plan was dropped, if there was one.
-    PlanRemoved(acp.PlanId)
-    /// A child session began, or changed. This is all of it, as it is now.
-    Subagent(acp.SubagentUpdate)
-    /// More of a message to or from another session, or the `whole` of it: in a child that was announced, or in viz's own. Without an
-    /// id it goes on with whatever that session said last.
-    SubagentMessage { session: acp.SessionId, message_id: Option<acp.MessageId>, text: str, whole: bool = false }
-    /// How full the context is, and what the session has cost.
-    Context(acp.Usage)
-    /// A title the harness chose for its session.
-    Title(str)
-    /// Something the owner should know now. It is no part of the conversation.
-    Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
-    Compaction { id: acp.CompactionId, state: viz.transcript.Compaction }
-    /// What the turn that is about to end took.
-    Took(acp.Tokens)
-    Permission { id: jsonrpc.Id, title: str, description: Option<str>, choices: Vec<acp.Choice> }
-    Form { id: jsonrpc.Id, message: str, schema: str }
-    /// It wants the owner to go to a page.
-    Url { id: jsonrpc.Id, elicitation_id: acp.ElicitationId, message: str, url: str }
-    /// The owner is done at that page, whether or not the question was answered. The turn goes on as before.
-    ElicitationComplete(acp.ElicitationId)
-    /// It no longer waits for an answer to this `Permission`, `Form` or `Url`, and may use the id for another one.
-    Withdrawn(jsonrpc.Id)
-}
-
 /// What a harness says.
 @derive(Eq, Show)
 pub enum Said {
@@ -135,7 +96,7 @@ pub enum Said {
     Settings
     /// The owner can call it to do these now, and nothing else.
     Commands(Vec<acp.AvailableCommand>)
-    News(News)
+    News(viz.transcript.News)
     /// This tool is done and may have written files. Once, as long as it isn't started again.
     Wrote(acp.ToolCallId)
     /// What it does changed. `Idle` ends the turn: the rest from something older isn't told while a prompt waits.
@@ -285,7 +246,7 @@ fn text_of(blocks: [acp.Open<acp.ContentBlock>]) -> str {
 }
 
 /// A plan, all of it, in either form.
-fn planned(plan: acp.Plan) -> News {
+fn planned(plan: acp.Plan) -> viz.transcript.News {
     .Plan { id: plan.id(), plan: match plan {
         .Items { entries, .. } => .Items(acp.Open.known(entries.clone()))
         .Markdown { content, path, .. } => .Markdown { content: content.clone(), path: path.clone() }
@@ -322,7 +283,7 @@ fn instructions(brief: Option<str>, takes: bool) -> Option<acp.SystemPrompt> {
 }
 
 /// Who viz is, for agents.
-fn this_client() -> acp.Implementation { acp.Implementation { name: "viz", version: viz.VERSION.clone() } }
+fn this_client() -> acp.Implementation { acp.Implementation { name: "viz", version: viz.types.VERSION.clone() } }
 
 /// Whether asking the agent something worked. A request that couldn't be sent is just not sent.
 fn did_send(what: Result<jsonrpc.Id, acp.Error>) -> bool {
@@ -348,7 +309,7 @@ fn is_ours(scope: acp.ElicitationScope, session: Option<acp.SessionId>, waits: j
 const TITLE_MAX: u64 = 80
 
 /// A title the harness chose, unless it is empty.
-fn title_news(update: acp.SessionInfoUpdate) -> Vec<News> {
+fn title_news(update: acp.SessionInfoUpdate) -> Vec<viz.transcript.News> {
     let .Set(title) = update.title else { return [] }
     let joined = std.text.join(std.text.split_whitespace(title), " ")
     if joined.is_empty() { return [] }
@@ -357,6 +318,6 @@ fn title_news(update: acp.SessionInfoUpdate) -> Vec<News> {
 }
 
 /// A notice the harness sent.
-fn notice_news(notice: acp.Notice) -> News {
+fn notice_news(notice: acp.Notice) -> viz.transcript.News {
     .Notice { severity: notice.severity.clone(), title: notice.title.clone(), description: notice.description.clone() }
 }

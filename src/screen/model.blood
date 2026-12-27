@@ -37,7 +37,7 @@ enum Menu {
     Edits(Option<viz.types.BranchName>)
     /// Choices of the setting `key`.
     Values { key: str }
-    Results { hits: Vec<viz.store.Hit> }
+    Results { hits: Vec<viz.protocol.Hit> }
     Argument(Command)
     /// The message of a commit of these files, as they were seen when it was begun.
     Message { seen: viz.git.Seen, paths: Vec<str> }

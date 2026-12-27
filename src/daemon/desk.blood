@@ -19,7 +19,7 @@ service Desk {
     fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.workspace.Step fails { sql.Error }
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error }
     fn overheard(machine: viz.types.MachineName, update: viz.protocol.Update) fails { sql.Error }
-    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error }
+    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.protocol.Thread>) fails { sql.Error }
     fn lost(machine: viz.types.MachineName)
     fn owed() -> Vec<viz.workspace.Errand> fails { sql.Error }
     /// Notes a blob whose bytes are safe.
@@ -36,7 +36,7 @@ service Desk {
     /// `change` is what the step did to files.
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error }
     /// `change` is what happened to files after the last step.
-    fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error }
+    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>) fails { sql.Error }
     fn close()
 }
 
@@ -124,7 +124,7 @@ layer OpenDesk(
             s.pass_on(config, mail, starts, server)
         }
     }
-    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) fails { sql.Error } {
+    fn reunited(machine: viz.types.MachineName, threads: Vec<viz.protocol.Thread>) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.reunited(machine, threads)?
             s.pass_on(config, mail, starts, server)
@@ -179,7 +179,7 @@ layer OpenDesk(
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s => s.workspace.follow(turn, step, change, now())? }
     }
-    fn ended(turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>) fails { sql.Error } {
+    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
             wrap_up(mut s.workspace, turn, end, change)?
             s.pass_on(config, mail, starts, server)

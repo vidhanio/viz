@@ -30,7 +30,7 @@ fn Workspace.redo_turns(mut w: Workspace, id: viz.types.ThreadId) -> viz.protoco
     .Redone { prompt: if turns.is_empty() { viz.protocol.Written.plain("") } else { turns[0].asked() }, restored }
 }
 
-priv fn Workspace.rewound(mut w: Workspace, thread: viz.store.Thread) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.rewound(mut w: Workspace, thread: viz.protocol.Thread) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     w.updates.push(.In { thread: thread.id, event: .Rewound })
     w.thread_changed(thread.id)?
     // The files are others' too.

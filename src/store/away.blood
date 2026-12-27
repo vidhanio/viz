@@ -14,7 +14,7 @@ priv struct AwayRow { thread: viz.types.ThreadId, machine: viz.types.MachineName
 priv fn AwayRow.read(row: AwayRow) -> Away fails { sql.Error } {
     let standing: viz.away.Standing = match (row.asked, row.far) {
         (.Some(asked), .None) => {
-            let order = std.json.decode<viz.away.Order>(asked) catch { _ => fail sql.Error.Decode }
+            let order = std.json.decode<viz.protocol.Order>(asked) catch { _ => fail sql.Error.Decode }
             if row.standing == "asking" { .Asking { order } } else { .Asked { order } }
         }
         (.None, .Some(far)) => if row.standing == "stopping" { .Stopping { far, tree: row.stop_tree } } else { .There { far } }
@@ -24,7 +24,7 @@ priv fn AwayRow.read(row: AwayRow) -> Away fails { sql.Error } {
 }
 
 /// Makes the thread that stands here for the one `order` starts on `machine`.
-pub fn create_away(new: NewThread, machine: viz.types.MachineName, order: viz.away.Order, now: viz.types.Moment) -> viz.types.ThreadId
+pub fn create_away(new: NewThread, machine: viz.types.MachineName, order: viz.protocol.Order, now: viz.types.Moment) -> viz.types.ThreadId
     needs { sql.Db } fails { sql.Error }
 {
     let asked = std.json.encode(order)
@@ -82,7 +82,7 @@ pub fn restart_away() needs { sql.Db } fails { sql.Error } {
 }
 
 /// Lists `there`, a thread of `machine` that is new to us.
-pub fn adopt_away(machine: viz.types.MachineName, there: Thread) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+pub fn adopt_away(machine: viz.types.MachineName, there: viz.protocol.Thread) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     let new = NewThread { title: there.title.clone(), repo: there.repo.clone(), cwd: there.cwd.clone(), harness: there.harness.clone() }
     sql.tx_write { tx =>
         let id = tx.scalar<viz.types.ThreadId>(insert_thread(new, there.updated_at))?
@@ -93,7 +93,7 @@ pub fn adopt_away(machine: viz.types.MachineName, there: Thread) -> viz.types.Th
 
 /// Keeps how `thread` looks on `machine`, where it belongs, for lists and for when that can't be reached. If it never worked for
 /// anybody over there, whoever asked for it here is still its parent.
-pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, there: Thread) needs { sql.Db } fails { sql.Error } {
+pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, there: viz.protocol.Thread) needs { sql.Db } fails { sql.Error } {
     let shown = std.json.encode(there.settings)
     let costs = std.json.encode(there.costs)
     sql.tx_write { tx =>

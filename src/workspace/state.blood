@@ -116,7 +116,7 @@ pub fn Workspace.fire_timers(mut w: Workspace, now: viz.types.Moment) -> Option<
     if left.is_empty() { .None } else { .Some(left[0].due_at) }
 }
 
-priv fn Workspace.fire(mut w: Workspace, timer: viz.store.Timer, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.fire(mut w: Workspace, timer: viz.protocol.Timer, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     w.deliver(timer.thread, timer.prompt, .Some(timer.source()), now)?
 }
 
@@ -141,7 +141,7 @@ pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.
 }
 
 /// The harness running `turn` did something.
-pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.bridge.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db, std.Log } fails { sql.Error } {
+pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.transcript.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db, std.Log } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     let thread = w.live[i].thread
     match news {
@@ -228,7 +228,7 @@ pub fn Workspace.changed(mut w: Workspace, turn: viz.types.TurnId, tool: Option<
 }
 
 /// The run of `turn` is over and its process is gone.
-pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.store.End, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+pub fn Workspace.ended(mut w: Workspace, turn: viz.types.TurnId, end: viz.protocol.End, now: viz.types.Moment) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     w.save_streamed(i)?
     viz.store.end_turn(turn, end, now)?
@@ -301,17 +301,17 @@ priv fn Workspace.has_questions(w: Workspace, id: viz.types.ThreadId) -> bool {
     if w.find(id) is .Some(i) { !w.live[i].questions.is_empty() } else { false }
 }
 
-fn Workspace.annotate(w: Workspace, mut thread: viz.store.Thread) {
+fn Workspace.annotate(w: Workspace, mut thread: viz.protocol.Thread) {
     if thread.machine is .None { thread.waiting = w.has_questions(thread.id) }
 }
 
-fn Workspace.list_threads(w: Workspace) -> Vec<viz.store.Thread> needs { sql.Db } fails { sql.Error } {
+fn Workspace.list_threads(w: Workspace) -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
     let all = viz.store.threads()?
     for t in mut all { w.annotate(mut t) }
     all
 }
 
-fn Workspace.listed(w: Workspace, id: viz.types.ThreadId) -> Option<viz.store.Thread> needs { sql.Db } fails { sql.Error } {
+fn Workspace.listed(w: Workspace, id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
     let .Some(t) = viz.store.listed(id)? else { return .None }
     let shown = t.clone()
     w.annotate(mut shown)

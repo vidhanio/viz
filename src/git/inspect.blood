@@ -1,0 +1,170 @@
+namespace viz.git
+
+/// How many commits are listed.
+const LISTED: u64 = 30
+
+/// Moments of a checkout's files.
+@derive(Eq, Show)
+pub enum Point {
+    /// As they are, new ones too. Never gets in the way of a turn that is being followed.
+    Now
+    /// As last committed.
+    Head
+    /// Where the branch left its base. Without a base, the last commit.
+    Fork
+    At(viz.types.CommitId)
+    /// Before a commit. There were none before the first.
+    Before(viz.types.CommitId)
+}
+
+/// Where a branch goes, and the commit it left from.
+struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId, local: bool }
+
+/// The branches that one may go into: what `gh` and others remember for it, or else the main one, by the names it has.
+fn goals(told: Option<str>) -> Vec<str> { if told is .Some(name) { [name.clone()] } else { ["main", "master"] } }
+
+fn Index.files(w: Index, at: Point) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    match at {
+        .Now => w.now()?
+        .Head => w.files_of(commit_at(w.top, "HEAD")?)?
+        .Fork => w.files_of(if w.joins()? is .Some(base) { .Some(base.fork) } else { commit_at(w.top, "HEAD")? })?
+        .At(id) => w.files_of(.Some(w.known(id)?))?
+        .Before(id) => w.files_of(commit_at(w.top, "${w.known(id)?}^")?)?
+    }
+}
+
+priv fn Index.known(w: Index, id: viz.types.CommitId) -> viz.types.CommitId needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    commit_at(w.top, "$id")? ?? fail Error.NoCommit { id: id.clone() }
+}
+
+fn Index.files_of(w: Index, commit: Option<viz.types.CommitId>) -> Tree needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = if commit is .Some(id) { ["rev-parse", "--verify", "$id^{tree}"] } else { ["hash-object", "-t", "tree", "/dev/null"] }
+    tree_id(run_git(w.top, args)?.stdout)?
+}
+
+/// A snapshot apart from the thread's own, whose index is busy while a turn runs. It begins from the owner's index every time, as
+/// that knows best which files Git tracks now.
+fn Index.now(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let room = w.room()?
+    defer std.r#test.TempDir.close_quiet(move room)
+    w.inside(room).capture()?
+}
+
+fn Index.checkout(w: Index) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let branch = branch_of(w.top)?
+    let head = commit_at(w.top, "HEAD")?
+    let tree = w.now()?
+    let last = w.files_of(head)?
+    let changed = w.diff(["--name-only", "-z", last.id.clone(), tree.id.clone(), "--"])?
+    let dirs = std.text.lines(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])?.stdout)
+    let joined = w.joins()?
+    let into: Option<Destination> = if joined is .Some(j) {
+        .Some(Destination { name: j.name.clone(), tip: j.tip.clone(), holder: if j.local { worktree_of_branch(w.top, j.name)? } else { .None } })
+    } else { .None }
+    let base: Option<Base> = if joined is .Some(j) {
+        let drift = drift_from(w.top, "${j.tip}")?
+        let merged = drift.ahead == 0 || (branch is .Some(b) && head is .Some(h) && recorded(w.top, b, j.tip)? == .Some(h.clone()))
+        let noop = !merged && head is .Some(h) && merge_tree_is_noop(w.top, j.tip, h, j.fork)?
+        .Some(Base { name: j.name.clone(), drift, merged, noop, local: j.local })
+    } else { .None }
+    Checkout {
+        root: w.top.clone()
+        ignored: if dirs.len() == 2 && dirs[0] != dirs[1] {
+            [p.clone() for p in std.text.split(run_git(w.top, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?.stdout, "\0") if !p.is_empty()]
+        } else { [] }
+        linked: dirs.len() == 2 && dirs[0] != dirs[1]
+        base
+        upstream: if branch is .Some(name) { upstream_of(w.top, name)? } else { .None }
+        remote: if branch is .Some(name) { remote_of(w.top, name)? is .Some(_) } else { false }
+        uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()]
+        staged: !w.staged(last)?.is_empty()
+        commits: if head is .Some(_) { log(w.top, if joined is .Some(j) { .Some(j.fork) } else { .None })? } else { [] }
+        seen: Seen { into, branch, head, tree }
+    }
+}
+
+/// What the branch goes into, if that is there and has something in common with it.
+fn Index.joins(w: Index) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(branch) = branch_of(w.top)? else { return .None }
+    let head = commit_at(w.top, "HEAD")? ?? return .None
+    for said in goals(asks(w.top, ["config", "--get", "branch.$branch.gh-merge-base"])?) {
+        let name = viz.types.BranchName.parse(said) catch { viz.types.BadName {} => continue }
+        if name == branch { return .None }
+        for (place, local) in [("refs/heads", true), ("refs/remotes/origin", false)] {
+            let .Some(tip) = commit_at(w.top, "$place/$name")? else { continue }
+            let .Some(fork) = asks(w.top, ["merge-base", "HEAD", "$tip"])? else { continue }
+            let common = commit_id(fork)?
+            let prior = recorded(w.top, branch, tip)?
+            let start = if prior is .Some(id) && is_ancestor(w.top, common, id)? && is_ancestor(w.top, id, head)? { id.clone() } else { common }
+            return .Some(Joined { name, tip, fork: start, local })
+        }
+    }
+    .None
+}
+
+/// The branch checked out around `dir`. `None` outside Git too.
+fn branch_of(dir: str) -> Option<viz.types.BranchName> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let said = asks(dir, ["symbolic-ref", "--quiet", "HEAD"]) catch { Error.OutsideRepository => return .None, _ => ? }
+    let .Some(name) = said else { return .None }
+    let short = name.strip_prefix("refs/heads/") ?? fail Error.InvalidOutput { what: "git symbolic-ref" }
+    .Some(viz.types.BranchName.parse(short) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git symbolic-ref" } })
+}
+
+/// How far the branch is from its namesake on the remote. One that follows another branch, as one started from `origin/main` does, was never pushed.
+priv fn upstream_of(dir: str, branch: viz.types.BranchName) -> Option<Drift> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let .Some(place) = followed_by(dir, branch)? else { return .None }
+    // One that was deleted over there is still named here.
+    if commit_at(dir, place)? is .Some(tip) && commit_at(dir, "HEAD")? is .Some(_) { .Some(drift_from(dir, "$tip")?) } else { .None }
+}
+
+/// The ref that remembers where the branch is on the remote.
+fn followed_by(dir: str, branch: viz.types.BranchName) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let format = "%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)"
+    let .Some(said) = asks(dir, ["for-each-ref", "--format=$format", "refs/heads/$branch"])? else { return .None }
+    let parts = std.text.split(std.text.lines(said)[0], "\0")
+    if parts.len() == 3 && !parts[0].is_empty() && parts[1] != "." && parts[2] == "refs/heads/$branch" { .Some(parts[0].clone()) } else { .None }
+}
+
+/// Where the branch is pushed: the remote it follows, or else `origin`. `None` if that is no remote, as nothing goes anywhere else then.
+fn remote_of(dir: str, branch: viz.types.BranchName) -> Option<Remote> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if asks(dir, ["config", "--get", "branch.$branch.remote"])? is .Some(name) && name != "." { return (try Remote.parse(name)).ok() }
+    if asks(dir, ["config", "--get", "remote.origin.url"])? is .Some(_) { .Some(Remote.new("origin")) } else { .None }
+}
+
+/// How far the last commit is from `tip`.
+priv fn drift_from(dir: str, tip: str) -> Drift needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let counts = std.text.split_whitespace(run_git(dir, ["rev-list", "--left-right", "--count", "HEAD...$tip"])?.stdout)
+    if counts.len() != 2 { fail Error.InvalidOutput { what: "git rev-list" } }
+    try { Drift { ahead: std.num.parse_u64(counts[0])?, behind: std.num.parse_u64(counts[1])? } } catch { _ => fail Error.InvalidOutput { what: "git rev-list" } }
+}
+
+/// The latest commits, without those `since` has.
+priv fn log(dir: str, since: Option<viz.types.CommitId>) -> Vec<CommitInfo> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let args: Vec<str> = ["rev-list", "--no-commit-header", "--format=%H%x00%at%x00%s", "--max-count=$LISTED", "HEAD"]
+    if since is .Some(id) { args.push("^$id") }
+    args.push("--")
+    let out: Vec<CommitInfo> = []
+    for line in std.text.lines(run_git(dir, args)?.stdout) {
+        let parts = std.text.splitn(line, "\0", 3)
+        if parts.len() != 3 { fail Error.InvalidOutput { what: "git rev-list" } }
+        let seconds = std.num.parse_i64(parts[1]) catch { _ => fail Error.InvalidOutput { what: "git rev-list" } }
+        out.push(CommitInfo { id: commit_id(parts[0])?, summary: parts[2].clone(), at: viz.types.Moment { ms: seconds * 1000 } })
+    }
+    out
+}
+
+/// The commit that `rev` names, if there is one.
+fn commit_at(dir: str, rev: str) -> Option<viz.types.CommitId> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    if asks(dir, ["rev-parse", "--verify", "--quiet", "$rev^{commit}"])? is .Some(id) { .Some(commit_id(id)?) } else { .None }
+}
+
+fn commit_id(text: str) -> viz.types.CommitId fails { Error } {
+    viz.types.CommitId.parse(text) catch { viz.types.BadName {} => fail Error.InvalidOutput { what: "git" } }
+}
+
+/// What Git answers. `None` if it has nothing to say, or only shakes its head.
+fn asks(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run_git(dir, args) catch { Error.Git { stderr } if stderr.is_empty() => return .None, _ => ? }
+    let said = std.text.trim(output.stdout)
+    if said.is_empty() { .None } else { .Some(said) }
+}

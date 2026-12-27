@@ -1,36 +1,5 @@
 namespace viz.store
 
-/// A conversation, with where its latest turn stands.
-@derive(Eq, Show, sql.Row, std.Json)
-pub struct Thread {
-    pub id: viz.types.ThreadId
-    pub title: str
-    pub repo: str
-    pub cwd: str
-    /// Where `repo` was cloned from. Threads with the same one work on the same project, on whichever machine.
-    pub origin: Option<viz.git.Origin> = .None
-    /// The branch that was checked out in `cwd` when viz last looked, which is at least after every turn there.
-    pub branch: Option<viz.types.BranchName> = .None
-    /// The pull request of that branch when viz last looked.
-    pub pr: Option<viz.forge.PullRequest> = .None
-    pub harness: viz.types.HarnessName
-    /// What its harness is set to for the next turn.
-    pub settings: Tuned
-    pub parent: Option<viz.types.ThreadId>
-    pub bot: Option<viz.types.BotName>
-    /// The machine it belongs to, if not this one. `cwd` and `repo` are over there.
-    pub machine: Option<viz.types.MachineName> = .None
-    /// The order it was started by if that came from another machine, or a key of its own.
-    pub started_as: Option<viz.types.StartKey> = .None
-    pub archived: bool
-    pub updated_at: viz.types.Moment
-    /// Status of the latest turn; `.None` before the first.
-    pub status: Option<Status>
-    pub costs: Costs = Costs {}
-    /// Whether this thread currently has an open question awaiting an answer.
-    pub waiting: bool = false
-}
-
 pub struct NewThread {
     /// Its number, if one was reserved.
     pub id: Option<viz.types.ThreadId> = .None
@@ -87,7 +56,7 @@ pub fn thread_started_as(key: viz.types.StartKey) -> Option<viz.types.ThreadId> 
 }
 
 /// Records where `repo` here was cloned from. Returns the threads that this is news about.
-pub fn note_origin(repo: str, origin: Option<viz.git.Origin>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+pub fn note_origin(repo: str, origin: Option<viz.types.Origin>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     sql.column<viz.types.ThreadId>(sql"""
         UPDATE threads SET origin = $origin WHERE repo = $repo AND origin IS NOT $origin AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
     """)?
@@ -134,7 +103,7 @@ pub fn directories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Where threads here last worked in a clone of `origin`.
-pub fn checkout_of(origin: viz.git.Origin) -> Option<str> needs { sql.Db } fails { sql.Error } {
+pub fn checkout_of(origin: viz.types.Origin) -> Option<str> needs { sql.Db } fails { sql.Error } {
     sql"""
         SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL AND t.origin = $origin
         ORDER BY t.updated_at DESC, t.id DESC LIMIT 1
@@ -150,26 +119,26 @@ pub fn repositories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 }
 
 /// Threads outside the archive, latest activity first.
-pub fn threads() -> Vec<Thread> needs { sql.Db } fails { sql.Error } {
-    let listed = select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<Thread>()?
+pub fn threads() -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    let listed = select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<viz.protocol.Thread>()?
     report_all_costs(mut listed)?
     listed
 }
 
-pub fn thread(id: viz.types.ThreadId) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.id = $id").query_opt<Thread>()?
+pub fn thread(id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.id = $id").query_opt<viz.protocol.Thread>()?
 }
 
 /// The same thread as it appears to clients, including reported costs.
-pub fn listed(id: viz.types.ThreadId) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
+pub fn listed(id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
     let .Some(t) = thread(id)? else { return .None }
-    let batch: Vec<Thread> = [t.clone()]
+    let batch: Vec<viz.protocol.Thread> = [t.clone()]
     report_all_costs(mut batch)?
     .Some(batch[0].clone())
 }
 
-pub fn bot_thread(bot: viz.types.BotName) -> Option<Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.bot = $bot").query_opt<Thread>()?
+pub fn bot_thread(bot: viz.types.BotName) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.bot = $bot").query_opt<viz.protocol.Thread>()?
 }
 
 /// Moves a thread to another harness. What each harness has there stays, for when the thread comes back.

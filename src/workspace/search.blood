@@ -16,7 +16,7 @@ struct Hunt {
 
 @derive(Eq, Show)
 enum Findings {
-    Words { query: str, hits: Vec<viz.store.Hit> }
+    Words { query: str, hits: Vec<viz.protocol.Hit> }
     Timers(Vec<viz.protocol.Scheduled>)
 }
 
@@ -74,15 +74,15 @@ fn Hunt.heard(move h: Hunt, mut w: Workspace, machine: viz.types.MachineName, ou
 
 /// What `machine` found, under our numbers. A thread in it that was never listed here, as one that was archived long ago, is
 /// known from now on.
-priv fn Workspace.ours(mut w: Workspace, machine: viz.types.MachineName, hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread>) -> Vec<viz.store.Hit>
+priv fn Workspace.ours(mut w: Workspace, machine: viz.types.MachineName, hits: Vec<viz.protocol.Hit>, threads: Vec<viz.protocol.Thread>) -> Vec<viz.protocol.Hit>
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    let out: Vec<viz.store.Hit> = []
+    let out: Vec<viz.protocol.Hit> = []
     for there in threads {
         if gone_from_there(there)? { continue }
         let here = w.recognise(machine, there)? ?? viz.store.adopt_away(machine, there)?
         viz.store.seen_away(here, machine, there)?
-        for hit in hits { if hit.thread == there.id { out.push(viz.store.Hit { thread: here, ..hit.clone() }) } }
+        for hit in hits { if hit.thread == there.id { out.push(viz.protocol.Hit { thread: here, ..hit.clone() }) } }
     }
     out
 }
@@ -90,7 +90,7 @@ priv fn Workspace.ours(mut w: Workspace, machine: viz.types.MachineName, hits: V
 /// What another machine wants to know: turns of this one, and the threads they are in, as it may not list them.
 fn found_here(query: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let hits = viz.store.search(query, MOST_HITS)?
-    let threads: Vec<viz.store.Thread> = []
+    let threads: Vec<viz.protocol.Thread> = []
     for hit in hits {
         if threads.any({ one => one.id == hit.thread }) { continue }
         if viz.store.listed(hit.thread)? is .Some(thread) { threads.push(thread.clone()) }

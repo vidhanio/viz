@@ -106,14 +106,6 @@ fn worktree_path(state_dir: str, repo_root: str, branch: viz.types.BranchName) -
     std.path.join(std.path.join(std.path.join(state_dir, "worktrees"), repo), branch_dir)
 }
 
-/// A missing branch asks for a fresh name based on the title.
-@derive(Eq, Hash, Show, std.Json)
-pub struct NewWorktree {
-    pub branch: Option<viz.types.BranchName> = .None
-    pub base: Option<viz.types.BranchName> = .None
-    pub copy_uncommitted: bool = false
-}
-
 pub fn branch_from_title(title: str) -> viz.types.BranchName {
     viz.types.BranchName.new(slug(title, WORKTREE_FALLBACK))
 }

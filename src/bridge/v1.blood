@@ -91,7 +91,7 @@ priv fn V1Conn.settled(mut c: V1Conn, id: jsonrpc.Id) -> Vec<Said> {
 }
 
 /// It waits for an answer to `id`, and to `news`.
-priv fn V1Conn.asked(mut c: V1Conn, id: jsonrpc.Id, news: News) -> Vec<Said> {
+priv fn V1Conn.asked(mut c: V1Conn, id: jsonrpc.Id, news: viz.transcript.News) -> Vec<Said> {
     let said: Vec<Said> = []
     if c.prompting { c.asks.push(id.clone()); said = c.state.become(.RequiresAction) }
     said.push(.News(news.clone()))

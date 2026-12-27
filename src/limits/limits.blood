@@ -2,46 +2,6 @@
 /// Never adds up usage or guesses at a missing number.
 namespace viz.limits
 
-/// How much of something is used up.
-pub type Percent = u64 where self <= 100
-
-impl std.Show for Percent { fn show(x: Self, mut s: str) { s.push_u64(x) } }
-
-/// One reported window.
-@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
-pub struct Window {
-    pub used_percent: Percent
-    /// When it starts over, if the provider said.
-    @std.Json(omit_empty)
-    pub resets_at: Option<viz.types.Moment> = .None
-}
-
-/// Who sells subscriptions whose limits viz can ask about.
-@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
-@std.Json(rename_all: "snake_case")
-pub enum Provider { Claude, Codex, Opencode }
-
-/// What people call it, which is also what its own program is called.
-pub fn Provider.as_str(p: Provider) -> str {
-    match p {
-        .Claude => "claude"
-        .Codex => "codex"
-        .Opencode => "opencode"
-    }
-}
-
-/// What one provider last said of the owner's subscription.
-@derive(Eq, Show, std.Json, viz.wire.Shape)
-pub struct Quota {
-    pub provider: Provider
-    @std.Json(omit_empty)
-    pub five_hour: Option<Window> = .None
-    @std.Json(omit_empty)
-    pub weekly: Option<Window> = .None
-    /// When it said so. It may have been silent since.
-    pub updated_at: viz.types.Moment
-}
-
 /// A provider that was asked didn't say. `why` holds no secrets, so it can be logged.
 @derive(Eq, Show)
 pub struct Unavailable { pub why: str }

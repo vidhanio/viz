@@ -41,7 +41,7 @@ pub struct Spec {
 pub enum Step {
     /// The turn runs in this session.
     Opened(acp.SessionId)
-    Heard(viz.bridge.News)
+    Heard(viz.transcript.News)
     /// What the harness offers and is set to, once it is ready for the prompt and whenever that changes later.
     Settled(Vec<viz.settings.Setting>)
     /// The owner can call the harness to do these now, and nothing else.

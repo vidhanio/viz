@@ -5,11 +5,6 @@
 /// owner's index, stash and branches are never touched.
 namespace viz.git
 
-/// How every file Git tracks, or would add, was at one moment. Clients send these back, and Git would take other text for an option.
-@derive(Eq, Hash, viz.types.Name)
-@viz.types.Name(like: "object", what: "the hash of a Git tree")
-pub struct Tree { priv id: str }
-
 @derive(Copy, Eq, Show)
 pub enum Edge { Start, End }
 

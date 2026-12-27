@@ -1,0 +1,62 @@
+namespace viz.protocol
+
+/// Where a turn stands. An interrupted one was cut off by the daemon stopping.
+@derive(Copy, Eq, std.Enum, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Running, Completed, Cancelled, Failed, Interrupted }
+
+impl std.Show for Status { fn show(x: Self, mut s: str) { s.push(std.Name.name(x)) } }
+
+/// How a turn finished.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum End {
+    Completed
+    Cancelled
+    /// The daemon stopped before the turn did.
+    Interrupted
+    /// `error` is safe to share externally and log. `detail` is owner-only diagnostic output (e.g. harness stderr).
+    Failed { error: str, detail: Option<str> = .None }
+}
+
+/// Failure summary safe to share externally (e.g. Discord) or write to logs. Never includes raw harness stderr.
+pub fn End.public_error(e: End) -> Option<str> {
+    if e is .Failed { error, .. } { .Some(error.clone()) } else { .None }
+}
+
+/// Full failure message for the owner, including harness stderr diagnostics when present.
+pub fn End.owner_error(e: End) -> Option<str> {
+    if e is .Failed { error, detail } {
+        .Some(if detail is .Some(more) && !more.is_empty() { "$error: $more" } else { error.clone() })
+    } else { .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Ending { pub how: End, pub at: viz.types.Moment }
+
+@derive(Eq, Show, std.Json)
+pub struct Turn {
+    pub id: viz.types.TurnId
+    pub prompt: str
+    /// What is attached to it.
+    pub anchors: Vec<Anchor> = []
+    /// Where the prompt came from, unless it was typed in viz.
+    pub source: Option<viz.connector.Source>
+    pub started_at: viz.types.Moment
+    /// `None` while it runs.
+    pub ending: Option<Ending>
+}
+
+/// What was asked.
+pub fn Turn.asked(t: Turn) -> Written { Written { text: t.prompt.clone(), anchors: t.anchors.clone() } }
+
+pub fn Turn.status(t: Turn) -> Status { if t.ending is .Some(ending) { ending.how.status() } else { .Running } }
+
+pub fn End.status(e: End) -> Status {
+    match e {
+        .Completed => .Completed
+        .Cancelled => .Cancelled
+        .Interrupted => .Interrupted
+        .Failed { .. } => .Failed
+    }
+}

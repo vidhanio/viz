@@ -33,6 +33,15 @@ lint() {
 # Blood takes these names for manifests and silently skips them as source, errors and all.
 skipped() { ! find src -name workspace.blood -o -name package.blood | grep .; }
 
+# Keep the directory graph acyclic even within a batch. Only tests wire clients to an in-memory daemon.
+dag() {
+  local graph
+  graph=$(blood map src --deps) || { echo "$graph"; return 1; }
+  if grep '^cycle:' <<<"$graph"; then return 1; fi
+  grep -rnE --include='*.blood' --exclude='*_tests.blood' 'viz\.(daemon|store|workspace)\.' src/screen src/command
+  [ "$?" -eq 1 ]
+}
+
 # The tests that want the built programs and another one. In `test` they do nothing.
 with_built() { # PROGRAM FILE
   command -v "$1" >/dev/null || { echo "skip  no $1"; return; }
@@ -40,6 +49,7 @@ with_built() { # PROGRAM FILE
 }
 
 step names skipped || exit 1
+step dag dag || exit 1
 step check blood check || exit 1
 export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1

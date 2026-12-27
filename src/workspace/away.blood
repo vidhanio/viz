@@ -24,7 +24,7 @@ fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, wish: v
     } else { match w.harness_for(wish) { .Ok(name) => Option.Some(name), .Err(why) => return .Answered(refused(why)) } }
     let site = match site_on(machine, wish.from, wish.dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
     let place = wish.dir ?? wish.from
-    let order = viz.away.Order {
+    let order = viz.protocol.Order {
         key: key.clone(), site, worktree: wish.worktree.clone(), harness: harness.clone(), title: wish.title.clone(), title_locked: wish.title_locked,
         preset: wish.preset.clone(), picks: wish.picks.clone(),
     }
@@ -40,7 +40,7 @@ fn browse(machine: viz.types.MachineName, move request: viz.protocol.Request) ->
 }
 
 /// Where on `machine` the thread should work.
-fn site_on(machine: viz.types.MachineName, from: str, dir: Option<str>) -> std.Result<viz.away.Site, str> needs { viz.git.Git } {
+fn site_on(machine: viz.types.MachineName, from: str, dir: Option<str>) -> std.Result<viz.protocol.Site, str> needs { viz.git.Git } {
     if dir is .Some(path) {
         return if std.path.is_abs(path) { .Ok(.Directory { path: path.clone() }) } else { .Err("$path: say the whole path, as it is on $machine") }
     }
@@ -50,7 +50,7 @@ fn site_on(machine: viz.types.MachineName, from: str, dir: Option<str>) -> std.R
 }
 
 /// Resolves a remote order or branch listing against this machine's known checkouts.
-fn directory(site: viz.away.Site) -> std.Result<str, str> needs { sql.Db } fails { sql.Error } {
+fn directory(site: viz.protocol.Site) -> std.Result<str, str> needs { sql.Db } fails { sql.Error } {
     match site {
         .Directory { path } => if std.path.is_abs(path) { .Ok(path.clone()) } else { .Err("$path: another machine has to say the whole path") }
         .Checkout { origin } => {
@@ -63,7 +63,7 @@ fn directory(site: viz.away.Site) -> std.Result<str, str> needs { sql.Db } fails
 }
 
 /// Does what another machine ordered.
-fn Workspace.receive(mut w: Workspace, order: viz.away.Order, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+fn Workspace.receive(mut w: Workspace, order: viz.protocol.Order, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if viz.store.thread_started_as(order.key)? is .Some(thread) { return .Answered(.Created { thread }) }
     let dir = match directory(order.site)? { .Ok(path) => path, .Err(why) => return .Answered(refused(why)) }
     let wish = viz.protocol.Wish {
@@ -145,12 +145,12 @@ priv fn Workspace.move_on(mut w: Workspace, away: viz.store.Away, next: Option<v
 }
 
 /// Whether `there` isn't one of its own machine's any more. It stands for one elsewhere, perhaps here, or is what one here left behind.
-fn gone_from_there(there: viz.store.Thread) -> bool needs { sql.Db } fails { sql.Error } {
+fn gone_from_there(there: viz.protocol.Thread) -> bool needs { sql.Db } fails { sql.Error } {
     there.machine is .Some || there.started_as is .Some(key) && viz.store.came_from(key)?
 }
 
 /// The thread here that stands for `there`, made now if there is none. `None` if it isn't one to list, or is archived.
-fn Workspace.recognise(mut w: Workspace, machine: viz.types.MachineName, there: viz.store.Thread) -> Option<viz.types.ThreadId>
+fn Workspace.recognise(mut w: Workspace, machine: viz.types.MachineName, there: viz.protocol.Thread) -> Option<viz.types.ThreadId>
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     if gone_from_there(there)? { return .None }
@@ -190,7 +190,7 @@ pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, upd
 }
 
 /// `machine` can be heard again after a silence, and lists `threads`.
-pub fn Workspace.reunited(mut w: Workspace, machine: viz.types.MachineName, threads: Vec<viz.store.Thread>) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+pub fn Workspace.reunited(mut w: Workspace, machine: viz.types.MachineName, threads: Vec<viz.protocol.Thread>) needs { sql.Db, viz.git.Git } fails { sql.Error } {
     // A child may be listed before its parent.
     let known = [w.recognise(machine, there)? for there in threads]
     for i in 0..threads.len() { if known[i] is .Some(thread) { viz.store.seen_away(thread, machine, threads[i])? } }

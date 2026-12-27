@@ -43,7 +43,7 @@ pub fn abandon_move(key: viz.types.StartKey) needs { sql.Db } fails { sql.Error 
 pub fn moved(thread: viz.types.ThreadId, machine: viz.types.MachineName, key: viz.types.StartKey, far: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
         if tx.exec(sql"DELETE FROM moves WHERE thread = $thread AND key = $key")? == 1 {
-            let status = tx.scalar_opt<Status>(sql"SELECT status FROM turns WHERE thread = $thread AND undone IS NULL ORDER BY id DESC LIMIT 1")?
+            let status = tx.scalar_opt<viz.protocol.Status>(sql"SELECT status FROM turns WHERE thread = $thread AND undone IS NULL ORDER BY id DESC LIMIT 1")?
             let _ = tx.exec(sql"INSERT INTO away (thread, machine, standing, far, key, status) VALUES ($thread, $machine, 'there', $far, $key, $status)")?
             empty_out(tx, thread)?
         }

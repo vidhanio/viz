@@ -28,7 +28,7 @@ priv fn furnish(config: str) -> viz.config.Config needs { std.sys.Env, std.sys.F
 }
 
 /// The threads on laptop, as it lists them itself. This asks again if that is what fails.
-priv fn listed_there() -> Vec<viz.store.Thread> needs { Links } fails { viz.away.Silence } {
+priv fn listed_there() -> Vec<viz.protocol.Thread> needs { Links } fails { viz.away.Silence } {
     let first = try Links.ask(laptop(), .Threads)
     match if first is .Ok(reply) { reply.clone() } else { Links.ask(laptop(), .Threads)? } {
         .Threads { threads, .. } => threads
@@ -200,7 +200,7 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
     }
 }
 
-priv fn called(threads: [viz.store.Thread], title: str) -> viz.store.Thread fails { std.NotFound } {
+priv fn called(threads: [viz.protocol.Thread], title: str) -> viz.protocol.Thread fails { std.NotFound } {
     for thread in threads { if thread.title == title { return thread.clone() } }
     fail std.NotFound {}
 }
@@ -262,7 +262,7 @@ test "what runs on another machine is listed here too, with its children and bot
 }
 
 /// Lets things happen until the thread `id` is seen to be `status`, or nothing is left to happen.
-priv fn until(id: str, status: viz.store.Status) needs { viz.client.Daemon } {
+priv fn until(id: str, status: viz.protocol.Status) needs { viz.client.Daemon } {
     let _ = try viz.client.Daemon.listen() { news => !(news is .Changed(.Thread { thread }) && "${thread.id}" == id && thread.status == .Some(status)) }
 }
 
@@ -301,7 +301,7 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.sys.Fs
 }
 
 /// Sends `prompt`, and again if it didn't get there. Then the thread is `status`, and its turns went like `after`.
-priv fn give(id: str, prompt: str, status: viz.store.Status, after: str) needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.test.Asserts }
+priv fn give(id: str, prompt: str, status: viz.protocol.Status, after: str) needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.test.Asserts }
     fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error }
 {
     let said = sh("send $id $prompt")?
@@ -398,7 +398,7 @@ test "a thread moves to another machine with its conversation, commits, edits an
 
                     // What came apart on the way isn't taken in.
                     let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? else { assert false; return }
-                    let torn = viz.protocol.PastTurn { turn: viz.store.Turn { anchors: [viz.protocol.Anchor { start: 0, end: 999, target: .File { path: "made" } }], ..turns[0].turn.clone() }, entries: [] }
+                    let torn = viz.protocol.PastTurn { turn: viz.protocol.Turn { anchors: [viz.protocol.Anchor { start: 0, end: 999, target: .File { path: "made" } }], ..turns[0].turn.clone() }, entries: [] }
                     let parcel = viz.protocol.Parcel {
                         key: viz.types.StartKey.new("torn"), site: .Directory { path: "/repo" }, title: "torn", title_locked: true, harness: viz.types.HarnessName.new("mock"), picks: [],
                         turns: [torn], reminders: [], bundle: .None,

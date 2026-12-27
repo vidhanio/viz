@@ -416,7 +416,7 @@ priv fn put_in(mut known: Map<acp.MessageId, str>, message: acp.v2.Message, thin
     [.News(more_of(message.message_id, thinking, more))]
 }
 
-priv fn more_of(id: acp.MessageId, thinking: bool, text: str) -> News {
+priv fn more_of(id: acp.MessageId, thinking: bool, text: str) -> viz.transcript.News {
     if thinking { .Thought { id: .Some(id.clone()), text: text.clone() } } else { .Text { id: .Some(id.clone()), text: text.clone() } }
 }
 
@@ -569,7 +569,7 @@ priv fn exit_of(status: acp.v2.ExitStatus) -> Exit {
     if status.exit_code is .Some(code) { .Returned(code) } else { .Untold }
 }
 
-priv fn V2Conn.compacting(mut c: V2Conn, all: acp.v2.CompactionUpdate) -> News {
+priv fn V2Conn.compacting(mut c: V2Conn, all: acp.v2.CompactionUpdate) -> viz.transcript.News {
     let status = if all.status is .Set(known) { known.clone() } else { acp.CompactionStatus.InProgress }
     let error: Option<str> = if all.error is .Set(why) { .Some(why.clone()) } else { .None }
     c.room.compacting(all.compaction_id, status, error)

@@ -2,6 +2,8 @@
 /// database or the daemon, or read back from text that named one; a name is checked when it is made.
 namespace viz.types
 
+const VERSION: str = "0.2.0"
+
 @derive(Copy, Eq, Hash, Id)
 pub struct ThreadId { priv raw: i64 }
 

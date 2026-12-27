@@ -4,22 +4,6 @@
 /// dies has its process id kept beside the snapshots, so that whoever mends knows whose locks are left.
 namespace viz.git
 
-/// How to merge a branch into its base.
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum LandMode {
-    Squash
-    Merge
-}
-
-/// What came of trying to merge a branch into its base.
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "is", rename_all: "snake_case")
-pub enum LandOutcome {
-    Landed { commit: viz.types.CommitId }
-    Conflicts { files: Vec<str> }
-}
-
 /// What `clear` removed.
 @derive(Copy, Eq, Show, std.Json)
 pub struct Cleared {

@@ -14,7 +14,7 @@ pub enum Request {
     /// Bases for a new worktree in this repository.
     Branches { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None }
     /// The same question, sent to the machine that has the checkout.
-    BranchesHere { site: viz.away.Site }
+    BranchesHere { site: Site }
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
     /// How much of the owner's subscriptions is used, as this machine's daemon last heard.
@@ -32,11 +32,11 @@ pub enum Request {
     /// already, there is `Ask.Files`.
     Files { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None, query: str }
     /// The same question, sent to the machine that has the files.
-    FilesHere { site: viz.away.Site, query: str }
+    FilesHere { site: Site, query: str }
     /// Finds old turns by their words, on every machine.
     Search { query: str }
     /// What one machine's viz asks of another's for `Create`. The answer is the same.
-    Host { order: viz.away.Order }
+    Host { order: Order }
     /// The same for `Ask.Move`. The answer is `Created`, however often it is sent.
     ReceiveMove { parcel: Parcel }
     /// What one machine's viz asks of another's for `Search`.
@@ -108,12 +108,12 @@ pub enum Ask {
 
 /// A repository that threads worked in.
 @derive(Eq, Show, std.Json)
-pub struct Repo { pub path: str, pub origin: Option<viz.git.Origin> = .None }
+pub struct Repo { pub path: str, pub origin: Option<viz.types.Origin> = .None }
 
 /// A timer of `machine`, or of this one. `timer` has the numbers it goes by over there; `thread` is the number here, if the
 /// thread was ever listed here.
 @derive(Eq, Show, std.Json)
-pub struct Scheduled { pub timer: viz.store.Timer, pub thread: Option<viz.types.ThreadId>, pub machine: Option<viz.types.MachineName> = .None }
+pub struct Scheduled { pub timer: Timer, pub thread: Option<viz.types.ThreadId>, pub machine: Option<viz.types.MachineName> = .None }
 
 /// All of a thread, on its way to another machine. Its harness starts afresh there and is told what was said, as sessions can't move.
 @derive(Eq, Show, std.Json)
@@ -122,13 +122,13 @@ pub struct Parcel {
     pub key: viz.types.StartKey
     /// What it was started as where it comes from. A machine that it left before knows it by that.
     pub was: Option<viz.types.StartKey> = .None
-    pub site: viz.away.Site
+    pub site: Site
     pub title: str
     pub title_locked: bool
     pub harness: viz.types.HarnessName
     pub picks: Vec<viz.settings.Pick>
     pub turns: Vec<PastTurn>
-    pub reminders: Vec<viz.store.Timer>
+    pub reminders: Vec<Timer>
     /// `None` if it worked outside Git.
     pub bundle: Option<viz.git.Bundle>
 }
@@ -160,7 +160,7 @@ pub enum Reply {
     Harnesses { harnesses: Vec<Harness>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
     /// Of this machine and every other one. Those of a `silent` machine are as they were last seen.
-    Threads { threads: Vec<viz.store.Thread>, silent: Vec<viz.types.MachineName> }
+    Threads { threads: Vec<Thread>, silent: Vec<viz.types.MachineName> }
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
@@ -168,7 +168,7 @@ pub enum Reply {
     /// A page of a thread's `turns`. `has_more` if there are older ones, and `turn_count` and `tool_count` are of all of them. `followup` is what
     /// waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
     Shown {
-        thread: viz.store.Thread
+        thread: Thread
         turns: Vec<PastTurn>
         questions: Vec<Question>
         followup: Option<Written>
@@ -199,9 +199,9 @@ pub enum Reply {
     /// As seen from the directory that was asked about.
     Files { paths: Vec<str> }
     /// `silent` machines couldn't be asked.
-    Hits { hits: Vec<viz.store.Hit>, silent: Vec<viz.types.MachineName> }
+    Hits { hits: Vec<Hit>, silent: Vec<viz.types.MachineName> }
     /// The answer to `SearchHere`, with the threads that `hits` are in.
-    Found { hits: Vec<viz.store.Hit>, threads: Vec<viz.store.Thread> }
+    Found { hits: Vec<Hit>, threads: Vec<Thread> }
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     /// Empty until a provider has answered.
@@ -220,7 +220,7 @@ pub fn dialect() -> str {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct PastTurn { pub turn: viz.store.Turn, pub entries: Vec<viz.transcript.Entry> }
+pub struct PastTurn { pub turn: Turn, pub entries: Vec<viz.transcript.Entry> }
 
 /// Something a harness asked its owner. `id` is unique within the thread's running turn.
 @derive(Eq, Show, std.Json)
@@ -241,7 +241,7 @@ pub enum QuestionKind {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "changed", rename_all: "snake_case")
 pub enum Update {
-    Thread { thread: viz.store.Thread }
+    Thread { thread: Thread }
     Deleted { thread: viz.types.ThreadId }
     In { thread: viz.types.ThreadId, event: Event }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
@@ -255,7 +255,7 @@ pub enum Update {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Event {
-    Turn { turn: viz.store.Turn }
+    Turn { turn: Turn }
     /// Turns were undone or redone. Ask for the thread again to see which are left.
     Rewound
     /// Something was committed, pushed or pulled in its folder. Look again.

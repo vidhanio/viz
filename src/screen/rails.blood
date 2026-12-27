@@ -1,7 +1,7 @@
 namespace viz.screen
 
 /// How a thread is doing, as one sign.
-fn sign(s: Screen, thread: viz.store.Thread) -> (str, ui.tokens.Ink) {
+fn sign(s: Screen, thread: viz.protocol.Thread) -> (str, ui.tokens.Ink) {
     if s.model.lost_sight(thread) { return ("○", .Faint) }
     if s.model.waiting.contains(thread.id) { return ("?", .Accent) }
     match thread.status {

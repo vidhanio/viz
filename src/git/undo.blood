@@ -9,14 +9,6 @@ pub enum Stretch { Turn(viz.types.TurnId), Undo(viz.types.TurnId) }
 @derive(Eq, Hash, Show)
 pub struct Past { pub tree: Tree, pub paths: Vec<str> }
 
-/// What an undo or a redo did to files.
-@derive(Eq, Show, std.Json)
-pub struct Restored {
-    pub files: Vec<viz.change.File>
-    /// Turns without snapshots, whose files stay as they are.
-    pub unknown: u64 = 0
-}
-
 /// Takes `turns`, oldest first, out of the files around `dir`. Files they didn't touch stay as they are.
 pub fn undo(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId]) -> Restored needs { Git } fails { Error } {
     let .Some(watch) = Git.follow(dir, thread)? else { return Restored { files: [], unknown: turns.len() } }

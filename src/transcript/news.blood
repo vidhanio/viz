@@ -1,0 +1,40 @@
+namespace viz.transcript
+
+/// What happens in a turn.
+@derive(Eq, Show)
+pub enum News {
+    /// More of a message, if it says which. Without an id it goes on with whatever was said last.
+    Text { id: Option<acp.MessageId> = .None, text: str }
+    /// The same for what it thinks. A thought may have the id of a message, and is another thing.
+    Thought { id: Option<acp.MessageId> = .None, text: str }
+    /// A message or a thought now says this instead, or nothing any more.
+    Rewritten { id: acp.MessageId, thinking: bool, text: str }
+    /// A tool call started or changed. This is all of it, as it is now. It has `output` once it is over, only the end of it if `truncated`.
+    Tool { id: acp.ToolCallId, act: viz.tool.Act, status: acp.ToolStatus, output: Option<str> = .None, truncated: bool = false }
+    /// All of a plan, as it is now.
+    Plan { id: acp.PlanId, plan: Plan }
+    /// This plan was dropped, if there was one.
+    PlanRemoved(acp.PlanId)
+    /// A child session began, or changed. This is all of it, as it is now.
+    Subagent(acp.SubagentUpdate)
+    /// More of a message to or from another session, or the `whole` of it: in a child that was announced, or in viz's own. Without an
+    /// id it goes on with whatever that session said last.
+    SubagentMessage { session: acp.SessionId, message_id: Option<acp.MessageId>, text: str, whole: bool = false }
+    /// How full the context is, and what the session has cost.
+    Context(acp.Usage)
+    /// A title the harness chose for its session.
+    Title(str)
+    /// Something the owner should know now. It is no part of the conversation.
+    Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
+    Compaction { id: acp.CompactionId, state: Compaction }
+    /// What the turn that is about to end took.
+    Took(acp.Tokens)
+    Permission { id: jsonrpc.Id, title: str, description: Option<str>, choices: Vec<acp.Choice> }
+    Form { id: jsonrpc.Id, message: str, schema: str }
+    /// It wants the owner to go to a page.
+    Url { id: jsonrpc.Id, elicitation_id: acp.ElicitationId, message: str, url: str }
+    /// The owner is done at that page, whether or not the question was answered. The turn goes on as before.
+    ElicitationComplete(acp.ElicitationId)
+    /// It no longer waits for an answer to this `Permission`, `Form` or `Url`, and may use the id for another one.
+    Withdrawn(jsonrpc.Id)
+}

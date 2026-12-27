@@ -1,16 +1,6 @@
 /// A branch on its way to another machine, with what isn't committed on it.
 namespace viz.git
 
-/// `data` holds the branch's commits and two more above them: what was staged, and then every file as it was. Only the branch's
-/// own become a branch over there.
-@derive(Eq, Show, std.Json)
-pub struct Bundle {
-    pub branch: viz.types.BranchName
-    /// What it goes into.
-    pub base: Option<viz.types.BranchName>
-    priv data: str
-}
-
 /// The biggest one, in bytes. It travels inside a request of at most `viz.protocol.LONGEST`, where base64 makes four bytes of three.
 const BUNDLE_MAX: u64 = 96 * 1024 * 1024
 

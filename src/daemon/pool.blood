@@ -165,7 +165,7 @@ fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64
 }
 
 /// Declines whatever is asked by a harness that nobody watches.
-priv fn brush_off(mut session: viz.run.Session, news: viz.bridge.News) needs { std.sys.Clock } {
+priv fn brush_off(mut session: viz.run.Session, news: viz.transcript.News) needs { std.sys.Clock } {
     match news {
         .Permission { id, .. } => session.order(.Choose { id: id.clone(), choice: .None }, std.sys.Clock.now())
         .Form { id, .. } | .Url { id, .. } => session.order(.Submit { id: id.clone(), answer: .Decline }, std.sys.Clock.now())

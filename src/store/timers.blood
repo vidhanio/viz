@@ -1,25 +1,5 @@
 namespace viz.store
 
-/// A prompt to give a thread later.
-@derive(Eq, Show, std.Json)
-pub struct Timer {
-    pub id: viz.types.TimerId
-    pub thread: viz.types.ThreadId
-    pub due_at: viz.types.Moment
-    /// `None` for a reminder, which goes off once.
-    pub repeat: Option<Repeat>
-    pub prompt: str
-}
-
-/// `name` is unique within the thread.
-@derive(Eq, Show, std.Json)
-pub struct Repeat { pub name: str, pub cron: viz.timer.Cron }
-
-/// What a prompt from this timer says about where it came from.
-pub fn Timer.source(t: Timer) -> viz.connector.Source {
-    .Timer { name: if t.repeat is .Some(repeat) { .Some(repeat.name.clone()) } else { .None } }
-}
-
 @derive(sql.Row)
 priv struct TimerRow {
     id: viz.types.TimerId
@@ -30,13 +10,13 @@ priv struct TimerRow {
     prompt: str
 }
 
-priv fn timer_of(row: TimerRow) -> Timer fails { sql.Error } {
-    let repeat: Option<Repeat> = match (row.name, row.cron) {
-        (.Some(name), .Some(cron)) => .Some(Repeat { name: name.clone(), cron: cron.clone() })
+priv fn timer_of(row: TimerRow) -> viz.protocol.Timer fails { sql.Error } {
+    let repeat: Option<viz.protocol.Repeat> = match (row.name, row.cron) {
+        (.Some(name), .Some(cron)) => .Some(viz.protocol.Repeat { name: name.clone(), cron: cron.clone() })
         (.None, .None) => .None
         _ => fail sql.Error.Decode
     }
-    Timer { id: row.id, thread: row.thread, due_at: row.due_at, repeat, prompt: row.prompt.clone() }
+    viz.protocol.Timer { id: row.id, thread: row.thread, due_at: row.due_at, repeat, prompt: row.prompt.clone() }
 }
 
 pub fn add_reminder(thread: viz.types.ThreadId, due_at: viz.types.Moment, prompt: str) -> viz.types.TimerId needs { sql.Db } fails { sql.Error } {
@@ -56,7 +36,7 @@ pub fn set_schedule(thread: viz.types.ThreadId, name: str, cron: viz.timer.Cron,
 }
 
 /// Every timer, soonest first, but for those of threads that are on their way elsewhere.
-pub fn timers() -> Vec<Timer> needs { sql.Db } fails { sql.Error } {
+pub fn timers() -> Vec<viz.protocol.Timer> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT id, thread, due_at, name, cron, prompt FROM timers
         WHERE thread NOT IN (SELECT m.thread FROM moves m) ORDER BY due_at, id

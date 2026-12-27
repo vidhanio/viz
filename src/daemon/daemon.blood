@@ -221,7 +221,7 @@ priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs
 }
 
 /// Moves bytes between a session and its harness until the turn ends.
-priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.End
+priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.protocol.End
     needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } fails { sql.Error }
 {
     let Kept { place, session, link, since } = Pool.open(start.spec.place) catch { viz.workspace.NotOpened { why } => return .Failed { error: why } }
@@ -240,7 +240,7 @@ priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.store.
 fn beat(
     mut session: viz.run.Session, mut trail: viz.git.Trail, commands: Vec<viz.run.Command>,
     exchange: |mut viz.run.Session| -> (), follow: |viz.run.Step, Option<viz.change.Change>| -> (),
-) -> Option<viz.store.End> needs { viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock } {
+) -> Option<viz.protocol.End> needs { viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock } {
     for command in commands {
         if command is .Cancel { viz.journal.write(.Info, .Turn, "telling the harness to stop", [log.OwnedField.bool("again", session.is_stopping())]) }
         session.order(command, std.sys.Clock.now())
@@ -257,7 +257,7 @@ fn beat(
 }
 
 /// How the session's turn ended, if it has.
-priv fn over(mut session: viz.run.Session) -> Option<viz.store.End> needs { std.Log, std.sys.Clock } {
+priv fn over(mut session: viz.run.Session) -> Option<viz.protocol.End> needs { std.Log, std.sys.Clock } {
     let still_at_it = session.is_stopping()
     let end = session.take_end(std.sys.Clock.now())
     if still_at_it && end is .Some { viz.journal.write(.Warn, .Harness, "didn't stop in time, so it is killed") }
@@ -265,7 +265,7 @@ priv fn over(mut session: viz.run.Session) -> Option<viz.store.End> needs { std.
 }
 
 /// Records how a turn went, and what happened to files after its last step.
-fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.store.End, change: Option<viz.change.Change>)
+fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>)
     needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
 {
     if change is .Some(done) { w.changed(turn, .None, done)? }

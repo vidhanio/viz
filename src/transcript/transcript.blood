@@ -223,7 +223,7 @@ pub fn Transcript.changed(mut t: Transcript, tool: Option<acp.ToolCallId>, chang
 }
 
 /// Folds in some news and returns the places of the entries it added or changed.
-pub fn Transcript.apply(mut t: Transcript, news: viz.bridge.News) -> Vec<u64> {
+pub fn Transcript.apply(mut t: Transcript, news: News) -> Vec<u64> {
     [match news {
         .Text { id, text } => t.say(id, .Text { text: text.clone() })
         .Thought { id, text } => t.say(id, .Thought { text: text.clone() })

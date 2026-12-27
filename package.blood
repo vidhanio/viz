@@ -5,6 +5,33 @@ Package {
     src: "src"
     entry: "viz.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    batches: [
+        Batch { name: "types", include: ["src/types", "src/change", "src/fault", "src/settings", "src/wire"], exclude: ["src/*_tests.blood"] },
+        Batch {
+            name: "values"
+            include: [
+                "src/blobs/blobs.blood", "src/connector/connector.blood", "src/connector/post.blood", "src/forge/pull_request.blood",
+                "src/git/checkout.blood", "src/git/requests.blood", "src/limits/quota.blood", "src/timer", "src/tool",
+            ]
+            exclude: ["src/*_tests.blood"]
+        },
+        Batch { name: "transcript", include: ["src/transcript"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "protocol", include: ["src/protocol"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "services", include: ["src/away", "src/blobs", "src/bridge", "src/forge", "src/journal", "src/session", "src/theme"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "git", include: ["src/git"], exclude: ["src/*_tests.blood", "src/git/memory.blood", "src/git/memrepo.blood"] },
+        Batch { name: "config", include: ["src/config", "src/connector/discord/config.blood"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "storage", include: ["src/store", "src/limits"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood", "src/run/scripted.blood"] },
+        Batch { name: "workspace", include: ["src/workspace"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "frontends", include: ["src/command", "src/screen"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood", "src/daemon/memory.blood"] },
+        Batch { name: "main", marks: [.Leaf], include: ["src/main.blood"] },
+        Batch {
+            name: "tests"
+            marks: [.Test, .Leaf]
+            include: ["src/*_tests.blood", "src/daemon/memory.blood", "src/git/memory.blood", "src/git/memrepo.blood", "src/run/scripted.blood"]
+        },
+    ]
     deps: [
         Dep { name: "acp", source: .Path { path: "pkg/acp" }, caps: [] },
         Dep { name: "discord", source: .Path { path: "pkg/discord" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },

@@ -1,15 +1,13 @@
 /// The `viz` program.
 namespace viz
 
-const VERSION: str = "0.2.0"
-
 /// What the screen needs of a real terminal.
 priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal } {
         let raw = std.os.args()
-        let typed = if raw.is_empty() { viz.command.Cli.Tui } else { cli.parse_versioned<viz.command.Cli>("viz", VERSION, raw) catch { usage => return cli.report(usage) } }
+        let typed = if raw.is_empty() { viz.command.Cli.Tui } else { cli.parse_versioned<viz.command.Cli>("viz", viz.types.VERSION, raw) catch { usage => return cli.report(usage) } }
         try {
             if typed is .Greet { return greet()? }
             let .Some(data) = std.sys.Env.var_non_empty("VIZ_DIR") else { return report("set VIZ_DIR to the directory viz keeps its data in") }
@@ -115,7 +113,7 @@ priv fn serve(program: str, dir: str, socket: str)
     viz.daemon.claim(socket)?
     let wanted = viz.journal.wanted()
     provide { log.File(viz.journal.file(dir)), log.Filter.By(move wanted) } {
-        viz.journal.write(.Info, .Daemon, "starting", [log.OwnedField.str("version", VERSION), log.OwnedField.str("dialect", viz.protocol.dialect())])
+        viz.journal.write(.Info, .Daemon, "starting", [log.OwnedField.str("version", viz.types.VERSION), log.OwnedField.str("dialect", viz.protocol.dialect())])
         errdefer viz.journal.write(.Error, .Daemon, "gave up")
         let config = viz.config.load(config_path(dir), std.sys.home_dir() ?? "/")?
         provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {

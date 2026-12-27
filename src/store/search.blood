@@ -1,19 +1,9 @@
 namespace viz.store
 
-/// A turn found by its words.
-@derive(Eq, Show, sql.Row, std.Json)
-pub struct Hit {
-    pub thread: viz.types.ThreadId
-    pub title: str
-    pub turn: viz.types.TurnId
-    pub snippet: str
-    pub started_at: viz.types.Moment
-}
-
 priv const SNIPPET_CHARS: u64 = 120
 
 /// The newest turns whose prompt or entries contain every word of `query`.
-pub fn search(query: str, limit: u64) -> Vec<Hit> needs { sql.Db } fails { sql.Error } {
+pub fn search(query: str, limit: u64) -> Vec<viz.protocol.Hit> needs { sql.Db } fails { sql.Error } {
     let words = query_words(query)
     if words.is_empty() || limit == 0 { return [] }
     let pattern = match_text(words)
@@ -37,7 +27,7 @@ pub fn search(query: str, limit: u64) -> Vec<Hit> needs { sql.Db } fails { sql.E
         GROUP BY turn
         ORDER BY started_at DESC, turn DESC
         LIMIT $limit
-    """.query_as<Hit>()?
+    """.query_as<viz.protocol.Hit>()?
     for hit in mut hits { hit.snippet = excerpt(hit.snippet, words) }
     hits
 }

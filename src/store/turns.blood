@@ -1,78 +1,18 @@
 namespace viz.store
 
-/// Where a turn stands. An interrupted one was cut off by the daemon stopping.
-@derive(Copy, Eq, std.Enum, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum Status { Running, Completed, Cancelled, Failed, Interrupted }
-
-impl std.Show for Status { fn show(x: Self, mut s: str) { s.push(std.Name.name(x)) } }
-impl sql.ToVal for Status { fn to_val(v: Self) -> sql.Val fails { sql.Error } { "$v".to_val()? } }
-impl sql.Param for Status { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
-impl sql.FromVal for Status {
+impl sql.ToVal for viz.protocol.Status { fn to_val(v: Self) -> sql.Val fails { sql.Error } { "$v".to_val()? } }
+impl sql.Param for viz.protocol.Status { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
+impl sql.FromVal for viz.protocol.Status {
     fn from_val(v: sql.Val) -> Self fails { sql.Error } {
         let text: str = sql.FromVal.from_val(v)?
-        std.FromName.from_name<Status>(text) ?? fail sql.Error.Decode
-    }
-}
-
-/// How a turn finished.
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "is", rename_all: "snake_case")
-pub enum End {
-    Completed
-    Cancelled
-    /// The daemon stopped before the turn did.
-    Interrupted
-    /// `error` is safe to share externally and log. `detail` is owner-only diagnostic output (e.g. harness stderr).
-    Failed { error: str, detail: Option<str> = .None }
-}
-
-/// Failure summary safe to share externally (e.g. Discord) or write to logs. Never includes raw harness stderr.
-pub fn End.public_error(e: End) -> Option<str> {
-    if e is .Failed { error, .. } { .Some(error.clone()) } else { .None }
-}
-
-/// Full failure message for the owner, including harness stderr diagnostics when present.
-pub fn End.owner_error(e: End) -> Option<str> {
-    if e is .Failed { error, detail } {
-        .Some(if detail is .Some(more) && !more.is_empty() { "$error: $more" } else { error.clone() })
-    } else { .None }
-}
-
-@derive(Eq, Show, std.Json)
-pub struct Ending { pub how: End, pub at: viz.types.Moment }
-
-@derive(Eq, Show, std.Json)
-pub struct Turn {
-    pub id: viz.types.TurnId
-    pub prompt: str
-    /// What is attached to it.
-    pub anchors: Vec<viz.protocol.Anchor> = []
-    /// Where the prompt came from, unless it was typed in viz.
-    pub source: Option<viz.connector.Source>
-    pub started_at: viz.types.Moment
-    /// `None` while it runs.
-    pub ending: Option<Ending>
-}
-
-/// What was asked.
-pub fn Turn.asked(t: Turn) -> viz.protocol.Written { viz.protocol.Written { text: t.prompt.clone(), anchors: t.anchors.clone() } }
-
-pub fn Turn.status(t: Turn) -> Status { if t.ending is .Some(ending) { ending.how.status() } else { .Running } }
-
-pub fn End.status(e: End) -> Status {
-    match e {
-        .Completed => .Completed
-        .Cancelled => .Cancelled
-        .Interrupted => .Interrupted
-        .Failed { .. } => .Failed
+        std.FromName.from_name<viz.protocol.Status>(text) ?? fail sql.Error.Decode
     }
 }
 
 @derive(sql.Row)
 priv struct TurnRow {
     id: viz.types.TurnId
-    status: Status
+    status: viz.protocol.Status
     prompt: str
     anchors: str
     source: Option<str>
@@ -87,16 +27,16 @@ priv fn source_of(raw: Option<str>) -> Option<viz.connector.Source> fails { sql.
 }
 
 /// Refuses a row whose columns contradict one another.
-priv fn turn_of(row: TurnRow) -> Turn fails { sql.Error } {
-    let ending: Option<Ending> = match (row.status, row.error, row.detail, row.ended_at) {
+priv fn turn_of(row: TurnRow) -> viz.protocol.Turn fails { sql.Error } {
+    let ending: Option<viz.protocol.Ending> = match (row.status, row.error, row.detail, row.ended_at) {
         (.Running, .None, .None, .None) => .None
-        (.Completed, .None, .None, .Some(at)) => .Some(Ending { how: .Completed, at })
-        (.Cancelled, .None, .None, .Some(at)) => .Some(Ending { how: .Cancelled, at })
-        (.Interrupted, .None, .None, .Some(at)) => .Some(Ending { how: .Interrupted, at })
-        (.Failed, .Some(error), detail, .Some(at)) => .Some(Ending { how: .Failed { error: error.clone(), detail: detail.clone() }, at })
+        (.Completed, .None, .None, .Some(at)) => .Some(viz.protocol.Ending { how: .Completed, at })
+        (.Cancelled, .None, .None, .Some(at)) => .Some(viz.protocol.Ending { how: .Cancelled, at })
+        (.Interrupted, .None, .None, .Some(at)) => .Some(viz.protocol.Ending { how: .Interrupted, at })
+        (.Failed, .Some(error), detail, .Some(at)) => .Some(viz.protocol.Ending { how: .Failed { error: error.clone(), detail: detail.clone() }, at })
         _ => fail sql.Error.Decode
     }
-    Turn { id: row.id, prompt: row.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(row.anchors)?, source: source_of(row.source)?, started_at: row.started_at, ending }
+    viz.protocol.Turn { id: row.id, prompt: row.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(row.anchors)?, source: source_of(row.source)?, started_at: row.started_at, ending }
 }
 
 /// The thread already has a running turn.
@@ -194,7 +134,7 @@ pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment
 }
 
 /// Ends a running turn. A turn that already ended keeps its first ending.
-pub fn end_turn(turn: viz.types.TurnId, end: End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+pub fn end_turn(turn: viz.types.TurnId, end: viz.protocol.End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     let status = end.status()
     let (error, detail): (Option<str>, Option<str>) = if end is .Failed { error: why, detail } { (.Some(why.clone()), detail.clone()) } else { (.None, .None) }
     let _ = sql"UPDATE turns SET status = $status, error = $error, detail = $detail, ended_at = $now WHERE id = $turn AND status = 'running'".exec()?
@@ -219,7 +159,7 @@ pub fn interrupt_turns(now: viz.types.Moment) -> i64 needs { sql.Db } fails { sq
 }
 
 /// The thread's latest `limit` turns before turn `before`, oldest first.
-pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit: u64) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
+pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit: u64) -> Vec<viz.protocol.Turn> needs { sql.Db } fails { sql.Error } {
     let upto = before ?? viz.types.TurnId.new(std.i64.MAX)
     let page = sql"""
         SELECT id, status, prompt, anchors, source, error, detail, started_at, ended_at FROM turns

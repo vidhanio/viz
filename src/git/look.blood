@@ -1,22 +1,6 @@
 /// What changed, seen from wherever someone wants to look.
 namespace viz.git
 
-/// What to look at. New files that nobody added yet count too, everywhere but in a commit.
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "is", rename_all: "snake_case")
-pub enum View {
-    /// Everything since the thread began, whoever did it.
-    Thread
-    /// What one turn did.
-    Turn { turn: viz.types.TurnId }
-    /// Everything since the branch left its base, committed or not.
-    Branch
-    /// What isn't committed yet.
-    Uncommitted
-    /// What one commit did.
-    Commit { commit: viz.types.CommitId }
-}
-
 /// What `view` shows of the files around `dir`. `turns` are those of `thread`, oldest first, which only `View.Thread` asks about.
 /// `None` if it is about turns that have no snapshots.
 pub fn look(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId], view: View) -> Option<viz.change.Change> needs { Git } fails { Error } {

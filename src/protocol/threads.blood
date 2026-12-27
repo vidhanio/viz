@@ -1,0 +1,74 @@
+namespace viz.protocol
+
+/// A conversation, with where its latest turn stands.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Thread {
+    pub id: viz.types.ThreadId
+    pub title: str
+    pub repo: str
+    pub cwd: str
+    /// Where `repo` was cloned from. Threads with the same one work on the same project, on whichever machine.
+    pub origin: Option<viz.types.Origin> = .None
+    /// The branch that was checked out in `cwd` when viz last looked, which is at least after every turn there.
+    pub branch: Option<viz.types.BranchName> = .None
+    /// The pull request of that branch when viz last looked.
+    pub pr: Option<viz.forge.PullRequest> = .None
+    pub harness: viz.types.HarnessName
+    /// What its harness is set to for the next turn.
+    pub settings: Tuned
+    pub parent: Option<viz.types.ThreadId>
+    pub bot: Option<viz.types.BotName>
+    /// The machine it belongs to, if not this one. `cwd` and `repo` are over there.
+    pub machine: Option<viz.types.MachineName> = .None
+    /// The order it was started by if that came from another machine, or a key of its own.
+    pub started_as: Option<viz.types.StartKey> = .None
+    pub archived: bool
+    pub updated_at: viz.types.Moment
+    /// Status of the latest turn; `.None` before the first.
+    pub status: Option<Status>
+    pub costs: Costs = Costs {}
+    /// Whether this thread currently has an open question awaiting an answer.
+    pub waiting: bool = false
+}
+
+/// The settings a list of threads shows.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Tuned { pub all: Vec<viz.settings.Shown> }
+
+/// Only the latest context report per thread counts. Each currency keeps its own total.
+@derive(Eq, Show, std.Json)
+pub struct Costs {
+    pub own: Option<acp.Cost> = .None
+    pub tree: Vec<acp.Cost> = []
+}
+
+/// A turn found by its words.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct Hit {
+    pub thread: viz.types.ThreadId
+    pub title: str
+    pub turn: viz.types.TurnId
+    pub snippet: str
+    pub started_at: viz.types.Moment
+}
+
+/// A prompt to give a thread later.
+@derive(Eq, Show, std.Json)
+pub struct Timer {
+    pub id: viz.types.TimerId
+    pub thread: viz.types.ThreadId
+    pub due_at: viz.types.Moment
+    /// `None` for a reminder, which goes off once.
+    pub repeat: Option<Repeat>
+    pub prompt: str
+}
+
+/// `name` is unique within the thread.
+@derive(Eq, Show, std.Json)
+pub struct Repeat { pub name: str, pub cron: viz.timer.Cron }
+
+/// What a prompt from this timer says about where it came from.
+pub fn Timer.source(t: Timer) -> viz.connector.Source {
+    .Timer { name: if t.repeat is .Some(repeat) { .Some(repeat.name.clone()) } else { .None } }
+}

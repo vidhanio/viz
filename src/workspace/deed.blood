@@ -62,7 +62,7 @@ fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, ask: viz.protocol
                 .Land { mode, message, .. } => {
                     if thread.branch == c.seen.branch && thread.pr is .Some(pr) && pr.state == .Merged { return .Answered(refused(viz.git.Reason.NothingToMerge.message())) }
                     if c.seen.into is .Some(d) && d.holder is .Some(dir) {
-                        let other = viz.store.Thread { cwd: dir.clone(), ..thread.clone() }
+                        let other = viz.protocol.Thread { cwd: dir.clone(), ..thread.clone() }
                         if w.deed_in(other) is .Some(why) { return .Answered(refused(why)) }
                         if w.worker_in(other)? is .Some(busy) { return .Answered(refused("thread $busy is at work in the ${d.name} checkout. Wait for it, or stop it")) }
                         also = .Some(dir.clone())
@@ -107,13 +107,13 @@ fn Workspace.begin_chore(mut w: Workspace, chore: Chore) -> Step needs { sql.Db 
 }
 
 /// Why nobody else may change the files where `thread` works now: viz is doing something to them, or an agent is. `None` if they may.
-fn Workspace.taken(w: Workspace, thread: viz.store.Thread) -> Option<str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+fn Workspace.taken(w: Workspace, thread: viz.protocol.Thread) -> Option<str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if w.deed_in(thread) is .Some(why) { return .Some(why) }
     if w.worker_in(thread)? is .Some(busy) { .Some("thread $busy is at work in that folder. Wait for it, or stop it") } else { .None }
 }
 
 /// Why no turn may begin where `thread` works now. `None` if one can.
-fn Workspace.deed_in(w: Workspace, thread: viz.store.Thread) -> Option<str> needs { viz.git.Git } {
+fn Workspace.deed_in(w: Workspace, thread: viz.protocol.Thread) -> Option<str> needs { viz.git.Git } {
     // Git is only asked if there is something to compare with.
     if w.chores.is_empty() { return .None }
     let place = try viz.git.Git.follow(thread.cwd, thread.id)
@@ -138,7 +138,7 @@ priv fn Chore.is_in(c: Chore, dir: str, place: std.Result<Option<viz.git.Watch>,
 }
 
 /// A thread whose agent is at work in the checkout where `thread` works.
-priv fn Workspace.worker_in(w: Workspace, thread: viz.store.Thread) -> Option<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.worker_in(w: Workspace, thread: viz.protocol.Thread) -> Option<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if w.live.is_empty() { return .None }
     let here = try viz.git.Git.follow(thread.cwd, thread.id)
     for live in w.live {
@@ -150,7 +150,7 @@ priv fn Workspace.worker_in(w: Workspace, thread: viz.store.Thread) -> Option<vi
 }
 
 /// Tells whoever looks at a thread in the checkout of `thread` that files changed there. Returns those threads.
-fn Workspace.folder_changed(mut w: Workspace, thread: viz.store.Thread) -> Vec<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+fn Workspace.folder_changed(mut w: Workspace, thread: viz.protocol.Thread) -> Vec<viz.types.ThreadId> needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let here = try viz.git.Git.follow(thread.cwd, thread.id)
     let known: Map<str, bool> = Map.new()
     let out: Vec<viz.types.ThreadId> = []

@@ -6,7 +6,7 @@
 namespace viz.workspace
 
 /// Where a thread goes once its branch is packed.
-struct Leave { to: viz.types.MachineName, site: viz.away.Site, key: viz.types.StartKey }
+struct Leave { to: viz.types.MachineName, site: viz.protocol.Site, key: viz.types.StartKey }
 
 priv fn transfer(thread: viz.types.ThreadId, machine: viz.types.MachineName, move parcel: viz.protocol.Parcel, first: bool) -> Errand {
     let purpose = Purpose.Transfer { thread, key: parcel.key.clone(), first }
@@ -23,7 +23,7 @@ fn Workspace.on_its_way(w: Workspace, thread: viz.types.ThreadId) -> Option<str>
 }
 
 /// The thread if it can leave now, or why not.
-priv fn Workspace.may_leave(w: Workspace, id: viz.types.ThreadId) -> std.Result<viz.store.Thread, str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.may_leave(w: Workspace, id: viz.types.ThreadId) -> std.Result<viz.protocol.Thread, str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
     if w.find(id) is .Some { return .Err("stop the thread before moving it, or wait until it is done") }
     let .Some(thread) = viz.store.thread(id)? else { return .Err("there is no thread $id") }
     if thread.bot is .Some { return .Err("a bot stays where it is configured") }

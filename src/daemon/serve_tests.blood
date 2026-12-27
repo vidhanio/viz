@@ -729,7 +729,7 @@ priv fn sets_up(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, 
     if left_of(dir, "slow-2") == "" { out.push("left_of sees nothing") }
 
     // An order that comes again while it is carried out starts nothing else. Whoever sent it asks once more.
-    let order = viz.away.Order {
+    let order = viz.protocol.Order {
         key: viz.types.StartKey.new("again"), site: .Directory { path: "$dir/work" }, worktree: .Some(viz.git.NewWorktree {}), harness: .Some(viz.types.HarnessName.new("sh")), title: "Twice", picks: [],
     }
     let first = scope {
@@ -848,7 +848,7 @@ priv fn works(dir: str) -> Vec<str>
     out.push(went(noisy, "failed")?)
     if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
-            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+            if past.turn.ending is .Some(viz.protocol.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
     }
     let warm = starts(dir, "warn-then-ok")?
@@ -857,14 +857,14 @@ priv fn works(dir: str) -> Vec<str>
     out.push(went(warm, "completed failed")?)
     if viz.client.Daemon.ask(.To { thread: warm, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
-            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+            if past.turn.ending is .Some(viz.protocol.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
     }
     let late = starts(dir, "late-stderr")?
     let _ = went(late, "failed")?
     if viz.client.Daemon.ask(.To { thread: late, ask: .Show {} })? is .Shown { turns, .. } {
         for past in turns {
-            if past.turn.ending is .Some(viz.store.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
+            if past.turn.ending is .Some(viz.protocol.Ending { how, .. }) && how.owner_error() is .Some(error) { out.push(error) }
         }
     }
     // Ten megabytes, and a client takes an answer of eight.

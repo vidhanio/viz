@@ -36,7 +36,7 @@ pub struct Session {
     priv stage: Stage = .Opening
     priv steps: Vec<Step> = []
     /// How the last turn ended, until someone takes note.
-    priv ended: Option<viz.store.End> = .None
+    priv ended: Option<viz.protocol.End> = .None
 }
 
 /// `version` is what the harness is known to speak. One of v2 that turns out to speak only v1 is started again.
@@ -157,7 +157,7 @@ pub fn Session.is_closing(s: Session) -> bool { s.harness.is_closing() }
 pub fn Session.settings(s: Session) -> Vec<viz.settings.Setting> { s.harness.settings() }
 
 /// How the turn ended, once, if it has by `now`. The session can run another if it is idle.
-pub fn Session.take_end(mut s: Session, now: u64) -> Option<viz.store.End> {
+pub fn Session.take_end(mut s: Session, now: u64) -> Option<viz.protocol.End> {
     if s.stage is .Stopping { kill_at } && now >= kill_at { s.die(.Cancelled) }
     s.ended.take()
 }
@@ -175,7 +175,7 @@ pub fn Session.get_ready(mut s: Session, until: u64, exchange: |mut Session| -> 
 }
 
 /// The first ending counts.
-priv fn Session.die(mut s: Session, move end: viz.store.End) {
+priv fn Session.die(mut s: Session, move end: viz.protocol.End) {
     if s.stage is .Dead { return }
     if s.ended is .None { s.ended = .Some(end) }
     s.stage = .Dead

@@ -1,0 +1,24 @@
+namespace viz.protocol
+
+/// A thread to start on another machine.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Order {
+    /// The same order always starts the same thread, however often it is given.
+    pub key: viz.types.StartKey
+    pub site: Site
+    pub worktree: Option<viz.git.NewWorktree> = .None
+    pub harness: Option<viz.types.HarnessName>
+    pub preset: Option<viz.types.PresetName> = .None
+    pub title: str
+    pub title_locked: bool = true
+    pub picks: Vec<viz.settings.Pick>
+}
+
+/// Where on that machine it works.
+@derive(Eq, Hash, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum Site {
+    Directory { path: str }
+    /// Wherever that machine last worked in a checkout of this.
+    Checkout { origin: viz.types.Origin }
+}

@@ -35,6 +35,38 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
 - A crash marks a running turn interrupted and the owner retries. Don't build recovery for anything rarer.
 - Never touch `~/.local/state/viz` or a running viz.
 
+## Layer order
+
+`package.blood` assigns a file to its first matching batch. Read down for build order. Dependencies point up.
+`tools/gate` checks the directory graph too. Production code in `screen` and `command` reaches the daemon only through
+`client`. Keep `daemon`, `store` and `workspace` out of both.
+
+| Batch | Contents |
+|---|---|
+| `types` | IDs, names, changes, settings, fault and wire derives |
+| `values` | Attachments, bot messages, pull requests, Git requests and checkout, quotas, timers, tools |
+| `transcript` | Harness news and the entries it becomes |
+| `protocol` | Requests, replies, updates and the records shared by clients and storage |
+| `services` | Remote thread rules, blob storage, ACP bridge, forge, journal, session and theme |
+| `git` | Git operations and snapshots |
+| `config` | Owner and Discord configuration |
+| `storage` | SQLite store and subscription polling |
+| `runtime` | Client, connector drivers, Herdr and harness sessions |
+| `workspace` | Request decisions and their continuations |
+| `frontends` | Shell commands and terminal screen |
+| `daemon` | Server, workers and links to other machines |
+| `main` | Program entry point and live service wiring |
+| `tests` | E2E stories, helpers and in-memory stand-ins, skipped by builds |
+
+| Term | Meaning |
+|---|---|
+| Thread | A conversation owned by one machine, with a working directory and a chosen harness |
+| Turn | One prompt and what the harness does in response |
+| Harness | An agent program that speaks ACP |
+| Seat | The session and settings a thread keeps for one harness |
+| Deed | A Git operation recorded before it runs so a restart can finish cleanup |
+| Order | A request to start a remote thread, keyed so retries cannot start a second one |
+
 ## ACP
 
 `pkg/acp` is ACP as its schemas have it, and decides nothing. `acp` holds what v1 and v2 share, `acp.v1` and `acp.v2` each their own

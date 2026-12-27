@@ -66,21 +66,16 @@ pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessN
     """.exec()?
 }
 
-/// The settings a list of threads shows.
-@derive(Eq, Show, std.Json)
-@std.Json(transparent)
-pub struct Tuned { pub all: Vec<viz.settings.Shown> }
-
 /// A seat's own, as JSON in the row of its thread.
 @derive(std.Json)
 priv struct Seated { settings: Vec<viz.settings.Setting>, picks: Vec<viz.settings.Pick> }
 
 /// Another machine says what to show. For a thread here it follows from its seat.
-impl sql.FromVal for Tuned {
+impl sql.FromVal for viz.protocol.Tuned {
     fn from_val(v: sql.Val) -> Self fails { sql.Error } {
         let text: str = sql.FromVal.from_val(v)?
-        if text.starts_with("[") { return Tuned { all: read<Vec<viz.settings.Shown>>(text)? } }
+        if text.starts_with("[") { return viz.protocol.Tuned { all: read<Vec<viz.settings.Shown>>(text)? } }
         let Seated { settings, picks } = read<Seated>(text)?
-        Tuned { all: viz.settings.shown(settings, picks) }
+        viz.protocol.Tuned { all: viz.settings.shown(settings, picks) }
     }
 }
