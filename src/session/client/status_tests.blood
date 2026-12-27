@@ -108,6 +108,14 @@ test "labels capitalize a key and count files" {
     assert counted_files(1) == "1 file"
     assert counted_files(2) == "2 files"
     assert counted_files(12) == "12 files"
+    assert counted(1, "tool") == "1 tool" && counted(0, "tool") == "0 tools"
+}
+
+test "a notice is as loud as its harness says, and a context as full as it is known to be" {
+    assert notice_toast(.Warning, "Disk full", .Some(" soon ")) == .Bad("Disk full: soon")
+    assert notice_toast(.Info, "Updated", .None) == .Good("Updated")
+    assert context_percent(acp.Usage { used: 50, size: 200, cost: .None }) == .Some(25)
+    assert context_percent(acp.Usage { used: 50, size: 0, cost: .None }) is .None
 }
 
 test "only updates that finish work or change a folder may touch files" {

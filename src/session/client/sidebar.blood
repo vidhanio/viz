@@ -1,0 +1,146 @@
+/// Which threads a client lists beside the conversation, and which it leaves to the pane of the thread they work for.
+namespace viz.session.client
+
+/// Parts of the list, in the order they are shown.
+@derive(Copy, Eq, Show)
+pub enum Section { NeedsYou, Working, Recent }
+
+priv const SECTIONS: [Section; 3] = [.NeedsYou, .Working, .Recent]
+
+pub fn Section.label(s: Section) -> str {
+    match s { .NeedsYou => "Needs you", .Working => "Working", .Recent => "Recent" }
+}
+
+/// One listed thread. `depth` counts the threads above it in the same section that it works for.
+pub struct Row {
+    pub index: u64
+    pub depth: u64 = 0
+    pub sign: ThreadSign
+    /// Where it works, unless its title tells enough.
+    pub place: Option<str> = .None
+}
+
+pub struct Group { pub section: Section, pub rows: Vec<Row> }
+
+pub struct Sidebar {
+    /// Sections that have a thread.
+    pub groups: Vec<Group> = []
+    /// How many threads it leaves out.
+    pub hidden: u64 = 0
+}
+
+/// The threads to list in a client opened in `dir`. One that was started by another is listed only while it works or asks.
+/// Looking for something finds every thread, and keeps the order.
+pub fn sidebar(model: viz.session.Model, dir: str, query: str = "") -> Sidebar {
+    let nodes = viz.session.outline(model.threads)
+    let wanted = std.text.trim(query)
+    let fits = Set.new<u64>()
+    if !wanted.is_empty() {
+        let titles = [thread.title.clone() for thread in model.threads]
+        let hints = [model.about(thread) for thread in model.threads]
+        for i in fuzzy_order(titles, hints, wanted) { fits.insert(i) }
+    }
+    let signs = [thread_sign(model, thread) for thread in model.threads]
+    let sections: Vec<Option<Section>> = []
+    for i in 0..model.threads.len() {
+        let section: Section = match signs[i] { .Waiting => .NeedsYou, .Running => .Working, .Offline | .Failed | .Idle => .Recent }
+        let listed = if wanted.is_empty() { section != .Recent || model.threads[i].parent is .None } else { fits.contains(i) }
+        sections.push(if listed { .Some(section) } else { .None })
+    }
+    let out = Sidebar {}
+    let shown = 0u64
+    for section in SECTIONS {
+        let rows: Vec<Row> = []
+        // Row threads above the current one, with their depth in the whole tree.
+        let above: Vec<u64> = []
+        for node in nodes {
+            while above.len() > 0 && above[above.len() - 1] >= node.depth { above.truncate(above.len() - 1) }
+            if sections[node.index] != .Some(section) { continue }
+            let thread = model.threads[node.index]
+            let place = if is_elsewhere(thread, dir) { Option.Some(model.about(thread)) } else { Option.None<str> }
+            rows.push(Row { index: node.index, depth: above.len(), sign: signs[node.index], place })
+            above.push(node.depth)
+        }
+        shown += rows.len()
+        if !rows.is_empty() { out.groups.push(Group { section, rows }) }
+    }
+    if wanted.is_empty() { out.hidden = std.u64.saturating_sub(model.threads.len(), shown) }
+    out
+}
+
+/// Whether a thread works on another project or machine, in a worktree, or on a pull request.
+priv fn is_elsewhere(t: viz.protocol.Thread, dir: str) -> bool {
+    let here = dir == t.repo || dir.starts_with("${t.repo}/")
+    let linked = t.cwd != t.repo && !t.cwd.starts_with("${t.repo}/")
+    !here || linked || t.machine is .Some || t.pr is .Some
+}
+
+/// Somebody who works for the open thread.
+pub struct Subagent {
+    pub title: str
+    pub sign: ThreadSign
+    /// `sign` in words.
+    pub state: str
+    /// The thread it is. A session that a harness runs by itself has none, and lives in its parent's transcript.
+    pub thread: Option<viz.types.ThreadId> = .None
+    pub updated_at: Option<viz.types.Moment> = .None
+}
+
+/// Who works for the open thread, whatever they are doing: its threads, first those that ask, and then the sessions of its latest turn.
+pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
+    let .Some(parent) = model.active else { return [] }
+    let asking: Vec<Subagent> = []
+    let rest: Vec<Subagent> = []
+    for node in viz.session.outline(model.threads) {
+        let thread = model.threads[node.index]
+        if thread.parent != .Some(parent) { continue }
+        let sign = thread_sign(model, thread)
+        let one = Subagent {
+            title: thread.title.clone(), sign, state: state_of(sign, thread.status),
+            thread: .Some(thread.id), updated_at: .Some(thread.updated_at),
+        }
+        if sign is .Waiting { asking.push(one) } else { rest.push(one) }
+    }
+    asking.append_move(move rest)
+    if model.turns.is_empty() { return asking }
+    let latest = model.turns[model.turns.len() - 1]
+    for entry in latest.entries {
+        let .Subagent { title, status, .. } = entry else { continue }
+        let (sign, state): (ThreadSign, str) = match status {
+            .Completed => (.Idle, "Done")
+            .Failed => (.Failed, "Failed")
+            .Cancelled => (.Idle, "Stopped")
+            .Paused => (.Idle, "Paused")
+            // Nothing more comes of a turn that is over.
+            .Pending | .InProgress | .Other(_) => if latest.turn.ending is .None { (.Running, "Working") } else { (.Idle, "Stopped") }
+        }
+        asking.push(Subagent { title: title.clone() ?? "Subagent", sign, state })
+    }
+    asking
+}
+
+priv fn state_of(sign: ThreadSign, status: Option<viz.protocol.Status>) -> str {
+    match sign {
+        .Offline => "Offline"
+        .Waiting => "Needs you"
+        .Running => "Working"
+        .Failed => if status == .Some(.Interrupted) { "Interrupted" } else { "Failed" }
+        .Idle => match status { .None => "New", .Some(.Cancelled) => "Stopped", .Some(_) => "Done" }
+    }
+}
+
+/// The agents that still matter, in one line: `1 needs you · 2 working`. `None` when all of them are done.
+pub fn subagents_label(agents: [Subagent]) -> Option<str> {
+    let parts: Vec<str> = []
+    let waiting = 0u64
+    let running = 0u64
+    let failed = 0u64
+    for one in agents {
+        match one.sign { .Waiting => waiting += 1, .Running => running += 1, .Failed => failed += 1, .Offline | .Idle => {} }
+    }
+    if waiting > 0 { parts.push("$waiting ${if waiting == 1 { "needs" } else { "need" }} you") }
+    if running > 0 { parts.push("$running working") }
+    if parts.is_empty() { return .None }
+    if failed > 0 { parts.push("$failed failed") }
+    .Some(std.text.join(parts, " · "))
+}

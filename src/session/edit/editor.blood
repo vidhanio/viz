@@ -116,7 +116,7 @@ pub fn Editor.attach(mut e: Editor, from: u64, to: u64, target: viz.protocol.Tar
 }
 
 /// Takes away the first `bytes`.
-pub fn Editor.drop_first(mut e: Editor, bytes: u64) { let _ = e.replace(0, bytes, "") }
+pub fn Editor.drop_first(mut e: Editor, bytes: u64) { if bytes > 0 { let _ = e.replace(0, bytes, "") } }
 
 /// What to call `target` here: another picture of the same name gets a number.
 priv fn Editor.words_for(e: Editor, target: viz.protocol.Target) -> str {

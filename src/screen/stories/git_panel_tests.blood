@@ -23,7 +23,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
                 say(mut s, prompt)
                 watch(mut s)
             }
-            assert_shows(mut s, ["repo · fix-login · Mock Code", "Session"])
+            assert_shows(mut s, ["Session", "Branch", "fix-login"])
 
             // Others may work in this folder too, so it begins with what this thread saw change.
             lead(mut s, 'g')
@@ -139,6 +139,8 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
             // Whatever the panel showed, now it is every file that could go along.
             assert s.panel.source == .Some(.Uncommitted)
             write(mut s, "Shorten")
+            // Opening the list of threads leaves it too.
+            let _ = dispatch(mut s, s.receive(.Everyone))
             act(mut s, terminal.KEY_ESCAPE)
             assert s.popup is .None && s.editor.text() == "half a thought" && s.panel.focused
             act(mut s, 'g')
@@ -387,6 +389,11 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             watch(mut s)
             assert s.editor.text().contains("Update login")
             assert_shows(mut s, ["Enter opens pull request"])
+            // Another draft doesn't take the place of what the owner writes meanwhile.
+            act(mut s, 'd', terminal.MOD_CTRL)
+            write(mut s, "!")
+            watch(mut s)
+            assert s.editor.text().ends_with("!") && s.toast is .Some(.Bad(kept)) && kept.starts_with("Your own draft was kept")
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
             assert s.toast == .Some(.Good("Opened pull request #1"))

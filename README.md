@@ -42,8 +42,9 @@ set `default_harness` at the top of your config if there is more than one.
 
 ## Terminal workspace
 
-Run `viz` or `viz tui` with the daemon running. Open agents from the list, or use the switcher. The latest used come first, with the
-agents that a thread started under it. Below each title are its project, its machine if that is another one, and its harness.
+Run `viz` or `viz tui` with the daemon running. Open agents from the list, or use the switcher. Those that
+need you are at the top, then those that work, then the rest, the latest used first. An agent that another one started is only there while
+it works or needs you; the Session pane (Ctrl+R) of the thread that started it lists all of them. The desktop app has the same list.
 Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the agents running.
 
 | Action | Keys or command |
@@ -286,12 +287,14 @@ If you use a harness with a subscription, viz shows how much of its 5-hour and w
 $ viz limits
 claude	5h 42%, resets 2027-01-15 09:00:00	7d 18%, resets 2027-01-19 12:00:00	as of 2027-01-15 06:58:12
 codex	5h 88%	7d -	as of 2027-01-15 06:58:13
+agy Gemini	5h 12%, resets 2027-01-15 09:30:00	7d 40%, resets 2027-01-18 00:00:00	as of 2027-01-15 06:58:15
 ```
 
 The daemon asks the providers when it starts and every five minutes after that, so nothing ever waits for them. These are their own
 numbers; a `-` means that the provider said nothing of that window. One that can't be reached keeps the numbers it gave last, and `viz logs`
-says why. viz knows Claude, Codex and OpenCode Go. It only asks about those that you have a harness for, called or running `claude`,
-`codex` or `opencode`, and with the login which that program keeps on this machine. To have it ask nobody:
+says why. viz knows Claude, Codex, OpenCode Go and Antigravity, which counts its groups of
+models apart. It only asks about those that you have a harness for, called or running `claude`,
+`codex`, `opencode` or `agy`, and with the login which that program keeps on this machine. To have it ask nobody:
 
 ```toml
 usage_limits = false

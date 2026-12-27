@@ -132,13 +132,15 @@ test "usage limits are what the providers of configured harnesses said, and nobo
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
-        let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n"
+        let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n[harnesses.agy]\ncommand = [\"agy\", \"acp\"]\n"
         let at = viz.types.Moment { ms: 1000 }
         let quotas: Vec<viz.limits.Quota> = [
             viz.limits.Quota { provider: .Claude, five_hour: .Some(viz.limits.Window { used_percent: 42, resets_at: .Some(at) }), weekly: .Some(viz.limits.Window { used_percent: 18 }), updated_at: at }
             viz.limits.Quota { provider: .Codex, five_hour: .Some(viz.limits.Window { used_percent: 88 }), updated_at: at }
             // The owner is logged in there, but has no harness for it.
             viz.limits.Quota { provider: .Opencode, weekly: .Some(viz.limits.Window { used_percent: 7 }), updated_at: at }
+            viz.limits.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.limits.Window { used_percent: 100 }), updated_at: at }
+            viz.limits.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.limits.Window { used_percent: 0 }), updated_at: at }
         ]
         let silence = "# no provider has said how much is used"
         provide { Links.None, viz.limits.Limits.Memory(quotas) } {
@@ -148,8 +150,9 @@ test "usage limits are what the providers of configured harnesses said, and nobo
                 assert sh("limits")? == silence
                 settle()
                 let said = std.text.lines(sh("limits")?)
-                assert said.len() == 2 && said[0].starts_with("claude\t5h 42%, resets ") && said[0].contains("\t7d 18%\tas of ")
+                assert said.len() == 4 && said[0].starts_with("claude\t5h 42%, resets ") && said[0].contains("\t7d 18%\tas of ")
                 assert said[1].starts_with("codex\t5h 88%\t7d -\tas of ")
+                assert said[2].starts_with("agy Gemini\t5h -\t7d 100%\tas of ") && said[3].starts_with("agy Claude/GPT\t5h 0%\t7d -\tas of ")
             }
             for text in [CONFIG.clone(), "usage_limits = false\n$subscribed"] {
                 let config = settings_from(text)?

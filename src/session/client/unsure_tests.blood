@@ -1,0 +1,28 @@
+namespace viz.session.client
+
+test "a lost request is looked for only where it may have done something" {
+    let model = viz.session.Model { turns: [asked(1, "one")] }
+    let last = last_turn(model)
+    assert look_after(to(.Show {}), .Nothing, model) == .Harmless
+    assert look_after(.Threads, .Nothing, model) == .Harmless
+    assert look_after(to(.Push { seen: only_seen()? }), .Nothing, model) == .Folder
+    assert look_after(to(.Move { to: laptop() }), .Nothing, model) == .Threads { unsure: .None }
+    assert look_after(to(.Stop {}), .Nothing, model) == .Threads { unsure: .None }
+
+    let .Threads { unsure: .Some(sent) } = look_after(to(.Send { prompt: "two" }), .ClearComposer, model) else { assert false; return }
+    assert sent == .Prompt { text: "two", after: last, waiting: .None }
+    assert resolve_lost_prompt(sent, model) is .None
+    model.turns.push(asked(2, "two"))
+    assert resolve_lost_prompt(sent, model) == .Some("two")
+}
+
+test "what was perhaps taken back returns only if it is gone" {
+    let said = viz.protocol.Written.plain("later")
+    let model = viz.session.Model { followup: .Some(said.clone()) }
+    let .Threads { unsure: .Some(taken) } = look_after(to(.Unsend), .Nothing, model) else { assert false; return }
+    assert resolve_lost_followup(taken, model) is .None
+    model.followup = .None
+    assert resolve_lost_followup(taken, model) == .Some(said)
+    model.turns.push(asked(1, "later"))
+    assert resolve_lost_followup(taken, model) is .None
+}

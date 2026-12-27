@@ -7,37 +7,30 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(t.canvas) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         bind_shortcuts(mut v)
-        // Base 3-pane horizontal workspace: Sidebar | Center Workspace | Right Inspector.
-        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if s.sidebar_open && !(s.inspector_full && s.inspector is .Git) {
+        // Sidebar flush on the window frame, then the raised center and inspector panes with gutters around them.
+        let panes = s.panes()
+        let inset = ui.Insets { left: if panes.sidebar > 0.0 { 0.0 } else { GUTTER }, top: GUTTER, right: GUTTER, bottom: GUTTER }
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill, pad: inset }) { mut v =>
+            let raised = pane_style(mut v, t)
+            if panes.sidebar > 0.0 {
                 draw_sidebar(mut v, s)
-                hairline_v(mut v, "sb_div", t)
+                splitter(mut v, "sb_split", s, .Sidebar)
             }
-            let active_insp = s.effective_inspector()
-            let show_inspector = !(active_insp is .Closed)
-            let hide_center = show_inspector && (s.inspector_full || s.is_narrow())
-            if !hide_center {
-                v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if panes.center > 0.0 {
+                v.col("center", ui.Box { w: .Fill, h: .Fill, style: raised }) { mut v =>
                     draw_header(mut v, s)
-                    hairline_h(mut v, "hdr_div", t)
                     draw_conversation(mut v, s)
                     draw_composer(mut v, s)
                 }
             }
-            if show_inspector {
-                if !hide_center { hairline_v(mut v, "insp_div", t) }
-                let insp_bg = v.style(ui.Style { bg: .Some(t.sidebar) })
-                let insp_w: ui.Sizing = if hide_center {
-                    .Fill
-                } else if active_insp is .Git {
-                    .Fixed { pt: 440.0 }
-                } else {
-                    .Fixed { pt: 300.0 }
-                }
-                v.col("inspector", ui.Box { w: insp_w, h: .Fill, style: insp_bg }) { mut v =>
-                    match active_insp {
+            if panes.inspector > 0.0 {
+                let beside = panes.center > 0.0
+                if beside { splitter(mut v, "insp_split", s, .Inspector) }
+                let w: ui.Sizing = if beside { .Fixed { pt: panes.inspector } } else { .Fill }
+                v.col("inspector", ui.Box { w, h: .Fill, style: raised }) { mut v =>
+                    match s.inspector {
                         .Git => draw_git_inspector(mut v, s)
-                        .Session | .Auto => draw_session_inspector(mut v, s)
+                        .Session => draw_session_inspector(mut v, s)
                         .Closed => {}
                     }
                 }

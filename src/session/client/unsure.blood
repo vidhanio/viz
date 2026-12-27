@@ -14,8 +14,33 @@ pub enum Unsure {
     Thread { pub title: str, pub known: Vec<viz.types.ThreadId> }
 }
 
+/// What a client does when nobody knows whether a request was done.
+@derive(Eq, Show)
+pub enum Lost {
+    /// Asking again does no harm.
+    Harmless
+    /// The folder tells what came of it.
+    Folder
+    /// The threads tell, once they are here again, and maybe settle what is `unsure`.
+    Threads { pub unsure: Option<Unsure> }
+}
+
+/// How to find out what came of `request`, whose answer was lost.
+pub fn look_after(request: viz.protocol.Request, after: After, model: viz.session.Model) -> Lost {
+    let last = last_turn(model)
+    match request {
+        .To { ask: .Send { prompt, .. }, .. } if after == .ClearComposer => .Threads { unsure: .Some(.Prompt { text: prompt.clone(), after: last, waiting: model.followup.clone() }) }
+        .To { ask: .Unsend | .Stop { .. }, .. } => .Threads { unsure: if model.followup is .Some(said) { .Some(.Followup { said: said.clone(), after: last }) } else { .None } }
+        .Create { wish } => .Threads { unsure: .Some(.Thread { title: wish.title.clone(), known: [t.id for t in model.threads] }) }
+        .To { ask, .. } if is_deed(ask) && !(ask is .Move { .. }) => .Folder
+        .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads | .Repos { .. } | .Branches { .. }
+            | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => .Harmless
+        _ => .Threads { unsure: .None }
+    }
+}
+
 /// Whether `text` appears as a user turn in `model` strictly after `after`.
-pub fn prompt_was_asked(model: viz.session.Model, text: str, after: Option<viz.types.TurnId>) -> bool {
+priv fn prompt_was_asked(model: viz.session.Model, text: str, after: Option<viz.types.TurnId>) -> bool {
     model.turns.any({ past =>
         past.turn.source is .None
             && viz.protocol.includes(past.turn.prompt, text)

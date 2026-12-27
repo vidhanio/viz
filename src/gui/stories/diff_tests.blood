@@ -1,0 +1,127 @@
+/// Whole-GUI story for the Git review diff pane: compact navigation, pinned header, syntax rows,
+/// honest row limiting, one-click quote, and scrolling a long file without losing file identity.
+namespace viz.gui
+
+priv fn diff_story_config() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    std.sys.Fs.make_dir_all("/repo/src")?
+    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
+    viz.config.load("/config.toml", "/")?
+}
+
+priv fn diff_story_start(dir: str) -> App needs { viz.client.Daemon } fails { viz.client.Error } {
+    let app = App.new(dir, viz.theme.Palette.standard())
+    app.seed_harnesses(viz.client.Daemon.ask(.Harnesses {})?)
+    let sink = ui.Cmds.new<Msg>()
+    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
+    flush_sync(mut app)
+    app
+}
+
+priv fn diff_story_watch(mut app: App) needs { viz.client.Daemon } {
+    let sink = ui.Cmds.new<Msg>()
+    let _ = try viz.client.Daemon.listen() { news =>
+        update(mut app, .Stream(.News(news.clone())), mut sink)
+        true
+    }
+    flush_sync(mut app)
+}
+
+priv fn diff_story_step(mut app: App, move msg: Msg) needs { viz.client.Daemon } {
+    let sink = ui.Cmds.new<Msg>()
+    update(mut app, move msg, mut sink)
+    flush_sync(mut app)
+    diff_story_watch(mut app)
+}
+
+priv fn diff_story_render(mut app: App) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+    let sh = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+    scene
+}
+
+priv fn diff_story_input(mut scene: ui.Scene<Msg>, mut app: App, ev: ui.Input) {
+    scene.input_with(mut app, ev, draw, |mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
+        update(mut a, move msg, mut cmds)
+        cmds
+    })
+}
+
+test "gui review shows a compact file nav, pinned useful header, highlighted rows, honest limit and one-click quote" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        let config = diff_story_config()?
+        std.sys.write_text("/repo/src/stream.ts", "const old = 0\n")?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let app = diff_story_start("/repo")?
+            diff_story_watch(mut app)
+            let _ = app.editor.insert("hello")
+            diff_story_step(mut app, .Send { hurry: false })
+
+            // A 280-line newly added TypeScript file exercises syntax highlighting and the 220-row cap.
+            let big = ""
+            for i in 0..280u64 {
+                if i > 0 && i % 8 == 0 { big.push("// widget section $i\n") }
+                else { big.push("const widget_$i = $i\n") }
+            }
+            std.sys.write_text("/repo/src/widget.ts", big)?
+            diff_story_step(mut app, .SetInspector(.Git))
+            diff_story_step(mut app, .PickReviewSource(.Uncommitted))
+            assert app.inspector is .Git
+            let .Some(.File(file)) = app.review.current() else { assert false; return }
+            assert file.path == "src/widget.ts" && file.added == 280
+
+            let scene = diff_story_render(mut app)
+            let root = ui.key("root").child("workspace").child("inspector").child("git_root")
+            let body = root.child("git_body")
+            let files_id = body.child("files")
+            let card_id = body.child("diff_card")
+            let header_id = card_id.child("dh")
+            let rows_id = card_id.child("diff_rows")
+            let limit_id = card_id.child("limit")
+            let .Some(files_r) = scene.rect_of(files_id) else { assert false; return }
+            let .Some(header_r) = scene.rect_of(header_id) else { assert false; return }
+            let .Some(rows_r) = scene.rect_of(rows_id) else { assert false; return }
+            let .Some(limit_r) = scene.rect_of(limit_id) else { assert false; return }
+            assert files_r.h <= 148.0
+            assert header_r.h == 33.0
+            assert header_r.y + header_r.h <= rows_r.y + 0.5
+            assert limit_r.y >= rows_r.y + rows_r.h - 0.5
+            assert scene.rect_of(rows_id.child("dr-0")) is .Some(_)
+            assert scene.rect_of(rows_id.child("dr-219")) is .Some(_)
+            assert scene.rect_of(rows_id.child("dr-220")) is .None
+
+            // Clicking a diff row still quotes it into the composer in one click.
+            let .Some(row_r) = scene.rect_of(rows_id.child("dr-0")) else { assert false; return }
+            let click_x = row_r.x + row_r.w * 0.5
+            let click_y = row_r.y + row_r.h * 0.5
+            diff_story_input(mut scene, mut app, ui.Input.Down { x: click_x, y: click_y })
+            diff_story_input(mut scene, mut app, ui.Input.Up { x: click_x, y: click_y })
+            assert app.editor.text() == "src/widget.ts:1\n> + const widget_0 = 0\n"
+
+            // Wheel scrolling moves the rows while the file header stays pinned.
+            let _ = scene.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+            let .Some(before_r) = scene.rect_of(header_id) else { assert false; return }
+            let before_y = before_r.y
+            diff_story_input(mut scene, mut app, ui.Input.Wheel { x: rows_r.x + 20.0, y: rows_r.y + 20.0, dy: 160.0 })
+            let _ = scene.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+            assert scene.scroll_of(rows_id) > 0.0
+            let .Some(after_r) = scene.rect_of(header_id) else { assert false; return }
+            assert (after_r.y - before_y).abs() < 0.01
+
+            // Expanding the limit renders the rest of the rows and keeps the honest footer for collapsing.
+            diff_story_step(mut app, .ToggleDiffFull)
+            let full = diff_story_render(mut app)
+            assert full.rect_of(rows_id.child("dr-220")) is .Some(_)
+            assert full.rect_of(rows_id.child("dr-279")) is .Some(_)
+            assert full.rect_of(limit_id) is .Some(_)
+        }
+    }
+}

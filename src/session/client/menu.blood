@@ -1,0 +1,95 @@
+/// The rows that every menu offers, whichever client draws them. A client that says something in its own words builds that row itself.
+namespace viz.session.client
+
+/// Every thread, the latest used first and children under their parents.
+pub fn thread_items(model: viz.session.Model) -> Vec<Item> {
+    [thread_item(model, model.threads[node.index]) for node in viz.session.outline(model.threads)]
+}
+
+priv fn thread_item(model: viz.session.Model, thread: viz.protocol.Thread) -> Item {
+    Item { title: thread.title.clone(), hint: model.about(thread), choice: .Open(thread.id) }
+}
+
+pub fn harness_items(model: viz.session.Model, harnesses: [viz.types.HarnessName]) -> Vec<Item> {
+    [Item { title: model.name_of(id), hint: "$id", choice: .Harness(id.clone()) } for id in harnesses]
+}
+
+/// What a new worktree can start from.
+pub fn base_items(names: [viz.types.BranchName]) -> Vec<Item> {
+    let all = [Item { title: "Current checkout", hint: "HEAD", choice: .Base(.None) }]
+    for name in names { all.push(Item { title: "$name", choice: .Base(.Some(name.clone())) }) }
+    all
+}
+
+/// Whether a new worktree from `base` takes along what isn't committed.
+pub fn edit_items(base: Option<viz.types.BranchName>) -> Vec<Item> {
+    [Item {
+        title: if copy { "Copy uncommitted work" } else { "Start clean" }
+        choice: .Worktree(.Some(viz.git.NewWorktree { base: base.clone(), copy_uncommitted: copy }))
+    } for copy in [false, true]]
+}
+
+/// The repository viz was opened in, at `dir`, then the others.
+pub fn repo_items(dir: str, repos: [viz.protocol.Repo]) -> Vec<Item> {
+    let all = [Item { title: "This repository", hint: dir.clone(), choice: .Repo(.None) }]
+    for repo in repos {
+        all.push(Item {
+            title: repo.path.clone()
+            hint: if repo.origin is .Some(origin) { origin.name() } else { "" }
+            choice: .Repo(.Some(repo.path.clone()))
+        })
+    }
+    all
+}
+
+/// Where the next thread can run.
+pub fn machine_items(model: viz.session.Model, machines: [viz.types.MachineName]) -> Vec<Item> {
+    let all = [Item { title: "This machine", choice: .Machine(.None) }]
+    for name in machines { all.push(Item { title: "$name", hint: reach(model, name), choice: .Machine(.Some(name.clone())) }) }
+    all
+}
+
+/// Where `thread` can carry on.
+pub fn move_items(model: viz.session.Model, machines: [viz.types.MachineName], thread: viz.types.ThreadId) -> Vec<Item> {
+    [Item { title: "$name", hint: reach(model, name), choice: .Move { thread, to: name.clone() } } for name in machines]
+}
+
+priv fn reach(model: viz.session.Model, name: viz.types.MachineName) -> str { if model.silent.contains(name) { "offline" } else { "" } }
+
+/// What to do with the worktree that only `thread` works in.
+pub fn delete_worktree_items(thread: viz.types.ThreadId) -> Vec<Item> {
+    [
+        Item { title: "Delete & remove worktree", hint: "If clean and merged", choice: .DeleteAndClear(thread) },
+        Item { title: "Delete thread only", hint: "Keep the worktree", choice: .DeleteOnly(thread) },
+    ]
+}
+
+/// The choices of the setting `key`. Models used lately with the harness, `next` if no thread is open, come first.
+pub fn setting_items(model: viz.session.Model, offered: [viz.settings.Setting], key: str, next: Option<viz.types.HarnessName>) -> Vec<Item> {
+    let .Some(at) = viz.settings.find(offered, key) else { return [] }
+    let setting = offered[at]
+    let recent: Vec<str> = if key == viz.settings.MODEL && thread_harness(model, next) is .Some(harness) { model.recent_models(harness) } else { [] }
+    [Item {
+        title: c.name.clone()
+        hint: if c.value == setting.current { "current" } else if recent.contains(c.value) { "recent" } else { c.hint.clone() ?? c.value.clone() }
+        choice: .Set(viz.settings.Pick { key: key.clone(), value: c.value.clone() })
+    } for c in sort_choices(setting.choices, recent)]
+}
+
+/// The row that sets a setting to `value`, or the first.
+pub fn setting_row(items: [Item], value: str) -> u64 { items.find_index({ one => one.choice is .Set(pick) && pick.value == value }) ?? 0 }
+
+/// Files that fit what is being named after an `@`.
+pub fn file_items(paths: [str]) -> Vec<Item> { [Item { title: path.clone(), choice: .File(path.clone()) } for path in paths] }
+
+/// The rows that fit `query`, best first. An empty one keeps them all as they are.
+pub fn filter_items(items: Vec<Item>, query: str) -> Vec<Item> {
+    if query.is_empty() { return items.clone() }
+    let order = fuzzy_order([one.title.clone() for one in items], [one.hint.clone() for one in items], query)
+    [items[i].clone() for i in order]
+}
+
+/// The machine a thread runs on, or nothing if it is this one.
+pub fn home_of(model: viz.session.Model, thread: viz.types.ThreadId) -> str {
+    if model.index(thread) is .Some(at) && model.threads[at].machine is .Some(name) { "$name" } else { "" }
+}

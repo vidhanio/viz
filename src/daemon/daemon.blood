@@ -128,7 +128,7 @@ pub fn serve(
     // Watch SIGHUP too before spawning workers so every thread inherits the blocked mask (`Type=notify-reload`).
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.Live(source) } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.Live(viz.limits.Source { agy: viz.limits.agy_program(config), ..source.clone() }) } {
         viz.workspace.settle_threads(config.machines)?
         let tick_ms: Option<u64> = systemd.Notify.watchdog_usec().map({ move usec => systemd.watchdog_interval_ms(usec) })
         let server_cfg = http.ServerConfig {

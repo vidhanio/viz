@@ -347,27 +347,6 @@ fn lucide_secondary_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label:
     v.on_click(move msg)
 }
 
-/// Primary accent button with a Lucide icon and label.
-fn lucide_primary_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, t: Theme, move msg: Msg) {
-    let fg = contrast_on(t.accent)
-    let hover = ui.Color.mix_srgb(t.accent, t.text_strong, 0.12)
-    let pressed = ui.Color.mix_srgb(t.accent, t.canvas, 0.16)
-    let st = v.style(ui.Style {
-        bg: .Some(t.accent)
-        hover_bg: .Some(hover)
-        pressed_bg: .Some(pressed)
-        corners: .Squircle
-        radius: 7.0
-        pad: ui.Insets.xy(11.0, 0.0)
-    })
-    let txt_st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(fg) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        v.text("lbl", label, txt_st)
-        lucide_icon(mut v, "ic", icon, 13.0, fg, 2.2)
-    }
-    v.on_click(move msg)
-}
-
 /// Destructive danger button with a leading Lucide icon and label.
 fn lucide_danger_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, t: Theme, move msg: Msg) {
     let bg = ui.Color.mix_srgb(t.surface, t.danger, 0.16)
@@ -387,44 +366,6 @@ fn lucide_danger_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: st
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
         lucide_icon(mut v, "ic", icon, 12.5, t.danger)
         v.text("lbl", label, txt_st)
-    }
-    v.on_click(move msg)
-}
-
-/// Options for a compact Lucide capsule pill button.
-@derive(Copy)
-struct PillOptions {
-    active: bool = false
-    icon: Option<Lucide> = .None
-    caret: bool = false
-}
-
-/// Compact capsule selector pill with optional leading Lucide icon and trailing `ChevronDown`.
-fn lucide_pill_btn<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    options: PillOptions,
-    t: Theme,
-    move msg: Msg,
-) {
-    let bg = if options.active { t.accent_soft } else { t.surface_raised }
-    let fg = if options.active { t.accent } else { t.text_muted }
-    let border = if options.active { ui.Color.mix_srgb(t.border, t.accent, 0.55) } else { t.border }
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(t.hover)
-        pressed_bg: .Some(t.selected)
-        border_w: 1.0
-        border: .Some(border)
-        corners: .Capsule
-        pad: ui.Insets.xy(8.5, 0.0)
-    })
-    let txt_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(fg) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 23.0 }, gap: 4.0, align: .Center, style: st }) { mut v =>
-        if options.icon is .Some(ic) { lucide_icon(mut v, "ic", ic, 11.5, fg) }
-        v.text("lbl", label, txt_st)
-        if options.caret { lucide_icon(mut v, "car", .ChevronDown, 11.0, fg) }
     }
     v.on_click(move msg)
 }

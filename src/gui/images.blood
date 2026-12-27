@@ -47,6 +47,15 @@ pub struct ImageStore {
     pub broken: Vec<viz.blobs.Digest> = []
 }
 
+/// Another number whenever a drawing of images may come out different.
+fn ImageStore.stamp(store: ImageStore) -> u64 {
+    let all = 0u64
+    for img in store.ready { all = std.Hash.hash((all, img.digest.clone(), 0u64)) }
+    for (digest, _) in store.pending { all = std.Hash.hash((all, digest.clone(), 1u64)) }
+    for digest in store.broken { all = std.Hash.hash((all, digest.clone(), 2u64)) }
+    all
+}
+
 fn ImageStore.find_ready(store: ImageStore, digest: viz.blobs.Digest) -> Option<CachedImage> {
     store.ready.find({ img => img.digest == digest })
 }

@@ -1,141 +1,10 @@
-/// Commands and the keys that run them.
+/// The keys that run commands, and what they are called. The commands themselves are in `viz.session.client`.
 namespace viz.screen
 
-/// Every command. The palette, the hints and the keys themselves all come from here, in this order.
-@derive(Copy, Eq, Show, Bound)
-enum Command {
-    @Bound(hint: "New thread", after: "n", ctrl: "n")
-    New
-    @Bound(hint: "Agents", after: "l")
-    Switch
-    @Bound(hint: "Switch model", after: "m")
-    Model
-    @Bound(hint: "How hard it thinks", after: "t")
-    Effort
-    @Bound(hint: "Think harder, or least again   shift+tab")
-    Harder
-    @Bound(hint: "Switch mode")
-    Mode
-    @Bound(hint: "Switch harness", after: "h")
-    Harness
-    @Bound(hint: "New thread on another machine", after: "o")
-    Machine
-    @Bound(hint: "Choose repository for a new thread")
-    Repo
-    @Bound(hint: "Move thread to another machine")
-    Move
-    @Bound(hint: "Choose worktree", after: "v")
-    Worktree
-    @Bound(hint: "Write in your editor", after: "e")
-    Editor
-    @Bound(hint: "Copy the last reply", after: "y")
-    Copy
-    @Bound(hint: "Next waiting question", after: "j")
-    NextQuestion
-    @Bound(hint: "Stop turn", after: "x")
-    Stop
-    @Bound(hint: "Undo last turn", after: "u")
-    Undo
-    @Bound(hint: "Redo", after: "z")
-    Redo
-    @Bound(hint: "Git panel: what changed", after: "g")
-    Git
-    @Bound(hint: "Send now, without waiting", after: "s")
-    Now
-    @Bound(hint: "Edit what is waiting", after: "k")
-    Unsend
-    @Bound(hint: "Previous tab", after: "p")
-    Previous
-    @Bound(hint: "Close tab", after: "w", ctrl: "w")
-    Close
-    @Bound(hint: "Search history", after: "f")
-    Search
-    @Bound(hint: "Rename thread", after: "r")
-    Rename
-    @Bound(hint: "Archive thread", after: "a")
-    Archive
-    @Bound(hint: "Delete thread")
-    Delete
-    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "t")
-    Details
-    @Bound(hint: "Agents pane", after: "b", ctrl: "b")
-    Tree
-    @Bound(hint: "Session pane", after: "i", ctrl: "r")
-    Info
-    @Bound(hint: "Decline question")
-    Decline
-    @Bound(hint: "Close viz", after: "q", ctrl: "q")
-    Quit
-}
-
-/// A row of a menu.
-struct Item { title: str, hint: str = "", choice: Choice }
-
-/// What choosing a row does.
-enum Choice {
-    Run(Command)
-    /// Has the open thread's harness do this.
-    Call(acp.AvailableCommand)
-    Open(viz.types.ThreadId)
-    Harness(viz.types.HarnessName)
-    /// `None` is this machine.
-    Machine(Option<viz.types.MachineName>)
-    Move { thread: viz.types.ThreadId, to: viz.types.MachineName }
-    /// `None` is the repository viz was opened in, or its checkout on another machine.
-    Repo(Option<str>)
-    NewWorktree
-    Base(Option<viz.types.BranchName>)
-    Worktree(Option<viz.git.NewWorktree>)
-    Set(viz.settings.Pick)
-    Cancel
-    ForceClear { thread: viz.types.ThreadId, seen: viz.git.Seen }
-    DeleteOnly(viz.types.ThreadId)
-    DeleteAndClear(viz.types.ThreadId)
-    /// Attaches a file to the prompt, where it is being named.
-    File(str)
-}
-
-struct Bind {
-    name: str
-    hint: str
-    command: Command
-    /// The key that follows Ctrl+X, and the one that works with Ctrl by itself. 0 for none.
-    after: u32 = 0
-    ctrl: u32 = 0
-}
-
-struct BoundAttrs {
-    hint: str = ""
-    after: str = ""
-    ctrl: str = ""
-}
-
-/// `@derive(Bound)` lists the commands of an enum, each named after its variant. One without a hint, or with a key that is
-/// taken, doesn't compile.
-@deriver(viz.screen.derive_bound, attrs: viz.screen.BoundAttrs, uses: [viz.screen.Bind, viz.screen.key_of, std.Vec])
-trait Bound { fn binds() -> Vec<Bind> }
-
-/// The key called `name`, or 0 for none.
-fn key_of(name: str) -> u32 { if name.is_empty() { 0 } else { name.byte(0).to_u32() } }
-
-fn Bind.keys(b: Bind) -> str {
-    if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.after != 0 { "ctrl+x ${letter(b.after)}" } else { "" }
-}
-
-fn letter(key: u32) -> str {
-    let out = ""
-    if std.text.Char.check(key) is .Some(c) { out.push_char(c) }
-    out
-}
-
-fn palette() -> Vec<Item> {
-    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
-}
-
 /// What can be typed after a slash: viz's own commands, then those of the open thread's harness.
-fn Screen.callable(s: Screen) -> Vec<Item> {
-    let all = palette()
-    for c in s.model.commands { all.push(Item { title: "/${c.name}", hint: s.said_of(c), choice: .Call(c.clone()) }) }
+fn Screen.callable(s: Screen) -> Vec<viz.session.client.Item> {
+    let all = viz.session.client.palette()
+    for c in s.model.commands { all.push(viz.session.client.Item { title: "/${c.name}", hint: s.said_of(c), choice: .Call(c.clone()) }) }
     all
 }
 
@@ -149,7 +18,7 @@ priv const OURS: str = "   (agent)"
 
 /// The key after Ctrl+X. One that means nothing is dropped.
 fn Screen.lead(mut s: Screen, ev: terminal.Event) -> Effect {
-    for bind in Command.binds() {
+    for bind in viz.session.client.Command.binds() {
         if bind.after != 0 && (tui.matches_chord(tui.chord(bind.after, 0), ev) || tui.matches_chord(tui.chord(bind.after, terminal.MOD_CTRL), ev)) {
             return s.run_command(bind.command, "")
         }
@@ -166,18 +35,6 @@ fn Screen.clear_or_quit(mut s: Screen) -> Effect {
     .Draw
 }
 
-/// What the agent last said, in one piece.
-fn Screen.last_reply(s: Screen) -> Option<str> {
-    let i = s.model.turns.len()
-    while i > 0 {
-        i -= 1
-        let entries = s.model.turns[i].entries
-        let said = if s.chatting() { [text.clone() for entry in entries if entry is .Said { text }] } else { [text.clone() for entry in entries if entry is .Text { text } && !entry.is_blank()] }
-        if !said.is_empty() { return .Some(std.text.join(said, "\n\n")) }
-    }
-    .None
-}
-
 /// A key and what it does.
 priv struct Hint { key: str, does: str }
 
@@ -187,7 +44,7 @@ priv fn Screen.hints(s: Screen) -> Vec<Hint> {
         [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("tab", "Quote the line"), ("space", "Tick for the commit"), ("g", "Do the next step"), ("c", "Commit what is ticked"), ("d", "Have the message written"), ("p", "Push or pull"), ("m", "Merge into base"), ("M", "Merge keeping commits"), ("x", "Remove worktree"), ("r", "Open pull request"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
     } else { [] }
     let all = [Hint { key: key.clone(), does: does.clone() } for (key, does) in panel]
-    for b in Command.binds() { if b.after != 0 { all.push(Hint { key: letter(b.after), does: b.hint.clone() }) } }
+    for b in viz.session.client.Command.binds() { if b.after != 0 { all.push(Hint { key: viz.session.client.letter(b.after), does: b.hint.clone() }) } }
     let direct: Vec<(str, str)> = if s.in_panel() { [] } else if s.asking is .Some {
         [("enter", "Accept"), ("tab", "Next field"), ("space", "Pick one of several"), ("esc", "Decline")]
     } else {

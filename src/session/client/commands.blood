@@ -7,7 +7,7 @@ namespace viz.session.client
 pub enum Command {
     @Bound(hint: "New thread", after: "n", ctrl: "n")
     New
-    @Bound(hint: "Agents", after: "l")
+    @Bound(hint: "Switch thread", after: "l")
     Switch
     @Bound(hint: "Switch model", after: "m")
     Model
@@ -82,6 +82,8 @@ pub enum Toast { Good(str), Bad(str) }
 pub enum Wanted {
     /// Open the harness picker.
     Harness
+    /// Start the next thread on the machine that was asked.
+    Machine
     /// Open the value picker for setting `key`.
     Pick { pub key: str }
     /// Advance setting `key` to its next choice.
@@ -177,9 +179,8 @@ pub fn palette() -> Vec<Item> {
     [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
 }
 
-/// What the agent last said in `model`, joined into a single copyable string.
-pub fn last_reply(model: viz.session.Model) -> Option<str> {
-    let chatting = model.bot() is .Some
+/// What the agent last said in `model`, joined into a single copyable string. While `chatting`, that is only what a bot said to its owner.
+pub fn last_reply(model: viz.session.Model, chatting: bool) -> Option<str> {
     let i = model.turns.len()
     while i > 0 {
         i -= 1

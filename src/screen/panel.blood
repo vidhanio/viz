@@ -12,18 +12,6 @@ enum Side {
     Git
 }
 
-/// What came of looking.
-@derive(Eq, Show)
-enum Shown { Nothing, Change(viz.change.Change), Trouble(str) }
-
-/// A row of the list.
-@derive(Eq, Show)
-enum Listed { File(viz.change.File), Commit(viz.git.CommitInfo) }
-
-/// Conflicting files from a dry-run merge, awaiting a key to ask the agent to resolve them.
-@derive(Eq, Show)
-struct Conflicts { base: viz.types.BranchName, files: Vec<str> }
-
 struct Panel {
     /// Whether it has the keys, and not the prompt.
     focused: bool = false
@@ -39,7 +27,7 @@ struct Panel {
     /// What went wrong with the last thing it did, shown in place of a file until the next one is looked at.
     trouble: str = ""
     /// Conflicting files reported by a dry-run merge.
-    conflicts: Option<Conflicts> = .None
+    conflicts: Option<viz.session.client.Conflicts> = .None
     /// Offered right after landing a linked worktree.
     offer_clear: bool = false
     checkout: Option<viz.git.Checkout> = .None
@@ -47,7 +35,7 @@ struct Panel {
     source: Option<viz.session.client.ReviewSource> = .None
     /// Shown by itself, until the source is chosen again.
     commit: Option<viz.git.CommitInfo> = .None
-    shown: Shown = .Nothing
+    shown: viz.session.client.Shown = .Nothing
     /// The row of the list whose file is shown.
     cursor: u64 = 0
     /// Whether the arrows go from line to line in that file.
@@ -113,7 +101,7 @@ priv fn Screen.view(s: Screen) -> Option<viz.git.View> {
         .Branch => .Branch
         .Uncommitted => .Uncommitted
         .Thread => .Thread
-        .Turn => .Turn { turn: s.last_turn()? }
+        .Turn => .Turn { turn: viz.session.client.last_turn(s.model)? }
     })
 }
 
@@ -149,21 +137,21 @@ fn Screen.saw_nothing(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protoc
 }
 
 /// Files first, then the branch's commits where they belong.
-fn Panel.list(p: Panel) -> Vec<Listed> {
-    let out: Vec<Listed> = if p.shown is .Change(change) { [.File(file.clone()) for file in change.files] } else { [] }
+fn Panel.list(p: Panel) -> Vec<viz.session.client.Listed> {
+    let out: Vec<viz.session.client.Listed> = if p.shown is .Change(change) { [.File(file.clone()) for file in change.files] } else { [] }
     if p.source is .Some(.Branch) && p.commit is .None && p.checkout is .Some(checkout) {
         for one in checkout.commits { out.push(.Commit(one.clone())) }
     }
     out
 }
 
-fn Panel.current(p: Panel) -> Option<Listed> {
+fn Panel.current(p: Panel) -> Option<viz.session.client.Listed> {
     let list = p.list()
     if p.cursor < list.len() { .Some(list[p.cursor].clone()) } else { .None }
 }
 
 /// Keeps to the same file or commit after the list changed.
-priv fn Panel.stay_on(mut p: Panel, on: Option<Listed>) {
+priv fn Panel.stay_on(mut p: Panel, on: Option<viz.session.client.Listed>) {
     let same = p.list().find_index({ one => match (one, on) {
         (.File(a), .Some(.File(b))) => a.path == b.path
         (.Commit(a), .Some(.Commit(b))) => a.id == b.id
@@ -412,7 +400,7 @@ priv fn sources(p: Panel, mut v: tui.View<Msg>) {
     }
 }
 
-priv fn listed(s: Screen, mut v: tui.View<Msg>, one: Listed, i: u64, width: u64) {
+priv fn listed(s: Screen, mut v: tui.View<Msg>, one: viz.session.client.Listed, i: u64, width: u64) {
     let on = i == s.panel.cursor
     let lit = on && s.panel.focused && !s.panel.inside
     v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: if lit { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>

@@ -1,12 +1,9 @@
 /// A client is a pure value. Only the host sends its requests.
 namespace viz.screen
 
-@derive(Copy, Eq, Show)
-enum After { Nothing, DeleteThread, ClearComposer }
-
 /// Something that takes its time, for the host to do while the screen goes on.
 enum Errand {
-    Ask { request: viz.protocol.Request, after: After = .Nothing }
+    Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing }
     /// Fetch a picture and scale it for Kitty graphics.
     Picture { digest: viz.blobs.Digest }
 }
@@ -20,58 +17,8 @@ enum Effect { Quit, Ignore, Draw, Ask(viz.protocol.Request), Compose(viz.protoco
     Attach(viz.blobs.Blob)
 }
 
-/// What the prompt box filters or completes, when it isn't for writing.
-@derive(Eq, Show)
-enum Menu {
-    Commands
-    Threads
-    Harnesses
-    /// Where the next thread runs.
-    Machines
-    /// Where this thread is to carry on.
-    Move(viz.types.ThreadId)
-    /// Where on its machine the next thread works.
-    Repos(Vec<viz.protocol.Repo>)
-    Worktrees
-    Bases(Vec<viz.types.BranchName>)
-    Edits(Option<viz.types.BranchName>)
-    /// Choices of the setting `key`.
-    Values { key: str }
-    Results { hits: Vec<viz.protocol.Hit> }
-    Argument(Command)
-    /// The message of a commit of these files, as they were seen when it was begun.
-    Message { seen: viz.git.Seen, paths: Vec<str> }
-    /// The title (first line) and description of a pull request to open.
-    PullRequest { seen: viz.git.Seen, draft: bool = false }
-    /// Offer to remove a clean, merged linked worktree when deleting its last thread.
-    ConfirmClear { thread: viz.types.ThreadId, checkout: viz.git.Checkout }
-    DeleteWorktree { thread: viz.types.ThreadId }
-}
-
 /// An open menu has the prompt box. What was being written waits in `draft`.
-struct Popup { menu: Menu, draft: viz.session.edit.Editor }
-
-/// A prompt of the thread that is in the box again, and the draft it replaced.
-struct Recalled { at: u64, draft: viz.protocol.Written }
-
-/// A file being named in the prompt, from `@` at `at`, and those that fit.
-struct Finding {
-    at: u64
-    query: str
-    paths: Vec<str> = []
-    /// The owner doesn't want to pick one.
-    declined: bool = false
-}
-
-/// What to do with what can be chosen once it is here.
-@derive(Eq, Show)
-enum Wanted {
-    /// Pick a harness.
-    Harness
-    Pick { key: str }
-    /// Move to its next value.
-    Step { key: str }
-}
+struct Popup { menu: viz.session.client.Menu, draft: viz.session.edit.Editor }
 
 /// What the last key set up for the next one.
 @derive(Copy, Eq, Show)
@@ -81,10 +28,6 @@ enum Armed {
     /// Esc while the agent worked: another one stops it.
     Stop
 }
-
-/// One line for the owner, until the next key.
-@derive(Eq, Show)
-enum Toast { Good(str), Bad(str) }
 
 struct Screen {
     dir: str
@@ -101,8 +44,8 @@ struct Screen {
     initial: bool = true
     /// What can be chosen, as last asked.
     offered: Vec<viz.settings.Setting> = []
-    wanted: Option<Wanted> = .None
-    unsure: Option<Unsure> = .None
+    wanted: Option<viz.session.client.Wanted> = .None
+    unsure: Option<viz.session.client.Unsure> = .None
     armed: Option<Armed> = .None
     /// Set while the owner writes in their editor and the terminal isn't ours.
     editing: bool = false
@@ -110,8 +53,8 @@ struct Screen {
     fresh: Vec<viz.settings.Pick> = []
     editor: viz.session.edit.Editor = viz.session.edit.Editor.empty()
     popup: Option<Popup> = .None
-    recalled: Option<Recalled> = .None
-    finding: Option<Finding> = .None
+    recalled: Option<viz.session.client.Recalled> = .None
+    finding: Option<viz.session.client.Finding> = .None
     /// Asked another machine for files, which hasn't answered yet.
     naming: Option<viz.protocol.Request> = .None
     pictures: Pictures = Pictures {}
@@ -126,13 +69,18 @@ struct Screen {
     wrap_width: u64 = 80
     width_method: ui.tokens.WidthMethod = .Unicode
     composer_top: u64 = 0
-    asking: Option<Asking> = .None
+    asking: Option<viz.session.client.Asking> = .None
     question_top: u64 = 0
     /// Where the last frame drew the link of a question.
     link_pane: Pane = Pane {}
     /// Where the last frame drew text that can be selected.
     chat_pane: Pane = Pane {}
     prompt_pane: Pane = Pane {}
+    /// And the panes on either side, which keep their place between frames.
+    tree_pane: Pane = Pane {}
+    info_pane: Pane = Pane {}
+    /// The open thread, once the list was scrolled to it.
+    revealed: Option<viz.types.ThreadId> = .None
     held: Option<Held> = .None
     clicked: Option<Click> = .None
     cursor: u64 = 0
@@ -143,7 +91,7 @@ struct Screen {
     details: bool = false
     /// Whether the terminal renders OSC 8 hyperlinks.
     osc8: bool = false
-    toast: Option<Toast> = .None
+    toast: Option<viz.session.client.Toast> = .None
     offline: bool = false
     scroll: u64 = 0
     /// Older turns came in above those the last frame had.
@@ -156,6 +104,7 @@ struct Screen {
     doing: Option<viz.protocol.Request> = .None
     /// The commit message as it was when the harness was asked for a better one.
     drafted_over: str = ""
+    pr_drafted_over: str = ""
     /// Commit messages that were begun and not sent.
     messages: Map<viz.types.ThreadId, str> = Map.new()
     /// Pull request drafts that were begun and not opened.
@@ -175,9 +124,7 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         .Update(update) => {
             if update is .In { thread, event: .Notice { severity, title, description } } {
                 if s.model.active != .Some(thread) { return .Ignore }
-                let more = if description is .Some(words) { std.text.trim(words) } else { "" }
-                let text = if more.is_empty() { title.clone() } else { "$title: $more" }
-                s.toast = .Some(match severity { .Error | .Warning => .Bad(text), .Info | .Other(_) => .Good(text) })
+                s.toast = .Some(viz.session.client.notice_toast(severity, title, description))
                 return .Draw
             }
             match s.model.update(update) {
@@ -190,7 +137,17 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         }
         .Choose(i) => s.answer(.Pick(i))
         .New => s.new_chat()
-        .Pick(id) => s.pick(id)
+        .Pick(id) => {
+            // Whoever opens a thread from the session pane wants to see it.
+            if s.info_only() { s.side = .Closed }
+            s.pick(id)
+        }
+        .Everyone => {
+            // What is typed in another box is kept, and so is the one for the prompt.
+            s.dismiss()
+            s.finding = .None
+            s.menu(.Threads)
+        }
         .Look(source) => s.pick_source(source)
         .List(row) => s.pick_row(row)
         .Next => { s.panel.focused = true; s.next_step() }
@@ -210,6 +167,7 @@ fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
 
 fn Screen.reset_view(mut s: Screen) {
     s.scroll = 0
+    s.info_pane.top = 0
     s.prepended = false
     s.recalled = .None
     s.finding = .None
@@ -232,7 +190,7 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
     s.ask_settings()
 }
 
-fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply, after: After = .Nothing) -> Effect {
+fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply, after: viz.session.client.After = .Nothing) -> Effect {
     if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop { .. } | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
     if request is .To { thread, ask } && viz.session.client.is_deed(ask) { return s.did(thread, ask, reply, after) }
     match reply {
@@ -249,10 +207,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             if s.unsure is .Some(.Thread { .. }) && s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
             if s.initial || s.model.active is .Some && s.model.current() is .None {
                 s.initial = false
-                if s.model.threads.is_empty() { return s.new_chat() }
-                // One that can't be opened now is a poor start.
-                let first = [thread.id for thread in s.model.threads if !s.model.lost_sight(thread)]
-                return if first.is_empty() { s.new_chat() } else { s.pick(first[0]) }
+                return if viz.session.client.first_reachable(s.model) is .Some(id) { s.pick(id) } else { s.new_chat() }
             }
             if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Show {} }) }
         }
@@ -319,30 +274,22 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Settings { harness, settings } => {
             s.offered = settings.clone()
-            let (key, stepping) = match s.wanted.take() {
-                .Some(.Pick { key }) => (key, false)
-                .Some(.Step { key }) => (key, true)
-                .Some(.Harness) | .None => return .Draw
+            match viz.session.client.settle(s.wanted.take(), s.offered) {
+                .Nothing => {}
+                .Missing { key } => s.toast = .Some(.Bad(if settings.is_empty() { "${s.model.name_of(harness)} says what it offers once it runs. Send a prompt first" } else { "${s.model.name_of(harness)} has no $key to choose" }))
+                .Choose(pick) => return s.choose(pick)
+                .Open { key, current } => {
+                    let _ = s.menu(.Values { key: key.clone() })
+                    s.cursor = viz.session.client.setting_row(s.items(), current)
+                }
             }
-            let .Some(i) = viz.settings.find(s.offered, key) else {
-                s.toast = .Some(.Bad(if settings.is_empty() { "${s.model.name_of(harness)} says what it offers once it runs. Send a prompt first" } else { "${s.model.name_of(harness)} has no $key to choose" }))
-                return .Draw
-            }
-            let setting = s.offered[i]
-            let at = setting.choices.find_index({ c => c.value == setting.current }) ?? 0
-            if stepping && !setting.choices.is_empty() {
-                return s.choose(viz.settings.Pick { key, value: setting.choices[(at + 1) % setting.choices.len()].value.clone() })
-            }
-            let current = setting.current.clone()
-            let _ = s.menu(.Values { key })
-            s.cursor = s.items().find_index({ one => one.choice is .Set(pick) && pick.value == current }) ?? 0
         }
         .Repos { repos } => return s.menu(.Repos(repos.clone()))
         .Branches { names } => return s.menu(.Bases(names.clone()))
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } { return s.meet(on, harnesses, preferred) }
         // Another machine may answer after more was typed.
         .Files { paths } => if s.finding is .Some(open) && s.files_like(open.query) == request {
-            s.finding = .Some(Finding { paths: paths.clone(), ..open.clone() })
+            s.finding = .Some(viz.session.client.Finding { paths: paths.clone(), ..open.clone() })
             s.cursor = 0
         }
         .Limits { quotas } => s.model.quotas = quotas.clone()

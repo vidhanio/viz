@@ -1,0 +1,73 @@
+/// What the open thread runs with, or the next one if none is open. The `next` that these take is what was chosen for that.
+namespace viz.session.client
+
+/// The machine it runs on. `None` is this one.
+pub fn thread_machine(model: viz.session.Model, next: Option<viz.types.MachineName>) -> Option<viz.types.MachineName> {
+    if model.current() is .Some(i) { model.threads[i].machine.clone() } else { next.clone() }
+}
+
+pub fn thread_harness(model: viz.session.Model, next: Option<viz.types.HarnessName>) -> Option<viz.types.HarnessName> {
+    if model.current() is .Some(i) { .Some(model.threads[i].harness.clone()) } else { next.clone() }
+}
+
+/// The harness by name, or that there is one to choose.
+pub fn harness_label(model: viz.session.Model, next: Option<viz.types.HarnessName>) -> str {
+    if thread_harness(model, next) is .Some(name) { model.name_of(name) } else { "Choose harness" }
+}
+
+/// How its harness is set. `fresh` was picked from what is `offered`.
+pub fn thread_settings(model: viz.session.Model, offered: Vec<viz.settings.Setting>, fresh: Vec<viz.settings.Pick>) -> Vec<viz.settings.Shown> {
+    if model.current() is .Some(i) { model.threads[i].settings.all.clone() }
+    else if model.active is .None { viz.settings.shown(offered, fresh) }
+    else { [] }
+}
+
+/// Asks what there is to choose.
+pub fn settings_request(model: viz.session.Model, machine: Option<viz.types.MachineName>, harness: Option<viz.types.HarnessName>) -> viz.protocol.Request {
+    if model.active is .Some(thread) { .To { thread, ask: .Settings {} } } else { .Settings { on: machine.clone(), harness: harness.clone() } }
+}
+
+/// Asks which files fit `query` where it works: in `repo` on `machine`, or else in `dir`.
+pub fn files_request(model: viz.session.Model, dir: str, repo: Option<str>, machine: Option<viz.types.MachineName>, query: str) -> viz.protocol.Request {
+    if model.active is .Some(thread) { return .To { thread, ask: .Files { query: query.clone() } } }
+    .Files { from: dir.clone(), dir: repo.clone(), on: machine.clone(), query: query.clone() }
+}
+
+/// What becomes of a wish for a setting, now that it is known what there is to choose.
+@derive(Eq, Show)
+pub enum Settled {
+    /// Nobody waits for a setting.
+    Nothing
+    /// The harness has no such setting.
+    Missing { pub key: str }
+    Choose(viz.settings.Pick)
+    /// The owner is to pick. It is set to `current`.
+    Open { pub key: str, pub current: str }
+}
+
+pub fn settle(wanted: Option<Wanted>, offered: [viz.settings.Setting]) -> Settled {
+    let (key, stepping) = match wanted {
+        .Some(.Pick { key }) => (key.clone(), false)
+        .Some(.Step { key }) => (key.clone(), true)
+        .Some(.Harness | .Machine) | .None => return .Nothing
+    }
+    let .Some(i) = viz.settings.find(offered, key) else { return .Missing { key: key.clone() } }
+    let setting = offered[i]
+    let count = setting.choices.len()
+    if !stepping || count == 0 { return .Open { key: key.clone(), current: setting.current.clone() } }
+    let at = setting.choices.find_index({ c => c.value == setting.current }) ?? 0
+    .Choose(viz.settings.Pick { key: key.clone(), value: setting.choices[(at + 1) % count].value.clone() })
+}
+
+/// The thread to open first. One that can't be reached now is a poor start.
+pub fn first_reachable(model: viz.session.Model) -> Option<viz.types.ThreadId> {
+    model.threads.find({ t => !model.lost_sight(t) }).map({ move t => t.id })
+}
+
+/// The next thread that waits for an answer, after the open one if that waits too.
+pub fn next_waiting(model: viz.session.Model) -> Option<viz.types.ThreadId> {
+    let waiting = model.waiting
+    if waiting.is_empty() { return .None }
+    let at = if waiting.find_index({ id => model.active == .Some(id) }) is .Some(i) { (i + 1) % waiting.len() } else { 0 }
+    .Some(waiting[at])
+}

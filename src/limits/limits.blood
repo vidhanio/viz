@@ -8,8 +8,8 @@ pub struct Unavailable { pub why: str }
 
 /// The providers. Asking one leaves the computer and takes its time, so only the daemon's `Poller` does.
 pub service Limits {
-    /// `None` if the owner isn't logged in there.
-    fn ask(provider: Provider) -> Option<Quota> fails { Unavailable }
+    /// One for each group of models that has limits of its own. None at all if the owner isn't logged in there.
+    fn ask(provider: Provider) -> Vec<Quota> fails { Unavailable }
 }
 
 /// How often to ask again.
@@ -20,7 +20,7 @@ pub struct Poller { accounts: Vec<Account> }
 
 struct Account {
     provider: Provider
-    quota: Option<Quota> = .None
+    quotas: Vec<Quota> = []
     /// Why it said nothing last time, so that it is logged once and not on every try.
     trouble: Option<str> = .None
 }
@@ -28,7 +28,7 @@ struct Account {
 /// Asks only providers that `config` has a harness of. The tokens of others are never read, nor any if the owner doesn't want it.
 pub fn Poller.new(config: viz.config.Config) -> Poller {
     if !config.usage_limits { return Poller { accounts: [] } }
-    let all: Vec<Provider> = [.Claude, .Codex, .Opencode]
+    let all: Vec<Provider> = [.Claude, .Codex, .Opencode, .Agy]
     Poller { accounts: [Account { provider } for provider in all if has_harness_of(config, provider)] }
 }
 
@@ -47,7 +47,7 @@ pub fn Poller.providers(p: Poller) -> Vec<Provider> { [one.provider for one in p
 /// What is known of all of them.
 pub fn Poller.quotas(p: Poller) -> Vec<Quota> {
     let out: Vec<Quota> = []
-    for one in p.accounts { if one.quota is .Some(quota) { out.push(quota.clone()) } }
+    for one in p.accounts { for quota in one.quotas { out.push(quota.clone()) } }
     out
 }
 
@@ -56,7 +56,7 @@ pub fn Poller.ask(mut p: Poller, provider: Provider) needs { Limits, std.Log } {
     let i = p.accounts.find_index({ one => one.provider == provider }) ?? return
     let said = try Limits.ask(provider)
     match said {
-        .Ok(quota) => p.accounts[i] = Account { provider, quota }
+        .Ok(quotas) => p.accounts[i] = Account { provider, quotas }
         .Err(Unavailable { why }) => {
             if p.accounts[i].trouble != .Some(why.clone()) {
                 viz.journal.write(.Warn, .Daemon, "a provider didn't say how much is used", [log.OwnedField.str("provider", provider.as_str()), log.OwnedField.str("why", why)])

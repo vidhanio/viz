@@ -1,0 +1,59 @@
+namespace viz.session.client
+
+priv fn other() -> viz.types.HarnessName { viz.types.HarnessName.new("other") }
+
+priv fn tower() -> viz.types.MachineName { viz.types.MachineName.new("tower") }
+
+test "what runs next follows the open thread, or else what was chosen" {
+    let offered: Vec<viz.settings.Setting> = [model_setting()]
+    let fresh: Vec<viz.settings.Pick> = [viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "medium" }]
+
+    let none = two_threads()
+    assert thread_machine(none, .Some(tower())) == .Some(tower())
+    assert thread_harness(none, .Some(other())) == .Some(other())
+    assert harness_label(none, .None) == "Choose harness"
+    assert [one.name.clone() for one in thread_settings(none, offered, fresh)] == ["Medium"]
+    assert settings_request(none, .Some(tower()), .Some(other())) == .Settings { on: .Some(tower()), harness: .Some(other()) }
+    assert files_request(none, "/repo", .None, .Some(tower()), "a") == .Files { from: "/repo", dir: .None, on: .Some(tower()), query: "a" }
+
+    let open = two_threads()
+    open.active = .Some(at(2))
+    assert thread_machine(open, .Some(tower())) == .Some(laptop())
+    assert thread_harness(open, .Some(other())) == .Some(mock())
+    assert [one.name.clone() for one in thread_settings(open, offered, fresh)] == ["Large"]
+    assert settings_request(open, .Some(tower()), .Some(other())) == .To { thread: at(2), ask: .Settings {} }
+    assert files_request(open, "/repo", .None, .None, "a") == .To { thread: at(2), ask: .Files { query: "a" } }
+
+    // A thread that isn't listed yet has no settings to show.
+    open.active = .Some(at(9))
+    assert thread_settings(open, offered, fresh).is_empty()
+}
+
+test "a wanted setting opens, steps round or is missing" {
+    let setting = model_setting()
+    let key = viz.settings.MODEL.clone()
+    assert settle(.None, [setting.clone()]) == .Nothing
+    assert settle(.Some(.Harness), [setting.clone()]) == .Nothing
+    assert settle(.Some(.Pick { key: "effort" }), [setting.clone()]) == .Missing { key: "effort" }
+    assert settle(.Some(.Pick { key: key.clone() }), [setting.clone()]) == .Open { key: key.clone(), current: "small" }
+    assert settle(.Some(.Step { key: key.clone() }), [setting.clone()]) == .Choose(viz.settings.Pick { key: key.clone(), value: "medium" })
+    setting.current = "large"
+    assert settle(.Some(.Step { key: key.clone() }), [setting.clone()]) == .Choose(viz.settings.Pick { key: key.clone(), value: "small" })
+    setting.choices = []
+    assert settle(.Some(.Step { key: key.clone() }), [setting]) == .Open { key, current: "large" }
+}
+
+test "the first thread to open can be reached, and waiting ones take turns" {
+    let model = two_threads()
+    assert first_reachable(model) == .Some(at(1))
+    model.threads = [thread_at(at(2), .None, .Some(laptop()))]
+    assert first_reachable(model) is .None
+    assert next_waiting(model) is .None
+
+    model.waiting = [at(1), at(2)]
+    assert next_waiting(model) == .Some(at(1))
+    model.active = .Some(at(1))
+    assert next_waiting(model) == .Some(at(2))
+    model.active = .Some(at(2))
+    assert next_waiting(model) == .Some(at(1))
+}

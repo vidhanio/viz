@@ -52,7 +52,7 @@ priv fn shown_limits(quotas: [viz.limits.Quota]) -> str {
     for q in quotas {
         let five = if q.five_hour is .Some(w) { "${w.used_percent}" } else { "-" }
         let week = if q.weekly is .Some(w) { "${w.used_percent}" } else { "-" }
-        out.push("${q.provider.as_str()} $five/$week")
+        out.push("${q.label()} $five/$week")
     }
     std.text.join(out, " ")
 }
@@ -117,6 +117,21 @@ priv fn follows_opencode(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sy
     out
 }
 
+/// The same for someone who only has Antigravity, whose own program is asked. What it says is in `dir/said/agy`, after its exit status.
+priv fn follows_agy(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    arrive()
+    let known = "agy Gemini -/100 agy Claude/GPT 25/0"
+    let heard = hear_limits(known)
+    if heard != known { out.push("agy: $heard") }
+    for said in ["1\n{}", "0\nnot JSON", "0\n{\"command\":{\"data\":{\"groups\":[]}}}", "hang\n"] {
+        std.sys.write_text("$dir/said/agy", said)?
+        if !ask_again(dir, "agy") { out.push("stopped asking agy") }
+        if known_limits()? != known { out.push("after $said: ${known_limits()?}") }
+    }
+    out
+}
+
 /// Someone who doesn't want providers asked.
 priv fn follows_nobody(_dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
     arrive()
@@ -144,7 +159,8 @@ priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
     let rounds = [
         ("[harnesses.claude]\ncommand = [\"sh\"]\n[harnesses.work]\ncommand = [\"/nowhere/codex-acp\"]\n", 5_000u64),
         ("[harnesses.opencode]\ncommand = [\"sh\"]\n", 300u64),
-        ("usage_limits = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n", 300u64),
+        ("usage_limits = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n[harnesses.agy]\ncommand = [\"$dir/agy\"]\n", 300u64),
+        ("[harnesses.antigravity]\ncommand = [\"$dir/agy\", \"acp\"]\n", 300u64),
     ]
     let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
     for round in 0..rounds.len() {
@@ -153,7 +169,7 @@ priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
         let config = viz.config.load("$dir/config.toml", "/") catch { viz.config.Error { message } => return [message] }
         let asked = std.sys.Fs.read_text("$dir/asked") ?? ""
         claim(places.socket) catch { AlreadyServing {} => return ["another daemon is serving"], e => fail e }
-        let source = viz.limits.Source { claude: "$url/claude", codex: "$url/codex", opencode: "$url/opencode", patience_ms, every_ns: 20_000_000, local: true }
+        let source = viz.limits.Source { claude: "$url/claude", codex: "$url/codex", opencode: "$url/opencode", patience_ms, program_patience_ms: patience_ms, every_ns: 20_000_000, local: true }
         scope {
             let client: std.tasks.Task<std.Result<Vec<str>, viz.client.Error>, std.tasks.NoError> = fork {
                 let found = provide { viz.client.Daemon.Socket(places.socket) } { try { follows(dir, round)? } }
@@ -168,8 +184,8 @@ priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
             }
         }
         let since = (std.sys.Fs.read_text("$dir/asked") ?? "").strip_prefix(asked) ?? "all"
-        for provider in ["claude", "codex", "opencode"] {
-            let wanted = match round { 0 => provider != "opencode", 1 => provider == "opencode", _ => false }
+        for provider in ["claude", "codex", "opencode", "agy"] {
+            let wanted = match round { 0 => provider == "claude" || provider == "codex", 3 => provider == "agy", 1 => provider == "opencode", _ => false }
             if since.contains("$provider ") != wanted { out.push("round $round: $provider was asked, or wasn't") }
         }
         // A provider that keeps the daemon waiting for five seconds doesn't keep it from closing.
@@ -204,6 +220,18 @@ test "the daemon hears from the providers themselves how much is used, tells its
 {"rate_limit":{"primary_window":{"used_percent":61,"limit_window_seconds":18000},"secondary_window":{"used_percent":9,"limit_window_seconds":604800}}}"#)?
         std.sys.write_text("$dir/said/opencode", r#"200
 {"five_hour":{"used_percent":5},"weekly":{"used_percent":77}}"#)?
+        std.sys.write_text("$dir/said/agy", r#"0
+{"command":{"data":{"groups":[
+{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0},{"window":"5h","disabled":true,"remaining_fraction":1}]},
+{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1},{"window":"5h","remaining_fraction":0.75}]}]}}}"#)?
+        std.sys.write_text("$dir/agy", r#"#!/bin/sh
+cd "$(dirname "$0")"
+echo "agy $*" >>asked
+echo secret-agy >&2
+{ read -r status; [ "$status" = hang ] && exec sleep 60; cat; } <said/agy
+exit "$status"
+"#)?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$dir/agy"]))?
         std.sys.write_text("$dir/hold", "")?
         let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 0 })?
         defer http.ServerHandle.release(move handle)
@@ -225,17 +253,17 @@ test "the daemon hears from the providers themselves how much is used, tells its
             assert found == []
         }
         let asked = std.sys.Fs.read_text("$dir/asked")?
-        for line in ["claude Bearer secret-claude oauth-2025-04-20 -", "codex Bearer secret-codex - acct", "opencode Bearer secret-opencode - -"] { assert std.text.lines(asked).contains(line) }
+        for line in ["claude Bearer secret-claude oauth-2025-04-20 -", "codex Bearer secret-codex - acct", "opencode Bearer secret-opencode - -", "agy usage --json"] { assert std.text.lines(asked).contains(line) }
         // The log says what went wrong, once each, and nobody's secrets.
         let logged = std.text.join(viz.journal.read(dir, .None, 500)?, "\n")
-        for part in ["HTTP 500", "HTTP 401", "the answer isn't JSON", "its answer has no limits that viz knows", "provider=claude", "provider=codex", "provider=opencode"] { assert logged.contains(part) }
+        for part in ["HTTP 500", "HTTP 401", "the answer isn't JSON", "its answer has no limits that viz knows", "provider=claude", "provider=codex", "provider=opencode", "provider=agy", "exit status 1", "took too long"] { assert logged.contains(part) }
         assert std.text.split(logged, "HTTP 500").len() == 2 && !logged.contains("secret-")
     }
 }
 
 priv fn follows(dir: str, round: u64) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error } {
     try {
-        match round { 0 => follows_limits(dir)?, 1 => follows_opencode(dir)?, _ => follows_nobody(dir)? }
+        match round { 0 => follows_limits(dir)?, 1 => follows_opencode(dir)?, 3 => follows_agy(dir)?, _ => follows_nobody(dir)? }
     } catch {
         std.sys.IoError { kind, path } => ["$path: ${kind.message()}"]
         e => fail e

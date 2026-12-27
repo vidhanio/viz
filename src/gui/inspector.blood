@@ -1,5 +1,5 @@
-/// Right-hand Session inspector: thread status, clickable settings, context meter,
-/// cost breakdown, working directory, live plans, and thread actions.
+/// Right-hand Session inspector: thread status, settings, context meter,
+/// cost breakdown, working directory, and thread actions.
 namespace viz.gui
 
 /// Renders the Session inspector pane.
@@ -20,12 +20,14 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                 let lost = s.model.lost_sight(thr)
                 let state = match thr.status { .Some(st) => "$st", .None => "new" }
                 v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    section_label(mut v, "lbl", "THREAD", t)
+                    section_label(mut v, "lbl", "Thread", t)
                     stat_row(mut v, "st", "Status", if lost { "was $state" } else { state }, t)
                     stat_row(mut v, "hr", "Harness", s.model.name_of(thr.harness), t)
                     if thr.machine is .Some(m) {
                         stat_row(mut v, "mc", "Machine", if lost { "$m (offline)" } else { "$m" }, t)
                     }
+                    if thr.branch is .Some(br) { stat_row(mut v, "br", "Branch", "$br", t) }
+                    if thr.pr is .Some(pr) { stat_row(mut v, "pr", "Pull request", pr.badge(), t) }
                     for one in thr.settings.all {
                         stat_row(mut v, "set-${one.key}", viz.session.client.title_case(one.key), one.name, t)
                     }
@@ -33,12 +35,17 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                     stat_row(mut v, "tn", "Turns", "${s.model.turn_count()}", t)
                     if !s.chatting() { stat_row(mut v, "tl", "Tools", "${s.model.tool_count()}", t) }
                 }
+                let agents = [one.clone() for one in viz.session.client.subagents(s.model) if one.thread is .Some || !s.chatting()]
+                if !agents.is_empty() {
+                    hairline_h(mut v, "a_sep", t)
+                    draw_subagents(mut v, s, agents, s.panes().inspector - 28.0)
+                }
                 hairline_h(mut v, "m_sep", t)
                 // Context usage & cost section.
                 v.col("ctx", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    section_label(mut v, "lbl", "CONTEXT & COST", t)
+                    section_label(mut v, "lbl", "Context and cost", t)
                     if summary.usage is .Some(u) && u.size > 0 {
-                        let pct = std.num.min(100u64, std.u64.saturating_mul(u.used, 100) / u.size)
+                        let pct = std.num.min(100u64, viz.session.client.context_percent(u) ?? 0)
                         let bar_c = if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.accent }
                         progress_bar(mut v, "ctx_bar", pct.to_u8(), bar_c, t, 5.0)
                         stat_row(mut v, "tok", "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", "$pct%", t)
@@ -48,7 +55,7 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                         v.text("none", "Not reported yet", st)
                     }
                     if thr.costs.own is .Some(cost) {
-                        stat_row(mut v, "cost", "Cost", "${viz.session.cost_amount(cost.amount)} ${cost.currency}", t)
+                        stat_row(mut v, "cost", "Cost", viz.session.cost_text(cost), t)
                     }
                     if !thr.costs.tree.is_empty() {
                         stat_row(mut v, "tcost", "Tree cost", viz.session.tree_cost(thr.costs), t)
@@ -57,7 +64,7 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                 hairline_h(mut v, "c_sep", t)
                 // Quick thread actions.
                 v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    section_label(mut v, "lbl", "ACTIONS", t)
+                    section_label(mut v, "lbl", "Actions", t)
                     v.row("a1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                         lucide_secondary_btn(mut v, "undo", .Undo2, "Undo", t, .RunCommand(.Undo))
                         lucide_secondary_btn(mut v, "redo", .Redo2, "Redo", t, .RunCommand(.Redo))
@@ -71,7 +78,7 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                 }
             } else {
                 v.col("new_meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    section_label(mut v, "lbl", "NEW THREAD", t)
+                    section_label(mut v, "lbl", "New thread", t)
                     stat_row(mut v, "hr", "Harness", s.harness_label(), t)
                     if s.machine is .Some(m) { stat_row(mut v, "mc", "Machine", "$m", t) }
                 }
@@ -81,18 +88,11 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
             v.col("dir", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                 v.row("dl", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                     lucide_icon(mut v, "ic", .Folder, 12.0, t.text_faint)
-                    section_label(mut v, "lbl", "DIRECTORY", t)
+                    section_label(mut v, "lbl", "Directory", t)
                 }
                 let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.repo.clone() ?? s.dir.clone() }
                 let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
                 v.text_box("p", path, .Fill, .Hug, st)
-            }
-            // Live agent plans.
-            if !s.chatting() && !summary.plans.is_empty() {
-                hairline_h(mut v, "p_sep", t)
-                for pi in 0..summary.plans.len() {
-                    draw_plan_card(mut v, "plan-$pi", summary.plans[pi].plan, s.images, t)
-                }
             }
         }
     }

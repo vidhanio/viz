@@ -1,0 +1,90 @@
+/// What is typed into the prompt, before the daemon hears of it: commands, files being named, and earlier prompts.
+namespace viz.session.client
+
+/// What Enter does with a prompt that isn't blank.
+@derive(Eq, Show)
+pub enum Typed {
+    /// Say it, without its first `skip` bytes: a second slash only says that the first is no command.
+    Say { pub skip: u64 }
+    /// Say it at once, without the command that asked for that.
+    SayNow { pub skip: u64 }
+    Run { pub command: Command, pub argument: str }
+    /// One of the harness's own commands, which goes to it as it is.
+    Agent
+    Unknown { pub name: str }
+}
+
+pub fn read_typed(prompt: str, commands: [acp.AvailableCommand]) -> Typed {
+    if prompt.starts_with("//") { return .Say { skip: 1 } }
+    if !prompt.starts_with("/") { return .Say { skip: 0 } }
+    let space = std.text.find(prompt, " ") ?? prompt.len()
+    for bind in Command.binds() {
+        if bind.name != prompt[1..space] { continue }
+        let argument = std.text.trim(prompt[space..])
+        if bind.command == .Now && !argument.is_empty() { return .SayNow { skip: space + 1 } }
+        return .Run { command: bind.command, argument }
+    }
+    let name = std.text.split_whitespace(prompt)[0][1..].clone()
+    if commands.any({ c => c.name == name }) { .Agent } else { .Unknown { name } }
+}
+
+/// What has been typed of a command's name, while it is only that.
+pub fn command_query(text: str) -> Option<str> {
+    if !text.starts_with("/") || text.starts_with("//") || text.contains(" ") || text.contains("\n") { return .None }
+    .Some(text[1..].clone())
+}
+
+/// What picking one of the harness's commands writes. One that takes something waits for it to be typed. Where viz has a command
+/// of that name, a second slash tells them apart.
+pub fn command_text(c: acp.AvailableCommand) -> str {
+    if c.hint is .None { return "/${c.name}" }
+    if Command.binds().any({ bind => bind.name == c.name }) { "//${c.name} " } else { "/${c.name} " }
+}
+
+/// Whether `cmd` does nothing until something is typed for it.
+pub fn Command.needs_argument(cmd: Command) -> bool { cmd == .Rename || cmd == .Search }
+
+/// What `cmd` asks of the open thread. `None` if there is no question to decline, or if it isn't for a thread to do.
+pub fn command_ask(model: viz.session.Model, cmd: Command, argument: str) -> Option<viz.protocol.Ask> {
+    match cmd {
+        .Stop => .Some(.Stop {})
+        .Undo => .Some(.Undo {})
+        .Redo => .Some(.Redo)
+        .Rename => .Some(.Rename { title: argument.clone() })
+        .Archive => .Some(.Archive { archived: true })
+        .Delete => .Some(.Delete)
+        .Unsend => .Some(.Unsend)
+        .Now => .Some(.Send { prompt: argument.clone(), hurry: true })
+        .Decline if !model.questions.is_empty() => .Some(.Answer { question: model.questions[0].id, answer: .None })
+        _ => .None
+    }
+}
+
+/// A file being named in the prompt, from `@` at `at`, and those that fit.
+pub struct Finding {
+    pub at: u64
+    pub query: str
+    pub paths: Vec<str> = []
+    /// The owner doesn't want to pick one.
+    pub declined: bool = false
+}
+
+/// A prompt of the thread that is in the box again, and the draft it replaced.
+pub struct Recalled { pub at: u64, pub draft: viz.protocol.Written }
+
+/// Goes one prompt back or forth from what is `recalled`, or from the `draft` in the box. Returns what to write there, and what is
+/// recalled then. `None` if there is nowhere to go.
+pub fn recall(model: viz.session.Model, recalled: Option<Recalled>, draft: viz.protocol.Written, older: bool) -> Option<(viz.protocol.Written, Option<Recalled>)> {
+    let prompts = [past.turn.asked() for past in model.turns if past.turn.source is .None]
+    let at = if recalled is .Some(one) { std.num.min(one.at, prompts.len()) } else { prompts.len() }
+    if older && at == 0 || !older && at >= prompts.len() { return .None }
+    let kept = if recalled is .Some(one) { one.draft.clone() } else { draft.clone() }
+    let next = if older { at - 1 } else { at + 1 }
+    if next == prompts.len() { return .Some((kept, .None)) }
+    .Some((prompts[next].clone(), .Some(Recalled { at: next, draft: kept })))
+}
+
+/// `prompt` back in the box to be changed, before the `draft` written since.
+pub fn brought_back(prompt: viz.protocol.Written, draft: viz.protocol.Written) -> viz.protocol.Written {
+    if std.text.trim(draft.text).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
+}

@@ -1,0 +1,91 @@
+namespace viz.gui
+
+fn agent_thread(i: i64, parent: Option<viz.types.ThreadId>, status: viz.protocol.Status) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id: viz.types.ThreadId.new(i)
+        title: "Agent $i"
+        repo: "/code"
+        cwd: "/code"
+        parent
+        harness: viz.types.HarnessName.new("mock")
+        settings: viz.protocol.Tuned { all: [] }
+        bot: .None
+        archived: false
+        updated_at: viz.types.Moment { ms: 0 }
+        status: .Some(status)
+    }
+}
+
+priv fn agents_input(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut app, move msg, mut cmds)
+    cmds
+}
+
+test "gui lists threads by what they need, and an idle child only in the pane of its parent, which opens it" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    let root = viz.types.ThreadId.new(1)
+    let asking = viz.types.ThreadId.new(3)
+    let idle = viz.types.ThreadId.new(2)
+    app.model.replace_threads([
+        agent_thread(1, .None, .Completed),
+        agent_thread(2, .Some(root), .Completed),
+        agent_thread(3, .Some(root), .Running),
+        agent_thread(4, .None, .Running),
+        agent_thread(5, .Some(viz.types.ThreadId.new(4)), .Running),
+    ], [])
+    app.model.threads[4].machine = .Some(viz.types.MachineName.new("laptop"))
+    app.model.waiting = [asking]
+    app.model.created(root)
+    let sink = ui.Cmds.new<Msg>()
+    app.editor.set_text("notes")
+
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let workspace = ui.key("root").child("workspace")
+    let list = workspace.child("sidebar").child("sb_list")
+    let order = [list.child("head-Needs you"), list.child("thr-$asking"), list.child("head-Working"), list.child("thr-4"), list.child("thr-5"),
+        list.child("head-Recent"), list.child("thr-$root"), list.child("more_wrap")]
+    let rects = [scene.rect_of(id) ?? fail std.NotFound {} for id in order]
+    for i in 1..rects.len() { assert rects[i].y >= rects[i - 1].y + rects[i - 1].h }
+    assert rects[3].h == 28.0 && rects[4].h == 44.0
+    let parent = scene.rect_of(order[3].child("top").child("title")) ?? fail std.NotFound {}
+    let child = scene.rect_of(order[4].child("top").child("title")) ?? fail std.NotFound {}
+    assert child.x - parent.x == 16.0
+    assert scene.rect_of(list.child("thr-$idle")) is .None
+
+    // Somebody asks, so a line above the composer leads to all of them.
+    scene.input_with(mut app, .Activate { id: workspace.child("center").child("agents").child("dock").child("summary") }, draw, agents_input)
+    assert app.inspector is .Session
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let pane = workspace.child("inspector").child("sess_root").child("sess_body").child("agents")
+    let first = scene.rect_of(pane.child("agent-$asking")) ?? fail std.NotFound {}
+    let second = scene.rect_of(pane.child("agent-$idle")) ?? fail std.NotFound {}
+    assert first.h == 28.0 && second.y > first.y
+    assert scene.rect_of(workspace.child("center").child("agents")) is .None
+    scene.input_with(mut app, .Activate { id: pane.child("agent-$idle") }, draw, agents_input)
+    assert app.model.active == .Some(idle) && app.editor.is_empty()
+    update(mut app, .SelectThread(root), mut sink)
+    assert app.editor.text() == "notes"
+
+    // The rest of the threads are one click away.
+    scene.input_with(mut app, .Activate { id: list.child("more_wrap").child("more") }, draw, agents_input)
+    assert app.picker is .Some(PickerState { menu: .Threads, .. })
+}
+
+test "completed tool groups stop at a failure, live tool, or response" {
+    let read: viz.transcript.Entry = .Tool { id: acp.ToolCallId.new("read"), act: .Other { title: "Read" }, status: .Completed }
+    let entries: Vec<viz.transcript.Entry> = [
+        read.clone(), read.clone(),
+        .Tool { id: acp.ToolCallId.new("error"), act: .Other { title: "Error" }, status: .Failed },
+        read.clone(),
+        .Tool { id: acp.ToolCallId.new("pending"), act: .Other { title: "Pending" }, status: .Pending },
+        read.clone(), .Text { text: "Working" }, read.clone(),
+    ]
+    assert routine_count(entries, 0) == 2
+    assert routine_count(entries, 2) == 0
+    assert routine_count(entries, 3) == 1
+    assert routine_count(entries, 5) == 1
+    assert routine_count(entries, 7) == 1
+}

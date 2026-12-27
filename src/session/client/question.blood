@@ -24,12 +24,12 @@ pub struct Asking {
 }
 
 /// Builds an `Asking` for `q` on `thread`, or `None` if the question has no structured form
-/// (in which case the normal composer prompt answers it).
-pub fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Option<Asking> {
+/// (in which case the normal composer prompt answers it). Choices have the question over them if `titled`.
+priv fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question, titled: bool) -> Option<Asking> {
     let form: Option<viz.session.Form> = match q.kind {
         .Choice { choices } if choices.is_empty() => .None
         .Choice { choices } => .Some(viz.session.Form.choose(
-            std.text.join(std.text.split_whitespace(q.text), " "),
+            if titled { std.text.join(std.text.split_whitespace(q.text), " ") } else { "" },
             [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices],
         ))
         .Form { schema } => viz.session.Form.parse(schema)
@@ -46,13 +46,14 @@ pub fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Opti
     }
 }
 
-/// Synchronizes `current` with the active thread's pending questions in `model`.
-pub fn sync_asking(current: Option<Asking>, model: viz.session.Model) -> Option<Asking> {
+/// Synchronizes `current` with the active thread's pending questions in `model`. A client that shows the question elsewhere
+/// doesn't want its choices `titled`.
+pub fn sync_asking(current: Option<Asking>, model: viz.session.Model, titled: bool) -> Option<Asking> {
     let .Some(thread) = model.active else { return .None }
     if model.questions.is_empty() { return .None }
     let q = model.questions[0]
     if current is .Some(open) && open.thread == thread && open.question == q.id { return .Some(open.clone()) }
-    Asking.open(thread, q)
+    Asking.open(thread, q, titled)
 }
 
 priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {

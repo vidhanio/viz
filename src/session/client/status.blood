@@ -59,8 +59,23 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
     "${s[..cut]}…"
 }
 
+/// A number of something for people: `1 tool`, `2 tools`.
+pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
 /// A number of files for people: `1 file`, `2 files`.
-pub fn counted_files(files: u64) -> str { "$files ${if files == 1 { "file" } else { "files" }}" }
+pub fn counted_files(files: u64) -> str { counted(files, "file") }
+
+/// How full the context is, unless its harness doesn't say how much it holds.
+pub fn context_percent(usage: acp.Usage) -> Option<u64> {
+    if usage.size == 0 { .None } else { .Some(std.u64.saturating_mul(usage.used, 100) / usage.size) }
+}
+
+/// What a harness has to say outside the conversation.
+pub fn notice_toast(severity: acp.NoticeSeverity, title: str, description: Option<str>) -> Toast {
+    let more = if description is .Some(words) { std.text.trim(words) } else { "" }
+    let text = if more.is_empty() { title.clone() } else { "$title: $more" }
+    match severity { .Error | .Warning => .Bad(text), .Info | .Other(_) => .Good(text) }
+}
 
 /// Whether `update` may have changed files, commits or branches.
 pub fn may_touch_files(update: viz.protocol.Update) -> bool {

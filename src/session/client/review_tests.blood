@@ -64,3 +64,35 @@ test "conflicts prompt names base and files" {
     let c = Conflicts { base: viz.types.BranchName.new("main"), files: ["a.blood", "b.blood"] }
     assert c.prompt() == "Merge main into this branch and resolve the merge conflicts in: a.blood, b.blood."
 }
+
+test "a checkout says what stands in the way of merging and pull requests" {
+    let base = viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1, behind: 0 }, local: true, merged: false, noop: false }
+    let clean = sample_checkout(true, [], true)?
+    clean.seen.head = .Some(viz.types.CommitId.new("deadbeef"))
+    assert land_ask(clean, .Squash).err() == .Some(.NoBase) && no_pr(clean) == .Some(.NoBase)
+    clean.base = .Some(base)
+    assert land_ask(clean, .Squash).ok() == .Some(.Land { seen: .Some(clean.seen.clone()), mode: .Squash })
+    assert no_pr(clean) is .None
+    assert sync_ask(clean).ok() == .Some(.Push { seen: clean.seen.clone() })
+    let behind = viz.git.Checkout { upstream: .Some(viz.git.Drift { ahead: 0, behind: 2 }), ..clean.clone() }
+    assert sync_ask(behind).ok() == .Some(.Pull { seen: clean.seen.clone() })
+    behind.uncommitted = ["a"]
+    assert sync_ask(behind).err() == .Some(.Uncommitted)
+    let local = viz.git.Checkout { remote: false, ..clean.clone() }
+    assert no_pr(local) == .Some(.NoRemote) && sync_ask(local).err() is .Some
+    let dirty = viz.git.Checkout { uncommitted: ["a"], ..clean.clone() }
+    assert land_ask(dirty, .Squash).err() == .Some(.Dirty) && !is_spent(dirty)
+    clean.seen.branch = .None
+    assert land_ask(clean, .Squash).err() == .Some(.NoBranch) && no_pr(clean) == .Some(.NoBranch)
+}
+
+test "what came of a deed is one line" {
+    let landed = viz.protocol.Ask.Land {}
+    assert deed_toast(landed, .Refused { why: "\nhook failed\nline 3" }) == .Some(.Bad("hook failed …"))
+    assert deed_toast(landed, .Refused { why: "" }) == .Some(.Bad("That didn't work"))
+    assert deed_toast(landed, .Landed { outcome: .Conflicts { files: ["a"] } }) == .Some(.Bad("Merge conflicts in 1 file"))
+    assert deed_toast(.Clear {}, .Cleared { removed_worktree: true, deleted_branch: false }) == .Some(.Good("Removed worktree"))
+    assert deed_toast(.DraftPr {}, .DraftedPr { title: "t", body: "" }) is .None
+    assert pr_text("t", "") == "t" && pr_text("t", "b") == "t\n\nb"
+    assert Conflicts.of(.None, ["a"]).base == viz.types.BranchName.new("main")
+}

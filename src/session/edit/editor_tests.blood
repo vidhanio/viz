@@ -442,3 +442,11 @@ test "a new line only adds a line, or empties the one it is on" (seed: u64) {
         line.from == caret && line.to == caret && line.text.starts_with("\n") && !line.text[1..].contains("\n")
     }
 }
+
+test "dropping nothing leaves the caret where it is" {
+    let e = Editor.new("hello")
+    e.drop_first(0)
+    assert e.caret() == 5 && !e.undo()
+    e.drop_first(2)
+    assert e.text() == "llo"
+}

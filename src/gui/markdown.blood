@@ -3,16 +3,20 @@
 namespace viz.gui
 
 /// Renders Markdown `text` as clean desktop blocks with syntax-highlighted code cards and inline images.
-fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, images: ImageStore, t: Theme) {
+fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, images: ImageStore, t: Theme, width: f32) {
+    // The theme stays the same for as long as the window is open.
+    let .Some(memo) = v.begin_memo(key, std.Hash.hash((text.clone(), images.stamp(), width.to_u64()))) else { return }
     let blocks = viz.session.content.parse_markdown(text)
+    let advances = measure_advances(mut v)
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
         for i in 0..blocks.len() {
-            draw_block(mut v, i, blocks[i], images, t)
+            draw_block(mut v, i, blocks[i], images, t, advances, width)
         }
     }
+    v.end_memo(move memo)
 }
 
-priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Block, images: ImageStore, t: Theme) {
+priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Block, images: ImageStore, t: Theme, advances: Advances, width: f32) {
     match block {
         .Heading { level, runs } => {
             let st = v.style(ui.Style { font: font_heading(level), color: .Some(t.text_strong) })
@@ -22,7 +26,7 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
         }
         .Paragraph { runs } => {
             v.col_ix(ix, ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                draw_runs(mut v, "p", runs, t, t.text)
+                draw_prose(mut v, "p", runs, advances, width, t.text, t)
             }
         }
         .Image { alt, digest } => draw_inline_image(mut v, ix, alt, digest, images, t)
@@ -39,7 +43,7 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
                 v.col("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar }) { mut v => v.decorative() }
                 v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     for li in 0..lines.len() {
-                        draw_runs(mut v, "q-$li", lines[li], t, t.text_muted)
+                        draw_prose(mut v, "q-$li", lines[li], advances, width - 37.0, t.text_muted, t)
                     }
                 }
             }
@@ -58,9 +62,9 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
             }
             let mark_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(mark_color) })
             v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: indent + 4.0 } }) { mut v =>
-                v.text_box("m", mark_text, .Fixed { pt: 18.0 }, .Hug, mark_st)
+                v.text_box("m", mark_text, .Fixed { pt: 14.0 }, .Fixed { pt: PROSE_LINE }, mark_st)
                 v.col("body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    draw_runs(mut v, "r", runs, t, t.text)
+                    draw_prose(mut v, "r", runs, advances, width - indent - 26.0, t.text, t)
                 }
             }
         }
@@ -162,50 +166,6 @@ priv fn draw_table(mut v: ui.View<Msg>, ix: u64, headers: Vec<Vec<viz.session.co
 
 /// Renders inline runs cleanly: plain/single-style paragraphs wrap natively as one `text_box`,
 /// while mixed inline code/link runs stay readable and preserve safe clickable/copyable links.
-priv fn draw_runs(mut v: ui.View<Msg>, key: str, runs: [viz.session.content.Run], t: Theme, base_ink: ui.Color) {
-    if runs.is_empty() { return }
-    let has_special = runs.any({ r => r.link is .Some(_) || r.code })
-    if !has_special {
-        let all_bold = runs.all({ r => r.bold })
-        let st = v.style(ui.Style {
-            font: if all_bold { font_body_bold() } else { font_body() }
-            color: .Some(if all_bold { t.text_strong } else { base_ink })
-        })
-        v.text_box(key, plain_runs(runs), .Fill, .Hug, st)
-        return
-    }
-    // Render formatted paragraph with inline code/link emphasis preserved cleanly.
-    let combined = ""
-    let links: Vec<str> = []
-    for r in runs {
-        if r.code { combined.push("`${r.text}`") } else { combined.push(r.text) }
-        if r.link is .Some(url) && viz.session.content.safe_link(url) && !links.contains(url) {
-            links.push(url.clone())
-        }
-    }
-    let st = v.style(ui.Style { font: font_body(), color: .Some(base_ink) })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        v.text_box("t", combined, .Fill, .Hug, st)
-        if !links.is_empty() {
-            v.row("links", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                for li in 0..links.len() {
-                    let url = links[li]
-                    let link_st = v.style(ui.Style {
-                        font: font_meta()
-                        color: .Some(t.link)
-                        bg: .Some(t.surface)
-                        hover_bg: .Some(t.hover)
-                        corners: .Capsule
-                        pad: ui.Insets.xy(7.0, 2.0)
-                    })
-                    let label = viz.session.client.truncate_utf8(url, 48)
-                    v.button_box("lnk-$li", label, .Hug, .Fixed { pt: 20.0 }, link_st, .CopyText(url.clone()))
-                }
-            }
-        }
-    }
-}
-
 priv fn plain_runs(runs: [viz.session.content.Run]) -> str {
     let out = ""
     for r in runs { out.push(r.text) }

@@ -46,6 +46,15 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
     }
 }
 
+test "what follows /now is said, even if it reads like a command" {
+    let s = Screen { dir: "/repo" }
+    s.model.active = .Some(viz.types.ThreadId.new(1))
+    for said in ["/delete", "/quit"] {
+        s.editor.set_text("/now $said")
+        assert s.submit(false) is .Compose(.To { ask: .Send { prompt, hurry: true, .. }, .. }) && prompt == said
+    }
+}
+
 test "screen goes on with a list, shows Markdown as it is written, and sends the exact draft" {
     let env = std.sys.EnvMap.from([])?
     provide {

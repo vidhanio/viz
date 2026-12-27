@@ -204,7 +204,8 @@ test "gui isolates drafts across tabs, filters sidebar and renders dark and ligh
 
             // Sidebar fuzzy filter narrows outline cleanly.
             step(mut app, .SidebarFilter("First"))
-            assert filtered_outline(app).len() == 1
+            let found = viz.session.client.sidebar(app.model, app.dir, app.sidebar_filter)
+            assert found.groups.len() == 1 && found.groups[0].rows.len() == 1
             render_frame(mut app)
 
             // Switch to a Light Base16 palette and verify clean headless render.
@@ -232,7 +233,7 @@ test "gui guards stale replies, CJK truncation, narrow auto-layout, /quit and de
 
             // Narrow tiled window with default Auto inspector keeps the center chat visible.
             app.viewport = ui.Size { w: 860.0, h: 720.0 }
-            assert app.effective_inspector() is .Closed
+            assert app.inspector is .Closed
             let narrow_scene = ui.Scene.open<Msg>(512u64, 860.0, 720.0)
             let sh = ui.FakeShell {}
             narrow_scene.prefer(.Instant)
@@ -318,6 +319,37 @@ test "gui fetches, decodes, renders assistant markdown images and opens lightbox
             assert app.lightbox is .None
             assert app.images.ready.is_empty()
             assert app.images.retire == [ui.ImageId { raw: 1u32 }]
+        }
+    }
+}
+
+test "gui shows the limits of every group of models, each name beside its numbers" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        let _ = one_repo()?
+        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.agy]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        let at = viz.types.Moment { ms: 1000 }
+        let full: Option<viz.limits.Window> = .Some(viz.limits.Window { used_percent: 100 })
+        let quotas = [viz.limits.Quota { provider: .Agy, group: .Some(group.clone()), five_hour: full, weekly: full, updated_at: at } for group in ["Gemini Models", "Claude and GPT models"]]
+        provide { viz.daemon.Links.None, viz.limits.Limits.Memory(quotas), viz.daemon.InMemory(config, 1) } {
+            let app = start_app("/repo")?
+            watch(mut app)
+            assert [q.label() for q in app.model.quotas] == ["agy Gemini", "agy Claude/GPT"]
+            let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            let sh = ui.FakeShell {}
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+            for i in 0u64..2 {
+                let row = ui.key("root").child("workspace").child("sidebar").child("limits").child("q-$i").child("row")
+                let .Some(name) = scene.rect_of(row.child("p")) else { assert false; return }
+                let .Some(numbers) = scene.rect_of(row.child("vals")) else { assert false; return }
+                assert name.w > 0.0 && name.x + name.w <= numbers.x
+            }
         }
     }
 }

@@ -4,18 +4,18 @@ namespace viz.gui
 /// Renders the active question card directly above or in place of the composer.
 fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Theme) {
     let card = v.style(ui.Style {
-        bg: .Some(t.surface)
+        bg: .Some(t.surface_raised)
         border_w: 1.0
-        border: .Some(t.border_focus)
+        border: .Some(t.border)
         corners: .Squircle
-        radius: 12.0
+        radius: 10.0
         pad: ui.Insets.all(14.0)
         shadow_blur: 18.0
         shadow_dy: 4.0
         shadow_alpha: if t.dark { 0.30 } else { 0.10 }
     })
     v.col("question_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 14.0 } }) { mut v =>
-        v.col("question_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 10.0, style: card }) { mut v =>
+        v.col("question_card", ui.Box { w: .Fill, h: .Hug, max_w: DOCK_WIDTH, gap: 10.0, style: card }) { mut v =>
             if a.form.at >= a.form.fields.len() {
                 v.row("confirm", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                     let st = v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) })

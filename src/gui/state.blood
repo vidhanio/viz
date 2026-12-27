@@ -2,22 +2,14 @@
 /// `viz.session.edit.Editor`, and `viz.session.client` review/question/recovery models.
 namespace viz.gui
 
-/// A recalled earlier prompt of the open thread, alongside the draft it replaced.
-struct Recalled { at: u64, draft: viz.protocol.Written }
-
-/// Active `@` file mention lookup in the composer.
-struct Finding {
-    at: u64
-    query: str
-    paths: Vec<str> = []
-    declined: bool = false
-}
-
 /// Active modal picker / command palette state.
 struct PickerState {
     menu: viz.session.client.Menu
     query: str = ""
     cursor: u64 = 0
+    /// The first row in sight, and how far the wheel has turned towards the next.
+    top: u64 = 0
+    turned: f32 = 0.0
 }
 
 /// Inline commit composer drawer inside the Git inspector.
@@ -54,15 +46,16 @@ pub struct App {
     pub repo: Option<str> = .None
     pub worktree: Option<viz.git.NewWorktree> = .None
     pub offered: Vec<viz.settings.Setting> = []
-    pub wanted: Option<viz.session.client.Wanted> = .None
-    pub wanted_thread: Option<viz.types.ThreadId> = .None
+    /// What to do once this request is answered.
+    pub wanted: Option<(viz.session.client.Wanted, viz.protocol.Request)> = .None
     pub fresh: Vec<viz.settings.Pick> = []
 
     /// Layout & presentation state.
     pub viewport: ui.Size = ui.Size { w: 1440.0, h: 920.0 }
     pub sidebar_open: bool = true
     pub sidebar_filter: str = ""
-    pub inspector: InspectorTab = .Auto
+    pub widths: WantedWidths = WantedWidths {}
+    pub inspector: InspectorTab = .Closed
     pub inspector_full: bool = false
     pub diff_full: bool = false
     pub details: bool = false
@@ -70,12 +63,12 @@ pub struct App {
     pub picker: Option<PickerState> = .None
     pub lightbox: Option<(viz.blobs.Digest, str)> = .None
     pub images: ImageStore = ImageStore {}
-    pub finding: Option<Finding> = .None
+    pub finding: Option<viz.session.client.Finding> = .None
     pub ac_cursor: u64 = 0
     pub naming: Option<viz.protocol.Request> = .None
     pub commit_drawer: Option<CommitDrawer> = .None
     pub pr_drawer: Option<PrDrawer> = .None
-    pub recalled: Option<Recalled> = .None
+    pub recalled: Option<viz.session.client.Recalled> = .None
     pub ime_preedit: str = ""
     pub composer_focused: bool = true
 
@@ -119,37 +112,11 @@ pub fn App.seed_harnesses(mut s: App, reply: viz.protocol.Reply) {
 /// Whether the active thread is a bot chat thread (and details aren't expanded).
 fn App.chatting(s: App) -> bool { s.model.bot() is .Some && !s.details }
 
-/// Machine the active thread (or next new thread) runs on. `None` is this machine.
-fn App.place(s: App) -> Option<viz.types.MachineName> {
-    if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
-}
-
-/// Effective settings shown on the composer bar for the active or new thread.
-fn App.set_to(s: App) -> Vec<viz.settings.Shown> {
-    if s.model.current() is .Some(i) { s.model.threads[i].settings.all.clone() }
-    else if s.model.active is .None { viz.settings.shown(s.offered, s.fresh) }
-    else { [] }
-}
-
-/// Models recently used with the active or preferred harness.
-fn App.recent_models(s: App) -> Vec<str> {
-    let harness = if s.model.current() is .Some(i) { s.model.threads[i].harness.clone() } else { s.preferred.clone() ?? return [] }
-    s.model.recent_models(harness)
-}
-
 /// Whether `key` (a tool call id or thinking id) is expanded in the conversation view.
 fn App.is_expanded(s: App, key: str) -> bool { s.details || s.expanded.contains(key) }
 
 /// Whether the window is narrow enough that the right inspector should take full workspace width.
 fn App.is_narrow(s: App) -> bool { s.viewport.w < 1040.0 }
-
-/// Effective inspector tab taking narrow-window `Auto` behavior into account so the chat never vanishes.
-fn App.effective_inspector(s: App) -> InspectorTab {
-    match s.inspector {
-        .Auto => if s.is_narrow() { .Closed } else { .Session }
-        other => other
-    }
-}
 
 /// Stable `ui.Id` for the prompt composer surface (for `cmds.focus`).
 fn composer_id() -> ui.Id {
@@ -182,8 +149,7 @@ fn App.save_git_drawers(mut s: App) {
     let .Some(thread) = s.model.active else { return }
     if s.commit_drawer is .Some(d) { s.messages.insert(thread, d.message.clone()) }
     if s.pr_drawer is .Some(d) {
-        let joined = if d.body.is_empty() { d.title.clone() } else { "${d.title}\n\n${d.body}" }
-        s.pr_drafts.insert(thread, joined)
+        s.pr_drafts.insert(thread, viz.session.client.pr_text(d.title, d.body))
     }
 }
 
@@ -198,11 +164,11 @@ fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     let draft = s.model.select(next, s.editor.written())
     s.editor = viz.session.edit.Editor.of(draft)
     s.wanted = .None
-    s.wanted_thread = .None
     s.recalled = .None
     s.finding = .None
     s.ac_cursor = 0
     s.asking = .None
+    if s.unsure is .Some(.Thread { .. }) { s.creating_draft = .None }
     s.unsure = .None
     s.toast = .None
     s.diff_full = false
@@ -222,19 +188,14 @@ fn App.sync_wanted_images(mut s: App) {
 
 /// Builds the daemon file-lookup request for an `@query` mention in the composer.
 fn App.files_like(s: App, query: str) -> viz.protocol.Request {
-    if s.model.active is .Some(thread) { return .To { thread, ask: .Files { query: query.clone() } } }
-    .Files { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone(), query: query.clone() }
+    viz.session.client.files_request(s.model, s.dir, s.repo, s.machine, query)
 }
 
 /// Active setting value label for `key` (e.g. `"model"`, `"effort"`, `"mode"`).
 fn App.setting_label(s: App, key: str) -> Option<str> {
-    for one in s.set_to() { if one.key == key { return .Some(one.name.clone()) } }
+    for one in viz.session.client.thread_settings(s.model, s.offered, s.fresh) { if one.key == key { return .Some(one.name.clone()) } }
     .None
 }
 
 /// Current active harness display name.
-fn App.harness_label(s: App) -> str {
-    if s.model.current() is .Some(i) { s.model.name_of(s.model.threads[i].harness) }
-    else if s.preferred is .Some(name) { s.model.name_of(name) }
-    else { "Choose harness" }
-}
+fn App.harness_label(s: App) -> str { viz.session.client.harness_label(s.model, s.preferred) }

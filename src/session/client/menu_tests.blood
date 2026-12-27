@@ -1,0 +1,57 @@
+namespace viz.session.client
+
+priv fn mock() -> viz.types.HarnessName { viz.types.HarnessName.new("mock") }
+
+priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
+
+/// Threads 1 and 2 on `mock`, the second on a laptop that doesn't answer and set to the large model.
+priv fn two_threads() -> viz.session.Model {
+    let away = viz.protocol.Thread {
+        settings: viz.protocol.Tuned { all: [viz.settings.Shown { key: viz.settings.MODEL.clone(), value: "large", name: "Large" }] }
+        ..thread_at(at(2), .None, .Some(laptop()))
+    }
+    viz.session.Model { threads: [thread_at(at(1), .Some(.Running)), away], silent: [laptop()] }
+}
+
+priv fn model_setting() -> viz.settings.Setting {
+    viz.settings.Setting { key: viz.settings.MODEL.clone(), name: "Model", id: "model", control: .Select, current: "small", choices: [
+        viz.settings.Choice { value: "small", name: "Small" },
+        viz.settings.Choice { value: "medium", name: "Medium", hint: .Some("balanced") },
+        viz.settings.Choice { value: "large", name: "Large" },
+    ] }
+}
+
+priv fn rows(items: [Item]) -> Vec<str> { ["${one.title}|${one.hint}" for one in items] }
+
+test "menus name what they offer, and say which machine is offline" {
+    let model = two_threads()
+    let machines = [laptop(), viz.types.MachineName.new("tower")]
+    assert rows(machine_items(model, machines)) == ["This machine|", "laptop|offline", "tower|"]
+    assert rows(move_items(model, machines, at(1))) == ["laptop|offline", "tower|"]
+    assert move_items(model, machines, at(1))[1].choice is .Move { thread, to } && thread == at(1) && to == machines[1]
+    assert rows(base_items([viz.types.BranchName.new("main")])) == ["Current checkout|HEAD", "main|"]
+    assert rows(repo_items("/repo", [viz.protocol.Repo { path: "/other" }])) == ["This repository|/repo", "/other|"]
+    assert rows(edit_items(.None)) == ["Start clean|", "Copy uncommitted work|"]
+    assert edit_items(.None)[1].choice is .Worktree(.Some(new)) && new.copy_uncommitted
+    assert thread_items(model).len() == 2
+    assert home_of(model, at(1)) == "" && home_of(model, at(2)) == "laptop" && home_of(model, at(9)) == ""
+}
+
+test "a setting lists the current choice and those used lately" {
+    let model = two_threads()
+    let offered = [model_setting()]
+    let items = setting_items(model, offered, viz.settings.MODEL, .Some(mock()))
+    assert rows(items) == ["Large|recent", "Small|current", "Medium|balanced"]
+    assert setting_row(items, "small") == 1 && setting_row(items, "gone") == 0
+    // Without a harness nobody knows what was used.
+    assert rows(setting_items(model, offered, viz.settings.MODEL, .None)) == ["Small|current", "Medium|balanced", "Large|large"]
+    assert setting_items(model, offered, "effort", .Some(mock())).is_empty()
+}
+
+test "typing narrows a menu by title and then hint" {
+    let items = delete_worktree_items(at(1))
+    assert rows(filter_items(items, "")) == rows(items)
+    assert rows(filter_items(items, "only")) == ["Delete thread only|Keep the worktree"]
+    assert rows(filter_items(items, "merged")) == ["Delete & remove worktree|If clean and merged"]
+    assert filter_items(file_items(["src/a.blood", "b.md"]), "zzz").is_empty()
+}

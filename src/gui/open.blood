@@ -3,7 +3,7 @@
 /// screenshot capture, and deterministic headless story tests.
 namespace viz.gui
 
-/// Window geometry defaults matching a crisp T3 Code desktop workspace.
+/// Default and minimum window sizes in points.
 priv const DEFAULT_W: f32 = 1440.0
 priv const DEFAULT_H: f32 = 920.0
 priv const MIN_W: f32 = 820.0
@@ -39,6 +39,8 @@ pub fn open(
     }
     if view is .Some(v) {
         if v == "git" { update(mut app, .SetInspector(.Git), mut sink) }
+        else if v == "session" { update(mut app, .SetInspector(.Session), mut sink) }
+        else if v == "new" { update(mut app, .NewThread, mut sink) }
         else if v == "palette" { update(mut app, .OpenPalette, mut sink) }
     }
     // Synchronously flush the first thread's `.Show` (and Git diff when requested) before opening.

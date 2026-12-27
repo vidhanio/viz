@@ -48,20 +48,15 @@ fn offset_at(text: str, row: Row, col: u64, method: ui.tokens.WidthMethod) -> u6
 
 /// Replaces the draft with an older or newer prompt of this thread. The draft comes back after the newest.
 fn Screen.recall(mut s: Screen, older: bool) {
-    let prompts = [past.turn.asked() for past in s.model.turns if past.turn.source is .None]
-    let at = if s.recalled is .Some(one) { one.at } else { prompts.len() }
-    if older && at == 0 || !older && at >= prompts.len() { return }
-    let draft = if s.recalled.take() is .Some(one) { one.draft } else { s.editor.written() }
-    let next = if older { at - 1 } else { at + 1 }
-    if next == prompts.len() { s.editor.load(draft); return }
-    s.recalled = .Some(Recalled { at: next, draft })
-    s.editor.load(prompts[next])
+    let .Some((text, recalled)) = viz.session.client.recall(s.model, s.recalled, s.editor.written(), older) else { return }
+    s.recalled = recalled
+    s.editor.load(text)
 }
 
 /// Puts `prompt` back in the box to be changed, before anything written since.
 fn Screen.bring_back(mut s: Screen, prompt: viz.protocol.Written) {
     let draft = if s.popup is .Some(open) { open.draft.written() } else { s.editor.written() }
-    let all = if std.text.trim(draft.text).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
+    let all = viz.session.client.brought_back(prompt, draft)
     if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: viz.session.edit.Editor.of(all) }) } else { s.editor.load(all) }
     s.recalled = .None
 }

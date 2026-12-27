@@ -1,0 +1,58 @@
+namespace viz.gui
+
+priv fn window(w: f32, tab: InspectorTab = .Closed) -> App {
+    let app = App.new("/repo", viz.theme.Palette.standard())
+    app.viewport = ui.Size { w, h: 720.0 }
+    app.inspector = tab
+    app
+}
+
+test "a new window shows the sidebar and conversation, with the inspector closed" {
+    let app = App.new("/repo", viz.theme.Palette.standard())
+    assert app.panes() == Panes { sidebar: 256.0, center: 1440.0 - 256.0 - 16.0, inspector: 0.0 }
+    assert app.center_width() == app.panes().center
+}
+
+test "a splitter stops at its limits and leaves the pane on the far side alone" {
+    let app = window(1440.0, .Session)
+    app.resize_pane(.Sidebar, 5000.0)
+    assert app.panes().sidebar == 480.0 && app.panes().inspector == 300.0
+    app.resize_pane(.Sidebar, -5000.0)
+    assert app.panes().sidebar == 200.0 && app.panes().inspector == 300.0
+    app.resize_pane(.Inspector, 5000.0)
+    assert app.center_width() == 440.0 && app.panes().sidebar == 200.0
+    app.reset_pane(.Inspector)
+    app.reset_pane(.Sidebar)
+    assert app.widths == WantedWidths {}
+}
+
+test "session and git remember their own widths" {
+    let app = window(1440.0, .Git)
+    app.resize_pane(.Inspector, 520.0)
+    app.inspector = .Session
+    assert app.panes().inspector == 300.0
+    app.inspector = .Git
+    assert app.panes().inspector == 520.0
+}
+
+test "a narrow window squeezes the panes without forgetting their widths" {
+    let app = window(1440.0)
+    app.resize_pane(.Sidebar, 480.0)
+    app.viewport.w = 820.0
+    assert app.center_width() == 440.0
+    app.viewport.w = 1440.0
+    assert app.panes().sidebar == 480.0
+}
+
+test "the panes fill every window width and the conversation keeps its least width" {
+    for tab in [InspectorTab.Closed, .Session, .Git] {
+        for w in 820..=1600 {
+            let app = window(w.to_f32(), tab)
+            app.widths = WantedWidths { sidebar: 480.0, session: 800.0, git: 800.0 }
+            let p = app.panes()
+            let beside = p.center > 0.0 && p.inspector > 0.0
+            assert p.sidebar + p.center + p.inspector + GUTTER * (if beside { 3.0 } else { 2.0 }) == w.to_f32()
+            assert p.center >= 440.0 || p.inspector >= 440.0
+        }
+    }
+}

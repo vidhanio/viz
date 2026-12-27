@@ -1,0 +1,88 @@
+namespace viz.session.client
+
+priv fn listed_at(id: i64, parent: i64, status: Option<viz.protocol.Status>) -> viz.protocol.Thread {
+    let thread = thread_at(at(id), status)
+    thread.title = "job $id"
+    thread.parent = if parent == 0 { .None } else { .Some(at(parent)) }
+    // The outline puts the latest first, so these come in the order of their numbers.
+    thread.updated_at = viz.types.Moment { ms: 100 - id }
+    thread
+}
+
+/// Each section as its label and rows, a row being its depth and thread.
+priv fn shown(list: Sidebar, model: viz.session.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in list.groups {
+        let rows = ["${row.depth}:${model.threads[row.index].id}" for row in group.rows]
+        out.push("${group.section.label()} ${std.text.join(rows, " ")}")
+    }
+    out
+}
+
+test "the sidebar sorts threads by what they need and leaves out children that don't work" {
+    let model = viz.session.Model {}
+    model.threads = [
+        listed_at(1, 0, .Some(.Running)),
+        listed_at(2, 1, .Some(.Running)),
+        listed_at(3, 1, .Some(.Completed)),
+        // It works for one that is left out, which works for one that is listed.
+        listed_at(4, 3, .Some(.Running)),
+        listed_at(5, 1, .Some(.Running)),
+        listed_at(6, 0, .Some(.Failed)),
+        listed_at(7, 6, .Some(.Failed)),
+        listed_at(8, 0, .None),
+    ]
+    model.waiting = [at(5)]
+    let list = sidebar(model, "/repo")
+    assert shown(list, model) == ["Needs you 0:5", "Working 0:1 1:2 1:4", "Recent 0:6 0:8"]
+    assert list.hidden == 2
+
+    // A search finds those too, and isn't told about the rest.
+    let found = sidebar(model, "/repo", " job 7 ")
+    assert shown(found, model) == ["Recent 0:7"] && found.hidden == 0
+    assert sidebar(model, "/repo", "nothing like it").groups.is_empty()
+
+    // One on a machine out of sight may not work anymore.
+    model.threads[1].machine = .Some(viz.types.MachineName.new("laptop"))
+    model.silent = [viz.types.MachineName.new("laptop")]
+    assert shown(sidebar(model, "/repo"), model)[1] == "Working 0:1 1:4"
+}
+
+test "a listed thread says where it works only if that isn't here" {
+    let model = viz.session.Model {}
+    model.threads = [listed_at(1, 0, .None), listed_at(2, 0, .None), listed_at(3, 0, .None), listed_at(4, 0, .None)]
+    model.threads[1].cwd = "/worktrees/fix"
+    model.threads[2].repo = "/repository"
+    model.threads[2].cwd = "/repository"
+    model.threads[3].machine = .Some(viz.types.MachineName.new("laptop"))
+    assert [row.place is .Some for row in sidebar(model, "/repo/src").groups[0].rows] == [false, true, true, true]
+    assert [row.place is .Some for row in sidebar(model, "/elsewhere").groups[0].rows] == [true, true, true, true]
+}
+
+test "the open thread's agents are its own threads, those that ask first, and then its harness's sessions" {
+    let model = viz.session.Model {}
+    assert subagents(model).is_empty()
+    model.threads = [
+        listed_at(1, 0, .Some(.Running)), listed_at(2, 1, .Some(.Completed)), listed_at(3, 1, .Some(.Interrupted)),
+        listed_at(4, 1, .Some(.Running)), listed_at(5, 4, .Some(.Running)), listed_at(6, 0, .None),
+    ]
+    model.waiting = [at(4)]
+    model.active = .Some(at(1))
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: .None }
+    model.turns = [viz.protocol.PastTurn { turn, entries: [
+        .Text { text: "On it" }
+        .Subagent { id: acp.SessionId.new("a"), title: .Some("Look around"), status: .InProgress }
+        .Subagent { id: acp.SessionId.new("b"), status: .Completed }
+    ] }]
+    let all = subagents(model)
+    assert ["${one.title}: ${one.state}" for one in all] == ["job 4: Needs you", "job 2: Done", "job 3: Interrupted", "Look around: Working", "Subagent: Done"]
+    assert [one.thread is .Some for one in all] == [true, true, true, false, false]
+    assert subagents_label(all) == .Some("1 needs you · 1 working · 1 failed")
+
+    // A turn that is over leaves nobody working in it.
+    model.turns[0].turn.ending = .Some(viz.protocol.Ending { how: .Cancelled, at: viz.types.Moment { ms: 1 } })
+    model.waiting = []
+    model.threads[3].status = .Some(.Completed)
+    assert subagents(model)[3].state == "Stopped"
+    assert subagents_label(subagents(model)) == .None
+}

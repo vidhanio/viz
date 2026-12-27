@@ -7,6 +7,8 @@ enum Msg {
     Offline
     Pick(viz.types.ThreadId)
     New
+    /// Lists every thread.
+    Everyone
     Select(u64)
     /// Clicks in the Git panel: on a source, and on a row of its list.
     Look(viz.session.client.ReviewSource)
@@ -14,7 +16,7 @@ enum Msg {
     /// And on what to do next.
     Next
     /// What came of errands.
-    Answered { request: viz.protocol.Request, after: After, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
+    Answered { request: viz.protocol.Request, after: viz.session.client.After, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
     Pictured { digest: viz.blobs.Digest, picture: Option<Picture> }
     /// A click on something to pick in a question.
     Choose(u64)
@@ -290,7 +292,7 @@ priv fn run_errands(errands: std.sync.Channel<Errand>, messages: std.sync.Channe
 }
 
 /// Takes in what came of `request`.
-fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: After) -> Effect {
+fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: viz.session.client.After) -> Effect {
     if s.doing == .Some(request.clone()) { s.doing = .None }
     // However that went, it can be asked for again.
     if request is .To { thread, ask: .Show { before: .Some(_) } } && s.model.active == .Some(thread) { s.model.loading_older = false }

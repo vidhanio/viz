@@ -1,8 +1,117 @@
 /// Collapsible activity rows inside the conversation: tool calls, thinking blocks,
-/// inline file diffs, and agent plans. Restrained T3 Code density (one compact row when collapsed).
+/// inline file diffs, subagents, and agent plans. Rows are compact borderless 28pt
+/// entries with a 22pt tile, an always-visible disclosure when expandable, and quiet
+/// Base16 semantic status.
 namespace viz.gui
 
-/// Renders one collapsible tool-call row; clicking expands its output and any inline diff.
+priv const ACTIVITY_ROW: f32 = 28.0
+priv const ACTIVITY_TILE: f32 = 22.0
+priv const ACTIVITY_GLYPH: f32 = 14.0
+priv const ACTIVITY_TITLE: u64 = 86
+priv const ACTIVITY_THOUGHT_PREVIEW: u64 = 72
+priv const ACTIVITY_DIFF_ROWS: u64 = 36
+
+/// Semantic pip color and whether it spins for a tool status.
+priv fn activity_status(status: acp.ToolStatus, t: Theme) -> (ui.Color, bool) {
+    match status {
+        .Pending | .InProgress => (t.warn, true)
+        .Completed => (t.ok, false)
+        .Paused | .Cancelled => (t.text_faint, false)
+        .Failed | .Other(_) => (t.danger, false)
+    }
+}
+
+/// Short, human word for a tool status, used in row meta and assistive labels.
+priv fn activity_word(status: acp.ToolStatus) -> str {
+    match status {
+        .Pending => "Pending"
+        .InProgress => "Running"
+        .Paused => "Paused"
+        .Completed => "Done"
+        .Failed => "Failed"
+        .Cancelled => "Stopped"
+        .Other(why) => if why.is_empty() { "Unknown" } else { why.clone() },
+    }
+}
+
+/// First line of `text`, clipped on a UTF-8 boundary with an ellipsis when needed.
+/// Returns the shown summary and whether anything was left out (so the row can reveal it).
+priv fn activity_summary(text: str, max_bytes: u64) -> (str, bool) {
+    let lines = std.text.lines(text)
+    let first = if lines.is_empty() { "" } else { lines[0].clone() }
+    let shown = if first.len() > max_bytes { viz.session.client.truncate_utf8(first, max_bytes) } else { first }
+    let clipped = shown != text
+    (shown, clipped)
+}
+
+/// Borderless hover/press wash with 6pt horizontal inset around a 28pt row.
+priv fn activity_row_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.selected)
+        corners: .Squircle
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+}
+
+priv fn activity_row_box(style: ui.StyleId) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fixed { pt: ACTIVITY_ROW }, gap: 8.0, align: .Center, style }
+}
+
+/// Renders a 22pt squircle tile holding a 14pt glyph, with an optional corner semantic pip
+/// (spinning ring while active, dot once settled) so status never colors the whole row.
+priv fn activity_tile<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: Lucide,
+    ink: ui.Color,
+    t: Theme,
+    status: Option<acp.ToolStatus>,
+) {
+    let face = v.style(ui.Style {
+        bg: .Some(t.surface_raised)
+        corners: .Squircle
+        radius: 6.5
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: ACTIVITY_TILE }, h: .Fixed { pt: ACTIVITY_TILE } }) { mut v =>
+        v.col("face", ui.Box {
+            w: .Fixed { pt: ACTIVITY_TILE }
+            h: .Fixed { pt: ACTIVITY_TILE }
+            align: .Center
+            justify: .Center
+            style: face
+        }) { mut v =>
+            lucide_icon(mut v, "ic", icon, ACTIVITY_GLYPH, ink)
+        }
+        if status is .Some(st) {
+            let (color, spinning) = activity_status(st, t)
+            v.col("pip", ui.Box {
+                w: .Fixed { pt: ACTIVITY_TILE }
+                h: .Fixed { pt: ACTIVITY_TILE }
+                align: .End
+                justify: .End
+                pad: ui.Insets.all(1.0)
+            }) { mut v =>
+                if spinning { working_spinner(mut v, "sp", color, 9.0) } else { status_dot(mut v, "dot", color, 6.0) }
+            }
+        }
+    }
+}
+
+/// Always-visible disclosure glyph for an expandable row; keeps its 14pt slot in every state.
+priv fn activity_disclosure<Msg>(mut v: ui.View<Msg>, key: str, open: bool, t: Theme) {
+    lucide_icon(mut v, key, if open { .ChevronDown } else { .ChevronRight }, ACTIVITY_GLYPH, t.text_faint)
+}
+
+/// Quiet neutral meta text next to a row title.
+priv fn activity_meta<Msg>(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let st = v.style(ui.Style { font: font_meta(), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+/// Renders one collapsible tool-call row; clicking expands its output, full title, and any inline diff.
 fn draw_tool(
     mut v: ui.View<Msg>,
     key: str,
@@ -14,58 +123,58 @@ fn draw_tool(
 ) {
     let t = s.theme
     let open = s.is_expanded(key)
-    let (dot_color, spinning) = match status {
-        .Pending | .InProgress => (t.warn, true)
-        .Completed => (t.ok, false)
-        .Paused | .Cancelled => (t.text_faint, false)
-        .Failed | .Other(_) => (t.danger, false)
-    }
-    let has_body = (output is .Some(o) && !std.text.trim(o).is_empty()) || !changes.is_empty()
-    let row_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        hover_bg: .Some(t.hover)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Squircle
-        radius: 8.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
     let title = act.title()
-    let first_line = if title.is_empty() { "Tool" } else { std.text.lines(title)[0] }
-    let summary = viz.session.client.truncate_utf8(first_line, 86)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-            if spinning { working_spinner(mut v, "spin", dot_color, 11.0) } else { status_dot(mut v, "dot", dot_color, 7.0) }
-            lucide_icon(mut v, "ic", .Terminal, 12.5, t.text_faint)
-            let sum_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text) })
-            v.text_box("sum", summary, .Fill, .Hug, sum_st)
+    let (summary, title_clipped) = activity_summary(title, ACTIVITY_TITLE)
+    let shown = if summary.is_empty() { "Tool" } else { summary }
+    let out_trimmed = match output {
+        .Some(out) => std.text.trim_end(out).clone()
+        .None => ""
+    }
+    let has_body = !out_trimmed.is_empty() || !changes.is_empty() || (title_clipped && !title.is_empty())
+    let row_st = activity_row_style(mut v, t)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", activity_row_box(row_st)) { mut v =>
+            activity_tile(mut v, "tile", .Terminal, t.text_faint, t, .Some(status.clone()))
+            let sum_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text) })
+            v.text_box("sum", shown, .Fill, .Hug, sum_st)
             if !changes.is_empty() {
-                badge(mut v, "chg", viz.change.describe(changes[0].files), t.ok, t.surface_raised)
+                let chg_st = v.style(ui.Style { font: font_meta(), color: .Some(t.ok) })
+                v.text("chg", viz.change.describe(changes[0].files), chg_st)
             }
-            if has_body {
-                lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
+            if !(status is .Completed) {
+                let (color, _) = activity_status(status, t)
+                activity_meta(mut v, "meta", activity_word(status), color)
             }
+            if has_body { activity_disclosure(mut v, "arr", open, t) }
         }
-        if has_body { v.on_click(.ToggleExpand(key.clone())) }
+        if has_body {
+            let label = if open { "Collapse ${activity_word(status)} ${shown}" } else { "Expand ${activity_word(status)} ${shown}" }
+            v.on_click(.ToggleExpand(key.clone()))
+            v.describe_click_label(label)
+        }
         if open && has_body {
-            let body_st = v.style(ui.Style {
+            let panel_st = v.style(ui.Style {
                 bg: .Some(t.code_bg)
-                border_w: 1.0
-                border: .Some(t.border)
                 corners: .Squircle
                 radius: 8.0
                 pad: ui.Insets.xy(10.0, 8.0)
             })
-            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: body_st }) { mut v =>
-                for ci in 0..changes.len() {
-                    draw_inline_diff(mut v, "diff-$ci", changes[ci], t, 36)
-                }
-                if output is .Some(out) {
-                    let trimmed = std.text.trim_end(out)
-                    if !trimmed.is_empty() {
-                        let shown = if trimmed.len() > 2400 { "${viz.session.client.truncate_utf8(trimmed, 2400)}\n(truncated)" } else { trimmed }
+            v.col("body", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: 36.0, top: 4.0, right: 6.0, bottom: 6.0 }
+            }) { mut v =>
+                v.col("panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel_st }) { mut v =>
+                    if title_clipped && !title.is_empty() {
+                        let full_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
+                        v.text_box("full", title, .Fill, .Hug, full_st)
+                    }
+                    for ci in 0..changes.len() {
+                        draw_inline_diff(mut v, "diff-$ci", changes[ci], t, ACTIVITY_DIFF_ROWS)
+                    }
+                    if !out_trimmed.is_empty() {
                         let out_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
-                        v.text_box("out", shown, .Fill, .Hug, out_st)
+                        v.text_box("out", out_trimmed, .Fill, .Hug, out_st)
                     }
                 }
             }
@@ -73,47 +182,40 @@ fn draw_tool(
     }
 }
 
-/// Renders a collapsible ACP child subagent activity card.
+/// Renders a collapsible ACP child subagent row with quiet inline messages.
 fn draw_subagent(mut v: ui.View<Msg>, key: str, s: App, title: Option<str>, status: acp.ToolStatus, messages: Vec<viz.transcript.Message>) {
     let t = s.theme
     let open = s.is_expanded(key)
-    let (dot_color, spinning) = match status {
-        .Pending | .InProgress => (t.warn, true)
-        .Completed => (t.ok, false)
-        .Paused | .Cancelled => (t.text_faint, false)
-        .Failed | .Other(_) => (t.danger, false)
-    }
-    let row_st = v.style(ui.Style {
-        bg: .Some(t.surface)
-        hover_bg: .Some(t.hover)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Squircle
-        radius: 8.0
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
-    let label = title ?? "Subagent"
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-            if spinning { working_spinner(mut v, "spin", dot_color, 11.0) } else { status_dot(mut v, "dot", dot_color, 7.0) }
-            badge(mut v, "tag", "subagent", t.accent, t.accent_soft)
+    let raw = title ?? "Subagent"
+    let (summary, title_clipped) = activity_summary(raw, ACTIVITY_TITLE)
+    let shown = if summary.is_empty() { "Subagent" } else { summary }
+    let has_body = !messages.is_empty() || (title_clipped && !raw.is_empty())
+    let row_st = activity_row_style(mut v, t)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", activity_row_box(row_st)) { mut v =>
+            activity_tile(mut v, "tile", .Cpu, t.text_faint, t, .Some(status.clone()))
             let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
-            v.text_box("lbl", label, .Fill, .Hug, st)
-            if !messages.is_empty() {
-                lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
-            }
+            v.text_box("lbl", shown, .Fill, .Hug, st)
+            let (color, _) = activity_status(status, t)
+            activity_meta(mut v, "meta", activity_word(status), if status is .Completed { t.text_faint } else { color })
+            if has_body { activity_disclosure(mut v, "arr", open, t) }
         }
-        if !messages.is_empty() { v.on_click(.ToggleExpand(key.clone())) }
-        if open && !messages.is_empty() {
-            let body_st = v.style(ui.Style {
-                bg: .Some(t.surface.with_alpha(0.75))
-                border_w: 1.0
-                border: .Some(t.border)
-                corners: .Squircle
-                radius: 8.0
-                pad: ui.Insets.xy(10.0, 8.0)
-            })
-            v.col("msgs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: body_st }) { mut v =>
+        if has_body {
+            let label = if open { "Collapse subagent $shown" } else { "Expand subagent $shown" }
+            v.on_click(.ToggleExpand(key.clone()))
+            v.describe_click_label(label)
+        }
+        if open && has_body {
+            v.col("body", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+                pad: ui.Insets { left: 36.0, top: 4.0, right: 6.0, bottom: 6.0 }
+            }) { mut v =>
+                if title_clipped && !raw.is_empty() {
+                    let full_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                    v.text_box("full", raw, .Fill, .Hug, full_st)
+                }
                 for mi in 0..messages.len() {
                     let m_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
                     v.text_box("m-$mi", messages[mi].text, .Fill, .Hug, m_st)
@@ -123,102 +225,139 @@ fn draw_subagent(mut v: ui.View<Msg>, key: str, s: App, title: Option<str>, stat
     }
 }
 
-/// Renders a collapsible agent thinking / reasoning row tinted with Base16 `thought` (`base0E`).
+/// Renders a collapsible agent thinking row: quiet 28pt trigger, Base16 `thought`
+/// (`base0E`) on its icon and open rail, and untinted muted body text.
 fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
     let trimmed = std.text.trim(text)
     if trimmed.is_empty() { return }
     let t = s.theme
     let open = s.is_expanded(key)
-    let pill = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(t.hover)
-        corners: .Squircle
-        radius: 6.0
-        pad: ui.Insets.xy(8.0, 4.0)
-    })
-    let first_line = std.text.lines(trimmed)[0]
-    let preview = viz.session.client.truncate_utf8(first_line, 72)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: pill }) { mut v =>
-            lucide_icon(mut v, "ic", .Sparkles, 12.5, t.thought)
-            let lbl = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.thought) })
+    let (preview, _) = activity_summary(trimmed, ACTIVITY_THOUGHT_PREVIEW)
+    let row_st = activity_row_style(mut v, t)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", activity_row_box(row_st)) { mut v =>
+            activity_tile(mut v, "tile", .Sparkles, t.thought, t, .None)
+            let lbl = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_muted) })
             v.text("lbl", "Thinking", lbl)
             if !open {
-                let pre = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                let pre = v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint) })
                 v.text_box("pre", preview, .Fill, .Hug, pre)
+            } else {
+                v.spacer("sp", .Fill, .Hug)
             }
-            lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
+            activity_disclosure(mut v, "arr", open, t)
         }
+        let label = if open { "Collapse thinking" } else { "Expand thinking" }
         v.on_click(.ToggleExpand(key.clone()))
+        v.describe_click_label(label)
         if open {
             let bar = v.style(ui.Style { bg: .Some(t.thought.with_alpha(0.55)), corners: .Capsule })
-            let card = v.style(ui.Style {
-                bg: .Some(t.surface.with_alpha(0.65))
-                corners: .Squircle
-                radius: 8.0
-                pad: ui.Insets.xy(10.0, 8.0)
-            })
-            v.row("body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+            let body_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+            v.row("body", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+                pad: ui.Insets { left: 28.0, top: 4.0, right: 6.0, bottom: 6.0 }
+            }) { mut v =>
                 v.col("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar }) { mut v => v.decorative() }
-                let txt = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
-                v.text_box("txt", trimmed, .Fill, .Hug, txt)
+                v.text_box("txt", trimmed, .Fill, .Hug, body_st)
             }
         }
     }
 }
 
-/// Renders an agent plan card (checklist items or Markdown).
-fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, images: ImageStore, t: Theme) {
-    let card = v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Squircle
-        radius: 9.0
-        pad: ui.Insets.xy(12.0, 10.0)
-    })
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
-        v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.row("hl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                lucide_icon(mut v, "ic", .ListChecks, 13.0, t.accent)
-                section_label(mut v, "lbl", "PLAN", t)
-            }
-            if plan is .Markdown { path: .Some(p), .. } {
-                let pst = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
-                v.text("path", p, pst)
+/// Plan step status semantics: accent in-progress, ok completed, faint pending/stopped.
+priv fn activity_step(status: acp.PlanStatus, t: Theme) -> (ui.Color, viz.session.client.StepSign) {
+    let kind = viz.session.client.step_sign(status)
+    let color = match kind {
+        .Completed => t.ok
+        .InProgress => t.accent
+        .Cancelled | .Pending => t.text_faint
+    }
+    (color, kind)
+}
+
+/// Renders an agent plan as a quiet 28pt header row plus borderless inline steps or Markdown.
+fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, images: ImageStore, t: Theme, width: f32) {
+    let row_st = activity_row_style(mut v, t)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", activity_row_box(row_st)) { mut v =>
+            activity_tile(mut v, "tile", .ListChecks, t.text_faint, t, .None)
+            let lbl = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
+            v.text("lbl", "Plan", lbl)
+            match plan {
+                .Items(steps) => {
+                    let (done, total) = viz.transcript.progress(steps)
+                    if total > 0 {
+                        v.spacer("sp", .Fill, .Hug)
+                        activity_meta(mut v, "meta", "$done of $total done", t.text_faint)
+                    }
+                }
+                .Markdown { path: .Some(p), .. } => {
+                    v.spacer("sp", .Fill, .Hug)
+                    let name = viz.session.client.truncate_utf8(p, 48)
+                    activity_meta(mut v, "meta", name, t.text_faint)
+                }
+                .Markdown { .. } => {}
             }
         }
         match plan {
-            .Items(steps) => for i in 0..steps.len() {
-                let step = steps[i]
-                let step_kind = viz.session.client.step_sign(step.status)
-                let color = match step_kind {
-                    .Completed => t.ok
-                    .InProgress => t.warn
-                    .Cancelled | .Pending => t.text_faint
-                }
-                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    match step_kind {
-                        .Completed => lucide_icon(mut v, "s", .Check, 12.5, color)
-                        .InProgress => working_spinner(mut v, "s", color, 11.0)
-                        .Cancelled => lucide_icon(mut v, "s", .X, 11.5, color)
-                        .Pending => lucide_icon(mut v, "s", .Circle, 11.5, color)
+            .Items(steps) => {
+                if !steps.is_empty() {
+                    v.col("steps", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 2.0
+                        pad: ui.Insets { left: 36.0, top: 2.0, right: 6.0, bottom: 6.0 }
+                    }) { mut v =>
+                        for i in 0..steps.len() {
+                            let step = steps[i]
+                            let (color, kind) = activity_step(step.status, t)
+                            v.row_ix(i, ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: ACTIVITY_ROW }
+                                gap: 8.0
+                                align: .Center
+                            }) { mut v =>
+                                match kind {
+                                    .Completed => lucide_icon(mut v, "s", .Check, 13.0, color)
+                                    .InProgress => working_spinner(mut v, "s", color, 11.0)
+                                    .Cancelled => lucide_icon(mut v, "s", .X, 12.0, color)
+                                    .Pending => lucide_icon(mut v, "s", .Circle, 12.0, color)
+                                }
+                                let c_st = v.style(ui.Style {
+                                    font: font_ui()
+                                    color: .Some(if step.status is .Completed { t.text_muted } else { t.text })
+                                })
+                                v.text_box("c", step.content, .Fill, .Hug, c_st)
+                            }
+                        }
                     }
-                    let c_st = v.style(ui.Style { font: font_ui(), color: .Some(if step.status is .Completed { t.text_muted } else { t.text }) })
-                    v.text_box("c", step.content, .Fill, .Hug, c_st)
                 }
             }
-            .Markdown { content, .. } => draw_markdown(mut v, "md", content, images, t)
+            .Markdown { content, .. } => {
+                v.col("mdwrap", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    pad: ui.Insets { left: 36.0, top: 4.0, right: 6.0, bottom: 6.0 }
+                }) { mut v =>
+                    draw_markdown(mut v, "md", content, images, t, width - 42.0)
+                }
+            }
         }
     }
 }
 
-/// Renders a compact Base16 diff snippet inside an expanded tool card.
+/// Renders a compact Base16 diff snippet inside an expanded tool row. The row cap is
+/// always disclosed with an explicit remaining-line summary rather than silently dropped.
 priv fn draw_inline_diff(mut v: ui.View<Msg>, key: str, change: viz.change.Change, t: Theme, max_rows: u64) {
     let files = viz.session.content.parse_change(change)
+    let total = 0u64
+    for df in files { total += df.rows.len() }
     let shown = 0u64
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         for fi in 0..files.len() {
+            if shown >= max_rows { break }
             let df = files[fi]
             let hdr = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
             v.text("f-$fi", viz.change.describe([df.file.clone()]), hdr)
@@ -247,6 +386,11 @@ priv fn draw_inline_diff(mut v: ui.View<Msg>, key: str, change: viz.change.Chang
                     v.text_box("t", row.text, .Fill, .Hug, t_st)
                 }
             }
+        }
+        if total > shown {
+            let more = total - shown
+            let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
+            v.text("more", "… $more more diff lines", st)
         }
     }
 }

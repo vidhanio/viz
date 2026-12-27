@@ -289,12 +289,14 @@ test "screen shows how much of each subscription is used at the foot of the agen
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let _ = one_repo()?
-        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n")?
+        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n[harnesses.agy]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
         let at = viz.types.Moment { ms: 1000 }
         let quotas: Vec<viz.limits.Quota> = [
             viz.limits.Quota { provider: .Claude, five_hour: .Some(viz.limits.Window { used_percent: 42 }), weekly: .Some(viz.limits.Window { used_percent: 18 }), updated_at: at }
             viz.limits.Quota { provider: .Codex, five_hour: .Some(viz.limits.Window { used_percent: 90 }), updated_at: at }
+            viz.limits.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.limits.Window { used_percent: 100 }), updated_at: at }
+            viz.limits.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.limits.Window { used_percent: 25 }), weekly: .Some(viz.limits.Window { used_percent: 5 }), updated_at: at }
         ]
         provide { viz.daemon.Links.None, viz.limits.Limits.Memory(quotas), viz.daemon.InMemory(config, 1) } {
             for title in ["one", "two", "three", "four"] { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: title.clone() } })? }
@@ -308,7 +310,7 @@ test "screen shows how much of each subscription is used at the foot of the agen
                 !heard
             }
             assert heard
-            assert_shows(mut s, ["Limits", "claude", "5h 42%", "7d 18%", "codex", "5h 90%", "three", "four"])
+            assert_shows(mut s, ["Limits", "claude", "5h 42%", "7d 18%", "codex", "5h 90%", "agy Gemini", "7d 100%", "agy Claude/GPT", "5h 25%", "three", "four"])
             assert_hides(mut s, ["7d 0%"])
             // A client that comes later, or lost touch, asks for them.
             let late = begin("/repo")?
@@ -316,15 +318,149 @@ test "screen shows how much of each subscription is used at the foot of the agen
             run_out(mut late)
             assert_shows(mut late, ["5h 42%"])
 
-            // A low pane has no room for them, and leaves all of it to the agents: three of two rows each below the title.
+            // A low pane has no room for them, and leaves all of it to the agents.
             let low = tui.TestApp.new<Msg>(140, 8)
             let _ = low.draw() { v => draw(mut s, mut v) }
             assert !low.contains("Limits") && !low.contains("5h 42%")
             let rows = std.text.lines(low.text())
-            assert [row.clone() for row in rows if row.starts_with(" •")].len() == 3
+            assert rows[1].starts_with(" Recent") && [row.clone() for row in rows if row.starts_with(" •")].len() == 4
             let higher = tui.TestApp.new<Msg>(140, 9)
             let _ = higher.draw() { v => draw(mut s, mut v) }
             assert higher.contains("Limits") && higher.contains("5h 42%") && !higher.contains("5h 90%")
+        }
+    }
+}
+
+/// Turns the wheel over a cell, and draws.
+priv fn wheel(mut s: Screen, col: u16, row: u16, down: bool, width: u16, height: u16) -> str needs { Tty, viz.client.Daemon } {
+    let kind = if down { terminal.MOUSE_SCROLL_DOWN } else { terminal.MOUSE_SCROLL_UP }
+    let _ = dispatch(mut s, s.key(.Mouse { kind, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }, []))
+    frame(mut s, width, height)
+}
+
+/// Clicks on the first row that has `text`, from column `from` on.
+priv fn click_on(mut s: Screen, text: str, from: u64, width: u16, height: u16) needs { Tty, viz.client.Daemon, std.test.Asserts } {
+    let app = tui.TestApp.new<Msg>(width, height)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let at: Option<(u16, u16)> = .None
+    for row in 0..height.to_u64() {
+        let line = app.row(row)
+        if at is .None && (try std.text.find(line, text)) is .Ok(byte) {
+            let col = line[..byte].str_width()
+            if col >= from { at = .Some((col.to_u16(), row.to_u16())) }
+        }
+    }
+    let .Some((col, row)) = at else { assert false; return }
+    let .Some(ix) = app.click(col, row) else { assert false; return }
+    let .Some(msg) = app.rt.msg_at(ix) else { assert false; return }
+    let _ = dispatch(mut s, s.receive(msg))
+}
+
+/// The rows of the list, without what is beside it.
+priv fn list_of(frame: str) -> str { std.text.join([ui.tokens.fit(row, 32, .Right) for row in std.text.lines(frame)], "\n") }
+
+test "screen lists threads by what they need, leaves idle children to the session pane, and opens them from there" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "boss")
+            watch(mut s)
+            let boss = s.model.active
+            assert_hides(mut s, ["Subagents", "Needs you", "Working", "ctrl+x l"])
+            let ids: Vec<viz.types.ThreadId> = []
+            for title in ["Idle kid", "Asking kid", "Busy kid"] {
+                let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: title.clone(), from: "/repo", parent: boss } })? else { fail std.NotFound {} }
+                ids.push(thread)
+            }
+            let _ = viz.client.Daemon.ask(.To { thread: ids[1], ask: .Send { prompt: "ask" } })?
+            let _ = viz.client.Daemon.ask(.To { thread: ids[2], ask: .Send { prompt: "delegate sleep 30" } })?
+            watch(mut s)
+            let list = list_of(frame(mut s))
+            let places = [std.text.find(list, text)? for text in ["Needs you", "? Asking kid", "Working", "● Busy kid", "Recent", "• boss", "1 more   ctrl+x l"]]
+            for i in 1..places.len() { assert places[i - 1] < places[i] }
+            assert !list.contains("Idle kid")
+            // All of them are in the session pane, and in the list of every thread.
+            assert_shows(mut s, ["Subagents", "Idle kid"])
+            s.finding = .Some(viz.session.client.Finding { at: 0, query: "x", paths: ["x"] })
+            click_on(mut s, "1 more", 0, 140, 40)
+            assert s.popup is .Some(Popup { menu: .Threads, .. }) && s.items().len() == 4
+            act(mut s, terminal.KEY_ESCAPE)
+            click_on(mut s, "Idle kid", 100, 140, 40)
+            assert s.model.active == .Some(ids[0])
+            assert_hides(mut s, ["Subagents"])
+
+            // A session that the harness runs by itself has a status, but can't be opened.
+            let _ = dispatch(mut s, s.receive(.Pick(ids[2])))
+            assert_shows(mut s, ["Subagents", "● Look around", "Working"])
+
+            // Where there is no room for the pane beside it, a child takes its place.
+            let _ = dispatch(mut s, s.receive(.Pick(boss ?? fail std.NotFound {})))
+            act(mut s, 'r', terminal.MOD_CTRL)
+            s.side = .Session
+            assert frame(mut s, 40, 12).contains("Session") && s.info_only()
+            for _ in 0..4 { act(mut s, terminal.KEY_DOWN) }
+            click_on(mut s, "Asking kid", 0, 40, 12)
+            assert s.model.active == .Some(ids[1]) && !frame(mut s, 40, 12).contains("Session")
+        }
+    }
+}
+
+test "the panes beside the conversation scroll by themselves, as far as they go, and the list follows the open thread" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
+            for i in 10..40 { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: "job $i" } })? }
+            let s = begin("/repo")?
+            watch(mut s)
+            for _ in 0..3 {
+                say(mut s, "preview")
+                watch(mut s)
+            }
+            let open = s.model.active ?? fail std.NotFound {}
+            let _ = frame(mut s, 140, 16)
+            assert s.tree_pane.top == 0 && s.scroll == 0
+            let hidden = [t.title.clone() for t in s.model.threads if !list_of(frame(mut s, 140, 16)).contains(t.title)]
+            assert !hidden.is_empty()
+
+            // The wheel moves only what is under it, and stops at both ends.
+            for _ in 0..40 { let _ = wheel(mut s, 5, 5, true, 140, 16) }
+            // The title of the section and 30 threads, 15 rows of which are in sight.
+            assert s.tree_pane.top == 16 && s.scroll == 0 && s.info_pane.top == 0
+            // News of a thread doesn't move it.
+            let _ = viz.client.Daemon.ask(.To { thread: open, ask: .Rename { title: "Renamed" } })?
+            watch(mut s)
+            let _ = frame(mut s, 140, 16)
+            assert s.tree_pane.top == 16
+            let up = wheel(mut s, 5, 5, false, 140, 16)
+            assert s.tree_pane.top == 13 && up.contains("Agents")
+
+            for _ in 0..40 { let _ = wheel(mut s, 130, 5, true, 140, 16) }
+            assert s.info_pane.top > 0 && s.tree_pane.top == 13 && s.scroll == 0
+            // The end of the session is in sight.
+            assert frame(mut s, 140, 16).contains("Directory")
+            let chat = wheel(mut s, 60, 5, false, 140, 16)
+            assert s.scroll > 0 && s.tree_pane.top == 13 && !chat.is_empty()
+
+            // Switching brings either end into sight, and starts at the top of the session.
+            let last = s.tree_pane
+            let nodes = viz.session.outline(s.model.threads)
+            for at in [nodes.len() - 1, 0] {
+                let thread = s.model.threads[nodes[at].index].clone()
+                let _ = dispatch(mut s, s.receive(.Pick(thread.id)))
+                assert list_of(frame(mut s, 140, 16)).contains(thread.title)
+                assert s.info_pane.top == 0
+            }
+            assert s.tree_pane.top < last.top
         }
     }
 }

@@ -1,0 +1,45 @@
+/// Who works for the open thread: a line above the composer while it matters, and all of them in the Session pane.
+namespace viz.gui
+
+fn agent_dock(mut v: ui.View<Msg>, s: App) {
+    if s.asking is .Some || s.inspector is .Session { return }
+    let .Some(label) = viz.session.client.subagents_label(viz.session.client.subagents(s.model)) else { return }
+    v.col("agents", ui.Box { align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 } }) { mut v =>
+        v.row("dock", ui.Box { max_w: DOCK_WIDTH }) { mut v =>
+            lucide_ghost_btn(mut v, "summary", .ChevronRight, "Subagents  ·  $label", false, s.theme, .SetInspector(.Session))
+        }
+    }
+}
+
+/// The rows of `agents`, in a pane with `width` points of room.
+fn draw_subagents(mut v: ui.View<Msg>, s: App, agents: [viz.session.client.Subagent], width: f32) {
+    let t = s.theme
+    v.col("agents", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        section_label(mut v, "lbl", "Subagents", t)
+        for i in 0..agents.len() {
+            // They change places, and a click is for the one it began on.
+            let key = if agents[i].thread is .Some(id) { "agent-$id" } else { "agent-at-$i" }
+            agent_row(mut v, key, s, agents[i], width)
+        }
+    }
+}
+
+priv fn agent_row(mut v: ui.View<Msg>, key: str, s: App, one: viz.session.client.Subagent, width: f32) {
+    let t = s.theme
+    let color = match one.sign { .Waiting => t.accent, .Failed => t.danger, .Running => t.text_muted, .Offline | .Idle => t.text_faint }
+    let opens = one.thread is .Some
+    let style = v.style(ui.Style { hover_bg: .Some(if opens { t.hover } else { ui.Color.clear() }), corners: .Squircle, radius: 6.0 })
+    let label = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+    let meta = v.style(ui.Style { font: font_meta(), color: .Some(color) })
+    let room = width - 40.0 - v.measure_text(one.state, font_meta())
+    // The rows reach past the text around them, so their titles line up with it.
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        thread_mark(mut v, one.sign, t)
+        v.text_box("title", fit_label(mut v, one.title, font_ui(), room), .Fill, .Hug, label)
+        v.text("state", one.state, meta)
+    }
+    if one.thread is .Some(id) {
+        v.on_click(.SelectThread(id))
+        v.describe_click_label("Open ${one.title}, ${one.state}")
+    }
+}

@@ -1,95 +1,28 @@
 /// The question being answered. It takes the prompt's place, and the draft waits underneath.
 namespace viz.screen
 
-struct Asking {
-    thread: viz.types.ThreadId
-    question: viz.types.QuestionId
-    form: viz.session.Form
-    answers: Answers
-    editor: viz.session.edit.Editor
-}
-
-/// What the daemon wants for what was picked or typed.
-@derive(Copy, Eq, Show)
-enum Answers {
-    /// All of it as JSON.
-    Form
-    /// The id of what was picked.
-    Choice
-    /// Anything for the first pick, and nothing for the other. The form's hint is where to go.
-    Url
-}
-
 /// Opens the first question, unless it is open already. One no form can show is left to the prompt.
-fn Screen.sync_question(mut s: Screen) {
-    let .Some(thread) = s.model.active else { s.asking = .None; return }
-    if s.model.questions.is_empty() { s.asking = .None; return }
-    let q = s.model.questions[0]
-    if s.asking is .Some(open) && open.thread == thread && open.question == q.id { return }
-    let form: Option<viz.session.Form> = match q.kind {
-        .Choice { choices } if choices.is_empty() => .None
-        .Choice { choices } => .Some(viz.session.Form.choose("", [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices]))
-        .Form { schema } => viz.session.Form.parse(schema)
-        .Url { url, .. } => .Some(viz.session.Form.choose(std.text.join(std.text.split_whitespace(q.text), " "), [viz.session.Pick { json: "done", name: "I went there, go on" }, viz.session.Pick { json: "", name: "Decline" }], terminal.sanitize(url)))
-    }
-    let answers: Answers = match q.kind { .Choice { .. } => .Choice, .Form { .. } => .Form, .Url { .. } => .Url }
-    let question = q.id
-    s.asking = match form {
-        .Some(form) => .Some(Asking { thread, question, answers, editor: editor_for(form), form: form.clone() })
-        .None => .None
-    }
-}
+fn Screen.sync_question(mut s: Screen) { s.asking = viz.session.client.sync_asking(s.asking, s.model, false) }
 
-priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {
-    viz.session.edit.Editor.new(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
-}
+/// Sends the answer once there is one.
+priv fn answered_by(request: Option<viz.protocol.Request>) -> Effect { if request is .Some(ask) { .Ask(ask.clone()) } else { .Draw } }
 
-fn Asking.typing(a: Asking) -> bool {
-    a.form.at < a.form.fields.len() && a.form.fields[a.form.at].kind is .Text | .Number { .. }
-}
-
-priv fn Asking.go(mut a: Asking, at: u64) {
-    a.form.go(at)
-    a.editor = editor_for(a.form)
-}
-
-fn Asking.typed(mut a: Asking) { if a.typing() { a.form.fields[a.form.at].text = a.editor.text() } }
-
-/// Accepts the field, and sends the answer after the last one.
-priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
-    let done = a.form.next() catch { missing => { a.editor = editor_for(a.form); fail missing } }
-    a.editor = editor_for(a.form)
-    let .Some(json) = done else { return .Draw }
-    let answer = match a.answers { .Form => json, .Choice | .Url => a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone() }
-    let declines = a.answers == .Url && answer.is_empty()
-    .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: if declines { .None } else { .Some(answer) } } })
-}
-
-/// Picks by position, as a click or a digit does. A single choice needs no Enter after it.
-priv fn Asking.pick(mut a: Asking, at: u64) -> Effect fails { viz.session.Missing } {
-    if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .Ignore }
-    a.form.cursor = at
-    if a.form.fields[a.form.at].kind is .One { return a.accept()? }
-    a.form.toggle()
-    .Draw
-}
-
-priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.session.Missing } {
+priv fn press_question(mut a: viz.session.client.Asking, code: u32, mods: u8) -> Effect fails { viz.session.Missing } {
     let count = a.form.fields.len()
-    if code == terminal.KEY_ESCAPE { return .Ask(.To { thread: a.thread, ask: .Answer { question: a.question, answer: .None } }) }
-    if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 { return a.accept()? }
+    if code == terminal.KEY_ESCAPE { return .Ask(a.decline()) }
+    if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 { return answered_by(a.accept()?) }
     if code == terminal.KEY_TAB && count > 0 {
         a.go((a.form.at + if (mods & terminal.MOD_SHIFT) != 0 { count - 1 } else { 1 }) % count)
         return .Draw
     }
     if a.typing() {
         let _ = press_editor(mut a.editor, code, mods)
-        a.typed()
+        a.sync_typed()
         return .Draw
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN { a.form.move_cursor(code == terminal.KEY_UP); return .Draw }
     if code == ' ' && count > 0 && a.form.fields[a.form.at].kind is .Many { a.form.toggle(); return .Draw }
-    if code >= '1' && code <= '9' { return a.pick((code - '1').to_u64())? }
+    if code >= '1' && code <= '9' { return answered_by(a.pick((code - '1').to_u64())?) }
     .Ignore
 }
 
@@ -97,34 +30,34 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.s
 @derive(Copy, Eq, Show)
 enum Answering { Press { code: u32, mods: u8 }, Pick(u64) }
 
-priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session.Missing } {
+priv fn take_answer(mut a: viz.session.client.Asking, did: Answering) -> Effect fails { viz.session.Missing } {
     match did {
-        .Press { code, mods } => a.press(code, mods)?
-        .Pick(at) => a.pick(at)?
+        .Press { code, mods } => press_question(mut a, code, mods)?
+        .Pick(at) => answered_by(a.pick(at)?)
     }
 }
 
 /// Passes what a person did to the open question, and shows what is still missing.
 fn Screen.answer(mut s: Screen, did: Answering) -> Effect {
     let .Some(open) = std.mem.take(mut s.asking) else { return .Ignore }
-    let effect: Effect = open.take(did) catch { missing => { s.toast = .Some(.Bad(missing.message())); .Draw } }
+    let effect: Effect = take_answer(mut open, did) catch { missing => { s.toast = .Some(.Bad(missing.message())); .Draw } }
     s.asking = .Some(open)
     effect
 }
 
 /// How many rows the question wants above its footer.
-fn Asking.height(a: Asking, width: u64) -> u64 {
+fn question_height(a: viz.session.client.Asking, width: u64) -> u64 {
     if a.form.at >= a.form.fields.len() { return 1 }
     let field = a.form.fields[a.form.at]
     let body = if a.typing() { wrap(field.text, 0, width).rows.len() } else { field.picks.len() + hint_rows(field, width) }
-    a.head() + body
+    question_head(a) + body
 }
 
 /// The page this question sends its owner to. It is on the row under the title.
-fn Asking.link(a: Asking) -> Option<str> { if a.answers == .Url { .Some(a.form.fields[0].hint.clone()) } else { .None } }
+fn question_link(a: viz.session.client.Asking) -> Option<str> { a.link().map({ move url => terminal.sanitize(url) }) }
 
 /// Rows for the title, the hint and the blank under them.
-fn Asking.head(a: Asking) -> u64 {
+fn question_head(a: viz.session.client.Asking) -> u64 {
     let field = a.form.fields[a.form.at]
     let rows = (if field.title.is_empty() { 0u64 } else { 1 }) + if field.hint.is_empty() { 0u64 } else { 1 }
     if rows > 0 { rows + 1 } else { 0 }
@@ -140,9 +73,9 @@ priv fn hint_rows(field: viz.session.Field, width: u64) -> u64 {
 priv fn hint_width(width: u64) -> u64 { std.u64.saturating_sub(width, 5) }
 
 /// Draws the current field over `height` rows of `width` cells.
-fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64) {
+fn question(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64) {
     if a.form.at >= a.form.fields.len() { label(mut v, "Go ahead?"); return }
-    let head = a.head()
+    let head = question_head(a)
     let field = a.form.fields[a.form.at]
     if head > 0 {
         if !field.title.is_empty() {
@@ -151,7 +84,7 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
                 if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: ink(v, .Faint)) }
             }
         }
-        if a.link() is .Some(url) { v.text(ui.tokens.fit(url, width, .Right), width: .Fill, height: cells(1), foreground: ink(v, .Link), underline: viz.session.content.safe_link(url)) }
+        if question_link(a) is .Some(url) { v.text(ui.tokens.fit(url, width, .Right), width: .Fill, height: cells(1), foreground: ink(v, .Link), underline: viz.session.content.safe_link(url)) }
         else if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
         blank(mut v)
     }

@@ -26,7 +26,12 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
 
         // --- Navigation & layout ---
-        .SelectThread(id) => { s.pick_thread(id); cmds.focus(composer_id()) }
+        .SelectThread(id) => {
+            // Whoever opens a thread from a pane that covers the conversation wants to see it.
+            if s.inspector_alone() { s.inspector = .Closed; s.inspector_full = false }
+            s.pick_thread(id)
+            cmds.focus(composer_id())
+        }
         .NewThread => { s.new_chat(); cmds.focus(composer_id()) }
         .CloseTab => {
             if s.model.close_tab() is .Some(id) { s.pick_thread(id) } else { s.new_chat() }
@@ -37,6 +42,8 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ToggleSidebar => { s.sidebar_open = !s.sidebar_open }
         .SetInspector(tab) => s.set_inspector(tab)
         .ToggleInspectorFull => { s.inspector_full = !s.inspector_full }
+        .ResizePane { pane, to } => s.resize_pane(pane, to)
+        .ResetPane(pane) => s.reset_pane(pane)
         .ToggleDetails => { s.details = !s.details }
         .SidebarFilter(q) => { s.sidebar_filter = q }
         .LoadOlder => s.load_older()
@@ -101,7 +108,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RunCommand(cmd) => s.run_command(cmd, "", mut cmds)
         .PickerQuery(q) => {
-            if s.picker.take() is .Some(p) { p.query = q; p.cursor = 0; s.picker = .Some(p) }
+            if s.picker.take() is .Some(p) { p.query = q; p.cursor = 0; p.top = 0; s.picker = .Some(p) }
         }
         .PickerChoose(idx) => { s.choose_picker_row(idx, mut cmds); if s.picker is .None { cmds.focus(composer_id()) } }
         .PickerMove(up) => {
@@ -109,9 +116,14 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.picker.take() is .Some(p) {
                 if !items.is_empty() {
                     p.cursor = if up { (p.cursor + items.len() - 1) % items.len() } else { (p.cursor + 1) % items.len() }
+                    p.reveal(items)
                 }
                 s.picker = .Some(p)
             }
+        }
+        .PickerWheel(dy) => {
+            let items = s.picker_items()
+            if s.picker.take() is .Some(p) { p.turn(items, dy); s.picker = .Some(p) }
         }
         .PickerSubmit => { s.submit_picker(mut cmds); if s.picker is .None { cmds.focus(composer_id()) } }
         .DismissPicker => { s.picker = .None; cmds.focus(composer_id()) }
@@ -168,8 +180,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .GitPrSubmit => s.submit_pr()
         .GitPrClose => {
             if s.pr_drawer.take() is .Some(d) && s.model.active is .Some(thread) {
-                let joined = if d.body.is_empty() { d.title } else { "${d.title}\n\n${d.body}" }
-                s.pr_drafts.insert(thread, joined)
+                s.pr_drafts.insert(thread, viz.session.client.pr_text(d.title, d.body))
             }
         }
         .GitResolveConflicts => {
@@ -186,6 +197,12 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// What was wanted from `request`, if anything still is.
+priv fn App.take_wanted(mut s: App, request: viz.protocol.Request) -> Option<viz.session.client.Wanted> {
+    if !(s.wanted is .Some((_, asked)) && asked == request) { return .None }
+    s.wanted.take().map({ move one => one.0 })
+}
+
 priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
     match ev {
         .Offline => { s.offline = true }
@@ -200,9 +217,7 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
             s.offline = false
             if update is .In { thread, event: .Notice { severity, title, description } } {
                 if s.model.active != .Some(thread) { return }
-                let more = if description is .Some(words) { std.text.trim(words) } else { "" }
-                let text = if more.is_empty() { title.clone() } else { "$title: $more" }
-                s.toast = .Some(match severity { .Error | .Warning => .Bad(text), .Info | .Other(_) => .Good(text) })
+                s.toast = .Some(viz.session.client.notice_toast(severity, title, description))
                 return
             }
             match s.model.update(update) {
@@ -212,7 +227,7 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
                         s.review.stale = true
                         if s.inspector is .Git && !s.git_in_flight { s.look_again() }
                     }
-                    s.asking = viz.session.client.sync_asking(s.asking, s.model)
+                    s.asking = viz.session.client.sync_asking(s.asking, s.model, true)
                     s.reconcile_lost_prompt()
                     s.sync_wanted_images()
                 }
@@ -229,7 +244,8 @@ priv fn App.on_answered(mut s: App, request: viz.protocol.Request, reply: std.Re
     if request is .To { thread, ask: .Show { before: .Some(_) } } && s.model.active == .Some(thread) {
         s.model.loading_older = false
     }
-    if request is .Create { .. } && reply is .Err(_) { s.creating_draft = .None }
+    // A lost one may have worked. What was to be said in it is kept until the threads tell.
+    if request is .Create { .. } && reply is .Err(why) && !(why is .Lost) { s.creating_draft = .None }
     if s.naming == .Some(request.clone()) {
         s.naming = .None
         s.on_answered(request, reply, after, seq)
@@ -267,7 +283,10 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
                 }
             }
             .Create { .. } => { s.creating_draft = .None; s.toast = .Some(.Bad(why.clone())) }
-            _ => { s.wanted = .None; s.wanted_thread = .None; s.toast = .Some(.Bad(why.clone())) }
+            _ => {
+                if s.wanted is .Some((_, asked)) && asked == request { s.wanted = .None }
+                s.toast = .Some(.Bad(why.clone()))
+            }
         }
         .Threads { threads, silent } => {
             s.model.replace_threads(threads, silent)
@@ -276,11 +295,10 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
                 s.accept(request, .Created { thread }, after, seq)
                 return
             }
+            if s.unsure is .Some(.Thread { .. }) { s.unsure = .None; s.creating_draft = .None }
             if s.initial || s.model.active is .Some && s.model.current() is .None {
                 s.initial = false
-                if s.model.threads.is_empty() { s.new_chat(); return }
-                let first = [t.id for t in s.model.threads if !s.model.lost_sight(t)]
-                if first.is_empty() { s.new_chat() } else { s.pick_thread(first[0]) }
+                if viz.session.client.first_reachable(s.model) is .Some(id) { s.pick_thread(id) } else { s.new_chat() }
                 return
             }
             if s.model.active is .Some(thread) { s.request_show(thread) }
@@ -295,7 +313,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             if seq != 0 && seq != s.show_seq { return }
             s.model.opened(reply)
             s.recalled = .None
-            s.asking = viz.session.client.sync_asking(s.asking, s.model)
+            s.asking = viz.session.client.sync_asking(s.asking, s.model, true)
             s.reconcile_lost_prompt()
             s.reconcile_lost_followup()
             s.sync_wanted_images()
@@ -340,7 +358,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
                 }
                 if s.model.index(thread) is .None { s.request_show(thread) }
             }
-            if request is .To { thread, ask: .Answer { answer: .Some(_), .. } } && s.model.active == .Some(thread) && s.asking is .None {
+            if after == .ClearComposer && request is .To { thread, ask: .Answer { answer: .Some(said), .. } } && s.model.active == .Some(thread) && s.editor.text() == said {
                 s.editor.clear()
             }
         }
@@ -363,41 +381,28 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             s.toast = .Some(.Good("Redone: ${restored.summary()}"))
         }
         .Settings { harness, settings } => {
-            let origin = s.wanted_thread.take()
-            let wanted = s.wanted.take()
-            if origin != s.model.active { return }
+            // Another thread or harness may be up by now.
+            if request != viz.session.client.settings_request(s.model, s.machine, s.preferred) { return }
+            let wanted = s.take_wanted(request)
             s.offered = settings.clone()
-            let (key, stepping) = match wanted {
-                .Some(.Pick { key }) => (key, false)
-                .Some(.Step { key }) => (key, true)
-                .Some(.Harness) | .None => return
+            match viz.session.client.settle(wanted, s.offered) {
+                .Nothing => {}
+                .Missing { key } => { s.toast = .Some(.Bad(if settings.is_empty() { "${s.model.name_of(harness)} reports options after first prompt" } else { "${s.model.name_of(harness)} has no $key option" })) }
+                .Choose(pick) => s.choose_setting(pick)
+                .Open { key, current } => {
+                    s.open_menu(.Values { key: key.clone() })
+                    let items = s.picker_items()
+                    if s.picker.take() is .Some(p) { p.cursor = viz.session.client.setting_row(items, current); p.reveal(items); s.picker = .Some(p) }
+                }
             }
-            let .Some(i) = viz.settings.find(s.offered, key) else {
-                s.toast = .Some(.Bad(if settings.is_empty() { "${s.model.name_of(harness)} reports options after first prompt" } else { "${s.model.name_of(harness)} has no $key option" }))
-                return
-            }
-            let setting = s.offered[i]
-            let at = setting.choices.find_index({ c => c.value == setting.current }) ?? 0
-            if stepping && !setting.choices.is_empty() {
-                s.choose_setting(viz.settings.Pick { key, value: setting.choices[(at + 1) % setting.choices.len()].value.clone() })
-                return
-            }
-            let current = setting.current.clone()
-            s.open_menu(.Values { key })
-            let cur_ix = s.picker_items().find_index({ one => one.choice is .Set(pick) && pick.value == current }) ?? 0u64
-            if s.picker.take() is .Some(p) { p.cursor = cur_ix; s.picker = .Some(p) }
         }
         .Repos { repos } => s.open_menu(.Repos(repos.clone()))
         .Branches { names } => s.open_menu(.Bases(names.clone()))
         .Harnesses { harnesses, preferred, .. } => if request is .Harnesses { on } {
-            let origin = s.wanted_thread.take()
-            let wanted = s.wanted.take()
+            let .Some(wanted) = s.take_wanted(request) else { return }
             s.model.meet(harnesses)
             s.harnesses = [one.id.clone() for one in harnesses]
-            if wanted is .Some(.Harness) {
-                if origin == s.model.active { s.open_menu(.Harnesses) }
-                return
-            }
+            if wanted is .Harness { s.open_menu(.Harnesses); return }
             if s.machine != on { s.worktree = .None }
             s.repo = .None
             s.machine = on.clone()
@@ -407,7 +412,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             s.new_chat()
         }
         .Files { paths } => if s.finding is .Some(open) && s.files_like(open.query) == request {
-            s.finding = .Some(Finding { paths: paths.clone(), ..open.clone() })
+            s.finding = .Some(viz.session.client.Finding { paths: paths.clone(), ..open.clone() })
         }
         .Limits { quotas } => { s.model.quotas = quotas.clone() }
         .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Timers { .. } | .Calling { .. } | .Found { .. } => {}
@@ -416,19 +421,10 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
 
 priv fn App.on_lost(mut s: App, request: viz.protocol.Request, after: viz.session.client.After) {
     s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
-    match request {
-        .To { ask: .Send { prompt, .. }, .. } if after == .ClearComposer => {
-            s.unsure = .Some(.Prompt { text: prompt.clone(), after: viz.session.client.last_turn(s.model), waiting: s.model.followup.clone() })
-        }
-        .To { ask: .Unsend | .Stop { .. }, .. } => if s.model.followup is .Some(said) {
-            s.unsure = .Some(.Followup { said: said.clone(), after: viz.session.client.last_turn(s.model) })
-        }
-        .Create { wish } => {
-            s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
-        }
-        .To { ask, .. } if viz.session.client.is_deed(ask) && !(ask is .Move { .. }) => { s.review.stale = true; return }
-        .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads | .Repos { .. } | .Branches { .. } | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => return
-        _ => {}
+    match viz.session.client.look_after(request, after, s.model) {
+        .Harmless => return
+        .Folder => { s.review.stale = true; return }
+        .Threads { unsure } => if unsure is .Some { s.unsure = unsure.clone() }
     }
     s.enqueue(.Threads)
 }

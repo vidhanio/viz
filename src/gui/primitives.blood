@@ -8,12 +8,6 @@ fn hairline_h<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
     v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st }) { mut v => v.decorative() }
 }
 
-/// A 1pt vertical hairline divider spanning its parent's height.
-fn hairline_v<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
-    let st = v.style(ui.Style { bg: .Some(t.border), corners: .Sharp })
-    v.col(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) { mut v => v.decorative() }
-}
-
 /// Quiet uppercase-style section caption.
 fn section_label<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: Theme) {
     let st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text_faint) })

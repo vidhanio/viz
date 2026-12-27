@@ -2,9 +2,9 @@
 /// Keeps every user interaction, daemon completion, and timer tick explicit and testable.
 namespace viz.gui
 
-/// Right-hand inspector tab selection (`Auto` shows Session on wide windows and hides below 1040pt).
+/// What the pane on the right shows.
 @derive(Copy, Eq, Show)
-pub enum InspectorTab { Auto, Closed, Session, Git }
+pub enum InspectorTab { Closed, Session, Git }
 
 /// Background work handed off from `update` to the GUI's worker tasks.
 enum Errand {
@@ -46,6 +46,9 @@ pub enum Msg {
     ToggleSidebar
     SetInspector(InspectorTab)
     ToggleInspectorFull
+    /// Drags a splitter until `pane` is `to` points wide.
+    ResizePane { pane: SidePane, to: f32 }
+    ResetPane(SidePane)
     ToggleDetails
     SidebarFilter(str)
     LoadOlder
@@ -80,6 +83,8 @@ pub enum Msg {
     PickerQuery(str)
     PickerChoose(u64)
     PickerMove(bool)
+    /// The wheel turned this many points over the picker's rows.
+    PickerWheel(f32)
     PickerSubmit
     DismissPicker
 

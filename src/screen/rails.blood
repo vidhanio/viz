@@ -1,8 +1,10 @@
 namespace viz.screen
 
 /// How a thread is doing, as one sign.
-fn sign(s: Screen, thread: viz.protocol.Thread) -> (str, ui.tokens.Ink) {
-    match viz.session.client.thread_sign(s.model, thread) {
+fn sign(s: Screen, thread: viz.protocol.Thread) -> (str, ui.tokens.Ink) { sign_of(viz.session.client.thread_sign(s.model, thread)) }
+
+priv fn sign_of(sign: viz.session.client.ThreadSign) -> (str, ui.tokens.Ink) {
+    match sign {
         .Offline => ("○", .Faint)
         .Waiting => ("?", .Accent)
         .Running => ("●", .Warn)
@@ -11,43 +13,140 @@ fn sign(s: Screen, thread: viz.protocol.Thread) -> (str, ui.tokens.Ink) {
     }
 }
 
-/// Rows a thread takes in the list.
-priv const ENTRY: u64 = 2
+/// One row of a pane beside the conversation.
+enum Fact {
+    Blank
+    Head { text: str, ink: ui.tokens.Ink = .Text }
+    /// Something under a sign, and how long ago it was.
+    Title { mark: str, meaning: ui.tokens.Ink, text: str, ink: ui.tokens.Ink = .Quiet, bold: bool = false, tail: str = "" }
+    Note { text: str, ink: ui.tokens.Ink = .Faint }
+    Stat { key: str, value: str }
+    Bar { permille: u64 }
+    Text(Line)
+}
 
-fn agents(s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
-    let nodes = viz.session.outline(s.model.threads)
-    let current = s.model.current()
-    let cursor = nodes.find_index({ node => current == .Some(node.index) }) ?? 0
+/// Where a click goes.
+@derive(Copy, Eq, Show)
+enum Goal { Thread(viz.types.ThreadId), Everything }
+
+/// Rows that belong together, and are clicked as one.
+struct Part { rows: Vec<Fact>, goal: Option<Goal> = .None, picked: bool = false, indent: u64 = 0 }
+
+/// Moves a pane by hand. Drawing keeps it from going past the end.
+fn Pane.scroll(mut p: Pane, way: Way, rows: u64) { p.top = if way == .Up { std.u64.saturating_sub(p.top, rows) } else { p.top + rows } }
+
+priv fn rows_of(parts: [Part]) -> u64 {
+    let n = 0u64
+    for part in parts { n += part.rows.len() }
+    n
+}
+
+/// Which ways there is more to see than `height` rows of `count`.
+priv fn more(top: u64, count: u64, height: u64) -> str {
+    match (top > 0, top + height < count) { (true, true) => "↕", (true, false) => "↑", (false, true) => "↓", (false, false) => "" }
+}
+
+/// Draws the `height` rows of `parts` that follow the first `top`.
+priv fn rail(parts: [Part], mut v: tui.View<Msg>, top: u64, height: u64, pad: u64) {
+    let at = 0u64
+    v.col(width: .Fill, height: cells(height), clip: true) { v =>
+        for i in 0..parts.len() {
+            let part = parts[i]
+            let start = at
+            at += part.rows.len()
+            let from = std.num.max(start, top)
+            let to = std.num.min(at, top + height)
+            if from >= to { continue }
+            let ground = if part.picked { v.theme.selected } else { v.theme.raised }
+            v.col_keyed("part-$i", width: .Fill, height: cells(to - from), padding: tui.Insets { left: (pad + part.indent).to_u8(), right: pad.to_u8() },
+                background: ground, hover_background: if part.goal is .Some { v.theme.selected } else { ground }) { v =>
+                for row in part.rows[from - start..to - start] { paint_row(mut v, row) }
+            }
+            if part.goal is .Some(goal) { v.on_click(match goal { .Thread(id) => .Pick(id), .Everything => .Everyone }) }
+        }
+    }
+}
+
+priv fn paint_row(mut v: tui.View<Msg>, row: Fact) {
+    match row {
+        .Blank => blank(mut v)
+        .Head { text, ink } => label(mut v, text, ink, true)
+        .Title { mark, meaning, text, ink: colour, bold, tail } => v.row(width: .Fill, height: cells(1)) { v =>
+            v.text("$mark ", foreground: ink(v, meaning))
+            label(mut v, text, colour, bold)
+            if !tail.is_empty() { v.text(" $tail", foreground: ink(v, .Faint)) }
+        }
+        .Note { text, ink } => label(mut v, text, ink)
+        .Stat { key, value } => v.row(width: .Fill, height: cells(1)) { v =>
+            v.text("$key ", foreground: ink(v, .Faint))
+            v.text_untrusted(value, width: .Fill, align: .End, foreground: ink(v, .Text))
+        }
+        .Bar { permille } => v.progress(foreground: ink(v, if permille > 850 { .Danger } else { .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
+        .Text(line) => paint_line(mut v, line, Pictures {}, 0, 0, 0, v.theme.raised)
+    }
+}
+
+/// The sections of the list, and a way to the threads they leave out.
+priv fn Screen.agent_parts(s: Screen) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let list = viz.session.client.sidebar(s.model, s.dir)
+    for group in list.groups {
+        let head: Vec<Fact> = if parts.is_empty() { [] } else { [.Blank] }
+        head.push(.Head { text: group.section.label(), ink: if group.section is .NeedsYou { .Accent } else { .Faint } })
+        parts.push(Part { rows: head })
+        for row in group.rows {
+            let thread = s.model.threads[row.index]
+            let picked = s.model.active == .Some(thread.id)
+            let (mark, meaning) = sign_of(row.sign)
+            let title: ui.tokens.Ink = if picked { .Text } else if row.sign is .Offline { .Faint } else { .Quiet }
+            let rows: Vec<Fact> = [.Title { mark, meaning, text: thread.title.clone(), ink: title, bold: picked, tail: viz.session.ago(thread.updated_at, s.now) }]
+            if row.place is .Some(place) { rows.push(.Note { text: "  $place" }) }
+            parts.push(Part { rows, goal: .Some(.Thread(thread.id)), picked, indent: std.num.min(row.depth, 4u64) * 2 })
+        }
+    }
+    if list.hidden > 0 { parts.push(Part { rows: [.Blank, .Note { text: "${list.hidden} more   ctrl+x l" }], goal: .Some(.Everything) }) }
+    parts
+}
+
+/// Brings the open thread into sight once, after it was switched to. One that isn't listed is found under the thread it works for.
+priv fn Screen.reveal(mut s: Screen, parts: [Part], height: u64) {
+    if s.model.active == s.revealed { return }
+    let .Some(active) = s.model.active else { s.revealed = .None; return }
+    let id = active
+    // A parent is always older than its child, but never trust a stored tree to end.
+    for _ in 0..s.model.threads.len() {
+        if parts.find_index({ part => part.goal == .Some(.Thread(id)) }) is .Some(i) {
+            // The first of a section comes with its title.
+            let first = rows_of(parts[..if i > 0 && parts[i - 1].goal is .None { i - 1 } else { i }])
+            let end = rows_of(parts[..i + 1])
+            if end > s.tree_pane.top + height { s.tree_pane.top = end - height }
+            if first < s.tree_pane.top { s.tree_pane.top = std.num.max(first, std.u64.saturating_sub(end, height)) }
+            s.revealed = .Some(active)
+            return
+        }
+        let .Some(at) = s.model.index(id) else { return }
+        let .Some(parent) = s.model.threads[at].parent else { return }
+        id = parent
+    }
+}
+
+fn agents(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     let limits_rows = rows_for(s.model.quotas, height)
     let list_height = std.u64.saturating_sub(height, 1 + limits_rows)
-    let count = std.num.min(nodes.len(), list_height / ENTRY)
-    let start = window(cursor, nodes.len(), count)
+    let parts = s.agent_parts()
+    let count = rows_of(parts)
+    s.tree_pane = Pane { width, height, top: s.tree_pane.top }
+    s.reveal(parts, list_height)
+    s.tree_pane.top = std.num.min(s.tree_pane.top, std.u64.saturating_sub(count, list_height))
+    let top = s.tree_pane.top
     v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
         v.row_keyed("new", width: .Fill, height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
             label(mut v, "Agents", .Quiet, true)
+            v.text("${more(top, count, list_height)}  ", foreground: ink(v, .Faint))
             v.text("+", foreground: ink(v, .Accent), bold: true)
         }
         v.on_click(.New)
-        v.col(width: .Fill, height: .Fill, clip: true) { v =>
-            for i in start..start + count {
-                let node = nodes[i]
-                let thread = s.model.threads[node.index]
-                let selected = s.model.active == .Some(thread.id)
-                let indent = std.num.min(node.depth, 4u64) * 2
-                let (mark, meaning) = sign(s, thread)
-                let title: ui.tokens.Ink = if selected { .Text } else if s.model.lost_sight(thread) { .Faint } else { .Quiet }
-                v.col_keyed("agent-$i", width: .Fill, height: cells(ENTRY), padding: tui.Insets { left: (indent + 1).to_u8(), right: 1 },
-                    background: if selected { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
-                    v.row(width: .Fill, height: cells(1)) { v =>
-                        v.text("$mark ", foreground: ink(v, meaning))
-                        label(mut v, thread.title, title, selected)
-                        v.text(" ${viz.session.ago(thread.updated_at, s.now)}", foreground: ink(v, .Faint))
-                    }
-                    label(mut v, "  ${s.model.about(thread)}", .Faint)
-                }
-                v.on_click(.Pick(thread.id))
-            }
-        }
+        rail(parts, mut v, top, list_height, 1)
         if limits_rows > 0 { limits_box(s.model.quotas[..limits_rows - LIMITS_HEAD], mut v) }
     }
 }
@@ -75,7 +174,7 @@ priv fn limits_box(quotas: [viz.limits.Quota], mut v: tui.View<Msg>) {
         label(mut v, "Limits", .Faint, true)
         for q in quotas {
             v.row(width: .Fill, height: cells(1)) { v =>
-                label(mut v, q.provider.as_str(), .Quiet)
+                label(mut v, q.label(), .Quiet)
                 for (name, window) in [("5h", q.five_hour), ("7d", q.weekly)] {
                     let .Some(w) = window else { continue }
                     v.text(" $name ", foreground: ink(v, .Faint))
@@ -83,13 +182,6 @@ priv fn limits_box(quotas: [viz.limits.Quota], mut v: tui.View<Msg>) {
                 }
             }
         }
-    }
-}
-
-priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
-    v.row(width: .Fill, height: cells(1)) { v =>
-        v.text("$key ", foreground: ink(v, .Faint))
-        v.text_untrusted(value, width: .Fill, align: .End, foreground: ink(v, .Text))
     }
 }
 
@@ -103,57 +195,100 @@ fn step_sign(status: acp.PlanStatus) -> (str, ui.tokens.Ink) {
     }
 }
 
-fn plan(plan: viz.transcript.Plan, mut v: tui.View<Msg>, width: u64) {
-    blank(mut v)
-    label(mut v, "Plan", .Text, true)
-    if plan is .Markdown { path: .Some(file), .. } { label(mut v, file, .Faint) }
-    blank(mut v)
+priv fn plan(plan: viz.transcript.Plan, width: u64) -> Vec<Fact> {
+    let rows: Vec<Fact> = [.Blank, .Head { text: "Plan" }]
+    if plan is .Markdown { path: .Some(file), .. } { rows.push(.Note { text: file.clone() }) }
+    rows.push(.Blank)
     match plan {
         .Items(steps) => for step in steps {
             let (mark, meaning) = step_sign(step.status)
-            v.row(width: .Fill) { v =>
-                v.text("$mark ", foreground: ink(v, meaning))
-                v.text_untrusted(step.content, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-            }
+            let lines = flow(Line { text: terminal.sanitize(step.content) }, std.u64.saturating_sub(width, 2))
+            for i in 0..lines.len() { rows.push(if i == 0 { .Title { mark: mark.clone(), meaning, text: lines[i].text.clone() } } else { .Note { text: "  ${lines[i].text}", ink: .Quiet } }) }
         }
-        .Markdown { content, .. } => for line in markdown(terminal.sanitize(content), width) { paint_line(mut v, line, Pictures {}, 0, 0, 0, v.theme.raised) }
+        .Markdown { content, .. } => for line in markdown(terminal.sanitize(content), width) { rows.push(.Text(line.clone())) }
+    }
+    rows
+}
+
+/// Who works for the open thread. Only one that is a thread itself can be opened.
+priv fn Screen.subagent_parts(s: Screen) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    for one in viz.session.client.subagents(s.model) {
+        if one.thread is .None && s.chatting() { continue }
+        let (mark, meaning) = sign_of(one.sign)
+        let tail = if one.updated_at is .Some(then) { viz.session.ago(then, s.now) } else { "" }
+        parts.push(Part { goal: one.thread.map({ move id => Goal.Thread(id) }), rows: [
+            .Title { mark, meaning, text: one.title.clone(), ink: .Text, tail },
+            .Note { text: "  ${one.state}" },
+        ] })
+    }
+    parts
+}
+
+/// Everything there is to say of the open thread, in rows of `room` cells.
+priv fn Screen.session_parts(s: Screen, room: u64) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let summary = s.model.summary()
+    let rows: Vec<Fact> = [.Blank]
+    if s.model.current() is .Some(i) {
+        let t = s.model.threads[i]
+        let state = match t.status { .Some(status) => "$status", .None => "new" }
+        let lost = s.model.lost_sight(t)
+        rows.push(.Stat { key: "Status", value: if lost { "was $state" } else { state } })
+        rows.push(.Stat { key: "Harness", value: s.model.name_of(t.harness) })
+        if t.machine is .Some(machine) { rows.push(.Stat { key: "Machine", value: if lost { "$machine, offline" } else { "$machine" } }) }
+        if t.branch is .Some(branch) { rows.push(.Stat { key: "Branch", value: "$branch" }) }
+        for one in t.settings.all { rows.push(.Stat { key: viz.session.client.title_case(one.key), value: one.name.clone() }) }
+        rows.push(.Stat { key: "Thread", value: "#${t.id}" })
+        rows.push(.Stat { key: "Turns", value: "${s.model.turn_count()}" })
+        if !s.chatting() { rows.push(.Stat { key: "Tools", value: "${s.model.tool_count()}" }) }
+        parts.push(Part { rows: std.mem.take(mut rows) })
+        let agents = s.subagent_parts()
+        if !agents.is_empty() { parts.push(Part { rows: [.Blank, .Head { text: "Subagents" }] }) }
+        parts.append_move(agents)
+        rows = [.Blank, .Head { text: "Context" }, .Blank]
+        if summary.usage is .Some(u) && u.size > 0 {
+            let permille = std.num.min(1000u64, std.u64.saturating_mul(u.used, 1000) / u.size)
+            rows.push(.Bar { permille })
+            rows.push(.Stat { key: "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", value: "${permille / 10}%" })
+            if summary.cached is .Some(percent) { rows.push(.Stat { key: "Cached", value: "$percent%" }) }
+        } else { rows.push(.Note { text: "Not reported" }) }
+        if t.costs.own is .Some(cost) { rows.push(.Stat { key: "Cost", value: viz.session.cost_text(cost) }) }
+        if !t.costs.tree.is_empty() { rows.push(.Stat { key: "Tree cost", value: viz.session.tree_cost(t.costs) }) }
+    } else if s.preferred is .Some(name) { rows.push(.Stat { key: "Harness", value: s.model.name_of(name) }) }
+    rows.push(.Blank)
+    rows.push(.Head { text: "Directory" })
+    let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
+    for line in flow(Line { text: terminal.sanitize(path) }, room) { rows.push(.Note { text: line.text.clone(), ink: .Quiet }) }
+    if !s.chatting() { for one in summary.plans { rows.append_move(plan(one.plan, room)) } }
+    parts.push(Part { rows })
+    parts
+}
+
+/// `x` is the column it starts in.
+fn session(mut s: Screen, mut v: tui.View<Msg>, x: u64, width: u64, height: u64) {
+    let pad = if s.info_only() { 0u64 } else { 2u64 }
+    let parts = s.session_parts(width - 2 * pad)
+    let count = rows_of(parts)
+    let room = height - 1
+    let top = std.num.min(s.info_pane.top, std.u64.saturating_sub(count, room))
+    s.info_pane = Pane { x, width, height, top }
+    v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
+            label(mut v, "Session", .Quiet, true)
+            v.text(more(top, count, room), foreground: ink(v, .Faint))
+        }
+        rail(parts, mut v, top, room, pad)
     }
 }
 
-fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    let pad = if s.info_only() { 0u64 } else { 2u64 }
-    let room = width - 2 * pad
-    v.col(width: cells(width), height: .Fill, padding: tui.Insets.x(pad.to_u8()), background: v.theme.raised, clip: true) { v =>
-        label(mut v, "Session", .Quiet, true)
-        blank(mut v)
-        let summary = s.model.summary()
-        if s.model.current() is .Some(i) {
-            let t = s.model.threads[i]
-            let state = match t.status { .Some(status) => "$status", .None => "new" }
-            let lost = s.model.lost_sight(t)
-            stat(mut v, "Status", if lost { "was $state" } else { state })
-            stat(mut v, "Harness", s.model.name_of(t.harness))
-            if t.machine is .Some(machine) { stat(mut v, "Machine", if lost { "$machine, offline" } else { "$machine" }) }
-            for one in t.settings.all { stat(mut v, viz.session.client.title_case(one.key), one.name) }
-            stat(mut v, "Thread", "#${t.id}")
-            stat(mut v, "Turns", "${s.model.turn_count()}")
-            if !s.chatting() { stat(mut v, "Tools", "${s.model.tool_count()}") }
-            blank(mut v)
-            label(mut v, "Context", .Text, true)
-            blank(mut v)
-            if summary.usage is .Some(u) && u.size > 0 {
-                let permille = std.num.min(1000u64, std.u64.saturating_mul(u.used, 1000) / u.size)
-                v.progress(foreground: ink(v, if permille > 850 { .Danger } else { .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
-                stat(mut v, "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", "${permille / 10}%")
-                if summary.cached is .Some(percent) { stat(mut v, "Cached", "$percent%") }
-            } else { label(mut v, "Not reported", .Faint) }
-            if t.costs.own is .Some(cost) { stat(mut v, "Cost", "${viz.session.cost_amount(cost.amount)} ${cost.currency}") }
-            if !t.costs.tree.is_empty() { stat(mut v, "Tree cost", viz.session.tree_cost(t.costs)) }
-        } else if s.preferred is .Some(name) { stat(mut v, "Harness", s.model.name_of(name)) }
-        blank(mut v)
-        label(mut v, "Directory", .Text, true)
-        let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.dir.clone() }
-        v.text_untrusted(path, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
-        if !s.chatting() { for one in summary.plans { plan(one.plan, mut v, room) } }
-    }
+/// A key while the session pane is all there is.
+fn Screen.info_key(mut s: Screen, code: u32) -> Effect {
+    let page = std.num.max(std.u64.saturating_sub(s.info_pane.height, 2), 1)
+    if code == terminal.KEY_UP { s.info_pane.scroll(.Up, 1) }
+    else if code == terminal.KEY_DOWN { s.info_pane.scroll(.Down, 1) }
+    else if code == terminal.KEY_PAGE_UP { s.info_pane.scroll(.Up, page) }
+    else if code == terminal.KEY_PAGE_DOWN { s.info_pane.scroll(.Down, page) }
+    else { return .Ignore }
+    .Draw
 }

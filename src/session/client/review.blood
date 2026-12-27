@@ -146,7 +146,7 @@ pub fn Review.next_label(r: Review, doing: Option<viz.protocol.Request>, menu: O
     }
     if r.conflicts is .Some(_) { return "Ask agent to resolve conflicts" }
     let .Some(checkout) = r.checkout else { return "" }
-    if r.offer_clear && checkout.linked && checkout.uncommitted.is_empty() && checkout.is_merged() {
+    if r.offer_clear && is_spent(checkout) {
         return "Remove worktree and branch"
     }
     if viz.git.next(checkout) is .Ok(.Commit { .. }) {
@@ -159,4 +159,62 @@ pub fn Review.next_label(r: Review, doing: Option<viz.protocol.Request>, menu: O
 /// Prompt sent to the thread's agent to merge the base branch and resolve conflicts.
 pub fn Conflicts.prompt(c: Conflicts) -> str {
     "Merge ${c.base} into this branch and resolve the merge conflicts in: ${std.text.join(c.files, ", ")}."
+}
+
+/// Whether `checkout` is a worktree that has nothing left to keep.
+pub fn is_spent(checkout: viz.git.Checkout) -> bool { checkout.linked && checkout.uncommitted.is_empty() && checkout.is_merged() }
+
+/// Pushes, or pulls if others were first.
+pub fn sync_ask(checkout: viz.git.Checkout) -> std.Result<viz.protocol.Ask, viz.git.Reason> {
+    if checkout.pull() is .Ok(_) { return .Ok(.Pull { seen: checkout.seen.clone() }) }
+    if checkout.push() is .Ok(_) { return .Ok(.Push { seen: checkout.seen.clone() }) }
+    // Behind, and with something in the way of pulling.
+    if checkout.pull() is .Err(why) && (why == .Uncommitted || why == .Staged) { return .Err(why) }
+    .Err(if checkout.push() is .Err(why) { why } else { .Done })
+}
+
+/// Merges the branch into its base.
+pub fn land_ask(checkout: viz.git.Checkout, mode: viz.git.LandMode) -> std.Result<viz.protocol.Ask, viz.git.Reason> {
+    if checkout.seen.branch is .None { return .Err(.NoBranch) }
+    if checkout.staged || !checkout.uncommitted.is_empty() { return .Err(.Dirty) }
+    if checkout.base is .None { return .Err(.NoBase) }
+    if checkout.integrated() { return .Err(.NothingToMerge) }
+    .Ok(.Land { seen: .Some(checkout.seen.clone()), mode })
+}
+
+/// Why no pull request can be opened from `checkout`, if it is for want of something.
+pub fn no_pr(checkout: viz.git.Checkout) -> Option<viz.git.Reason> {
+    if checkout.seen.branch is .None { .Some(.NoBranch) }
+    else if checkout.base is .None { .Some(.NoBase) }
+    else if !checkout.remote { .Some(.NoRemote) }
+    else { .None }
+}
+
+/// A pull request as one text: its title, then what it says.
+pub fn pr_text(title: str, body: str) -> str { if body.is_empty() { title.clone() } else { "$title\n\n$body" } }
+
+/// What to say once `ask` came to `reply`. `None` where that is up to the client.
+pub fn deed_toast(ask: viz.protocol.Ask, reply: viz.protocol.Reply) -> Option<Toast> {
+    match (ask, reply) {
+        (_, .Refused { why }) => {
+            // A hook may have a lot to say.
+            let lines = std.text.lines(std.text.trim(why))
+            let first = if lines.is_empty() { "That didn't work" } else { lines[0].clone() }
+            .Some(.Bad(if lines.len() > 1 { "$first …" } else { first }))
+        }
+        (.Commit { message, .. }, .Committed { commit }) => .Some(.Good("Committed ${commit.short()}: ${std.text.lines(message)[0]}"))
+        (.Push { .. }, .Done) => .Some(.Good("Pushed"))
+        (.Pull { .. }, .Done) => .Some(.Good("Pulled"))
+        (.Land { .. }, .Landed { outcome: .Landed { commit } }) => .Some(.Good("Merged (${commit.short()})"))
+        (.Land { .. }, .Landed { outcome: .Conflicts { files } }) => .Some(.Bad("Merge conflicts in ${counted_files(files.len())}"))
+        (.Clear { .. }, .Cleared { removed_worktree, deleted_branch }) => .Some(.Good(if deleted_branch { "Removed worktree and branch" } else if removed_worktree { "Removed worktree" } else { "Done" }))
+        (.Propose { .. }, .Proposed { pr }) => .Some(.Good("Opened pull request #${pr.number}"))
+        _ => .None
+    }
+}
+
+/// The conflicts of a merge into the base of `checkout`.
+pub fn Conflicts.of(checkout: Option<viz.git.Checkout>, files: Vec<str>) -> Conflicts {
+    let base = if checkout is .Some(c) && c.base is .Some(b) { b.name.clone() } else { viz.types.BranchName.new("main") }
+    Conflicts { base, files: files.clone() }
 }

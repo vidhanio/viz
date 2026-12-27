@@ -43,8 +43,11 @@ pub fn cost_amount(amount: f64) -> str {
     "$rounded"
 }
 
+/// What something cost: `0.42 USD`.
+pub fn cost_text(cost: acp.Cost) -> str { "${cost_amount(cost.amount)} ${cost.currency}" }
+
 /// The totals reported across a tree, keeping currencies separate.
-pub fn tree_cost(costs: viz.protocol.Costs) -> str { std.text.join(["${cost_amount(cost.amount)} ${cost.currency}" for cost in costs.tree], " + ") }
+pub fn tree_cost(costs: viz.protocol.Costs) -> str { std.text.join([cost_text(cost) for cost in costs.tree], " + ") }
 
 /// How long something took, for people: `4s`, `1m 15s`, `1h 2m`.
 pub fn elapsed_text(ms: i64) -> str {
