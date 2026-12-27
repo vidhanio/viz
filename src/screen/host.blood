@@ -329,7 +329,7 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
 {
     let next = action.clone()
     loop {
-        match next {
+        match move next {
             .Quit => return .Quit
             .Ignore => return .None
             .Draw => return .Redraw
@@ -356,9 +356,13 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                 if Tty.paste() is .Some(text) { s.paste(text) } else { s.toast = .Some(.Bad("Couldn't read the clipboard. Try your terminal's own paste key")) }
                 return .Redraw
             }
-            .Ask(request) | .Compose(request) => {
+            .Ask(request) => {
                 let reply = try viz.client.Daemon.ask(request)
-                next = s.answered(request, reply, if next is .Compose(_) { .ClearComposer } else { .Nothing })
+                next = s.answered(request, reply, .Nothing)
+            }
+            .Compose(request) => {
+                let reply = try viz.client.Daemon.ask(request)
+                next = s.answered(request, reply, .ClearComposer)
             }
         }
     }
