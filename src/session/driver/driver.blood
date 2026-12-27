@@ -1,0 +1,31 @@
+/// Shared daemon transport helpers for terminal and desktop clients: SSE reconnect loop with backoff.
+namespace viz.session.driver
+
+/// How long to wait before reconnecting to the daemon after a dropped stream or refusal.
+priv const RECONNECT_SECONDS: i64 = 1
+
+/// Events delivered from the daemon's SSE stream to a client event loop.
+@derive(Eq, Show)
+pub enum StreamEvent {
+    News(viz.client.News)
+    Offline
+}
+
+/// Follows the daemon's SSE update stream until `sink` closes, notifying `wake` after every pushed event.
+/// Reconnects automatically every second when the daemon restarts or goes offline.
+pub fn follow(sink: std.sync.Channel<StreamEvent>, wake: || -> ()) needs { viz.client.Daemon, std.sys.Clock } {
+    loop {
+        let open = true
+        let heard = try viz.client.Daemon.listen() { news =>
+            open = sink.send(.News(news.clone())).is_ok()
+            if open { wake() }
+            open
+        }
+        if !open { return }
+        if heard is .Err(_) {
+            if sink.send(.Offline).is_err() { return }
+            wake()
+        }
+        std.sys.Clock.sleep(std.time.seconds(RECONNECT_SECONDS))
+    }
+}

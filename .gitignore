@@ -6,6 +6,22 @@ result-*
 # blood
 .blood/
 /viz
+/pkg/.vendor-rev
+/pkg/abi/
+/pkg/ansi/
+/pkg/color/
+/pkg/fuzzy/
+/pkg/gpu/
+/pkg/html/
+/pkg/http/
+/pkg/md/
+/pkg/motion/
+/pkg/schedule/
+/pkg/terminal/
+/pkg/tls/
+/pkg/tui/
+/pkg/ui/
+/pkg/verify/
 
 # local state
 .env

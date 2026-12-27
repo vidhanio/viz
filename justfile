@@ -6,13 +6,13 @@ built := justfile_directory() / "target/bin"
 @default:
     just --list
 
-# Type-check the workspace
+# Type-check our workspace packages
 check *args:
-    blood check {{ args }}
+    blood check {{ if args == "" { "viz acp discord systemd fake_agent" } else { args } }}
 
 # Run tests (pass e.g. `-k PATTERN`)
 test *args:
-    blood test {{ args }}
+    blood test {{ if args == "" { "viz acp discord systemd" } else { args } }}
 
 # Format Nix files
 fmt *args:
@@ -24,7 +24,7 @@ fmt-check:
 
 # Lint Blood sources and forbid test-only public exports
 lint:
-    out=$(blood lint src pkg tools 2>&1) || { printf '%s\n' "$out"; exit 1; }; \
+    out=$(blood lint src pkg/acp pkg/discord pkg/systemd tools 2>&1) || { printf '%s\n' "$out"; exit 1; }; \
     printf '%s\n' "$out"; \
     test "$(grep -cF 'lint[unwired_export]' <<<"$out" || true)" -eq 0
 
@@ -37,12 +37,12 @@ check-names:
 [private]
 check-dag:
     graph=$(blood map src --deps) && ! grep -q '^cycle:' <<<"$graph"
-    ! grep -rnE --include='*.blood' --exclude='*_tests.blood' 'viz\.(daemon|store|workspace)\.' src/screen src/command
+    ! grep -rnE --include='*.blood' --exclude='*_tests.blood' 'viz\.(daemon|store|workspace)\.' src/screen src/command src/gui
 
 # Verify unit tests sit beside their modules and do not pull in the daemon
 [private]
 check-beside:
-    @for f in $(find src pkg -name '*_tests.blood' -not -path '*/stories/*'); do \
+    @for f in $(find src pkg/acp pkg/discord pkg/systemd -name '*_tests.blood' -not -path '*/stories/*'); do \
       grep -q '^test "' "$f" || continue; \
       test -e "${f%_tests.blood}.blood" || { echo "$f: missing ${f%_tests.blood}.blood" >&2; exit 1; }; \
       ! grep -HnE 'viz\.daemon\.|InMemory\(' "$f" || exit 1; \

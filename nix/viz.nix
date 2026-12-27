@@ -1,5 +1,6 @@
 {
   lib,
+  blood-src,
   blood-ui,
   buildBloodPackage,
   git,
@@ -13,6 +14,16 @@ buildBloodPackage {
   entry = "viz.main";
 
   buildInputs = [ blood-ui ];
+  extraTestFlags = [
+    "viz"
+    "acp"
+    "discord"
+    "systemd"
+  ];
+
+  postUnpack = ''
+    cp -r --no-preserve=mode "${blood-src}"/pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify} "$sourceRoot/pkg/"
+  '';
 
   src = lib.fileset.toSource {
     root = ../.;

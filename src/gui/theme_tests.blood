@@ -1,0 +1,14 @@
+namespace viz.gui
+
+test "Theme derives dark mode and distinct semantic surfaces from standard Base16 palette" {
+    let p = viz.theme.Palette.standard()
+    let t = Theme.from_palette(p)
+    assert t.dark
+    assert t.window_theme() is .Dark
+    assert t.syntax_color(.Keyword) == t.thought
+    assert t.syntax_color(.StringLit) == t.ok
+    assert t.syntax_color(.Function) == t.accent
+    assert t.syntax_color(.Deletion) == t.danger
+    assert font_body().size_pt == 14.0
+    assert font_mono().face == ui.FACE_MONO
+}

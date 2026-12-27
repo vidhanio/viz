@@ -1,0 +1,23 @@
+namespace viz.session.driver
+
+layer FailingDaemon: viz.client.Daemon {
+    fn ask(_request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } { fail .Down }
+    fn put_blob(_blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } { fail .Down }
+    fn get_blob(_digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } { .None }
+    fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
+}
+
+test "follow reports Offline and wakes the client when the daemon is down" {
+    provide { FailingDaemon, std.sys.Clock.Fixed } {
+        let ch = std.sync.Channel.new<StreamEvent>(1)
+        defer std.sync.Channel.release(move ch)
+        let wakes = 0u64
+        // Buffer size 1: first Offline succeeds and wakes, second send blocks until closed — close inside wake!
+        follow(ch) {
+            wakes += 1
+            ch.close()
+        }
+        assert wakes == 1
+        assert ch.try_recv() is .Ok(.Offline)
+    }
+}

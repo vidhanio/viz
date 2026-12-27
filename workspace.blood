@@ -1,9 +1,14 @@
 /// viz, and the libraries it needed that know nothing about it.
 Workspace {
-    members: [".", "pkg/*", "tools/*"]
+    members: [
+        ".", "pkg/acp", "pkg/discord", "pkg/systemd", "tools/*",
+        "pkg/abi", "pkg/ansi", "pkg/color", "pkg/fuzzy", "pkg/gpu", "pkg/html", "pkg/http",
+        "pkg/md", "pkg/motion", "pkg/schedule", "pkg/terminal", "pkg/tls", "pkg/tls/io", "pkg/tui",
+        "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc",
+        "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens",
+        "pkg/verify",
+    ]
     grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
     ]
 }

@@ -37,12 +37,13 @@
         let
           blood = inputs.blood-nix.lib.${system};
           blood-ui = inputs.blood-nix.packages.${system}.blood-ui;
+          blood-src = inputs.blood-nix.packages.${system}.blood.source;
         in
         {
           packages = {
             viz = pkgs.callPackage ./nix/viz.nix {
               inherit (blood) buildBloodPackage;
-              inherit blood-ui;
+              inherit blood-ui blood-src;
             };
             default = self'.packages.viz;
           };
@@ -52,6 +53,7 @@
           # The Blood that package.lock pins, with Git, Clang, LLD and native UI libraries.
           devShells.default = blood.mkDevShell {
             src = ./.;
+            seedDeps = false;
             buildInputs = [ blood-ui ];
             packages = [
               config.treefmt.build.wrapper
@@ -60,6 +62,15 @@
               pkgs.sqlite
               pkgs.tmux
             ];
+            shellHook = ''
+              # Blood can't compile `ui` as a fetched dep on Linux yet (anomalyco/blood#229);
+              # stage the matching Blood release's ui/tui workspace members under gitignored `pkg/`.
+              if [ ! -f pkg/.vendor-rev ] || [ "$(cat pkg/.vendor-rev)" != "${blood-src}" ]; then
+                rm -rf pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify}
+                cp -r --no-preserve=mode "${blood-src}"/pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify} pkg/
+                printf '%s\n' "${blood-src}" > pkg/.vendor-rev
+              fi
+            '';
           };
 
           treefmt.programs = {
