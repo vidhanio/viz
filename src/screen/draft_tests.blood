@@ -1,0 +1,113 @@
+namespace viz.screen
+
+/// `text` after Enter at `caret`, or at its end.
+priv fn entered(text: str, caret: Option<u64> = .None) -> str {
+    let line = draft_newline(text, caret ?? text.len())
+    "${text[..line.from]}${line.text}${text[line.to..]}"
+}
+
+test "a new line goes on with the list or quote it is in, and leaves an empty one" {
+    for (line, next) in [
+        ("- first", "- "), ("* first", "* "), ("  - indented", "  - "), ("\t+ indented", "\t+ "),
+        ("1. one", "2. "), ("9) nine", "10) "), ("0. none", "1. "), ("999999998. x", "999999999. "),
+        ("> note", "> "), ("> > nested", "> > "), ("> - item", "> - "), ("  > 3. third", "  > 4. "),
+        ("plain", ""), ("-no space", ""), ("1.5 litres", ""), ("  indented", ""), ("", ""),
+    ] {
+        let text = "before\n$line"
+        assert entered(text) == "$text\n$next"
+    }
+    assert entered("- first\n- ") == "- first\n" && entered("  - item\n  - ") == "  - item\n" && entered("1. one\n2. ") == "1. one\n"
+    // The list ends first, and then the quote around it.
+    assert entered("> - item\n> - ") == "> - item\n> " && entered("> - item\n> ") == "> - item\n"
+}
+
+test "a line that is split just after its marker keeps it" {
+    assert entered("- hello", .Some(2)) == "- \n- hello"
+    assert entered("> hello", .Some(2)) == "> \n> hello"
+    assert entered("1. hello", .Some(3)) == "1. \n2. hello"
+    // Before the marker there is nothing to go on with.
+    assert entered("- hello", .Some(0)) == "\n- hello"
+}
+
+test "nothing goes on inside a fence, and all does again after it" {
+    for line in ["- inside", "> inside", "1. inside", "- "] {
+        for (open, wrong) in [("```", "~~~"), ("~~~rust", "```"), ("````", "```")] {
+            let text = "$open\n$line"
+            assert entered(text) == "$text\n"
+            // Another fence, or a shorter one, doesn't close it.
+            assert entered("$open\n$wrong\n$line") == "$open\n$wrong\n$line\n"
+        }
+    }
+    assert entered("```\nx\n```\n- after") == "```\nx\n```\n- after\n- "
+    // Three backticks and a fourth later on are code in a line, not a fence.
+    assert entered("``` a ` b\n- after") == "``` a ` b\n- after\n- "
+}
+
+test "a list number too long to count on from is only a number" {
+    for number in ["999999999", "1234567890", "18446744073709551615", "1234567890123456789012345"] {
+        assert entered("$number. x") == "$number. x\n"
+    }
+}
+
+/// How each mark that covers the first `word` of `text` paints it, the lowest first.
+priv fn over(text: str, word: str) -> Vec<Look> {
+    let at = std.text.find(text, word) ?? text.len()
+    [mark.look for mark in draft(text) if mark.start <= at && at + word.len() <= mark.end]
+}
+
+test "a draft shows what its Markdown means" {
+    let faint = Look { ink: .Some(.Faint) }
+    let heading = Look { ink: .Some(.Accent), bold: true }
+    let code = Look { ink: .Some(.Link), ground: .Some(.Sunken) }
+    let cases: Vec<(str, str, Vec<Look>)> = [
+        ("# Head", "# ", [faint]), ("# Head", "Head", [faint, heading]),
+        ("# Head *so*", "so", [faint, heading, Look { italic: true }]), ("# Head `so`", "so", [faint, heading, code]),
+        ("a **so**", "**", [faint]), ("a **so**", "so", [Look { bold: true }]), ("a _so_", "so", [Look { italic: true }]),
+        ("a ***so***", "so", [Look { bold: true, italic: true }]), ("**a *so* b**", "so", [Look { bold: true }, Look { italic: true }]),
+        ("a `so`", "so", [code]), ("a ``s`o``", "s`o", [code]), ("a `*so*`", "so", [code]),
+        ("```\nso\n```", "so", [code]), ("```\nso\n```", "```", [code, faint]), ("```\n- *so*\n```", "so", [code]),
+        ("- so", "- ", [faint]), ("12. so", "12. ", [faint]), ("> so", "> ", [faint]), ("> so", "so", [Look { ink: .Some(.Quiet) }]),
+    ]
+    for (text, word, looks) in cases {
+        assert "$text: ${over(text, word)}" == "$text: $looks"
+    }
+    // What only looks like it.
+    for text in ["****so****", "____so____", "snake_so_case", r"\*so\*", "a * so * b", "`so", "**so", "so"] { assert over(text, "so").is_empty() }
+}
+
+/// What someone may have written, with as much Markdown and as many wide letters as fit.
+priv fn scribble(mut t: std.Tape) -> str {
+    let parts = [
+        "- ", "* ", "> ", "# ", "1. ", "999999999. ", "\n", "\n", "```", "~~~", "****", "**", "*", "_", "`", "\\",
+        " ", "\t", "\r", "a", "word", "é", "世界", "👩‍💻", "\u{301}", "[a](b)", "<b>", "|",
+    ]
+    let text = ""
+    for _ in 0..t.uint_span(0, 24) { text.push(parts[t.pick(parts.len())]) }
+    text
+}
+
+/// Whether `from..to` is part of `text`, and cuts no letter in two.
+priv fn is_range(text: str, from: u64, to: u64) -> bool {
+    from <= to && to <= text.len() && text.floor_char_boundary(from) == from && text.floor_char_boundary(to) == to
+}
+
+test "marks stay on whole letters of the draft, whatever is in it" (seed: u64) {
+    verify.property(name: "draft_marks", seed: seed, trials: 300) { mut t =>
+        let text = scribble(mut t)
+        !draft(text).any({ mark => mark.start == mark.end || !is_range(text, mark.start, mark.end) })
+    }
+}
+
+test "a new line only adds a line, or empties the one it is on" (seed: u64) {
+    verify.property(name: "draft_newline", seed: seed, trials: 300) { mut t =>
+        let text = scribble(mut t)
+        let caret = text.floor_char_boundary(t.uint_span(0, text.len()))
+        let line = draft_newline(text, caret)
+        if !is_range(text, line.from, line.to) { return false }
+        if line.text.is_empty() {
+            let (start, end) = line_at(text, caret)
+            return start <= line.from && line.to == end
+        }
+        line.from == caret && line.to == caret && line.text.starts_with("\n") && !line.text[1..].contains("\n")
+    }
+}
