@@ -49,6 +49,62 @@ pub fn Workspace.new(config: viz.config.Config, zone: time.TimeZone, on_discord:
     }
 }
 
+/// What changed when `config.toml` was reloaded live.
+pub struct Reloaded {
+    /// Harnesses whose command, env, or idle timeout changed (or that were removed), so idle sessions must be evicted.
+    pub changed_harnesses: Vec<viz.types.HarnessName> = []
+    /// Settings that changed but only take effect on a full daemon restart.
+    pub restart_needed: Vec<str> = []
+}
+
+/// Applies live-reloadable settings (`harnesses`, `default_harness`, `presets`) from a reloaded config.
+pub fn Workspace.reload(mut w: Workspace, prev: viz.config.Config, next: viz.config.Config) -> Reloaded {
+    let changed: Vec<viz.types.HarnessName> = []
+    for (name, old_h) in w.harnesses.entries() {
+        match next.harnesses.get_view(name) {
+            .None => changed.push(name.clone())
+            .Some(new_h) => if !harness_same(old_h, new_h) { changed.push(name.clone()) }
+        }
+    }
+    let restart: Vec<str> = []
+    if next.machines != prev.machines { restart.push("machines") }
+    if !bots_same(prev.bots, next.bots) { restart.push("bots") }
+    if next.worktree_setup != prev.worktree_setup { restart.push("worktree_setup") }
+    if next.usage_limits != prev.usage_limits { restart.push("usage_limits") }
+    w.presets = next.presets.clone()
+    w.harnesses = next.harnesses.clone()
+    w.default_harness = next.default_harness.clone()
+    Reloaded { changed_harnesses: changed, restart_needed: restart }
+}
+
+priv fn harness_same(a: viz.config.Harness, b: viz.config.Harness) -> bool {
+    if a.command != b.command || a.name != b.name || a.idle_timeout != b.idle_timeout || a.env.len() != b.env.len() { return false }
+    for (k, v) in a.env.entries() {
+        let .Some(other) = b.env.get_view(k) else { return false }
+        if v.expose() != other.expose() { return false }
+    }
+    true
+}
+
+priv fn bots_same(a: [viz.config.Bot], b: [viz.config.Bot]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].harness != b[i].harness || a[i].instructions != b[i].instructions || a[i].schedule != b[i].schedule || a[i].problem != b[i].problem {
+            return false
+        }
+        match (a[i].discord, b[i].discord) {
+            (.None, .None) => {}
+            (.Some(dx), .Some(dy)) => {
+                if dx.token.expose() != dy.token.expose() || dx.users != dy.users || dx.channels != dy.channels || dx.gateway != dy.gateway || dx.api != dy.api {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
 
 pub fn Workspace.take_forgetful(mut w: Workspace) -> Vec<viz.types.ThreadId> { std.mem.take(mut w.forgetful) }

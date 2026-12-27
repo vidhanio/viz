@@ -1,0 +1,43 @@
+namespace systemd
+
+test "adopt_unix_listener_fd accepts real Unix stream listener and rejects non-listening sockets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("systemd-act")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = "${std.r#test.TempDir.path(tmp)}/viz.sock"
+        let listener = std.os.unix_listen(sock_path, 16)?
+        let raw = std.os.into_raw(move listener)
+        let adopted = adopt_unix_listener_fd(raw, "viz.socket")
+        assert adopted is .Some
+        if move adopted is .Some(act) {
+            defer Activated.close(move act)
+            assert act.name == "viz.socket"
+            let flags = std.os.Libc.fcntl(act.fd.borrow().raw_fd(), std.os.F_GETFL, 0)?
+            assert (flags & std.os.O_NONBLOCK) != 0
+        }
+
+        // A connected socketpair is not listening (SO_ACCEPTCONN == 0) and must be rejected cleanly.
+        let (a, b) = std.os.unix_pair()?
+        defer { let _ = try std.os.close(move b) }
+        let rejected = adopt_unix_listener_fd(std.os.into_raw(move a), "pair")
+        if move rejected is .Some(act) {
+            Activated.close(move act)
+            assert false
+        }
+    }
+}
+
+test "take_first_unix_listener fails BadActivation when LISTEN_FDS has no usable Unix listener" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pid = "${std.sys.Process.pid()}"
+        let env = std.sys.EnvMap.from([("LISTEN_PID", pid), ("LISTEN_FDS", "1")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let res: std.Result<Option<std.os.Fd>, BadActivation> = try { take_first_unix_listener()? }
+            match move res {
+                .Ok(.Some(fd)) => { std.os.close_quiet(move fd); assert false }
+                .Ok(.None) => assert false
+                .Err(_) => {}
+            }
+        }
+    }
+}

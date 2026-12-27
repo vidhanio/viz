@@ -28,7 +28,7 @@ fn Shelf.learn<L: ?Discard>(mut s: Shelf<L>, one: Kept<L>) {
 fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept<L>> {
     for i in 0..s.kept.len() {
         let found = s.kept[i].place.clone()
-        if found.harness != place.harness || found.cwd != place.cwd { continue }
+        if found.harness != place.harness || found.cwd != place.cwd || !same_harness(found.config, place.config) { continue }
         let right = found.thread == place.thread && match place.origin {
             // A thread that starts anew wants nothing that was said in an old session.
             .New => place.thread is .None
@@ -39,6 +39,15 @@ fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept
         if right { return (try s.kept.swap_remove(i)).ok() }
     }
     .None
+}
+
+priv fn same_harness(a: viz.config.Harness, b: viz.config.Harness) -> bool {
+    if a.command != b.command || a.idle_timeout != b.idle_timeout || a.env.len() != b.env.len() { return false }
+    for (k, v) in a.env.entries() {
+        let .Some(other) = b.env.get_view(k) else { return false }
+        if v.expose() != other.expose() { return false }
+    }
+    true
 }
 
 /// Whether nothing is left to do with `session`, which was opened to look: it is no old one, or there is none.
@@ -62,6 +71,11 @@ fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
 /// The sessions that `thread` has talked in.
 fn Shelf.remove_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
     s.remove_if({ place, _since => place.thread == .Some(thread) })
+}
+
+/// Every idle session running `harness`, evicted when that harness's config changes on reload.
+fn Shelf.remove_harness<L: ?Discard>(mut s: Shelf<L>, harness: viz.types.HarnessName) -> Vec<Kept<L>> {
+    s.remove_if({ place, _since => place.harness == harness })
 }
 
 /// Those that nobody has used for as long as their harness allows.

@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-built := "target/bin"
+built := justfile_directory() / "target/bin"
 
 # List available recipes
 @default:

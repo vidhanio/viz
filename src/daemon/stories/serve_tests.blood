@@ -292,7 +292,7 @@ priv fn agents_left(dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails
 }
 
 test "the real daemon runs harnesses until a signal stops it, and carries on when it is back" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, systemd.Notify.None } {
         // A signal ends the process if any thread was started before it was watched for, and here the client's is.
         let watched = std.sys.Signals.open([.Term])?
         defer { let _ = try std.sys.Signals.close(move watched) }

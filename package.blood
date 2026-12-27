@@ -31,6 +31,7 @@ Package {
     deps: [
         Dep { name: "acp", source: .Path { path: "pkg/acp" }, caps: [] },
         Dep { name: "discord", source: .Path { path: "pkg/discord" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "systemd", source: .Path { path: "pkg/systemd" }, caps: [.Clock, .Env, .Net, .Process, .Stdio], allow_ffi: true },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "jsonrpc", source: .Blood, caps: [] },
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },

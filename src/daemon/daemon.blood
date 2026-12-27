@@ -15,6 +15,7 @@ enum Duty {
     RunTurns
     CheckPr
     WatchLimits
+    Supervise
     Tend
     /// Take requests from clients, for a clerk to answer.
     TakeRequests
@@ -26,7 +27,7 @@ enum Duty {
 }
 
 priv fn duties(config: viz.config.Config) -> Vec<Duty> {
-    let all: Vec<Duty> = [.Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchLimits]
+    let all: Vec<Duty> = [.Supervise, .Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchLimits]
     for _ in 0..RUNNERS { all.push(.RunTurns) }
     for _ in 0..CLERKS { all.push(.AnswerClients) }
     for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
@@ -44,13 +45,37 @@ pub struct Places {
     pub room: str
     /// What bots run to reach viz.
     pub program: str
+    /// Config file reloaded on `SIGHUP`, if any.
+    pub config: str = ""
 }
 
-/// Another daemon answers at the socket.
+/// Another daemon answers at the socket or holds the workspace lock.
 @derive(Copy, Eq, Show)
 pub struct AlreadyServing {}
 
-/// Makes way for a daemon at `socket`. Call it before touching the database, which belongs to whoever serves.
+/// Exclusive `flock` on `$VIZ_DIR/viz.lock`, held for the lifetime of a running daemon in both
+/// manual and socket-activated modes so two daemons can never open the same `viz.db`.
+pub linear struct Lock {
+    priv fd: std.os.Fd
+}
+
+/// Acquires the exclusive workspace lock in `dir`, failing `AlreadyServing` if another daemon holds it.
+pub fn lock(dir: str) -> Lock needs { std.os.Libc } fails { std.sys.IoError, AlreadyServing } {
+    let path = "$dir/viz.lock"
+    let fd = std.os.lock_file(path) catch {
+        std.os.Errno { code } if code == std.os.EAGAIN => fail AlreadyServing {}
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path }
+    }
+    Lock { fd }
+}
+
+/// Releases the workspace lock cleanly on shutdown.
+pub fn Lock.release(move l: Lock) needs { std.os.Libc } {
+    let Lock { fd } = move l
+    std.os.close_quiet(move fd)
+}
+
+/// Makes way for a daemon at `socket`. Hold `lock(dir)` first so no second daemon can race.
 pub fn claim(socket: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, AlreadyServing } {
     if (try std.sys.Unix.connect(socket)) is .Ok(fd) {
         std.sys.Net.close_quiet(move fd)
@@ -60,14 +85,21 @@ pub fn claim(socket: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails 
     if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
 }
 
-/// Serves clients until a signal stops it. `claim` its socket first. `source` is where providers say how much is used.
-pub fn serve(places: Places, config: viz.config.Config, source: viz.limits.Source = viz.limits.Source {})
+/// Serves clients until a signal stops it. `claim` its socket first unless `activated` carries a pre-bound
+/// listening socket from systemd socket activation. `source` is where providers say how much is used.
+pub fn serve(
+    places: Places, config: viz.config.Config, source: viz.limits.Source = viz.limits.Source {},
+    move activated: Option<std.os.Fd> = .None,
+)
     needs {
-        http.Tls, viz.client.Ssh, sql.Db, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+        http.Tls, viz.client.Ssh, sql.Db, systemd.Notify, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix,
+        std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError }
 {
+    let pending = move activated
+    defer { if move pending is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
     let cut_off = viz.store.interrupt_turns(now())?
     if cut_off > 0 { viz.journal.write(.Warn, .Daemon, "turns were cut off when viz last ended", [log.OwnedField.int("turns", cut_off)]) }
     let zone = local_zone()
@@ -93,16 +125,25 @@ pub fn serve(places: Places, config: viz.config.Config, source: viz.limits.Sourc
     defer std.sync.Channel.release(move notes)
     let crew = std.sync.Shared.new_mutex(viz.connector.discord.Crew {})
     defer std.sync.Shared.release_mutex(move crew)
-    let signals = std.sys.Signals.open([.Int, .Term])?
+    // Watch SIGHUP too before spawning workers so every thread inherits the blocked mask (`Type=notify-reload`).
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.Live(source) } {
         viz.workspace.settle_threads(config.machines)?
-        let (server, handle) = http.BoundServer.bind_unix(places.socket, http.ServerConfig { drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS } })?
+        let tick_ms: Option<u64> = systemd.Notify.watchdog_usec().map({ move usec => systemd.watchdog_interval_ms(usec) })
+        let server_cfg = http.ServerConfig {
+            tick_ms, drain_ms: 200, config: http.Config { max_body: viz.protocol.LONGEST, idle_ms: LONGEST_WAIT_MS },
+        }
+        let (server, handle) = match std.mem.replace(mut pending, .None) {
+            .Some(fd) => http.BoundServer.from_listener(move fd, .Unix { path: places.socket.clone() }, move server_cfg)
+            .None => http.BoundServer.bind_unix(places.socket, move server_cfg)?
+        }
         defer handle.release()
         provide { OpenDesk(config, places.data, mail, checks, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
+                    systemd.stopping("Shutting down")
                     closing.notify_all()
                     Desk.close()
                     jobs.close()
@@ -122,6 +163,7 @@ pub fn serve(places: Places, config: viz.config.Config, source: viz.limits.Sourc
                                 Desk.saw_pr(check, answer) catch { e => viz.journal.write(.Warn, .Git, "couldn't save the pull request", [log.OwnedField.str("why", "$e")]) }
                             }
                             .Ok(.WatchLimits) => watch_limits(viz.limits.Poller.new(config), source.every_ns, closing)
+                            .Ok(.Supervise) => supervise(handle, closing)
                             .Ok(.Tend) => tend()
                             .Ok(.TakeRequests) => workers.run()
                             .Ok(.AnswerClients) => answer_clients(jobs, owing)
@@ -132,13 +174,50 @@ pub fn serve(places: Places, config: viz.config.Config, source: viz.limits.Sourc
                         }
                     })
                 }
-                provide { Api, http.Ticker.None, http.WorkerLane.FromPool(workers), http.PipeLane.None } {
+                provide { Api(handle, places.config), WatchdogTicker, http.WorkerLane.FromPool(workers), http.PipeLane.None } {
                     listen(server, signals)?
                 }
             }
         }
     }
     let _ = viz.store.interrupt_turns(now())?
+}
+
+/// Announces `READY=1` once the HTTP reactor is accepting connections.
+priv fn supervise(handle: http.ServerHandle, closing: std.sync.WaitFlag) needs { systemd.Notify } {
+    while !handle.is_ready() {
+        if closing.wait_timeout(5_000_000) { return }
+    }
+    systemd.ready("Serving")
+}
+
+/// Feeds `WATCHDOG=1` from inside the HTTP reactor's tick loop, proving the reactor itself is turning and not hung.
+layer WatchdogTicker: http.Ticker needs { systemd.Notify } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        systemd.watchdog()
+        .Continue
+    }
+}
+
+/// Reloads `config_path` on `SIGHUP`, wrapping the transition in `RELOADING=1` + `MONOTONIC_USEC` and `READY=1`.
+fn reload_config(config_path: str) needs { Desk, systemd.Notify, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    systemd.reloading("Reloading configuration")
+    let loaded = viz.config.load(config_path, std.sys.home_dir() ?? "/") catch {
+        viz.config.Error { message } => {
+            viz.journal.write(.Warn, .Daemon, "couldn't reload configuration", [log.OwnedField.str("why", message)])
+            systemd.ready("Config reload failed: $message")
+            return
+        }
+    }
+    let reloaded = Desk.reload(loaded)
+    if !reloaded.restart_needed.is_empty() {
+        let fields = std.text.join(reloaded.restart_needed, ", ")
+        viz.journal.write(.Warn, .Daemon, "reloaded configuration; restart viz to apply changes", [log.OwnedField.str("fields", fields)])
+        systemd.ready("Serving (restart needed for: $fields)")
+    } else {
+        viz.journal.write(.Info, .Daemon, "reloaded configuration")
+        systemd.ready("Serving")
+    }
 }
 
 priv fn new_workers() -> http.WorkerPool needs { std.tasks.Tasks } {

@@ -1,0 +1,53 @@
+namespace systemd
+
+test "parse_listen_fds matches pid, counts fds from 3, and pairs names" {
+    let fds = parse_listen_fds(.Some("42"), .Some("2"), .Some("viz.socket:extra"), 42)
+    assert fds == [PassedFd { raw: 3, name: "viz.socket" }, PassedFd { raw: 4, name: "extra" }]
+    assert parse_listen_fds(.Some("42"), .Some("1"), .None, 42) == [PassedFd { raw: 3, name: "unknown" }]
+    assert parse_listen_fds(.Some("99"), .Some("1"), .None, 42) == []
+    assert parse_listen_fds(.Some("42"), .Some("0"), .None, 42) == []
+    assert parse_listen_fds(.None, .Some("1"), .None, 42) == []
+}
+
+test "parse_watchdog_usec validates optional pid and computes half interval" {
+    assert parse_watchdog_usec(.Some("60000000"), .None, 42) == .Some(60_000_000)
+    assert parse_watchdog_usec(.Some("60000000"), .Some("42"), 42) == .Some(60_000_000)
+    assert parse_watchdog_usec(.Some("60000000"), .Some("99"), 42) == .None
+    assert parse_watchdog_usec(.Some("0"), .None, 42) == .None
+    assert watchdog_interval_ms(60_000_000) == 30_000
+}
+
+test "strip_env removes all systemd activation variables without touching user env" {
+    let env = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin"),
+        ("NOTIFY_SOCKET", "/run/user/1000/systemd/notify"),
+        ("LISTEN_PID", "1234"),
+        ("LISTEN_FDS", "1"),
+        ("LISTEN_FDNAMES", "viz.socket"),
+        ("LISTEN_PIDFDID", "99"),
+        ("WATCHDOG_USEC", "60000000"),
+        ("WATCHDOG_PID", "1234"),
+        ("VIZ_DIR", "/tmp/viz"),
+    ])?
+    let clean = strip_env(move env)
+    assert clean.get("PATH") == .Some("/usr/bin")
+    assert clean.get("VIZ_DIR") == .Some("/tmp/viz")
+    for key in SERVICE_ENV_KEYS {
+        assert clean.get(key) is .None
+    }
+}
+
+test "format helpers produce valid sd_notify state blocks and journald prefixes" {
+    assert format_ready() == "READY=1"
+    assert format_ready("Serving\nclients") == "READY=1\nSTATUS=Serving clients"
+    assert format_reloading(123_456, "Reloading") == "RELOADING=1\nMONOTONIC_USEC=123456\nSTATUS=Reloading"
+    assert format_stopping("Draining") == "STOPPING=1\nSTATUS=Draining"
+    assert format_error(22, "bad config") == "ERRNO=22\nSTATUS=bad config"
+    assert parse_journal_stream(.Some("9:12345")) == .Some((9u64, 12345u64))
+    assert parse_journal_stream(.Some("not-a-stream")) is .None
+    assert parse_journal_stream(.None) is .None
+    assert syslog_prefix(.Error) == "<3>"
+    assert syslog_prefix(.Warn) == "<4>"
+    assert syslog_prefix(.Info) == "<6>"
+    assert syslog_prefix(.Debug) == "<7>"
+}

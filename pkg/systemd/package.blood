@@ -1,0 +1,8 @@
+/// Systemd new-style daemon integration (`man 7 daemon`): `sd_notify`, socket activation (`sd_listen_fds`),
+/// watchdog scheduling, environment sanitization for child processes, and journald stderr priority prefixes.
+Package {
+    name: "systemd"
+    caps: [.Clock, .Env, .Net, .Process, .Stdio]
+    test_caps: [.Fs]
+    ffi: Ffi { symbols: ["sendto", "recvfrom", "bind"] }
+}

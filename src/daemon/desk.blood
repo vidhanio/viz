@@ -37,11 +37,15 @@ service Desk {
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error }
     /// `change` is what happened to files after the last step.
     fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>) fails { sql.Error }
+    /// Reloads live-updatable configuration (`harnesses`, `default_harness`, `presets`).
+    fn reload(config: viz.config.Config) -> viz.workspace.Reloaded
     fn close()
 }
 
 priv struct State {
     workspace: viz.workspace.Workspace
+    /// Startup config, kept so reloads can tell which restart-only fields changed.
+    boot_config: viz.config.Config
     /// Numbers updates, so that a client can tell when it missed one.
     sent: u64
     /// When clients last heard.
@@ -50,7 +54,7 @@ priv struct State {
 
 priv fn State.shared(config: viz.config.Config, dir: str, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
     let workspace = viz.workspace.Workspace.new(config, zone, connected(config), dir)
-    std.sync.Shared.new_mutex(State { workspace, sent: 0, told_at: 0 })
+    std.sync.Shared.new_mutex(State { workspace, boot_config: config.clone(), sent: 0, told_at: 0 })
 }
 
 priv fn new_starts() -> std.sync.Channel<viz.workspace.Start> { std.sync.Channel.unbounded<viz.workspace.Start>() }
@@ -184,6 +188,11 @@ layer OpenDesk(
             wrap_up(mut s.workspace, turn, end, change)?
             s.pass_on(config, mail, starts, server)
         }
+    }
+    fn reload(next: viz.config.Config) -> viz.workspace.Reloaded {
+        let res = state.with_mutex { mut s => s.workspace.reload(s.boot_config, next) }
+        for h in res.changed_harnesses { Pool.forget_harness(h) }
+        res
     }
     fn close() {
         state.with_mutex { mut s => s.workspace.save_all() catch { e => viz.journal.write(.Error, .Daemon, "the last words of running turns weren't saved", [log.OwnedField.str("why", "$e")]) } }

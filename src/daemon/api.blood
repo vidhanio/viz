@@ -14,8 +14,16 @@ priv const BEHIND_BYTES: u64 = 16 * 1024 * 1024
 /// `POST /ask` takes a `Request` and answers with a `Reply`. `GET /updates` streams every `Update`,
 /// numbered: a client that sees a number skipped fell behind, and should open its thread again. `POST /blobs` keeps its body and
 /// answers with a `BlobMeta`, and `GET /blobs/DIGEST` gives it back.
-layer Api: http.Exchange needs { http.SseHub } {
+///
+/// `routes` is invoked at startup (`generation == 0`) and again whenever `SIGHUP` triggers a reload (`generation > 0`),
+/// where it reloads `config_path` and emits `RELOADING=1` / `READY=1` per `man 7 daemon` (`Type=notify-reload`).
+layer Api(handle: http.ServerHandle, config_path: str): http.Exchange
+    needs { http.SseHub, Desk, systemd.Notify, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        if handle.generation() > 0 && !config_path.is_empty() {
+            reload_config(config_path)
+        }
         // An answer may have to wait for a harness or another machine, and nobody else should.
         b.add_with_plan(.Post, "/ask", ASK, .Worker { max_bytes: .Some(MAX_ASK) })?
         b.add_with_plan(.Post, "/blobs", KEEP, .Worker { max_bytes: .Some(viz.blobs.MAX_BYTES) })?

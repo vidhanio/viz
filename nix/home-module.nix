@@ -89,22 +89,51 @@ in
     xdg.configFile."viz/theme.toml" = lib.mkIf (cfg.theme != null) {
       source = format.generate "viz-theme.toml" cfg.theme;
     };
+    systemd.user.sockets.viz = lib.mkIf cfg.server.enable {
+      Unit.Description = "viz workspace socket";
+      Socket = {
+        ListenStream = "${cfg.stateDirectory}/viz.sock";
+        SocketMode = "0600";
+        DirectoryMode = "0700";
+      };
+      Install.WantedBy = [ "sockets.target" ];
+    };
     systemd.user.services.viz = lib.mkIf cfg.server.enable {
       Unit = {
         Description = "viz workspace";
-        After = [ "network.target" ];
+        Documentation = [ "https://github.com/vidhanio/viz" ];
+        After = [
+          "viz.socket"
+          "network.target"
+        ];
+        Requires = [ "viz.socket" ];
+        StartLimitIntervalSec = 0;
         X-Restart-Triggers = [ generated ];
+        X-SwitchMethod = "restart";
       };
       Service = {
+        Type = "notify-reload";
+        NotifyAccess = "main";
         ExecStart = "${lib.getExe cfg.package} serve";
         Environment = lib.mapAttrsToList (key: value: "${key}=${value}") env;
+        WatchdogSec = "60s";
+        TimeoutStartSec = "90s";
+        TimeoutStopSec = "30s";
         Restart = "on-failure";
         RestartSec = 5;
+        RestartPreventExitStatus = [
+          2
+          6
+        ];
+        SyslogIdentifier = "viz";
         UMask = "0077";
         KillMode = "mixed";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) { EnvironmentFile = cfg.environmentFile; };
-      Install.WantedBy = [ "default.target" ];
+      Install = {
+        WantedBy = [ "default.target" ];
+        Also = [ "viz.socket" ];
+      };
     };
   };
 }

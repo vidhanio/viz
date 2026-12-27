@@ -1,0 +1,98 @@
+/// Socket-based activation (`sd_listen_fds(3)`): adopts pre-bound Unix stream listeners from the service manager.
+namespace systemd
+
+/// Linux `SOL_SOCKET` option numbers verified against `<sys/socket.h>`.
+priv const SO_TYPE: i32 = 3
+priv const SO_ACCEPTCONN: i32 = 30
+priv const SO_DOMAIN: i32 = 39
+
+/// A listening socket adopted from systemd. Linear so it can never be leaked.
+pub linear struct Activated {
+    pub fd: std.os.Fd
+    pub name: str
+}
+
+/// `LISTEN_FDS` was addressed to this process, but none of the passed descriptors was a listening `AF_UNIX` stream socket.
+@derive(Eq, Show)
+pub struct BadActivation {
+    pub message: str
+}
+
+/// Releases an unused activated descriptor cleanly.
+pub fn Activated.close(move a: Activated) needs { std.os.Libc } {
+    let Activated { fd, .. } = move a
+    std.os.close_quiet(move fd)
+}
+
+/// Transfers ownership of the adopted listening descriptor out of `Activated`.
+pub fn Activated.into_fd(move a: Activated) -> std.os.Fd {
+    let Activated { fd, .. } = move a
+    move fd
+}
+
+/// Adopts the first `AF_UNIX` `SOCK_STREAM` listening socket passed by systemd, closing any extra passed descriptors.
+/// Returns `None` when not socket-activated. Fails `BadActivation` if `LISTEN_FDS` targeted this PID but passed no
+/// usable Unix stream listener (preventing silent misconfiguration).
+pub fn take_first_unix_listener() -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Process, std.os.Libc } fails { BadActivation } {
+    let passed = parse_listen_fds(
+        std.sys.Env.var("LISTEN_PID"),
+        std.sys.Env.var("LISTEN_FDS"),
+        std.sys.Env.var("LISTEN_FDNAMES"),
+        std.sys.Process.pid(),
+    )
+    if passed.is_empty() { return .None }
+    let first: Option<std.os.Fd> = .None
+    for one in passed {
+        if adopt_unix_listener_fd(one.raw, one.name) is .Some(item) {
+            if first is .None {
+                let fd = Activated.into_fd(move item)
+                let prev = std.mem.replace(mut first, .Some(move fd))
+                if move prev is .Some(old) { std.os.close_quiet(move old) }
+            } else {
+                Activated.close(move item)
+            }
+        }
+    }
+    match move first {
+        .Some(fd) => .Some(move fd)
+        .None => fail BadActivation { message: "LISTEN_FDS=${passed.len()} contained no listening AF_UNIX stream socket" }
+    }
+}
+
+/// Validates and adopts a single raw listening descriptor as an `AF_UNIX` `SOCK_STREAM` non-blocking listener.
+/// Always applies `FD_CLOEXEC`. Returns `None` (and closes the fd if it is a valid descriptor) if it is not a
+/// listening Unix stream socket.
+pub fn adopt_unix_listener_fd(raw: i32, name: str) -> Option<Activated> needs { std.os.Libc } {
+    if raw < 0 { return .None }
+    let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC) catch { std.os.Errno { .. } => return .None }
+    let fd = std.os.from_raw(raw)
+    if !is_unix_stream_listener(fd) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let flags = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_GETFL, 0) catch {
+        std.os.Errno { .. } => { std.os.close_quiet(move fd); return .None }
+    }
+    if (flags & std.os.O_NONBLOCK) == 0 {
+        let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFL, flags | std.os.O_NONBLOCK) catch {
+            std.os.Errno { .. } => { std.os.close_quiet(move fd); return .None }
+        }
+    }
+    .Some(Activated { fd, name: name.clone() })
+}
+
+/// Drains and closes already-queued connections on a non-blocking listening socket (e.g. before exiting on a bad config)
+/// so systemd's `.socket` unit does not immediately re-trigger on the same waiting client into a start-limit failure.
+pub fn drain_pending(listener: std.os.Fd, limit: u64 = 32) needs { std.os.Libc } {
+    for _ in 0..limit {
+        let conn = std.os.unix_accept(listener) catch { std.os.Errno { .. } => break }
+        std.os.close_quiet(move conn)
+    }
+}
+
+priv fn is_unix_stream_listener(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let domain = std.os.get_option(fd, std.os.SOL_SOCKET, SO_DOMAIN) catch { std.os.Errno { .. } => return false }
+    let kind = std.os.get_option(fd, std.os.SOL_SOCKET, SO_TYPE) catch { std.os.Errno { .. } => return false }
+    let listening = std.os.get_option(fd, std.os.SOL_SOCKET, SO_ACCEPTCONN) catch { std.os.Errno { .. } => return false }
+    domain == std.os.AF_UNIX && kind == std.os.SOCK_STREAM && listening != 0
+}

@@ -1,0 +1,111 @@
+/// `sd_notify(3)` over `$NOTIFY_SOCKET`, modelled as a Blood effect service with live and in-memory layers.
+namespace systemd
+
+/// Exact Linux `struct sockaddr_un` layout (`AF_UNIX`, 108-byte `sun_path`).
+@repr(C)
+pub struct SockAddrUn {
+    pub family: u16
+    pub path: [u8; 108]
+}
+
+/// Minimal POSIX datagram FFI for `AF_UNIX` `SOCK_DGRAM` `sd_notify` sockets.
+pub shareable extern service UnixDgramSys {
+    @target(os: "linux", os: "macos")
+    fn sendto(fd: i32, buf: [u8], flags: i32, addr: SockAddrUn, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto"
+    @target(os: "linux", os: "macos")
+    fn bind(fd: i32, addr: SockAddrUn, addrlen: u32) -> i32 fails { std.os.Errno } = "bind"
+    @target(os: "linux", os: "macos")
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: SockAddrUn, mut addrlen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom"
+}
+
+/// Effect service for notifying a service manager (`systemd`) of readiness, reloads, watchdog beats, and shutdown.
+pub shareable service Notify default Notify.None {
+    /// Sends a newline-separated `sd_notify(3)` payload. Returns `true` when delivered to a listener.
+    fn send(payload: str) -> bool
+    /// Watchdog timeout in microseconds if enabled for this process.
+    fn watchdog_usec() -> Option<u64>
+}
+
+/// No-op layer when running outside systemd or in tests that do not inspect notifications.
+pub layer Notify.None: Notify {
+    fn send(_payload: str) -> bool { false }
+    fn watchdog_usec() -> Option<u64> { .None }
+}
+
+/// Live `sd_notify(3)` layer sending `AF_UNIX` `SOCK_DGRAM` packets to `socket` (filesystem or `@abstract`).
+pub layer Notify.Live(socket: Option<str>, watchdog: Option<u64>): Notify needs { std.os.Libc, UnixDgramSys } {
+    fn send(payload: str) -> bool {
+        let .Some(target) = socket else { return false }
+        try { send_datagram(target, payload)?; true } catch { std.Malformed { .. } | std.os.Errno { .. } => false }
+    }
+    fn watchdog_usec() -> Option<u64> { watchdog }
+}
+
+/// Deterministic in-memory layer for tests: pushes every notification payload onto `events`.
+pub layer Notify.Memory(events: std.sync.Channel<str>, watchdog: Option<u64>): Notify {
+    fn send(payload: str) -> bool {
+        events.send(payload.clone()).is_ok()
+    }
+    fn watchdog_usec() -> Option<u64> { watchdog }
+}
+
+/// Reads `$NOTIFY_SOCKET` if it names a valid Unix socket path (`/...` or Linux `@...` abstract socket).
+pub fn notify_socket_from_env() -> Option<str> needs { std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("NOTIFY_SOCKET")?
+    if path.starts_with("/") || path.starts_with("@") { .Some(path) } else { .None }
+}
+
+/// Reads `$WATCHDOG_USEC` (validated against `$WATCHDOG_PID`) from the current process environment.
+pub fn watchdog_from_env() -> Option<u64> needs { std.sys.Env, std.sys.Process } {
+    parse_watchdog_usec(std.sys.Env.var("WATCHDOG_USEC"), std.sys.Env.var("WATCHDOG_PID"), std.sys.Process.pid())
+}
+
+/// Notifies systemd that startup or reload finished (`READY=1`).
+pub fn ready(status: str = "") needs { Notify } { let _ = Notify.send(format_ready(status)) }
+
+/// Notifies systemd that configuration reload has started (`RELOADING=1` + `MONOTONIC_USEC`).
+pub fn reloading(status: str = "") needs { Notify, std.sys.Clock } {
+    let monotonic_usec = std.sys.Clock.now() / 1_000u64
+    let _ = Notify.send(format_reloading(monotonic_usec, status))
+}
+
+/// Notifies systemd that graceful shutdown has started (`STOPPING=1`).
+pub fn stopping(status: str = "") needs { Notify } { let _ = Notify.send(format_stopping(status)) }
+
+/// Sends a keep-alive heartbeat (`WATCHDOG=1`).
+pub fn watchdog() needs { Notify } { let _ = Notify.send("WATCHDOG=1") }
+
+/// Sends a human-readable single-line `STATUS=` update.
+pub fn status(text: str) needs { Notify } { let _ = Notify.send(format_status(text)) }
+
+/// Reports a startup/runtime error via `ERRNO=` and optional `STATUS=`.
+pub fn report_error(errno: i32, text: str = "") needs { Notify } { let _ = Notify.send(format_error(errno, text)) }
+
+/// Encodes a filesystem path (`/...`) or Linux abstract socket (`@...`) into a `SockAddrUn` and its exact `socklen_t`.
+pub fn encode_unix_addr(target: str) -> (SockAddrUn, u32) fails { std.Malformed } {
+    let bytes = std.bytes.of_str(target)
+    if bytes.is_empty() || bytes.len() > 107 { fail std.Malformed { at: 0 } }
+    let addr = SockAddrUn { family: std.os.AF_UNIX.to_u16(), path: [0u8; 108] }
+    let is_abstract = bytes[0] == '@'
+    if is_abstract {
+        if bytes.len() == 1 { fail std.Malformed { at: 0 } }
+        addr.path[0] = 0u8
+        for i in 1..bytes.len() { addr.path[i] = bytes[i] }
+        return (addr, (2 + bytes.len()).to_u32())
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 { fail std.Malformed { at: i } }
+        addr.path[i] = bytes[i]
+    }
+    addr.path[bytes.len()] = 0u8
+    (addr, (2 + bytes.len() + 1).to_u32())
+}
+
+/// Sends one `sd_notify(3)` datagram to `target` without connecting or leaking a descriptor.
+pub fn send_datagram(target: str, payload: str) needs { std.os.Libc, UnixDgramSys } fails { std.Malformed, std.os.Errno } {
+    let (addr, addrlen) = encode_unix_addr(target)?
+    let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_DGRAM | std.os.SOCK_CLOEXEC, 0)?
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let _ = UnixDgramSys.sendto(fd.borrow().raw_fd(), std.bytes.of_str(payload), std.os.MSG_NOSIGNAL, addr, addrlen)?
+}

@@ -16,6 +16,8 @@ service Pool {
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened }
     /// Ends the sessions of a thread. What they remember is no longer so.
     fn forget(thread: viz.types.ThreadId)
+    /// Ends idle sessions of a harness whose command, env, or timeout changed on reload.
+    fn forget_harness(harness: viz.types.HarnessName)
     /// Ends sessions that have been idle for too long.
     fn reap()
     fn close_all()
@@ -62,6 +64,10 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
     }
     fn forget(thread: viz.types.ThreadId) {
         let gone = shelf.with_mutex { mut s => s.remove_thread(thread) }
+        end_all(move gone)
+    }
+    fn forget_harness(harness: viz.types.HarnessName) {
+        let gone = shelf.with_mutex { mut s => s.remove_harness(harness) }
         end_all(move gone)
     }
     fn reap() {
