@@ -60,7 +60,7 @@ fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
 }
 
 /// The sessions that `thread` has talked in.
-fn Shelf.of_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
+fn Shelf.remove_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
     s.remove_if({ place, _since => place.thread == .Some(thread) })
 }
 

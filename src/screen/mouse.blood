@@ -43,7 +43,7 @@ fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_n
         let text = s.selected()
         return if held.area != .Prompt && !text.is_empty() { .Copy(text) } else { .Draw }
     }
-    if kind != terminal.MOUSE_PRESS || button != 0 { return .None }
+    if kind != terminal.MOUSE_PRESS || button != 0 { return .Ignore }
     s.grab(cell, (mods & terminal.MOD_SHIFT) != 0, now_ns)
     .Draw
 }

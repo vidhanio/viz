@@ -85,9 +85,9 @@ fn pictured(digest: viz.blobs.Digest) -> Option<Picture> needs { viz.client.Daem
 
 /// Takes in a fetched picture once the terminal supports Kitty graphics.
 fn Screen.got_picture(mut s: Screen, digest: viz.blobs.Digest, made: Option<Picture>) -> Effect {
-    if !s.pictures.kitty { return .None }
+    if !s.pictures.kitty { return .Ignore }
     if s.pictures.awaited == .Some(digest.clone()) { s.pictures.awaited = .None }
-    if s.pictures.find(digest) is .Some { return .None }
+    if s.pictures.find(digest) is .Some { return .Ignore }
     if made is .Some(picture) { s.pictures.loaded.push(Picture { id: s.pictures.new_id(), ..picture.clone() }) } else { s.pictures.broken.push(digest.clone()) }
     .Draw
 }
@@ -112,7 +112,7 @@ fn Screen.drop_pictures(mut s: Screen, which: |viz.blobs.Digest| -> bool) {
 /// Hears what the terminal says of `ask_graphics`. `known` is one that has cells for pictures but may be too old to say so.
 fn Screen.hear_graphics(mut s: Screen, body: str, known: bool) -> Effect {
     let able = body.starts_with("i=31;OK") && known || body.starts_with("i=32;OK") && body.contains("U=1")
-    if !able || s.pictures.kitty { return .None }
+    if !able || s.pictures.kitty { return .Ignore }
     s.pictures = Pictures { kitty: true, next_id: s.pictures.next_id }
     .Draw
 }

@@ -28,7 +28,7 @@ struct Newline { from: u64, to: u64, text: str }
 
 @derive(Copy, Eq, Show)
 enum Marker {
-    None
+    Plain
     Bullet(u8)
     Ordered { n: u64, delim: u8 }
 }
@@ -105,12 +105,12 @@ fn draft_newline(text: str, caret: u64) -> Newline {
     let indent = text[line_start..p.indent_end].clone()
     let quote = text[p.quote_start..p.quote_end].clone()
     let has_content = has_non_blank(bytes, p.content_start, line_end)
-    if p.quote_end > p.quote_start && p.marker is .None {
+    if p.quote_end > p.quote_start && p.marker is .Plain {
         return if has_content { Newline { from: caret, to: caret, text: "\n$indent$quote" } }
             else { Newline { from: line_start, to: line_end, text: "" } }
     }
     let marker = match p.marker {
-        .None => return Newline { from: caret, to: caret, text: "\n" },
+        .Plain => return Newline { from: caret, to: caret, text: "\n" },
         .Bullet(_) if has_content => text[p.marker_start..p.marker_end].clone(),
         .Ordered { n, delim } if has_content => {
             if n >= MAX_ORDERED { return Newline { from: caret, to: caret, text: "\n" } }
@@ -158,7 +158,7 @@ priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
     }
     let quote_end = pos
     let marker_start = pos
-    let marker = Marker.None
+    let marker = Marker.Plain
     let marker_end = pos
     if pos < limit && (bytes[pos] == '-' || bytes[pos] == '*' || bytes[pos] == '+')
         && pos + 1 < limit && (bytes[pos + 1] == ' ' || bytes[pos + 1] == '\t') {
@@ -180,7 +180,7 @@ priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
     let content_start = marker_end
     Prefix {
         indent_end, quote_start, quote_end,
-        marker_start: if marker is .None { marker_end } else { marker_start },
+        marker_start: if marker is .Plain { marker_end } else { marker_start },
         marker_end, content_start, marker,
     }
 }

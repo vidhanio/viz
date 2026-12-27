@@ -72,7 +72,7 @@ Blood 0.0.22. Delete an entry once an upgrade fixes it.
 - `IoChild` lends no descriptor, so a run reads its harness in 20 ms slices.
 
 **Services, layers and `http`**
-- A layer keeps mutable state in a `std.sync.Mutex`, even a linear one, with `into_inner` in its `defer` (`src/git/memory.blood`).
+- A layer keeps mutable state in a `std.sync.Mutex`, even a linear one, with `into_inner` in its `defer` (`src/git/memory_tests.blood`).
 - `cannot provide layer X in a non-entry function`: X needs a service provided in that same function. Provide that one from
   the test or `main` instead.
 - A route of `http` with a `:param` never gets to the worker lane, whatever its `BodyPlan`: the exchange itself has to answer. One that

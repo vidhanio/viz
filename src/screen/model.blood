@@ -11,7 +11,7 @@ enum Errand {
     Picture { digest: viz.blobs.Digest }
 }
 
-enum Effect { Quit, None, Draw, Ask(viz.protocol.Request), Compose(viz.protocol.Request), Edit, Copy(str)
+enum Effect { Quit, Ignore, Draw, Ask(viz.protocol.Request), Compose(viz.protocol.Request), Edit, Copy(str)
     /// Read the clipboard through the terminal if it lets viz, or else as `PasteHere` does.
     Paste
     /// Read the clipboard of the desktop viz runs on.
@@ -174,14 +174,14 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
         }
         .Update(update) => {
             if update is .In { thread, event: .Notice { severity, title, description } } {
-                if s.model.active != .Some(thread) { return .None }
+                if s.model.active != .Some(thread) { return .Ignore }
                 let more = if description is .Some(words) { std.text.trim(words) } else { "" }
                 let text = if more.is_empty() { title.clone() } else { "$title: $more" }
                 s.toast = .Some(match severity { .Error | .Warning => .Bad(text), .Info | .Other(_) => .Good(text) })
                 return .Draw
             }
             match s.model.update(update) {
-                .None => .None
+                .Unchanged => .Ignore
                 .Threads => .Draw
                 .Conversation => { if may_touch_files(update) { s.panel.stale = true }; s.sync_question(); s.find_prompt(); .Draw }
                 .Reload => .Ask(.Threads)
@@ -322,7 +322,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Diff { change } => if request is .To { thread, ask: .Look { view } } { s.saw_change(thread, view, change) }
         .Undone { prompt, restored } => {
             // The prompt comes back to be said better, unless something else is being written.
-            if s.popup is .None && s.editor.text().is_empty() { s.editor.load(prompt) }
+            if s.popup is .None && s.editor.is_empty() { s.editor.load(prompt) }
             s.toast = .Some(.Good("Undone: ${restored.summary()}"))
         }
         .Redone { prompt, restored } => {

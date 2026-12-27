@@ -160,7 +160,7 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
 }
 
 /// Ends the sessions of threads that remember what is no longer so.
-priv fn World.forget_sessions(mut w: World) { for thread in w.workspace.take_forgetful() { let _ = w.idle.of_thread(thread) } }
+priv fn World.forget_sessions(mut w: World) { for thread in w.workspace.take_forgetful() { let _ = w.idle.remove_thread(thread) } }
 
 /// What `Pool` does with real harnesses.
 priv fn World.open(mut w: World, place: viz.run.Place) -> Kept<viz.run.Scripted> needs { std.sys.Clock } fails { viz.workspace.NotOpened } {

@@ -6,7 +6,13 @@ pub enum PrState { Open, Draft, Merged, Closed }
 
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum CheckSummary { None, Pending, Passing, Failing }
+pub enum CheckSummary {
+    @std.Json(rename: "none")
+    NoChecks
+    Pending
+    Passing
+    Failing
+}
 
 @derive(Eq, Show, std.Json)
 pub struct PullRequest {
@@ -28,7 +34,7 @@ pub fn PrState.as_str(s: PrState) -> str {
 
 pub fn CheckSummary.mark(c: CheckSummary) -> str {
     match c {
-        .None => ""
+        .NoChecks => ""
         .Pending => "•"
         .Passing => "✓"
         .Failing => "×"

@@ -331,7 +331,7 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
     loop {
         match next {
             .Quit => return .Quit
-            .None => return .None
+            .Ignore => return .None
             .Draw => return .Redraw
             .Edit => { s.editing = true; return .Quit }
             .Copy(text) => {

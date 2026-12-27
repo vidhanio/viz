@@ -201,7 +201,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         }
         return match item.choice {
             .Run(cmd) => s.run_command(cmd, "")
-            .Call(_) | .File(_) => .None
+            .Call(_) | .File(_) => .Ignore
             .Open(thread) => s.pick(thread)
             .Harness(name) => s.choose_harness(name)
             .NewWorktree => .Ask(.Branches { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone() })
@@ -223,7 +223,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
     }
     if std.text.trim(prompt).is_empty() {
         if s.model.followup is .Some && s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Hurry }) }
-        return .None
+        return .Ignore
     }
     if prompt.starts_with("/") && !prompt.starts_with("//") {
         let space = std.text.find(prompt, " ") ?? prompt.len()
@@ -261,7 +261,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
 
 /// Sends what is in the box to the open thread, as it is.
 fn Screen.send(s: Screen, hurry: bool) -> Effect {
-    let .Some(thread) = s.model.active else { return .None }
+    let .Some(thread) = s.model.active else { return .Ignore }
     let said = s.editor.written()
     .Compose(.To { thread, ask: .Send { prompt: said.text, hurry, anchors: said.anchors } })
 }
@@ -315,7 +315,7 @@ priv fn Screen.is_far(s: Screen) -> bool {
 fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> Effect {
     if ev is .Mode { mode, value } {
         if mode == CLIPBOARD_MODE { s.clipboard.works = value != 0 && value != 4 }
-        return .None
+        return .Ignore
     }
     let next = s.press(ev, rx, now_ns)
     if next is .Draw { s.look_up() } else { next }
@@ -328,15 +328,15 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
     }
     if ev is .Paste { span } {
         // The panel's keys are no place for text, and the prompt isn't being written.
-        if s.info_only() || s.in_panel() { return .None }
+        if s.info_only() || s.in_panel() { return .Ignore }
         let off = span.off.to_u64()
         let text = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
         s.paste(text)
         return .Draw
     }
-    let .Key { code, mods, kind, .. } = ev else { return .None }
+    let .Key { code, mods, kind, .. } = ev else { return .Ignore }
     // Holding Ctrl for the next key is a key of its own to Kitty.
-    if kind == terminal.KEY_RELEASE || code >= MODIFIERS && code < MODIFIERS + 14 { return .None }
+    if kind == terminal.KEY_RELEASE || code >= MODIFIERS && code < MODIFIERS + 14 { return .Ignore }
     s.toast = .None
     let marked = s.selected()
     let quotable = s.panel.timeline.marked
@@ -348,14 +348,14 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         if !marked.is_empty() { return .Copy(marked) }
         let picked = s.with_editor() { mut e => e.selected() }
         if !picked.is_empty() { return .Copy(picked) }
-        return if (mods & terminal.MOD_SHIFT) != 0 { .None } else { s.clear_or_quit() }
+        return if (mods & terminal.MOD_SHIFT) != 0 { .Ignore } else { s.clear_or_quit() }
     }
     if s.info_only() {
         if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
             s.side = .Closed
             return .Draw
         }
-        return .None
+        return .Ignore
     }
     if armed is .Some(.Lead) { return s.lead(ev) }
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) {
@@ -365,7 +365,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         s.armed = .Some(.Lead)
         return .Draw
     }
-    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return if s.in_panel() { .None } else { .Paste } }
+    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return if s.in_panel() { .Ignore } else { .Paste } }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
     if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
     for bind in Command.binds() {

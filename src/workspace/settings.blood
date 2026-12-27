@@ -97,7 +97,7 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
         }
         .Set { thread, more } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more)? } else { refused("there is no thread $thread") }
         .Create { thread, wish, key } => {
-            let next = w.make(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
+            let next = w.create_thread(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
             // The session was opened for a thread that there won't be.
             if next is .Answered(.Refused { .. }) { w.forgetful.push(thread) }
             return next

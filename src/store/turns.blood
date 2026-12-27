@@ -99,12 +99,6 @@ pub fn waiting(thread: viz.types.ThreadId) -> Option<Prompt> needs { sql.Db } fa
     .Some(Prompt { said: viz.protocol.Written { text: next.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(next.anchors)? }, source: source_of(next.source)?, receipt: .Some(next.id) })
 }
 
-pub fn start_turn(thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
-    -> viz.types.TurnId needs { sql.Db } fails { sql.Error, Busy }
-{
-    Prompt.new(viz.protocol.Written.plain(prompt), source).start(thread, now)?
-}
-
 /// Records a prompt as running, before anything acts on it.
 pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment) -> viz.types.TurnId
     needs { sql.Db } fails { sql.Error, Busy }

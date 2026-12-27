@@ -265,7 +265,7 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
     if code == terminal.KEY_ESCAPE { s.panel.focused = selected is .Some(_); return .Draw }
     if code == terminal.KEY_PAGE_UP { s.panel.scroll(.Up, s.panel.pane.height); return .Draw }
     if code == terminal.KEY_PAGE_DOWN { s.panel.scroll(.Down, s.panel.pane.height); return .Draw }
-    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .Ignore }
     let shifted = (mods & terminal.MOD_SHIFT) != 0 || (code >= 'A' && code <= 'Z')
     match letter_of(code) {
         ' ' => s.toggle_tick()
@@ -277,7 +277,7 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
         'r' => s.open_pr(shifted)
         'g' => s.next_step()
         'f' => { s.panel.full = !s.panel.full; .Draw }
-        _ => .None
+        _ => .Ignore
     }
 }
 
@@ -393,7 +393,7 @@ priv fn route(p: Panel, mut v: tui.View<Msg>) {
                 .Passing => .Ok
                 .Failing => .Danger
                 .Pending => .Warn
-                .None => match pr.state { .Merged => .Ok, .Closed => .Faint, _ => .Link }
+                .NoChecks => match pr.state { .Merged => .Ok, .Closed => .Faint, _ => .Link }
             }
             v.text("  ${pr.line()}", foreground: ink(v, meaning))
         }

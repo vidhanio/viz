@@ -61,7 +61,7 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
         outcome?
     }
     fn forget(thread: viz.types.ThreadId) {
-        let gone = shelf.with_mutex { mut s => s.of_thread(thread) }
+        let gone = shelf.with_mutex { mut s => s.remove_thread(thread) }
         end_all(move gone)
     }
     fn reap() {

@@ -34,8 +34,9 @@ What only an installed binary can show (such as `SIGKILL` recovery) lives in `in
   a sweep over failures splits them among its seeds, as in `machines_tests.blood`, and keeps one database that
   `viz.store.wipe_for_tests` empties for each round. `--slowest 20` shows where the time goes.
 - Merge tests only when they are about one behaviour: a failing name must say what broke.
-- `blood lint` exits non-zero whenever it finds anything, so never negate its exit code. Ours once passed for days that way.
-- `unwired_export` is fine while a module waits to be used; the gate ignores it. Don't add a `blood-lint.json` to hide it.
+- `blood-lint.json` enables the lexicon and allows no findings. The gate runs `blood lint src pkg tools` and keeps its exit status.
+- The `unwired_export` ceiling is **0**. Put stand-ins and shared fixtures in `*_tests.blood` so the test batch owns them.
+  Remove unused production exports or narrow their visibility.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
 - When you check something by hand twice, make it an E2E test.

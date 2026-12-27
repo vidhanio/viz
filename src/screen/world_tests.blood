@@ -121,7 +121,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
             act(mut s, 'x', terminal.MOD_CTRL)
             act(mut s, 'z')
             watch(mut s)
-            assert s.editor.text().is_empty()
+            assert s.editor.is_empty()
             assert_shows(mut s, ["Run a command", "+ hi"])
             say(mut s, "ask")
             watch(mut s)
@@ -1483,7 +1483,7 @@ test "nothing a terminal answers ends up in the prompt, and nothing that is type
             // A terminal that says no to pictures in the place of text keeps them as pills.
             hears(mut s, "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}_Gi=32;EINVAL:U=1\u{1b}\\")
             assert !s.pictures.kitty
-            assert s.hear_graphics("i=31;EINVAL:no", true) is .None && !s.pictures.kitty
+            assert s.hear_graphics("i=31;EINVAL:no", true) is .Ignore && !s.pictures.kitty
             assert s.hear_graphics("i=31;OK", true) is .Draw && s.pictures.kitty
         }
     }

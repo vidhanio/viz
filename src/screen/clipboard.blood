@@ -33,7 +33,7 @@ priv fn coded(text: str) -> str { std.enc.base64_str(text, .Standard) }
 
 /// Takes one part of an answer, `body` being what is between `OSC 5522 ;` and its end.
 fn Screen.pasted(mut s: Screen, body: str) -> Effect {
-    let .Some(reading) = s.clipboard.reading.take() else { return .None }
+    let .Some(reading) = s.clipboard.reading.take() else { return .Ignore }
     let parts = std.text.splitn(body, ";", 2)
     let (status, mime) = ("", "")
     for field in std.text.split(parts[0], ":") {
@@ -61,7 +61,7 @@ fn Screen.pasted(mut s: Screen, body: str) -> Effect {
         _ => return .PasteHere
     }
     s.clipboard.reading = .Some(reading)
-    .None
+    .Ignore
 }
 
 /// Where a kind of content stands among those wanted, if it is one.

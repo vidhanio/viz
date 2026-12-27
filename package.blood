@@ -18,19 +18,15 @@ Package {
         Batch { name: "transcript", include: ["src/transcript"], exclude: ["src/*_tests.blood"] },
         Batch { name: "protocol", include: ["src/protocol"], exclude: ["src/*_tests.blood"] },
         Batch { name: "services", include: ["src/away", "src/blobs", "src/bridge", "src/forge", "src/journal", "src/session", "src/theme"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "git", include: ["src/git"], exclude: ["src/*_tests.blood", "src/git/memory.blood", "src/git/memrepo.blood"] },
+        Batch { name: "git", include: ["src/git"], exclude: ["src/*_tests.blood"] },
         Batch { name: "config", include: ["src/config", "src/connector/discord/config.blood"], exclude: ["src/*_tests.blood"] },
         Batch { name: "storage", include: ["src/store", "src/limits"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood", "src/run/scripted.blood"] },
+        Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood"] },
         Batch { name: "workspace", include: ["src/workspace"], exclude: ["src/*_tests.blood"] },
         Batch { name: "frontends", include: ["src/command", "src/screen"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood", "src/daemon/memory.blood"] },
+        Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood"] },
         Batch { name: "main", marks: [.Leaf], include: ["src/main.blood"] },
-        Batch {
-            name: "tests"
-            marks: [.Test, .Leaf]
-            include: ["src/*_tests.blood", "src/daemon/memory.blood", "src/git/memory.blood", "src/git/memrepo.blood", "src/run/scripted.blood"]
-        },
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] },
     ]
     deps: [
         Dep { name: "acp", source: .Path { path: "pkg/acp" }, caps: [] },

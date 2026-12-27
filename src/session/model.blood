@@ -33,7 +33,7 @@ pub struct Model {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Change { None, Threads, Conversation, Reload, Reopen(viz.types.ThreadId) }
+pub enum Change { Unchanged, Threads, Conversation, Reload, Reopen(viz.types.ThreadId) }
 
 /// Learns what people call these. This machine's own name for a harness is learnt first, and stays.
 pub fn Model.meet(mut s: Model, harnesses: [viz.protocol.Harness]) {
@@ -159,10 +159,10 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
         }
         .In { thread, event } => {
             if event is .Questions { questions } { s.note_questions(thread, !questions.is_empty()) }
-            if s.active == .Some(thread) { s.follow(thread, event) } else if event is .Questions { .. } { .Threads } else { .None }
+            if s.active == .Some(thread) { s.follow(thread, event) } else if event is .Questions { .. } { .Threads } else { .Unchanged }
         }
         .Limits { quotas } => { s.quotas = quotas.clone(); .Threads }
-        .Did { .. } => .None
+        .Did { .. } => .Unchanged
     }
 }
 
@@ -171,7 +171,7 @@ priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protoc
     match event {
         .Rewound => return .Reopen(thread)
         .Folder => {}
-        .Notice { .. } => return .None
+        .Notice { .. } => return .Unchanged
         .Questions { questions } => s.questions = questions.clone()
         .Followup { prompt } => s.followup = prompt.clone()
         .Commands { commands } => s.commands = commands.clone()

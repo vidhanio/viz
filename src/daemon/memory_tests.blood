@@ -1499,6 +1499,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
             let opened = sh("pr --title 'Fix PR flow' --body 'Detailed body' --draft $id")?
             assert opened == "#1\thttps://github.com/ava/viz/pull/1"
             assert sh("checkout $id")?.contains("pr\t#1 · draft\thttps://github.com/ava/viz/pull/1")
+            assert sql"SELECT json_extract(pr, '$$.checks') FROM threads WHERE pr IS NOT NULL".scalar<str>()? == "none"
 
             // Update PR state & checks and confirm checkout reflects them.
             let branch = viz.types.BranchName.new("fix/pr")

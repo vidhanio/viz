@@ -67,7 +67,7 @@ priv fn Asking.accept(mut a: Asking) -> Effect fails { viz.session.Missing } {
 
 /// Picks by position, as a click or a digit does. A single choice needs no Enter after it.
 priv fn Asking.pick(mut a: Asking, at: u64) -> Effect fails { viz.session.Missing } {
-    if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .None }
+    if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .Ignore }
     a.form.cursor = at
     if a.form.fields[a.form.at].kind is .One { return a.accept()? }
     a.form.toggle()
@@ -90,7 +90,7 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.s
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN { a.form.move_cursor(code == terminal.KEY_UP); return .Draw }
     if code == ' ' && count > 0 && a.form.fields[a.form.at].kind is .Many { a.form.toggle(); return .Draw }
     if code >= '1' && code <= '9' { return a.pick((code - '1').to_u64())? }
-    .None
+    .Ignore
 }
 
 /// What a person did to the open question.
@@ -106,7 +106,7 @@ priv fn Asking.take(mut a: Asking, did: Answering) -> Effect fails { viz.session
 
 /// Passes what a person did to the open question, and shows what is still missing.
 fn Screen.answer(mut s: Screen, did: Answering) -> Effect {
-    let .Some(open) = std.mem.take(mut s.asking) else { return .None }
+    let .Some(open) = std.mem.take(mut s.asking) else { return .Ignore }
     let effect: Effect = open.take(did) catch { missing => { s.toast = .Some(.Bad(missing.message())); .Draw } }
     s.asking = .Some(open)
     effect
