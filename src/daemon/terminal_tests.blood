@@ -1,5 +1,5 @@
 /// What only a real terminal can show: colours, the clipboard, an editor, resizing, Herdr and a clean exit. The installed viz
-/// runs in a private `tmux`, which is asked what it sees. What the screen does with keys is in `src/screen/world_tests.blood`.
+/// runs in a private `tmux`, which is asked what it sees. What the screen does with keys is in `src/screen/*_tests.blood`.
 namespace viz.daemon
 
 /// Programs that viz finds in its `PATH`. Every colour is base05 but the background, which no built-in palette has.

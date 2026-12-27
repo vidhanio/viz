@@ -1,0 +1,330 @@
+namespace viz.screen
+
+test "screen keeps a draft for each tab, and renames a thread without losing it" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "first one")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "second one")
+            watch(mut s)
+            write(mut s, "keep this draft")
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() != "keep this draft"
+            assert_shows(mut s, ["echo: first one"])
+            act(mut s, terminal.KEY_TAB)
+            assert s.editor.text() == "keep this draft"
+            act(mut s, 'p', terminal.MOD_CTRL)
+            say(mut s, "rename")
+            assert_shows(mut s, ["New title"])
+            say(mut s, "Fresh tab")
+            watch(mut s)
+            assert_shows(mut s, ["Fresh tab", "keep this draft"])
+        }
+    }
+}
+
+test "screen starts a thread on another machine, and says where it is" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
+    } {
+        let _ = one_repo()?
+        // It has other harnesses than this machine.
+        std.sys.write_text("/config.toml", "default_harness = \"theirs\"\n[harnesses.theirs]\nname = \"Their Code\"\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
+        let there = viz.config.load("/config.toml", "/")?
+        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        let laptop = viz.types.MachineName.new("laptop")
+        provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
+            // Someone worked on it there before.
+            let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: "/repo", title: "before" } }
+            assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+                let _ = one_repo()?
+                std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
+                std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
+                let here = viz.config.load("/config.toml", "/")?
+                provide { viz.limits.Limits.None, viz.daemon.InMemory(here, 2) } {
+                    let s = begin("/repo")?
+                    watch(mut s)
+                    // What was started there is listed here, beside what is started here.
+                    assert_shows(mut s, ["before", "laptop"])
+                    say(mut s, "/machine")
+                    assert_shows(mut s, ["Choose machine", "This machine", "laptop"])
+                    act(mut s, terminal.KEY_DOWN)
+                    act(mut s, terminal.KEY_ENTER)
+                    // Laptop doesn't have what is used here, so what it prefers is taken.
+                    assert_shows(mut s, ["Their Code on laptop · Small · Low · Build"])
+                    say(mut s, "/harness")
+                    assert_shows(mut s, ["Choose harness", "spare"])
+                    assert [item.title.clone() for item in s.items()] == ["Their Code", "spare"]
+                    act(mut s, terminal.KEY_ESCAPE)
+                    say(mut s, "/model")
+                    act(mut s, terminal.KEY_DOWN)
+                    act(mut s, terminal.KEY_ENTER)
+                    assert_shows(mut s, ["Their Code on laptop · Large · Low · Build"])
+                    say(mut s, "run echo hi > made")
+                    watch(mut s)
+                    assert_shows(mut s, ["made", "+1 −0", "+ hi", "Machine"])
+                    assert !std.sys.Fs.exists("/repo/made")?
+                    say(mut s, "/search echo")
+                    assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
+                    act(mut s, terminal.KEY_ESCAPE)
+                    assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
+                    assert_shows(mut s, ["○ before", "viz · main · laptop", "was completed", "laptop, offline"])
+                    // Back here there is only what is here.
+                    say(mut s, "/machine")
+                    act(mut s, terminal.KEY_ENTER)
+                    assert_shows(mut s, ["Mock Code · Small · Low · Build"])
+                    say(mut s, "/harness")
+                    assert [item.title.clone() for item in s.items()] == ["Mock Code"]
+                }
+            }
+        }
+    }
+}
+
+test "screen picks one of another machine's repositories, and moves a thread there" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.None, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
+    } {
+        let there = one_repo()?
+        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        std.sys.Fs.make_dir_all("/other/.git")?
+        std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
+        for name in ["notes.md", "origin.md"] { std.sys.write_text("/other/$name", "")? }
+        let laptop = viz.types.MachineName.new("laptop")
+        provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
+            for dir in ["/repo", "/other"] {
+                let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
+                assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
+            }
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
+                let _ = one_repo()?
+                std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
+                std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
+                let here = viz.config.load("/config.toml", "/")?
+                provide { viz.limits.Limits.None, viz.daemon.InMemory(here, 2) } {
+                    let s = begin("/repo")?
+                    watch(mut s)
+                    say(mut s, "/machine")
+                    say(mut s, "laptop")
+                    say(mut s, "/repo")
+                    assert_shows(mut s, ["Choose repository", "This repository", "/repo", "/other", "github.com/ava/other"])
+                    say(mut s, "/other")
+                    assert_shows(mut s, ["Mock Code on laptop · in other"])
+                    // Its files are over there. The keys don't wait for them, and what was typed meanwhile counts.
+                    write(mut s, "@not")
+                    assert s.errands.len() == 1 && s.items().is_empty()
+                    run_out(mut s)
+                    assert_shows(mut s, ["notes.md"])
+                    assert_hides(mut s, ["origin.md"])
+                    s.editor.clear()
+                    say(mut s, "run echo hi > made")
+                    watch(mut s)
+                    let .Some(far) = s.model.current() else { assert false; return }
+                    assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
+                    assert_shows(mut s, ["made", "+1 −0"])
+
+                    // Another machine has other repositories.
+                    say(mut s, "/machine")
+                    say(mut s, "This machine")
+                    assert_shows(mut s, ["Mock Code · Small"])
+                    assert_hides(mut s, ["in other"])
+                    say(mut s, "/move")
+                    assert_shows(mut s, ["Open a thread first"])
+                    say(mut s, "run echo mine > loose")
+                    watch(mut s)
+                    let .Some(id) = s.model.active else { assert false; return }
+                    say(mut s, "/move")
+                    assert_shows(mut s, ["Move thread to", "laptop"])
+                    say(mut s, "laptop")
+                    watch(mut s)
+                    // It is the same thread in the same tab, only elsewhere.
+                    assert s.model.active == .Some(id)
+                    assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
+                    say(mut s, "carry on")
+                    watch(mut s)
+                    assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
+                    lead(mut s, 'g')
+                    assert_shows(mut s, ["A loose"])
+                    act(mut s, terminal.KEY_ESCAPE)
+                    say(mut s, "/move")
+                    say(mut s, "laptop")
+                    watch(mut s)
+                    assert_shows(mut s, ["it runs on laptop already"])
+                }
+            }
+        }
+    }
+}
+
+test "screen can archive and delete threads, and moves on to the next one" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "first thread")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "second thread")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "third thread")
+            watch(mut s)
+            assert_shows(mut s, ["first thread", "second thread", "third thread"])
+
+            // Archive the active thread (third); screen moves to another remaining thread.
+            say(mut s, "/archive")
+            watch(mut s)
+            assert_hides(mut s, ["third thread"])
+            assert_shows(mut s, ["second thread"])
+
+            // Delete the now-active thread; screen moves cleanly to the last remaining one.
+            let doomed = s.model.threads[s.model.current() ?? fail std.NotFound {}].title.clone()
+            say(mut s, "/delete")
+            watch(mut s)
+            assert_hides(mut s, [doomed])
+            assert s.model.threads.len() == 1
+        }
+    }
+}
+
+test "screen cycles through waiting questions with Ctrl+X j" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert_shows(mut s, ["No pending questions"])
+            say(mut s, "ask")
+            watch(mut s)
+            let one = s.model.active
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "survey")
+            watch(mut s)
+            let two = s.model.active
+            assert one != two
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == one
+            assert_shows(mut s, ["Which colour?"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'j')
+            assert s.model.active == two
+            assert_shows(mut s, ["How should I set up the store?"])
+
+            // A newly connected client sees preexisting waiting questions immediately on Ctrl+X j, and keeps them after reconnect.
+            let .Created { thread: idle_id } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Idle", from: "/repo" } })? else { fail std.NotFound {} }
+            let _ = viz.client.Daemon.ask(.To { thread: idle_id, ask: .Send { prompt: "hello" } })?
+            watch(mut s)
+            let fresh = begin("/repo")?
+            watch(mut fresh)
+            assert fresh.model.active == .Some(idle_id)
+            assert_shows(mut fresh, ["?"])
+            act(mut fresh, 'x', terminal.MOD_CTRL)
+            act(mut fresh, 'j')
+            assert fresh.model.active == one || fresh.model.active == two
+            let jumped = fresh.model.active
+            // Simulated reconnect (.Behind reloads .Threads) rebuilds waiting from the authoritative list.
+            fresh.model.waiting.clear()
+            let _ = dispatch(mut fresh, fresh.receive(.Refresh))
+            assert fresh.model.waiting.len() == 2
+            act(mut fresh, 'x', terminal.MOD_CTRL)
+            act(mut fresh, 'j')
+            assert fresh.model.active != jumped && (fresh.model.active == one || fresh.model.active == two)
+        }
+    }
+}
+
+test "screen shows the cost of a child beside its parent's own session cost" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 0) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "preview")
+            watch(mut s)
+            assert_shows(mut s, ["0.08 USD"])
+            assert_hides(mut s, ["Tree cost"])
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Child", from: "/repo", parent: s.model.active } })? else { fail std.NotFound {} }
+            for _ in 0..2 {
+                let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "preview" } })?
+                watch(mut s)
+                assert_shows(mut s, ["0.08 USD", "Tree cost", "0.16 USD"])
+            }
+        }
+    }
+}
+
+test "screen shows how much of each subscription is used at the foot of the agents, as soon as the daemon hears" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let _ = one_repo()?
+        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        let at = viz.types.Moment { ms: 1000 }
+        let quotas: Vec<viz.limits.Quota> = [
+            viz.limits.Quota { provider: .Claude, five_hour: .Some(viz.limits.Window { used_percent: 42 }), weekly: .Some(viz.limits.Window { used_percent: 18 }), updated_at: at }
+            viz.limits.Quota { provider: .Codex, five_hour: .Some(viz.limits.Window { used_percent: 90 }), updated_at: at }
+        ]
+        provide { viz.daemon.Links.None, viz.limits.Limits.Memory(quotas), viz.daemon.InMemory(config, 1) } {
+            for title in ["one", "two", "three", "four"] { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: title.clone() } })? }
+            let s = begin("/repo")?
+            // The screen opens without them.
+            assert_hides(mut s, ["Limits"])
+            let heard = false
+            let _ = try viz.client.Daemon.listen() { news =>
+                if news is .Changed(.Limits { .. }) { heard = true }
+                let _ = dispatch(mut s, s.receive(news_for_screen(news)))
+                !heard
+            }
+            assert heard
+            assert_shows(mut s, ["Limits", "claude", "5h 42%", "7d 18%", "codex", "5h 90%", "three", "four"])
+            assert_hides(mut s, ["7d 0%"])
+            // A client that comes later, or lost touch, asks for them.
+            let late = begin("/repo")?
+            let _ = dispatch(mut late, late.receive(.Refresh))
+            run_out(mut late)
+            assert_shows(mut late, ["5h 42%"])
+
+            // A low pane has no room for them, and leaves all of it to the agents: three of two rows each below the title.
+            let low = tui.TestApp.new<Msg>(140, 8)
+            let _ = low.draw() { v => draw(mut s, mut v) }
+            assert !low.contains("Limits") && !low.contains("5h 42%")
+            let rows = std.text.lines(low.text())
+            assert [row.clone() for row in rows if row.starts_with(" •")].len() == 3
+            let higher = tui.TestApp.new<Msg>(140, 9)
+            let _ = higher.draw() { v => draw(mut s, mut v) }
+            assert higher.contains("Limits") && higher.contains("5h 42%") && !higher.contains("5h 90%")
+        }
+    }
+}

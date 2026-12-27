@@ -1,0 +1,349 @@
+namespace viz.screen
+
+test "screen follows a conversation from the first prompt through an edit, a question and steering" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "run echo hi > made")
+            watch(mut s)
+            assert_shows(mut s, ["Run a command", "made", "+1 −0", "+ hi"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'u')
+            assert !std.sys.Fs.exists("/repo/made")?
+            watch(mut s)
+            assert s.model.turns.is_empty() && s.editor.text() == "run echo hi > made"
+            assert_shows(mut s, ["Undone: made  +0 −1"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'z')
+            watch(mut s)
+            assert s.editor.is_empty()
+            assert_shows(mut s, ["Run a command", "+ hi"])
+            say(mut s, "ask")
+            watch(mut s)
+            assert_shows(mut s, ["Which colour?"])
+            say(mut s, "teal")
+            watch(mut s)
+            assert_shows(mut s, ["answered:", "teal"])
+            say(mut s, "wait-cancel")
+            watch(mut s)
+            say(mut s, "go left")
+            say(mut s, "or right")
+            watch(mut s)
+            assert_shows(mut s, ["Next  go left", "or right"])
+            act(mut s, terminal.KEY_UP)
+            watch(mut s)
+            assert s.editor.text() == "go left\n\nor right" && s.model.followup is .None
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.model.followup is .Some && s.editor.is_empty()
+            assert_shows(mut s, ["Enter to send now"])
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["Stopping…"])
+            watch(mut s)
+            assert_hides(mut s, ["Stopping…"])
+            assert_shows(mut s, ["echo: ", "or right"])
+            assert s.model.followup is .None
+        }
+    }
+}
+
+test "screen shows a bot's thread as a chat, and all of it when asked for details" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/")?
+            watch(mut s)
+            let ava = s.model.threads.find_index({ t => t.title == "ava" }) ?? 0
+            let _ = dispatch(mut s, s.receive(.Pick(s.model.threads[ava].id)))
+            watch(mut s)
+            say(mut s, "run viz say 'All **green**.'")
+            watch(mut s)
+            assert_shows(mut s, ["run viz say", "All green."])
+            assert_hides(mut s, ["Run a command", "Tools", "typing", "No reply"])
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'y')
+            assert Tty.paste() == .Some("All **green**.")
+            say(mut s, "run viz message ben 'you there?'")
+            watch(mut s)
+            assert_shows(mut s, ["→ ben: you there?", "No reply"])
+            say(mut s, "wait-cancel")
+            watch(mut s)
+            assert_shows(mut s, ["ava is typing…"])
+            act(mut s, 't', terminal.MOD_CTRL)
+            assert_shows(mut s, ["Run a command", "All green.", "→ you", "Tools"])
+        }
+    }
+}
+
+/// Asks until there is an answer, as only one call ever fails.
+priv fn insist(request: viz.protocol.Request) -> viz.protocol.Reply needs { viz.client.Daemon } fails { viz.client.Error } {
+    viz.client.Daemon.ask(request) catch { _ => viz.client.Daemon.ask(request)? }
+}
+
+/// Starts a thread and steers it, pressing Enter again whenever the prompt is still in the box. The `n`th chance to fail does.
+/// Returns whether there was one.
+priv fn arrives_once(n: u64) -> bool needs { Tty, viz.client.Daemon, viz.fault.Fate, std.sys.Stdio, std.test.Asserts } fails { viz.client.Error } {
+    let s = begin("/repo") catch { _ => begin("/repo")? }
+    for _ in 0..2 { watch(mut s) }
+    for prompt in ["wait-cancel", "go left", "go left"] {
+        write(mut s, prompt)
+        // Once to send it, and again to cut off what it waits for.
+        for _ in 0..4 {
+            if s.editor.is_empty() && s.model.followup is .None { break }
+            act(mut s, terminal.KEY_ENTER)
+            for _ in 0..2 { watch(mut s) }
+        }
+    }
+    let struck = viz.fault.Fate.struck()
+    let said = ""
+    if insist(.Threads)? is .Threads { threads } {
+        for t in threads {
+            said.push("[")
+            if insist(.To { thread: t.id, ask: .Show {} })? is .Shown { turns, .. } { said.push(std.text.join([past.turn.prompt.clone() for past in turns], ", ")) }
+            said.push("]")
+        }
+    }
+    if said != "[wait-cancel, go left, go left]" || !s.editor.is_empty() { std.sys.Stdio.eprintln("failure $n: $said, and \"${s.editor.text()}\" is left in the box") }
+    assert said == "[wait-cancel, go left, go left]" && s.editor.is_empty()
+    struck
+}
+
+test "screen sends every prompt exactly once, whichever call to the daemon fails" (seed: u64) {
+    // Eight seeds share one order of events and split its failures: between them they strike each call once.
+    let order = seed / 8
+    let n = seed % 8
+    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+        loop {
+            viz.store.wipe_for_tests()?
+            let env = std.sys.EnvMap.from([])?
+            let struck = provide {
+                std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
+                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+            } {
+                let config = one_repo()?
+                provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+            }
+            if !struck { break }
+            n += 8
+        }
+    }
+    assert n > 20
+}
+
+test "screen picks a model, an effort and a mode from what the harness offers, and shows them" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            assert_shows(mut s, ["Mock Code · Small · Low · Build"])
+            say(mut s, "/model")
+            assert_shows(mut s, ["Choose model"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["Mock Code · Large · Low · Build"])
+            act(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
+            watch(mut s)
+            assert_shows(mut s, ["Mock Code · Large · High · Build"])
+            say(mut s, "/mode")
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["Mock Code · Large · High · Plan"])
+            say(mut s, "options")
+            watch(mut s)
+            assert_shows(mut s, ["model=large effort=high mode=plan"])
+            // A compaction says what it took out, and the line under the prompt how full the context is now.
+            say(mut s, "compact")
+            watch(mut s)
+            assert_shows(mut s, ["✓  Context compacted  180k → 12k", "7% / 200k", "14k / 200k", "Cached"])
+        }
+    }
+}
+
+test "screen walks through a form with the keyboard, and the agent hears every answer" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "survey")
+            watch(mut s)
+            assert_shows(mut s, ["1 of 4", "Which database?"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["2 of 4"])
+            act(mut s, ' ')
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["3 of 4"])
+            say(mut s, "notes")
+            assert_shows(mut s, ["4 of 4"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["postgres", "search", "notes"])
+        }
+    }
+}
+
+test "screen calls an agent's commands, follows its plans, and sends its owner to a page" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        if seed % 2 == 1 {
+            std.sys.write_text("/config.toml", std.sys.Fs.read_text("/config.toml")?.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#))?
+            config = viz.config.load("/config.toml", "/")?
+        }
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            write(mut s, "/rev")
+            assert_shows(mut s, ["/review", "Looks for mistakes   (agent)"])
+            act(mut s, terminal.KEY_ENTER)
+            say(mut s, "src")
+            watch(mut s)
+            assert_shows(mut s, ["echo: /review src"])
+            say(mut s, "/compact")
+            watch(mut s)
+            assert s.editor.is_empty()
+            assert_shows(mut s, ["Context compacted  180k → 12k"])
+            say(mut s, "teach")
+            watch(mut s)
+            assert [c.name.clone() for c in s.model.commands] == ["deploy"]
+            say(mut s, "/review src")
+            assert s.toast == .Some(.Bad("Unknown command"))
+            s.editor.clear()
+
+            say(mut s, "plans")
+            watch(mut s)
+            assert_shows(mut s, ["Verify the fix", "docs/plan.md", "Retry with backoff.", "Plan  1 of 2 done"])
+            // Of an earlier turn by now.
+            say(mut s, "unplan")
+            watch(mut s)
+            assert_hides(mut s, ["Verify the fix"])
+            assert_shows(mut s, ["Retry with backoff."])
+
+            say(mut s, "visit")
+            watch(mut s)
+            assert_shows(mut s, ["Sign in to the forge", "https://forge.test/login", "I went there, go on"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, [r#"answered: {"action":"accept"}"#])
+            say(mut s, "visit")
+            watch(mut s)
+            act(mut s, terminal.KEY_ESCAPE)
+            watch(mut s)
+            assert_shows(mut s, [r#"answered: {"action":"decline"}"#])
+            // The page itself says that its owner was there.
+            say(mut s, "visited")
+            watch(mut s)
+            assert s.asking is .None && s.model.questions.is_empty() && s.model.turns[s.model.turns.len() - 1].turn.ending is .Some
+        }
+    }
+}
+
+test "screen takes its harness's title until the owner names the thread, and shows notices as toasts" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        for v1 in [false, true] {
+            viz.store.wipe_for_tests()?
+            let config = one_repo_of(v1)?
+            provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+                let s = begin("/repo")?
+                watch(mut s)
+                // The prompt is only a first title for a new thread.
+                say(mut s, "first prompt")
+                watch(mut s)
+                let id = s.model.active ?? fail std.NotFound {}
+                let at = s.model.index(id) ?? fail std.NotFound {}
+                assert s.model.threads[at].title == "first prompt"
+                say(mut s, "title")
+                watch(mut s)
+                assert s.model.threads[at].title == "Tidying up"
+                // Once the owner renames it, the harness's title no longer counts.
+                say(mut s, "/rename Mine")
+                watch(mut s)
+                assert s.model.threads[at].title == "Mine"
+                say(mut s, "title")
+                watch(mut s)
+                assert s.model.threads[at].title == "Mine"
+                // A notice is a toast, not part of the conversation.
+                say(mut s, "notice")
+                watch(mut s)
+                assert s.toast == .Some(.Bad("The disk is nearly full"))
+                assert_shows(mut s, ["The disk is nearly full"])
+                let turn = s.model.turns[s.model.turns.len() - 1].turn.id
+                assert viz.store.entries(turn)?.is_empty()
+            }
+        }
+    }
+}
+
+test "screen picks from the models used last, and stands on the one in use" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "small talk")
+            watch(mut s)
+            let small = s.model.active ?? fail std.NotFound {}
+            pass_minutes(1)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "/model")
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            say(mut s, "large talk")
+            watch(mut s)
+
+            // The harness lists Small first. Large was used later, so it goes above the one this thread has.
+            let _ = dispatch(mut s, s.pick(small))
+            say(mut s, "/model")
+            let listed = [(one.title.clone(), one.hint.clone()) for one in s.items()]
+            assert listed == [("Large", "recent"), ("Small", "current")]
+            assert s.cursor == 1
+            act(mut s, terminal.KEY_ESCAPE)
+
+            // Once this one is used again, it is the last.
+            pass_minutes(1)
+            say(mut s, "more small talk")
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "/model")
+            assert [one.title.clone() for one in s.items()] == ["Small", "Large"] && s.cursor == 0
+        }
+    }
+}

@@ -1,0 +1,163 @@
+namespace viz.daemon
+
+test "a parent starts children in their own worktrees and waits for each" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let root = sh("new lead")?
+            let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
+            let one = sh("new --branch one first", .Some(parent))?
+            let two = sh("new --branch two second", .Some(parent))?
+            let three = sh("new third", .Some(parent))?
+            assert sh("send $one 'run echo hi > made'")? == ""
+            assert sh("send $two crash")? == ""
+            assert sh("send $three ask")? == ""
+            let all = sh("wait $one $two $three")?
+            assert all.contains("=== thread $one: first ===") && all.contains("made  +1 −0")
+            assert all.contains("=== thread $two: second ===") && all.contains("the harness exited before finishing")
+            assert all.contains("=== thread $three: third ===") && all.contains("? 1: ")
+            assert sh("wait $one")?.contains("- Run a command (completed, made  +1 −0)")
+            assert sh("wait $two")?.contains("**Failed:** the harness exited before finishing")
+            assert sh("wait $three")?.contains("? 1: ")
+            let _ = sh("send $one wait-cancel")?
+            let ready = sh("wait $one $three --any --brief")?
+            assert ready.starts_with("=== thread $three: third ===") && ready.contains("? 1: ") && !ready.contains("thread $one:")
+            let _ = sh("stop $one")?
+            assert sh("answer $three 1 teal")? == "viz: a form's answer is a JSON object"
+            assert sh("answer $three 1 '{\"color\":\"teal\"}'")? == ""
+            assert sh("wait $three")?.contains("teal")
+            assert !std.sys.Fs.exists("/repo/made")?
+        }
+    }
+}
+
+test "a bot keeps a home and a schedule, and is reminded on time" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let keeper = bot("keeper")?
+            assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
+            // It reads about viz there, so it isn't told twice.
+            let _ = sh("send $keeper brief")?
+            settle()
+            assert sh("show $keeper")?.contains("told:") && !sh("show $keeper")?.contains("You are running in viz")
+            assert sh("timers")?.contains("\t$keeper\t") && sh("timers")?.contains(" 03:00")
+            let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(keeper)?))
+            assert sh("remind 1m stretch", me)? == "" && sh("remind --thread $keeper 30m 'not yet'")? == ""
+            let planned = sh("timers")?
+            assert planned.contains("\t-\tstretch") && planned.contains("\t-\tnot yet")
+            for line in std.text.split(planned, "\n") {
+                let timer = std.text.split(line, "\t")[0]
+                if line.contains("not yet") { assert sh("forget $timer")? == "" }
+            }
+            settle()
+            assert sh("show $keeper")?.contains("> stretch")
+            let left = sh("timers")?
+            assert !left.contains("stretch") && !left.contains("not yet") && left.contains("tidy up")
+        }
+    }
+}
+
+test "a restart marks what was cut off, and nothing said to a bot is lost" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let ids: Vec<str> = []
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            for _ in 0..12 { ids.push(sh("new t")?) }
+            ids.push(bot("relay")?)
+            for id in ids { let _ = sh("send $id wait-cancel")? }
+            settle()
+            for id in ids { assert statuses(id)? == "running" }
+            let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
+            assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
+        }
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
+            let _ = sh("send ${ids[0]} 'back again'")?
+            settle()
+            assert statuses(ids[0])? == "interrupted completed"
+            assert sh("show ${ids[12]}")?.contains("from keeper") && sh("search quartz")?.contains("quartz delivery")
+        }
+    }
+}
+
+test "a tree reports each session once and stopping it returns all waiting prompts" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+            let root = sh("new root")?
+            let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
+            let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
+            let other = sh("new other")?
+            for id in [root.clone(), child.clone(), leaf.clone(), leaf.clone()] {
+                let _ = sh("send $id preview")?
+                let result = sh("wait $id")?
+                assert !result.contains("Tree cost")
+            }
+            assert sh("show $root")?.contains("Cost: 0.08 USD · Tree cost: 0.24 USD")
+            assert sh("threads")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
+            assert !sh("show $leaf")?.contains("Tree cost")
+            for id in [root.clone(), child.clone(), leaf.clone(), other.clone()] { let _ = sh("send $id wait-cancel")? }
+            settle()
+            let _ = sh("send $child draft")?
+            let _ = sh("send $leaf another")?
+            let back = sh("stop --tree $root")?
+            assert back.contains("=== thread $child ===\ndraft") && back.contains("=== thread $leaf ===\nanother")
+            settle()
+            assert statuses(root)? == "completed cancelled" && statuses(child)? == "completed cancelled"
+            assert statuses(leaf)? == "completed completed cancelled" && statuses(other)? == "running"
+        }
+    }
+}
+
+test "usage limits are what the providers of configured harnesses said, and nobody else is asked" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n"
+        let at = viz.types.Moment { ms: 1000 }
+        let quotas: Vec<viz.limits.Quota> = [
+            viz.limits.Quota { provider: .Claude, five_hour: .Some(viz.limits.Window { used_percent: 42, resets_at: .Some(at) }), weekly: .Some(viz.limits.Window { used_percent: 18 }), updated_at: at }
+            viz.limits.Quota { provider: .Codex, five_hour: .Some(viz.limits.Window { used_percent: 88 }), updated_at: at }
+            // The owner is logged in there, but has no harness for it.
+            viz.limits.Quota { provider: .Opencode, weekly: .Some(viz.limits.Window { used_percent: 7 }), updated_at: at }
+        ]
+        let silence = "# no provider has said how much is used"
+        provide { Links.None, viz.limits.Limits.Memory(quotas) } {
+            let config = settings_from(subscribed)?
+            provide { InMemory(config, 1) } {
+                // Whoever asks gets what is known, and never waits for a provider.
+                assert sh("limits")? == silence
+                settle()
+                let said = std.text.lines(sh("limits")?)
+                assert said.len() == 2 && said[0].starts_with("claude\t5h 42%, resets ") && said[0].contains("\t7d 18%\tas of ")
+                assert said[1].starts_with("codex\t5h 88%\t7d -\tas of ")
+            }
+            for text in [CONFIG.clone(), "usage_limits = false\n$subscribed"] {
+                let config = settings_from(text)?
+                provide { InMemory(config, 1) } {
+                    settle()
+                    assert sh("limits")? == silence
+                }
+            }
+        }
+    }
+}

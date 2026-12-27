@@ -1,0 +1,14 @@
+namespace viz.blobs
+
+/// For tests. Nobody can read the files it speaks of.
+pub layer Blobs.Memory: Blobs {
+    let held: std.sync.Mutex<Map<str, Vec<u8>>> = nothing_held()
+    defer forget(move held)
+    fn put(digest: Digest, bytes: [u8]) fails { std.sys.IoError } { held.with { mut all => all.insert(digest.hex.clone(), bytes.to_vec()) } }
+    fn get(digest: Digest) -> Option<Vec<u8>> fails { std.sys.IoError } { held.with { mut all => (try all.get(digest.hex)).ok() } }
+    fn path(digest: Digest) -> str { path_under("/blobs", digest) }
+}
+
+priv fn nothing_held() -> std.sync.Mutex<Map<str, Vec<u8>>> { std.sync.Mutex.new(Map.new()) }
+
+priv fn forget(move held: std.sync.Mutex<Map<str, Vec<u8>>>) { let _ = std.sync.Mutex.into_inner(move held) }

@@ -8,7 +8,7 @@ Read this before changing anything in `src/` or `pkg/`. The design behind it is 
   `concurrency` and `traps` before your first line.
 - Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`. See [Already built](#already-built).
 - Make it an effect if it leaves the process, can fail or be slow, and a test wants a say in it. Otherwise it is a function.
-- Protocol and state logic does no I/O; real processes, sockets and files sit in thin loops around it. Everything is verified end-to-end through the E2E suites in `src/daemon/*_tests.blood` and `src/screen/world_tests.blood` (zero unit tests).
+- Protocol and state logic does no I/O; real processes, sockets and files sit in thin loops around it. Everything is verified end-to-end through the E2E suites in `src/daemon/*_tests.blood` and `src/screen/*_tests.blood` (zero unit tests).
 - `pkg/` holds libraries that know nothing about viz (`acp`, `discord`). `src/` is viz.
 - Shared client behavior belongs in `src/session`. Keep it independent of terminal APIs, rendering, sockets and clocks.
   `src/screen` owns keys, menus, the editor and cell layout. A desktop view can reuse the same model and `viz.client`.
@@ -141,7 +141,7 @@ place of its stand-in instead of getting another number.
 A daemon reads requests up to `viz.protocol.LONGEST`. One that is longer is answered with an error a client can't tell from a lost
 answer, so whatever may grow that big has to be measured before it is sent.
 
-Anything done in steps gets an E2E fault-injection sweep (as in `memory_tests.blood`, `machines_tests.blood`, and `world_tests.blood`):
+Anything done in steps gets an E2E fault-injection sweep (as in `checkout_tests.blood`, `machines_tests.blood`, and `conversation_tests.blood`):
 fail at each step in turn and verify that retrying works and loses nothing.
 
 ## Already built

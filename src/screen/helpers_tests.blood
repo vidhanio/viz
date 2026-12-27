@@ -1,0 +1,98 @@
+/// Shared keystrokes, daemon events and frame checks for the headless terminal stories.
+namespace viz.screen
+
+/// Types `text`, key by key, and presses Enter.
+fn say(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } {
+    write(mut s, text)
+    act(mut s, terminal.KEY_ENTER)
+}
+
+fn write(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } { for i in 0..text.len { act(mut s, text.byte(i).to_u32()) } }
+
+fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
+    let action = s.key(.Key { code, mods, kind: terminal.KEY_PRESS }, [])
+    let _ = dispatch(mut s, action)
+}
+
+/// Lets simulated time go by.
+fn pass_minutes(minutes: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(minutes * 60)) }
+
+/// Sends what takes its time, as the host does beside the screen, and shows what came of it.
+fn run_out(mut s: Screen) needs { Tty, viz.client.Daemon } {
+    while !s.errands.is_empty() {
+        for errand in std.mem.take(mut s.errands) {
+            let action = s.receive(run_errand(errand))
+            let _ = dispatch(mut s, action)
+            let _ = catch_up(mut s)
+        }
+    }
+}
+
+/// Shows whatever happens, until nothing more will.
+fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
+    run_out(mut s)
+    let _ = try viz.client.Daemon.listen() { news =>
+        let action = s.receive(news_for_screen(news))
+        let _ = dispatch(mut s, action)
+        let _ = catch_up(mut s)
+        true
+    }
+    run_out(mut s)
+}
+
+/// A repository at `/repo`, and a config with one harness.
+fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    one_repo_of(false)?
+}
+
+/// The same repository, with a harness of either ACP version.
+fn one_repo_of(v1: bool) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    let command = if v1 { r#"["mock", "--v1"]"# } else { r#"["mock"]"# }
+    std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = $command\n")?
+    viz.config.load("/config.toml", "/")?
+}
+
+fn assert_shows(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in words { if !app.contains(word) { std.sys.Stdio.eprintln(app.text()) }
+        assert app.contains(word) }
+}
+
+fn assert_hides(mut s: Screen, words: [str]) needs { std.test.Asserts, std.sys.Stdio } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    for word in words { if app.contains(word) { std.sys.Stdio.eprintln(app.text()) }
+        assert !app.contains(word) }
+}
+
+/// What a terminal of this size shows.
+fn frame(mut s: Screen, width: u16 = 140, height: u16 = 40) -> str {
+    let app = tui.TestApp.new<Msg>(width, height)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    app.text()
+}
+
+fn lead(mut s: Screen, code: u32) needs { Tty, viz.client.Daemon } {
+    act(mut s, 'x', terminal.MOD_CTRL)
+    act(mut s, code)
+}
+
+/// What a clipboard holds.
+priv struct Board { text: str = "", picture: Vec<u8> = [] }
+
+/// A clipboard in memory, for tests, with a `picture` on it until something is copied. The editor adds `pen` to what it is
+/// given, and fails with nothing to add.
+pub layer Tty.Memory(pen: str, picture: Vec<u8>): Tty {
+    let board: std.sync.Mutex<Board> = holding(picture)
+    defer wipe(move board)
+    fn edit(text: str) -> Option<str> { if pen.is_empty() { .None } else { .Some("$text$pen") } }
+    fn copy(text: str) -> bool { board.with { mut b => b = Board { text: text.clone() } }; true }
+    fn paste() -> Option<str> { board.with { mut b => .Some(b.text.clone()) } }
+    fn paste_image() -> Option<viz.blobs.Blob> { board.with { mut b => picture_of(b.picture) } }
+}
+
+priv fn holding(picture: Vec<u8>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { picture: picture.clone() }) }
+
+priv fn wipe(move board: std.sync.Mutex<Board>) { let _ = std.sync.Mutex.into_inner(move board) }

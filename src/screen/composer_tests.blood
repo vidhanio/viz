@@ -1,0 +1,282 @@
+namespace viz.screen
+
+test "screen cuts, copies and pastes between the prompt, the conversation and the clipboard, and lends the prompt to an editor" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited", []), std.sys.SystemStdio,
+    } {
+        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/")?
+            watch(mut s)
+            write(mut s, "one two")
+            act(mut s, terminal.KEY_LEFT, terminal.MOD_SHIFT | terminal.MOD_CTRL)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert s.editor.text() == "one " && Tty.paste() == .Some("two") && s.armed is .None
+            act(mut s, 'v', terminal.MOD_CTRL)
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.editor.text() == "one twotwo"
+            // With nothing selected Ctrl+X still waits for a key.
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert s.armed == .Some(.Lead)
+            act(mut s, 'e')
+            assert s.editing
+            write_outside(mut s)
+            assert s.editor.text() == "one twotwo, edited"
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, 'y')
+            assert Tty.paste() == .Some("echo: one twotwo, edited") && s.toast == .Some(.Good("Copied"))
+            // An earlier prompt that something is pasted into is a new one.
+            act(mut s, terminal.KEY_UP)
+            assert s.recalled is .Some(_)
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.recalled is .None
+            act(mut s, 'a', terminal.MOD_CTRL)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            act(mut s, terminal.KEY_UP)
+            assert s.recalled is .Some(_)
+            act(mut s, 'a', terminal.MOD_CTRL)
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert s.recalled is .None && s.editor.is_empty()
+        }
+    }
+}
+
+/// The last SGR sequence before the first `word` in the captured frame.
+priv fn sgr_before(app: tui.TestApp<Msg>, word: str) -> str {
+    let ansi = app.ansi_str()
+    let at = std.text.find(ansi, word) ?? 0
+    let bytes: [u8] = ansi
+    let i = at
+    while i > 0 {
+        i -= 1
+        if bytes[i] == 27u8 && i + 1 < bytes.len && bytes[i + 1] == 91u8 {
+            let j = i + 2
+            while j < bytes.len && (bytes[j] < 64u8 || bytes[j] > 126u8) { j += 1 }
+            if j < bytes.len && bytes[j] == 109u8 { return ansi[i..j + 1].clone() }
+        }
+    }
+    ""
+}
+
+/// Whether the SGR before `word` carries `part`.
+priv fn styled(app: tui.TestApp<Msg>, word: str, part: str) -> bool {
+    sgr_before(app, word).contains(part)
+}
+
+test "screen styles live Markdown in the composer, continues lists and quotes, and sends the exact draft" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+
+            // Shift+Enter and Alt+Enter continue lists and quotes at the caret.
+            write(mut s, "- first")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "- first\n- "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "- first\n"
+            s.editor.clear()
+            write(mut s, "1. one")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+            assert s.editor.text() == "1. one\n2. "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+            assert s.editor.text() == "1. one\n"
+            s.editor.clear()
+            write(mut s, "> note")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> note\n> "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> note\n"
+            s.editor.clear()
+            write(mut s, "  - indented")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "  - indented\n  - "
+            s.editor.clear()
+            write(mut s, "> > nested")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> > nested\n> > "
+
+            // Nothing is continued inside a fenced code block.
+            s.editor.clear()
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "- inside")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "```\n- inside\n"
+            s.editor.clear()
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "> inside")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "```\n> inside\n"
+
+            // Markdown is painted with semantic styles: faint delimiters, accents, code and quotes.
+            s.editor.clear()
+            let md = "# Heading with a long tailword that definitely wraps around the prompt width\n**Bold** *Italic* `code` and words that make this line long enough to wrap too\n```\nfenced\n```\n- item\n1. first\n> quote"
+            write(mut s, "# Heading with a long tailword that definitely wraps around the prompt width")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "**Bold** *Italic* `code` and words that make this line long enough to wrap too")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "fenced")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "```")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "- item")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            write(mut s, "1. first")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            write(mut s, "> quote")
+            assert s.editor.text() == md
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let _ = app.draw() { v => draw(mut s, mut v) }
+            assert app.contains("Heading") && app.contains("tailword") && app.contains("Bold") && app.contains("Italic")
+            assert app.contains("fenced") && app.contains("item") && app.contains("first") && app.contains("quote")
+            let faint = "38;2;115;120;127"
+            assert styled(app, "# ", faint) && !styled(app, "# ", "1;")
+            assert styled(app, "Heading", "1;") && styled(app, "Heading", "38;2;232;96;91")
+            assert styled(app, "**", faint) && styled(app, "Bold", "1;") && styled(app, "Bold", "38;2;222;226;231")
+            assert styled(app, "*", faint) && styled(app, "Italic", "3;")
+            assert styled(app, "`", faint) && styled(app, "code", "38;2;147;186;237") && styled(app, "code", "48;2;8;11;15")
+            assert styled(app, "```", faint) && styled(app, "```", "48;2;8;11;15")
+            assert styled(app, "fenced", "38;2;147;186;237") && styled(app, "fenced", "48;2;8;11;15")
+            assert styled(app, "- ", faint) && styled(app, "1. ", faint)
+            assert styled(app, "> ", faint) && styled(app, "quote", "38;2;154;159;166")
+
+            // Selecting all across wrapped Markdown highlights cleanly over syntax spans, and cuts and pastes exactly.
+            act(mut s, 'a', terminal.MOD_CTRL)
+            let picked = tui.TestApp.new<Msg>(140, 40)
+            let _ = picked.draw() { v => draw(mut s, mut v) }
+            assert styled(picked, "width", "48;2;35;41;48") && styled(picked, "width", "38;2;222;226;231")
+            assert !styled(picked, "width", "232;96;91")
+            assert !picked.ansi_str().contains("48;2;8;11;15")
+            act(mut s, 'x', terminal.MOD_CTRL)
+            assert Tty.paste() == .Some(md.clone()) && s.editor.is_empty()
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert s.editor.text() == md
+
+            // Plain Enter sends the composed Markdown exactly to the daemon.
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.editor.is_empty()
+            let id = s.model.active ?? fail std.NotFound {}
+            if viz.client.Daemon.ask(.To { thread: id, ask: .Show {} })? is .Shown { turns, .. } {
+                assert turns[turns.len() - 1].turn.prompt == md
+            } else {
+                assert false
+            }
+
+            // Splitting right after a list/quote marker continues instead of deleting the marker.
+            write(mut s, "- hello")
+            for _ in 0..5 { act(mut s, terminal.KEY_LEFT) }
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "- \n- hello"
+            s.editor.clear()
+            write(mut s, "> hello")
+            for _ in 0..5 { act(mut s, terminal.KEY_LEFT) }
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> \n> hello"
+            s.editor.clear()
+            write(mut s, "1. hello")
+            for _ in 0..5 { act(mut s, terminal.KEY_LEFT) }
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "1. \n2. hello"
+
+            // Clearing an empty indented list item leaves no trailing spaces, while a quote keeps its prefix first.
+            s.editor.clear()
+            write(mut s, "  - item")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "  - item\n  - "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "  - item\n"
+            s.editor.clear()
+            write(mut s, "> - item")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> - item\n> - "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> - item\n> "
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "> - item\n"
+
+            // Long digit prefixes (25 digits, u64::MAX, and 999999999) never overflow or trap on draw or newline.
+            s.editor.clear()
+            let digits25 = "1234567890123456789012345. x"
+            assert Tty.copy(digits25)
+            act(mut s, 'v', terminal.MOD_CTRL)
+            let big = tui.TestApp.new<Msg>(140, 40)
+            let _ = big.draw() { v => draw(mut s, mut v) }
+            assert big.contains("1234567890123456789012345.")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "${digits25}\n"
+            s.editor.clear()
+            write(mut s, "18446744073709551615. x")
+            let _ = big.draw() { v => draw(mut s, mut v) }
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "18446744073709551615. x\n"
+            s.editor.clear()
+            write(mut s, "999999999. x")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            assert s.editor.text() == "999999999. x\n"
+
+            // Headings keep accent+bold across inline emphasis/code (including inside quotes), and 4+ runs stay plain.
+            s.editor.clear()
+            write(mut s, "# HHead *hital* `hcode` htail")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "> # QHead *qital*")
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
+            write(mut s, "****four**** ____under____")
+            let rich = tui.TestApp.new<Msg>(140, 40)
+            let _ = rich.draw() { v => draw(mut s, mut v) }
+            let accent = "38;2;232;96;91"
+            let link = "38;2;147;186;237"
+            // Effective SGR at a word must keep bold+accent across inline code/emphasis in a heading.
+            let line_h = rich.ansi_str()[std.text.find(rich.ansi_str(), "HHead") ?? 0 .. (std.text.find(rich.ansi_str(), "htail") ?? 0) + 5].clone()
+            assert styled(rich, "HHead", "1;") && styled(rich, "HHead", accent)
+            assert !line_h.contains("[0;") && !line_h.contains("[22") && !line_h.contains(";22")
+            assert styled(rich, "hital", "3;") && styled(rich, "hital", accent)
+            assert styled(rich, "hcode", link) && styled(rich, "hcode", "48;2;8;11;15")
+            assert styled(rich, "htail", accent)
+            let line_q = rich.ansi_str()[std.text.find(rich.ansi_str(), "QHead") ?? 0 .. (std.text.find(rich.ansi_str(), "qital") ?? 0) + 5].clone()
+            assert styled(rich, "QHead", "1;") && styled(rich, "QHead", accent)
+            assert !line_q.contains("[0;") && !line_q.contains("[22") && !line_q.contains(";22")
+            assert styled(rich, "qital", "3;") && styled(rich, "qital", accent)
+            assert !styled(rich, "four", "1;") && !styled(rich, "four", "3;")
+            assert !styled(rich, "under", "1;") && !styled(rich, "under", "3;")
+
+            // Markdown styling works cleanly alongside @file pills on the same line.
+            std.sys.write_text("/repo/README.md", "hi")?
+            s.editor.clear()
+            write(mut s, "2. check @REA")
+            assert_shows(mut s, ["README.md"])
+            act(mut s, terminal.KEY_ENTER)
+            write(mut s, " with **strong** and `snippet`")
+            assert s.editor.text() == "2. check @README.md with **strong** and `snippet`" && s.editor.pills.len() == 1
+            let mixed = tui.TestApp.new<Msg>(140, 40)
+            let _ = mixed.draw() { v => draw(mut s, mut v) }
+            assert styled(mixed, "2. ", faint)
+            assert styled(mixed, "@README.md", link)
+            assert styled(mixed, "strong", "1;")
+            assert styled(mixed, "snippet", link) && styled(mixed, "snippet", "48;2;8;11;15")
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_shows(mut s, ["[link README.md file:///repo/README.md]"])
+        }
+    }
+}

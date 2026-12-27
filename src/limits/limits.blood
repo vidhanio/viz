@@ -12,19 +12,6 @@ pub service Limits {
     fn ask(provider: Provider) -> Option<Quota> fails { Unavailable }
 }
 
-/// Nobody is logged in anywhere.
-pub layer Limits.None: Limits {
-    fn ask(_provider: Provider) -> Option<Quota> fails { Unavailable } { .None }
-}
-
-/// Providers that always say the same, for tests.
-pub layer Limits.Memory(quotas: Vec<Quota>): Limits {
-    fn ask(provider: Provider) -> Option<Quota> fails { Unavailable } {
-        for quota in quotas { if quota.provider == provider { return .Some(quota.clone()) } }
-        .None
-    }
-}
-
 /// How often to ask again.
 pub const POLL_NS: u64 = 300_000_000_000
 

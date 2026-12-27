@@ -1,0 +1,267 @@
+namespace viz.daemon
+
+test "undone turns are forgotten until redone, with what they did to files" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("undo $id")? == "viz: there is nothing to undo"
+            for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
+                let _ = sh("send $id $prompt")?
+                settle()
+            }
+            assert !std.sys.Fs.exists("/repo/made")?
+            assert sh("undo $id")? == "made  +1 −0" && std.sys.Fs.read_text("/repo/made")? == "hi\n"
+            assert sh("undo $id")? == "made  +0 −1" && !std.sys.Fs.exists("/repo/made")?
+            assert statuses(id)? == "completed" && sh("search made")? == ""
+            // Redo goes one undo at a time, and a session that heard an undone turn is good again after it.
+            assert sh("redo $id")? == "made  +1 −0" && statuses(id)? == "completed completed"
+            assert sh("redo $id")? == "made  +0 −1" && sh("redo $id")? == "viz: there is nothing to redo"
+            let _ = sh("send $id again")?
+            settle()
+            assert sh("show $id")?.contains("echo: again")
+            // The harness still remembers an undone turn, so the next one starts it afresh with what is left.
+            let _ = sh("undo $id")?
+            let _ = sh("send $id 'what now?'")?
+            assert sh("undo $id")? == "viz: stop the thread before undoing what it did"
+            settle()
+            let shown = sh("show $id")?
+            assert shown.contains("User: good morning") && !shown.contains("User: again")
+            assert sh("redo $id")? == "viz: there is nothing to redo"
+            assert sh("undo $id --from 1")? == "no files changed" && statuses(id)? == ""
+            assert sh("undo $id --from 1")? == "viz: the thread has no turn 1"
+        }
+    }
+}
+
+test "git failing now and then costs no turn, and an undo always ends" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
+    } {
+        let config = settings(seed)?
+        provide { viz.git.Git.Faulty } {
+            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+                let id = ""
+                while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
+                for prompt in ["'run echo hi > made'", "'good morning'"] {
+                    let _ = sh("send $id $prompt")?
+                    settle()
+                }
+                assert statuses(id)? == "completed completed"
+                for _ in 0..200 { if statuses(id)?.is_empty() { break }; let _ = sh("undo $id")? }
+                assert statuses(id)? == ""
+            }
+        }
+    }
+}
+
+test "a search finds old turns by their words and ignores what isn't one" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let id = sh("new 'from the shell'")?
+            let _ = sh("send $id 'remember the milk'")?
+            settle()
+            for words in ["milk", "rememb"] { assert sh("search $words")?.contains("from the shell") }
+            assert sh("search -- '*** - \"'")? == ""
+        }
+    }
+}
+
+test "what happens to files after a turn's last word is still its doing" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            let _ = sh("send $id hang")?
+            settle()
+            std.sys.write_text("/repo/late", "hi\n")?
+            let _ = sh("stop $id")?
+            settle()
+            let recorded: Vec<str> = []
+            if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? is .Shown { turns, .. } {
+                for entry in turns[0].entries { if entry is .Changed { change } { for file in change.files { recorded.push(file.path.clone()) } } }
+            }
+            assert recorded == ["late"]
+            assert sh("undo $id")?.contains("late") && !std.sys.Fs.exists("/repo/late")?
+        }
+    }
+}
+
+test "redo brings back what was last undone, never a branch that was given up" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
+                let printed = sh(order)?
+                assert said == "-" && !printed.starts_with("viz:") || printed == said
+                settle()
+            }
+            let shown = sh("show $id")?
+            assert shown.contains("> three") && !shown.contains("> two")
+            assert sh("redo $id")? == "viz: there is nothing to redo"
+            // Giving up a branch holds however far back a later undo goes.
+            for order in ["undo", "undo", "redo", "redo"] { let _ = sh("$order $id")? }
+            assert !sh("show $id")?.contains("> two") && sh("show $id")?.contains("> three")
+        }
+    }
+}
+
+/// Lets the 30 seconds of a `sleep 30` go by.
+priv fn sleep_it_off() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(30)) }
+
+/// What a thread is shown with.
+priv fn page(thread: viz.types.ThreadId, before: Option<viz.types.TurnId> = .None) -> viz.protocol.Reply needs { viz.client.Daemon } fails { viz.client.Error } {
+    viz.client.Daemon.ask(.To { thread, ask: .Show { before } })?
+}
+
+test "a child session's words come together as it said them, and a message waits for it, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            for harness in ["mock", "spare"] {
+                let id = sh("new --harness $harness helped")?
+                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let _ = sh("send $id 'delegate sleep 30'")?
+                let _ = sh("send $id meanwhile")?
+                settle()
+                // A tool of its own is over and it spoke since, but its child still works.
+                let .Shown { turns, followup, tool_count, .. } = page(thread)? else { assert false; return }
+                assert turns.len() == 1 && turns[0].turn.ending is .None && followup is .Some && tool_count == 1
+                let children = [entry.clone() for entry in turns[0].entries if entry is .Subagent { .. }]
+                assert children.len() == 1
+                if children[0] is .Subagent { title, status, messages, truncated, .. } {
+                    assert title == .Some("Look around") && status == .InProgress && !truncated
+                    assert [one.text.clone() for one in messages] == ["Looking around.", "It pri"]
+                }
+                sleep_it_off()
+                settle()
+                assert statuses(id)? == "cancelled completed"
+                let shown = sh("show $id")?
+                // The whole message took the place of what was heard of it.
+                assert shown.contains("- Subagent: Look around (completed)\n\n  > Looking around.\n  > It printed:")
+                assert !shown.contains("It pri\n") && shown.contains("echo: meanwhile")
+            }
+        }
+    }
+}
+
+test "however much tools put out, a thread opens with the end of what the latest ones did, in either version" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new flooded")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id 'flood 1 40'")?
+            // Nothing that a tool makes is stored or sent before it is over.
+            let early = 0u64
+            let _ = try viz.client.Daemon.listen() { news =>
+                if news is .Changed(.In { event: .Entry { entry: .Tool { status, output, .. }, .. }, .. }) && !status.is_over() && output is .Some { early += 1 }
+                true
+            }
+            assert early == 0
+            let .Shown { turns: small, .. } = page(thread)? else { assert false; return }
+            assert small[0].entries[0] is .Tool { output: .Some(all), truncated: false, .. } && all.contains("line 1\n") && all.contains("line 40\n")
+
+            let _ = sh("send $id 'flood 160 900'")?
+            settle()
+            let reply = page(thread)?
+            assert std.json.encode(reply).len() < 4 * 1024 * 1024
+            let .Shown { turns, has_more, turn_count, tool_count, .. } = reply else { assert false; return }
+            assert turns.len() == 2 && !has_more && turn_count == 2 && tool_count == 161
+            let entries = turns[1].entries
+            assert entries.len() == 160 && entries.all({ e => e is .Tool { truncated: true, .. } })
+            assert entries[159] is .Tool { output: .Some(last), .. } && last.len() <= viz.transcript.OUTPUT_KEPT && last.contains("line 900\n") && !last.contains("line 1\n")
+            assert entries[0] is .Tool { output: .None, .. }
+            assert sh("show $id")?.contains("- Check 160 (completed)")
+        }
+    }
+}
+
+test "however much changed, a thread opens with the latest patches, and lists the files of the others" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let id = sh("new edited")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let patch = std.text.repeat("+ more\n", 30_000)
+            for n in 0..60 {
+                let turn = viz.store.start_turn(thread, "edit $n", .None, viz.types.Moment { ms: 1000 })?
+                viz.store.save_entry(turn, 0, .Changed { change: viz.change.Change { files: [viz.change.File { path: "big", added: 30_000 }], patch: patch.clone() } })?
+                viz.store.save_entry(turn, 1, .Text { text: std.text.repeat("word ", 40_000) })?
+                viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 2000 })?
+            }
+            let reply = page(thread)?
+            assert std.json.encode(reply).len() < 7 * 1024 * 1024
+            // Not even fifty turns fit, and the rest is a page further.
+            let .Shown { turns, has_more, turn_count, .. } = reply else { assert false; return }
+            assert has_more && turns.len() < 50 && turns.len() > 10 && turn_count == 60
+            let last = turns[turns.len() - 1]
+            assert last.turn.prompt == "edit 59" && last.entries[0] is .Changed { change } && !change.patch.is_empty()
+            assert turns[0].entries[0] is .Changed { change } && change.patch.is_empty() && change.files.len() == 1
+            let .Shown { turns: older, .. } = page(thread, .Some(turns[0].turn.id))? else { assert false; return }
+            assert older[older.len() - 1].turn.id < turns[0].turn.id && !older.is_empty()
+        }
+    }
+}
+
+test "a long thread is shown a page at a time, and says how to see what came before" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            let id = sh("new long")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id preview")?
+            settle()
+            assert !sh("show $id")?.contains("--before")
+            for n in 1..56 {
+                let turn = viz.store.start_turn(thread, "msg-$n", .None, viz.types.Moment { ms: 1000 })?
+                viz.store.save_entry(turn, 0, .Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "Check" }, status: .Completed })?
+                viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 2000 })?
+            }
+            let .Shown { turns, has_more, turn_count, tool_count, .. } = page(thread)? else { assert false; return }
+            assert turns.len() == 50 && has_more && turn_count == 56 && tool_count == 56
+            let hint = "viz show --before ${turns[0].turn.id} $id"
+            assert sh("show $id")?.starts_with("# older turns: $hint\n")
+            let older = sh(hint["viz ".len..].clone())?
+            assert older.contains("> preview") && older.contains("> msg-5\n") && !older.contains("> msg-6\n") && !older.contains("--before")
+            // Who waits for a thread only gets its last turn, and no such advice.
+            assert !sh("wait $id")?.contains("--before")
+        }
+    }
+}

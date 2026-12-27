@@ -422,3 +422,10 @@ priv fn run_command(cwd: str, command: str, at: viz.types.Moment) -> str needs {
     }
     "$command: not found"
 }
+
+/// For a machine on its own.
+layer Links.None: Links {
+    fn ask(machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail unknown(machine) }
+    fn put_blob(machine: viz.types.MachineName, _blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } { fail unknown(machine) }
+    fn listen(machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail unknown(machine) }
+}

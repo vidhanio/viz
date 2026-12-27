@@ -29,14 +29,6 @@ pub service Forge {
     fn propose(dir: str, branch: viz.types.BranchName, base: viz.types.BranchName, title: str, body: str, draft: bool) -> PullRequest fails { Error }
 }
 
-/// No forge configured or available.
-pub layer Forge.None: Forge {
-    fn current(_dir: str, _branch: viz.types.BranchName) -> Option<PullRequest> fails { Error } { fail Error.Unavailable }
-    fn propose(_dir: str, _branch: viz.types.BranchName, _base: viz.types.BranchName, _title: str, _body: str, _draft: bool) -> PullRequest fails { Error } {
-        fail Error.Unavailable
-    }
-}
-
 priv const VIEW_MS: u64 = 10 * 1000
 priv const CREATE_MS: u64 = 60 * 1000
 

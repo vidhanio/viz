@@ -79,7 +79,7 @@ Context, cost, cached tokens and compactions are shown, from what ACP says. What
 - [x] **Subscription usage limits:** 5-hour and weekly limits at the foot of the agents and in `viz limits`. The daemon asks the providers in a task of
   its own, when it starts and then every five minutes, and tells clients what changed (`Update.Limits`). No request ever waits for a provider.
   Only providers of configured harnesses are asked, with the login their own program keeps, and `usage_limits = false` asks nobody. One that
-  doesn't answer keeps its last numbers. `viz.limits.Limits` is the service, and `serve_tests.blood` runs its real layer against a local server.
+  doesn't answer keeps its last numbers. `viz.limits.Limits` is the service, and `providers_tests.blood` runs its real layer against a local server.
 
 ### 7. Polish
 - [x] **Screen cleanup & comfort:** what tools put out and child sessions say (`Ctrl+T`), the seconds a turn runs, recent models first in `/model`,
