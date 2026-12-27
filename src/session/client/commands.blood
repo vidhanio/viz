@@ -134,6 +134,7 @@ pub enum Menu {
     PullRequest { pub seen: viz.git.Seen, pub draft: bool = false }
     ConfirmClear { pub thread: viz.types.ThreadId, pub checkout: viz.git.Checkout }
     DeleteWorktree { pub thread: viz.types.ThreadId }
+    ConfirmDelete { pub thread: viz.types.ThreadId, pub title: str }
 }
 
 /// Metadata generated for each `Command` variant by `@derive(Bound)`.

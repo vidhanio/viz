@@ -32,9 +32,15 @@ fn badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, fg: ui.Color, bg: ui.Col
     v.text_box(key, text, .Hug, .Hug, st)
 }
 
-/// Primary accent button (Base16 `accent` fill, high-contrast ink).
+/// Picks high-contrast ink for a saturated button fill using linear-RGB relative luminance.
+priv fn contrast_on(bg: ui.Color) -> ui.Color {
+    let lum = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+    if lum > 0.34 { ui.Color.from_rgb(0x111216u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+}
+
+/// Primary accent button (Base16 `accent` fill with luminance-verified high-contrast ink).
 fn btn_primary<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
-    let fg = if t.dark { t.canvas } else { t.canvas }
+    let fg = contrast_on(t.accent)
     let hover = ui.Color.mix_srgb(t.accent, t.text_strong, 0.12)
     let pressed = ui.Color.mix_srgb(t.accent, t.canvas, 0.16)
     let st = v.style(ui.Style {

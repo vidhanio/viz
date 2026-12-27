@@ -28,7 +28,10 @@ pub struct Asking {
 pub fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Option<Asking> {
     let form: Option<viz.session.Form> = match q.kind {
         .Choice { choices } if choices.is_empty() => .None
-        .Choice { choices } => .Some(viz.session.Form.choose("", [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices]))
+        .Choice { choices } => .Some(viz.session.Form.choose(
+            std.text.join(std.text.split_whitespace(q.text), " "),
+            [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices],
+        ))
         .Form { schema } => viz.session.Form.parse(schema)
         .Url { url, .. } => .Some(viz.session.Form.choose(
             std.text.join(std.text.split_whitespace(q.text), " "),

@@ -39,24 +39,15 @@ priv fn watch(mut app: App) needs { viz.client.Daemon } {
     flush_sync(mut app)
 }
 
-/// Renders one headless desktop frame through `ui.app.Runner.open_headless` and verifies no errors.
-priv fn render_frame(mut app: App) needs { ui.WindowHost } {
-    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
-    defer runner.close()
-    let _ = runner.next(mut app, test_shell, test_draw, update)
-    assert runner.window(ui.app.MAIN) is .Some
-}
-
-priv fn test_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let spec = ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 920.0) }
-        theme: s.theme.window_theme()
-    }
-    sh.window_with(ui.app.MAIN, s.window_title(), spec)
-}
-
-priv fn test_draw(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) {
-    draw(s, mut v)
+/// Renders one headless desktop frame through `ui.Scene` + `ui.FakeShell` (pure CPU, no GPU required)
+/// and asserts the root layout bounds resolve cleanly.
+priv fn render_frame(mut app: App) {
+    let w = ui.Scene.open<Msg>(512u64, 1440.0, 920.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(ui.key("root")) else { assert false; return }
+    assert r.w == 1440.0 && r.h == 920.0
 }
 
 test "gui follows a conversation through file edits, undo, redo, questions and command palette" (seed: u64) {
@@ -64,7 +55,7 @@ test "gui follows a conversation through file edits, undo, redo, questions and c
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio, ui.WindowHost,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
@@ -128,7 +119,7 @@ test "gui inspects diffs across sources, quotes lines into the composer and comm
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio, ui.WindowHost,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
@@ -184,7 +175,7 @@ test "gui isolates drafts across tabs, filters sidebar and renders dark and ligh
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio, ui.WindowHost,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
     } {
         let config = one_repo()?
         provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
@@ -223,6 +214,60 @@ test "gui isolates drafts across tabs, filters sidebar and renders dark and ligh
             app.theme = Theme.from_palette(light)
             assert !app.theme.dark
             render_frame(mut app)
+        }
+    }
+}
+
+test "gui guards stale replies, CJK truncation, narrow auto-layout, /quit and delete confirmation" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let app = start_app("/repo")?
+            watch(mut app)
+
+            // Narrow tiled window with default Auto inspector keeps the center chat visible.
+            app.viewport = ui.Size { w: 860.0, h: 720.0 }
+            assert app.effective_inspector() is .Closed
+            let narrow_scene = ui.Scene.open<Msg>(512u64, 860.0, 720.0)
+            let sh = ui.FakeShell {}
+            narrow_scene.prefer(.Instant)
+            let _ = narrow_scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+            assert narrow_scene.rect_of(ui.key("root").child("workspace").child("center")) is .Some
+
+            // Non-ASCII CJK prompt (>64 bytes) truncates on valid UTF-8 boundary and resists double Enter.
+            let cjk = "这是一段超过六十四个字节的中文提示词用来验证不会在多字节字符中间截断导致崩溃"
+            let _ = app.editor.insert(cjk)
+            let sink = ui.Cmds.new<Msg>()
+            update(mut app, .Send { hurry: false }, mut sink)
+            let first_count = app.errands.len()
+            update(mut app, .Send { hurry: false }, mut sink)
+            assert app.errands.len() == first_count
+            // Even if the user types something else before .Created arrives, the captured CJK prompt is sent.
+            app.editor.set_text("unrelated later draft")
+            flush_sync(mut app)
+            watch(mut app)
+            assert app.model.turns.len() == 1
+            assert app.model.turns[0].turn.prompt == cjk
+            // Newer draft wasn't wiped by the delayed .Send .Done because editor text differed.
+            assert app.editor.text() == "unrelated later draft"
+
+            // Delete asks for explicit confirmation instead of immediately deleting.
+            step(mut app, .RunCommand(.Delete))
+            assert app.picker is .Some(PickerState { menu: .ConfirmDelete { .. }, .. })
+            step(mut app, .DismissPicker)
+
+            // Typing /quit emits a real Quit effect on cmds.
+            app.editor.set_text("/quit")
+            let quit_cmds = ui.Cmds.new<Msg>()
+            update(mut app, .Send { hurry: false }, mut quit_cmds)
+            let saw_quit = false
+            quit_cmds.drain() { move eff => if eff is .Quit { saw_quit = true } }
+            assert saw_quit
         }
     }
 }

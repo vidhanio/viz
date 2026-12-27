@@ -67,8 +67,11 @@ fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
                         let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.all(14.0) })
                         v.text("none", "No matching items", st)
                     } else {
-                        let cap = std.num.min(items.len(), 60u64)
-                        for i in 0..cap {
+                        let win_size = 40u64
+                        let total = items.len()
+                        let start = if total <= win_size { 0u64 } else if p.cursor >= win_size / 2 { std.num.min(p.cursor - win_size / 2, total - win_size) } else { 0u64 }
+                        let end = std.num.min(total, start + win_size)
+                        for i in start..end {
                             let item = items[i]
                             let here = i == p.cursor
                             let row_st = v.style(ui.Style {

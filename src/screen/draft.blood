@@ -4,7 +4,6 @@ namespace viz.screen
 
 /// CommonMark §5.2 caps ordered list markers at 9 digits.
 priv const MAX_ORDERED_DIGITS: u64 = 9
-priv const MAX_ORDERED: u64 = 999_999_999
 
 /// A semantic look for a run of the prompt, resolved by the composer against the theme.
 @derive(Copy, Eq, Show)
@@ -21,10 +20,6 @@ struct Look {
 /// A styled half-open byte range of the draft.
 @derive(Copy, Eq, Show)
 struct Mark { start: u64, end: u64, look: Look }
-
-/// The bytes to put at `caret`: `from..to` becomes `text`.
-@derive(Eq, Show)
-struct Newline { from: u64, to: u64, text: str }
 
 @derive(Copy, Eq, Show)
 enum Marker {
@@ -100,16 +95,6 @@ priv fn line_end(text: str, from: u64) -> u64 { std.bytes.find_byte(text, from, 
 
 priv fn add(mut marks: Vec<Mark>, start: u64, end: u64, look: Look) {
     if start < end { marks.push(Mark { start, end, look }) }
-}
-
-priv fn has_non_blank(bytes: [u8], from: u64, to: u64) -> bool {
-    let q = from
-    while q < to {
-        let b = bytes[q]
-        if b != ' ' && b != '\t' && b != '\r' { return true }
-        q += 1
-    }
-    false
 }
 
 priv fn in_code(code: [md.Span], start: u64, end: u64) -> bool {
@@ -269,25 +254,4 @@ priv fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
         i += 1
     }
     true
-}
-
-priv fn in_fence(text: str, line_start: u64) -> bool {
-    let bytes: [u8] = text
-    let open: u8 = 0
-    let want: u64 = 0
-    let pos = 0u64
-    while pos < line_start {
-        let end = line_end(text, pos)
-        let (ch, run, rest) = fence_run(bytes, pos, end)
-        if run >= 3 {
-            if want == 0 {
-                open = ch
-                want = if ch == '`' && std.bytes.find_byte(bytes, rest, end, 96u8) < end { 0 } else { run }
-            } else if ch == open && run >= want && fence_tail_blank(bytes, rest, end) {
-                want = 0
-            }
-        }
-        pos = if end < text.len { end + 1 } else { text.len }
-    }
-    want > 0
 }

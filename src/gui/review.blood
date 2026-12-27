@@ -91,14 +91,14 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
                 }
                 .Change(change) => {
                     draw_file_list(mut v, r, t)
-                    draw_selected_diff(mut v, r, change, t)
+                    draw_selected_diff(mut v, r, change, s.diff_full, t)
                 }
             }
         }
         // Inline Commit drawer or PR drawer above footer.
         if s.commit_drawer is .Some(d) {
             hairline_h(mut v, "cd_sep", t)
-            draw_commit_drawer(mut v, d, s.doing is .Some, t)
+            draw_commit_drawer(mut v, d, r.chosen().len(), s.doing is .Some, t)
         } else if s.pr_drawer is .Some(d) {
             hairline_h(mut v, "pd_sep", t)
             draw_pr_drawer(mut v, d, s.doing is .Some, t)
@@ -169,7 +169,7 @@ priv fn draw_file_list(mut v: ui.View<Msg>, r: viz.session.client.Review, t: The
     }
 }
 
-priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, change: viz.change.Change, t: Theme) {
+priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, change: viz.change.Change, diff_full: bool, t: Theme) {
     let .Some(.File(target)) = r.current() else { return }
     let parsed = viz.session.content.parse_change(change)
     let found = parsed.find({ df => df.file.path == target.path })
@@ -197,7 +197,7 @@ priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, ch
             v.text("nodiff", "Binary or omitted from patch", st)
             return
         }
-        let limit = std.num.min(df.rows.len(), 220u64)
+        let limit = if diff_full { df.rows.len() } else { std.num.min(df.rows.len(), 220u64) }
         v.col("drows", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
             for ri in 0..limit {
                 let row = df.rows[ri]
@@ -226,14 +226,15 @@ priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, ch
                 }
             }
             if df.rows.len() > limit {
-                let more = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.xy(10.0, 4.0) })
-                v.text("more", "… ${df.rows.len() - limit} more lines", more)
+                v.row("more_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                    btn_secondary(mut v, "show_all", "Show all ${df.rows.len()} lines", t, .ToggleDiffFull)
+                }
             }
         }
     }
 }
 
-priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, busy: bool, t: Theme) {
+priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, count: u64, busy: bool, t: Theme) {
     let f_st = v.style(ui.Style {
         font: font_ui()
         bg: .Some(t.canvas)
@@ -246,7 +247,7 @@ priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, busy: bool, t: 
     })
     v.col("commit_drawer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.row("ch", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            section_label(mut v, "lbl", "COMMIT ${viz.session.client.counted_files(d.paths.len())}", t)
+            section_label(mut v, "lbl", "COMMIT ${viz.session.client.counted_files(count)}", t)
             btn_ghost(mut v, "x", "×", false, t, .GitCommitClose)
         }
         v.field("cmsg", "Commit message…", d.message, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitCommitText(move m))
@@ -273,7 +274,8 @@ priv fn draw_pr_drawer(mut v: ui.View<Msg>, d: PrDrawer, busy: bool, t: Theme) {
             section_label(mut v, "lbl", if d.draft { "DRAFT PULL REQUEST" } else { "PULL REQUEST" }, t)
             btn_ghost(mut v, "x", "×", false, t, .GitPrClose)
         }
-        v.field("pmsg", "Title (line 1)…", d.text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrText(move m))
+        v.field("ptitle", "Pull request title…", d.title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrTitle(move m))
+        v.field("pbody", "Description (optional)…", d.body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrBody(move m))
         v.row("pacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
             btn_secondary(mut v, "draft", if busy { "Drafting…" } else { "AI Draft" }, t, .GitPrDraft)
             btn_primary(mut v, "go", if d.draft { "Open Draft PR" } else { "Open PR" }, t, .GitPrSubmit)

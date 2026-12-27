@@ -14,7 +14,7 @@ fn draw_composer(mut v: ui.View<Msg>, s: App) {
     v.col("comp_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 16.0 } }) { mut v =>
         // Inline @file or /command autocomplete popover above composer.
         if !suggestions.is_empty() {
-            draw_inline_autocomplete(mut v, suggestions, t)
+            draw_inline_autocomplete(mut v, suggestions, s.ac_cursor, t)
         }
         // Main floating squircle composer surface.
         let card = v.style(ui.Style {
@@ -82,10 +82,11 @@ priv fn draw_editor_surface(mut v: ui.View<Msg>, s: App) {
         match ev.kind {
             .Down { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => .Send(.ComposerInput(move ev))
             .Key { key, .. } => {
-                // Let window-level Cmd/Ctrl shortcuts (K, P, N, B, G, R, T, W, Q) pass up cleanly.
+                // Let window-level Cmd/Ctrl shortcuts (K, P, N, B, G, R, T, W, Q, Tab) and Shift+Tab pass up cleanly.
                 let accel = ev.mods.ctrl || ev.mods.cmd
-                let global = accel && match key {
-                    .Char { ch } => ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q'
+                let global = match key {
+                    .Tab => accel || ev.mods.shift
+                    .Char { ch } if accel => ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q'
                     _ => false
                 }
                 if global { .Pass } else { .Send(.ComposerInput(move ev)) }
@@ -134,8 +135,11 @@ priv fn draw_composer_bar(mut v: ui.View<Msg>, s: App) {
     }
 }
 
-priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client.Item], t: Theme) {
+priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client.Item], cursor: u64, t: Theme) {
     let shown = std.num.min(items.len(), 6u64)
+    let active_ix = if shown == 0 { 0u64 } else { std.num.min(cursor, items.len() - 1) }
+    let start = if active_ix >= shown { active_ix + 1 - shown } else { 0u64 }
+    let end = std.num.min(items.len(), start + shown)
     let card = v.style(ui.Style {
         bg: .Some(t.surface)
         border_w: 1.0
@@ -148,11 +152,12 @@ priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client
         shadow_alpha: if t.dark { 0.30 } else { 0.12 }
     })
     v.col("ac_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 2.0, style: card }) { mut v =>
-        for i in 0..shown {
+        for i in start..end {
             let item = items[i]
+            let here = i == active_ix
             let row_st = v.style(ui.Style {
-                bg: .Some(ui.Color.clear())
-                hover_bg: .Some(t.hover)
+                bg: .Some(if here { t.selected } else { ui.Color.clear() })
+                hover_bg: .Some(if here { t.selected } else { t.hover })
                 corners: .Squircle
                 radius: 6.0
                 pad: ui.Insets.xy(10.0, 5.0)
@@ -165,11 +170,7 @@ priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client
                     v.text("h", item.hint, h_st)
                 }
             }
-            match item.choice {
-                .File(path) => v.on_click(.AttachFile(path.clone()))
-                .Run(cmd) => v.on_click(.RunCommand(cmd))
-                _ => {}
-            }
+            v.on_click(.InlineChoose(i))
         }
     }
 }

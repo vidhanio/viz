@@ -108,7 +108,7 @@ tui *args: build
     ./viz send "$root" $'Check the client after a dropped connection.\npreview'; \
     timeout 8 ./viz wait "$root" >/dev/null; \
     set -- {{ args }}; \
-    if [ $# -eq 0 ]; then exec ./viz tui; fi; \
+    if [ $# -eq 0 ]; then ./viz tui; exit $?; fi; \
     [ "$1" = --capture ] || { echo "usage: just tui [--capture [WIDTH HEIGHT [KEY...]]]" >&2; exit 2; }; \
     shift; unset NO_COLOR HERDR_ENV; \
     tmux -S "$dir/mux" -f /dev/null new-session -d -x "${1:-140}" -y "${2:-34}" -s app bash -c 'export COLORTERM=truecolor; exec ./viz'; \
@@ -116,15 +116,21 @@ tui *args: build
     if [ $# -gt 2 ]; then shift 2; tmux -S "$dir/mux" -f /dev/null send-keys -t app -- "$@"; sleep .2; fi; \
     tmux -S "$dir/mux" -f /dev/null capture-pane -pt app ${ANSI:+-e}
 
-# Open a private desktop GUI demo, or render a PNG (`just gui --headless-render out.png --frames 3`)
+# Open a private desktop GUI demo, or render a PNG (`just gui --headless-daemon --headless-render out.png`)
 gui *args: build
     @unset VIZ_THREAD VIZ_CONFIG; \
+    orig="$PWD"; \
     dir=$(mktemp -d /tmp/viz-gui.XXXXXX); \
     export VIZ_DIR="$dir"; \
     trap 'kill "${pid:-}" 2>/dev/null || true; wait "${pid:-}" 2>/dev/null || true; [ -n "${KEEP:-}" ] && echo "kept $dir" >&2 || rm -rf "$dir"' EXIT; \
     cp {{ built }}/viz {{ built }}/harness "$dir/"; \
     [ -n "${THEME:-}" ] && cp "$(realpath "$THEME")" "$dir/theme.toml" || true; \
     printf '[harnesses.script]\nname = "Demo Agent"\ncommand = ["%s/harness"]\n' "$dir" >"$dir/config.toml"; \
+    gui_args=(); prev=""; \
+    for a in {{ args }}; do \
+      if [ "$prev" = "--headless-render" ] && [[ "$a" != /* ]]; then gui_args+=("$orig/$a"); else gui_args+=("$a"); fi; \
+      prev="$a"; \
+    done; \
     cd "$dir"; \
     ./viz serve >log 2>&1 & pid=$!; \
     for _ in {1..100}; do ./viz threads >/dev/null 2>&1 && break; kill -0 "$pid" || { cat log >&2; exit 1; }; sleep .05; done; \
@@ -136,4 +142,4 @@ gui *args: build
     timeout 8 ./viz wait "$other" >/dev/null; \
     ./viz send "$root" $'Check the client after a dropped connection.\npreview'; \
     timeout 8 ./viz wait "$root" >/dev/null; \
-    exec ./viz gui {{ args }}
+    ./viz gui "${gui_args[@]}"

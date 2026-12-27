@@ -22,6 +22,10 @@ fn App.menu_choices(s: App, menu: viz.session.client.Menu) -> Vec<viz.session.cl
             viz.session.client.Item { title: "Delete & remove worktree", hint: "If clean and merged", choice: .DeleteAndClear(thread) },
             viz.session.client.Item { title: "Delete thread only", hint: "Keep the worktree", choice: .DeleteOnly(thread) },
         ]
+        .ConfirmDelete { thread, title } => [
+            viz.session.client.Item { title: "Cancel", hint: "Keep thread", choice: .Cancel },
+            viz.session.client.Item { title: "Delete \"$title\"", hint: "Permanently removes history and snapshots", choice: .DeleteOnly(thread) },
+        ]
         .Commands => s.callable_commands()
         .Threads => [s.thread_choice(node.index) for node in viz.session.outline(s.model.threads)]
         .Harnesses => [viz.session.client.Item { title: s.model.name_of(id), hint: "$id", choice: .Harness(id.clone()) } for id in s.harnesses]
@@ -113,7 +117,7 @@ fn App.callable_commands(s: App) -> Vec<viz.session.client.Item> {
     let all = viz.session.client.palette()
     for c in s.model.commands {
         let desc = std.text.join(std.text.split_whitespace(c.description), " ")
-        let shown = if desc.len() > 64 { "${desc[..61]}…" } else { desc }
+        let shown = viz.session.client.truncate_utf8(desc, 64)
         all.push(viz.session.client.Item { title: "/${c.name}", hint: "$shown  (agent)", choice: .Call(c.clone()) })
     }
     all
@@ -159,5 +163,6 @@ fn menu_title(menu: viz.session.client.Menu) -> str {
         .PullRequest { draft, .. } => if draft { "Draft Pull Request" } else { "Open Pull Request" }
         .ConfirmClear { .. } => "Force Remove Worktree"
         .DeleteWorktree { .. } => "Delete Thread"
+        .ConfirmDelete { .. } => "Confirm Delete Thread"
     }
 }

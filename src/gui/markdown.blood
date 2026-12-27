@@ -197,7 +197,7 @@ priv fn draw_runs(mut v: ui.View<Msg>, key: str, runs: [viz.session.content.Run]
                         corners: .Capsule
                         pad: ui.Insets.xy(7.0, 2.0)
                     })
-                    let label = if url.len() > 48 { "${url[..45]}…" } else { url.clone() }
+                    let label = viz.session.client.truncate_utf8(url, 48)
                     v.button_box("lnk-$li", label, .Hug, .Fixed { pt: 20.0 }, link_st, .CopyText(url.clone()))
                 }
             }

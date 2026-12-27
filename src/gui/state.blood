@@ -23,15 +23,15 @@ struct PickerState {
 /// Inline commit composer drawer inside the Git inspector.
 struct CommitDrawer {
     seen: viz.git.Seen
-    paths: Vec<str>
     message: str = ""
 }
 
-/// Inline pull-request composer drawer inside the Git inspector.
+/// Inline pull-request composer drawer inside the Git inspector (separate title & body).
 struct PrDrawer {
     seen: viz.git.Seen
     draft: bool = false
-    text: str = ""
+    title: str = ""
+    body: str = ""
 }
 
 /// Complete desktop GUI state for one `viz` window.
@@ -55,18 +55,21 @@ pub struct App {
     pub worktree: Option<viz.git.NewWorktree> = .None
     pub offered: Vec<viz.settings.Setting> = []
     pub wanted: Option<viz.session.client.Wanted> = .None
+    pub wanted_thread: Option<viz.types.ThreadId> = .None
     pub fresh: Vec<viz.settings.Pick> = []
 
     /// Layout & presentation state.
     pub viewport: ui.Size = ui.Size { w: 1440.0, h: 920.0 }
     pub sidebar_open: bool = true
     pub sidebar_filter: str = ""
-    pub inspector: InspectorTab = .Session
+    pub inspector: InspectorTab = .Auto
     pub inspector_full: bool = false
+    pub diff_full: bool = false
     pub details: bool = false
     pub expanded: Vec<str> = []
     pub picker: Option<PickerState> = .None
     pub finding: Option<Finding> = .None
+    pub ac_cursor: u64 = 0
     pub naming: Option<viz.protocol.Request> = .None
     pub commit_drawer: Option<CommitDrawer> = .None
     pub pr_drawer: Option<PrDrawer> = .None
@@ -74,12 +77,18 @@ pub struct App {
     pub ime_preedit: str = ""
     pub composer_focused: bool = true
 
-    /// In-flight deeds, queued host errands, and clipboard handoff.
+    /// Stale-reply guards & in-flight request tracking.
+    pub creating_draft: Option<viz.protocol.Written> = .None
+    pub show_seq: u64 = 0
+    pub checkout_seq: u64 = 0
+    pub diff_seq: u64 = 0
+    pub git_in_flight: bool = false
     pub doing: Option<viz.protocol.Request> = .None
     pub errands: Vec<Errand> = []
     pub clipboard_write: Option<str> = .None
     pub want_paste: bool = false
     pub drafted_over: str = ""
+    pub pr_drafted_over: str = ""
     pub messages: Map<viz.types.ThreadId, str> = Map.new()
     pub pr_drafts: Map<viz.types.ThreadId, str> = Map.new()
 
@@ -132,6 +141,24 @@ fn App.is_expanded(s: App, key: str) -> bool { s.details || s.expanded.contains(
 /// Whether the window is narrow enough that the right inspector should take full workspace width.
 fn App.is_narrow(s: App) -> bool { s.viewport.w < 1040.0 }
 
+/// Effective inspector tab taking narrow-window `Auto` behavior into account so the chat never vanishes.
+fn App.effective_inspector(s: App) -> InspectorTab {
+    match s.inspector {
+        .Auto => if s.is_narrow() { .Closed } else { .Session }
+        other => other
+    }
+}
+
+/// Stable `ui.Id` for the prompt composer surface (for `cmds.focus`).
+fn composer_id() -> ui.Id {
+    ui.key("root").child("workspace").child("center").child("comp_wrap").child("comp_card").child("editor_box")
+}
+
+/// Stable `ui.Id` for the modal picker search/argument input (for `cmds.focus`).
+fn picker_field_id() -> ui.Id {
+    ui.key("root").child("picker_backdrop").child("picker_card").child("pq_wrap").child("pq")
+}
+
 /// Window title reflecting the active thread or workspace directory.
 fn App.window_title(s: App) -> str {
     if s.model.current() is .Some(i) {
@@ -144,23 +171,39 @@ fn App.window_title(s: App) -> str {
 }
 
 /// Queues an asynchronous daemon request on the errand channel.
-fn App.enqueue(mut s: App, request: viz.protocol.Request, after: viz.session.client.After = .Nothing) {
-    s.errands.push(.Ask { request: request.clone(), after })
+fn App.enqueue(mut s: App, request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0) {
+    s.errands.push(.Ask { request: request.clone(), after, seq })
+}
+
+/// Persists any open Git commit/PR drawer text back into per-thread maps before closing.
+fn App.save_git_drawers(mut s: App) {
+    let .Some(thread) = s.model.active else { return }
+    if s.commit_drawer is .Some(d) { s.messages.insert(thread, d.message.clone()) }
+    if s.pr_drawer is .Some(d) {
+        let joined = if d.body.is_empty() { d.title.clone() } else { "${d.title}\n\n${d.body}" }
+        s.pr_drafts.insert(thread, joined)
+    }
 }
 
 /// Switches to `next`, saving the current draft in `model` and restoring the target's draft.
 fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.picker = .None
+    if s.model.active == next { return }
+    s.save_git_drawers()
     s.commit_drawer = .None
     s.pr_drawer = .None
-    if s.model.active == next { return }
     let draft = s.model.select(next, s.editor.written())
     s.editor = viz.session.edit.Editor.of(draft)
+    s.wanted = .None
+    s.wanted_thread = .None
     s.recalled = .None
     s.finding = .None
+    s.ac_cursor = 0
     s.asking = .None
     s.unsure = .None
     s.toast = .None
+    s.diff_full = false
+    s.git_in_flight = false
     s.expanded.clear()
     s.review = viz.session.client.Review {}
 }

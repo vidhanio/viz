@@ -81,8 +81,8 @@ priv fn draw_thread_row(mut v: ui.View<Msg>, s: App, node: viz.session.Node) {
     let title_st = v.style(ui.Style { font: if selected { font_ui_semibold() } else { font_ui_medium() }, color: .Some(title_color) })
     let time_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
     let sub_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
-    let shown_title = truncate(thread.title, 26)
-    let shown_about = truncate(s.model.about(thread), 32)
+    let shown_title = viz.session.client.truncate_utf8(thread.title, 26)
+    let shown_about = viz.session.client.truncate_utf8(s.model.about(thread), 32)
     v.col("thr-${thread.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st }) { mut v =>
         v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
             match sign {
@@ -137,8 +137,4 @@ priv fn limit_color(used: viz.limits.Percent, t: Theme) -> ui.Color {
         .Warn => t.warn
         .Normal => t.accent
     }
-}
-
-priv fn truncate(s: str, max: u64) -> str {
-    if s.len() <= max { s.clone() } else { "${s[..s.floor_char_boundary(max - 1)]}…" }
 }

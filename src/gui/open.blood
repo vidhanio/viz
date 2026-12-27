@@ -48,23 +48,38 @@ pub fn open(
 
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
-    let errands = std.sync.Channel.unbounded<Errand>()
-    defer std.sync.Channel.release(move errands)
+    // Separate interactive FIFO lane from slow Git/hook lane so a slow commit never blocks Stop or Send.
+    let fast_errands = std.sync.Channel.unbounded<Errand>()
+    defer std.sync.Channel.release(move fast_errands)
+    let slow_errands = std.sync.Channel.unbounded<Errand>()
+    defer std.sync.Channel.release(move slow_errands)
 
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     runner.set_quit_policy(.LastWindowClosed)
 
+    let exit_code: u8 = 0u8
     scope {
         let listener = fork { run_stream(inbox) }
-        let worker_a = fork { run_errands(errands, inbox) }
-        let worker_b = fork { run_errands(errands, inbox) }
+        let fast_worker = fork { run_errands(fast_errands, inbox) }
+        let slow_worker = fork { run_errands(slow_errands, inbox) }
 
         let rendered = 0u64
+        let focused_initial = false
         while runner.next(mut app, declare_shell, draw_window, update) {
+            if runner.open_error_count() > 0u64 {
+                exit_code = 2u8
+                break
+            }
+            if !focused_initial && screenshot is .None {
+                focused_initial = true
+                let _ = runner.send(mut app, ui.app.MAIN, .FocusComposer, update)
+            }
             app.now = now_moment()
             drain_inbox(inbox, mut app, mut runner)
-            for errand in std.mem.take(mut app.errands) { let _ = errands.send(errand.clone()) }
+            for errand in std.mem.take(mut app.errands) {
+                if is_slow_errand(errand) { let _ = slow_errands.send(errand.clone()) } else { let _ = fast_errands.send(errand.clone()) }
+            }
             sync_clipboard(mut app, mut runner)
             if screenshot is .Some(path) {
                 rendered += 1
@@ -79,12 +94,20 @@ pub fn open(
         }
 
         inbox.close()
-        errands.close()
+        fast_errands.close()
+        slow_errands.close()
         std.tasks.Task.cancel(move listener)
-        std.tasks.Task.cancel(move worker_a)
-        std.tasks.Task.cancel(move worker_b)
+        std.tasks.Task.cancel(move fast_worker)
+        std.tasks.Task.cancel(move slow_worker)
     }
-    0u8
+    exit_code
+}
+
+priv fn is_slow_errand(e: Errand) -> bool {
+    match e {
+        .Ask { request: .To { ask, .. }, .. } => viz.session.client.is_deed(ask) || ask is .Checkout { .. } | .Look { .. }
+        _ => false
+    }
 }
 
 /// Synchronously runs queued errands for up to 4 rounds (used to populate headless screenshots & tests).
@@ -95,9 +118,9 @@ fn flush_sync(mut app: App) needs { viz.client.Daemon } {
         if batch.is_empty() { break }
         for errand in batch {
             match errand {
-                .Ask { request, after } => {
+                .Ask { request, after, seq } => {
                     let reply = try viz.client.Daemon.ask(request)
-                    update(mut app, .Answered { request: request.clone(), after, reply }, mut sink)
+                    update(mut app, .Answered { request: request.clone(), after, seq, reply }, mut sink)
                 }
             }
         }
@@ -114,8 +137,13 @@ priv fn declare_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     sh.window_with(ui.app.MAIN, s.window_title(), spec)
     sh.on_change(|info| Msg.WindowChanged(info))
-    // Keep relative timestamps, elapsed timers, and background channel drains snappy.
-    sh.every("pulse", std.time.millis(80), .Tick)
+    // Tick faster while work is active, gently while idle.
+    let pace = if s.model.running_since() is .Some || s.doing is .Some || s.git_in_flight || s.creating_draft is .Some {
+        std.time.millis(120)
+    } else {
+        std.time.millis(500)
+    }
+    sh.every("pulse", pace, .Tick)
 }
 
 priv fn draw_window(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) {
@@ -164,9 +192,9 @@ priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<M
     loop {
         let .Ok(errand) = try errands.recv() else { return }
         match errand {
-            .Ask { request, after } => {
+            .Ask { request, after, seq } => {
                 let reply = try viz.client.Daemon.ask(request)
-                if inbox.send(.Answered { request, after, reply }).is_err() { return }
+                if inbox.send(.Answered { request, after, seq, reply }).is_err() { return }
             }
         }
     }

@@ -103,8 +103,10 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                         btn_secondary(mut v, "prev", "Prev", t, .AnswerTab(true))
                         btn_secondary(mut v, "next", "Next", t, .AnswerTab(false))
                     }
-                    let submit_lbl = if a.form.at + 1 < a.form.fields.len() { "Continue" } else { "Submit" }
-                    btn_primary(mut v, "submit", submit_lbl, t, .AnswerSubmit)
+                    if a.typing() || field.kind is .Many {
+                        let submit_lbl = if a.form.at + 1 < a.form.fields.len() { "Continue" } else { "Submit" }
+                        btn_primary(mut v, "submit", submit_lbl, t, .AnswerSubmit)
+                    }
                 }
             }
         }

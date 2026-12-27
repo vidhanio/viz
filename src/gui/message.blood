@@ -2,13 +2,13 @@
 /// Keeps every user interaction, daemon completion, and timer tick explicit and testable.
 namespace viz.gui
 
-/// Right-hand inspector tab selection.
+/// Right-hand inspector tab selection (`Auto` shows Session on wide windows and hides below 1040pt).
 @derive(Copy, Eq, Show)
-pub enum InspectorTab { Closed, Session, Git }
+pub enum InspectorTab { Auto, Closed, Session, Git }
 
 /// Background work handed off from `update` to the GUI's worker tasks.
 enum Errand {
-    Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing }
+    Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0 }
 }
 
 /// Top-level message enum delivered to `viz.gui.update`.
@@ -19,6 +19,7 @@ pub enum Msg {
     Answered {
         request: viz.protocol.Request
         after: viz.session.client.After
+        seq: u64 = 0
         reply: std.Result<viz.protocol.Reply, viz.client.Error>
     }
     /// Periodic tick for relative timestamps and running turn elapsed timers.
@@ -50,6 +51,7 @@ pub enum Msg {
     UnsendFollowup
     RemoveAttachment(u64)
     AttachFile(str)
+    InlineChoose(u64)
     PasteText(str)
     RequestPaste
     RecallPrompt(bool)
@@ -90,9 +92,11 @@ pub enum Msg {
     GitClear(bool)
     GitPrOpen(bool)
     GitPrDraft
-    GitPrText(str)
+    GitPrTitle(str)
+    GitPrBody(str)
     GitPrSubmit
     GitPrClose
     GitResolveConflicts
     GitRefresh
+    ToggleDiffFull
 }

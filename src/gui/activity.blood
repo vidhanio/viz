@@ -32,7 +32,7 @@ fn draw_tool(
     })
     let title = act.title()
     let first_line = if title.is_empty() { "Tool" } else { std.text.lines(title)[0] }
-    let summary = if first_line.len() > 86 { "${first_line[..83]}…" } else { first_line }
+    let summary = viz.session.client.truncate_utf8(first_line, 86)
     let caret = if !has_body { "" } else if open { "▾" } else { "▸" }
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
@@ -64,7 +64,7 @@ fn draw_tool(
                 if output is .Some(out) {
                     let trimmed = std.text.trim_end(out)
                     if !trimmed.is_empty() {
-                        let shown = if trimmed.len() > 2400 { "${trimmed[..2400]}\n… (truncated)" } else { trimmed }
+                        let shown = if trimmed.len() > 2400 { "${viz.session.client.truncate_utf8(trimmed, 2400)}\n(truncated)" } else { trimmed }
                         let out_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
                         v.text_box("out", shown, .Fill, .Hug, out_st)
                     }
@@ -139,7 +139,7 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
         pad: ui.Insets.xy(8.0, 4.0)
     })
     let first_line = std.text.lines(trimmed)[0]
-    let preview = if first_line.len() > 72 { "${first_line[..69]}…" } else { first_line }
+    let preview = viz.session.client.truncate_utf8(first_line, 72)
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: pill }) { mut v =>
             status_dot(mut v, "dot", t.thought, 6.0)

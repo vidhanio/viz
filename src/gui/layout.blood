@@ -13,7 +13,8 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
                 draw_sidebar(mut v, s)
                 hairline_v(mut v, "sb_div", t)
             }
-            let show_inspector = !(s.inspector is .Closed)
+            let active_insp = s.effective_inspector()
+            let show_inspector = !(active_insp is .Closed)
             let hide_center = show_inspector && (s.inspector_full || s.is_narrow())
             if !hide_center {
                 v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -28,15 +29,15 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
                 let insp_bg = v.style(ui.Style { bg: .Some(t.sidebar) })
                 let insp_w: ui.Sizing = if hide_center {
                     .Fill
-                } else if s.inspector is .Git {
+                } else if active_insp is .Git {
                     .Fixed { pt: 440.0 }
                 } else {
                     .Fixed { pt: 300.0 }
                 }
                 v.col("inspector", ui.Box { w: insp_w, h: .Fill, style: insp_bg }) { mut v =>
-                    match s.inspector {
+                    match active_insp {
                         .Git => draw_git_inspector(mut v, s)
-                        .Session => draw_session_inspector(mut v, s)
+                        .Session | .Auto => draw_session_inspector(mut v, s)
                         .Closed => {}
                     }
                 }
