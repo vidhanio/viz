@@ -3,6 +3,7 @@
   buildBloodPackage,
   git,
   makeWrapper,
+  procps,
   tzdata,
 }:
 buildBloodPackage {
@@ -23,7 +24,10 @@ buildBloodPackage {
   };
 
   nativeBuildInputs = [ makeWrapper ];
-  nativeCheckInputs = [ git ];
+  nativeCheckInputs = [
+    git
+    procps
+  ];
 
   # Blood's time package looks in /usr/share/zoneinfo and the sandbox has no system zones. Not in `postPatch`, or any
   # change to the source would fetch the packages again.
@@ -33,7 +37,13 @@ buildBloodPackage {
   '';
 
   postInstall = ''
-    wrapProgram $out/bin/viz --suffix PATH : "${lib.makeBinPath [ git ]}"
+    wrapProgram $out/bin/viz --suffix PATH : "${
+      lib.makeBinPath [
+        git
+        # `ps` tells what is left of a Git operation that was cut short.
+        procps
+      ]
+    }"
   '';
 
   doInstallCheck = true;
