@@ -1,0 +1,139 @@
+namespace discord
+
+priv const TOKEN: str = "bot-token-123"
+priv const READY: str = r#"{"op":0,"s":1,"t":"READY","d":{"v":10,"session_id":"sess-1","resume_gateway_url":"wss://resume.example/","user":{"id":"9"}}}"#
+priv const RESUMED: str = r#"{"op":0,"s":2,"t":"RESUMED","d":{"_trace":[]}}"#
+priv const ASKED_BEAT: str = r#"{"op":1,"d":null}"#
+priv const RECONNECT: str = r#"{"op":7,"d":null}"#
+priv const INVALID: str = r#"{"op":9,"d":false}"#
+/// A heartbeat each second. With the jitter of `connected` the first is due after half of one.
+priv const HELLO: str = r#"{"op":10,"d":{"heartbeat_interval":1000}}"#
+priv const ACK: str = r#"{"op":11}"#
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn unconnected(jitter: f64 = 0.5) -> Session { Session.new(std.Redacted.new<str>(TOKEN.clone()), Intents { direct_messages: true }, jitter) }
+
+/// A session that Discord has welcomed, with nothing left to send.
+priv fn connected() -> Session {
+    let s = unconnected()
+    let _ = s.receive(HELLO, 0)
+    let _ = s.receive(READY, 1)
+    let _ = s.take_output()
+    s
+}
+
+/// What it has to send, by how each frame begins.
+priv fn ops(mut s: Session) -> Vec<str> { [frame[..8].clone() for frame in s.take_output()] }
+
+priv const BEAT: str = "{\"op\":1,"
+priv const IDENTIFY: str = "{\"op\":2,"
+priv const RESUME: str = "{\"op\":6,"
+
+test "a hello is answered with who it is and what it wants to hear, and sets when to beat" {
+    let s = unconnected()
+    assert s.next_deadline() is .None && s.receive(r#"{"op":10,"d":{"heartbeat_interval":40000}}"#, SECOND) is .None
+    assert s.next_deadline() == .Some(21 * SECOND)
+    assert s.take_output() == [r#"{"op":2,"d":{"token":"bot-token-123","intents":4096,"properties":{"os":"linux","browser":"viz","device":"viz"}}}"#]
+    // Without jitter it is due at once.
+    let s = unconnected(0.0)
+    assert s.receive(HELLO, 100) is .None && s.next_deadline() == .Some(100)
+}
+
+test "a session Discord knows is resumed where it was, and one that it gave up starts anew after a while" {
+    let s = connected()
+    assert s.resume_url() == .Some("wss://resume.example/")
+    assert s.receive(RESUMED, 2) == .Some(.Resumed)
+    assert s.receive(RECONNECT, 3) == .Some(.Reconnect { fresh: false, after_ms: 0 }) && s.next_deadline() is .None
+    let _ = s.receive(HELLO, 4)
+    assert s.take_output() == [r#"{"op":6,"d":{"token":"bot-token-123","session_id":"sess-1","seq":2}}"#]
+
+    assert s.receive(r#"{"op":9,"d":true}"#, 5) == .Some(.Reconnect { fresh: false, after_ms: 0 }) && s.resume_url() is .Some(_)
+    assert s.receive(INVALID, 6) is .Some(.Reconnect { fresh: true, after_ms }) && after_ms >= 1000 && after_ms <= 5000
+    let _ = s.receive(HELLO, 7)
+    assert s.resume_url() is .None && ops(mut s) == [IDENTIFY]
+}
+
+test "how a connection closed says whether to resume, start anew or give up" {
+    for code in [Option<u16>.None, .Some(1000), .Some(4000), .Some(4008)] {
+        let s = connected()
+        assert s.closed(code) == .Some(.Reconnect { fresh: false, after_ms: 0 }) && s.resume_url() is .Some(_)
+    }
+    for code in [4007u16, 4009] {
+        let s = connected()
+        assert s.closed(.Some(code)) == .Some(.Reconnect { fresh: true, after_ms: 0 }) && s.resume_url() is .None
+    }
+    let ends: Vec<(u16, Fatal)> = [
+        (4004, .InvalidToken), (4010, .InvalidShard), (4011, .ShardingRequired), (4012, .InvalidVersion), (4013, .InvalidIntents), (4014, .DisallowedIntents),
+    ]
+    for (code, reason) in ends {
+        let s = connected()
+        let event = s.closed(.Some(code))
+        assert event == .Some(.Fatal { reason }) && !"$event".contains(TOKEN) && !"$reason".is_empty()
+    }
+}
+
+test "it beats on time with the last it heard, and one that isn't answered means the connection is dead" {
+    let s = connected()
+    assert s.tick(SECOND / 2 - 1) is .None && s.take_output().is_empty()
+    assert s.tick(SECOND / 2) is .None && s.take_output() == [r#"{"op":1,"d":1}"#] && s.next_deadline() == .Some(3 * SECOND / 2)
+    assert s.receive(ACK, SECOND) is .None && s.tick(3 * SECOND / 2) is .None && ops(mut s) == [BEAT]
+    assert s.tick(5 * SECOND / 2) == .Some(.Reconnect { fresh: false, after_ms: 0 }) && s.take_output().is_empty() && s.next_deadline() is .None
+
+    // Discord may ask for one, which has to be answered as well.
+    let s = connected()
+    assert s.receive(ASKED_BEAT, 2) is .None && ops(mut s) == [BEAT]
+    assert s.tick(SECOND / 2) == .Some(.Reconnect { fresh: false, after_ms: 0 })
+}
+
+test "whatever happens, it resumes only what Discord still knows, and is silent once it gave up" (seed: u64) {
+    verify.property(name: "gateway_session", seed: seed, trials: 300) { mut t =>
+        let s = unconnected()
+        let (known, open, waiting) = (false, false, false)
+        let now = 0u64
+        for _ in 0..t.uint_span(1, 20) {
+            now += 1
+            let ok = match t.pick(9) {
+                0 => { let _ = s.receive(HELLO, now); open = true; waiting = false; ops(mut s) == [if known { RESUME } else { IDENTIFY }] }
+                1 => { known = true; s.receive(READY, now) is .Some(.Ready { .. }) }
+                2 => { waiting = false; s.receive(ACK, now) is .None }
+                3 => { open = false; s.receive(RECONNECT, now) is .Some(.Reconnect { fresh: false, .. }) }
+                4 => { open = false; known = false; s.receive(INVALID, now) is .Some(.Reconnect { fresh: true, .. }) }
+                5 => { open = false; s.closed(.Some(4000)) is .Some(.Reconnect { fresh: false, .. }) }
+                6 => { open = false; known = false; s.closed(.Some(4009)) is .Some(.Reconnect { fresh: true, .. }) }
+                7 => {
+                    if s.next_deadline() is .Some(due) { now = std.num.max(now, due) }
+                    let event = s.tick(now)
+                    let dead = open && waiting
+                    let beats = open && !waiting
+                    waiting = beats || waiting && !dead
+                    open = open && !dead
+                    (event is .Some(.Reconnect { fresh: false, .. })) == dead && ops(mut s) == (if beats { [BEAT] } else { [] })
+                }
+                _ => {
+                    if !(s.closed(.Some(4004)) is .Some(.Fatal { .. })) { return false }
+                    for frame in [HELLO, READY, ASKED_BEAT, RECONNECT, INVALID] { if s.receive(frame, now) is .Some(_) { return false } }
+                    return s.tick(now + SECOND) is .None && s.closed(.None) is .None && s.next_deadline() is .None && s.take_output().is_empty()
+                }
+            }
+            if !ok || !s.take_output().is_empty() || (s.next_deadline() is .Some(_)) != open { return false }
+        }
+        true
+    }
+}
+
+test "a message is read whoever wrote it, and what makes no sense is passed over" {
+    let s = connected()
+    let direct = r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{"id":"11","channel_id":"123","author":{"id":"42","bot":false},"content":"hello","attachments":[]}}"#
+    let .Some(.MessageCreate(m)) = s.receive(direct, 2) else { assert false; return }
+    assert m.id == MessageId.from_str("11")? && m.channel_id == ChannelId.from_str("123")? && m.guild_id is .None && m.author.id == UserId.from_str("42")? && !m.author.bot && m.content == "hello"
+    let guild = r#"{"op":0,"s":4,"t":"MESSAGE_CREATE","d":{"id":"12","channel_id":"123","guild_id":"77","author":{"id":"42","bot":true},"content":"","attachments":[]}}"#
+    let .Some(.MessageCreate(m)) = s.receive(guild, 2) else { assert false; return }
+    assert m.guild_id == .Some(GuildId.from_str("77")?) && m.author.bot
+    for odd in [
+        "not json", r#"{"op":99,"d":{"x":1}}"#, r#"{"op":0,"s":5,"t":"TYPING_START","d":{}}"#,
+        r#"{"op":0,"s":6,"t":"MESSAGE_CREATE","d":{"id":"x","channel_id":"123","author":{"id":"1"},"content":"no"}}"#,
+    ] { assert s.receive(odd, 3) is .None }
+    // They count all the same.
+    let _ = s.receive(ASKED_BEAT, 4)
+    assert s.take_output() == [r#"{"op":1,"d":6}"#]
+}
