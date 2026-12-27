@@ -2,39 +2,59 @@
 
 Read this before writing or changing a test, or when the gate says something odd.
 
-## Rule: zero unit tests — only end-to-end tests
+## Rule
 
-Every test in this repository is a **Blood end-to-end test** driving the whole system through a real user or daemon boundary.
-Do **not** write unit tests for internal modules, helpers, parsers, or isolated structs. Test every feature, bug fix, edge case, and
-failure mode end-to-end through one of the E2E suites:
+**Test a promise at the lowest place that can break it. If the promise is about parts working together, tell a story.**
 
-The CLI suites drive `viz.command` through `viz.daemon.InMemory`, with the workspace, SQLite, Git and scripted ACP agents.
-The screen suites use the same daemon with keystrokes and rendered `tui.TestApp` frames. Shared drivers live in
-`src/daemon/cli_helpers_tests.blood` and `src/screen/helpers_tests.blood`. All `*_tests.blood` files belong to the test batch.
+| Kind | Where | What it covers |
+|---|---|---|
+| Module test | `foo_tests.blood` beside `foo.blood` | Parsers, codecs, state machines and limits: whatever a module promises by itself |
+| Contract test | Beside the service, as in `src/git/effect_tests.blood` | One suite, run against both a stand-in and the real thing, so that stories can trust the stand-in |
+| Story | `src/daemon/stories/`, `src/screen/stories/` | The whole of viz, as its user, an agent or the system meets it |
 
-| Suite under `src/` | Boundary tested end-to-end |
+Every feature still needs a story. A module test comes on top, where a story would be slow to reach a case or vague about what broke.
+
+Don't:
+
+- test a `priv` helper that its callers cover;
+- make anything `pub`, or add a service, only for a test;
+- fake what runs in memory anyway: SQLite, `MemFs`, the workspace, the ACP scripts;
+- model a toy: a model that never calls the real code proves nothing about it;
+- assert colours, whole frames or the prose of a log line where there is a value that means the same.
+
+The gate's `beside` step holds module tests to this. One needs the file it tests beside it, and may not name `viz.daemon` or start an
+`InMemory`. Outside `src/screen` and `src/command` it may not name those two either.
+
+## Stories
+
+The CLI stories drive `viz.command` through `viz.daemon.InMemory`, with the workspace, SQLite, Git and scripted ACP agents.
+The screen stories use the same daemon with keystrokes and rendered `tui.TestApp` frames. Shared drivers live in
+`src/daemon/stories/cli_helpers_tests.blood` and `src/screen/stories/helpers_tests.blood`. Stories keep the namespace of their parent.
+All `*_tests.blood` files belong to the test batch.
+
+| Story under `src/` | Boundary tested end-to-end |
 |---|---|
-| `daemon/sessions_tests.blood` | CLI turns, steering, ACP v1 and v2, permissions, harness settings and presets |
-| `daemon/orchestration_tests.blood` | Child threads, bots, timers, restart, tree costs and usage limits |
-| `daemon/history_tests.blood` | Search, undo and redo, child sessions, bounded output and paging |
-| `daemon/checkout_tests.blood` | Worktrees, diffs, commit, push, pull and failure sweeps |
-| `daemon/land_tests.blood` | Landing, clearing, pull requests, retries and recovery |
-| `daemon/attachments_tests.blood` | Files, images, size limits and file search |
-| `daemon/commands_tests.blood` | CLI coverage and daemon round trips for the request vocabulary |
-| `screen/conversation_tests.blood` | Prompts, retries, bot chat, forms, models, commands, plans and notices |
-| `screen/composer_tests.blood` | Selection, clipboard, external editor, Markdown and list continuation |
-| `screen/git_panel_tests.blood` | Git panel, mouse, commits, worktrees, landing and pull requests |
-| `screen/threads_tests.blood` | Tabs, remote threads, archiving, questions, costs and limits |
-| `screen/attachments_tests.blood` | File mentions, pictures, clipboard protocols and terminal replies |
-| `screen/history_tests.blood` | Paging, scrolling, tool output, child sessions and turn timing |
-| `daemon/machines_tests.blood` | Two daemons linked via `Links.InMemory`, including fault sweeps |
-| `daemon/discord_tests.blood` | Bots, CLI and `discord.Town.Memory`, plus optional live Discord |
-| `daemon/serve_tests.blood` | Real Unix socket, SQLite, subprocess harnesses, signals and restarts |
-| `daemon/serve_git_tests.blood`, `daemon/serve_worktrees_tests.blood` | Real Git and worktree scenarios run by the same socket and restart test |
-| `daemon/move_tests.blood` | Two in-memory daemons moving a branch between real repositories via `Git.Program` |
-| `daemon/providers_tests.blood` | Daemon polling local HTTP providers and notifying clients |
-| `daemon/ssh_tests.blood` | Two built binaries and a private `sshd` (gate `ssh`) |
-| `daemon/terminal_tests.blood` | Built TUI in private `tmux` with theme, clipboard, `$EDITOR`, mouse, resize and Herdr (gate `tui`) |
+| `daemon/stories/sessions_tests.blood` | CLI turns, steering, ACP v1 and v2, permissions, harness settings and presets |
+| `daemon/stories/orchestration_tests.blood` | Child threads, bots, timers, restart, tree costs and usage limits |
+| `daemon/stories/history_tests.blood` | Search, undo and redo, child sessions, bounded output and paging |
+| `daemon/stories/checkout_tests.blood` | Worktrees, diffs, commit, push, pull and failure sweeps |
+| `daemon/stories/land_tests.blood` | Landing, clearing, pull requests, retries and recovery |
+| `daemon/stories/attachments_tests.blood` | Files, images, size limits and file search |
+| `daemon/stories/commands_tests.blood` | CLI coverage and daemon round trips for the request vocabulary |
+| `screen/stories/conversation_tests.blood` | Prompts, retries, bot chat, forms, models, commands, plans and notices |
+| `screen/stories/composer_tests.blood` | Selection, clipboard, external editor, Markdown and list continuation |
+| `screen/stories/git_panel_tests.blood` | Git panel, mouse, commits, worktrees, landing and pull requests |
+| `screen/stories/threads_tests.blood` | Tabs, remote threads, archiving, questions, costs and limits |
+| `screen/stories/attachments_tests.blood` | File mentions, pictures, clipboard protocols and terminal replies |
+| `screen/stories/history_tests.blood` | Paging, scrolling, tool output, child sessions and turn timing |
+| `daemon/stories/machines_tests.blood` | Two daemons linked via `Links.InMemory`, including fault sweeps |
+| `daemon/stories/discord_tests.blood` | Bots, CLI and `discord.Town.Memory`, plus optional live Discord |
+| `daemon/stories/serve_tests.blood` | Real Unix socket, SQLite, subprocess harnesses, signals and restarts |
+| `daemon/stories/serve_git_tests.blood`, `daemon/stories/serve_worktrees_tests.blood` | Real Git and worktree scenarios run by the same socket and restart test |
+| `daemon/stories/move_tests.blood` | Two in-memory daemons moving a branch between real repositories via `Git.Program` |
+| `daemon/stories/providers_tests.blood` | Daemon polling local HTTP providers and notifying clients |
+| `daemon/stories/ssh_tests.blood` | Two built binaries and a private `sshd` (gate `ssh`) |
+| `daemon/stories/terminal_tests.blood` | Built TUI in private `tmux` with theme, clipboard, `$EDITOR`, mouse, resize and Herdr (gate `tui`) |
 
 What only an installed binary can show (such as `SIGKILL` recovery) lives in `installCheckPhase` of `nix/viz.nix`.
 
@@ -47,7 +67,7 @@ What only an installed binary can show (such as `SIGKILL` recovery) lives in `in
   Omit the keys for the initial frame. Set `ANSI=1` to inspect colours and `THEME=FILE` to try a theme.toml. Run `tools/tui` to explore by hand.
 - `tools/gate --deep` also asks the real Discord if `.discord-test/` in the main checkout, which Git ignores, holds
   `ava.token`, `ben.token` and `channel` (or `DISCORD_TEST_DIR` names another place). It posts a few messages there. Otherwise it says `skip`.
-- All tests are written in Blood. Shell is only for spawning real external programs (`sshd`, `tmux`) inside those Blood E2E tests.
+- All tests are written in Blood. Shell is only for real external programs (`git`, `sshd`, `tmux`), started from those tests.
 - Tests run one after another, on one core, and most of a simulated story's time goes into opening its database. So don't tell a story twice:
   a sweep over failures splits them among its seeds, as in `machines_tests.blood`, and keeps one database that
   `viz.store.wipe_for_tests` empties for each round. `--slowest 20` shows where the time goes.
@@ -57,7 +77,7 @@ What only an installed binary can show (such as `SIGKILL` recovery) lives in `in
   Remove unused production exports or narrow their visibility.
 - `unmarked_copy` surfaces one struct at a time, from the inside out. Fix and rerun until it stops.
 - Suspicious of an easy `ok`? Check that the file was loaded: `blood map 'viz.name.*'` must list your functions.
-- When you check something by hand twice, make it an E2E test.
+- When you check something by hand twice, make it a test.
 - `blood test` runs wait for each other, however many are started, so the gate's times for them include the wait.
 - Blood refuses two builds of a workspace at once (`superseded by a newer owner`). `tools/build DIR` builds everything once;
   `BUILT=DIR` hands the result to `tools/tui`. Two agents need two worktrees.
@@ -72,9 +92,9 @@ What only an installed binary can show (such as `SIGKILL` recovery) lives in `in
   `serve` fails with `File name too long` and the client only sees `Down`. Run `nix develop -c env TMPDIR=/tmp tools/gate`.
 - Try real agents outside `/tmp`: DeepSeek's sandbox hides it, and with it viz's socket and program.
 
-## E2E environment layers
+## Stand-ins
 
-Reach for the in-memory effect layers to run full E2E scenarios deterministically in milliseconds, and use `serve_tests`, `ssh_tests`,
+Reach for the in-memory layers to run whole stories deterministically in milliseconds, and use `serve_tests`, `ssh_tests`,
 and `terminal_tests` for real OS/process boundaries.
 
 | Stand-in | Use it for |
@@ -88,6 +108,16 @@ and `terminal_tests` for real OS/process boundaries.
 | `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `viz.git.MemRepo.around(dir)` commits, switches, pushes and sets a base; a scripted agent does so with `run git commit SUMMARY`, `run git switch BRANCH` and `run git push`. `push_elsewhere` is someone else's push, a repository has somewhere to push once `.git/origin` exists, and a file `.git/hooks/pre-commit` is what that hook refuses with |
 | `tools/fake-agent` | The same ACP script as a real process (v1 with `--v1`, no images with `--blind`), for `tools/tui`, `ssh_tests.blood` and `terminal_tests.blood` |
 | `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots |
-| `viz.fault.Fate` + `*.Faulty` | Injects failures at every call step in E2E fault-sweep tests (`machines_tests.blood`, `conversation_tests.blood`, `history_tests.blood`, `checkout_tests.blood`, `land_tests.blood`) |
+| `viz.fault.Fate` + `*.Faulty` | Injects a failure at each call in turn, for fault sweeps (`machines_tests.blood`, `conversation_tests.blood`, `history_tests.blood`, `checkout_tests.blood`, `land_tests.blood`) |
 
 A failing seed prints a `blood test --replay` line that repeats it exactly.
+
+## Prove it
+
+- Rules with states and orders go in a pure type, explored exhaustively with `verify`. The model's `step` must call the real functions,
+  and `check` pushes `verify.FailureId.invariant("state", .Custom(rule))`. A model of its own logic only proves itself.
+- Plant a bug and assert that the check catches it (`assert_violated()`). A check that has never failed proves nothing.
+- What must happen in the end is a `verify.Temporal` property, such as that whatever waits is sent or taken back.
+- A property over random input takes `(seed: u64)` and hands it to `verify.property`, or `blood test --seeds 50` won't sweep it.
+- Anything done in steps gets a fault sweep: fail at the first call, then the second, until nothing fails, and check each time that
+  trying again works and loses nothing.

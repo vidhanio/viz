@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open a private demo, or print a frame of it. The tests are in src/daemon/terminal_tests.blood and src/screen.
+# Open a private demo, or print a frame of it. The tests are in src/daemon/stories/terminal_tests.blood and src/screen/stories.
 # tools/tui [--capture [WIDTH HEIGHT [KEY...]]]
 # THEME=FILE paints with that theme.toml.
 set -euo pipefail

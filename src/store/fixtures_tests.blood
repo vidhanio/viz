@@ -3,7 +3,7 @@ namespace viz.store
 @derive(sql.Row)
 priv struct Table { name: str }
 
-/// Makes the database like new. E2E tests that run many rounds against one database take this instead of opening another.
+/// Makes the database like new. Tests that run many rounds against one database take this instead of opening another.
 pub fn wipe_for_tests() needs { sql.Db } fails { sql.Error } {
     migrate()?
     let tables = sql"""

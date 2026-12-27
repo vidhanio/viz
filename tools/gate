@@ -47,6 +47,20 @@ dag() {
   [ "$?" -eq 1 ]
 }
 
+# A module's tests sit beside it and need no more of viz than it does. Whole-viz tests are stories, in `*/stories/`.
+beside() {
+  local file bad=0
+  while IFS= read -r file; do
+    # Stand-ins and fixtures have no tests of their own.
+    grep -q '^test "' "$file" || continue
+    [ -e "${file%_tests.blood}.blood" ] || { echo "$file: there is no ${file%_tests.blood}.blood beside it"; bad=1; }
+    grep -HnE 'viz\.daemon\.|InMemory\(' "$file" && bad=1
+    case $file in src/screen/* | src/command/*) continue ;; esac
+    grep -HnE 'viz\.(screen|command)\.' "$file" && bad=1
+  done < <(find src pkg -name '*_tests.blood' -not -path '*/stories/*')
+  return "$bad"
+}
+
 # The tests that want the built programs and another one. In `test` they do nothing.
 with_built() { # PROGRAM FILE
   command -v "$1" >/dev/null || { echo "skip  no $1"; return; }
@@ -55,13 +69,14 @@ with_built() { # PROGRAM FILE
 
 step names skipped || exit 1
 step dag dag || exit 1
+step beside beside || exit 1
 step check blood check || exit 1
 export BUILT=$logs/built; mkdir "$BUILT"
 step build tools/build "$BUILT" || exit 1
 background lint lint
 background test blood test
-background ssh with_built sshd src/daemon/ssh_tests.blood
-background tui with_built tmux src/daemon/terminal_tests.blood
+background ssh with_built sshd src/daemon/stories/ssh_tests.blood
+background tui with_built tmux src/daemon/stories/terminal_tests.blood
 background format treefmt --ci
 together
 if [ "${1:-}" = --deep ]; then
@@ -73,7 +88,7 @@ if [ "${1:-}" = --deep ]; then
   background tsan blood test --tsan
   together
   background seeds blood test --seeds 50
-  # Two test bots and a channel, if the owner set them up. See `src/daemon/discord_tests.blood`.
+  # Two test bots and a channel, if the owner set them up. See `src/daemon/stories/discord_tests.blood`.
   # They live in the main checkout, ignored by Git, and every worktree finds them there.
   real=${DISCORD_TEST_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.discord-test}
   if [ -f "$real/channel" ]; then DISCORD_TEST_DIR=$real background live blood test -k "the real Discord keeps"

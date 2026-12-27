@@ -447,7 +447,7 @@ would be only problems, and everything about turns. The parts are `viz.daemon`, 
 `tools/tui` opens a private workspace with a scripted agent and sample conversations.
 It builds viz and the agent if they changed, and starts with fresh data.
 `tools/tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
-or set `ANSI=1` for colour. `src/daemon/terminal_tests.blood` tests what only a real terminal shows.
+or set `ANSI=1` for colour. `src/daemon/stories/terminal_tests.blood` tests what only a real terminal shows.
 
 
 Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers and more seeds.
