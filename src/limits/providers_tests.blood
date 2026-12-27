@@ -1,0 +1,46 @@
+namespace viz.limits
+
+/// What viz makes of an answer, as `5h used@reset, week used@reset`. A reset is in seconds since 1970.
+priv fn read_as(provider: Provider, answer: str) -> str fails { std.json.Bad } {
+    let (five_hour, weekly) = windows(provider, std.json.Value.parse(answer)?)
+    "5h ${shown(five_hour)}, week ${shown(weekly)}"
+}
+
+priv fn shown(window: Option<Window>) -> str {
+    let .Some(w) = window else { return "-" }
+    if w.resets_at is .Some(at) { "${w.used_percent}@${at.ms / 1000}" } else { "${w.used_percent}" }
+}
+
+test "the windows of every provider are found, wherever and however it writes them" {
+    let cases: Vec<(Provider, str, str)> = [
+        (.Claude, r#"{"five_hour":{"utilization":41.6,"resets_at":"2027-01-15T08:00:00Z"},"seven_day":{"utilization":18}}"#, "5h 42@1800000000, week 18"),
+        (.Claude, r#"{"five_hour":null,"seven_day":{"utilization":18,"resets_at":null},"seven_day_opus":{"utilization":99}}"#, "5h -, week 18"),
+        (.Opencode, r#"{"five_hour":{"used_percent":5},"weekly":{"used_percent":77}}"#, "5h 5, week 77"),
+        (.Opencode, r#"{"seven_day":{"utilization":12,"reset_at":1800000000}}"#, "5h -, week 12@1800000000"),
+        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":61,"limit_window_seconds":18000},"secondary_window":{"used_percent":9,"limit_window_seconds":604800,"reset_at":1800000000}}}"#, "5h 61, week 9@1800000000"),
+        // The week first, as some plans have it, or alone.
+        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800},"secondary_window":{"used_percent":61,"limit_window_seconds":18000}}}"#, "5h 61, week 9"),
+        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800},"secondary_window":null}}"#, "5h -, week 9"),
+        // A window of another length, or that doesn't say, isn't taken for either.
+        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":70,"limit_window_seconds":2592000},"secondary_window":{"used_percent":70}}}"#, "5h -, week -"),
+        (.Codex, r#"{"five_hour":{"utilization":1}}"#, "5h -, week -"), (.Claude, "[1]", "5h -, week -"), (.Opencode, "{}", "5h -, week -"),
+    ]
+    for (provider, answer, want) in cases { assert "$answer: ${read_as(provider, answer)?}" == "$answer: $want" }
+}
+
+test "what is used is a whole percentage between nothing and all" {
+    for (said, used) in [("0", "0"), ("0.4", "0"), ("99.5", "100"), ("100", "100"), ("250.5", "100"), ("1e300", "100"), ("-3", "0"), ("\"40\"", "-"), ("null", "-")] {
+        assert "$said: ${read_as(.Claude, "{\"five_hour\":{\"utilization\":$said}}")?}" == "$said: 5h $used, week -"
+    }
+}
+
+test "a reset is read from words or seconds, and one that makes no sense is left out" {
+    for (said, at) in [
+        ("1800000000", "@1800000000"), ("\"2027-01-15T08:00:00Z\"", "@1800000000"), ("\" 2027-01-15T09:00:00.25+01:00\"", "@1800000000"),
+        ("0", ""), ("-5", ""), ("1800000000000", ""), ("9223372036854775807", ""), ("\"soon\"", ""), ("\"\"", ""), ("{}", ""), ("null", ""),
+    ] {
+        for key in ["resets_at", "reset_at"] {
+            assert "$said: ${read_as(.Claude, "{\"five_hour\":{\"utilization\":7,\"$key\":$said}}")?}" == "$said: 5h 7$at, week -"
+        }
+    }
+}

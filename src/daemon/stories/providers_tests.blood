@@ -85,10 +85,6 @@ priv fn follows_limits(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.
         first != "claude 42/18 codex 61/9" && std.sys.Clock.now() - start < 5_000_000_000
     }
     if first != "claude 42/18 codex 61/9" { out.push("first: $first") }
-    let .Limits { quotas } = viz.client.Daemon.ask(.Limits)? else { return ["no limits"] }
-    // One says when in words, and the other in seconds.
-    if !(quotas[0].five_hour is .Some(w) && w.resets_at == .Some(viz.types.Moment { ms: 1_800_000_000_000 })) { out.push("claude resets: $quotas") }
-    if !(quotas[1].weekly is .Some(w) && w.resets_at == .Some(viz.types.Moment { ms: 1_800_000_000_000 })) { out.push("codex resets: $quotas") }
 
     // An answer that is none leaves what is known.
     for (claude, codex) in [("500\n{\"five_hour\":{\"utilization\":1}}", "200\nnot JSON"), ("401\n", "200\n{}"), ("200\n{\"five_hour\":null}", "200\n[1]")] {
@@ -97,15 +93,10 @@ priv fn follows_limits(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.
         if !ask_again(dir, "claude") || !ask_again(dir, "codex") { out.push("stopped asking") }
         if known_limits()? != "claude 42/18 codex 61/9" { out.push("after $claude and $codex: ${known_limits()?}") }
     }
-    // Numbers beyond a window's end count as its end, and one of another length isn't taken for either.
-    std.sys.write_text("$dir/said/claude", "200\n{\"five_hour\":{\"utilization\":250.5},\"seven_day\":{\"utilization\":-3}}")?
-    std.sys.write_text("$dir/said/codex", "200\n{\"rate_limit\":{\"primary_window\":{\"used_percent\":12,\"limit_window_seconds\":604800},\"secondary_window\":{\"used_percent\":70,\"limit_window_seconds\":2592000}}}")?
-    let last = hear_limits("claude 100/0 codex -/12")
-    if last != "claude 100/0 codex -/12" { out.push("last: $last") }
     // Whoever logs out has no limits any more.
     std.sys.Fs.remove("$dir/home/codex/auth.json")?
-    let left = hear_limits("claude 100/0")
-    if left != "claude 100/0" { out.push("after logging out: $left") }
+    let left = hear_limits("claude 42/18")
+    if left != "claude 42/18" { out.push("after logging out: $left") }
     // The daemon closes while a provider keeps it waiting.
     let before = times_asked(dir, "claude")
     std.sys.write_text("$dir/hold", "")?
@@ -208,10 +199,9 @@ test "the daemon hears from the providers themselves how much is used, tells its
         std.sys.write_text("$dir/home/share/opencode/auth.json", r#"{"opencode-go":{"key":"secret-opencode"}}"#)?
         std.sys.Fs.make_dir_all("$dir/said")?
         std.sys.write_text("$dir/said/claude", r#"200
-{"five_hour":{"utilization":41.6,"resets_at":"2027-01-15T08:00:00Z"},"seven_day":{"utilization":18}}"#)?
-        // The week comes first here, which no other provider does.
+{"five_hour":{"utilization":42},"seven_day":{"utilization":18}}"#)?
         std.sys.write_text("$dir/said/codex", r#"200
-{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800,"reset_at":1800000000},"secondary_window":{"used_percent":61,"limit_window_seconds":18000}}}"#)?
+{"rate_limit":{"primary_window":{"used_percent":61,"limit_window_seconds":18000},"secondary_window":{"used_percent":9,"limit_window_seconds":604800}}}"#)?
         std.sys.write_text("$dir/said/opencode", r#"200
 {"five_hour":{"used_percent":5},"weekly":{"used_percent":77}}"#)?
         std.sys.write_text("$dir/hold", "")?
