@@ -66,9 +66,7 @@ priv fn Screen.recent_models(s: Screen) -> Vec<str> {
 /// The choices of a setting as they are listed. Models used lately come first.
 fn Screen.values_of(s: Screen, setting: viz.settings.Setting) -> Vec<Item> {
     let recent = if setting.key == viz.settings.MODEL { s.recent_models() } else { [] }
-    let ordered: Vec<viz.settings.Choice> = []
-    for value in recent { for c in setting.choices { if c.value == value { ordered.push(c.clone()) } } }
-    for c in setting.choices { if !recent.contains(c.value) { ordered.push(c.clone()) } }
+    let ordered = viz.session.client.sort_choices(setting.choices, recent)
     [Item {
         title: c.name.clone()
         hint: if c.value == setting.current { "current" } else if recent.contains(c.value) { "recent" } else { c.hint.clone() ?? c.value.clone() }
@@ -97,9 +95,6 @@ fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     label(mut v, std.text.join(parts, " · "), .Quiet)
     if s.model.summary().usage is .Some(context) && context.size > 0 {
         let percent = std.u64.saturating_mul(context.used, 100) / context.size
-        v.text(" $percent% / ${viz.session.count(context.size)}", foreground: ink(v, if percent >= NEARLY_FULL { .Danger } else { .Faint }))
+        v.text(" $percent% / ${viz.session.count(context.size)}", foreground: ink(v, if percent >= viz.session.client.NEARLY_FULL_PERCENT { .Danger } else { .Faint }))
     }
 }
-
-/// Percent of its context an agent may use before that is worth a colour.
-priv const NEARLY_FULL: u64 = 85

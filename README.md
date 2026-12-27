@@ -1,7 +1,7 @@
 # viz
 
-A persistent terminal workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
-Use the terminal UI and CLI against the same daemon.
+A persistent workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
+Use the native desktop GUI (`viz gui`), terminal UI (`viz`), and CLI against the same daemon.
 
 ## Try it
 
@@ -23,6 +23,7 @@ Once the daemon starts, use the same shell to try a thread. Keep the daemon runn
 
 ```sh
 viz                               # opens the terminal UI, Ctrl+Q returns to the shell
+viz gui                           # opens the native Blood desktop GUI (Ctrl+K command palette)
 id=$(viz new "First thread")
 viz send "$id" "What is in this directory?"
 viz wait "$id"

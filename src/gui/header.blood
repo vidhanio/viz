@@ -1,0 +1,75 @@
+/// Top workspace bar (`44pt`): sidebar toggle, open-thread tabs, active thread branch/machine
+/// pills, and compact right-side controls (`Details`, `Git`, `Session`, `⌘K`).
+namespace viz.gui
+
+/// Renders the top header bar spanning the workspace column.
+fn draw_header(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let bar = v.style(ui.Style {
+        bg: .Some(t.canvas)
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: bar }) { mut v =>
+        // Left: sidebar toggle + tab strip or breadcrumb.
+        v.row("h_left", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            icon_btn(mut v, "sb_tog", s.sidebar_open, t, .ToggleSidebar) { mut ctx, ink => paint_sidebar_icon(mut ctx, ink) }
+            if s.model.tabs.is_empty() {
+                let title_st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
+                let label = if s.model.current() is .Some(i) { s.model.threads[i].title.clone() } else { "New thread" }
+                v.text("title", label, title_st)
+            } else {
+                v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    let shown = std.num.min(s.model.tabs.len(), 6u64)
+                    for ti in 0..shown {
+                        let tid = s.model.tabs[ti]
+                        let active = s.model.active == .Some(tid)
+                        let name = if s.model.index(tid) is .Some(idx) {
+                            let raw = s.model.threads[idx].title
+                            if raw.len() > 22 { "${raw[..raw.floor_char_boundary(21)]}…" } else { raw }
+                        } else { "#$tid" }
+                        let tab_st = v.style(ui.Style {
+                            font: if active { font_ui_medium() } else { font_ui() }
+                            bg: .Some(if active { t.surface_raised } else { ui.Color.clear() })
+                            hover_bg: .Some(t.hover)
+                            color: .Some(if active { t.text_strong } else { t.text_muted })
+                            border_w: if active { 1.0 } else { 0.0 }
+                            border: .Some(t.border)
+                            corners: .Squircle
+                            radius: 7.0
+                            pad: ui.Insets.xy(10.0, 4.0)
+                        })
+                        v.button_box("tab-$tid", name, .Hug, .Fixed { pt: 26.0 }, tab_st, .SelectThread(tid))
+                    }
+                    if s.model.active is .Some {
+                        btn_ghost(mut v, "close_tab", "×", false, t, .CloseTab)
+                    }
+                    btn_ghost(mut v, "new_tab", "+", false, t, .NewThread)
+                }
+            }
+            // Active thread branch / machine / PR pills.
+            if s.model.current() is .Some(i) {
+                let thr = s.model.threads[i]
+                if thr.branch is .Some(br) {
+                    badge(mut v, "br", "$br", t.accent, t.accent_soft)
+                }
+                if thr.machine is .Some(m) {
+                    badge(mut v, "mach", "$m", t.link, t.surface_raised)
+                }
+                if thr.pr is .Some(pr) {
+                    badge(mut v, "pr", pr.badge(), t.ok, t.surface_raised)
+                }
+            }
+        }
+        // Right: Details, Git, Session, Command Palette.
+        v.row("h_right", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            btn_ghost(mut v, "det", "Details", s.details, t, .ToggleDetails)
+            let git_open = s.inspector is .Git
+            let git_count = if s.review.checkout is .Some(c) { c.uncommitted.len() } else { 0u64 }
+            let git_lbl = if git_count > 0 { "Git · $git_count" } else { "Git" }
+            btn_ghost(mut v, "git", git_lbl, git_open, t, .SetInspector(if git_open { .Closed } else { .Git }))
+            let sess_open = s.inspector is .Session
+            btn_ghost(mut v, "sess", "Session", sess_open, t, .SetInspector(if sess_open { .Closed } else { .Session }))
+            btn_secondary(mut v, "cmd", "Ctrl+K", t, .OpenPalette)
+        }
+    }
+}

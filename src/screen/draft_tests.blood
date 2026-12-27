@@ -2,7 +2,7 @@ namespace viz.screen
 
 /// `text` after Enter at `caret`, or at its end.
 priv fn entered(text: str, caret: Option<u64> = .None) -> str {
-    let line = draft_newline(text, caret ?? text.len())
+    let line = viz.session.edit.newline_continuation(text, caret ?? text.len())
     "${text[..line.from]}${line.text}${text[line.to..]}"
 }
 
@@ -102,7 +102,7 @@ test "a new line only adds a line, or empties the one it is on" (seed: u64) {
     verify.property(name: "draft_newline", seed: seed, trials: 300) { mut t =>
         let text = scribble(mut t)
         let caret = text.floor_char_boundary(t.uint_span(0, text.len()))
-        let line = draft_newline(text, caret)
+        let line = viz.session.edit.newline_continuation(text, caret)
         if !is_range(text, line.from, line.to) { return false }
         if line.text.is_empty() {
             let (start, end) = line_at(text, caret)

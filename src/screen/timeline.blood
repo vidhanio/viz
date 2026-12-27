@@ -120,7 +120,7 @@ priv fn Timeline.write_link(mut t: Timeline, text: str, url: str, ink: Ink) {
     let line = Line { ink }
     let clean = terminal.sanitize(text)
     let dest = terminal.sanitize(url)
-    line.add_link(clean, dest, Face { underline: safe_link(dest) })
+    line.add_link(clean, dest, Face { underline: viz.session.content.safe_link(dest) })
     let rows = flow(line, t.room())
     t.lines.append_move(move rows)
 }
@@ -138,7 +138,7 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
             let line = Line { ink: .From }
             let dest = terminal.sanitize(post.link)
             line.add(terminal.sanitize("${post.author}  ·  "))
-            line.add_link("via Discord", dest, Face { underline: safe_link(dest) })
+            line.add_link("via Discord", dest, Face { underline: viz.session.content.safe_link(dest) })
             line.add(terminal.sanitize("  ·  $where"))
             let rows = flow(line, t.room())
             t.lines.append_move(move rows)
@@ -204,7 +204,7 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
                         let line = Line { ink: .Good }
                         let dest = terminal.sanitize(link)
                         line.add("$label  ·  ")
-                        line.add_link("via Discord", dest, Face { underline: safe_link(dest) })
+                        line.add_link("via Discord", dest, Face { underline: viz.session.content.safe_link(dest) })
                         let rows = flow(line, t.room())
                         t.lines.append_move(move rows)
                     } else { t.write("$label  ·  via Discord", .Good) }

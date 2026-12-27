@@ -1,16 +1,15 @@
-/// Lines of files in a timeline, and how they are quoted. What is written under a quote is sent like anything else, so a review
-/// is an ordinary message.
+/// Lines of files in a timeline, and how they are quoted via `viz.session.content.format_quote`.
 namespace viz.screen
 
 /// The first row showing `place`.
-fn Timeline.row_of(t: Timeline, place: Option<Place>) -> Option<u64> {
+fn Timeline.row_of(t: Timeline, place: Option<viz.session.content.Place>) -> Option<u64> {
     if place is .None { return .None }
     t.lines.find_index({ line => line.place == place })
 }
 
 /// The first row of the nearest other line above or below `row`.
 fn Timeline.line_past(t: Timeline, row: u64, way: Way) -> Option<u64> {
-    let here: Option<Place> = if row < t.lines.len() { t.lines[row].place.clone() } else { .None }
+    let here: Option<viz.session.content.Place> = if row < t.lines.len() { t.lines[row].place.clone() } else { .None }
     if way is .Down {
         for i in row + 1..t.lines.len() { if t.lines[i].place is .Some && t.lines[i].place != here { return .Some(i) } }
         return .None
@@ -34,12 +33,9 @@ fn Screen.quote(mut s: Screen, text: str) {
     }
 }
 
-/// A line of a file as it is quoted.
-priv struct Quoted { place: Place, sign: str, text: str }
-
 /// The lines of files between two positions, whole, under where they are.
 fn Timeline.quoted(t: Timeline, from: u64, to: u64) -> str {
-    let lines: Vec<Quoted> = []
+    let lines: Vec<viz.session.content.QuotedLine> = []
     let start = 0u64
     for i in 0..t.lines.len() {
         let line = t.lines[i]
@@ -47,22 +43,15 @@ fn Timeline.quoted(t: Timeline, from: u64, to: u64) -> str {
         if start >= to { break }
         if end >= from && line.place is .Some(place) && !lines.any({ q => q.place == place }) {
             let sign = match line.ink { .Added => "+", .Removed => "-", _ => " " }
-            lines.push(Quoted { place: place.clone(), sign, text: t.whole(place) })
+            lines.push(viz.session.content.QuotedLine { place: place.clone(), sign, text: t.whole(place) })
         }
         start = end + 1
     }
-    let blocks: Vec<str> = []
-    let first = 0u64
-    for i in 0..lines.len() {
-        if i + 1 < lines.len() && lines[i + 1].place.path == lines[first].place.path { continue }
-        blocks.push(block(lines[first..i + 1]))
-        first = i + 1
-    }
-    std.text.join(blocks, "\n\n")
+    viz.session.content.format_quote(lines)
 }
 
 /// All of a line, however many rows it takes.
-priv fn Timeline.whole(t: Timeline, place: Place) -> str {
+priv fn Timeline.whole(t: Timeline, place: viz.session.content.Place) -> str {
     let out = ""
     for line in t.lines {
         if line.place != .Some(place.clone()) { continue }
@@ -70,14 +59,4 @@ priv fn Timeline.whole(t: Timeline, place: Place) -> str {
         out.push(line.text[line.lead..])
     }
     out
-}
-
-/// Lines of one file. They are numbered as in the file now, unless they are all gone from it.
-priv fn block(lines: [Quoted]) -> str {
-    let kept = [q.place.line for q in lines if !q.place.gone]
-    let numbers = if kept.is_empty() { [q.place.line for q in lines] } else { kept.clone() }
-    let (first, last) = (numbers[0], numbers[numbers.len() - 1])
-    let where = if first == last { "$first" } else { "$first-$last" }
-    let said = std.text.join(["> ${q.sign} ${q.text}" for q in lines], "\n")
-    "${lines[0].place.path}:$where${if kept.is_empty() { " (removed)" } else { "" }}\n$said"
 }

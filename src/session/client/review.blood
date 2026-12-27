@@ -1,0 +1,162 @@
+/// Pure Git review state shared by the terminal and desktop workspaces.
+/// Tracks checkout status, selected diff source, file/commit listing, commit ticks, and conflicts
+/// without owning any terminal or window geometry.
+namespace viz.session.client
+
+/// What came of asking the daemon for a diff.
+@derive(Eq, Show)
+pub enum Shown { Nothing, Change(viz.change.Change), Trouble(str) }
+
+/// One row of the Git review list: a changed file or a commit on the branch.
+@derive(Eq, Show)
+pub enum Listed { File(viz.change.File), Commit(viz.git.CommitInfo) }
+
+/// Conflicting files reported by a dry-run merge, awaiting confirmation to hand to the agent.
+@derive(Eq, Show)
+pub struct Conflicts { pub base: viz.types.BranchName, pub files: Vec<str> }
+
+/// Pure Git review panel state for the active thread.
+pub struct Review {
+    /// Set when workspace activity may have changed files, commits, or branches.
+    pub stale: bool = false
+    /// Timestamp when checkout state was last refreshed.
+    pub looked_at: viz.types.Moment = viz.types.Moment { ms: 0 }
+    /// Whether a background `fetch: true` checkout has been issued since opening the panel.
+    pub fetched: bool = false
+    /// Uncommitted paths explicitly excluded from the next commit.
+    pub unticked: Vec<str> = []
+    /// Detailed error from the last Git deed (such as hook output).
+    pub trouble: str = ""
+    /// Merge conflicts reported by the last dry-run land.
+    pub conflicts: Option<Conflicts> = .None
+    /// Offered immediately after landing a linked worktree.
+    pub offer_clear: bool = false
+    pub checkout: Option<viz.git.Checkout> = .None
+    /// `None` until the first checkout decides whether Branch or Thread fits best.
+    pub source: Option<ReviewSource> = .None
+    /// When set, inspecting a single commit's diff rather than `source`.
+    pub commit: Option<viz.git.CommitInfo> = .None
+    pub shown: Shown = .Nothing
+    /// Selected index into `Review.list()`.
+    pub cursor: u64 = 0
+}
+
+/// How old checkout data may be before interaction triggers a background refresh.
+pub const REVIEW_STALE_MS: i64 = 5000
+
+/// Converts the current review source or selected commit into a daemon `viz.git.View`.
+pub fn Review.view(r: Review, last_turn: Option<viz.types.TurnId>) -> Option<viz.git.View> {
+    if r.commit is .Some(one) { return .Some(.Commit { commit: one.id.clone() }) }
+    .Some(match r.source ?? .Branch {
+        .Branch => .Branch
+        .Uncommitted => .Uncommitted
+        .Thread => .Thread
+        .Turn => .Turn { turn: last_turn? }
+    })
+}
+
+/// Files first, followed by branch commits when viewing the whole branch.
+pub fn Review.list(r: Review) -> Vec<Listed> {
+    let out: Vec<Listed> = if r.shown is .Change(change) { [.File(file.clone()) for file in change.files] } else { [] }
+    if r.source is .Some(.Branch) && r.commit is .None && r.checkout is .Some(checkout) {
+        for one in checkout.commits { out.push(.Commit(one.clone())) }
+    }
+    out
+}
+
+/// The currently selected file or commit row, if any.
+pub fn Review.current(r: Review) -> Option<Listed> {
+    let items = r.list()
+    if r.cursor < items.len() { .Some(items[r.cursor].clone()) } else { .None }
+}
+
+/// Keeps selection on the same file or commit after a refresh.
+/// Returns `true` if the previous item remained selected, `false` if selection moved.
+pub fn Review.stay_on(mut r: Review, on: Option<Listed>) -> bool {
+    let items = r.list()
+    let same = items.find_index({ one => match (one, on) {
+        (.File(a), .Some(.File(b))) => a.path == b.path
+        (.Commit(a), .Some(.Commit(b))) => a.id == b.id
+        _ => false
+    } })
+    if same is .Some(i) {
+        r.cursor = i
+        true
+    } else {
+        r.cursor = std.num.min(r.cursor, std.u64.saturating_sub(items.len(), 1))
+        false
+    }
+}
+
+/// Whether `path` goes into the next commit. `None` when `path` has no uncommitted changes.
+pub fn Review.ticked(r: Review, path: str) -> Option<bool> {
+    let .Some(checkout) = r.checkout else { return .None }
+    if checkout.uncommitted.contains(path) { .Some(!r.unticked.contains(path)) } else { .None }
+}
+
+/// Toggles commit inclusion for `path`. Returns `false` if `path` has nothing to commit.
+pub fn Review.toggle_tick(mut r: Review, path: str) -> bool {
+    match r.ticked(path) {
+        .Some(true) => { r.unticked.push(path.clone()); true }
+        .Some(false) => { r.unticked.retain { p => p != path }; true }
+        .None => false
+    }
+}
+
+/// Uncommitted paths currently ticked for the next commit.
+pub fn Review.chosen(r: Review) -> Vec<str> {
+    if r.checkout is .Some(checkout) {
+        [path.clone() for path in checkout.uncommitted if !r.unticked.contains(path)]
+    } else {
+        []
+    }
+}
+
+/// Applies a fresh checkout snapshot. Returns `true` when the client should trigger a background
+/// `Checkout { fetch: true }` because a remote exists and has not been fetched yet.
+pub fn Review.apply_checkout(mut r: Review, checkout: viz.git.Checkout, now: viz.types.Moment) -> bool {
+    if r.source is .None { r.source = .Some(if checkout.linked { .Branch } else { .Thread }) }
+    let on = r.current()
+    r.checkout = .Some(checkout.clone())
+    r.looked_at = now
+    r.unticked.retain { path => checkout.uncommitted.contains(path) }
+    if !checkout.linked || !checkout.uncommitted.is_empty() || !checkout.is_merged() { r.offer_clear = false }
+    let _ = r.stay_on(on)
+    if !r.fetched {
+        r.fetched = true
+        return checkout.remote
+    }
+    false
+}
+
+/// Applies a diff response while keeping the active row focused if still present.
+/// Returns `true` if the same item stayed selected.
+pub fn Review.apply_change(mut r: Review, change: viz.change.Change) -> bool {
+    let on = r.current()
+    r.shown = .Change(change.clone())
+    r.stay_on(on)
+}
+
+/// Primary action label for the Git panel footer, given any in-flight deed and active modal menu.
+pub fn Review.next_label(r: Review, doing: Option<viz.protocol.Request>, menu: Option<Menu>) -> str {
+    if doing is .Some(request) { return doing_label(request) }
+    if menu is .Some(.Message { paths, .. }) { return "Enter commits ${counted_files(paths.len())}" }
+    if menu is .Some(.PullRequest { draft, .. }) {
+        return if draft { "Enter opens draft pull request" } else { "Enter opens pull request" }
+    }
+    if r.conflicts is .Some(_) { return "Ask agent to resolve conflicts" }
+    let .Some(checkout) = r.checkout else { return "" }
+    if r.offer_clear && checkout.linked && checkout.uncommitted.is_empty() && checkout.is_merged() {
+        return "Remove worktree and branch"
+    }
+    if viz.git.next(checkout) is .Ok(.Commit { .. }) {
+        let files = r.chosen().len()
+        return if files == 0 { "Tick a file to commit it" } else { viz.git.Act.message(.Commit { files }) }
+    }
+    checkout.advice()
+}
+
+/// Prompt sent to the thread's agent to merge the base branch and resolve conflicts.
+pub fn Conflicts.prompt(c: Conflicts) -> str {
+    "Merge ${c.base} into this branch and resolve the merge conflicts in: ${std.text.join(c.files, ", ")}."
+}

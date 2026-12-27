@@ -1,0 +1,98 @@
+/// GUI message types routed through `viz.gui.update`.
+/// Keeps every user interaction, daemon completion, and timer tick explicit and testable.
+namespace viz.gui
+
+/// Right-hand inspector tab selection.
+@derive(Copy, Eq, Show)
+pub enum InspectorTab { Closed, Session, Git }
+
+/// Background work handed off from `update` to the GUI's worker tasks.
+enum Errand {
+    Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing }
+}
+
+/// Top-level message enum delivered to `viz.gui.update`.
+pub enum Msg {
+    /// SSE stream event from the shared daemon driver.
+    Stream(viz.session.driver.StreamEvent)
+    /// Completion of a daemon request.
+    Answered {
+        request: viz.protocol.Request
+        after: viz.session.client.After
+        reply: std.Result<viz.protocol.Reply, viz.client.Error>
+    }
+    /// Periodic tick for relative timestamps and running turn elapsed timers.
+    Tick
+    /// Window geometry update from `Shell.on_change`.
+    WindowChanged(ui.WindowInfo)
+    /// Dismiss transient toast banner.
+    DismissToast
+
+    // --- Navigation & layout ---
+    SelectThread(viz.types.ThreadId)
+    NewThread
+    CloseTab
+    PrevTab
+    ToggleSidebar
+    SetInspector(InspectorTab)
+    ToggleInspectorFull
+    ToggleDetails
+    SidebarFilter(str)
+    LoadOlder
+    ToggleExpand(str)
+    CopyText(str)
+
+    // --- Composer & editing ---
+    ComposerInput(ui.InputEvent)
+    Send { hurry: bool }
+    StopTurn
+    HurryFollowup
+    UnsendFollowup
+    RemoveAttachment(u64)
+    AttachFile(str)
+    PasteText(str)
+    RequestPaste
+    RecallPrompt(bool)
+    FocusComposer
+
+    // --- Questions / permissions ---
+    AnswerPick(u64)
+    AnswerText(str)
+    AnswerSubmit
+    AnswerDecline
+    AnswerTab(bool)
+
+    // --- Command palette & contextual pickers ---
+    OpenPalette
+    OpenMenu(viz.session.client.Menu)
+    RunCommand(viz.session.client.Command)
+    PickerQuery(str)
+    PickerChoose(u64)
+    PickerMove(bool)
+    PickerSubmit
+    DismissPicker
+
+    // --- Git review & deeds ---
+    PickReviewSource(viz.session.client.ReviewSource)
+    SelectReviewRow(u64)
+    OpenCommit(viz.git.CommitInfo)
+    BackFromCommit
+    ToggleTick(str)
+    QuoteLine(viz.session.content.QuotedLine)
+    GitNextStep
+    GitCommitOpen
+    GitCommitDraft
+    GitCommitText(str)
+    GitCommitSubmit
+    GitCommitClose
+    GitPushPull
+    GitLand(viz.git.LandMode)
+    GitClear(bool)
+    GitPrOpen(bool)
+    GitPrDraft
+    GitPrText(str)
+    GitPrSubmit
+    GitPrClose
+    GitResolveConflicts
+    GitRefresh
+}

@@ -4,7 +4,6 @@ namespace viz.gui
 
 /// Precomputed semantic desktop colors derived from a 16-slot Base16 scheme.
 /// Cached on GUI state; `ui.StyleId` values are interned fresh each frame from these colors.
-@derive(Copy)
 pub struct Theme {
     pub dark: bool
     /// Primary conversation / code canvas (`base00`).
@@ -131,17 +130,17 @@ pub fn Theme.syntax_color(t: Theme, tone: syntax.Tone) -> ui.Color {
 priv fn slot(p: viz.theme.Palette, s: viz.theme.Slot) -> ui.Color { ui.Color.from_rgb(p.base(s).rgb(), 1.0) }
 
 /// Typography helpers calibrated for a crisp, restrained T3 Code feel.
-pub fn font_body() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, line_height: 21.0 } }
-pub fn font_body_bold() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, line_height: 21.0 } }
-pub fn font_ui() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, line_height: 18.0 } }
-pub fn font_ui_medium() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, line_height: 18.0 } }
-pub fn font_ui_semibold() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, line_height: 18.0 } }
-pub fn font_meta() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, line_height: 16.0 } }
-pub fn font_meta_medium() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM, line_height: 16.0 } }
-pub fn font_title() -> ui.Font { ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, line_height: 20.0 } }
+pub fn font_body() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, explicit_face: true, line_height: 21.0 } }
+pub fn font_body_bold() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 21.0 } }
+pub fn font_ui() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true, line_height: 18.0 } }
+pub fn font_ui_medium() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 18.0 } }
+pub fn font_ui_semibold() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 18.0 } }
+pub fn font_meta() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, explicit_face: true, line_height: 16.0 } }
+pub fn font_meta_medium() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_MEDIUM, explicit_face: true, line_height: 16.0 } }
+pub fn font_title() -> ui.Font { ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: 20.0 } }
 pub fn font_heading(level: u8) -> ui.Font {
     let size = if level <= 1 { 20.0 } else if level == 2 { 17.0 } else { 15.0 }
-    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, line_height: size + 7.0 }
+    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true, line_height: size + 7.0 }
 }
-pub fn font_mono() -> ui.Font { ui.Font { size_pt: 12.5, face: ui.FACE_MONO, line_height: 18.5 } }
-pub fn font_mono_small() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_MONO, line_height: 16.5 } }
+pub fn font_mono() -> ui.Font { ui.Font { size_pt: 12.5, face: ui.FACE_MONO, explicit_face: true, line_height: 18.5 } }
+pub fn font_mono_small() -> ui.Font { ui.Font { size_pt: 11.5, face: ui.FACE_MONO, explicit_face: true, line_height: 16.5 } }

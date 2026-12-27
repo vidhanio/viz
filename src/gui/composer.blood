@@ -1,0 +1,175 @@
+/// Floating T3 Code squircle prompt composer backed by `viz.session.edit.Editor`.
+/// Includes removable attachment pills, contextual `@file`/`/` autocomplete,
+/// Base16 caret/selection rendering, and compact selector controls.
+namespace viz.gui
+
+/// Renders the floating composer (or active question card) anchored at the bottom of the workspace.
+fn draw_composer(mut v: ui.View<Msg>, s: App) {
+    if s.asking is .Some(a) {
+        draw_question_card(mut v, a, s.theme)
+        return
+    }
+    let t = s.theme
+    let suggestions = s.inline_suggestions()
+    v.col("comp_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 16.0 } }) { mut v =>
+        // Inline @file or /command autocomplete popover above composer.
+        if !suggestions.is_empty() {
+            draw_inline_autocomplete(mut v, suggestions, t)
+        }
+        // Main floating squircle composer surface.
+        let card = v.style(ui.Style {
+            bg: .Some(t.surface)
+            border_w: 1.0
+            border: .Some(if s.composer_focused { t.border_focus.with_alpha(0.65) } else { t.border })
+            corners: .Squircle
+            radius: 14.0
+            pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 10.0 }
+            shadow_blur: 20.0
+            shadow_dy: 4.0
+            shadow_alpha: if t.dark { 0.28 } else { 0.09 }
+        })
+        v.col("comp_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 10.0, style: card }) { mut v =>
+            // Removable attachment pills strip.
+            if !s.editor.pills.is_empty() {
+                v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    for i in 0..s.editor.pills.len() {
+                        let p = s.editor.pills[i]
+                        let pill_st = v.style(ui.Style {
+                            bg: .Some(t.surface_raised)
+                            hover_bg: .Some(t.hover)
+                            color: .Some(t.link)
+                            border_w: 1.0
+                            border: .Some(t.border)
+                            corners: .Capsule
+                            font: font_meta_medium()
+                            pad: ui.Insets.xy(8.0, 2.0)
+                        })
+                        v.button_box("pill-$i", "${p.target.label()} ×", .Hug, .Fixed { pt: 22.0 }, pill_st, .RemoveAttachment(i))
+                    }
+                }
+            }
+            // Multiline editor surface driven by `View.on_input` + `viz.session.edit.Editor`.
+            draw_editor_surface(mut v, s)
+            // Bottom toolbar: harness/model/effort/mode/worktree pills + context meter + Send/Stop.
+            draw_composer_bar(mut v, s)
+        }
+    }
+}
+
+priv fn draw_editor_surface(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let text = s.editor.text()
+    let empty = text.is_empty() && s.ime_preedit.is_empty()
+    let caret = s.editor.caret()
+    let display = if empty {
+        if s.model.active is .None { "Ask anything, @ files, / commands…" } else { "Follow up, @ files, / commands…" }
+    } else if s.composer_focused {
+        let head = text[..caret].clone()
+        let tail = text[caret..].clone()
+        let pre = if s.ime_preedit.is_empty() { "" } else { "[${s.ime_preedit}]" }
+        "${head}${pre}▎${tail}"
+    } else {
+        text.clone()
+    }
+    let st = v.style(ui.Style {
+        font: font_body()
+        color: .Some(if empty { t.text_faint } else { t.text_strong })
+    })
+    v.col("editor_box", ui.Box { w: .Fill, h: .Hug, min_h: 44.0, max_h: 180.0 }) { mut v =>
+        v.text_box("ed_txt", display, .Fill, .Hug, st)
+    }
+    v.on_input(|move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => .Send(.ComposerInput(move ev))
+            .Key { key, .. } => {
+                // Let window-level Cmd/Ctrl shortcuts (K, P, N, B, G, R, T, W, Q) pass up cleanly.
+                let accel = ev.mods.ctrl || ev.mods.cmd
+                let global = accel && match key {
+                    .Char { ch } => ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q'
+                    _ => false
+                }
+                if global { .Pass } else { .Send(.ComposerInput(move ev)) }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_composer_bar(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let running = s.model.running_since() is .Some
+    let summary = s.model.summary()
+    v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        // Left: Harness, Model, Effort, Mode, Worktree pills.
+        v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            pill_btn(mut v, "harness", "${s.harness_label()} ▾", false, t, .RunCommand(.Harness))
+            if s.setting_label(viz.settings.MODEL) is .Some(m) {
+                pill_btn(mut v, "model", "$m ▾", false, t, .RunCommand(.Model))
+            }
+            if s.setting_label(viz.settings.EFFORT) is .Some(e) {
+                pill_btn(mut v, "effort", "$e ▾", false, t, .RunCommand(.Effort))
+            }
+            if s.setting_label(viz.settings.MODE) is .Some(m) {
+                pill_btn(mut v, "mode", "$m ▾", false, t, .RunCommand(.Mode))
+            }
+            if s.model.active is .None && s.worktree is .Some(w) {
+                let wt = if w.base is .Some(b) { "wt:$b" } else { "new wt" }
+                pill_btn(mut v, "wt", wt, true, t, .RunCommand(.Worktree))
+            }
+        }
+        // Right: context meter + elapsed + Stop / Send button.
+        v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if summary.usage is .Some(ctx) && ctx.size > 0 {
+                let pct = std.u64.saturating_mul(ctx.used, 100) / ctx.size
+                let color = if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.text_faint }
+                let st = v.style(ui.Style { font: font_meta(), color: .Some(color) })
+                v.text("ctx", "$pct% · ${viz.session.count(ctx.size)}", st)
+            }
+            if running {
+                btn_danger(mut v, "stop", "Stop", t, .StopTurn)
+            }
+            let send_lbl = if running && !s.editor.is_empty() { "Queue ↑" } else { "Send ↑" }
+            btn_primary(mut v, "send", send_lbl, t, .Send { hurry: false })
+        }
+    }
+}
+
+priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client.Item], t: Theme) {
+    let shown = std.num.min(items.len(), 6u64)
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 10.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 14.0
+        shadow_dy: 3.0
+        shadow_alpha: if t.dark { 0.30 } else { 0.12 }
+    })
+    v.col("ac_card", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 2.0, style: card }) { mut v =>
+        for i in 0..shown {
+            let item = items[i]
+            let row_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(t.hover)
+                corners: .Squircle
+                radius: 6.0
+                pad: ui.Insets.xy(10.0, 5.0)
+            })
+            v.row("ac-$i", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: row_st }) { mut v =>
+                let t_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_strong) })
+                v.text("t", item.title, t_st)
+                if !item.hint.is_empty() {
+                    let h_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                    v.text("h", item.hint, h_st)
+                }
+            }
+            match item.choice {
+                .File(path) => v.on_click(.AttachFile(path.clone()))
+                .Run(cmd) => v.on_click(.RunCommand(cmd))
+                _ => {}
+            }
+        }
+    }
+}

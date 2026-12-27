@@ -1,0 +1,163 @@
+/// Shared picker item construction & fuzzy filtering for the desktop command palette
+/// and contextual pickers, built directly over `viz.session.client`.
+namespace viz.gui
+
+/// Returns all rows for `menu` before query filtering.
+fn App.menu_choices(s: App, menu: viz.session.client.Menu) -> Vec<viz.session.client.Item> {
+    match menu {
+        .Argument(_) | .Message { .. } | .PullRequest { .. } => []
+        .ConfirmClear { thread, checkout: c } => {
+            let files = if c.staged || !c.uncommitted.is_empty() { "dirty" } else { "clean" }
+            let merged = if c.is_merged() { "merged" } else { "unmerged" }
+            let ignored = if c.ignored.is_empty() { "none" } else { std.text.join(c.ignored, ", ") }
+            let ids = std.text.join(["$id" for id in c.affected], ", ")
+            [
+                viz.session.client.Item { title: "Cancel", choice: .Cancel },
+                viz.session.client.Item { title: c.root.clone(), hint: "${c.route()} · $files · $merged", choice: .Cancel },
+                viz.session.client.Item { title: "Ignored: $ignored", hint: "Moving threads: $ids", choice: .Cancel },
+                viz.session.client.Item { title: "Force remove worktree and branch", hint: "Discards edits and unmerged commits", choice: .ForceClear { thread, seen: c.seen.clone() } },
+            ]
+        }
+        .DeleteWorktree { thread } => [
+            viz.session.client.Item { title: "Delete & remove worktree", hint: "If clean and merged", choice: .DeleteAndClear(thread) },
+            viz.session.client.Item { title: "Delete thread only", hint: "Keep the worktree", choice: .DeleteOnly(thread) },
+        ]
+        .Commands => s.callable_commands()
+        .Threads => [s.thread_choice(node.index) for node in viz.session.outline(s.model.threads)]
+        .Harnesses => [viz.session.client.Item { title: s.model.name_of(id), hint: "$id", choice: .Harness(id.clone()) } for id in s.harnesses]
+        .Worktrees => [
+            viz.session.client.Item { title: "Here", hint: "Current checkout", choice: .Worktree(.None) },
+            viz.session.client.Item { title: "New worktree", hint: "Branch named after the title", choice: .NewWorktree },
+        ]
+        .Bases(names) => {
+            let all = [viz.session.client.Item { title: "Current checkout", hint: "HEAD", choice: .Base(.None) }]
+            for name in names { all.push(viz.session.client.Item { title: "$name", choice: .Base(.Some(name.clone())) }) }
+            all
+        }
+        .Edits(base) => [viz.session.client.Item {
+            title: if copy { "Copy uncommitted work" } else { "Start clean" }
+            choice: .Worktree(.Some(viz.git.NewWorktree { base: base.clone(), copy_uncommitted: copy }))
+        } for copy in [false, true]]
+        .Repos(repos) => {
+            let all = [viz.session.client.Item { title: "This repository", hint: s.dir.clone(), choice: .Repo(.None) }]
+            for repo in repos {
+                all.push(viz.session.client.Item {
+                    title: repo.path.clone()
+                    hint: if repo.origin is .Some(origin) { origin.name() } else { "" }
+                    choice: .Repo(.Some(repo.path.clone()))
+                })
+            }
+            all
+        }
+        .Move(thread) => [viz.session.client.Item {
+            title: "$name"
+            hint: if s.model.silent.contains(name) { "offline" } else { "" }
+            choice: .Move { thread, to: name.clone() }
+        } for name in s.machines]
+        .Machines => {
+            let all = [viz.session.client.Item { title: "This machine", choice: .Machine(.None) }]
+            for name in s.machines {
+                all.push(viz.session.client.Item {
+                    title: "$name"
+                    hint: if s.model.silent.contains(name) { "offline" } else { "" }
+                    choice: .Machine(.Some(name.clone()))
+                })
+            }
+            all
+        }
+        .Values { key } => {
+            let .Some(at) = viz.settings.find(s.offered, key) else { return [] }
+            s.setting_choices(s.offered[at])
+        }
+        .Results { hits } => [viz.session.client.Item {
+            title: hit.title.clone()
+            hint: "${hit.snippet}${s.home_suffix(hit.thread)}"
+            choice: .Open(hit.thread)
+        } for hit in hits]
+    }
+}
+
+/// Returns the filtered items for the active picker, ordered by `viz.session.client.fuzzy_order`.
+fn App.picker_items(s: App) -> Vec<viz.session.client.Item> {
+    let .Some(p) = s.picker else { return [] }
+    let options = s.menu_choices(p.menu)
+    if p.query.is_empty() || p.menu is .ConfirmClear { .. } { return options }
+    let titles = [opt.title.clone() for opt in options]
+    let hints = [opt.hint.clone() for opt in options]
+    let order = viz.session.client.fuzzy_order(titles, hints, p.query)
+    [options[i].clone() for i in order]
+}
+
+/// Inline autocomplete suggestions above the composer (`@file` mentions or `/command` prefix).
+fn App.inline_suggestions(s: App) -> Vec<viz.session.client.Item> {
+    if s.picker is .Some || s.asking is .Some { return [] }
+    if s.finding is .Some(open) {
+        if open.declined { return [] }
+        return [viz.session.client.Item { title: path.clone(), choice: .File(path.clone()) } for path in open.paths]
+    }
+    let text = s.editor.text()
+    if text.starts_with("/") && !text.starts_with("//") && !text.contains(" ") && !text.contains("\n") {
+        let query = text[1..].clone()
+        let options = s.callable_commands()
+        if query.is_empty() { return options }
+        let titles = [opt.title.clone() for opt in options]
+        let hints = [opt.hint.clone() for opt in options]
+        let order = viz.session.client.fuzzy_order(titles, hints, query)
+        return [options[i].clone() for i in order]
+    }
+    []
+}
+
+/// Built-in commands followed by harness-advertised slash commands.
+fn App.callable_commands(s: App) -> Vec<viz.session.client.Item> {
+    let all = viz.session.client.palette()
+    for c in s.model.commands {
+        let desc = std.text.join(std.text.split_whitespace(c.description), " ")
+        let shown = if desc.len() > 64 { "${desc[..61]}…" } else { desc }
+        all.push(viz.session.client.Item { title: "/${c.name}", hint: "$shown  (agent)", choice: .Call(c.clone()) })
+    }
+    all
+}
+
+priv fn App.setting_choices(s: App, setting: viz.settings.Setting) -> Vec<viz.session.client.Item> {
+    let recent = if setting.key == viz.settings.MODEL { s.recent_models() } else { [] }
+    let ordered = viz.session.client.sort_choices(setting.choices, recent)
+    [viz.session.client.Item {
+        title: c.name.clone()
+        hint: if c.value == setting.current { "current" } else if recent.contains(c.value) { "recent" } else { c.hint.clone() ?? c.value.clone() }
+        choice: .Set(viz.settings.Pick { key: setting.key.clone(), value: c.value.clone() })
+    } for c in ordered]
+}
+
+priv fn App.thread_choice(s: App, i: u64) -> viz.session.client.Item {
+    let t = s.model.threads[i]
+    viz.session.client.Item { title: t.title.clone(), hint: s.model.about(t), choice: .Open(t.id) }
+}
+
+priv fn App.home_suffix(s: App, thread: viz.types.ThreadId) -> str {
+    if s.model.index(thread) is .Some(at) && s.model.threads[at].machine is .Some(name) { " · $name" } else { "" }
+}
+
+/// Title shown at the top of the modal picker card.
+fn menu_title(menu: viz.session.client.Menu) -> str {
+    match menu {
+        .Commands => "Command Palette"
+        .Threads => "Switch Thread"
+        .Harnesses => "Select Harness"
+        .Machines => "Select Machine"
+        .Move(_) => "Move Thread to Machine"
+        .Repos(_) => "Select Repository"
+        .Worktrees => "Worktree Mode"
+        .Bases(_) => "Base Branch"
+        .Edits(_) => "Uncommitted Work"
+        .Values { key } => "Select ${viz.session.client.title_case(key)}"
+        .Results { .. } => "Search Results"
+        .Argument(.Rename) => "Rename Thread"
+        .Argument(.Search) => "Search History"
+        .Argument(_) => "Enter Value"
+        .Message { .. } => "Commit Message"
+        .PullRequest { draft, .. } => if draft { "Draft Pull Request" } else { "Open Pull Request" }
+        .ConfirmClear { .. } => "Force Remove Worktree"
+        .DeleteWorktree { .. } => "Delete Thread"
+    }
+}

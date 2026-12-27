@@ -134,7 +134,7 @@ priv fn Screen.grasp(mut s: Screen, area: Area, grain: Grain, cell: Cell) -> (u6
 }
 
 /// Runs `act` on whatever is being written: the field of a question, or else the prompt.
-fn Screen.with_editor<T>(mut s: Screen, act: (mut Editor) -> T) -> T {
+fn Screen.with_editor<T>(mut s: Screen, act: (mut viz.session.edit.Editor) -> T) -> T {
     if s.typing_answer() && std.mem.take(mut s.asking) is .Some(open) {
         let out = act(mut open.editor)
         open.typed()

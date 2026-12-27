@@ -1,0 +1,185 @@
+/// Desktop presentation state wrapping the shared `viz.session.Model`,
+/// `viz.session.edit.Editor`, and `viz.session.client` review/question/recovery models.
+namespace viz.gui
+
+/// A recalled earlier prompt of the open thread, alongside the draft it replaced.
+struct Recalled { at: u64, draft: viz.protocol.Written }
+
+/// Active `@` file mention lookup in the composer.
+struct Finding {
+    at: u64
+    query: str
+    paths: Vec<str> = []
+    declined: bool = false
+}
+
+/// Active modal picker / command palette state.
+struct PickerState {
+    menu: viz.session.client.Menu
+    query: str = ""
+    cursor: u64 = 0
+}
+
+/// Inline commit composer drawer inside the Git inspector.
+struct CommitDrawer {
+    seen: viz.git.Seen
+    paths: Vec<str>
+    message: str = ""
+}
+
+/// Inline pull-request composer drawer inside the Git inspector.
+struct PrDrawer {
+    seen: viz.git.Seen
+    draft: bool = false
+    text: str = ""
+}
+
+/// Complete desktop GUI state for one `viz` window.
+pub struct App {
+    pub dir: str
+    pub theme: Theme
+    pub model: viz.session.Model = viz.session.Model {}
+    pub editor: viz.session.edit.Editor = viz.session.edit.Editor.empty()
+    pub review: viz.session.client.Review = viz.session.client.Review {}
+    pub asking: Option<viz.session.client.Asking> = .None
+    pub unsure: Option<viz.session.client.Unsure> = .None
+    pub toast: Option<viz.session.client.Toast> = .None
+
+    /// Available harnesses, default harness, and remote machines discovered from the daemon.
+    pub harnesses: Vec<viz.types.HarnessName> = []
+    pub preferred: Option<viz.types.HarnessName> = .None
+    pub machines: Vec<viz.types.MachineName> = []
+    /// Target machine, repository, worktree, and settings for the next new thread.
+    pub machine: Option<viz.types.MachineName> = .None
+    pub repo: Option<str> = .None
+    pub worktree: Option<viz.git.NewWorktree> = .None
+    pub offered: Vec<viz.settings.Setting> = []
+    pub wanted: Option<viz.session.client.Wanted> = .None
+    pub fresh: Vec<viz.settings.Pick> = []
+
+    /// Layout & presentation state.
+    pub viewport: ui.Size = ui.Size { w: 1440.0, h: 920.0 }
+    pub sidebar_open: bool = true
+    pub sidebar_filter: str = ""
+    pub inspector: InspectorTab = .Session
+    pub inspector_full: bool = false
+    pub details: bool = false
+    pub expanded: Vec<str> = []
+    pub picker: Option<PickerState> = .None
+    pub finding: Option<Finding> = .None
+    pub naming: Option<viz.protocol.Request> = .None
+    pub commit_drawer: Option<CommitDrawer> = .None
+    pub pr_drawer: Option<PrDrawer> = .None
+    pub recalled: Option<Recalled> = .None
+    pub ime_preedit: str = ""
+    pub composer_focused: bool = true
+
+    /// In-flight deeds, queued host errands, and clipboard handoff.
+    pub doing: Option<viz.protocol.Request> = .None
+    pub errands: Vec<Errand> = []
+    pub clipboard_write: Option<str> = .None
+    pub want_paste: bool = false
+    pub drafted_over: str = ""
+    pub messages: Map<viz.types.ThreadId, str> = Map.new()
+    pub pr_drafts: Map<viz.types.ThreadId, str> = Map.new()
+
+    pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
+    pub offline: bool = false
+    pub initial: bool = true
+}
+
+/// Creates initial GUI state from `dir`, `palette`, and optional initial daemon harnesses reply.
+pub fn App.new(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> App {
+    let app = App { dir: dir.clone(), theme: Theme.from_palette(palette) }
+    if theme_note is .Some(msg) { app.toast = .Some(.Bad(msg.clone())) }
+    app
+}
+
+/// Applies initial `.Harnesses` discovery response from the daemon.
+pub fn App.seed_harnesses(mut s: App, reply: viz.protocol.Reply) {
+    if reply is .Harnesses { harnesses, preferred, machines } {
+        s.model.meet(harnesses)
+        s.harnesses = [one.id.clone() for one in harnesses]
+        s.machines = machines.clone()
+        s.preferred = preferred.clone()
+    }
+}
+
+/// Whether the active thread is a bot chat thread (and details aren't expanded).
+fn App.chatting(s: App) -> bool { s.model.bot() is .Some && !s.details }
+
+/// Machine the active thread (or next new thread) runs on. `None` is this machine.
+fn App.place(s: App) -> Option<viz.types.MachineName> {
+    if s.model.current() is .Some(i) { s.model.threads[i].machine.clone() } else { s.machine.clone() }
+}
+
+/// Effective settings shown on the composer bar for the active or new thread.
+fn App.set_to(s: App) -> Vec<viz.settings.Shown> {
+    if s.model.current() is .Some(i) { s.model.threads[i].settings.all.clone() }
+    else if s.model.active is .None { viz.settings.shown(s.offered, s.fresh) }
+    else { [] }
+}
+
+/// Models recently used with the active or preferred harness.
+fn App.recent_models(s: App) -> Vec<str> {
+    let harness = if s.model.current() is .Some(i) { s.model.threads[i].harness.clone() } else { s.preferred.clone() ?? return [] }
+    s.model.recent_models(harness)
+}
+
+/// Whether `key` (a tool call id or thinking id) is expanded in the conversation view.
+fn App.is_expanded(s: App, key: str) -> bool { s.details || s.expanded.contains(key) }
+
+/// Whether the window is narrow enough that the right inspector should take full workspace width.
+fn App.is_narrow(s: App) -> bool { s.viewport.w < 1040.0 }
+
+/// Window title reflecting the active thread or workspace directory.
+fn App.window_title(s: App) -> str {
+    if s.model.current() is .Some(i) {
+        let t = s.model.threads[i]
+        "${t.title} — viz"
+    } else {
+        let name = std.path.file_name_view(s.dir) ?? s.dir
+        "$name — viz"
+    }
+}
+
+/// Queues an asynchronous daemon request on the errand channel.
+fn App.enqueue(mut s: App, request: viz.protocol.Request, after: viz.session.client.After = .Nothing) {
+    s.errands.push(.Ask { request: request.clone(), after })
+}
+
+/// Switches to `next`, saving the current draft in `model` and restoring the target's draft.
+fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
+    s.picker = .None
+    s.commit_drawer = .None
+    s.pr_drawer = .None
+    if s.model.active == next { return }
+    let draft = s.model.select(next, s.editor.written())
+    s.editor = viz.session.edit.Editor.of(draft)
+    s.recalled = .None
+    s.finding = .None
+    s.asking = .None
+    s.unsure = .None
+    s.toast = .None
+    s.expanded.clear()
+    s.review = viz.session.client.Review {}
+}
+
+/// Builds the daemon file-lookup request for an `@query` mention in the composer.
+fn App.files_like(s: App, query: str) -> viz.protocol.Request {
+    if s.model.active is .Some(thread) { return .To { thread, ask: .Files { query: query.clone() } } }
+    .Files { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone(), query: query.clone() }
+}
+
+/// Active setting value label for `key` (e.g. `"model"`, `"effort"`, `"mode"`).
+fn App.setting_label(s: App, key: str) -> Option<str> {
+    for one in s.set_to() { if one.key == key { return .Some(one.name.clone()) } }
+    .None
+}
+
+/// Current active harness display name.
+fn App.harness_label(s: App) -> str {
+    if s.model.current() is .Some(i) { s.model.name_of(s.model.threads[i].harness) }
+    else if s.preferred is .Some(name) { s.model.name_of(name) }
+    else { "Choose harness" }
+}

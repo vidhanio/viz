@@ -1,0 +1,86 @@
+/// Top-level 3-pane responsive desktop layout and global keyboard shortcuts for `viz.gui`.
+namespace viz.gui
+
+/// Declares the entire desktop window frame for `App`.
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let root_st = v.style(ui.Style { bg: .Some(t.canvas) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        bind_shortcuts(mut v)
+        // Base 3-pane horizontal workspace: Sidebar | Center Workspace | Right Inspector.
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.sidebar_open && !(s.inspector_full && s.inspector is .Git) {
+                draw_sidebar(mut v, s)
+                hairline_v(mut v, "sb_div", t)
+            }
+            let show_inspector = !(s.inspector is .Closed)
+            let hide_center = show_inspector && (s.inspector_full || s.is_narrow())
+            if !hide_center {
+                v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_header(mut v, s)
+                    hairline_h(mut v, "hdr_div", t)
+                    draw_conversation(mut v, s)
+                    draw_composer(mut v, s)
+                }
+            }
+            if show_inspector {
+                if !hide_center { hairline_v(mut v, "insp_div", t) }
+                let insp_bg = v.style(ui.Style { bg: .Some(t.sidebar) })
+                let insp_w: ui.Sizing = if hide_center {
+                    .Fill
+                } else if s.inspector is .Git {
+                    .Fixed { pt: 440.0 }
+                } else {
+                    .Fixed { pt: 300.0 }
+                }
+                v.col("inspector", ui.Box { w: insp_w, h: .Fill, style: insp_bg }) { mut v =>
+                    match s.inspector {
+                        .Git => draw_git_inspector(mut v, s)
+                        .Session => draw_session_inspector(mut v, s)
+                        .Closed => {}
+                    }
+                }
+            }
+        }
+        // Floating toast notification at bottom-right.
+        if s.toast is .Some(toast) {
+            let (text, good) = match toast { .Good(m) => (m.clone(), true), .Bad(m) => (m.clone(), false) }
+            v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(18.0) }) { mut v =>
+                toast_banner(mut v, text, good, t, .DismissToast)
+            }
+        }
+        // Modal command palette / contextual picker overlay.
+        if s.picker is .Some(p) {
+            draw_picker_overlay(mut v, s, p)
+        }
+    }
+}
+
+/// Global keyboard shortcuts wired into the root view scope.
+priv fn bind_shortcuts(mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { ctrl: true }
+    let cmd = ui.Mods { cmd: true }
+    // Command palette: Ctrl+K, Ctrl+P, Cmd+K, Cmd+P.
+    v.key(.Char { ch: 'k' }, ctrl, .OpenPalette)
+    v.key(.Char { ch: 'p' }, ctrl, .OpenPalette)
+    v.key(.Char { ch: 'k' }, cmd, .OpenPalette)
+    v.key(.Char { ch: 'p' }, cmd, .OpenPalette)
+    // New thread / close tab / previous tab.
+    v.key(.Char { ch: 'n' }, ctrl, .NewThread)
+    v.key(.Char { ch: 'n' }, cmd, .NewThread)
+    v.key(.Char { ch: 'w' }, ctrl, .CloseTab)
+    v.key(.Char { ch: 'w' }, cmd, .CloseTab)
+    v.key(.Tab, ctrl, .PrevTab)
+    v.key(.Tab, cmd, .PrevTab)
+    v.key(.Tab, ui.Mods { shift: true }, .RunCommand(.Harder))
+    // Layout toggles: Sidebar (Ctrl+B), Git (Ctrl+G), Session (Ctrl+R), Details (Ctrl+T), Quit (Ctrl+Q).
+    v.key(.Char { ch: 'b' }, ctrl, .ToggleSidebar)
+    v.key(.Char { ch: 'b' }, cmd, .ToggleSidebar)
+    v.key(.Char { ch: 'g' }, ctrl, .RunCommand(.Git))
+    v.key(.Char { ch: 'g' }, cmd, .RunCommand(.Git))
+    v.key(.Char { ch: 'r' }, ctrl, .RunCommand(.Info))
+    v.key(.Char { ch: 'r' }, cmd, .RunCommand(.Info))
+    v.key(.Char { ch: 't' }, ctrl, .ToggleDetails)
+    v.key(.Char { ch: 'q' }, ctrl, .RunCommand(.Quit))
+    v.key(.Char { ch: 'q' }, cmd, .RunCommand(.Quit))
+}

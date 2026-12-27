@@ -143,14 +143,14 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
             let shown = terminal.sanitize(std.text.from_utf8_lossy(text))
             let style = Face { underline: true, ..face }
             let url = match kind { .Email => "mailto:$shown", .Www => "http://$shown", .Uri | .Address => shown.clone() }
-            if safe || safe_link(url) { r.line.add_link(shown, url, style) } else { r.line.add(shown, style) }
+            if safe || viz.session.content.safe_link(url) { r.line.add_link(shown, url, style) } else { r.line.add(shown, style) }
         }
         .Break { .. } => r.line.add("\n", face)
         .Open { tag } => r.enter(match tag { .Em => Face { italic: true, ..face }, .Strong => Face { bold: true, ..face }, .Del => Face { strike: true, ..face } })
         .Close { .. } => r.leave()
         .Link { dest, safe, .. } => {
             let to = terminal.sanitize(std.text.from_utf8_lossy(dest))
-            let ok = safe || safe_link(to)
+            let ok = safe || viz.session.content.safe_link(to)
             r.enter(Face { underline: face.underline || ok, ..face })
             if ok { r.link = .Some(OpenLink { start: r.line.text.len(), to }) }
         }
@@ -158,10 +158,10 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
             r.leave()
             let .Some(link) = r.link.take() else { return }
             let end = r.line.text.len()
-            if safe_link(link.to) && end > link.start {
+            if viz.session.content.safe_link(link.to) && end > link.start {
                 r.line.links.push(Link { start: link.start, end, url: link.to.clone() })
             }
-            if r.links == .Osc8 && safe_link(link.to) { return }
+            if r.links == .Osc8 && viz.session.content.safe_link(link.to) { return }
             if link.to.is_empty() || link.to.starts_with("#") || r.line.text[link.start..end] == link.to { return }
             r.line.add(" ", r.face)
             r.line.add_link(link.to, link.to, Face { dim: true, ..r.face })

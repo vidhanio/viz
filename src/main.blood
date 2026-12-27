@@ -8,7 +8,7 @@ priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal
 priv const EXIT_NOT_CONFIGURED: u8 = 6
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys, ui.WindowHost } {
         let raw = std.os.args()
         let typed = if raw.is_empty() { viz.command.Cli.Tui } else { cli.parse_versioned<viz.command.Cli>("viz", viz.types.VERSION, raw) catch { usage => return cli.report(usage) } }
         let journald = typed is .Serve && systemd.is_stderr_journal()
@@ -39,6 +39,7 @@ pub fn main() -> u8 {
             let dir = std.path.resolve(".")?
             provide { viz.client.Daemon.Socket(socket) } {
                 if typed is .Tui { return tui(dir, data)? }
+                if typed is .Gui { headless_render, view, thread, .. } { return gui(dir, data, headless_render, view, thread)? }
                 viz.command.run(typed, viz.command.Here { dir, thread: own_thread() })?
             }
             0
@@ -58,6 +59,16 @@ pub fn main() -> u8 {
     }
 }
 
+/// Loads the owner's Base16 palette from `theme.toml` beside `config.toml`, falling back to standard.
+priv fn load_theme(data: str) -> (viz.theme.Palette, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let theme = std.path.join(std.path.parent(config_path(data)) ?? data, "theme.toml")
+    let theme_note: Option<str> = .None
+    let palette = viz.theme.load(theme) catch {
+        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
+    }
+    (palette, theme_note)
+}
+
 /// Opens the terminal workspace, for threads in `dir`. The owner's theme is in `data`.
 priv fn tui(dir: str, data: str) -> u8
     needs {
@@ -66,15 +77,20 @@ priv fn tui(dir: str, data: str) -> u8
     }
     fails { viz.client.Error }
 {
-    let theme = std.path.join(std.path.parent(config_path(data)) ?? data, "theme.toml")
-    let theme_note: Option<str> = .None
-    let palette = viz.theme.load(theme) catch {
-        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
-    }
+    let (palette, theme_note) = load_theme(data)
     provide { viz.screen.Tty.Device } {
         if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, palette, theme_note)? } }
         provide { viz.herdr.Herdr.None } { viz.screen.open(dir, palette, theme_note)? }
     }
+}
+
+/// Opens the native Blood desktop GUI, for threads in `dir`, sharing the owner's Base16 theme.
+priv fn gui(dir: str, data: str, headless_render: Option<str>, view: Option<str>, initial_thread: Option<viz.types.ThreadId>) -> u8
+    needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    fails { viz.client.Error }
+{
+    let (palette, theme_note) = load_theme(data)
+    viz.gui.open(dir, palette, theme_note, headless_render, view, initial_thread)?
 }
 
 /// Tells a viz elsewhere where this one is. `ssh` runs commands without the owner's settings, so without VIZ_DIR it is

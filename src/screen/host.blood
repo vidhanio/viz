@@ -9,7 +9,7 @@ enum Msg {
     New
     Select(u64)
     /// Clicks in the Git panel: on a source, and on a row of its list.
-    Look(Source)
+    Look(viz.session.client.ReviewSource)
     List(u64)
     /// And on what to do next.
     Next
@@ -259,24 +259,16 @@ fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Erro
 priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { terminal.TermWakeSys, std.sys.Clock, viz.client.Daemon }
 {
-    while !std.tasks.scope_cancelled() {
-        try {
-            viz.client.Daemon.listen() { news =>
-                let _ = messages.send(news_for_screen(news))
-                let _ = waker.wake()
-                true
-            }?
-        } catch {
-            viz.client.Error.Down | viz.client.Error.Lost | viz.client.Error.Confused { .. } | viz.client.Error.Unreachable { .. } | viz.client.Error.Refused { .. } | viz.client.Error.Foreign => {
-                let _ = messages.send(.Offline)
-                let _ = waker.wake()
-            }
+    viz.session.driver.follow_with() { ev =>
+        let msg: Msg = match ev {
+            .Offline => .Offline
+            .News(news) => news_for_screen(news)
         }
-        std.sys.Clock.sleep(RECONNECT)
+        let _ = messages.send(msg)
+        let _ = waker.wake()
+        true
     }
 }
-
-priv const RECONNECT: std.time.Duration = std.time.seconds(1)
 
 fn run_errand(errand: Errand) -> Msg needs { viz.client.Daemon } {
     match errand {

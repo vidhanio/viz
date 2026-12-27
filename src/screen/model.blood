@@ -49,7 +49,7 @@ enum Menu {
 }
 
 /// An open menu has the prompt box. What was being written waits in `draft`.
-struct Popup { menu: Menu, draft: Editor }
+struct Popup { menu: Menu, draft: viz.session.edit.Editor }
 
 /// A prompt of the thread that is in the box again, and the draft it replaced.
 struct Recalled { at: u64, draft: viz.protocol.Written }
@@ -108,7 +108,7 @@ struct Screen {
     editing: bool = false
     /// Chosen for the thread that the next prompt creates.
     fresh: Vec<viz.settings.Pick> = []
-    editor: Editor = Editor.empty()
+    editor: viz.session.edit.Editor = viz.session.edit.Editor.empty()
     popup: Option<Popup> = .None
     recalled: Option<Recalled> = .None
     finding: Option<Finding> = .None
@@ -183,7 +183,7 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
             match s.model.update(update) {
                 .Unchanged => .Ignore
                 .Threads => .Draw
-                .Conversation => { if may_touch_files(update) { s.panel.stale = true }; s.sync_question(); s.find_prompt(); .Draw }
+                .Conversation => { if viz.session.client.may_touch_files(update) { s.panel.stale = true }; s.sync_question(); s.find_prompt(); .Draw }
                 .Reload => .Ask(.Threads)
                 .Reopen(thread) => .Ask(.To { thread, ask: .Show {} })
             }
@@ -200,23 +200,11 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
     }
 }
 
-/// Whether a tool or a turn ended, after which files, commits and branches may not be what they were.
-priv fn may_touch_files(update: viz.protocol.Update) -> bool {
-    let .In { event, .. } = update else { return false }
-    match event {
-        .Turn { turn } => turn.ending is .Some
-        .Folder => true
-        .Entry { entry: .Tool { status, .. }, .. } => status.is_over()
-        .Entry { entry: .Changed { .. }, .. } => true
-        _ => false
-    }
-}
-
 fn Screen.switch_to(mut s: Screen, next: Option<viz.types.ThreadId>) {
     s.dismiss()
     if s.model.active == next { return }
     let draft = s.model.select(next, s.editor.written())
-    s.editor = Editor.of(draft)
+    s.editor = viz.session.edit.Editor.of(draft)
     s.reset_view()
 }
 
@@ -246,7 +234,7 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply, after: After = .Nothing) -> Effect {
     if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop { .. } | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
-    if request is .To { thread, ask } && is_deed(ask) { return s.did(thread, ask, reply, after) }
+    if request is .To { thread, ask } && viz.session.client.is_deed(ask) { return s.did(thread, ask, reply, after) }
     match reply {
         .Refused { why } => {
             // The panel has room to say so itself.

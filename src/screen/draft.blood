@@ -96,34 +96,6 @@ fn draft(text: str) -> Vec<Mark> {
     marks
 }
 
-/// The newline to put at `caret`, continuing a list or quote and clearing an empty one.
-fn draft_newline(text: str, caret: u64) -> Newline {
-    let (line_start, line_end) = line_at(text, caret)
-    if in_fence(text, line_start) { return Newline { from: caret, to: caret, text: "\n" } }
-    let bytes: [u8] = text
-    let p = prefix_of(bytes, line_start, caret)
-    let indent = text[line_start..p.indent_end].clone()
-    let quote = text[p.quote_start..p.quote_end].clone()
-    let has_content = has_non_blank(bytes, p.content_start, line_end)
-    if p.quote_end > p.quote_start && p.marker is .Plain {
-        return if has_content { Newline { from: caret, to: caret, text: "\n$indent$quote" } }
-            else { Newline { from: line_start, to: line_end, text: "" } }
-    }
-    let marker = match p.marker {
-        .Plain => return Newline { from: caret, to: caret, text: "\n" },
-        .Bullet(_) if has_content => text[p.marker_start..p.marker_end].clone(),
-        .Ordered { n, delim } if has_content => {
-            if n >= MAX_ORDERED { return Newline { from: caret, to: caret, text: "\n" } }
-            "${std.u64.saturating_add(n, 1)}${std.text.from_scalar(delim.to_u32())} "
-        },
-        _ => {
-            let clear_from = if p.quote_end > p.quote_start { p.marker_start } else { line_start }
-            return Newline { from: clear_from, to: line_end, text: "" }
-        },
-    }
-    Newline { from: caret, to: caret, text: "\n$indent$quote$marker" }
-}
-
 priv fn line_end(text: str, from: u64) -> u64 { std.bytes.find_byte(text, from, text.len, 10u8) }
 
 priv fn add(mut marks: Vec<Mark>, start: u64, end: u64, look: Look) {

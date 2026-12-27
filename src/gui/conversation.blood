@@ -1,0 +1,243 @@
+/// Center conversation column: centered 840pt reading width, clean zero-bloat welcome view,
+/// right-aligned user bubbles, unboxed assistant Markdown, collapsible activity, and bot chat mode.
+namespace viz.gui
+
+/// Renders the scrollable conversation canvas for the active or new thread.
+fn draw_conversation(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    if s.model.active is .None {
+        draw_empty_workspace(mut v, s)
+        return
+    }
+    let pad = ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 24.0 }
+    v.scroll("conv_scroll", ui.Box { w: .Fill, h: .Fill, align: .Center, pad }) { mut v =>
+        v.col("conv_col", ui.Box { w: .Fill, h: .Hug, max_w: 840.0, gap: 18.0 }) { mut v =>
+            if s.model.has_more {
+                v.row("older_row", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                    let lbl = if s.model.loading_older { "Loading earlier turns…" } else { "Load earlier turns" }
+                    btn_secondary(mut v, "older_btn", lbl, t, .LoadOlder)
+                }
+            }
+            if s.chatting() {
+                draw_bot_chat(mut v, s)
+            } else {
+                draw_turns(mut v, s)
+            }
+            if s.model.followup is .Some(waiting) {
+                draw_followup_banner(mut v, waiting, t)
+            }
+        }
+    }
+}
+
+/// Restrained, prose-free empty canvas for starting a new thread.
+priv fn draw_empty_workspace(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let project = std.path.file_name_view(s.repo ?? s.dir) ?? s.dir
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0, pad: ui.Insets.all(32.0) }) { mut v =>
+        let title_st = v.style(ui.Style { font: font_heading(1), color: .Some(t.text_strong) })
+        v.text("project", project, title_st)
+        v.row("pills", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            pill_btn(mut v, "harness", s.harness_label(), true, t, .RunCommand(.Harness))
+            if s.setting_label(viz.settings.MODEL) is .Some(m) {
+                pill_btn(mut v, "model", m, false, t, .RunCommand(.Model))
+            }
+            let wt_lbl = match s.worktree {
+                .None => "Current checkout"
+                .Some(w) => if w.base is .Some(b) { "Worktree ← $b" } else { "New worktree" }
+            }
+            pill_btn(mut v, "wt", wt_lbl, s.worktree is .Some, t, .RunCommand(.Worktree))
+            if !s.machines.is_empty() {
+                let m_lbl = if s.machine is .Some(m) { "$m" } else { "Local" }
+                pill_btn(mut v, "mach", m_lbl, s.machine is .Some, t, .RunCommand(.Machine))
+            }
+        }
+    }
+}
+
+/// Renders all loaded agent turns with user bubbles, activity rows, Markdown, and turn footers.
+priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let turns = s.model.turns
+    for ti in 0..turns.len() {
+        let past = turns[ti]
+        let turn_id = past.turn.id
+        v.col("turn-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            // User prompt bubble (right-aligned) or external source pill.
+            match past.turn.source {
+                .None => draw_user_bubble(mut v, "user", past.turn.asked(), t)
+                .Some(src) => draw_source_banner(mut v, "src", src, past.turn.prompt, t)
+            }
+            // Assistant entries.
+            for ei in 0..past.entries.len() {
+                let entry = past.entries[ei]
+                let ek = "t${turn_id}-e${ei}"
+                match entry {
+                    .Text { text } => if !entry.is_blank() { draw_markdown(mut v, ek, text, t) }
+                    .Thought { text } => draw_thinking(mut v, ek, s, text)
+                    .Tool { act, status, output, changes, .. } => draw_tool(mut v, ek, s, act, status, output, changes)
+                    .Subagent { title, status, messages, .. } => draw_subagent(mut v, ek, s, title, status, messages)
+                    .Changed { change } => draw_changed_card(mut v, ek, change, t)
+                    .Plan { plan, .. } => draw_plan_card(mut v, ek, plan, t)
+                    .Compacted { .. } => {
+                        let label = viz.session.compaction_text(turns, ti, ei)
+                        draw_divider_pill(mut v, ek, label, t)
+                    }
+                    .Said { text } => draw_markdown(mut v, ek, text, t)
+                    .Usage { .. } | .Took { .. } | .Told { .. } | .Discord { .. } => {}
+                }
+            }
+            // Running indicator or ending status footer.
+            match past.turn.ending {
+                .None => {
+                    let elapsed = viz.session.elapsed_text(s.now.ms - past.turn.started_at.ms)
+                    let label = if s.model.is_stopping() { "Stopping…" } else { "Working · $elapsed" }
+                    v.row("working", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        working_spinner(mut v, "sp", t.warn, 12.0)
+                        let st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text_muted) })
+                        v.text("lbl", label, st)
+                    }
+                }
+                .Some(ending) => match ending.how {
+                    .Failed { .. } => if ending.how.owner_error() is .Some(err) {
+                        draw_error_banner(mut v, "err", err, t)
+                    }
+                    .Interrupted => draw_divider_pill(mut v, "int", "Interrupted", t)
+                    .Cancelled => draw_divider_pill(mut v, "can", "Stopped", t)
+                    .Completed => {
+                        let took = viz.session.elapsed_text(ending.at.ms - past.turn.started_at.ms)
+                        v.row("done", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                            v.text("took", "Worked for $took", st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders a bot thread in clean chat mode using `viz.session.Model.chat()`.
+priv fn draw_bot_chat(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let remarks = s.model.chat()
+    for i in 0..remarks.len() {
+        match remarks[i] {
+            .Asked { said } => draw_user_bubble(mut v, "chat-$i", said, t)
+            .Said { text } => draw_markdown(mut v, "chat-$i", text, t)
+            .Elsewhere { text } => draw_divider_pill(mut v, "chat-$i", text, t)
+            .Trouble { text } => draw_error_banner(mut v, "chat-$i", text, t)
+            .Typing => v.row("chat-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                working_spinner(mut v, "sp", t.accent, 11.0)
+                let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+                v.text("lbl", "Typing…", st)
+            }
+        }
+    }
+}
+
+/// Right-aligned squircle user message bubble with attachment pills.
+priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Written, t: Theme) {
+    let bubble = v.style(ui.Style {
+        bg: .Some(t.user_bubble)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let txt_st = v.style(ui.Style { font: font_body(), color: .Some(t.text_strong) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+        v.col("b", ui.Box { w: .Hug, h: .Hug, max_w: 620.0, gap: 6.0, style: bubble }) { mut v =>
+            if !said.anchors.is_empty() {
+                v.row("att", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                    for ai in 0..said.anchors.len() {
+                        badge(mut v, "a-$ai", said.anchors[ai].target.label(), t.link, t.surface_raised)
+                    }
+                }
+            }
+            v.text_box("t", said.text, .Hug, .Hug, txt_st)
+        }
+    }
+}
+
+priv fn draw_source_banner(mut v: ui.View<Msg>, key: str, source: viz.connector.Source, prompt: str, t: Theme) {
+    let tag = match source {
+        .Discord { post } => "Discord · ${post.author}"
+        .Bot { name, .. } => "Bot · $name"
+        .Timer { name } => "Timer · ${name ?? "Reminder"}"
+        .Nudge => "Nudge"
+    }
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card }) { mut v =>
+        badge(mut v, "tag", tag, t.accent, t.accent_soft)
+        let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+        v.text_box("p", prompt, .Fill, .Hug, st)
+    }
+}
+
+priv fn draw_changed_card(mut v: ui.View<Msg>, key: str, change: viz.change.Change, t: Theme) {
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: card }) { mut v =>
+        let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
+        v.text_box("desc", viz.change.describe(change.files), .Fill, .Hug, st)
+        btn_ghost(mut v, "open_git", "Inspect", false, t, .SetInspector(.Git))
+    }
+}
+
+priv fn draw_divider_pill(mut v: ui.View<Msg>, key: str, label: str, t: Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        hairline_h(mut v, "l", t)
+        badge(mut v, "p", label, t.text_faint, t.surface)
+        hairline_h(mut v, "r", t)
+    }
+}
+
+priv fn draw_error_banner(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    let bg = ui.Color.mix_srgb(t.surface, t.danger, 0.14)
+    let border = ui.Color.mix_srgb(t.border, t.danger, 0.45)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        corners: .Squircle
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let txt = v.style(ui.Style { font: font_ui(), color: .Some(t.danger) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+        v.text_box("e", text, .Fill, .Hug, txt)
+    }
+}
+
+priv fn draw_followup_banner(mut v: ui.View<Msg>, waiting: viz.protocol.Written, t: Theme) {
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(t.surface, t.warn, 0.10))
+        border_w: 1.0
+        border: .Some(ui.Color.mix_srgb(t.border, t.warn, 0.45))
+        corners: .Squircle
+        radius: 9.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row("followup", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: card }) { mut v =>
+        badge(mut v, "tag", "Queued", t.warn, t.surface_raised)
+        let txt = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+        v.text_box("txt", waiting.text, .Fill, .Hug, txt)
+        btn_secondary(mut v, "now", "Send now", t, .HurryFollowup)
+        btn_ghost(mut v, "edit", "Edit", false, t, .UnsendFollowup)
+    }
+}

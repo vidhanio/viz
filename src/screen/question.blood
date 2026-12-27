@@ -6,7 +6,7 @@ struct Asking {
     question: viz.types.QuestionId
     form: viz.session.Form
     answers: Answers
-    editor: Editor
+    editor: viz.session.edit.Editor
 }
 
 /// What the daemon wants for what was picked or typed.
@@ -40,8 +40,8 @@ fn Screen.sync_question(mut s: Screen) {
     }
 }
 
-priv fn editor_for(form: viz.session.Form) -> Editor {
-    Editor.new(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
+priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {
+    viz.session.edit.Editor.new(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
 }
 
 fn Asking.typing(a: Asking) -> bool {
@@ -83,7 +83,7 @@ priv fn Asking.press(mut a: Asking, code: u32, mods: u8) -> Effect fails { viz.s
         return .Draw
     }
     if a.typing() {
-        let _ = a.editor.press(code, mods)
+        let _ = press_editor(mut a.editor, code, mods)
         a.typed()
         return .Draw
     }
@@ -151,7 +151,7 @@ fn question(a: Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u
                 if a.form.fields.len() > 1 { v.text("${a.form.at + 1} of ${a.form.fields.len()}", foreground: ink(v, .Faint)) }
             }
         }
-        if a.link() is .Some(url) { v.text(ui.tokens.fit(url, width, .Right), width: .Fill, height: cells(1), foreground: ink(v, .Link), underline: safe_link(url)) }
+        if a.link() is .Some(url) { v.text(ui.tokens.fit(url, width, .Right), width: .Fill, height: cells(1), foreground: ink(v, .Link), underline: viz.session.content.safe_link(url)) }
         else if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
         blank(mut v)
     }

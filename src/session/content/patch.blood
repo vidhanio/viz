@@ -1,0 +1,136 @@
+/// File changes and the lines quoted from them, as plain content for every view.
+namespace viz.session.content
+
+/// One line of a file. A line that is gone counts in the file as it was before.
+@derive(Eq, Show)
+pub struct Place {
+    pub path: str
+    pub line: u64
+    pub gone: bool
+}
+
+/// What a row of a patch is.
+@derive(Copy, Eq, Show)
+pub enum DiffKind { Context, Add, Delete, Gap }
+
+/// One row of a file's patch. A gap stands where a hunk break is, and has no place in a file.
+@derive(Eq, Show)
+pub struct DiffRow {
+    pub kind: DiffKind
+    pub place: Option<Place>
+    pub text: str
+}
+
+/// One file of a change, with the rows its patch shows. A file the patch leaves out has no rows.
+@derive(Eq, Show)
+pub struct DiffFile {
+    pub file: viz.change.File
+    pub rows: Vec<DiffRow>
+}
+
+/// The files of `change` with their patch rows, in the order they are shown. Files the patch leaves
+/// out come after the ones it shows, with no rows. Tabs become four spaces and line breaks are dropped.
+pub fn parse_change(change: viz.change.Change) -> Vec<DiffFile> {
+    let shown = if change.patch.is_empty() { Vec.new<str>() } else { viz.change.worth_showing(change.files) }
+    let bytes: [u8] = change.patch
+    let rows = diff.patch_rows(bytes)
+    let files: Vec<DiffFile> = []
+    let current: Option<u64> = .None
+    let (section, hunks): (u64, u64) = (0, 0)
+    let path = ""
+    while rows.next() is .Some(row) {
+        match row {
+            // Git lists files in one order everywhere, so the patch follows the list.
+            .Meta { text, .. } if std.text.from_utf8_lossy(text.slice(bytes)).starts_with("diff --git ") => {
+                current = .None
+                if section < shown.len() {
+                    path = shown[section].clone()
+                    let at = change.files.find_index({ one => one.path == path })
+                    if at is .Some(i) {
+                        files.push(DiffFile { file: change.files[i].clone(), rows: [] })
+                        current = .Some(files.len() - 1)
+                    }
+                } else {
+                    path = ""
+                }
+                section += 1
+                hunks = 0
+            }
+            .HunkHeader { .. } => {
+                if hunks > 0 && current is .Some(at) {
+                    files[at].rows.push(DiffRow { kind: .Gap, place: .None, text: "" })
+                }
+                hunks += 1
+            }
+            .Context { new_line, text, .. } => {
+                if current is .Some(at) {
+                    files[at].rows.push(DiffRow {
+                        kind: .Context,
+                        place: .Some(Place { path: path.clone(), line: new_line, gone: false }),
+                        text: clean(std.text.from_utf8_lossy(text.slice(bytes))),
+                    })
+                }
+            }
+            .Add { new_line, text, .. } => {
+                if current is .Some(at) {
+                    files[at].rows.push(DiffRow {
+                        kind: .Add,
+                        place: .Some(Place { path: path.clone(), line: new_line, gone: false }),
+                        text: clean(std.text.from_utf8_lossy(text.slice(bytes))),
+                    })
+                }
+            }
+            .Delete { old_line, text, .. } => {
+                if current is .Some(at) {
+                    files[at].rows.push(DiffRow {
+                        kind: .Delete,
+                        place: .Some(Place { path: path.clone(), line: old_line, gone: true }),
+                        text: clean(std.text.from_utf8_lossy(text.slice(bytes))),
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    for one in change.files {
+        if !shown.contains(one.path) { files.push(DiffFile { file: one.clone(), rows: [] }) }
+    }
+    files
+}
+
+/// A line as one row: tabs become four spaces and no line break stays in it.
+priv fn clean(text: str) -> str {
+    let spaced = std.text.replace(text, "\t", "    ")
+    std.text.replace(spaced, "\n", "")
+}
+
+/// A line of a file as it is quoted.
+@derive(Eq, Show)
+pub struct QuotedLine {
+    pub place: Place
+    pub sign: str
+    pub text: str
+}
+
+/// Lines grouped into one quote block per run of the same file, separated by a blank line. Lines
+/// are numbered as in the file now, unless they are all gone from it.
+pub fn format_quote(lines: [QuotedLine]) -> str {
+    let blocks: Vec<str> = []
+    let first = 0u64
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && lines[i + 1].place.path == lines[first].place.path { continue }
+        blocks.push(quote_block(lines[first..i + 1]))
+        first = i + 1
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+/// One file's quoted lines.
+priv fn quote_block(lines: [QuotedLine]) -> str {
+    let kept = [q.place.line for q in lines if !q.place.gone]
+    let numbers = if kept.is_empty() { [q.place.line for q in lines] } else { kept.clone() }
+    let (first, last) = (numbers[0], numbers[numbers.len() - 1])
+    let where = if first == last { "$first" } else { "$first-$last" }
+    let said = std.text.join(["> ${q.sign} ${q.text}" for q in lines], "\n")
+    "${lines[0].place.path}:$where${if kept.is_empty() { " (removed)" } else { "" }}\n$said"
+}

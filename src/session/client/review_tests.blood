@@ -1,0 +1,66 @@
+namespace viz.session.client
+
+priv fn sample_checkout(linked: bool, uncommitted: Vec<str>, remote: bool) -> viz.git.Checkout fails { viz.types.BadName } {
+    let seen = viz.git.Seen {
+        branch: .Some(viz.types.BranchName.new("feat/gui"))
+        head: .None
+        tree: viz.git.Tree.parse("4b825dc642cb6eb9a060e54bf8d69288fbee4904")?
+    }
+    viz.git.Checkout {
+        root: "/tmp/repo"
+        seen
+        linked
+        remote
+        base: .None
+        upstream: .None
+        uncommitted: uncommitted.clone()
+        staged: false
+        commits: []
+    }
+}
+
+test "review source defaults from worktree kind" {
+    let linked = Review {}
+    let should_fetch = linked.apply_checkout(sample_checkout(true, ["a.blood"], true)?, viz.types.Moment { ms: 100 })
+    assert linked.source == .Some(.Branch)
+    assert should_fetch
+    // Second checkout does not re-fetch.
+    assert !linked.apply_checkout(sample_checkout(true, ["a.blood"], true)?, viz.types.Moment { ms: 200 })
+
+    let shared = Review {}
+    assert !shared.apply_checkout(sample_checkout(false, [], false)?, viz.types.Moment { ms: 100 })
+    assert shared.source == .Some(.Thread)
+}
+
+test "review tick and untick track uncommitted files" {
+    let r = Review {}
+    let _ = r.apply_checkout(sample_checkout(true, ["a.blood", "b.blood"], false)?, viz.types.Moment { ms: 1 })
+    assert r.ticked("a.blood") == .Some(true)
+    assert r.ticked("other.blood") == .None
+    assert r.chosen() == ["a.blood", "b.blood"]
+
+    assert r.toggle_tick("a.blood")
+    assert r.ticked("a.blood") == .Some(false)
+    assert r.chosen() == ["b.blood"]
+    assert !r.toggle_tick("other.blood")
+
+    // Refreshing drops unticked entries that are no longer uncommitted.
+    let _ = r.apply_checkout(sample_checkout(true, ["b.blood"], false)?, viz.types.Moment { ms: 2 })
+    assert r.unticked.is_empty()
+    assert r.chosen() == ["b.blood"]
+}
+
+test "review view respects commit and turn fallback" {
+    let r = Review { source: .Some(.Turn) }
+    assert r.view(.None) is .None
+    let tid = viz.types.TurnId.new(7)
+    assert r.view(.Some(tid)) == .Some(.Turn { turn: tid })
+
+    r.commit = .Some(viz.git.CommitInfo { id: viz.types.CommitId.new("deadbeef"), summary: "init", at: viz.types.Moment { ms: 0 } })
+    assert r.view(.Some(tid)) == .Some(.Commit { commit: viz.types.CommitId.new("deadbeef") })
+}
+
+test "conflicts prompt names base and files" {
+    let c = Conflicts { base: viz.types.BranchName.new("main"), files: ["a.blood", "b.blood"] }
+    assert c.prompt() == "Merge main into this branch and resolve the merge conflicts in: a.blood, b.blood."
+}

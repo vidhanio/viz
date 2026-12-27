@@ -1,208 +1,25 @@
-/// Text being written. `ui.doc` owns the text and its history, and this owns the caret and what is selected.
+/// Terminal keybindings and cell-wrapped row motion over the shared `viz.session.edit.Editor`.
 namespace viz.screen
-
-struct Editor {
-    doc: ui.doc.Document
-    picked: ui.doc.Selection
-    /// A filter or a title: a newline becomes a space.
-    one_line: bool
-    /// Words that stand for something attached, in order. They go as a whole, and the caret never lies within them.
-    pills: Vec<viz.protocol.Anchor> = []
-    /// The pills before each edit that can be taken back, and after each that can be repeated, the nearest last. The same words
-    /// typed by hand are only words.
-    past: Vec<Vec<viz.protocol.Anchor>> = []
-    future: Vec<Vec<viz.protocol.Anchor>> = []
-}
-
-priv const EDITS: u64 = 2_000
-priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: EDITS }
 
 @derive(Copy, Eq, Show)
 enum Way { Up, Down }
 
-/// What a double click keeps together.
-@derive(Copy, Eq, Show)
-priv enum Kind { Space, Newline, Word, Sign }
-
-fn Editor.empty() -> Editor { Editor.new("", false) }
-
-fn Editor.new(text: str, one_line: bool = false) -> Editor {
-    let end = text.len()
-    Editor { doc: ui.doc.Document.new(text.clone(), HISTORY), picked: ui.doc.Selection { anchor: end, caret: end }, one_line }
-}
-
-fn Editor.text(e: Editor) -> str { e.doc.to_str() }
-
-fn Editor.caret(e: Editor) -> u64 { e.picked.caret }
-
-fn Editor.is_empty(e: Editor) -> bool { e.doc.len() == 0 }
-
-fn Editor.of(said: viz.protocol.Written) -> Editor {
-    let e = Editor.new(said.text)
-    e.pills = said.anchors.clone()
-    e
-}
-
-/// Everything, with what is attached.
-fn Editor.written(e: Editor) -> viz.protocol.Written { viz.protocol.Written { text: e.text(), anchors: e.pills.clone() } }
-
-/// Replaces everything, attachments too, and forgets the history.
-fn Editor.load(mut e: Editor, said: viz.protocol.Written) { e = Editor { one_line: e.one_line, ..Editor.of(said) } }
-
-/// Replaces the text by what someone made of it elsewhere, and forgets the history. A pill whose words are still there stays one.
-fn Editor.rewrite(mut e: Editor, text: str) {
-    let old = e.text()
-    let pills = std.mem.take(mut e.pills)
-    e.set_text(text)
-    // Up to the first difference and from the last one on, everything is as it was.
-    let (head, tail) = common(old, text)
-    for p in pills {
-        if p.start < head && head < p.end { head = p.start }
-        if p.start < old.len() - tail && old.len() - tail < p.end { tail = old.len() - p.end }
-    }
-    let (old_tail, new_tail) = (old.len() - tail, text.len() - tail)
-    // Where the last one that is still there ended, in both.
-    let (since, from) = (head, head)
-    for p in pills {
-        if p.end <= head { e.pills.push(p.clone()); continue }
-        if p.start >= old_tail { e.pills.push(viz.protocol.Anchor { start: p.start - old_tail + new_tail, end: p.end - old_tail + new_tail, target: p.target.clone() }); continue }
-        // In between, the same words may be there more than once: it is the one after as many others as before.
-        let words = old[p.start..p.end].clone()
-        let before = places(old, words, since, p.start).len()
-        let after = places(text, words, from, text.len())
-        if after.is_empty() { continue }
-        let start = after[std.num.min(before, after.len() - 1)]
-        // Whoever comes next belongs behind it.
-        since = p.end
-        from = start + words.len()
-        e.pills.push(viz.protocol.Anchor { start, end: from, target: p.target.clone() })
-    }
-    e.pills.sort_by_key { p => p.start }
-}
-
-/// How many bytes `a` and `b` have in common at the start, and how many after those at the end.
-priv fn common(a: str, b: str) -> (u64, u64) {
-    let least = std.num.min(a.len(), b.len())
-    let head = 0u64
-    while head < least && a.byte(head) == b.byte(head) { head += 1 }
-    head = a.floor_char_boundary(head)
-    let tail = 0u64
-    while tail < least - head && a.byte(a.len() - tail - 1) == b.byte(b.len() - tail - 1) { tail += 1 }
-    while a.floor_char_boundary(a.len() - tail) != a.len() - tail { tail -= 1 }
-    (head, tail)
-}
-
-/// Where `words` are in `text[from..to]`, none within another.
-priv fn places(text: str, words: str, from: u64, to: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let at = from
-    while at + words.len() <= to && (try std.text.find(text[at..to], words)) is .Ok(next) {
-        out.push(at + next)
-        at += next + words.len()
-    }
-    out
-}
-
-/// Attaches `target` in place of `from..to`.
-fn Editor.attach(mut e: Editor, from: u64, to: u64, target: viz.protocol.Target) {
-    let words = e.words_for(target)
-    let .Some(end) = e.put(from, to, words) else { return }
-    e.pills.push(viz.protocol.Anchor { start: end - words.len(), end, target: target.clone() })
-    e.pills.sort_by_key { p => p.start }
-    // An accent that follows would have the caret stop before the last letter.
-    e.picked = ui.doc.Selection { anchor: end, caret: end }
-}
-
-/// Takes away the first `bytes`.
-fn Editor.drop_first(mut e: Editor, bytes: u64) { let _ = e.replace(0, bytes, "") }
-
-/// What to call `target` here: another picture of the same name gets a number.
-priv fn Editor.words_for(e: Editor, target: viz.protocol.Target) -> str {
-    let text = e.text()
-    let label = target.label()
-    let words = label.clone()
-    let n = 1u64
-    while e.pills.any({ p => text[p.start..p.end] == words && p.target != target }) {
-        n += 1
-        words = "${label[..label.len() - 1]} $n]"
-    }
-    words
-}
-
-/// The nearest place that isn't within a pill: its end if `up`, or else its start.
-priv fn Editor.beside(e: Editor, at: u64, up: bool) -> u64 {
-    if e.pills.find({ p => p.start < at && at < p.end }) is .Some(p) { if up { p.end } else { p.start } } else { at }
-}
-
-/// Where a file is being named, and by what so far: `@` at the start of a word, up to the caret.
-fn Editor.mention(e: Editor) -> Option<(u64, str)> {
-    let text = e.text()
-    let caret = e.caret()
-    if e.picked.anchor != caret { return .None }
-    let start = caret
-    while start > 0 && !blank_at(text, before_letter(text, start)) { start = before_letter(text, start) }
-    if !text[start..caret].starts_with("@") || e.pills.any({ p => p.start < caret && p.end > start }) { return .None }
-    .Some((start, text[start + 1..caret].clone()))
-}
-
-/// Replaces everything and forgets the history.
-fn Editor.set_text(mut e: Editor, text: str) { e = Editor.new(text, e.one_line) }
-
-fn Editor.clear(mut e: Editor) { e.set_text("") }
-
-fn Editor.selected(e: Editor) -> str {
-    let (from, to) = ends(e.picked)
-    e.text()[from..to].clone()
-}
-
 /// Both ends of a selection, the first one first.
-fn ends(s: ui.doc.Selection) -> (u64, u64) { (std.num.min(s.anchor, s.caret), std.num.max(s.anchor, s.caret)) }
+fn ends(s: ui.doc.Selection) -> (u64, u64) { viz.session.edit.ends(s) }
 
-fn Editor.select(mut e: Editor, picked: ui.doc.Selection) {
-    let text = e.text()
-    let forward = picked.caret >= picked.anchor
-    // A selection takes a pill whole.
-    let caret = e.beside(ui.doc.boundary(text, picked.caret, .After), forward)
-    e.picked = ui.doc.Selection { anchor: if picked.anchor == picked.caret { caret } else { e.beside(ui.doc.boundary(text, picked.anchor, .Before), !forward) }, caret }
+fn after_letter(text: str, at: u64) -> u64 { viz.session.edit.after_letter(text, at) }
+
+fn word_at(text: str, at: u64) -> (u64, u64) { viz.session.edit.word_at(text, at) }
+
+fn line_at(text: str, at: u64) -> (u64, u64) { viz.session.edit.line_at(text, at) }
+
+/// Pastes text from anywhere, stripping terminal escape sequences.
+fn paste_editor(mut e: viz.session.edit.Editor, raw: str) -> bool {
+    e.insert(terminal.sanitize(raw))
 }
 
-/// Puts the caret at `to`. With `extend` the text it passes over is selected.
-fn Editor.go(mut e: Editor, to: u64, extend: bool) {
-    let caret = e.beside(ui.doc.boundary(e.text(), to, .Before), to > e.picked.caret)
-    e.picked = ui.doc.Selection { anchor: if extend { e.picked.anchor } else { caret }, caret }
-}
-
-/// Writes `text` where the caret is, over what is selected.
-fn Editor.insert(mut e: Editor, text: str) -> bool { e.replace(e.picked.anchor, e.picked.caret, text) }
-
-/// Pastes text from anywhere, without what a terminal would obey.
-fn Editor.paste(mut e: Editor, raw: str) -> bool {
-    let clean = terminal.sanitize(raw)
-    e.insert(if e.one_line { clean.replace("\n", " ") } else { clean })
-}
-
-priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> bool { e.put(from, to, text) is .Some(_) }
-
-/// Writes `text` over `from..to`, and returns where it ends. `None` if that changes nothing.
-priv fn Editor.put(mut e: Editor, from: u64, to: u64, text: str) -> Option<u64> {
-    let (first, last) = (std.num.min(from, to), std.num.max(from, to))
-    // What touches a pill takes all of it.
-    for p in e.pills { if p.start < last && p.end > first { first = std.num.min(first, p.start); last = std.num.max(last, p.end) } }
-    let selection = ui.doc.Selection { anchor: first, caret: last }
-    let done = e.doc.apply(e.doc.rev(), .Replace { selection, text: text.clone() })
-    let .Some(d) = done else { return .None }
-    let gone = d.at + d.deleted_len
-    e.past.push(e.pills.clone())
-    if e.past.len() > EDITS { e.past.drop_front(1) }
-    e.future.clear()
-    e.pills = [if p.start >= gone { viz.protocol.Anchor { start: p.start - d.deleted_len + d.inserted_len, end: p.end - d.deleted_len + d.inserted_len, target: p.target.clone() } } else { p.clone() }
-        for p in e.pills if p.end <= d.at || p.start >= gone]
-    e.go(d.at + d.inserted_len, false)
-    .Some(d.at + d.inserted_len)
-}
-
-/// Moves the caret one visible row. False when there is no row that way.
-fn Editor.move_row(mut e: Editor, way: Way, extend: bool, width: u64, method: ui.tokens.WidthMethod) -> bool {
+/// Moves the caret one visible wrapped terminal row. False when there is no row that way.
+fn move_editor_row(mut e: viz.session.edit.Editor, way: Way, extend: bool, width: u64, method: ui.tokens.WidthMethod) -> bool {
     let text = e.text()
     let wrapped = wrap(text, e.caret(), width, method)
     let at = match way {
@@ -213,70 +30,52 @@ fn Editor.move_row(mut e: Editor, way: Way, extend: bool, width: u64, method: ui
     true
 }
 
-/// Takes back the last edit, or repeats the one taken back. A word typed letter by letter goes as one.
-priv fn Editor.step(mut e: Editor, back: bool) -> bool {
-    let last: Option<ui.doc.EditDelta> = .None
-    loop {
-        let before = e.text()
-        let .Some(d) = e.replay(back) else { break }
-        let letter = if back { d.inserted_len == 0 && one_letter(before, d.at, d.deleted_len) } else { d.deleted_len == 0 && one_letter(e.text(), d.at, d.inserted_len) }
-        if last is .Some(l) {
-            let touches = if back { d.at + d.deleted_len == l.at } else { d.at == l.at + l.inserted_len }
-            if !letter || !touches { let _ = e.replay(!back); break }
-        }
-        last = .Some(d)
-        if !letter { break }
-    }
-    let .Some(d) = last else { return false }
-    e.go(d.at + d.inserted_len, false)
-    true
-}
-
-/// Takes back one edit, or repeats it, pills and all.
-priv fn Editor.replay(mut e: Editor, back: bool) -> Option<ui.doc.EditDelta> {
-    let done = e.doc.apply(e.doc.rev(), if back { .Undo } else { .Redo })
-    if done is .None { return .None }
-    let pills = std.mem.take(mut e.pills)
-    if back { e.pills = e.past.pop() ?? []; e.future.push(pills) } else { e.pills = e.future.pop() ?? []; e.past.push(pills) }
-    done
-}
-
-priv fn one_letter(text: str, at: u64, len: u64) -> bool {
-    len > 0 && kind_at(text, at) == .Word && std.text.cluster_bounded(text, at, text.len()).end == at + len
-}
-
-/// Takes a key that edits or moves. True when the text changed.
-fn Editor.press(mut e: Editor, code: u32, mods: u8) -> bool {
+/// Takes a terminal key that edits or moves `e`. True when the text changed.
+fn press_editor(mut e: viz.session.edit.Editor, code: u32, mods: u8) -> bool {
     let (shift, ctrl) = ((mods & terminal.MOD_SHIFT) != 0, (mods & terminal.MOD_CTRL) != 0)
     let word = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0
     let text = e.text()
     let caret = e.caret()
     let (from, to) = ends(e.picked)
     let (start, end) = line_at(text, caret)
-    let before = if word { word_before(text, caret) } else { before_letter(text, caret) }
-    let after = if word { word_after(text, caret) } else { after_letter(text, caret) }
     // Without Shift an arrow leaves the selection at the end it points to.
     let leaving = from < to && !shift && !word
-    if code == terminal.KEY_LEFT { e.go(if leaving { from } else { before }, shift); return false }
-    if code == terminal.KEY_RIGHT { e.go(if leaving { to } else { after }, shift); return false }
-    if code == terminal.KEY_HOME { e.go(if ctrl { 0 } else { start }, shift); return false }
-    if code == terminal.KEY_END { e.go(if ctrl { text.len() } else { end }, shift); return false }
-    if code == terminal.KEY_BACKSPACE { return if from < to { e.insert("") } else { e.replace(before, caret, "") } }
-    if code == terminal.KEY_DELETE { return if from < to { e.insert("") } else { e.replace(caret, after, "") } }
+    if code == terminal.KEY_LEFT {
+        if leaving { e.go(from, false) }
+        else if word { let _ = e.move_word_left(shift) }
+        else { e.go(viz.session.edit.before_letter(text, caret), shift) }
+        return false
+    }
+    if code == terminal.KEY_RIGHT {
+        if leaving { e.go(to, false) }
+        else if word { let _ = e.move_word_right(shift) }
+        else { e.go(after_letter(text, caret), shift) }
+        return false
+    }
+    if code == terminal.KEY_HOME {
+        if ctrl { e.go(0, shift) } else { let _ = e.move_line_start(shift) }
+        return false
+    }
+    if code == terminal.KEY_END {
+        if ctrl { e.go(text.len(), shift) } else { let _ = e.move_line_end(shift) }
+        return false
+    }
+    if code == terminal.KEY_BACKSPACE { return e.delete_back(word) }
+    if code == terminal.KEY_DELETE { return e.delete_forward(word) }
     if code == terminal.KEY_ENTER || code == 10 || ctrl && letter_of(code) == 'j' {
         if e.one_line { return false }
         if from < to { return e.insert("\n") }
-        let next = draft_newline(text, caret)
+        let next = viz.session.edit.newline_continuation(text, caret)
         return e.replace(next.from, next.to, next.text)
     }
     if ctrl {
         match letter_of(code) {
-            'a' => { e.picked = ui.doc.Selection { anchor: 0, caret: text.len() } }
-            'e' => e.go(end, shift)
+            'a' => { let _ = e.select_all() }
+            'e' => { let _ = e.move_line_end(shift) }
             'k' => return e.replace(caret, if end > caret { end } else { std.num.min(end + 1, text.len()) }, "")
             'u' => return e.replace(start, caret, "")
-            'z' => return e.step(!shift)
-            'y' => return e.step(false)
+            'z' => return if shift { e.redo() } else { e.undo() }
+            'y' => return e.redo()
             _ => {}
         }
         return false
@@ -287,69 +86,7 @@ fn Editor.press(mut e: Editor, code: u32, mods: u8) -> bool {
     e.insert(std.text.from_scalar(code))
 }
 
-/// The letter boundary before `at`, or the start.
-fn before_letter(text: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(text, at) } }
-
-/// The letter boundary after `at`, or the end.
-fn after_letter(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { std.text.next_grapheme(text, at) } }
-
 /// Caps Lock and Num Lock, which Kitty reports with every key.
 priv const LOCKS: u8 = 0b1100_0000
 
 fn letter_of(code: u32) -> u32 { if code >= 'A' && code <= 'Z' { code + 32 } else { code } }
-
-priv fn kind_at(text: str, at: u64) -> Kind {
-    let c = text.scalar_at(at)
-    if c == 10 { return .Newline }
-    if c == ' ' || c == 9 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A || c == 0x202F || c == 0x205F || c == 0x3000 { return .Space }
-    if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' { return .Word }
-    // General punctuation, arrows to symbols, CJK punctuation and emoji.
-    if c < 0xA0 || c >= 0x2010 && c <= 0x2BFF || c >= 0x3001 && c <= 0x303F || c >= 0x1F000 && c <= 0x1FAFF { return .Sign }
-    .Word
-}
-
-/// The start of a run of one kind that ends at `at`.
-priv fn run_before(text: str, at: u64) -> u64 {
-    let pos = at
-    while pos > 0 {
-        let next = before_letter(text, pos)
-        if kind_at(text, next) != kind_at(text, before_letter(text, at)) { break }
-        pos = next
-    }
-    pos
-}
-
-priv fn run_after(text: str, at: u64) -> u64 {
-    let pos = at
-    while pos < text.len() && kind_at(text, pos) == kind_at(text, at) { pos = after_letter(text, pos) }
-    pos
-}
-
-priv fn blank_at(text: str, at: u64) -> bool { kind_at(text, at) is .Space | .Newline }
-
-priv fn word_before(text: str, at: u64) -> u64 {
-    let pos = at
-    while pos > 0 && blank_at(text, before_letter(text, pos)) { pos = before_letter(text, pos) }
-    run_before(text, pos)
-}
-
-priv fn word_after(text: str, at: u64) -> u64 {
-    let pos = at
-    while pos < text.len() && blank_at(text, pos) { pos = after_letter(text, pos) }
-    run_after(text, pos)
-}
-
-/// The word, the space or the signs at `at`. Past the end it is the last one.
-fn word_at(text: str, at: u64) -> (u64, u64) {
-    if text.is_empty() { return (0, 0) }
-    let here = if at >= text.len() { before_letter(text, text.len()) } else { at }
-    let next = after_letter(text, here)
-    (run_before(text, next), run_after(text, here))
-}
-
-/// The line at `at`, without its newline.
-fn line_at(text: str, at: u64) -> (u64, u64) {
-    let bytes: [u8] = text
-    let start = if std.bytes.rfind_byte(bytes[0..at], 10u8) is .Some(i) { i + 1 } else { 0 }
-    (start, std.bytes.find_byte(bytes, at, bytes.len, 10u8))
-}

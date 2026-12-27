@@ -7,17 +7,13 @@ layer FailingDaemon: viz.client.Daemon {
     fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
 }
 
-test "follow reports Offline and wakes the client when the daemon is down" {
+test "follow_with reports Offline when the daemon is down and stops when handler returns false" {
     provide { FailingDaemon, std.sys.Clock.Fixed } {
-        let ch = std.sync.Channel.new<StreamEvent>(1)
-        defer std.sync.Channel.release(move ch)
-        let wakes = 0u64
-        // Buffer size 1: first Offline succeeds and wakes, second send blocks until closed — close inside wake!
-        follow(ch) {
-            wakes += 1
-            ch.close()
+        let seen: Vec<StreamEvent> = []
+        follow_with() { ev =>
+            seen.push(ev.clone())
+            false
         }
-        assert wakes == 1
-        assert ch.try_recv() is .Ok(.Offline)
+        assert seen == [.Offline]
     }
 }

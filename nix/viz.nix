@@ -23,6 +23,7 @@ buildBloodPackage {
 
   postUnpack = ''
     cp -r --no-preserve=mode "${blood-src}"/pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify} "$sourceRoot/pkg/"
+    rm -f "$sourceRoot/pkg/ui/app/guide_tests.blood"
   '';
 
   src = lib.fileset.toSource {

@@ -11,20 +11,18 @@ pub enum StreamEvent {
     Offline
 }
 
-/// Follows the daemon's SSE update stream until `sink` closes, notifying `wake` after every pushed event.
-/// Reconnects automatically every second when the daemon restarts or goes offline.
-pub fn follow(sink: std.sync.Channel<StreamEvent>, wake: || -> ()) needs { viz.client.Daemon, std.sys.Clock } {
-    loop {
+/// Follows the daemon's SSE update stream, delivering each event to `on` until it returns `false`
+/// or the enclosing task scope is cancelled. Reconnects every second when the daemon is offline.
+pub fn follow_with(on: |StreamEvent| -> bool) needs { viz.client.Daemon, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
         let open = true
         let heard = try viz.client.Daemon.listen() { news =>
-            open = sink.send(.News(news.clone())).is_ok()
-            if open { wake() }
+            open = on(.News(news.clone()))
             open
         }
-        if !open { return }
+        if !open || std.tasks.scope_cancelled() { return }
         if heard is .Err(_) {
-            if sink.send(.Offline).is_err() { return }
-            wake()
+            if !on(.Offline) { return }
         }
         std.sys.Clock.sleep(std.time.seconds(RECONNECT_SECONDS))
     }

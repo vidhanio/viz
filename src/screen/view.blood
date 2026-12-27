@@ -251,7 +251,7 @@ priv fn stamp(mut g: terminal.Grid, y: u64, from: u64, to: u64, url: str) {
 
 /// Stamps OSC 8 hyperlink slots onto the rendered cells of every visible link in the conversation and the Git panel, and of the question under it.
 fn stamp_links(s: Screen, mut g: terminal.Grid) {
-    if s.link_pane.height > 0 && s.asking is .Some(open) && open.link() is .Some(url) && safe_link(url) {
+    if s.link_pane.height > 0 && s.asking is .Some(open) && open.link() is .Some(url) && viz.session.content.safe_link(url) {
         let (x, width) = (s.link_pane.x, std.num.min(ui.tokens.str_width_with(url, s.width_method), s.link_pane.width))
         stamp(mut g, s.link_pane.y, x, std.num.min(x + width, g.cols), url)
     }

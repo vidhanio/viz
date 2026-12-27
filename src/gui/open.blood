@@ -1,0 +1,173 @@
+/// Native desktop GUI host built on `ui.app.Runner<ui.app.Main, Msg>` and the shared
+/// `viz.session.driver` transport. Supports interactive desktop windows, headless PNG
+/// screenshot capture, and deterministic headless story tests.
+namespace viz.gui
+
+/// Window geometry defaults matching a crisp T3 Code desktop workspace.
+priv const DEFAULT_W: f32 = 1440.0
+priv const DEFAULT_H: f32 = 920.0
+priv const MIN_W: f32 = 820.0
+priv const MIN_H: f32 = 560.0
+
+/// Opens the native desktop GUI window connected to `viz.client.Daemon`.
+/// When `headless` is true (via `--headless-render PATH`), synchronizes initial state before
+/// the first frame so the offscreen PNG is fully populated.
+pub fn open(
+    dir: str,
+    palette: viz.theme.Palette,
+    theme_note: Option<str> = .None,
+    screenshot: Option<str> = .None,
+    view: Option<str> = .None,
+    initial_thread: Option<viz.types.ThreadId> = .None,
+) -> u8
+    needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock, std.tasks.Tasks }
+    fails { viz.client.Error }
+{
+    let app = App.new(dir, palette, theme_note)
+    app.now = now_moment()
+    let harnesses = viz.client.Daemon.ask(.Harnesses {})?
+    app.seed_harnesses(harnesses)
+    // Seed initial thread list and usage limits right away so first paint is populated.
+    let threads_reply = try viz.client.Daemon.ask(.Threads)
+    let sink = ui.Cmds.new<Msg>()
+    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: threads_reply }, mut sink)
+    if initial_thread is .Some(tid) {
+        update(mut app, .SelectThread(tid), mut sink)
+    }
+    if (try viz.client.Daemon.ask(.Limits)) is .Ok(lim) {
+        update(mut app, .Answered { request: .Limits, after: .Nothing, reply: .Ok(lim) }, mut sink)
+    }
+    if view is .Some(v) {
+        if v == "git" { update(mut app, .SetInspector(.Git), mut sink) }
+        else if v == "palette" { update(mut app, .OpenPalette, mut sink) }
+    }
+    // Synchronously flush the first thread's `.Show` (and Git diff when requested) before opening.
+    if screenshot is .Some {
+        flush_sync(mut app)
+    }
+
+    let inbox = std.sync.Channel.new<Msg>(256)
+    defer std.sync.Channel.release(move inbox)
+    let errands = std.sync.Channel.unbounded<Errand>()
+    defer std.sync.Channel.release(move errands)
+
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.LastWindowClosed)
+
+    scope {
+        let listener = fork { run_stream(inbox) }
+        let worker_a = fork { run_errands(errands, inbox) }
+        let worker_b = fork { run_errands(errands, inbox) }
+
+        let rendered = 0u64
+        while runner.next(mut app, declare_shell, draw_window, update) {
+            app.now = now_moment()
+            drain_inbox(inbox, mut app, mut runner)
+            for errand in std.mem.take(mut app.errands) { let _ = errands.send(errand.clone()) }
+            sync_clipboard(mut app, mut runner)
+            if screenshot is .Some(path) {
+                rendered += 1
+                if rendered >= 2u64 {
+                    let _ = runner.with_window(ui.app.MAIN) { mut win =>
+                        let _ = win.screenshot(path)
+                    }
+                    runner.request_quit()
+                    break
+                }
+            }
+        }
+
+        inbox.close()
+        errands.close()
+        std.tasks.Task.cancel(move listener)
+        std.tasks.Task.cancel(move worker_a)
+        std.tasks.Task.cancel(move worker_b)
+    }
+    0u8
+}
+
+/// Synchronously runs queued errands for up to 4 rounds (used to populate headless screenshots & tests).
+fn flush_sync(mut app: App) needs { viz.client.Daemon } {
+    let sink = ui.Cmds.new<Msg>()
+    for _ in 0..4u64 {
+        let batch = std.mem.take(mut app.errands)
+        if batch.is_empty() { break }
+        for errand in batch {
+            match errand {
+                .Ask { request, after } => {
+                    let reply = try viz.client.Daemon.ask(request)
+                    update(mut app, .Answered { request: request.clone(), after, reply }, mut sink)
+                }
+            }
+        }
+    }
+}
+
+priv fn declare_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(DEFAULT_W, DEFAULT_H)
+            min: .Some(ui.app.Size.new(MIN_W, MIN_H))
+        }
+        theme: s.theme.window_theme()
+    }
+    sh.window_with(ui.app.MAIN, s.window_title(), spec)
+    sh.on_change(|info| Msg.WindowChanged(info))
+    // Keep relative timestamps, elapsed timers, and background channel drains snappy.
+    sh.every("pulse", std.time.millis(80), .Tick)
+}
+
+priv fn draw_window(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) {
+    draw(s, mut v)
+}
+
+priv fn now_moment() -> viz.types.Moment needs { std.sys.Clock } {
+    viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+priv fn drain_inbox(inbox: std.sync.Channel<Msg>, mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let n = 0u64
+    while n < 64u64 {
+        match inbox.try_recv() {
+            .Ok(msg) => {
+                let _ = runner.send(mut app, ui.app.MAIN, move msg, update)
+                n += 1
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if app.clipboard_write.take() is .Some(text) {
+        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+            let _ = win.clipboard_write(text)
+        }
+    }
+    if std.mem.replace(mut app.want_paste, false) {
+        let pasted: Option<str> = .None
+        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+            pasted = win.clipboard_read()
+        }
+        if pasted is .Some(text) {
+            let _ = runner.send(mut app, ui.app.MAIN, .PasteText(text), update)
+        }
+    }
+}
+
+priv fn run_stream(inbox: std.sync.Channel<Msg>) needs { viz.client.Daemon, std.sys.Clock } {
+    viz.session.driver.follow_with() { ev => inbox.send(.Stream(ev.clone())).is_ok() }
+}
+
+priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>) needs { viz.client.Daemon } {
+    loop {
+        let .Ok(errand) = try errands.recv() else { return }
+        match errand {
+            .Ask { request, after } => {
+                let reply = try viz.client.Daemon.ask(request)
+                if inbox.send(.Answered { request, after, reply }).is_err() { return }
+            }
+        }
+    }
+}

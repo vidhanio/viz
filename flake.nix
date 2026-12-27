@@ -65,10 +65,11 @@
             shellHook = ''
               # Blood can't compile `ui` as a fetched dep on Linux yet (anomalyco/blood#229);
               # stage the matching Blood release's ui/tui workspace members under gitignored `pkg/`.
-              if [ ! -f pkg/.vendor-rev ] || [ "$(cat pkg/.vendor-rev)" != "${blood-src}" ]; then
+              if [ ! -f pkg/.vendor-rev ] || [ "$(cat pkg/.vendor-rev)" != "${blood-src}:v3" ]; then
                 rm -rf pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify}
                 cp -r --no-preserve=mode "${blood-src}"/pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify} pkg/
-                printf '%s\n' "${blood-src}" > pkg/.vendor-rev
+                rm -f pkg/ui/app/guide_tests.blood
+                printf '%s:v3\n' "${blood-src}" > pkg/.vendor-rev
               fi
             '';
           };

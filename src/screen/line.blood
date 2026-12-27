@@ -27,10 +27,6 @@ enum LinkView { Inline, Osc8 }
 @derive(Eq, Show)
 struct Link { start: u64, end: u64, url: str }
 
-/// A line of a file. One that is gone counts in the file as it was before.
-@derive(Eq, Show)
-struct Place { path: str, line: u64, gone: bool }
-
 struct Line {
     text: str = ""
     ink: Ink = .Body
@@ -43,7 +39,7 @@ struct Line {
     /// What wrapping dropped between the row above and this one. `None` starts a new line.
     gap: Option<str> = .None
     /// What this shows of a file.
-    place: Option<Place> = .None
+    place: Option<viz.session.content.Place> = .None
     /// What this shows of a picture, in place of text.
     art: Option<Art> = .None
 }
@@ -51,11 +47,6 @@ struct Line {
 /// One row of cells of a picture.
 @derive(Eq, Show)
 struct Art { digest: viz.blobs.Digest, row: u64 }
-
-/// Whether `url` may be placed in an OSC 8 hyperlink: web, mailto and file links, never script schemes.
-fn safe_link(url: str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") || url.starts_with("file://")
-}
 
 /// A stretch of a row that looks the same all through.
 @derive(Copy, Eq, Show)
@@ -74,7 +65,7 @@ fn Line.add_link(mut l: Line, text: str, url: str, face: Face = Face {}) {
     let start = l.text.len()
     l.add(text, face)
     let end = l.text.len()
-    if end > start && safe_link(url) { l.links.push(Link { start, end, url: url.clone() }) }
+    if end > start && viz.session.content.safe_link(url) { l.links.push(Link { start, end, url: url.clone() }) }
 }
 
 fn Line.append(mut l: Line, other: Line) {

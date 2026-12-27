@@ -1,0 +1,235 @@
+namespace viz.session.client
+
+priv fn at(id: i64) -> viz.types.ThreadId { viz.types.ThreadId.new(id) }
+
+priv fn thread_at(id: viz.types.ThreadId, status: Option<viz.protocol.Status>, machine: Option<viz.types.MachineName> = .None) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id,
+        title: "Thread",
+        repo: "/repo",
+        cwd: "/repo",
+        harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] },
+        parent: .None,
+        bot: .None,
+        machine: machine.clone(),
+        archived: false,
+        updated_at: viz.types.Moment { ms: 0 },
+        status,
+    }
+}
+
+priv fn in_event(move event: viz.protocol.Event) -> viz.protocol.Update {
+    .In { thread: at(1), event }
+}
+
+priv fn tool_event(status: acp.ToolStatus) -> viz.protocol.Event {
+    .Entry {
+        turn: viz.types.TurnId.new(1),
+        place: 0,
+        entry: .Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "work" }, status: status.clone() },
+    }
+}
+
+priv fn turn_event(finished: bool) -> viz.protocol.Event {
+    let ending: Option<viz.protocol.Ending> = if finished { .Some(viz.protocol.Ending { how: .Completed, at: viz.types.Moment { ms: 1 } }) } else { .None }
+    .Turn {
+        turn: viz.protocol.Turn {
+            id: viz.types.TurnId.new(1),
+            prompt: "do it",
+            source: .None,
+            started_at: viz.types.Moment { ms: 0 },
+            ending,
+        },
+    }
+}
+
+priv fn only_seen() -> viz.git.Seen fails { std.NotFound } {
+    viz.git.Seen.parse("main:c0ffee:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef") ?? fail std.NotFound {}
+}
+
+priv fn to(move ask: viz.protocol.Ask) -> viz.protocol.Request {
+    .To { thread: at(1), ask }
+}
+
+priv fn choice_values(choices: [viz.settings.Choice]) -> Vec<str> {
+    [c.value.clone() for c in choices]
+}
+
+test "a thread's sign follows its machine, question and latest turn" {
+    let laptop = viz.types.MachineName.new("laptop")
+    let first = at(1)
+    let second = at(2)
+
+    let running = thread_at(first, .Some(.Running), .Some(laptop.clone()))
+    let silent = viz.session.Model { silent: [laptop.clone()], waiting: [first] }
+    assert thread_sign(silent, running) == .Offline
+
+    let asked = viz.session.Model { waiting: [first] }
+    assert thread_sign(asked, running) == .Waiting
+    assert thread_sign(asked, thread_at(first, .Some(.Failed))) == .Waiting
+    assert thread_sign(asked, thread_at(second, .Some(.Running))) == .Running
+
+    let quiet = viz.session.Model {}
+    assert thread_sign(quiet, running) == .Running
+    assert thread_sign(quiet, thread_at(first, .Some(.Failed))) == .Failed
+    assert thread_sign(quiet, thread_at(first, .Some(.Interrupted))) == .Failed
+    assert thread_sign(quiet, thread_at(first, .Some(.Completed))) == .Idle
+    assert thread_sign(quiet, thread_at(first, .Some(.Cancelled))) == .Idle
+    assert thread_sign(quiet, thread_at(first, .None)) == .Idle
+}
+
+test "a plan step's sign names every status" {
+    assert step_sign(.Completed) == .Completed
+    assert step_sign(.InProgress) == .InProgress
+    assert step_sign(.Cancelled) == .Cancelled
+    assert step_sign(.Pending) == .Pending
+    assert step_sign(.Other("Blocked")) == .Pending
+}
+
+test "a limit's tone turns to warning at 70 and danger at nearly full" {
+    assert NEARLY_FULL_PERCENT == 85
+    assert limit_tone(0) == .Normal
+    assert limit_tone(69) == .Normal
+    assert limit_tone(70) == .Warn
+    assert limit_tone(84) == .Warn
+    assert limit_tone(85) == .Danger
+    assert limit_tone(100) == .Danger
+}
+
+test "labels capitalize a key and count files" {
+    assert title_case("") == ""
+    assert title_case("x") == "X"
+    assert title_case("model") == "Model"
+    assert title_case("effort") == "Effort"
+    assert title_case("MODE") == "MODE"
+    assert title_case("five_hour") == "Five_hour"
+    assert counted_files(0) == "0 files"
+    assert counted_files(1) == "1 file"
+    assert counted_files(2) == "2 files"
+    assert counted_files(12) == "12 files"
+}
+
+test "only updates that finish work or change a folder may touch files" {
+    assert may_touch_files(in_event(turn_event(true)))
+    assert !may_touch_files(in_event(turn_event(false)))
+    assert may_touch_files(in_event(.Folder))
+    assert may_touch_files(in_event(tool_event(.Completed)))
+    assert may_touch_files(in_event(tool_event(.Failed)))
+    assert may_touch_files(in_event(tool_event(.Cancelled)))
+    assert !may_touch_files(in_event(tool_event(.Pending)))
+    assert !may_touch_files(in_event(tool_event(.InProgress)))
+    assert !may_touch_files(in_event(tool_event(.Paused)))
+    assert !may_touch_files(in_event(tool_event(.Other("later"))))
+    assert may_touch_files(in_event(.Entry { turn: viz.types.TurnId.new(1), place: 0, entry: .Changed { change: viz.change.Change { files: [], patch: "" } } }))
+    assert !may_touch_files(in_event(.Entry { turn: viz.types.TurnId.new(1), place: 0, entry: .Text { text: "hello" } }))
+    assert !may_touch_files(in_event(.Rewound))
+    assert !may_touch_files(in_event(.Questions { questions: [] }))
+
+    let idle: viz.protocol.Update = .Thread { thread: thread_at(at(1), .None) }
+    assert !may_touch_files(idle)
+    let gone: viz.protocol.Update = .Deleted { thread: at(1) }
+    assert !may_touch_files(gone)
+    let offline: viz.protocol.Update = .Machine { machine: viz.types.MachineName.new("laptop"), silent: true }
+    assert !may_touch_files(offline)
+    let limits: viz.protocol.Update = .Limits { quotas: [] }
+    assert !may_touch_files(limits)
+}
+
+test "deeds are the asks that change the folder or move the thread" {
+    let seen = only_seen()?
+    for ask in [
+        viz.protocol.Ask.Commit { seen: seen.clone(), paths: ["a"], message: "m" },
+        .Push { seen: seen.clone() },
+        .Pull { seen: seen.clone() },
+        .Land {},
+        .Clear {},
+        .Propose { title: "t", body: "b" },
+        .DraftMessage { seen: seen.clone(), paths: [] },
+        .DraftPr {},
+        .Move { to: viz.types.MachineName.new("laptop") },
+    ] { assert is_deed(ask) }
+
+    for ask in [
+        viz.protocol.Ask.Show {},
+        .Send { prompt: "p" },
+        .Hurry,
+        .Unsend,
+        .Stop {},
+        .Undo {},
+        .Redo,
+        .Look { view: .Branch },
+        .Checkout {},
+        .Set {},
+        .Files { query: "x" },
+        .Settings {},
+        .Answer { question: viz.types.QuestionId.new(1), answer: .None },
+        .Rename { title: "t" },
+        .Archive { archived: true },
+        .Delete,
+        .Remind { when: "1h", prompt: "p" },
+        .Say { text: "hi" },
+        .Message { bot: viz.types.BotName.new("ava"), text: "hi" },
+    ] { assert !is_deed(ask) }
+}
+
+test "doing labels name each errand and nothing else" {
+    let seen = only_seen()?
+    assert doing_label(to(.Commit { seen: seen.clone(), paths: [], message: "" })) == "Committing…"
+    assert doing_label(to(.Push { seen: seen.clone() })) == "Pushing…"
+    assert doing_label(to(.Pull { seen: seen.clone() })) == "Pulling…"
+    assert doing_label(to(.Land {})) == "Merging…"
+    assert doing_label(to(.Clear {})) == "Removing worktree…"
+    assert doing_label(to(.Propose { title: "t", body: "b" })) == "Opening pull request…"
+    assert doing_label(to(.DraftMessage { seen: seen.clone(), paths: [] })) == "Writing a message…"
+    assert doing_label(to(.DraftPr {})) == "Drafting pull request…"
+    assert doing_label(to(.Move { to: viz.types.MachineName.new("laptop") })) == "Moving to laptop…"
+    assert doing_label(to(.Show {})) == ""
+    assert doing_label(.Threads) == ""
+}
+
+test "choices used lately come first in recent order and the rest follow" {
+    let choices = [
+        viz.settings.Choice { value: "small", name: "Small", hint: .Some("fast") },
+        viz.settings.Choice { value: "large", name: "Large" },
+        viz.settings.Choice { value: "medium", name: "Medium" },
+    ]
+    assert choice_values(sort_choices(choices, [])) == ["small", "large", "medium"]
+    assert choice_values(sort_choices(choices, ["large"])) == ["large", "small", "medium"]
+    assert choice_values(sort_choices(choices, ["medium", "large"])) == ["medium", "large", "small"]
+    assert choice_values(sort_choices(choices, ["missing"])) == ["small", "large", "medium"]
+    assert choice_values(sort_choices(choices, ["large", "large"])) == ["large", "small", "medium"]
+
+    let reordered = sort_choices(choices, ["large"])
+    assert reordered[0] == choices[1] && reordered[0].hint is .None
+    let kept = sort_choices(choices, ["small"])
+    assert kept[0] == choices[0] && kept[0].hint == .Some("fast")
+}
+
+test "fuzzy order filters and ranks titles and hints with smart case" {
+    assert fuzzy_order([], [], "x").is_empty()
+    let titles = ["Quit", "Toggle", "open tab", "tabs", "tab", "txaxb"]
+    let hints = ["", "Tabs", "", "", "", ""]
+    assert fuzzy_order(titles, hints, "") == [0, 1, 2, 3, 4, 5]
+    assert fuzzy_order(titles, hints, "zzz").is_empty()
+    assert fuzzy_order(titles, hints, "tab") == [4, 3, 2, 1, 5]
+    assert fuzzy_order(["tabs", "tab"], ["", ""], "tab") == [1, 0]
+    assert fuzzy_order(["txaxb", "tab"], ["", ""], "tab") == [1, 0]
+    assert fuzzy_order(["abc", "abc"], ["", ""], "abc") == [0, 1]
+    assert fuzzy_order(["alpha", "beta"], ["x"], "x") == [0]
+    assert fuzzy_order(["tab", "x"], ["", "Tabs"], "tab") == [0, 1]
+
+    // Smart case folds a lower-case query, but an upper-case one must match its case.
+    assert fuzzy_order(["tab", "TAB", "Tab"], ["", "", ""], "tab") == [0, 2, 1]
+    assert fuzzy_order(["tab", "TAB", "Tab"], ["", "", ""], "TAB") == [1]
+}
+
+test "review sources step through the panel's views and name them" {
+    let sources: [ReviewSource; 4] = REVIEW_SOURCES
+    assert sources == [.Branch, .Uncommitted, .Thread, .Turn]
+    assert [ReviewSource.label(s) for s in sources] == ["Branch", "Uncommitted", "Thread", "Turn"]
+    assert ReviewSource.label(.Branch) == "Branch"
+    assert ReviewSource.label(.Uncommitted) == "Uncommitted"
+    assert ReviewSource.label(.Thread) == "Thread"
+    assert ReviewSource.label(.Turn) == "Turn"
+}

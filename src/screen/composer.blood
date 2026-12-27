@@ -62,7 +62,7 @@ fn Screen.recall(mut s: Screen, older: bool) {
 fn Screen.bring_back(mut s: Screen, prompt: viz.protocol.Written) {
     let draft = if s.popup is .Some(open) { open.draft.written() } else { s.editor.written() }
     let all = if std.text.trim(draft.text).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
-    if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: Editor.of(all) }) } else { s.editor.load(all) }
+    if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: viz.session.edit.Editor.of(all) }) } else { s.editor.load(all) }
     s.recalled = .None
 }
 
@@ -90,7 +90,7 @@ fn waiting_box(mut v: tui.View<Msg>, rows: [str], gutter: u64) {
 
 /// Draws editable text over `height` rows, keeping the caret in view. `top` is the first row shown. An `idle` one has no caret, as
 /// the keys go elsewhere.
-fn text_box(mut v: tui.View<Msg>, key: str, editor: Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str, marks: [Mark] = [], idle: bool = false) {
+fn text_box(mut v: tui.View<Msg>, key: str, editor: viz.session.edit.Editor, wrapped: Wrapped, height: u64, mut top: u64, hint: str, marks: [Mark] = [], idle: bool = false) {
     let text = editor.text()
     let highest = std.u64.saturating_sub(wrapped.rows.len(), height)
     let lowest = std.u64.saturating_sub(wrapped.row + 1, height)

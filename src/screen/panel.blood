@@ -12,12 +12,6 @@ enum Side {
     Git
 }
 
-/// Where the panel looks from.
-@derive(Copy, Eq, Show, std.Enum)
-enum Source { Branch, Uncommitted, Thread, Turn }
-
-priv const SOURCES: [Source; 4] = [.Branch, .Uncommitted, .Thread, .Turn]
-
 /// What came of looking.
 @derive(Eq, Show)
 enum Shown { Nothing, Change(viz.change.Change), Trouble(str) }
@@ -50,7 +44,7 @@ struct Panel {
     offer_clear: bool = false
     checkout: Option<viz.git.Checkout> = .None
     /// `None` until the checkout tells which one suits it.
-    source: Option<Source> = .None
+    source: Option<viz.session.client.ReviewSource> = .None
     /// Shown by itself, until the source is chosen again.
     commit: Option<viz.git.CommitInfo> = .None
     shown: Shown = .Nothing
@@ -59,7 +53,7 @@ struct Panel {
     /// Whether the arrows go from line to line in that file.
     inside: bool = false
     /// The line they are on.
-    at: Option<Place> = .None
+    at: Option<viz.session.content.Place> = .None
     timeline: Timeline = Timeline {}
     /// The first of its rows that is drawn.
     top: u64 = 0
@@ -186,7 +180,7 @@ priv fn Panel.go_to(mut p: Panel, row: u64) {
     p.timeline = Timeline {}
 }
 
-fn Screen.pick_source(mut s: Screen, source: Source) -> Effect {
+fn Screen.pick_source(mut s: Screen, source: viz.session.client.ReviewSource) -> Effect {
     s.panel.focused = true
     s.panel.source = .Some(source)
     s.panel.commit = .None
@@ -205,8 +199,8 @@ fn Screen.show_uncommitted(mut s: Screen) -> Effect {
 /// The source `step` places on. From a commit it is the one that lists it.
 priv fn Screen.next_source(mut s: Screen, step: u64) -> Effect {
     let now = s.panel.source ?? .Branch
-    let i = SOURCES.to_vec().find_index({ one => one == now }) ?? 0
-    s.pick_source(if s.panel.commit is .Some { now } else { SOURCES[(i + step) % SOURCES.len()] })
+    let i = viz.session.client.REVIEW_SOURCES.to_vec().find_index({ one => one == now }) ?? 0
+    s.pick_source(if s.panel.commit is .Some { now } else { viz.session.client.REVIEW_SOURCES[(i + step) % viz.session.client.REVIEW_SOURCES.len()] })
 }
 
 /// A click on a row of the list.
@@ -254,7 +248,7 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
         return .Draw
     }
     if code == terminal.KEY_ENTER { return s.enter() }
-    if code == terminal.KEY_LEFT { return s.next_source(SOURCES.len() - 1) }
+    if code == terminal.KEY_LEFT { return s.next_source(viz.session.client.REVIEW_SOURCES.len() - 1) }
     if code == terminal.KEY_RIGHT { return s.next_source(1) }
     if code == terminal.KEY_TAB {
         if (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
@@ -407,9 +401,9 @@ priv fn sources(p: Panel, mut v: tui.View<Msg>) {
             label(mut v, "${one.id.short()}  ${one.summary}", if p.focused { .Accent } else { .Text }, true)
             return
         }
-        for source in SOURCES {
+        for source in viz.session.client.REVIEW_SOURCES {
             let on = p.source == .Some(source)
-            let name = title_case(std.Name.name(source))
+            let name = source.label()
             v.row_keyed("source-$name", width: cells(name.len() + 2), height: cells(1), hover_background: v.theme.selected) { v =>
                 label(mut v, name, if !on { .Faint } else if p.focused { .Accent } else { .Text }, on)
             }

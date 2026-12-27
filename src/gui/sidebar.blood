@@ -1,0 +1,144 @@
+/// Left sidebar (`256pt`): minimal `viz` header, instant fuzzy thread filter,
+/// hierarchical thread outline with GPU-native working spinners, and subscription usage limits.
+namespace viz.gui
+
+/// Renders the collapsible 256pt left sidebar.
+fn draw_sidebar(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let bg = v.style(ui.Style { bg: .Some(t.sidebar) })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 256.0 }, h: .Fill, style: bg }) { mut v =>
+        // Top brand + new thread row.
+        v.row("sb_head", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                status_dot(mut v, "mark", if s.offline { t.danger } else { t.accent }, 8.0)
+                let title = v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) })
+                v.text("name", "viz", title)
+                if s.offline { badge(mut v, "off", "offline", t.danger, t.surface_raised) }
+            }
+            btn_ghost(mut v, "new_btn", "+ New", false, t, .NewThread)
+        }
+        // Instant fuzzy thread filter input.
+        v.col("sb_search", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+            let f_st = v.style(ui.Style {
+                font: font_ui()
+                bg: .Some(t.canvas)
+                color: .Some(t.text_strong)
+                border_w: 1.0
+                border: .Some(t.border)
+                corners: .Squircle
+                radius: 8.0
+                pad: ui.Insets.xy(9.0, 5.0)
+            })
+            v.field("filter", "Filter threads…", s.sidebar_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, |move q| Msg.SidebarFilter(move q))
+        }
+        hairline_h(mut v, "sb_sep", t)
+        // Scrollable hierarchical thread outline.
+        let nodes = filtered_outline(s)
+        v.scroll("sb_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            if nodes.is_empty() {
+                let empty_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                v.col("empty", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 20.0) }) { mut v =>
+                    v.text("lbl", if s.sidebar_filter.is_empty() { "No threads yet" } else { "No matching threads" }, empty_st)
+                }
+            } else {
+                for i in 0..nodes.len() {
+                    draw_thread_row(mut v, s, nodes[i])
+                }
+            }
+        }
+        // Subscription usage limits footer.
+        if !s.model.quotas.is_empty() {
+            hairline_h(mut v, "lim_sep", t)
+            draw_limits_footer(mut v, s.model.quotas, t)
+        }
+    }
+}
+
+priv fn filtered_outline(s: App) -> Vec<viz.session.Node> {
+    let nodes = viz.session.outline(s.model.threads)
+    let q = std.text.trim(s.sidebar_filter)
+    if q.is_empty() { return nodes }
+    let titles = [s.model.threads[n.index].title.clone() for n in nodes]
+    let hints = [s.model.about(s.model.threads[n.index]) for n in nodes]
+    let order = viz.session.client.fuzzy_order(titles, hints, q)
+    [nodes[i] for i in order]
+}
+
+priv fn draw_thread_row(mut v: ui.View<Msg>, s: App, node: viz.session.Node) {
+    let t = s.theme
+    let thread = s.model.threads[node.index]
+    let selected = s.model.active == .Some(thread.id)
+    let indent = std.num.min(node.depth, 3u64).to_f32() * 14.0
+    let sign = viz.session.client.thread_sign(s.model, thread)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { t.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { t.selected } else { t.hover })
+        corners: .Squircle
+        radius: 8.0
+        pad: ui.Insets { left: 10.0 + indent, top: 7.0, right: 10.0, bottom: 7.0 }
+    })
+    let title_color = if selected { t.text_strong } else if sign is .Offline { t.text_faint } else { t.text }
+    let title_st = v.style(ui.Style { font: if selected { font_ui_semibold() } else { font_ui_medium() }, color: .Some(title_color) })
+    let time_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let sub_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let shown_title = truncate(thread.title, 26)
+    let shown_about = truncate(s.model.about(thread), 32)
+    v.col("thr-${thread.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            match sign {
+                .Running => working_spinner(mut v, "sp", t.warn, 10.0)
+                .Waiting => status_dot(mut v, "dot", t.accent, 7.0)
+                .Failed => status_dot(mut v, "dot", t.danger, 7.0)
+                .Offline => status_dot(mut v, "dot", t.text_faint.with_alpha(0.5), 6.0)
+                .Idle => status_dot(mut v, "dot", t.text_faint, 6.0)
+            }
+            v.text_box("title", shown_title, .Fill, .Hug, title_st)
+            v.text("ago", viz.session.ago(thread.updated_at, s.now), time_st)
+        }
+        v.row("sub", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 15.0 } }) { mut v =>
+            v.text_box("about", shown_about, .Fill, .Hug, sub_st)
+        }
+    }
+    v.on_click(.SelectThread(thread.id))
+}
+
+priv fn draw_limits_footer(mut v: ui.View<Msg>, quotas: [viz.limits.Quota], t: Theme) {
+    v.col("limits", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+        section_label(mut v, "hdr", "USAGE LIMITS", t)
+        for i in 0..quotas.len() {
+            let q = quotas[i]
+            v.col("q-$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("row", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    let name_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text_muted) })
+                    v.text("p", q.provider.as_str(), name_st)
+                    v.row("vals", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                        if q.five_hour is .Some(w) {
+                            let c = limit_color(w.used_percent, t)
+                            let st = v.style(ui.Style { font: font_meta(), color: .Some(c) })
+                            v.text("5h", "5h ${w.used_percent}%", st)
+                        }
+                        if q.weekly is .Some(w) {
+                            let c = limit_color(w.used_percent, t)
+                            let st = v.style(ui.Style { font: font_meta(), color: .Some(c) })
+                            v.text("7d", "7d ${w.used_percent}%", st)
+                        }
+                    }
+                }
+                let primary: viz.limits.Percent = if q.five_hour is .Some(w) { w.used_percent } else if q.weekly is .Some(w) { w.used_percent } else { viz.limits.Percent(0) }
+                progress_bar(mut v, "bar", primary.to_u8(), limit_color(primary, t), t, 3.5)
+            }
+        }
+    }
+}
+
+priv fn limit_color(used: viz.limits.Percent, t: Theme) -> ui.Color {
+    match viz.session.client.limit_tone(used) {
+        .Danger => t.danger
+        .Warn => t.warn
+        .Normal => t.accent
+    }
+}
+
+priv fn truncate(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { "${s[..s.floor_char_boundary(max - 1)]}…" }
+}

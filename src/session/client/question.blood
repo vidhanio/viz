@@ -1,0 +1,123 @@
+/// Shared question / permission form state driven by `viz.session.Form` and `viz.session.edit.Editor`.
+/// Both the terminal (`viz.screen`) and desktop (`viz.gui`) frontends present and interact with this
+/// without duplicating validation or answer encoding.
+namespace viz.session.client
+
+/// What the daemon expects when the user finishes answering `Asking`.
+@derive(Copy, Eq, Show)
+pub enum Answers {
+    /// All form fields encoded as JSON.
+    Form
+    /// The selected choice id.
+    Choice
+    /// Non-empty confirms visiting the URL; empty declines it. The form's hint holds the URL.
+    Url
+}
+
+/// Active question being answered for `thread`.
+pub struct Asking {
+    pub thread: viz.types.ThreadId
+    pub question: viz.types.QuestionId
+    pub form: viz.session.Form
+    pub answers: Answers
+    pub editor: viz.session.edit.Editor
+}
+
+/// Builds an `Asking` for `q` on `thread`, or `None` if the question has no structured form
+/// (in which case the normal composer prompt answers it).
+pub fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Option<Asking> {
+    let form: Option<viz.session.Form> = match q.kind {
+        .Choice { choices } if choices.is_empty() => .None
+        .Choice { choices } => .Some(viz.session.Form.choose("", [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices]))
+        .Form { schema } => viz.session.Form.parse(schema)
+        .Url { url, .. } => .Some(viz.session.Form.choose(
+            std.text.join(std.text.split_whitespace(q.text), " "),
+            [viz.session.Pick { json: "done", name: "I went there, go on" }, viz.session.Pick { json: "", name: "Decline" }],
+            clean_url(url),
+        ))
+    }
+    let answers: Answers = match q.kind { .Choice { .. } => .Choice, .Form { .. } => .Form, .Url { .. } => .Url }
+    match form {
+        .Some(f) => .Some(Asking { thread, question: q.id, answers, editor: editor_for(f), form: f.clone() })
+        .None => .None
+    }
+}
+
+/// Synchronizes `current` with the active thread's pending questions in `model`.
+pub fn sync_asking(current: Option<Asking>, model: viz.session.Model) -> Option<Asking> {
+    let .Some(thread) = model.active else { return .None }
+    if model.questions.is_empty() { return .None }
+    let q = model.questions[0]
+    if current is .Some(open) && open.thread == thread && open.question == q.id { return .Some(open.clone()) }
+    Asking.open(thread, q)
+}
+
+priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {
+    viz.session.edit.Editor.new(if form.at < form.fields.len() { form.fields[form.at].text.clone() } else { "" })
+}
+
+/// Whether the active field takes typed text or a number.
+pub fn Asking.typing(a: Asking) -> bool {
+    a.form.at < a.form.fields.len() && a.form.fields[a.form.at].kind is .Text | .Number { .. }
+}
+
+/// Moves to field `at`, syncing its text into `a.editor`.
+pub fn Asking.go(mut a: Asking, at: u64) {
+    a.form.go(at)
+    a.editor = editor_for(a.form)
+}
+
+/// Copies the current `a.editor` text back into the active form field.
+pub fn Asking.sync_typed(mut a: Asking) {
+    if a.typing() { a.form.fields[a.form.at].text = a.editor.text() }
+}
+
+/// Sets the active text/number field directly (convenient for GUI text inputs).
+pub fn Asking.set_text(mut a: Asking, text: str) {
+    if a.typing() {
+        a.editor.set_text(text)
+        a.form.fields[a.form.at].text = a.editor.text()
+    }
+}
+
+/// The URL associated with a `.Url` question, if any.
+pub fn Asking.link(a: Asking) -> Option<str> {
+    if a.answers == .Url && !a.form.fields.is_empty() { .Some(a.form.fields[0].hint.clone()) } else { .None }
+}
+
+/// Validates and advances the active field. Returns `Some(request)` when the entire question is answered.
+pub fn Asking.accept(mut a: Asking) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+    let done = a.form.next() catch { missing => { a.editor = editor_for(a.form); fail missing } }
+    a.editor = editor_for(a.form)
+    let .Some(json) = done else { return .None }
+    let answer = match a.answers {
+        .Form => json
+        .Choice | .Url => a.form.fields[0].picks[a.form.fields[0].chosen[0]].json.clone()
+    }
+    let declines = a.answers == .Url && answer.is_empty()
+    .Some(.To { thread: a.thread, ask: .Answer { question: a.question, answer: if declines { .None } else { .Some(answer) } } })
+}
+
+/// Declines the active question immediately.
+pub fn Asking.decline(a: Asking) -> viz.protocol.Request {
+    .To { thread: a.thread, ask: .Answer { question: a.question, answer: .None } }
+}
+
+/// Selects pick `at` in the active field. Single-choice picks submit immediately; multi-choice toggles.
+pub fn Asking.pick(mut a: Asking, at: u64) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+    if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .None }
+    a.form.cursor = at
+    if a.form.fields[a.form.at].kind is .One { return a.accept()? }
+    a.form.toggle()
+    .None
+}
+
+/// Strips ASCII control characters from a URL string without depending on `terminal`.
+priv fn clean_url(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for b in bytes {
+        if b >= 0x20u8 && b != 0x7Fu8 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

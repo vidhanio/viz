@@ -1,0 +1,155 @@
+/// How a client says how things stand, shared by every view. Nothing here knows about a terminal, TUI or GUI.
+namespace viz.session.client
+
+/// How a thread is doing, as one sign.
+@derive(Copy, Eq, Show)
+pub enum ThreadSign { Offline, Waiting, Running, Failed, Idle }
+
+/// How `thread` is doing in `model`: unseen machines first, then questions, then the latest turn.
+pub fn thread_sign(model: viz.session.Model, thread: viz.protocol.Thread) -> ThreadSign {
+    if model.lost_sight(thread) { return .Offline }
+    if model.waiting.contains(thread.id) { return .Waiting }
+    match thread.status {
+        .Some(.Running) => .Running
+        .Some(.Failed) | .Some(.Interrupted) => .Failed
+        _ => .Idle
+    }
+}
+
+/// How far a step of a plan is.
+@derive(Copy, Eq, Show)
+pub enum StepSign { Completed, InProgress, Cancelled, Pending }
+
+/// How `status` stands, with every plan status that isn't known shown as pending.
+pub fn step_sign(status: acp.PlanStatus) -> StepSign {
+    match status {
+        .Completed => .Completed
+        .InProgress => .InProgress
+        .Cancelled => .Cancelled
+        .Pending | .Other(_) => .Pending
+    }
+}
+
+/// How full a limit is, as a tone.
+@derive(Copy, Eq, Show)
+pub enum LimitTone { Normal, Warn, Danger }
+
+/// Percent of a limit that is nearly full.
+pub const NEARLY_FULL_PERCENT: u64 = 85
+
+priv const WARN_PERCENT: u64 = 70
+
+/// How loudly `used` should be shown: danger at `NEARLY_FULL_PERCENT`, warning from 70 percent.
+pub fn limit_tone(used: viz.limits.Percent) -> LimitTone {
+    if used >= NEARLY_FULL_PERCENT { .Danger } else if used >= WARN_PERCENT { .Warn } else { .Normal }
+}
+
+/// A key as a label: `model` is `Model`.
+pub fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.text.upper(key[0..1])}${key[1..]}" } }
+
+/// A number of files for people: `1 file`, `2 files`.
+pub fn counted_files(files: u64) -> str { "$files ${if files == 1 { "file" } else { "files" }}" }
+
+/// Whether `update` may have changed files, commits or branches.
+pub fn may_touch_files(update: viz.protocol.Update) -> bool {
+    let .In { event, .. } = update else { return false }
+    match event {
+        .Turn { turn } => turn.ending is .Some
+        .Folder => true
+        .Entry { entry: .Tool { status, .. }, .. } => status.is_over()
+        .Entry { entry: .Changed { .. }, .. } => true
+        _ => false
+    }
+}
+
+/// Whether `ask` changes the thread's folder or commits to it.
+pub fn is_deed(ask: viz.protocol.Ask) -> bool {
+    ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftMessage { .. } | .DraftPr { .. }
+        | .Move { .. }
+}
+
+/// What is being done for `request`, if it is one of the things that takes its time.
+pub fn doing_label(request: viz.protocol.Request) -> str {
+    match request {
+        .To { ask: .Commit { .. }, .. } => "Committing…"
+        .To { ask: .Push { .. }, .. } => "Pushing…"
+        .To { ask: .Pull { .. }, .. } => "Pulling…"
+        .To { ask: .Land { .. }, .. } => "Merging…"
+        .To { ask: .Clear { .. }, .. } => "Removing worktree…"
+        .To { ask: .Propose { .. }, .. } => "Opening pull request…"
+        .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
+        .To { ask: .DraftPr { .. }, .. } => "Drafting pull request…"
+        .To { ask: .Move { to, .. }, .. } => "Moving to $to…"
+        _ => ""
+    }
+}
+
+/// The choices with those used lately first, in the order they were used, then the rest as offered.
+pub fn sort_choices(choices: [viz.settings.Choice], recent: [str]) -> Vec<viz.settings.Choice> {
+    let ordered: Vec<viz.settings.Choice> = []
+    let used: Vec<str> = []
+    for value in recent {
+        if used.contains(value) { continue }
+        used.push(value.clone())
+        for c in choices { if c.value == value { ordered.push(c.clone()) } }
+    }
+    for c in choices { if !recent.any({ value => value == c.value }) { ordered.push(c.clone()) } }
+    ordered
+}
+
+/// How much a match in a hint counts less than one in a title.
+priv const HINT_PENALTY: i64 = 768
+
+/// A score for how well `target` fits `query`, preferring shorter targets when the match is as good.
+priv fn score_one(mut m: fuzzy.Matcher, query: str, target: str) -> Option<i64> {
+    if query.is_empty() { return .Some(0i64) }
+    let qb: [u8] = query
+    let tb: [u8] = target
+    let base = m.score_only(qb, tb)?
+    let len_pen = if target.len() > 63 { 63i64 } else { target.len().to_i64() }
+    .Some(base * 64i64 - len_pen)
+}
+
+/// Indices of `titles` that fit `query`, best first, trying each title and then its hint.
+/// An empty query keeps every title in its original order.
+pub fn fuzzy_order(titles: [str], hints: [str], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = titles.len()
+    if query.is_empty() {
+        for i in 0..n { out.push(i) }
+        return out
+    }
+    let scores = Vec.filled<i64>(n, 0)
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for i in 0..n {
+        let score: Option<i64> = match score_one(mut matcher, query, titles[i]) {
+            .Some(value) => .Some(value),
+            .None => if i < hints.len() {
+                score_one(mut matcher, query, hints[i]).map({ move value => value - HINT_PENALTY })
+            } else { .None }
+        }
+        if score is .Some(value) {
+            scores[i] = value
+            out.push(i)
+        }
+    }
+    out.sort_by { a, b => if scores[a] == scores[b] { a.cmp(b) } else { scores[b].cmp(scores[a]) } }
+    out
+}
+
+/// Where the Git panel looks from.
+@derive(Copy, Eq, Show)
+pub enum ReviewSource { Branch, Uncommitted, Thread, Turn }
+
+/// Every review source, in the order the panel steps through them.
+pub const REVIEW_SOURCES: [ReviewSource; 4] = [.Branch, .Uncommitted, .Thread, .Turn]
+
+/// What `s` is called beside the conversation.
+pub fn ReviewSource.label(s: ReviewSource) -> str {
+    match s {
+        .Branch => "Branch"
+        .Uncommitted => "Uncommitted"
+        .Thread => "Thread"
+        .Turn => "Turn"
+    }
+}

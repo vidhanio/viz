@@ -1,0 +1,98 @@
+/// Centered modal Command Palette & contextual picker overlay (`Ctrl+K` / `Ctrl+P`).
+namespace viz.gui
+
+/// Renders the active modal picker over the workspace with backdrop dismissal.
+fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
+    let t = s.theme
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, if t.dark { 0.52 } else { 0.24 }))
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets { top: 76.0, left: 24.0, right: 24.0, bottom: 24.0 }
+    })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 14.0
+        shadow_blur: 32.0
+        shadow_dy: 10.0
+        shadow_alpha: if t.dark { 0.48 } else { 0.18 }
+        clip_children: true
+    })
+    let items = s.picker_items()
+    let is_arg = p.menu is .Argument(_)
+    v.col("picker_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, style: backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .DismissPicker)
+        v.key(.Enter, ui.Mods {}, .PickerSubmit)
+        v.key(.Up, ui.Mods {}, .PickerMove(true))
+        v.key(.Down, ui.Mods {}, .PickerMove(false))
+        v.col("picker_card", ui.Box { w: .Fill, h: .Hug, max_w: 560.0, max_h: 520.0, style: card }) { mut v =>
+            // Modal header.
+            v.row("ph", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
+                v.text("title", menu_title(p.menu), st)
+                btn_ghost(mut v, "esc", "Esc", false, t, .DismissPicker)
+            }
+            hairline_h(mut v, "p_sep1", t)
+            // Search or argument input field.
+            v.col("pq_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                let ph = match p.menu {
+                    .Argument(.Rename) => "New thread title…"
+                    .Argument(.Search) => "Search thread history…"
+                    _ => "Type to filter…"
+                }
+                let f_st = v.style(ui.Style {
+                    font: font_body()
+                    bg: .Some(t.canvas)
+                    color: .Some(t.text_strong)
+                    border_w: 1.0
+                    border: .Some(t.border_focus.with_alpha(0.65))
+                    corners: .Squircle
+                    radius: 8.0
+                    pad: ui.Insets.xy(10.0, 6.0)
+                })
+                v.field("pq", ph, p.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: f_st }, |move q| Msg.PickerQuery(move q))
+            }
+            if is_arg {
+                v.row("arg_foot", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+                    btn_ghost(mut v, "cancel", "Cancel", false, t, .DismissPicker)
+                    btn_primary(mut v, "ok", "Apply", t, .PickerSubmit)
+                }
+            } else {
+                hairline_h(mut v, "p_sep2", t)
+                v.scroll("p_list", ui.Box { w: .Fill, h: .Hug, max_h: 376.0, gap: 2.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+                    if items.is_empty() {
+                        let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.all(14.0) })
+                        v.text("none", "No matching items", st)
+                    } else {
+                        let cap = std.num.min(items.len(), 60u64)
+                        for i in 0..cap {
+                            let item = items[i]
+                            let here = i == p.cursor
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(if here { t.selected } else { ui.Color.clear() })
+                                hover_bg: .Some(if here { t.selected } else { t.hover })
+                                border_w: if here { 1.0 } else { 0.0 }
+                                border: .Some(if here { t.border_focus.with_alpha(0.45) } else { ui.Color.clear() })
+                                corners: .Squircle
+                                radius: 8.0
+                                pad: ui.Insets.xy(10.0, 7.0)
+                            })
+                            v.row("pi-$i", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                let t_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(if here { t.text_strong } else { t.text }) })
+                                v.text("t", item.title, t_st)
+                                if !item.hint.is_empty() {
+                                    let h_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                                    v.text("h", item.hint, h_st)
+                                }
+                            }
+                            v.on_click(.PickerChoose(i))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

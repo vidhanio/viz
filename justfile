@@ -115,3 +115,25 @@ tui *args: build
     for _ in {1..100}; do tmux -S "$dir/mux" -f /dev/null capture-pane -pt app | grep -Fq "Reconnect stream" && break; sleep .05; done; \
     if [ $# -gt 2 ]; then shift 2; tmux -S "$dir/mux" -f /dev/null send-keys -t app -- "$@"; sleep .2; fi; \
     tmux -S "$dir/mux" -f /dev/null capture-pane -pt app ${ANSI:+-e}
+
+# Open a private desktop GUI demo, or render a PNG (`just gui --headless-render out.png --frames 3`)
+gui *args: build
+    @unset VIZ_THREAD VIZ_CONFIG; \
+    dir=$(mktemp -d /tmp/viz-gui.XXXXXX); \
+    export VIZ_DIR="$dir"; \
+    trap 'kill "${pid:-}" 2>/dev/null || true; wait "${pid:-}" 2>/dev/null || true; [ -n "${KEEP:-}" ] && echo "kept $dir" >&2 || rm -rf "$dir"' EXIT; \
+    cp {{ built }}/viz {{ built }}/harness "$dir/"; \
+    [ -n "${THEME:-}" ] && cp "$(realpath "$THEME")" "$dir/theme.toml" || true; \
+    printf '[harnesses.script]\nname = "Demo Agent"\ncommand = ["%s/harness"]\n' "$dir" >"$dir/config.toml"; \
+    cd "$dir"; \
+    ./viz serve >log 2>&1 & pid=$!; \
+    for _ in {1..100}; do ./viz threads >/dev/null 2>&1 && break; kill -0 "$pid" || { cat log >&2; exit 1; }; sleep .05; done; \
+    root=$(./viz new "Reconnect stream"); \
+    VIZ_THREAD=$root ./viz new "Check coverage" >/dev/null; \
+    git init -q site && printf 'port = 8000\nhost = "localhost"\nretries = 3\n' >site/server.toml && git -C site add . && git -C site -c user.name=viz -c user.email=viz@local commit -qm init; \
+    other=$(cd site && ../viz new "Review changes"); \
+    ./viz send "$other" "run sed -i 's/8000/8080/; /retries/d' server.toml && echo tests >notes.md"; \
+    timeout 8 ./viz wait "$other" >/dev/null; \
+    ./viz send "$root" $'Check the client after a dropped connection.\npreview'; \
+    timeout 8 ./viz wait "$root" >/dev/null; \
+    exec ./viz gui {{ args }}

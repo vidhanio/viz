@@ -22,7 +22,7 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request, after: After) -> Ef
         }
         .Create { wish } => s.unsure = .Some(.Thread { title: wish.title.clone(), known: [t.id for t in s.model.threads] })
         // The folder tells what came of it, and the message is still there.
-        .To { ask, .. } if is_deed(ask) && !(ask is .Move { .. }) => { s.panel.stale = true; return .Draw }
+        .To { ask, .. } if viz.session.client.is_deed(ask) && !(ask is .Move { .. }) => { s.panel.stale = true; return .Draw }
         // Asking for these again does no harm.
         .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads | .Repos { .. } | .Branches { .. } | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => return .Draw
         _ => {}

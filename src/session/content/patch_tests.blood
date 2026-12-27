@@ -1,0 +1,132 @@
+namespace viz.session.content
+
+test "a patch becomes rows with their places, tabs and gaps" {
+    let change = viz.change.Change {
+        files: [viz.change.File { path: "src/a.blood", added: 2, removed: 2 }]
+        patch: "diff --git a/src/a.blood b/src/a.blood\nindex 111..222 100644\n--- a/src/a.blood\n+++ b/src/a.blood\n@@ -1,4 +1,4 @@ fn one()\n keep\n-old\tline\n+new\tline\n tail\n@@ -10,2 +10,1 @@\n extra\tcol\n-gone\n"
+    }
+    let files = parse_change(change)
+    assert files.len() == 1
+    assert files[0].file == viz.change.File { path: "src/a.blood", added: 2, removed: 2 }
+    assert files[0].rows == [
+        DiffRow { kind: .Context, place: .Some(Place { path: "src/a.blood", line: 1, gone: false }), text: "keep" },
+        DiffRow { kind: .Delete, place: .Some(Place { path: "src/a.blood", line: 2, gone: true }), text: "old    line" },
+        DiffRow { kind: .Add, place: .Some(Place { path: "src/a.blood", line: 2, gone: false }), text: "new    line" },
+        DiffRow { kind: .Context, place: .Some(Place { path: "src/a.blood", line: 3, gone: false }), text: "tail" },
+        DiffRow { kind: .Gap, place: .None, text: "" },
+        DiffRow { kind: .Context, place: .Some(Place { path: "src/a.blood", line: 10, gone: false }), text: "extra    col" },
+        DiffRow { kind: .Delete, place: .Some(Place { path: "src/a.blood", line: 11, gone: true }), text: "gone" },
+    ]
+}
+
+test "files worth showing come first and the rest follow with no rows" {
+    let change = viz.change.Change {
+        files: [
+            viz.change.File { path: "shown", added: 1 },
+            viz.change.File { path: "huge", added: 2_000 },
+            viz.change.File { path: "logo.png", binary: true, fate: .Added },
+            viz.change.File { path: "later", removed: 1, fate: .Deleted },
+        ]
+        patch: "diff --git a/shown b/shown\n@@ -1 +1 @@\n-one\n+two\ndiff --git a/later b/later\n@@ -4 +4 @@\n-old\n+new\n"
+    }
+    let files = parse_change(change)
+    assert [one.file.path.clone() for one in files] == ["shown", "later", "huge", "logo.png"]
+    assert files[0].rows == [
+        DiffRow { kind: .Delete, place: .Some(Place { path: "shown", line: 1, gone: true }), text: "one" },
+        DiffRow { kind: .Add, place: .Some(Place { path: "shown", line: 1, gone: false }), text: "two" },
+    ]
+    assert files[1].rows == [
+        DiffRow { kind: .Delete, place: .Some(Place { path: "later", line: 4, gone: true }), text: "old" },
+        DiffRow { kind: .Add, place: .Some(Place { path: "later", line: 4, gone: false }), text: "new" },
+    ]
+    assert files[1].file.fate == .Deleted && files[2].rows.is_empty() && files[3].file.binary && files[3].rows.is_empty()
+}
+
+test "an empty patch lists every file without rows" {
+    let files: Vec<viz.change.File> = [
+        viz.change.File { path: "a", added: 3 },
+        viz.change.File { path: "b.png", binary: true },
+    ]
+    let parsed = parse_change(viz.change.Change { files, patch: "" })
+    assert parsed == [
+        DiffFile { file: viz.change.File { path: "a", added: 3 }, rows: [] },
+        DiffFile { file: viz.change.File { path: "b.png", binary: true }, rows: [] },
+    ]
+    assert parse_change(viz.change.Change { files: [], patch: "" }).is_empty()
+}
+
+test "gaps only stand between hunks of the same file" {
+    let change = viz.change.Change {
+        files: [viz.change.File { path: "a", added: 1 }, viz.change.File { path: "b", added: 1 }]
+        patch: "diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n@@ -5 +5 @@\n-c\n+d\ndiff --git a/b b/b\n@@ -1 +1 @@\n-e\n+f\n@@ -9 +9 @@\n-g\n+h\n"
+    }
+    let rows: Vec<DiffRow> = []
+    for file in parse_change(change) { for row in file.rows { rows.push(row.clone()) } }
+    assert [row.kind for row in rows] == [.Delete, .Add, .Gap, .Delete, .Add, .Delete, .Add, .Gap, .Delete, .Add]
+    let gaps = [row.clone() for row in rows if row.kind is .Gap]
+    assert gaps.all({ row => row.place is .None && row.text.is_empty() })
+}
+
+test "line endings and empty lines stay out of the row text" {
+    let change = viz.change.Change {
+        files: [viz.change.File { path: "a", added: 2, removed: 1 }]
+        patch: "diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -1,2 +1,2 @@\r\n \r\n-old\r\n+x\r\n"
+    }
+    let rows = parse_change(change)[0].rows
+    assert rows == [
+        DiffRow { kind: .Context, place: .Some(Place { path: "a", line: 1, gone: false }), text: "" },
+        DiffRow { kind: .Delete, place: .Some(Place { path: "a", line: 2, gone: true }), text: "old" },
+        DiffRow { kind: .Add, place: .Some(Place { path: "a", line: 2, gone: false }), text: "x" },
+    ]
+}
+
+test "rows outside a file section are ignored" {
+    let change = viz.change.Change {
+        files: [viz.change.File { path: "a", added: 1 }]
+        patch: "@@ -1 +1 @@\n-old\n+new\ndiff --git a/a b/a\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/extra b/extra\n@@ -1 +1 @@\n-p\n+q\n"
+    }
+    let files = parse_change(change)
+    assert files.len() == 1
+    assert files[0].rows == [
+        DiffRow { kind: .Delete, place: .Some(Place { path: "a", line: 1, gone: true }), text: "x" },
+        DiffRow { kind: .Add, place: .Some(Place { path: "a", line: 1, gone: false }), text: "y" },
+    ]
+}
+
+test "a quote is grouped by file and numbered as in the file now" {
+    let at = Place { path: "src/a.blood", line: 3, gone: false }
+    assert format_quote([]) == ""
+    assert format_quote([QuotedLine { place: at, sign: " ", text: "keep" }]) == "src/a.blood:3\n>   keep"
+    let added = format_quote([
+        QuotedLine { place: Place { path: "a", line: 1, gone: false }, sign: "+", text: "new" },
+        QuotedLine { place: Place { path: "a", line: 2, gone: false }, sign: " ", text: "ctx" },
+    ])
+    assert added == "a:1-2\n> + new\n>   ctx"
+
+    // Deleted lines don't widen the range when something in the file is still there.
+    let mixed = format_quote([
+        QuotedLine { place: Place { path: "a", line: 2, gone: true }, sign: "-", text: "old" },
+        QuotedLine { place: Place { path: "a", line: 2, gone: false }, sign: "+", text: "new" },
+        QuotedLine { place: Place { path: "a", line: 3, gone: false }, sign: " ", text: "tail" },
+    ])
+    assert mixed == "a:2-3\n> - old\n> + new\n>   tail"
+
+    // A line that is gone is numbered in the file as it was before.
+    let removed = format_quote([
+        QuotedLine { place: Place { path: "a", line: 4, gone: true }, sign: "-", text: "x" },
+        QuotedLine { place: Place { path: "a", line: 5, gone: true }, sign: "-", text: "y" },
+    ])
+    assert removed == "a:4-5 (removed)\n> - x\n> - y"
+    let one = format_quote([QuotedLine { place: Place { path: "a", line: 7, gone: true }, sign: "-", text: "" }])
+    assert one == "a:7 (removed)\n> - "
+}
+
+test "a quote makes one block per run of the same file" {
+    let said = format_quote([
+        QuotedLine { place: Place { path: "a", line: 1, gone: false }, sign: " ", text: "one" },
+        QuotedLine { place: Place { path: "a", line: 2, gone: false }, sign: "+", text: "two" },
+        QuotedLine { place: Place { path: "b", line: 7, gone: true }, sign: "-", text: "old" },
+        QuotedLine { place: Place { path: "a", line: 9, gone: false }, sign: " ", text: "back" },
+    ])
+    assert said == "a:1-2\n>   one\n> + two\n\nb:7 (removed)\n> - old\n\na:9\n>   back"
+}

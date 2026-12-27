@@ -1,0 +1,311 @@
+/// Full Git review inspector panel: branch route, source switcher (`Branch | Uncommitted | Thread | Turn`),
+/// commit-ticked file list, Base16 diff viewer with one-click quoting, inline Commit & PR drawers,
+/// conflict banner, and primary smart next-step action.
+namespace viz.gui
+
+/// Renders the Git review inspector pane.
+fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let r = s.review
+    v.col("git_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Header: branch route + refresh / expand / close controls.
+        v.row("git_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.row("route", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let title = if r.checkout is .Some(c) { c.route() } else { "Git" }
+                let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
+                v.text_box("r", title, .Fill, .Hug, st)
+                if r.checkout is .Some(c) && c.pr is .Some(pr) {
+                    badge(mut v, "pr", pr.badge(), t.ok, t.surface_raised)
+                }
+            }
+            v.row("ctrls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                icon_btn(mut v, "ref", false, t, .GitRefresh) { mut ctx, ink => paint_refresh_icon(mut ctx, ink) }
+                icon_btn(mut v, "exp", s.inspector_full, t, .ToggleInspectorFull) { mut ctx, ink => paint_expand_icon(mut ctx, ink) }
+                icon_btn(mut v, "cls", false, t, .SetInspector(.Closed)) { mut ctx, ink => paint_close_icon(mut ctx, ink) }
+            }
+        }
+        hairline_h(mut v, "gh_sep", t)
+        // Source segmented switcher (or Back button when inspecting one commit).
+        v.row("sources", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            if r.commit is .Some(ci) {
+                btn_secondary(mut v, "back", "← Back", t, .BackFromCommit)
+                let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
+                v.text_box("ci", "${ci.id.short()} · ${ci.summary}", .Fill, .Hug, st)
+            } else {
+                let seg_bg = v.style(ui.Style {
+                    bg: .Some(t.canvas)
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    corners: .Squircle
+                    radius: 8.0
+                    pad: ui.Insets.all(2.0)
+                })
+                v.row("seg", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: seg_bg }) { mut v =>
+                    for src in viz.session.client.REVIEW_SOURCES {
+                        let active = r.source == .Some(src)
+                        let st = v.style(ui.Style {
+                            font: ui.Font.aligned(11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                            bg: .Some(if active { t.surface_raised } else { ui.Color.clear() })
+                            hover_bg: .Some(t.hover)
+                            color: .Some(if active { t.text_strong } else { t.text_muted })
+                            corners: .Squircle
+                            radius: 6.0
+                            pad: ui.Insets.xy(6.0, 4.0)
+                        })
+                        v.button_box("src-${src.label()}", src.label(), .Fill, .Fixed { pt: 24.0 }, st, .PickReviewSource(src))
+                    }
+                }
+            }
+        }
+        hairline_h(mut v, "gs_sep", t)
+        // Conflict or detailed error banner.
+        if r.conflicts is .Some(c) {
+            let bg = ui.Color.mix_srgb(t.surface, t.warn, 0.14)
+            let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("conflicts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
+                let msg_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.warn) })
+                v.text_box("m", "Merge conflicts with ${c.base}: ${std.text.join(c.files, ", ")}", .Fill, .Hug, msg_st)
+                btn_primary(mut v, "res", "Ask agent to resolve conflicts", t, .GitResolveConflicts)
+            }
+            hairline_h(mut v, "gc_sep", t)
+        }
+        if !r.trouble.is_empty() {
+            let bg = ui.Color.mix_srgb(t.surface, t.danger, 0.12)
+            let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("trouble", ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
+                let txt = v.style(ui.Style { font: font_mono_small(), color: .Some(t.danger) })
+                v.text_box("err", r.trouble, .Fill, .Hug, txt)
+            }
+            hairline_h(mut v, "gt_sep", t)
+        }
+        // Main scrollable file list + active file diff viewer.
+        v.scroll("git_body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            match r.shown {
+                .Nothing => {
+                    let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                    v.text("loading", "Loading changes…", st)
+                }
+                .Trouble(why) => {
+                    let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                    v.text_box("why", why, .Fill, .Hug, st)
+                }
+                .Change(change) => {
+                    draw_file_list(mut v, r, t)
+                    draw_selected_diff(mut v, r, change, t)
+                }
+            }
+        }
+        // Inline Commit drawer or PR drawer above footer.
+        if s.commit_drawer is .Some(d) {
+            hairline_h(mut v, "cd_sep", t)
+            draw_commit_drawer(mut v, d, s.doing is .Some, t)
+        } else if s.pr_drawer is .Some(d) {
+            hairline_h(mut v, "pd_sep", t)
+            draw_pr_drawer(mut v, d, s.doing is .Some, t)
+        }
+        hairline_h(mut v, "gf_sep", t)
+        // Footer: secondary Git action pills + primary smart next-step button.
+        draw_git_footer(mut v, s)
+    }
+}
+
+priv fn draw_file_list(mut v: ui.View<Msg>, r: viz.session.client.Review, t: Theme) {
+    let items = r.list()
+    if items.is_empty() {
+        let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+        v.text("empty", "No changes in this view", st)
+        return
+    }
+    v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        for i in 0..items.len() {
+            let selected = i == r.cursor
+            let row_st = v.style(ui.Style {
+                bg: .Some(if selected { t.selected } else { ui.Color.clear() })
+                hover_bg: .Some(if selected { t.selected } else { t.hover })
+                corners: .Squircle
+                radius: 7.0
+                pad: ui.Insets.xy(8.0, 5.0)
+            })
+            match items[i] {
+                .File(f) => {
+                    let tick = r.ticked(f.path)
+                    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+                        if tick is .Some(checked) {
+                            let cb_st = v.style(ui.Style {
+                                font: font_meta_medium()
+                                color: .Some(if checked { t.ok } else { t.text_faint })
+                                bg: .Some(t.surface_raised)
+                                hover_bg: .Some(t.hover)
+                                corners: .Squircle
+                                radius: 4.0
+                                pad: ui.Insets.xy(4.0, 1.0)
+                            })
+                            v.button_box("cb-$i", if checked { "✓" } else { " " }, .Fixed { pt: 20.0 }, .Fixed { pt: 20.0 }, cb_st, .ToggleTick(f.path.clone()))
+                        }
+                        let p_st = v.style(ui.Style { font: font_mono_small(), color: .Some(if selected { t.text_strong } else { t.text }) })
+                        v.text_box("p", f.path, .Fill, .Hug, p_st)
+                        if f.added > 0 {
+                            let a_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.ok) })
+                            v.text("a", "+${f.added}", a_st)
+                        }
+                        if f.removed > 0 {
+                            let d_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.danger) })
+                            v.text("d", "-${f.removed}", d_st)
+                        }
+                    }
+                    v.on_click(.SelectReviewRow(i))
+                }
+                .Commit(c) => {
+                    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+                        let id_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.accent) })
+                        v.text("id", c.id.short(), id_st)
+                        let s_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                        v.text_box("sum", c.summary, .Fill, .Hug, s_st)
+                    }
+                    v.on_click(.OpenCommit(c.clone()))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, change: viz.change.Change, t: Theme) {
+    let .Some(.File(target)) = r.current() else { return }
+    let parsed = viz.session.content.parse_change(change)
+    let found = parsed.find({ df => df.file.path == target.path })
+    let .Some(df) = found else { return }
+    let card = v.style(ui.Style {
+        bg: .Some(t.code_bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 9.0
+        clip_children: true
+    })
+    let head = v.style(ui.Style { bg: .Some(t.surface_raised), pad: ui.Insets.xy(10.0, 6.0) })
+    v.col("diff_card", ui.Box { w: .Fill, h: .Hug, style: card }) { mut v =>
+        v.row("dh", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: head }) { mut v =>
+            let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_strong) })
+            v.text_box("fn", target.path, .Fill, .Hug, st)
+            let cnt = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+            let n = df.rows.len()
+            v.text("rows", "$n ${if n == 1 { "line" } else { "lines" }}", cnt)
+        }
+        hairline_h(mut v, "dsep", t)
+        if df.rows.is_empty() {
+            let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.all(10.0) })
+            v.text("nodiff", "Binary or omitted from patch", st)
+            return
+        }
+        let limit = std.num.min(df.rows.len(), 220u64)
+        v.col("drows", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            for ri in 0..limit {
+                let row = df.rows[ri]
+                let (bg, fg, sign): (ui.Color, ui.Color, str) = match row.kind {
+                    .Add => (t.added_bg, t.ok, "+")
+                    .Delete => (t.removed_bg, t.danger, "-")
+                    .Context => (ui.Color.clear(), t.text_muted, " ")
+                    .Gap => (t.surface.with_alpha(0.5), t.text_faint, "⋮")
+                }
+                let st = v.style(ui.Style {
+                    bg: .Some(bg)
+                    hover_bg: .Some(t.hover)
+                    pad: ui.Insets.xy(8.0, 1.5)
+                })
+                let num = if row.place is .Some(p) { "${p.line}" } else { "" }
+                v.row("dr-$ri", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, style: st }) { mut v =>
+                    let n_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
+                    v.text_box("n", num, .Fixed { pt: 36.0 }, .Hug, n_st)
+                    let s_st = v.style(ui.Style { font: font_mono_small(), color: .Some(fg) })
+                    v.text("s", sign, s_st)
+                    let t_st = v.style(ui.Style { font: font_mono_small(), color: .Some(if row.kind is .Context { t.text } else { fg }) })
+                    v.text_box("t", row.text, .Fill, .Hug, t_st)
+                }
+                if row.place is .Some(p) {
+                    v.on_click(.QuoteLine(viz.session.content.QuotedLine { place: p.clone(), sign, text: row.text.clone() }))
+                }
+            }
+            if df.rows.len() > limit {
+                let more = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.xy(10.0, 4.0) })
+                v.text("more", "… ${df.rows.len() - limit} more lines", more)
+            }
+        }
+    }
+}
+
+priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, busy: bool, t: Theme) {
+    let f_st = v.style(ui.Style {
+        font: font_ui()
+        bg: .Some(t.canvas)
+        color: .Some(t.text_strong)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 6.0)
+    })
+    v.col("commit_drawer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("ch", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            section_label(mut v, "lbl", "COMMIT ${viz.session.client.counted_files(d.paths.len())}", t)
+            btn_ghost(mut v, "x", "×", false, t, .GitCommitClose)
+        }
+        v.field("cmsg", "Commit message…", d.message, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitCommitText(move m))
+        v.row("cacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+            btn_secondary(mut v, "draft", if busy { "Drafting…" } else { "AI Draft" }, t, .GitCommitDraft)
+            btn_primary(mut v, "go", "Commit", t, .GitCommitSubmit)
+        }
+    }
+}
+
+priv fn draw_pr_drawer(mut v: ui.View<Msg>, d: PrDrawer, busy: bool, t: Theme) {
+    let f_st = v.style(ui.Style {
+        font: font_ui()
+        bg: .Some(t.canvas)
+        color: .Some(t.text_strong)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 6.0)
+    })
+    v.col("pr_drawer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("ph", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            section_label(mut v, "lbl", if d.draft { "DRAFT PULL REQUEST" } else { "PULL REQUEST" }, t)
+            btn_ghost(mut v, "x", "×", false, t, .GitPrClose)
+        }
+        v.field("pmsg", "Title (line 1)…", d.text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrText(move m))
+        v.row("pacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+            btn_secondary(mut v, "draft", if busy { "Drafting…" } else { "AI Draft" }, t, .GitPrDraft)
+            btn_primary(mut v, "go", if d.draft { "Open Draft PR" } else { "Open PR" }, t, .GitPrSubmit)
+        }
+    }
+}
+
+priv fn draw_git_footer(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let next_lbl = s.review.next_label(s.doing, .None)
+    v.col("git_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("quick", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            btn_secondary(mut v, "c", "Commit", t, .GitCommitOpen)
+            btn_secondary(mut v, "p", "Push/Pull", t, .GitPushPull)
+            btn_secondary(mut v, "m", "Land", t, .GitLand(.Squash))
+            btn_secondary(mut v, "pr", "PR", t, .GitPrOpen(false))
+            if s.review.checkout is .Some(c) && c.linked {
+                btn_ghost(mut v, "clr", "Clear", false, t, .GitClear(false))
+            }
+        }
+        if !next_lbl.is_empty() {
+            v.row("primary", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                if s.doing is .Some {
+                    v.row("busy", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        working_spinner(mut v, "sp", t.accent, 11.0)
+                        let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_muted) })
+                        v.text("lbl", next_lbl, st)
+                    }
+                } else {
+                    btn_primary(mut v, "next", next_lbl, t, .GitNextStep)
+                }
+            }
+        }
+    }
+}

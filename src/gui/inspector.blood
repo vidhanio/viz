@@ -1,0 +1,105 @@
+/// Right-hand Session inspector: thread status, clickable settings, context meter,
+/// cost breakdown, working directory, live plans, and thread actions.
+namespace viz.gui
+
+/// Renders the Session inspector pane.
+fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let summary = s.model.summary()
+    v.col("sess_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("sess_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
+            v.text("title", "Session", st)
+            icon_btn(mut v, "cls", false, t, .SetInspector(.Closed)) { mut ctx, ink => paint_close_icon(mut ctx, ink) }
+        }
+        hairline_h(mut v, "sh_sep", t)
+        v.scroll("sess_body", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            // Metadata key-value card.
+            if s.model.current() is .Some(i) {
+                let thr = s.model.threads[i]
+                let lost = s.model.lost_sight(thr)
+                let state = match thr.status { .Some(st) => "$st", .None => "new" }
+                v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "THREAD", t)
+                    stat_row(mut v, "st", "Status", if lost { "was $state" } else { state }, t)
+                    stat_row(mut v, "hr", "Harness", s.model.name_of(thr.harness), t)
+                    if thr.machine is .Some(m) {
+                        stat_row(mut v, "mc", "Machine", if lost { "$m (offline)" } else { "$m" }, t)
+                    }
+                    for one in thr.settings.all {
+                        stat_row(mut v, "set-${one.key}", viz.session.client.title_case(one.key), one.name, t)
+                    }
+                    stat_row(mut v, "id", "Thread", "#${thr.id}", t)
+                    stat_row(mut v, "tn", "Turns", "${s.model.turn_count()}", t)
+                    if !s.chatting() { stat_row(mut v, "tl", "Tools", "${s.model.tool_count()}", t) }
+                }
+                hairline_h(mut v, "m_sep", t)
+                // Context usage & cost section.
+                v.col("ctx", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "CONTEXT & COST", t)
+                    if summary.usage is .Some(u) && u.size > 0 {
+                        let pct = std.num.min(100u64, std.u64.saturating_mul(u.used, 100) / u.size)
+                        let bar_c = if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.accent }
+                        progress_bar(mut v, "ctx_bar", pct.to_u8(), bar_c, t, 5.0)
+                        stat_row(mut v, "tok", "${viz.session.count(u.used)} / ${viz.session.count(u.size)}", "$pct%", t)
+                        if summary.cached is .Some(c) { stat_row(mut v, "cache", "Cached", "$c%", t) }
+                    } else {
+                        let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                        v.text("none", "Not reported yet", st)
+                    }
+                    if thr.costs.own is .Some(cost) {
+                        stat_row(mut v, "cost", "Cost", "${viz.session.cost_amount(cost.amount)} ${cost.currency}", t)
+                    }
+                    if !thr.costs.tree.is_empty() {
+                        stat_row(mut v, "tcost", "Tree cost", viz.session.tree_cost(thr.costs), t)
+                    }
+                }
+                hairline_h(mut v, "c_sep", t)
+                // Quick thread actions.
+                v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "ACTIONS", t)
+                    v.row("a1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        btn_secondary(mut v, "undo", "Undo", t, .RunCommand(.Undo))
+                        btn_secondary(mut v, "redo", "Redo", t, .RunCommand(.Redo))
+                        btn_secondary(mut v, "ren", "Rename", t, .RunCommand(.Rename))
+                    }
+                    v.row("a2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        if !s.machines.is_empty() { btn_secondary(mut v, "mv", "Move", t, .RunCommand(.Move)) }
+                        btn_secondary(mut v, "arch", "Archive", t, .RunCommand(.Archive))
+                        btn_danger(mut v, "del", "Delete", t, .RunCommand(.Delete))
+                    }
+                }
+            } else {
+                v.col("new_meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "NEW THREAD", t)
+                    stat_row(mut v, "hr", "Harness", s.harness_label(), t)
+                    if s.machine is .Some(m) { stat_row(mut v, "mc", "Machine", "$m", t) }
+                }
+            }
+            hairline_h(mut v, "d_sep", t)
+            // Working directory.
+            v.col("dir", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                section_label(mut v, "lbl", "DIRECTORY", t)
+                let path = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.repo.clone() ?? s.dir.clone() }
+                let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
+                v.text_box("p", path, .Fill, .Hug, st)
+            }
+            // Live agent plans.
+            if !s.chatting() && !summary.plans.is_empty() {
+                hairline_h(mut v, "p_sep", t)
+                for pi in 0..summary.plans.len() {
+                    draw_plan_card(mut v, "plan-$pi", summary.plans[pi].plan, t)
+                }
+            }
+        }
+    }
+}
+
+priv fn stat_row(mut v: ui.View<Msg>, key: str, k: str, val: str, t: Theme) {
+    let k_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let v_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("k", k, k_st)
+        v.text("v", val, v_st)
+    }
+}

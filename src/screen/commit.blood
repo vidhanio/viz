@@ -15,8 +15,8 @@ fn Panel.chosen(p: Panel) -> Vec<str> {
 
 /// The bottom line: what is being done, the next step, or why there is none.
 fn Screen.next_line(s: Screen) -> str {
-    if s.doing is .Some(request) { return doing(request) }
-    if s.popup is .Some(Popup { menu: .Message { paths, .. }, .. }) { return "Enter commits ${counted(paths.len())}" }
+    if s.doing is .Some(request) { return viz.session.client.doing_label(request) }
+    if s.popup is .Some(Popup { menu: .Message { paths, .. }, .. }) { return "Enter commits ${viz.session.client.counted_files(paths.len())}" }
     if s.popup is .Some(Popup { menu: .PullRequest { draft, .. }, .. }) { return if draft { "Enter opens draft pull request" } else { "Enter opens pull request" } }
     if s.panel.conflicts is .Some(_) { return "Ask agent to resolve conflicts" }
     let .Some(checkout) = s.panel.checkout else { return "" }
@@ -30,32 +30,10 @@ fn Screen.next_line(s: Screen) -> str {
     checkout.advice()
 }
 
-fn counted(files: u64) -> str { "$files ${if files == 1 { "file" } else { "files" }}" }
-
-priv fn doing(request: viz.protocol.Request) -> str {
-    match request {
-        .To { ask: .Commit { .. }, .. } => "Committing…"
-        .To { ask: .Push { .. }, .. } => "Pushing…"
-        .To { ask: .Pull { .. }, .. } => "Pulling…"
-        .To { ask: .Land { .. }, .. } => "Merging…"
-        .To { ask: .Clear { .. }, .. } => "Removing worktree…"
-        .To { ask: .Propose { .. }, .. } => "Opening pull request…"
-        .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
-        .To { ask: .DraftPr { .. }, .. } => "Drafting pull request…"
-        .To { ask: .Move { to, .. }, .. } => "Moving to $to…"
-        _ => ""
-    }
-}
-
-fn is_deed(ask: viz.protocol.Ask) -> bool {
-    ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftMessage { .. } | .DraftPr { .. }
-        | .Move { .. }
-}
-
 /// Has the thread's folder changed by `ask`, and says so until that is over. One at a time.
 fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask, after: After = .Nothing) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
-    if s.doing is .Some(request) { s.toast = .Some(.Bad("Wait. ${doing(request)}")); return .Draw }
+    if s.doing is .Some(request) { s.toast = .Some(.Bad("Wait. ${viz.session.client.doing_label(request)}")); return .Draw }
     let request = viz.protocol.Request.To { thread, ask: ask.clone() }
     s.panel.trouble = ""
     s.panel.conflicts = .None
@@ -68,7 +46,7 @@ fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask, after: After = .Nothing)
 fn Screen.move_away(mut s: Screen, to: viz.types.MachineName) -> Effect {
     let free = s.doing is .None
     let shown = s.set_out(.Move { to: to.clone() })
-    if free && s.doing is .Some(request) { s.toast = .Some(.Good(doing(request))) }
+    if free && s.doing is .Some(request) { s.toast = .Some(.Good(viz.session.client.doing_label(request))) }
     shown
 }
 
@@ -99,7 +77,7 @@ fn Screen.write_message(mut s: Screen) -> Effect {
     let all_there = s.panel.source == .Some(.Uncommitted) && s.panel.commit is .None
     let turned = if all_there { Effect.Draw } else { s.show_uncommitted() }
     let _ = s.menu(.Message { seen: checkout.seen.clone(), paths })
-    s.editor = Editor.new(s.messages.get(thread) ?? "")
+    s.editor = viz.session.edit.Editor.new(s.messages.get(thread) ?? "")
     turned
 }
 
@@ -169,7 +147,7 @@ fn Screen.open_pr(mut s: Screen, draft: bool) -> Effect {
     if base.drift.ahead == 0 { s.toast = .Some(.Bad("There are no commits to open a pull request for")); return .Draw }
     let shown = s.menu(.PullRequest { seen: checkout.seen.clone(), draft })
     let kept = s.pr_drafts.get(thread) ?? ""
-    s.editor = Editor.new(kept)
+    s.editor = viz.session.edit.Editor.new(kept)
     if kept.is_empty() { return s.set_out(.DraftPr { seen: .Some(checkout.seen) }) }
     shown
 }
@@ -268,7 +246,7 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
                 s.panel.conflicts = .Some(Conflicts { base: base_name, files: files.clone() })
                 s.panel.top = 0
             }
-            s.toast = .Some(.Bad("Merge conflicts in ${counted(files.len())}"))
+            s.toast = .Some(.Bad("Merge conflicts in ${viz.session.client.counted_files(files.len())}"))
         }
         (.Clear { .. }, .Cleared { removed_worktree, deleted_branch }) => {
             if here { s.panel.offer_clear = false }

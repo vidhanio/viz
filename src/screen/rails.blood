@@ -2,12 +2,12 @@ namespace viz.screen
 
 /// How a thread is doing, as one sign.
 fn sign(s: Screen, thread: viz.protocol.Thread) -> (str, ui.tokens.Ink) {
-    if s.model.lost_sight(thread) { return ("○", .Faint) }
-    if s.model.waiting.contains(thread.id) { return ("?", .Accent) }
-    match thread.status {
-        .Some(.Running) => ("●", .Warn)
-        .Some(.Failed) | .Some(.Interrupted) => ("●", .Danger)
-        _ => ("•", .Faint)
+    match viz.session.client.thread_sign(s.model, thread) {
+        .Offline => ("○", .Faint)
+        .Waiting => ("?", .Accent)
+        .Running => ("●", .Warn)
+        .Failed => ("●", .Danger)
+        .Idle => ("•", .Faint)
     }
 }
 
@@ -62,7 +62,11 @@ priv fn rows_for(quotas: [viz.limits.Quota], height: u64) -> u64 {
 priv const LIMITS_HEAD: u64 = 2
 
 priv fn limit_ink(used: viz.limits.Percent) -> ui.tokens.Ink {
-    if used >= 85 { .Danger } else if used >= 70 { .Warn } else { .Quiet }
+    match viz.session.client.limit_tone(used) {
+        .Danger => .Danger
+        .Warn => .Warn
+        .Normal => .Quiet
+    }
 }
 
 priv fn limits_box(quotas: [viz.limits.Quota], mut v: tui.View<Msg>) {
@@ -82,9 +86,6 @@ priv fn limits_box(quotas: [viz.limits.Quota], mut v: tui.View<Msg>) {
     }
 }
 
-/// A key as a label: `model` is Model.
-fn title_case(key: str) -> str { if key.is_empty() { "" } else { "${std.text.upper(key[0..1])}${key[1..]}" } }
-
 priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
     v.row(width: .Fill, height: cells(1)) { v =>
         v.text("$key ", foreground: ink(v, .Faint))
@@ -94,11 +95,11 @@ priv fn stat(mut v: tui.View<Msg>, key: str, value: str) {
 
 /// How far a step of a plan is, as one sign.
 fn step_sign(status: acp.PlanStatus) -> (str, ui.tokens.Ink) {
-    match status {
+    match viz.session.client.step_sign(status) {
         .Completed => ("✓", .Ok)
         .InProgress => ("•", .Warn)
         .Cancelled => ("–", .Faint)
-        .Pending | .Other(_) => ("○", .Faint)
+        .Pending => ("○", .Faint)
     }
 }
 
@@ -133,7 +134,7 @@ fn session(s: Screen, mut v: tui.View<Msg>, width: u64) {
             stat(mut v, "Status", if lost { "was $state" } else { state })
             stat(mut v, "Harness", s.model.name_of(t.harness))
             if t.machine is .Some(machine) { stat(mut v, "Machine", if lost { "$machine, offline" } else { "$machine" }) }
-            for one in t.settings.all { stat(mut v, title_case(one.key), one.name) }
+            for one in t.settings.all { stat(mut v, viz.session.client.title_case(one.key), one.name) }
             stat(mut v, "Thread", "#${t.id}")
             stat(mut v, "Turns", "${s.model.turn_count()}")
             if !s.chatting() { stat(mut v, "Tools", "${s.model.tool_count()}") }

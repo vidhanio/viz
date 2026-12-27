@@ -1,0 +1,200 @@
+/// Shared client command catalogue, menu/choice model, and transient status values
+/// consumed by both the terminal (`viz.screen`) and desktop (`viz.gui`) frontends.
+namespace viz.session.client
+
+/// Every workspace command. The palette, slash commands, hints, and shortcut maps all derive from here.
+@derive(Copy, Eq, Show, Bound)
+pub enum Command {
+    @Bound(hint: "New thread", after: "n", ctrl: "n")
+    New
+    @Bound(hint: "Agents", after: "l")
+    Switch
+    @Bound(hint: "Switch model", after: "m")
+    Model
+    @Bound(hint: "How hard it thinks", after: "t")
+    Effort
+    @Bound(hint: "Think harder, or least again   shift+tab")
+    Harder
+    @Bound(hint: "Switch mode")
+    Mode
+    @Bound(hint: "Switch harness", after: "h")
+    Harness
+    @Bound(hint: "New thread on another machine", after: "o")
+    Machine
+    @Bound(hint: "Choose repository for a new thread")
+    Repo
+    @Bound(hint: "Move thread to another machine")
+    Move
+    @Bound(hint: "Choose worktree", after: "v")
+    Worktree
+    @Bound(hint: "Write in your editor", after: "e")
+    Editor
+    @Bound(hint: "Copy the last reply", after: "y")
+    Copy
+    @Bound(hint: "Next waiting question", after: "j")
+    NextQuestion
+    @Bound(hint: "Stop turn", after: "x")
+    Stop
+    @Bound(hint: "Undo last turn", after: "u")
+    Undo
+    @Bound(hint: "Redo", after: "z")
+    Redo
+    @Bound(hint: "Git panel: what changed", after: "g")
+    Git
+    @Bound(hint: "Send now, without waiting", after: "s")
+    Now
+    @Bound(hint: "Edit what is waiting", after: "k")
+    Unsend
+    @Bound(hint: "Previous tab", after: "p")
+    Previous
+    @Bound(hint: "Close tab", after: "w", ctrl: "w")
+    Close
+    @Bound(hint: "Search history", after: "f")
+    Search
+    @Bound(hint: "Rename thread", after: "r")
+    Rename
+    @Bound(hint: "Archive thread", after: "a")
+    Archive
+    @Bound(hint: "Delete thread")
+    Delete
+    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "t")
+    Details
+    @Bound(hint: "Agents pane", after: "b", ctrl: "b")
+    Tree
+    @Bound(hint: "Session pane", after: "i", ctrl: "r")
+    Info
+    @Bound(hint: "Decline question")
+    Decline
+    @Bound(hint: "Close viz", after: "q", ctrl: "q")
+    Quit
+}
+
+/// Follow-up behavior attached to a daemon request.
+@derive(Copy, Eq, Show)
+pub enum After { Nothing, DeleteThread, ClearComposer }
+
+/// One transient status line for the user.
+@derive(Eq, Show)
+pub enum Toast { Good(str), Bad(str) }
+
+/// What to do with fetched settings or harnesses once they arrive.
+@derive(Eq, Show)
+pub enum Wanted {
+    /// Open the harness picker.
+    Harness
+    /// Open the value picker for setting `key`.
+    Pick { pub key: str }
+    /// Advance setting `key` to its next choice.
+    Step { pub key: str }
+}
+
+/// A row in a command palette, contextual picker, or autocomplete list.
+pub struct Item { pub title: str, pub hint: str = "", pub choice: Choice }
+
+/// Semantic action taken when selecting an `Item`.
+pub enum Choice {
+    Run(Command)
+    /// Invoke a harness-advertised slash command on the open thread.
+    Call(acp.AvailableCommand)
+    Open(viz.types.ThreadId)
+    Harness(viz.types.HarnessName)
+    /// `None` selects this machine.
+    Machine(Option<viz.types.MachineName>)
+    Move { pub thread: viz.types.ThreadId, pub to: viz.types.MachineName }
+    /// `None` selects the repository viz opened in.
+    Repo(Option<str>)
+    NewWorktree
+    Base(Option<viz.types.BranchName>)
+    Worktree(Option<viz.git.NewWorktree>)
+    Set(viz.settings.Pick)
+    Cancel
+    ForceClear { pub thread: viz.types.ThreadId, pub seen: viz.git.Seen }
+    DeleteOnly(viz.types.ThreadId)
+    DeleteAndClear(viz.types.ThreadId)
+    /// Attach a file path at the current `@` mention.
+    File(str)
+}
+
+/// Active modal picker or argument prompt shared across frontends.
+@derive(Eq, Show)
+pub enum Menu {
+    Commands
+    Threads
+    Harnesses
+    Machines
+    Move(viz.types.ThreadId)
+    Repos(Vec<viz.protocol.Repo>)
+    Worktrees
+    Bases(Vec<viz.types.BranchName>)
+    Edits(Option<viz.types.BranchName>)
+    Values { pub key: str }
+    Results { pub hits: Vec<viz.protocol.Hit> }
+    Argument(Command)
+    Message { pub seen: viz.git.Seen, pub paths: Vec<str> }
+    PullRequest { pub seen: viz.git.Seen, pub draft: bool = false }
+    ConfirmClear { pub thread: viz.types.ThreadId, pub checkout: viz.git.Checkout }
+    DeleteWorktree { pub thread: viz.types.ThreadId }
+}
+
+/// Metadata generated for each `Command` variant by `@derive(Bound)`.
+pub struct Bind {
+    pub name: str
+    pub hint: str
+    pub command: Command
+    /// Key after Ctrl+X (`0` for none).
+    pub after: u32 = 0
+    /// Direct Ctrl+key shortcut (`0` for none).
+    pub ctrl: u32 = 0
+}
+
+pub struct BoundAttrs {
+    pub hint: str = ""
+    pub after: str = ""
+    pub ctrl: str = ""
+}
+
+@deriver(viz.session.client.derive_bound, attrs: viz.session.client.BoundAttrs, uses: [viz.session.client.Bind, viz.session.client.key_of, std.Vec])
+pub trait Bound { fn binds() -> Vec<Bind> }
+
+/// The ASCII code point of `name`'s first byte, or `0` when empty.
+pub fn key_of(name: str) -> u32 { if name.is_empty() { 0 } else { name.byte(0).to_u32() } }
+
+/// Human-readable shortcut text for `b` (e.g. `ctrl+n` or `ctrl+x m`).
+pub fn Bind.keys(b: Bind) -> str {
+    if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.after != 0 { "ctrl+x ${letter(b.after)}" } else { "" }
+}
+
+/// Renders a single Unicode scalar code point as a 1-character string.
+pub fn letter(key: u32) -> str {
+    let out = ""
+    if std.text.Char.check(key) is .Some(c) { out.push_char(c) }
+    out
+}
+
+/// Standard command palette items for all built-in `Command`s.
+pub fn palette() -> Vec<Item> {
+    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
+}
+
+/// What the agent last said in `model`, joined into a single copyable string.
+pub fn last_reply(model: viz.session.Model) -> Option<str> {
+    let chatting = model.bot() is .Some
+    let i = model.turns.len()
+    while i > 0 {
+        i -= 1
+        let entries = model.turns[i].entries
+        let said = if chatting {
+            [text.clone() for entry in entries if entry is .Said { text }]
+        } else {
+            [text.clone() for entry in entries if entry is .Text { text } && !entry.is_blank()]
+        }
+        if !said.is_empty() { return .Some(std.text.join(said, "\n\n")) }
+    }
+    .None
+}
+
+/// Latest turn id in `model`, if any turns have been loaded.
+pub fn last_turn(model: viz.session.Model) -> Option<viz.types.TurnId> {
+    let count = model.turns.len()
+    if count == 0 { .None } else { .Some(model.turns[count - 1].turn.id) }
+}
