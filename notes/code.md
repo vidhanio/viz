@@ -142,7 +142,7 @@ place of its stand-in instead of getting another number.
 A daemon reads requests up to `viz.protocol.LONGEST`. One that is longer is answered with an error a client can't tell from a lost
 answer, so whatever may grow that big has to be measured before it is sent.
 
-Anything done in steps gets a fault sweep (as in `checkout_tests.blood`, `machines_tests.blood`, and `conversation_tests.blood`):
+Anything done in steps gets a fault sweep (as in `undo_tests.blood`, `checkout_tests.blood`, `machines_tests.blood`, and `conversation_tests.blood`):
 fail at each step in turn and verify that retrying works and loses nothing.
 
 ## Already built

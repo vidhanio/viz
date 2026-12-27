@@ -9,7 +9,7 @@ Read this before writing or changing a test, or when the gate says something odd
 | Kind | Where | What it covers |
 |---|---|---|
 | Module test | `foo_tests.blood` beside `foo.blood` | Parsers, codecs, state machines and limits: whatever a module promises by itself |
-| Contract test | Beside the service, as in `src/git/effect_tests.blood` | One suite, run against both a stand-in and the real thing, so that stories can trust the stand-in |
+| Contract test | Beside the service: `src/git/effect_tests.blood`, `pkg/discord/town_tests.blood` | One suite, run against both a stand-in and the real thing, so that stories can trust the stand-in |
 | Story | `src/daemon/stories/`, `src/screen/stories/` | The whole of viz, as its user, an agent or the system meets it |
 
 Every feature still needs a story. A module test comes on top, where a story would be slow to reach a case or vague about what broke.
@@ -48,7 +48,7 @@ All `*_tests.blood` files belong to the test batch.
 | `screen/stories/attachments_tests.blood` | File mentions, pictures, clipboard protocols and terminal replies |
 | `screen/stories/history_tests.blood` | Paging, scrolling, tool output, child sessions and turn timing |
 | `daemon/stories/machines_tests.blood` | Two daemons linked via `Links.InMemory`, including fault sweeps |
-| `daemon/stories/discord_tests.blood` | Bots, CLI and `discord.Town.Memory`, plus optional live Discord |
+| `daemon/stories/discord_tests.blood` | Bots, CLI and `discord.Town.Memory` |
 | `daemon/stories/serve_tests.blood` | Real Unix socket, SQLite, subprocess harnesses, signals and restarts |
 | `daemon/stories/serve_git_tests.blood`, `daemon/stories/serve_worktrees_tests.blood` | Real Git and worktree scenarios run by the same socket and restart test |
 | `daemon/stories/move_tests.blood` | Two in-memory daemons moving a branch between real repositories via `Git.Program` |
@@ -105,9 +105,9 @@ and `terminal_tests` for real OS/process boundaries.
 | `viz.blobs.Blobs.Memory` | The files of what is attached. Each machine needs its own |
 | `viz.screen.Tty.Memory(pen, picture)` | The clipboard, with `picture` on it until something is copied, and `$EDITOR`. The editor adds `pen` to what it is given, and fails when `pen` is empty |
 | `viz.limits.Limits.Memory(quotas)` | Providers of subscriptions that always say this. An `InMemory` asks them once time passes, about harnesses in its config only. `Limits.None` is nobody logged in |
-| `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `viz.git.MemRepo.around(dir)` commits, switches, pushes and sets a base; a scripted agent does so with `run git commit SUMMARY`, `run git switch BRANCH` and `run git push`. `push_elsewhere` is someone else's push, a repository has somewhere to push once `.git/origin` exists, and a file `.git/hooks/pre-commit` is what that hook refuses with |
+| `viz.git.Git.Memory(dir)` | Repositories, worktrees and snapshots over `MemFs`. `src/git/effect_tests.blood` holds it and the real Git to one contract; extend that first. `viz.git.MemRepo.around(dir)` commits, switches, pushes and sets a base; a scripted agent does so with `run git commit SUMMARY`, `run git switch BRANCH` and `run git push`. `push_elsewhere` is someone else's push, a repository has somewhere to push once `.git/origin` exists, and a file `.git/hooks/pre-commit` is what that hook refuses with |
 | `tools/fake-agent` | The same ACP script as a real process (v1 with `--v1`, no images with `--blind`), for `tools/tui`, `ssh_tests.blood` and `terminal_tests.blood` |
-| `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots |
+| `discord.Town.Memory(scene)` | A Discord with people, bots, channels and breaking connections, behind `InMemory`'s bots. `pkg/discord/town_tests.blood` holds it and the real one to the same promises; extend that first |
 | `viz.fault.Fate` + `*.Faulty` | Injects a failure at each call in turn, for fault sweeps (`machines_tests.blood`, `conversation_tests.blood`, `history_tests.blood`, `checkout_tests.blood`, `land_tests.blood`) |
 
 A failing seed prints a `blood test --replay` line that repeats it exactly.
@@ -116,8 +116,9 @@ A failing seed prints a `blood test --replay` line that repeats it exactly.
 
 - Rules with states and orders go in a pure type, explored exhaustively with `verify`. The model's `step` must call the real functions,
   and `check` pushes `verify.FailureId.invariant("state", .Custom(rule))`. A model of its own logic only proves itself.
+  `src/workspace/lane_tests.blood` and `src/away/away_tests.blood` are the pattern.
 - Plant a bug and assert that the check catches it (`assert_violated()`). A check that has never failed proves nothing.
 - What must happen in the end is a `verify.Temporal` property, such as that whatever waits is sent or taken back.
 - A property over random input takes `(seed: u64)` and hands it to `verify.property`, or `blood test --seeds 50` won't sweep it.
 - Anything done in steps gets a fault sweep: fail at the first call, then the second, until nothing fails, and check each time that
-  trying again works and loses nothing.
+  trying again works and loses nothing. `src/git/undo_tests.blood` is the smallest one.
