@@ -50,8 +50,37 @@ priv fn digests_of(all: Vec<Written>) -> Vec<viz.blobs.Digest> {
 pub fn Request.attached(request: Request) -> Vec<viz.blobs.Digest> {
     match request {
         .To { ask: .Send { prompt, anchors, .. }, .. } => digests_of([Written { text: prompt.clone(), anchors: anchors.clone() }])
-        .ReceiveMove { parcel } => digests_of([past.turn.asked() for past in parcel.turns])
+        .ReceiveMove { parcel } => {
+            let out = digests_of([past.turn.asked() for past in parcel.turns])
+            for past in parcel.turns {
+                for entry in past.entries {
+                    match entry {
+                        .Text { text } | .Said { text } => collect_blob_uris(text, mut out)
+                        _ => {}
+                    }
+                }
+            }
+            out
+        }
         _ => []
+    }
+}
+
+priv const BLOB_URI: str = "viz-blob://"
+
+priv fn collect_blob_uris(text: str, mut out: Vec<viz.blobs.Digest>) {
+    if !text.contains(BLOB_URI) { return }
+    let at = 0u64
+    while (try std.text.find_from(text, BLOB_URI, at)) is .Ok(pos) {
+        let start = pos + BLOB_URI.len
+        let end = start + 64
+        if end <= text.len() && text.is_char_boundary(end) {
+            let hex = text[start..end].clone()
+            if (try viz.blobs.Digest.parse(hex)) is .Ok(d) && !out.contains(d) {
+                out.push(d)
+            }
+        }
+        at = start
     }
 }
 

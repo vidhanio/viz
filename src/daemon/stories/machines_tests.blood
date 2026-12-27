@@ -573,6 +573,7 @@ test "a thread that moves arrives once and whole, whichever call to the other ma
 priv layer Links.Mute: Links {
     fn ask(_machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail viz.away.Silence.Lost }
     fn put_blob(_machine: viz.types.MachineName, _blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } { fail viz.away.Silence.Lost }
+    fn get_blob(_machine: viz.types.MachineName, _digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } { fail viz.away.Silence.Lost }
     fn listen(_machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail viz.away.Silence.Lost }
 }
 

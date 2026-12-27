@@ -273,7 +273,7 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 }
 
 /// Runs turns, one after another, until the desk closes.
-priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
+priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
         let context = viz.journal.about(start.thread, start.turn, start.spec.place.harness)
         provide { log.With(move context) } { run_turn(start) }
@@ -281,13 +281,14 @@ priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, s
     }
 }
 
-priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } {
+priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let began = std.sys.Clock.now()
     viz.journal.write(.Info, .Turn, "started")
     let trail = viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn)
     let end = play(start, mut trail) catch { e => .Failed { error: "could not save what the harness said: $e" } }
     // A turn cut short by the daemon closing is marked interrupted with the others.
     if std.tasks.scope_cancelled() { return }
+    ingest_for_turn(start.turn, start.spec.place.cwd)
     let ms = (std.sys.Clock.now() - began) / 1_000_000
     match end {
         .Completed => viz.journal.write(.Info, .Turn, "completed", [log.OwnedField.uint("ms", ms)])
@@ -297,6 +298,31 @@ priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs
     }
     // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
     Desk.ended(start.turn, end, trail.changed()) catch { e => viz.journal.write(.Error, .Turn, "its ending wasn't saved", [log.OwnedField.str("why", "$e")]) }
+}
+
+/// Ingests any local Markdown image files referenced by `turn` outside `Desk`'s mutex, then rewrites their entries.
+/// Only rewrites entries whose newly ingested blob metadata succeeded in `Desk.keep` so no dangling `viz-blob://` URIs are saved.
+priv fn ingest_for_turn(turn: viz.types.TurnId, cwd: str) needs { Desk, viz.blobs.Blobs, std.sys.Fs, std.Log } {
+    let candidates = Desk.image_candidates(turn)
+    if candidates.is_empty() { return }
+    let (rewrites, metas) = ingest_turn_images(cwd, candidates)
+    let failed: Vec<viz.blobs.Digest> = []
+    for meta in metas {
+        Desk.keep(meta) catch {
+            e => {
+                failed.push(meta.digest.clone())
+                viz.journal.write(.Warn, .Turn, "could not record assistant image", [log.OwnedField.str("why", "$e")])
+            }
+        }
+    }
+    let safe = if failed.is_empty() {
+        rewrites
+    } else {
+        [one.clone() for one in rewrites if !viz.session.content.extract_blob_digests(one.1).any({ d => failed.contains(d) })]
+    }
+    if !safe.is_empty() {
+        Desk.rewrite_entries(turn, safe) catch { e => viz.journal.write(.Warn, .Turn, "could not rewrite assistant image entries", [log.OwnedField.str("why", "$e")]) }
+    }
 }
 
 /// Moves bytes between a session and its harness until the turn ends.

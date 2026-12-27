@@ -169,3 +169,35 @@ test "files are found by some letters of their path, where a thread works or any
         }
     }
 }
+
+test "assistant markdown images are ingested into blobs and survive source removal" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        let png = picture(4, [40, 120, 220, 255])?
+        std.sys.Fs.write("/repo/shot.png", png)?
+        std.sys.write_text("/repo/notes.txt", "plain text")?
+        let digest = viz.blobs.Digest.of(png)
+        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            let prompt = "Here:\n![Preview](shot.png)\n![Uri](file:///repo/shot.png)\n![NotImg](notes.txt)\n![Web](https://example.com/x.png)\n`![Code](shot.png)`"
+            assert sh("send $id '$prompt'")? == ""
+            let _ = sh("wait $id")?
+            // Remove the original file on disk: the ingested blob must remain served.
+            std.sys.Fs.remove("/repo/shot.png")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread, ask: .Show {} })? else { fail std.NotFound {} }
+            let .Text { text } = turns[0].entries[0] else { assert false; return }
+            assert text.contains("![Preview](viz-blob://$digest)")
+            assert text.contains("![Uri](viz-blob://$digest)")
+            assert text.contains("![NotImg](notes.txt)")
+            assert text.contains("![Web](https://example.com/x.png)")
+            assert text.contains("`![Code](shot.png)`")
+            let kept = viz.client.Daemon.get_blob(digest)? ?? fail std.NotFound {}
+            assert kept.bytes == png && kept.mime == "image/png" && kept.name == .Some("shot.png")
+        }
+    }
+}

@@ -271,3 +271,53 @@ test "gui guards stale replies, CJK truncation, narrow auto-layout, /quit and de
         }
     }
 }
+
+test "gui fetches, decodes, renders assistant markdown images and opens lightbox" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    let png = viz.daemon.picture(32, [60, 160, 240, 255])?
+    let digest = viz.blobs.Digest.of(png)
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        std.sys.Fs.write("/repo/shot.png", png)?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+            let app = start_app("/repo")?
+            watch(mut app)
+
+            // Assistant replies with a local Markdown image; daemon ingests it to viz-blob://.
+            let _ = app.editor.insert("Here is ![UI shot](shot.png)")
+            step(mut app, .Send { hurry: false })
+            watch(mut app)
+            flush_sync(mut app)
+
+            // GUI automatically fetched and decoded the assistant's image blob (64x32 from `picture(32, ...)`).
+            assert app.images.find_pending(digest) == .Some((64u32, 32u32))
+            render_frame(mut app)
+
+            // Simulate GPU upload and verify inline card + lightbox layout cleanly.
+            app.images.pending.clear()
+            app.images.ready.push(CachedImage { digest: digest.clone(), id: ui.ImageId { raw: 1u32 }, w: 64, h: 32 })
+            render_frame(mut app)
+
+            let lb_cmds = ui.Cmds.new<Msg>()
+            update(mut app, .OpenLightbox(.Some((digest.clone(), "UI shot"))), mut lb_cmds)
+            let focused_lb = false
+            lb_cmds.drain() { move eff => if eff is .Focus { key } && key == lightbox_card_id() { focused_lb = true } }
+            assert focused_lb && app.lightbox == .Some((digest.clone(), "UI shot"))
+            let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            let sh = ui.FakeShell {}
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
+            assert scene.rect_of(ui.key("root").child("lightbox_backdrop").child("lightbox_card")) is .Some
+
+            // Switching to a new thread closes the lightbox and retires the GPU texture.
+            step(mut app, .NewThread)
+            assert app.lightbox is .None
+            assert app.images.ready.is_empty()
+            assert app.images.retire == [ui.ImageId { raw: 1u32 }]
+        }
+    }
+}

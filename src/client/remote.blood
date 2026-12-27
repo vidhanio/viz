@@ -43,7 +43,7 @@ pub layer Daemon.Remote(machine: viz.types.MachineName, room: str): Daemon
         let request = kept_as(blob)?
         put_over(dial(machine, room)?, move request)?
     }
-    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(dial(machine, room)?, digest)? }
+    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(dial(machine, room)?, digest, true)? }
     fn listen(on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, on)? }
 }
 

@@ -171,7 +171,7 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
 }
 
 /// Renders an agent plan card (checklist items or Markdown).
-fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, t: Theme) {
+fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, images: ImageStore, t: Theme) {
     let card = v.style(ui.Style {
         bg: .Some(t.surface)
         border_w: 1.0
@@ -204,7 +204,7 @@ fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, t: T
                     v.text_box("c", step.content, .Fill, .Hug, c_st)
                 }
             }
-            .Markdown { content, .. } => draw_markdown(mut v, "md", content, t)
+            .Markdown { content, .. } => draw_markdown(mut v, "md", content, images, t)
         }
     }
 }

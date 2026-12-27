@@ -88,7 +88,7 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
             if !s.chatting() && !summary.plans.is_empty() {
                 hairline_h(mut v, "p_sep", t)
                 for pi in 0..summary.plans.len() {
-                    draw_plan_card(mut v, "plan-$pi", summary.plans[pi].plan, t)
+                    draw_plan_card(mut v, "plan-$pi", summary.plans[pi].plan, s.images, t)
                 }
             }
         }

@@ -317,3 +317,99 @@ test "markdown parsing keeps UTF-8 text and never splits in the middle of it" {
         depth: 0, marker: "• ", checked: .None, runs: [Run { text: "日本語" }],
     }
 }
+
+test "viz-blob images parse as Block.Image alongside text, lists and quotes" {
+    let d1 = viz.blobs.Digest.of("one")
+    let d2 = viz.blobs.Digest.of("two")
+    assert blob_digest("$BLOB_SCHEME$d1") == .Some(d1.clone())
+    assert blob_digest("https://example.com/a.png") is .None
+    assert blob_digest("viz-blob://not-a-digest") is .None
+
+    let standalone = parse_markdown("![GUI preview]($BLOB_SCHEME$d1)")
+    assert standalone == [Block.Image { alt: "GUI preview", digest: d1.clone() }]
+
+    let inline = parse_markdown("Before\n![Shot]($BLOB_SCHEME$d1)\nAfter")
+    assert inline == [
+        Block.Paragraph { runs: [Run { text: "Before" }] },
+        Block.Image { alt: "Shot", digest: d1.clone() },
+        Block.Paragraph { runs: [Run { text: "After" }] },
+    ]
+
+    let list_img = parse_markdown("- item\n  ![In list]($BLOB_SCHEME$d1)")
+    assert list_img == [
+        Block.ListItem { depth: 0, marker: "• ", checked: .None, runs: [Run { text: "item" }] },
+        Block.Image { alt: "In list", digest: d1.clone() },
+    ]
+
+    let quoted_img = parse_markdown("> note\n> ![Quoted]($BLOB_SCHEME$d2)")
+    assert quoted_img == [
+        Block.Quote { lines: [[Run { text: "note" }]] },
+        Block.Image { alt: "Quoted", digest: d2.clone() },
+    ]
+
+    let all_text = "![a]($BLOB_SCHEME$d1) and ![b]($BLOB_SCHEME$d2) and ![dup]($BLOB_SCHEME$d1) and `![code]($BLOB_SCHEME$d2)`"
+    assert extract_blob_digests(all_text) == [d1, d2]
+}
+
+test "rewrite_markdown_images rewrites real images and skips code, links and remote URLs" {
+    let shot = viz.blobs.Digest.of("shot")
+    let space = viz.blobs.Digest.of("space")
+
+    let md_src = std.text.join([
+        "Look at ![GUI](out.png \"title\") and ![spaced](<my shot.png>).",
+        "Remote ![web](https://example.com/a.png) and link [file](out.png) stay.",
+        "Inline code `![ignored](out.png)` stays.",
+        "```markdown",
+        "![fenced](/tmp/out.png)",
+        "```",
+        "    ![indented](/tmp/out.png)",
+        "Reference ![ref alt][shot].",
+        "",
+        "[shot]: /tmp/out.png",
+    ], "\n")
+
+    let (out, changed) = rewrite_markdown_images(md_src) { dest =>
+        if dest == "out.png" || dest == "/tmp/out.png" { .Some(shot.clone()) }
+        else if dest == "my shot.png" { .Some(space.clone()) }
+        else { .None }
+    }
+    assert changed
+    assert out.contains("![GUI]($BLOB_SCHEME$shot \"title\")")
+    assert out.contains("![spaced]($BLOB_SCHEME$space)")
+    assert out.contains("![web](https://example.com/a.png)")
+    assert out.contains("[file](out.png)")
+    assert out.contains("`![ignored](out.png)`")
+    assert out.contains("```markdown\n![fenced](/tmp/out.png)\n```")
+    assert out.contains("    ![indented](/tmp/out.png)")
+    assert out.contains("Reference ![ref alt]($BLOB_SCHEME$shot).")
+
+    let (same, untouched) = rewrite_markdown_images("plain text with ![web](https://example.com/a.png)") { dest =>
+        if dest == "out.png" { .Some(shot.clone()) } else { .None }
+    }
+    assert !untouched && same == "plain text with ![web](https://example.com/a.png)"
+
+    // Link titles containing image-like syntax are never rewritten.
+    let link_title = "![real](out.png) [link](https://example.com \"![example](out.png)\")"
+    let (lt_out, lt_changed) = rewrite_markdown_images(link_title) { dest =>
+        if dest == "out.png" { .Some(shot.clone()) } else { .None }
+    }
+    assert lt_changed
+    assert lt_out == "![real]($BLOB_SCHEME$shot) [link](https://example.com \"![example](out.png)\")"
+
+    // Multi-byte Unicode reference labels stay distinct.
+    let unicode_refs = "![a][猫] and ![b][犬]\n\n[猫]: out.png\n[犬]: my%20shot.png"
+    let (u_out, u_changed) = rewrite_markdown_images(unicode_refs) { dest =>
+        if dest == "out.png" { .Some(shot.clone()) }
+        else if dest == "my%20shot.png" { .Some(space.clone()) }
+        else { .None }
+    }
+    assert u_changed
+    assert u_out.contains("![a]($BLOB_SCHEME$shot) and ![b]($BLOB_SCHEME$space)")
+
+    // A stray unmatched backtick does not swallow images in a later paragraph.
+    let stray_tick = "Stray ` tick\n\n![real](out.png)\n\nAnother ` tick"
+    let (st_out, st_changed) = rewrite_markdown_images(stray_tick) { dest =>
+        if dest == "out.png" { .Some(shot.clone()) } else { .None }
+    }
+    assert st_changed && st_out.contains("![real]($BLOB_SCHEME$shot)")
+}

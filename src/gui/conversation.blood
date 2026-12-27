@@ -66,7 +66,7 @@ priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
         v.col("turn-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
             // User prompt bubble (right-aligned) or external source pill.
             match past.turn.source {
-                .None => draw_user_bubble(mut v, "user", past.turn.asked(), t)
+                .None => draw_user_bubble(mut v, "user", past.turn.asked(), s.images, t)
                 .Some(src) => draw_source_banner(mut v, "src", src, past.turn.prompt, t)
             }
             // Assistant entries.
@@ -74,17 +74,17 @@ priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
                 let entry = past.entries[ei]
                 let ek = "t${turn_id}-e${ei}"
                 match entry {
-                    .Text { text } => if !entry.is_blank() { draw_markdown(mut v, ek, text, t) }
+                    .Text { text } => if !entry.is_blank() { draw_markdown(mut v, ek, text, s.images, t) }
                     .Thought { text } => draw_thinking(mut v, ek, s, text)
                     .Tool { act, status, output, changes, .. } => draw_tool(mut v, ek, s, act, status, output, changes)
                     .Subagent { title, status, messages, .. } => draw_subagent(mut v, ek, s, title, status, messages)
                     .Changed { change } => draw_changed_card(mut v, ek, change, t)
-                    .Plan { plan, .. } => draw_plan_card(mut v, ek, plan, t)
+                    .Plan { plan, .. } => draw_plan_card(mut v, ek, plan, s.images, t)
                     .Compacted { .. } => {
                         let label = viz.session.compaction_text(turns, ti, ei)
                         draw_divider_pill(mut v, ek, label, t)
                     }
-                    .Said { text } => draw_markdown(mut v, ek, text, t)
+                    .Said { text } => draw_markdown(mut v, ek, text, s.images, t)
                     .Told { bot, text } => draw_external_action(mut v, ek, "→ $bot", text, true, t)
                     .Discord { action, outcome, .. } => {
                         let summary = match action {
@@ -136,8 +136,8 @@ priv fn draw_bot_chat(mut v: ui.View<Msg>, s: App) {
     let remarks = s.model.chat()
     for i in 0..remarks.len() {
         match remarks[i] {
-            .Asked { said } => draw_user_bubble(mut v, "chat-$i", said, t)
-            .Said { text } => draw_markdown(mut v, "chat-$i", text, t)
+            .Asked { said } => draw_user_bubble(mut v, "chat-$i", said, s.images, t)
+            .Said { text } => draw_markdown(mut v, "chat-$i", text, s.images, t)
             .Elsewhere { text } => draw_divider_pill(mut v, "chat-$i", text, t)
             .Trouble { text } => draw_error_banner(mut v, "chat-$i", text, t)
             .Typing => v.row("chat-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -149,8 +149,8 @@ priv fn draw_bot_chat(mut v: ui.View<Msg>, s: App) {
     }
 }
 
-/// Right-aligned squircle user message bubble with attachment pills.
-priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Written, t: Theme) {
+/// Right-aligned squircle user message bubble with attachment pills and image thumbnails.
+priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Written, images: ImageStore, t: Theme) {
     let bubble = v.style(ui.Style {
         bg: .Some(t.user_bubble)
         border_w: 1.0
@@ -168,6 +168,7 @@ priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Writt
                         badge(mut v, "a-$ai", said.anchors[ai].target.label(), t.link, t.surface_raised)
                     }
                 }
+                draw_user_image_thumbs(mut v, said.anchors, images, t)
             }
             v.text_box("t", said.text, .Hug, .Hug, txt_st)
         }

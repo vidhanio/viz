@@ -81,6 +81,46 @@ fn Workspace.stop(mut w: Workspace, i: u64, now: viz.types.Moment) -> viz.protoc
 /// Stores every word heard so far. Nothing else is lost when viz closes.
 pub fn Workspace.save_all(mut w: Workspace) needs { sql.Db } fails { sql.Error } { for i in 0..w.live.len() { w.save_streamed(i)? } }
 
+/// Returns `(place, text)` for `.Text` and `.Said` entries of live `turn` that contain Markdown images.
+pub fn Workspace.image_candidates(w: Workspace, turn: viz.types.TurnId) -> Vec<(u64, str)> {
+    let .Some(i) = w.find_turn(turn) else { return [] }
+    let out: Vec<(u64, str)> = []
+    let entries = w.live[i].transcript.entries()
+    for place in 0..entries.len() {
+        match entries[place] {
+            .Text { text } | .Said { text } if text.contains("![") => out.push((place, text.clone()))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Replaces `.Text`/`.Said` entry texts after daemon-side image ingestion, persists them to SQLite first,
+/// and only then mutates live transcript state and marks them for full `.Entry` broadcast.
+pub fn Workspace.rewrite_entries(mut w: Workspace, turn: viz.types.TurnId, updates: [(u64, str)]) needs { sql.Db } fails { sql.Error } {
+    let .Some(i) = w.find_turn(turn) else { return }
+    for (place, text) in updates {
+        let entries = w.live[i].transcript.entries()
+        if place >= entries.len() { continue }
+        let next: Option<viz.transcript.Entry> = match entries[place] {
+            .Text { text: old } if old != text => .Some(.Text { text: text.clone() })
+            .Said { text: old } if old != text => .Some(.Said { text: text.clone() })
+            _ => .None
+        }
+        let .Some(entry) = next else { continue }
+        viz.store.save_entry(turn, place, entry)?
+        let _ = w.live[i].transcript.set_text(place, text)
+        if w.live[i].unsaved == .Some(place) { w.live[i].unsaved = .None }
+        if w.live[i].told.0 == place { w.live[i].told.1 = 0 }
+        if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
+    }
+}
+
+/// Configured remote machines that are currently reachable.
+pub fn Workspace.connected_machines(w: Workspace) -> Vec<viz.types.MachineName> {
+    [m.clone() for m in w.machines if !w.silent.contains(m)]
+}
+
 fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
     if w.live[i].unsaved is .Some(place) {
         viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?

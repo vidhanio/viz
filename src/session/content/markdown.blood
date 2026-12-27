@@ -24,11 +24,99 @@ pub struct CodeSpan {
 pub enum Block {
     Heading { level: u8, runs: Vec<Run> }
     Paragraph { runs: Vec<Run> }
+    Image { alt: str, digest: viz.blobs.Digest }
     Code { lang: str, text: str }
     Quote { lines: Vec<Vec<Run>> }
     ListItem { depth: u64, marker: str, checked: Option<bool>, runs: Vec<Run> }
     Table { headers: Vec<Vec<Run>>, rows: Vec<Vec<Vec<Run>>> }
     Rule
+}
+
+/// URI scheme for local assistant images ingested into the daemon's content-addressed blob store.
+pub const BLOB_SCHEME: str = "viz-blob://"
+
+/// Parses a `viz-blob://<64-hex>` destination into its content digest.
+pub fn blob_digest(dest: str) -> Option<viz.blobs.Digest> {
+    if !dest.starts_with(BLOB_SCHEME) { return .None }
+    let hex = dest[BLOB_SCHEME.len..].clone()
+    (try viz.blobs.Digest.parse(hex)).ok()
+}
+
+/// Collects every `viz-blob://` image digest rendered by `parse_markdown` in `text`, preserving order without duplicates.
+pub fn extract_blob_digests(text: str) -> Vec<viz.blobs.Digest> {
+    if !text.contains(BLOB_SCHEME) { return [] }
+    let out: Vec<viz.blobs.Digest> = []
+    md.parse_events(text, .Document) { batch, mut inlines =>
+        for event in batch.events {
+            if event is .Para { text: span, .. } {
+                inlines.parse(span.slice(batch.text)) { one =>
+                    if one is .Image { dest, .. } && blob_digest(std.text.from_utf8_lossy(dest)) is .Some(d) && !out.contains(d) {
+                        out.push(d.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rewrites Markdown image destinations resolved by `resolve` to `viz-blob://<digest>`,
+/// leaving fenced/indented code blocks, inline code spans, and normal hyperlinks untouched.
+/// Returns `(rewritten, changed)`.
+@inline
+pub fn rewrite_markdown_images(text: str, resolve: |str| -> Option<viz.blobs.Digest>) -> (str, bool) {
+    if !text.contains("![") { return (text.clone(), false) }
+    let code_ranges: Vec<md.Span> = []
+    let seen: Vec<str> = []
+    md.parse_events(text, .Document) { batch, mut inlines =>
+        for ei in 0..batch.events.len() {
+            match batch.events[ei] {
+                .Code { .. } | .Raw { .. } => {
+                    if ei < batch.sources.len { code_ranges.push(batch.sources[ei]) }
+                }
+                .Para { text: span, .. } | .Heading { text: span, .. } => {
+                    inlines.parse(span.slice(batch.text)) { one =>
+                        if one is .Image { dest, .. } {
+                            let d = std.text.from_utf8_lossy(dest)
+                            if !seen.contains(d) { seen.push(d) }
+                        }
+                    }
+                }
+                .Table { text: span, layout } => {
+                    let table_text = span.slice(batch.text)
+                    for c in layout.start..layout.end {
+                        inlines.parse_cell(batch.columns[c].cell.slice(table_text)) { one =>
+                            if one is .Image { dest, .. } {
+                                let d = std.text.from_utf8_lossy(dest)
+                                if !seen.contains(d) { seen.push(d) }
+                            }
+                        }
+                    }
+                    let body = std.text.from_utf8_lossy(table_text[layout.body..])
+                    for row in std.text.lines(body) {
+                        if row.is_empty() { continue }
+                        let spans: Vec<md.Span> = []
+                        md.split_table_row(row, mut spans)
+                        for s in spans {
+                            inlines.parse_cell(s.slice(row)) { one =>
+                                if one is .Image { dest, .. } {
+                                    let d = std.text.from_utf8_lossy(dest)
+                                    if !seen.contains(d) { seen.push(d) }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let resolved: Map<str, viz.blobs.Digest> = Map.new()
+    for d in seen {
+        if resolve(d) is .Some(digest) { resolved.insert(d.clone(), digest) }
+    }
+    if resolved.is_empty() { return (text.clone(), false) }
+    apply_image_rewrites(text, code_ranges, resolved)
 }
 
 /// Whether a URL may be opened or linked: web, mail and local file links, never script schemes.
@@ -117,6 +205,7 @@ priv struct Parser {
     lists: u64 = 0
     quote_depth: u64 = 0
     quote_lines: Vec<Vec<Run>> = []
+    quote_images: Vec<(str, viz.blobs.Digest)> = []
     quote_items: Vec<QuoteItem> = []
     quote_sep: bool = false
 }
@@ -282,9 +371,15 @@ priv fn Parser.batch(mut p: Parser, batch: md.Batch, mut inlines: md.Inlines) {
                 p.quote_depth = std.u64.saturating_sub(p.quote_depth, count)
                 if p.quote_depth == 0 {
                     let lines = std.mem.replace(mut p.quote_lines, [])
+                    let imgs = std.mem.replace(mut p.quote_images, [])
                     p.quote_items.clear()
                     p.quote_sep = false
-                    p.slots.push(Slot.Done(Block.Quote { lines }))
+                    if !lines.is_empty() || imgs.is_empty() {
+                        p.slots.push(Slot.Done(Block.Quote { lines }))
+                    }
+                    for (alt, digest) in imgs {
+                        p.slots.push(Slot.Done(Block.Image { alt: alt.clone(), digest: digest.clone() }))
+                    }
                 }
             }
             .Item { kind, position, task } => {
@@ -327,10 +422,20 @@ priv fn Parser.batch(mut p: Parser, batch: md.Batch, mut inlines: md.Inlines) {
                 else { p.slots.push(Slot.Done(Block.Heading { level: level.to_u8(), runs })) }
             }
             .Para { text, .. } => {
-                let runs = read_inlines(mut inlines, text.slice(batch.text), false)
-                if p.quote_depth > 0 { p.quote_add_runs(runs) }
-                else if !p.active.is_empty() { p.item_add_runs(runs) }
-                else { p.slots.push(Slot.Done(Block.Paragraph { runs })) }
+                let pieces = read_para_pieces(mut inlines, text.slice(batch.text))
+                for piece in pieces {
+                    match piece {
+                        .Runs(runs) => {
+                            if p.quote_depth > 0 { p.quote_add_runs(runs) }
+                            else if !p.active.is_empty() { p.item_add_runs(runs) }
+                            else { p.slots.push(Slot.Done(Block.Paragraph { runs: runs.clone() })) }
+                        }
+                        .Image { alt, digest } => {
+                            if p.quote_depth > 0 { p.quote_images.push((alt.clone(), digest.clone())) }
+                            else { p.slots.push(Slot.Done(Block.Image { alt: alt.clone(), digest: digest.clone() })) }
+                        }
+                    }
+                }
             }
             .Rule => {
                 if p.quote_depth > 0 { p.quote_lines_add([[Run { text: "---" }]], .None, true) }
@@ -443,8 +548,10 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
             r.style.link = if safe_link(to) { .Some(to.clone()) } else { .None }
         }
         .EndLink => r.leave()
-        .Image { .. } => {
+        .Image { dest, .. } => {
+            let to = std.text.from_utf8_lossy(dest)
             r.enter()
+            if safe_link(to) { r.style.link = .Some(to) }
             r.say("[image: ", false)
         }
         .EndImage => {
@@ -452,4 +559,390 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
             r.leave()
         }
     }
+}
+
+priv enum ParaPiece {
+    Runs(Vec<Run>)
+    Image { alt: str, digest: viz.blobs.Digest }
+}
+
+priv struct ParaReading {
+    pieces: Vec<ParaPiece> = []
+    runs: Vec<Run> = []
+    style: Style = Style {}
+    stack: Vec<Style> = []
+    image_depth: u64 = 0
+    capture_digest: Option<viz.blobs.Digest> = .None
+    capture_alt: str = ""
+    trim_lead_nl: bool = false
+}
+
+priv fn read_para_pieces(mut inlines: md.Inlines, text: [u8]) -> Vec<ParaPiece> {
+    let r = ParaReading {}
+    inlines.parse(text) { one => r.take(one) }
+    r.flush_runs(false)
+    match move r { ParaReading { pieces, .. } => pieces }
+}
+
+priv fn ParaReading.flush_runs(mut r: ParaReading, before_image: bool) {
+    let runs = std.mem.replace(mut r.runs, [])
+    if before_image { trim_trailing_newline(mut runs) }
+    if !runs.is_empty() { r.pieces.push(.Runs(runs)) }
+}
+
+priv fn trim_trailing_newline(mut runs: Vec<Run>) {
+    while !runs.is_empty() {
+        let last = runs.len() - 1
+        if runs[last].text.ends_with("\n") {
+            let trimmed = runs[last].text.strip_suffix("\n") ?? runs[last].text.clone()
+            if trimmed.is_empty() { let _ = runs.pop() ?? return } else { runs[last].text = trimmed; return }
+        } else if std.text.trim(runs[last].text).is_empty() {
+            let _ = runs.pop() ?? return
+        } else {
+            return
+        }
+    }
+}
+
+priv fn ParaReading.say(mut r: ParaReading, text: str, code: bool = false) {
+    let shown = text.clone()
+    if r.trim_lead_nl {
+        r.trim_lead_nl = false
+        if shown == "\n" { return }
+        if shown.starts_with("\n") { shown = shown[1..].clone() }
+    }
+    if shown.is_empty() { return }
+    push_run(mut r.runs, Run {
+        text: shown,
+        bold: r.style.bold,
+        italic: r.style.italic,
+        strike: r.style.strike,
+        code,
+        link: r.style.link.clone(),
+    })
+}
+
+priv fn ParaReading.enter(mut r: ParaReading) { r.stack.push(r.style.clone()) }
+
+priv fn ParaReading.leave(mut r: ParaReading) { r.style = r.stack.pop() ?? Style {} }
+
+priv fn ParaReading.take(mut r: ParaReading, one: md.Inline) {
+    if r.image_depth > 0 {
+        match one {
+            .Image { .. } => { r.image_depth += 1 }
+            .EndImage => {
+                r.image_depth -= 1
+                if r.image_depth == 0 {
+                    if r.capture_digest.take() is .Some(digest) {
+                        let alt = std.text.trim(std.mem.replace(mut r.capture_alt, ""))
+                        r.pieces.push(.Image { alt, digest })
+                        r.trim_lead_nl = true
+                    }
+                }
+            }
+            .Text { text } | .Code { text } | .Html { text } | .Autolink { text, .. } => {
+                r.capture_alt.push(std.text.from_utf8_lossy(text))
+            }
+            .Break { .. } => { r.capture_alt.push(" ") }
+            _ => {}
+        }
+        return
+    }
+    match one {
+        .Text { text } | .Html { text } => r.say(std.text.from_utf8_lossy(text), false)
+        .Code { text } => r.say(std.text.from_utf8_lossy(text), true)
+        .Autolink { kind, text, .. } => {
+            let shown = std.text.from_utf8_lossy(text)
+            let url = match kind {
+                .Email => "mailto:$shown"
+                .Www => "http://$shown"
+                .Uri | .Address => shown.clone()
+            }
+            r.enter()
+            r.style.link = if safe_link(url) { .Some(url) } else { .None }
+            r.say(shown, false)
+            r.leave()
+        }
+        .Break { .. } => r.say("\n", false)
+        .Open { tag } => {
+            r.enter()
+            match tag {
+                .Em => r.style.italic = true
+                .Strong => r.style.bold = true
+                .Del => r.style.strike = true
+            }
+        }
+        .Close { .. } => r.leave()
+        .Link { dest, .. } => {
+            let to = std.text.from_utf8_lossy(dest)
+            r.enter()
+            r.style.link = if safe_link(to) { .Some(to.clone()) } else { .None }
+        }
+        .EndLink => r.leave()
+        .Image { dest, .. } => {
+            let to = std.text.from_utf8_lossy(dest)
+            if blob_digest(to) is .Some(digest) {
+                r.flush_runs(true)
+                r.image_depth = 1
+                r.capture_digest = .Some(digest)
+                r.capture_alt = ""
+            } else {
+                r.enter()
+                if safe_link(to) { r.style.link = .Some(to) }
+                r.say("[image: ", false)
+            }
+        }
+        .EndImage => {
+            r.say("]", false)
+            r.leave()
+        }
+    }
+}
+
+priv fn apply_image_rewrites(text: str, code_ranges: Vec<md.Span>, resolved: Map<str, viz.blobs.Digest>) -> (str, bool) {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let refs = collect_ref_defs(bytes, code_ranges)
+    let out = ""
+    let seg = 0u64
+    let i = 0u64
+    let changed = false
+    while i < n {
+        if code_range_end(code_ranges, i) is .Some(end) {
+            i = std.num.max(end, i + 1)
+            continue
+        }
+        if bytes[i] == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if bytes[i] == '`' {
+            i = skip_code_span(bytes, i)
+            continue
+        }
+        // Skip normal inline link targets/titles `](dest "title")` so link titles containing `![...](...)` are never rewritten.
+        if bytes[i] == ']' && i + 1 < n && bytes[i + 1] == '(' {
+            if scan_inline_dest(bytes, i + 1) is .Some((_, _, close_paren)) {
+                i = close_paren + 1
+                continue
+            }
+        }
+        if bytes[i] == '!' && i + 1 < n && bytes[i + 1] == '[' {
+            if scan_brackets(bytes, i + 1) is .Some(close_br) {
+                // Inline image: ![alt](dest "title")
+                if close_br + 1 < n && bytes[close_br + 1] == '(' {
+                    if scan_inline_dest(bytes, close_br + 1) is .Some((dest_start, dest_end, close_paren)) {
+                        if decoded_image_dest(text[i..close_paren + 1]) is .Some(decoded) && resolved.get_view(decoded) is .Some(digest) {
+                            out.push(text[seg..dest_start])
+                            out.push("$BLOB_SCHEME$digest")
+                            seg = dest_end
+                            i = dest_end
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                // Reference-style image: ![alt][ref], ![alt][], or shortcut ![alt]
+                if !refs.is_empty() {
+                    let ref_match: Option<(str, u64)> = if close_br + 1 < n && bytes[close_br + 1] == '[' {
+                        if scan_brackets(bytes, close_br + 1) is .Some(close_ref) {
+                            let label_slice = if close_ref == close_br + 2 { bytes[i + 2..close_br] } else { bytes[close_br + 2..close_ref] }
+                            .Some((normalize_ref_label(label_slice), close_ref + 1))
+                        } else { .None }
+                    } else if close_br + 1 >= n || (bytes[close_br + 1] != '(' && bytes[close_br + 1] != '[') {
+                        .Some((normalize_ref_label(bytes[i + 2..close_br]), close_br + 1))
+                    } else { .None }
+                    if ref_match is .Some((key, end_pos)) && refs.get_view(key) is .Some(dest) && resolved.get_view(dest) is .Some(digest) {
+                        out.push(text[seg..close_br + 1])
+                        out.push("($BLOB_SCHEME$digest)")
+                        seg = end_pos
+                        i = end_pos
+                        changed = true
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !changed { return (text.clone(), false) }
+    out.push(text[seg..n])
+    (out, true)
+}
+
+priv fn code_range_end(ranges: [md.Span], at: u64) -> Option<u64> {
+    for r in ranges {
+        if at >= r.start && at < r.end { return .Some(r.end) }
+    }
+    .None
+}
+
+priv fn skip_code_span(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len
+    let ticks = 0u64
+    let i = start
+    while i < n && bytes[i] == '`' { ticks += 1; i += 1 }
+    let scan = i
+    while scan < n {
+        // CommonMark inline code spans never cross a blank line (paragraph boundary).
+        if bytes[scan] == '\n' && scan + 1 < n && (bytes[scan + 1] == '\n' || (bytes[scan + 1] == '\r' && scan + 2 < n && bytes[scan + 2] == '\n')) {
+            return i
+        }
+        if bytes[scan] == '`' {
+            let run = 0u64
+            while scan < n && bytes[scan] == '`' { run += 1; scan += 1 }
+            if run == ticks { return scan }
+        } else {
+            scan += 1
+        }
+    }
+    i
+}
+
+priv fn scan_brackets(bytes: [u8], open: u64) -> Option<u64> {
+    let n = bytes.len
+    if open >= n || bytes[open] != '[' { return .None }
+    let depth = 1u64
+    let i = open + 1
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == '`' { i = skip_code_span(bytes, i); continue }
+        if b == '[' { depth += 1; i += 1; continue }
+        if b == ']' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_inline_dest(bytes: [u8], open_paren: u64) -> Option<(u64, u64, u64)> {
+    let n = bytes.len
+    if open_paren >= n || bytes[open_paren] != '(' { return .None }
+    let i = open_paren + 1
+    while i < n && is_space(bytes[i]) { i += 1 }
+    if i >= n { return .None }
+    let dest_start = i
+    let dest_end = i
+    if bytes[i] == '<' {
+        i += 1
+        while i < n && bytes[i] != '>' && bytes[i] != '\n' && bytes[i] != '\r' {
+            if bytes[i] == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+        }
+        if i >= n || bytes[i] != '>' { return .None }
+        dest_end = i + 1
+        i = dest_end
+    } else {
+        let parens = 0u64
+        while i < n {
+            let b = bytes[i]
+            if b <= 32u8 || b == 127u8 { break }
+            if b == '\\' && i + 1 < n { i += 2; continue }
+            if b == '(' { parens += 1; i += 1; continue }
+            if b == ')' {
+                if parens == 0 { break }
+                parens -= 1
+                i += 1
+                continue
+            }
+            i += 1
+        }
+        dest_end = i
+    }
+    if dest_end <= dest_start { return .None }
+    while i < n && is_space(bytes[i]) { i += 1 }
+    if i < n && (bytes[i] == '"' || bytes[i] == '\'' || bytes[i] == '(') {
+        let close_q = if bytes[i] == '(' { ')' } else { bytes[i] }
+        i += 1
+        while i < n && bytes[i] != close_q {
+            if bytes[i] == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+        }
+        if i >= n { return .None }
+        i += 1
+        while i < n && is_space(bytes[i]) { i += 1 }
+    }
+    if i >= n || bytes[i] != ')' { return .None }
+    .Some((dest_start, dest_end, i))
+}
+
+priv fn decoded_image_dest(snippet: str) -> Option<str> {
+    let found: Option<str> = .None
+    md.parse_events(snippet, .Document) { batch, mut inlines =>
+        for event in batch.events {
+            if found is .Some { return }
+            if event is .Para { text: span, .. } {
+                inlines.parse(span.slice(batch.text)) { one =>
+                    if found is .None && one is .Image { dest, .. } {
+                        found = .Some(std.text.from_utf8_lossy(dest))
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn normalize_ref_label(raw: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len)
+    let space = false
+    for b in raw {
+        if is_space(b) {
+            if buf.len() > 0 { space = true }
+        } else {
+            if space { buf.push_byte(' '); space = false }
+            let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            buf.push_byte(low)
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of()).lower()
+}
+
+/// Scans top-level Markdown link reference definitions (`[label]: dest`) outside code blocks.
+priv fn collect_ref_defs(bytes: [u8], code_ranges: [md.Span]) -> Map<str, str> {
+    let defs: Map<str, str> = Map.new()
+    let n = bytes.len
+    let line_start = 0u64
+    while line_start < n {
+        let line_end = line_start
+        while line_end < n && bytes[line_end] != '\n' { line_end += 1 }
+        if code_range_end(code_ranges, line_start) is .None {
+            let i = line_start
+            let spaces = 0u64
+            while i < line_end && bytes[i] == ' ' && spaces < 3 { i += 1; spaces += 1 }
+            if i < line_end && bytes[i] == '[' && scan_brackets(bytes[0..line_end], i) is .Some(close_br) {
+                if close_br + 1 < line_end && bytes[close_br + 1] == ':' {
+                    let key = normalize_ref_label(bytes[i + 1..close_br])
+                    if !key.is_empty() && defs.get_view(key) is .None {
+                        let d = close_br + 2
+                        while d < line_end && (bytes[d] == ' ' || bytes[d] == '\t') { d += 1 }
+                        let dest_end = d
+                        if d < line_end && bytes[d] == '<' {
+                            dest_end = d + 1
+                            while dest_end < line_end && bytes[dest_end] != '>' {
+                                if bytes[dest_end] == '\\' && dest_end + 1 < line_end { dest_end += 2 } else { dest_end += 1 }
+                            }
+                            if dest_end < line_end && bytes[dest_end] == '>' { dest_end += 1 } else { dest_end = d }
+                        } else {
+                            while dest_end < line_end && bytes[dest_end] > 32u8 && bytes[dest_end] != 127u8 {
+                                if bytes[dest_end] == '\\' && dest_end + 1 < line_end { dest_end += 2 } else { dest_end += 1 }
+                            }
+                        }
+                        if dest_end > d {
+                            let raw_dest = std.text.from_utf8_lossy(bytes[d..dest_end])
+                            let probe = "![x]($raw_dest)"
+                            if decoded_image_dest(probe) is .Some(decoded) {
+                                defs.insert(key, decoded)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        line_start = if line_end < n { line_end + 1 } else { n }
+    }
+    defs
 }

@@ -17,6 +17,13 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .DismissToast => { s.toast = .None }
         .Stream(ev) => s.on_stream(ev)
         .Answered { request, after, seq, reply } => s.on_answered(request, reply, after, seq)
+        .ImageDecoded { digest, outcome } => s.images.receive(digest, move outcome)
+        .ImagesUploaded | .Noop => {}
+        .OpenLightbox(item) => {
+            let opening = item is .Some
+            s.lightbox = item
+            if opening { cmds.focus(lightbox_card_id()) } else { cmds.focus(composer_id()) }
+        }
 
         // --- Navigation & layout ---
         .SelectThread(id) => { s.pick_thread(id); cmds.focus(composer_id()) }
@@ -184,6 +191,8 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
         .Offline => { s.offline = true }
         .News(.Behind) => {
             s.offline = false
+            s.images.broken.clear()
+            s.sync_wanted_images()
             s.enqueue(.Limits)
             s.enqueue(.Threads)
         }
@@ -205,6 +214,7 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
                     }
                     s.asking = viz.session.client.sync_asking(s.asking, s.model)
                     s.reconcile_lost_prompt()
+                    s.sync_wanted_images()
                 }
                 .Reload => s.enqueue(.Threads)
                 .Reopen(thread) => s.request_show(thread)
@@ -279,6 +289,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             if request is .To { ask: .Show { before: .Some(first) }, .. } {
                 let _ = s.model.prepend_older(first, reply)
                 s.recalled = .None
+                s.sync_wanted_images()
                 return
             }
             if seq != 0 && seq != s.show_seq { return }
@@ -287,6 +298,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             s.asking = viz.session.client.sync_asking(s.asking, s.model)
             s.reconcile_lost_prompt()
             s.reconcile_lost_followup()
+            s.sync_wanted_images()
             if s.inspector is .Git && !s.git_in_flight { s.look_again() }
         }
         .Created { thread } => {

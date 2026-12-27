@@ -1,0 +1,93 @@
+/// Daemon-side ingestion of local Markdown images (`![alt](path)`) into the content-addressed blob store.
+/// Runs outside `Desk`'s mutex on turn workers so large files never block other clients.
+namespace viz.daemon
+
+/// Resolves a Markdown image destination to a local filesystem path relative to `cwd`.
+/// Rejects remote URLs, non-`file://` schemes, `viz-blob://` URIs, non-local `file://` hosts, and NUL bytes.
+fn resolve_local_path(cwd: str, dest: str) -> Option<str> {
+    let raw = std.text.trim(dest)
+    if raw.is_empty() || raw.contains("\0") { return .None }
+    if raw.starts_with(viz.session.content.BLOB_SCHEME) { return .None }
+    if raw.starts_with("file://") {
+        let rest = raw["file://".len..].clone()
+        // Strip optional query / fragment on RFC 8089 file URIs.
+        let cut = std.text.find(rest, "?") ?? rest.len()
+        let hash = std.text.find(rest, "#") ?? rest.len()
+        let end = std.num.min(cut, hash)
+        let body = rest[0..end].clone()
+        if body.starts_with("localhost/") { body = body["localhost".len..].clone() }
+        if !body.starts_with("/") { return .None }
+        let decoded = ""
+        std.enc.push_percent_decode(mut decoded, body) catch { std.Malformed { .. } => return .None }
+        if decoded.is_empty() || decoded.contains("\0") { return .None }
+        return .Some(decoded)
+    }
+    // Reject any other URI scheme (http://, https://, data:, mailto:, javascript:, ftp://, etc.).
+    let lower = raw.lower()
+    if lower.contains("://") || lower.starts_with("data:") || lower.starts_with("mailto:") || lower.starts_with("javascript:") || lower.starts_with("blob:") || lower.starts_with("about:") {
+        return .None
+    }
+    if raw.starts_with("/") { .Some(raw) } else { .Some(std.path.join(cwd, raw)) }
+}
+
+/// Reads and validates a local regular image file, stores it in `viz.blobs.Blobs`, and returns its metadata.
+/// Uses `read_regular_bounded` (rejecting non-regular files/FIFOs/devices and files > `MAX_BYTES`) and
+/// validates real image magic bytes via `image.probe`. Falls back to percent-decoding paths like `my%20shot.png`
+/// when the literal filename does not exist.
+fn ingest_local_image(cwd: str, dest: str) -> Option<viz.blobs.BlobMeta> needs { viz.blobs.Blobs, std.sys.Fs, std.Log } {
+    let .Some(path) = resolve_local_path(cwd, dest) else { return .None }
+    let loaded = read_image_file(path)
+    let used_path = path
+    if loaded is .None && !dest.starts_with("file://") && used_path.contains("%") {
+        let decoded = ""
+        if (try std.enc.push_percent_decode(mut decoded, used_path)) is .Ok(_) && !decoded.is_empty() && !decoded.contains("\0") {
+            loaded = read_image_file(decoded)
+            used_path = decoded
+        }
+    }
+    let .Some(bytes) = loaded else { return .None }
+    if bytes.is_empty() { return .None }
+    let name: Option<str> = if std.path.file_name_view(used_path) is .Some(s) { .Some(s.to_owned()) } else { .None }
+    let blob = viz.blobs.Blob { bytes, mime: "", name }
+    let meta = blob.meta()
+    if !viz.blobs.is_picture(meta.mime) { return .None }
+    viz.blobs.Blobs.put(meta.digest, blob.bytes) catch {
+        e => {
+            viz.journal.write(.Warn, .Turn, "could not store assistant image", [log.OwnedField.str("path", used_path), log.OwnedField.str("why", "$e")])
+            return .None
+        }
+    }
+    .Some(meta)
+}
+
+priv fn read_image_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_regular_bounded(path, viz.blobs.MAX_BYTES)).ok() ?? return .None
+    .Some(raw.view_of().to_vec())
+}
+
+/// Scans candidate `(place, text)` entries of a turn, ingests referenced local image files into `viz.blobs.Blobs`,
+/// and returns `(rewritten_entries, kept_metas)`.
+fn ingest_turn_images(cwd: str, candidates: [(u64, str)]) -> (Vec<(u64, str)>, Vec<viz.blobs.BlobMeta>)
+    needs { viz.blobs.Blobs, std.sys.Fs, std.Log }
+{
+    let rewrites: Vec<(u64, str)> = []
+    let metas: Vec<viz.blobs.BlobMeta> = []
+    let cache: Map<str, Option<viz.blobs.Digest>> = Map.new()
+    for (place, text) in candidates {
+        let (out, changed) = viz.session.content.rewrite_markdown_images(text) { dest =>
+            if (try cache.get(dest)) is .Ok(cached) {
+                cached
+            } else {
+                let found = ingest_local_image(cwd, dest)
+                let digest = found.clone().map({ move m => m.digest })
+                if found is .Some(meta) && !metas.any({ m => m.digest == meta.digest }) {
+                    metas.push(meta)
+                }
+                cache.insert(dest.clone(), digest.clone())
+                digest
+            }
+        }
+        if changed { rewrites.push((place, out)) }
+    }
+    (rewrites, metas)
+}

@@ -182,6 +182,16 @@ struct Part { place: u64, message: acp.MessageId }
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
+/// Replaces the text of a `.Text` or `.Said` entry at `place`, returning true if changed.
+pub fn Transcript.set_text(mut t: Transcript, place: u64, text: str) -> bool {
+    if place >= t.entries.len() { return false }
+    match t.entries[place] {
+        .Text { text: old } if old != text => { t.entries[place] = .Text { text: text.clone() }; true }
+        .Said { text: old } if old != text => { t.entries[place] = .Said { text: text.clone() }; true }
+        _ => false
+    }
+}
+
 /// Whether nothing is running that a new prompt would cut off: a tool, a child session, or a compaction.
 pub fn Transcript.at_rest(t: Transcript) -> bool {
     !t.entries.any({ e => match e {

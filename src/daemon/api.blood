@@ -58,7 +58,10 @@ layer Counter(jobs: std.sync.Channel<Job>): http.WorkerHandler {
 priv fn wish_of(route: u32, req: http.Request) -> Wish fails { http.Answered } {
     match route {
         KEEP => .Keep(viz.blobs.Blob { bytes: req.body_bytes().to_vec(), mime: req.header("content-type") ?? "", name: viz.client.named(req.header(viz.client.NAME)) })
-        FETCH => .Fetch(viz.blobs.Digest.parse(req.param(0) ?? "") catch { _ => fail http.Answered { answer: http.Response.error_json(400, "malformed", "a blob is called by its SHA-256 in hex") } })
+        FETCH => .Fetch {
+            digest: viz.blobs.Digest.parse(req.param(0) ?? "") catch { _ => fail http.Answered { answer: http.Response.error_json(400, "malformed", "a blob is called by its SHA-256 in hex") } }
+            local_only: req.header(viz.client.LOCAL_ONLY) is .Some
+        }
         _ => .Ask(req.json<viz.protocol.Request>()?)
     }
 }

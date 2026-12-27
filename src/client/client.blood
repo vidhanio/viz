@@ -67,6 +67,8 @@ pub const TOO_LARGE: u16 = 413
 pub const NOT_FOUND: u16 = 404
 /// What a blob is called, percent-encoded as headers are ASCII.
 pub const NAME: str = "viz-name"
+/// Marks a peer blob lookup as local-only so mutually configured machines never recurse.
+pub const LOCAL_ONLY: str = "viz-local"
 
 fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
@@ -147,10 +149,14 @@ fn kept_as(blob: viz.blobs.Blob) -> http.ClientRequest fails { Error } {
     headed(headed(http.ClientRequest.post("http://viz/blobs").with_bytes_body(blob.bytes.clone()), "content-type", blob.mime)?, NAME, name)?
 }
 
-fn get_over(move way: std.os.Fd, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob>
+fn get_over(move way: std.os.Fd, digest: viz.blobs.Digest, local_only: bool = false) -> Option<viz.blobs.Blob>
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(move way, http.ClientRequest.get("http://viz/blobs/$digest"), .Some(viz.blobs.MAX_BYTES))?
+    let req = http.ClientRequest.get("http://viz/blobs/$digest")
+    if local_only {
+        req = headed(move req, LOCAL_ONLY, "1") catch { e => { std.sys.Net.close_quiet(move way); fail e } }
+    }
+    let stream = open(move way, move req, .Some(viz.blobs.MAX_BYTES))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == NOT_FOUND { return .None }

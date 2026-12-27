@@ -6,6 +6,8 @@ service Links {
     fn ask(machine: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence }
     /// Gives it something that a prompt for it attaches.
     fn put_blob(machine: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence }
+    /// Fetches a content-addressed blob that lives on `machine` (for example an assistant image generated there).
+    fn get_blob(machine: viz.types.MachineName, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence }
     /// Passes on what happens there until `on` returns false or the machine is lost.
     fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence }
 }
@@ -21,6 +23,10 @@ layer Links.Ssh(machines: Vec<viz.types.MachineName>, room: str): Links
     fn put_blob(machine: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } {
         if !machines.contains(machine) { fail unknown(machine) }
         put_there(machine, room, blob) catch { e => fail silence(machine, e) }
+    }
+    fn get_blob(machine: viz.types.MachineName, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } {
+        if !machines.contains(machine) { fail unknown(machine) }
+        get_there(machine, room, digest) catch { e => fail silence(machine, e) }
     }
     fn listen(machine: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
         listen_there(machine, room, on) catch { e => fail silence(machine, e) }
@@ -39,6 +45,12 @@ priv fn put_there(machine: viz.types.MachineName, room: str, blob: viz.blobs.Blo
     needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
 {
     provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.put_blob(blob)? }
+}
+
+priv fn get_there(machine: viz.types.MachineName, room: str, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob>
+    needs { viz.client.Ssh, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { viz.client.Error }
+{
+    provide { viz.client.Daemon.Remote(machine, room) } { viz.client.Daemon.get_blob(digest)? }
 }
 
 priv fn listen_there(machine: viz.types.MachineName, room: str, on: |viz.client.News| -> bool)

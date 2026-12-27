@@ -71,8 +71,21 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
     }
     fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } {
         try {
-            let .Some(meta) = viz.store.blob(digest)? else { return .None }
-            viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
+            if viz.store.blob(digest)? is .Some(meta) {
+                return viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
+            }
+            let remotes = world.with_mutex { mut w => w.workspace.connected_machines() }
+            for machine in remotes {
+                let fetched = (try Links.get_blob(machine, digest)).ok() ?? continue
+                let .Some(blob) = fetched else { continue }
+                if blob.bytes.len() > viz.blobs.MAX_BYTES { continue }
+                let meta = blob.meta()
+                if meta.digest != digest { continue }
+                viz.blobs.Blobs.put(meta.digest, blob.bytes)?
+                viz.store.save_blob(meta, now())?
+                return .Some(viz.blobs.Blob { bytes: blob.bytes, mime: meta.mime, name: meta.name })
+            }
+            .None
         } catch {
             std.sys.IoError { kind, path } => fail viz.client.Error.Confused { why: "$path: ${kind.message()}" }
             e => fail viz.client.Error.Confused { why: "$e" }
@@ -109,6 +122,16 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
     fn put_blob(asked: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } {
         if asked != machine { fail unknown(asked) }
         try { keep(blob)? } catch {
+            std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost }
+            e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
+        }
+    }
+    fn get_blob(asked: viz.types.MachineName, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } {
+        if asked != machine { fail unknown(asked) }
+        try {
+            let .Some(meta) = viz.store.blob(digest)? else { return .None }
+            viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
+        } catch {
             std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost }
             e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
         }
@@ -313,6 +336,12 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
         else if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
     }
     let .Some(how) = end else { return false }
+    let candidates = w.workspace.image_candidates(id)
+    if !candidates.is_empty() {
+        let (rewrites, metas) = ingest_turn_images(p.with.place.cwd, candidates)
+        for meta in metas { viz.store.save_blob(meta, now())? }
+        if !rewrites.is_empty() { w.workspace.rewrite_entries(id, rewrites)? }
+    }
     wrap_up(mut w.workspace, id, how, p.trail.changed())?
     true
 }
@@ -427,5 +456,6 @@ priv fn run_command(cwd: str, command: str, at: viz.types.Moment) -> str needs {
 layer Links.None: Links {
     fn ask(machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail unknown(machine) }
     fn put_blob(machine: viz.types.MachineName, _blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } { fail unknown(machine) }
+    fn get_blob(machine: viz.types.MachineName, _digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } { fail unknown(machine) }
     fn listen(machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail unknown(machine) }
 }

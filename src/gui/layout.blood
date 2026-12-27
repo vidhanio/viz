@@ -54,6 +54,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         if s.picker is .Some(p) {
             draw_picker_overlay(mut v, s, p)
         }
+        // Full-size click-to-zoom image lightbox overlay.
+        if s.lightbox is .Some((digest, caption)) {
+            draw_lightbox(mut v, s, digest, caption)
+        }
     }
 }
 

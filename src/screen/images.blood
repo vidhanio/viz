@@ -65,9 +65,23 @@ fn Screen.want_pictures(mut s: Screen) {
     let n = s.model.turns.len()
     while n > 0 {
         n -= 1
-        for a in s.model.turns[n].turn.anchors { if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) && !wanted.contains(digest) { wanted.push(digest.clone()) } }
+        let past = s.model.turns[n]
+        let e = past.entries.len()
+        while e > 0 {
+            e -= 1
+            match past.entries[e] {
+                .Text { text } | .Said { text } => {
+                    for digest in viz.session.content.extract_blob_digests(text) {
+                        if !wanted.contains(digest) { wanted.push(digest.clone()) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for a in past.turn.anchors { if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) && !wanted.contains(digest) { wanted.push(digest.clone()) } }
     }
     s.drop_pictures({ digest => !wanted.contains(digest) })
+    s.pictures.broken.retain { digest => wanted.contains(digest) }
     if s.pictures.awaited is .Some(_) { return }
     let next = wanted.find({ digest => s.pictures.find(digest) is .None && !s.pictures.broken.contains(digest) })
     let .Some(digest) = next else { return }

@@ -9,6 +9,7 @@ pub enum InspectorTab { Auto, Closed, Session, Git }
 /// Background work handed off from `update` to the GUI's worker tasks.
 enum Errand {
     Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0 }
+    FetchImage { digest: viz.blobs.Digest }
 }
 
 /// Top-level message enum delivered to `viz.gui.update`.
@@ -22,6 +23,14 @@ pub enum Msg {
         seq: u64 = 0
         reply: std.Result<viz.protocol.Reply, viz.client.Error>
     }
+    /// Completion of a background blob fetch + RGBA decode.
+    ImageDecoded { digest: viz.blobs.Digest, outcome: FetchOutcome }
+    /// Signals that newly decoded images were uploaded to GPU textures and need a repaint.
+    ImagesUploaded
+    /// Opens or dismisses the full-size image lightbox overlay.
+    OpenLightbox(Option<(viz.blobs.Digest, str)>)
+    /// Absorbs clicks inside a modal card so backdrop click-to-dismiss doesn't fire.
+    Noop
     /// Periodic tick for relative timestamps and running turn elapsed timers.
     Tick
     /// Window geometry update from `Shell.on_change`.

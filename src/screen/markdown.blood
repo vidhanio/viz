@@ -7,6 +7,8 @@ struct Page {
     width: u64
     /// Whether raw link URLs stay hidden behind OSC 8 hyperlinks.
     links: LinkView = .Inline
+    /// Loaded Kitty pictures for inline `viz-blob://` assistant images.
+    pictures: Pictures = Pictures {}
     /// In front of the next row, when that one differs: it has the bullet.
     lead: Option<str> = .None
     /// In front of every other row.
@@ -23,8 +25,8 @@ struct Nest { under: str, in_list: bool }
 /// The longest rule drawn between two paragraphs.
 priv const RULE: u64 = 60
 
-fn markdown(text: str, width: u64, links: LinkView = .Inline) -> Vec<Line> {
-    let page = Page { width, links }
+fn markdown(text: str, width: u64, links: LinkView = .Inline, pictures: Pictures = Pictures {}) -> Vec<Line> {
+    let page = Page { width, links, pictures: pictures.clone() }
     md.parse_events(text, .Document) { batch, mut inlines => page.batch(batch, mut inlines) }
     if page.lines.is_empty() { page.lines.push(Line {}) }
     match move page { Page { lines, .. } => lines }
@@ -42,8 +44,18 @@ priv fn Page.batch(mut p: Page, batch: md.Batch, mut inlines: md.Inlines) {
             }
             .EndQuote { count } | .EndList { count, .. } => for _ in 0..count { p.leave() }
             .EndItem => p.leave()
-            .Heading { level, text } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face { bold: true, underline: level <= 2 }, false, p.links)) }
-            .Para { text, .. } => { p.space(); p.put(said(mut inlines, text.slice(batch.text), Face {}, false, p.links)) }
+            .Heading { level, text } => {
+                p.space()
+                let (line, images) = said_with_images(mut inlines, text.slice(batch.text), Face { bold: true, underline: level <= 2 }, false, p.links)
+                p.put(line)
+                p.put_images(images)
+            }
+            .Para { text, .. } => {
+                p.space()
+                let (line, images) = said_with_images(mut inlines, text.slice(batch.text), Face {}, false, p.links)
+                p.put(line)
+                p.put_images(images)
+            }
             .Rule => { p.space(); let rule = Line {}; rule.add("─".repeat(std.num.min(p.room(), RULE)), Face { dim: true }); p.put(rule) }
             .Code { text, .. } | .Raw { text } => { p.space(); p.code(std.text.from_utf8_lossy(text.slice(batch.text))) }
             .Table { text, layout } => {
@@ -104,6 +116,17 @@ priv fn Page.code(mut p: Page, text: str) {
     p.put(line, "  ")
 }
 
+/// Emits inline Kitty graphics rows for any loaded `viz-blob://` images referenced in the preceding block.
+priv fn Page.put_images(mut p: Page, digests: [viz.blobs.Digest]) {
+    for digest in digests {
+        let .Some(picture) = p.pictures.find(digest) else { continue }
+        p.lines.push(Line { text: std.text.trim_end(p.under), lead: std.text.trim_end(p.under).len() })
+        for row in 0..picture.rows {
+            p.lines.push(Line { ink: .Body, gap: .Some(""), art: .Some(Art { digest: digest.clone(), row }) })
+        }
+    }
+}
+
 /// Text while it is being read: the faces around it, and the link it is in.
 priv struct Reading {
     line: Line = Line {}
@@ -111,15 +134,21 @@ priv struct Reading {
     face: Face
     links: LinkView = .Inline
     link: Option<OpenLink> = .None
+    images: Vec<viz.blobs.Digest> = []
 }
 
 priv struct OpenLink { start: u64, to: str }
 
 /// What a paragraph, a heading or a cell says.
 fn said(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false, links: LinkView = .Inline) -> Line {
+    let (line, _) = said_with_images(mut inlines, text, face, cell, links)
+    line
+}
+
+priv fn said_with_images(mut inlines: md.Inlines, text: [u8], face: Face = Face {}, cell: bool = false, links: LinkView = .Inline) -> (Line, Vec<viz.blobs.Digest>) {
     let r = Reading { face, links }
     if cell { inlines.parse_cell(text) { one => r.take(one) } } else { inlines.parse(text) { one => r.take(one) } }
-    match move r { Reading { line, .. } => line }
+    match move r { Reading { line, images, .. } => (line, images) }
 }
 
 priv fn Reading.say(mut r: Reading, text: [u8], face: Face) {
@@ -166,7 +195,14 @@ priv fn Reading.take(mut r: Reading, one: md.Inline) {
             r.line.add(" ", r.face)
             r.line.add_link(link.to, link.to, Face { dim: true, ..r.face })
         }
-        .Image { .. } => { r.enter(Face { dim: true, ..face }); r.line.add("[image: ", r.face) }
+        .Image { dest, .. } => {
+            let to = terminal.sanitize(std.text.from_utf8_lossy(dest))
+            if viz.session.content.blob_digest(to) is .Some(digest) {
+                r.images.push(digest)
+            }
+            r.enter(Face { dim: true, ..face })
+            r.line.add("[image: ", r.face)
+        }
         .EndImage => { r.line.add("]", r.face); r.leave() }
     }
 }

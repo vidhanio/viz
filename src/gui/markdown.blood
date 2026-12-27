@@ -2,17 +2,17 @@
 /// and `viz.session.content.highlight_code`, styled strictly through Base16 `Theme`.
 namespace viz.gui
 
-/// Renders Markdown `text` as clean desktop blocks with syntax-highlighted code cards.
-fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+/// Renders Markdown `text` as clean desktop blocks with syntax-highlighted code cards and inline images.
+fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, images: ImageStore, t: Theme) {
     let blocks = viz.session.content.parse_markdown(text)
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
         for i in 0..blocks.len() {
-            draw_block(mut v, i, blocks[i], t)
+            draw_block(mut v, i, blocks[i], images, t)
         }
     }
 }
 
-priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Block, t: Theme) {
+priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Block, images: ImageStore, t: Theme) {
     match block {
         .Heading { level, runs } => {
             let st = v.style(ui.Style { font: font_heading(level), color: .Some(t.text_strong) })
@@ -25,6 +25,7 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
                 draw_runs(mut v, "p", runs, t, t.text)
             }
         }
+        .Image { alt, digest } => draw_inline_image(mut v, ix, alt, digest, images, t)
         .Code { lang, text } => draw_code_block(mut v, ix, lang, text, t)
         .Quote { lines } => {
             let bar = v.style(ui.Style { bg: .Some(t.border_focus.with_alpha(0.55)), corners: .Capsule })

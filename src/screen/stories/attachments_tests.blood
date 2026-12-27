@@ -263,3 +263,36 @@ test "screen pastes only what it asked for, and not too much, and keeps pictures
         }
     }
 }
+
+test "screen renders assistant markdown images inline with Kitty graphics and falls back to captions without it" {
+    let env = std.sys.EnvMap.from([])?
+    let shot = viz.daemon.picture(32, [40, 140, 220, 255])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        std.sys.Fs.write("/repo/preview.png", shot)?
+        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "Look at ![UI preview](preview.png)")
+            watch(mut s)
+
+            // Plain terminals show the alt caption without Kitty graphics placeholders.
+            run_out_pictures(mut s)
+            assert s.pictures.loaded.is_empty()
+            assert_shows(mut s, ["[image: UI preview]"])
+            assert picture_rows(mut s, "\u{10EEEE}") == 0
+
+            // Kitty-capable terminals fetch the assistant's ingested blob and draw it inline.
+            hears(mut s, "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}_Gi=32;OK:U=1\u{1b}\\")
+            assert s.pictures.kitty
+            run_out_pictures(mut s)
+            s.send_pictures()
+            assert s.outbox.len() == 1 && s.outbox[0].starts_with("\u{1b}_Ga=T,U=1,i=1,")
+            assert picture_rows(mut s, "\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}") == 1
+            assert picture_rows(mut s, "\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}") == 1
+        }
+    }
+}

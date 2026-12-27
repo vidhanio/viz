@@ -125,9 +125,9 @@ priv fn Timeline.write_link(mut t: Timeline, text: str, url: str, ink: Ink) {
     t.lines.append_move(move rows)
 }
 
-priv fn Timeline.markdown(mut t: Timeline, text: str, links: LinkView) {
+priv fn Timeline.markdown(mut t: Timeline, text: str, links: LinkView, pictures: Pictures = Pictures {}) {
     // Agent text is untrusted: strip its controls before Markdown ever parses it.
-    let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()), links)
+    let rows = markdown(terminal.sanitize(text), std.num.max(10u64, t.room()), links, pictures)
     t.lines.append_move(move rows)
 }
 
@@ -152,10 +152,10 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
 
 /// Writes one thing the agent said or did. Unless `details` are asked for, what it thought and what it is done with take a row
 /// each. Changes to files always show.
-fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline) {
+fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline, pictures: Pictures = Pictures {}) {
     if entry.is_blank() { return }
     match entry {
-        .Text { text } => t.markdown(text, links)
+        .Text { text } => t.markdown(text, links, pictures)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }
         .Changed { change } => t.change(change, details)
         .Tool { act, status, changes, output, truncated, .. } => {
@@ -189,7 +189,7 @@ fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, l
         }
         // `write_turns` says these, as it takes the turns around them.
         .Compacted { .. } | .Usage { .. } | .Took { .. } => {}
-        .Said { text } => { t.markdown(text, links); t.write("→ you", .Aside) }
+        .Said { text } => { t.markdown(text, links, pictures); t.write("→ you", .Aside) }
         .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
         .Discord { action, outcome, .. } => {
             let label = match action {
@@ -267,7 +267,7 @@ priv fn Screen.write_chat(s: Screen, mut t: Timeline) {
         dim = aside
         match remark {
             .Asked { said } => { t.write("", .Prompt); t.asked(said, s.pictures); t.write("", .Prompt) }
-            .Said { text } => t.markdown(text, links)
+            .Said { text } => t.markdown(text, links, s.pictures)
             .Elsewhere { text } => t.write_row(text, .Aside)
             .Trouble { text } => t.write(text, .Bad)
             .Typing => if s.model.bot() is .Some(name) { t.write("$name is typing…", .Aside) }
@@ -289,7 +289,7 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
         let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
         for place in 0..past.entries.len() {
             let entry = past.entries[place]
-            t.entry(entry, s.details, links)
+            t.entry(entry, s.details, links, s.pictures)
             if entry is .Compacted { state, .. } {
                 let mark = match state { .Done => "✓", .Failed { .. } => "×", _ => "•" }
                 t.write_row("$mark  ${viz.session.compaction_text(s.model.turns, n, place)}", if state is .Failed { .. } { .Bad } else { .Aside })

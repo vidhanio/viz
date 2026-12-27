@@ -4,7 +4,7 @@ namespace viz.daemon
 enum Wish {
     Ask(viz.protocol.Request)
     Keep(viz.blobs.Blob)
-    Fetch(viz.blobs.Digest)
+    Fetch { digest: viz.blobs.Digest, local_only: bool }
 }
 
 /// What came of it.
@@ -67,9 +67,9 @@ priv fn fulfil(wish: Wish, owing: std.sync.Channel<()>) -> Answer needs { Desk, 
                 Desk.keep(meta)?
                 .Kept(meta)
             }
-            .Fetch(digest) => .Fetched(match Desk.kept(digest)? {
+            .Fetch { digest, local_only } => .Fetched(match Desk.kept(digest)? {
                 .Some(meta) => viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
-                .None => .None
+                .None => if local_only { .None } else { fetch_remote_blob(digest)? }
             })
         }
     } catch {
@@ -77,4 +77,22 @@ priv fn fulfil(wish: Wish, owing: std.sync.Channel<()>) -> Answer needs { Desk, 
         viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => .Lost
         e => .Failed { why: "$e" }
     }
+}
+
+/// Fetches a content-addressed blob from a connected remote machine, verifies its SHA-256 digest,
+/// and caches it locally so subsequent client requests stay local and fast.
+priv fn fetch_remote_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob>
+    needs { Desk, Links, viz.blobs.Blobs } fails { sql.Error, std.sys.IoError }
+{
+    for machine in Desk.connected_machines() {
+        let fetched = (try Links.get_blob(machine, digest)).ok() ?? continue
+        let .Some(blob) = fetched else { continue }
+        if blob.bytes.len() > viz.blobs.MAX_BYTES { continue }
+        let meta = blob.meta()
+        if meta.digest != digest { continue }
+        viz.blobs.Blobs.put(meta.digest, blob.bytes)?
+        Desk.keep(meta)?
+        return .Some(viz.blobs.Blob { bytes: blob.bytes, mime: meta.mime, name: meta.name })
+    }
+    .None
 }

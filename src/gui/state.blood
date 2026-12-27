@@ -68,6 +68,8 @@ pub struct App {
     pub details: bool = false
     pub expanded: Vec<str> = []
     pub picker: Option<PickerState> = .None
+    pub lightbox: Option<(viz.blobs.Digest, str)> = .None
+    pub images: ImageStore = ImageStore {}
     pub finding: Option<Finding> = .None
     pub ac_cursor: u64 = 0
     pub naming: Option<viz.protocol.Request> = .None
@@ -188,6 +190,7 @@ fn App.save_git_drawers(mut s: App) {
 /// Switches to `next`, saving the current draft in `model` and restoring the target's draft.
 fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.picker = .None
+    s.lightbox = .None
     if s.model.active == next { return }
     s.save_git_drawers()
     s.commit_drawer = .None
@@ -206,6 +209,15 @@ fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.git_in_flight = false
     s.expanded.clear()
     s.review = viz.session.client.Review {}
+    s.sync_wanted_images()
+}
+
+/// Syncs GPU-cached images with the active thread's turns and enqueues fetches for missing blobs.
+fn App.sync_wanted_images(mut s: App) {
+    let wanted = collect_thread_images(s.model.turns)
+    for digest in s.images.sync_wanted(wanted) {
+        s.errands.push(.FetchImage { digest: digest.clone() })
+    }
 }
 
 /// Builds the daemon file-lookup request for an `@query` mention in the composer.
