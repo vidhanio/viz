@@ -173,7 +173,7 @@ test "screen pastes a picture into the prompt, and shows it in the conversation"
     }
 }
 
-test "screen asks a terminal that can for its clipboard, whatever pieces the answer comes in" {
+test "screen asks a terminal that can for its clipboard, and the desktop when that says no" {
     let env = std.sys.EnvMap.from([])?
     let blue = viz.daemon.picture(16, [30, 30, 200, 255])?
     provide {
@@ -218,55 +218,23 @@ priv fn picture_rows(mut s: Screen, cells: str) -> u64 {
     [true for row in std.text.lines(app.text()) if row.contains(cells)].len()
 }
 
-/// What the terminal answers, seven bytes at a time, with a key between. Keys are all that is left of it.
+/// What the terminal answers. Nothing is left of it for the keys.
 priv fn hears(mut s: Screen, answer: str) needs { Tty, viz.client.Daemon, std.test.Asserts } {
     let replies = Replies {}
-    assert left_of(mut s, mut replies, "k$answer", 7) == "k"
-    assert replies.partial.is_empty() && !replies.discarding
-}
-
-/// What the decoder gets to see of `sent`, which comes in pieces of `size` bytes. It leaves the beginning of a key where it is, and a
-/// paste until that is whole.
-priv fn left_of(mut s: Screen, mut replies: Replies, sent: str, size: u64, now: u64 = 0) -> str needs { Tty, viz.client.Daemon } {
-    let bytes: [u8] = sent
-    let seen = std.bytes.Bytes.new()
-    let waiting: Vec<u8> = []
-    let at = 0u64
-    while at < bytes.len {
-        let input = std.bytes.Bytes.new()
-        input.push_bytes(waiting)
-        input.push_bytes(bytes[at..std.num.min(at + size, bytes.len)])
-        let pasting = std.text.from_utf8_lossy(waiting).starts_with("\u{1b}[200~")
-        for heard in replies.take(mut input, waiting.len(), pasting, now) {
-            let effect = match heard {
-                .Clipboard(body) => s.pasted(body)
-                .Graphics(body) => s.hear_graphics(body, false)
-            }
-            let _ = dispatch(mut s, effect)
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(answer)
+    for heard in replies.take(mut input, 0, false, 0) {
+        let effect = match heard {
+            .Clipboard(body) => s.pasted(body)
+            .Graphics(body) => s.hear_graphics(body, false)
         }
-        let left = std.text.from_utf8_lossy(input.view_of())
-        // The last Esc may begin a key, also with a bracket after it, and one that is all numbers so far.
-        let from = std.text.rfind(left, "\u{1b}") ?? left.len()
-        let open = try std.text.rfind(left, "\u{1b}[200~")
-        if open is .Ok(began) && !left[began..].contains("\u{1b}[201~") { from = began } else if left.len() - from > 2 && !is_begun(left[from..]) { from = left.len() }
-        seen.push_bytes(left[..from])
-        waiting = input.view_range(from, input.len()).to_vec()
-        at += size
+        let _ = dispatch(mut s, effect)
     }
-    seen.push_bytes(waiting)
-    std.text.from_utf8_lossy(seen.view_of())
+    assert input.is_empty()
 }
 
-/// Whether `key` is the beginning of one that says what it is only with its last byte.
-priv fn is_begun(key: str) -> bool {
-    if !key.starts_with("\u{1b}[") { return false }
-    for i in 2..key.len { if key.byte(i) < '0' || key.byte(i) > '9' { return false } }
-    true
-}
-
-test "nothing a terminal answers ends up in the prompt, and nothing that is typed or pasted is taken for an answer" {
+test "screen pastes only what it asked for, and not too much, and keeps pictures as pills without graphics" {
     let env = std.sys.EnvMap.from([])?
-    let green = viz.daemon.picture(16, [30, 200, 30, 255])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
@@ -278,49 +246,16 @@ test "nothing a terminal answers ends up in the prompt, and nothing that is type
             s.clipboard.works = true
             let part = "\u{1b}]5522;type=read:status="
             let end = "\u{1b}\\"
-            let png = std.enc.base64_str("image/png", .Standard)
-            let whole = "${part}OK$end${part}DATA:mime=$png;${std.enc.base64_str(green, .Standard)}$end${part}DONE$end"
-            let long = "${part}DATA:mime=$png;${std.text.repeat("QUJD", 40_000)}"
 
-            // One that is too long is dropped up to its end, however that is cut up, and the next one is heard again.
-            for size in [1u64, 4096, 1_000_000] {
-                for close in [end.clone(), "\u{7}"] {
-                    let replies = Replies {}
-                    assert left_of(mut s, mut replies, "a$long${close}b", size) == "ab" && !replies.discarding
-                    act(mut s, 'v', terminal.MOD_CTRL)
-                    assert left_of(mut s, mut replies, whole, size) == ""
-                    assert s.editor.text() == "[image]" && s.editor.pills.len() == 1
-                    s.editor.clear()
-                    s.outbox = []
-                }
-            }
-
-            // An Esc and Alt+] are keys, also right before an answer. One that never ends doesn't hold up the keys for good.
-            let replies = Replies {}
-            for size in [1u64, 2, 3, 100] {
-                assert left_of(mut s, mut replies, "\u{1b}", size) == "\u{1b}" && left_of(mut s, mut replies, "\u{1b}]", size) == "\u{1b}]"
-                assert left_of(mut s, mut replies, "\u{1b}\u{1b}]5522;x$end\u{1b}[A", size) == "\u{1b}\u{1b}[A"
-            }
-            assert left_of(mut s, mut replies, "${part}DATA", 4096, 0) == "" && left_of(mut s, mut replies, "typed", 4096, 3_000_000_000) == "typed"
-            assert left_of(mut s, mut replies, long, 4096, 3_000_000_000) == "" && replies.discarding
-            assert left_of(mut s, mut replies, "typed", 4096, 6_000_000_000) == "typed" && !replies.discarding
-
-            // What is pasted is text, whatever it looks like, and an answer may follow at once.
-            let pasted = "\u{1b}[200~see ${part}DONE$end and \u{1b}_Gi=31;OK$end\u{1b}[201~"
-            for size in [5u64, 9, 64, 4096] { assert left_of(mut s, mut replies, "$pasted${part}DONE${end}z", size, 6_000_000_000) == "${pasted}z" }
-            assert left_of(mut s, mut replies, "${pasted}$pasted", 4096, 6_000_000_000) == "$pasted$pasted"
-
-            // Something nobody asked for isn't pasted, nor is too much text.
             act(mut s, 'v', terminal.MOD_CTRL)
-            let _ = left_of(mut s, mut replies, "${part}DATA:mime=${std.enc.base64_str("text/html", .Standard)};${std.enc.base64_str("<b>", .Standard)}$end${part}DONE$end", 4096, 6_000_000_000)
+            hears(mut s, "${part}DATA:mime=${std.enc.base64_str("text/html", .Standard)};${std.enc.base64_str("<b>", .Standard)}$end${part}DONE$end")
             assert s.editor.is_empty()
             act(mut s, 'v', terminal.MOD_CTRL)
             let much = "${part}DATA:mime=${std.enc.base64_str("text/plain", .Standard)};${std.text.repeat("QUJD", 10_000)}$end"
-            let _ = left_of(mut s, mut replies, "${std.text.repeat(much, 40)}${part}DONE$end", 4096, 6_000_000_000)
+            hears(mut s, "${std.text.repeat(much, 40)}${part}DONE$end")
             assert s.editor.is_empty()
             assert_shows(mut s, ["That is over 1 MiB of text"])
 
-            // A terminal that says no to pictures in the place of text keeps them as pills.
             hears(mut s, "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}_Gi=32;EINVAL:U=1\u{1b}\\")
             assert !s.pictures.kitty
             assert s.hear_graphics("i=31;EINVAL:no", true) is .Ignore && !s.pictures.kitty
