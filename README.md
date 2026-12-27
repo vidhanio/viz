@@ -1,7 +1,7 @@
 # viz
 
 A persistent terminal workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
-Use the terminal UI and CLI against the same daemon. [PLAN.md](PLAN.md) covers the design and remaining tests.
+Use the terminal UI and CLI against the same daemon.
 
 ## Try it
 

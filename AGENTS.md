@@ -27,5 +27,4 @@ Never touch `~/.local/state/viz` or a running viz.
 
 ## Read when you need it
 
-- [PLAN.md](PLAN.md): why it is built this way, what the owner decided, and what's next.
 - [README.md](README.md): how it is used and configured.
