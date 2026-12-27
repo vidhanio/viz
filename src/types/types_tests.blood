@@ -1,0 +1,33 @@
+namespace viz.types
+
+test "a name keeps to what paths, commands and tags allow" {
+    for good in ["keeper", "claude-acp", "bot_2", "a".repeat(64)] { assert "${BotName.parse(good)?}" == good }
+    for bad in ["", "../up", "two words", "a/b", "@ava", "é", "-rf", "a".repeat(65)] {
+        assert (try BotName.parse(bad)) is .Err && (try HarnessName.parse(bad)) is .Err && (try MachineName.parse(bad)) is .Err
+    }
+}
+
+test "a branch is called what Git lets it be called" {
+    for good in ["main", "feat/one-two", "a.b", "é", "a@b", "lock", "x.lock.y", "v1"] { assert is_branch(good) }
+    for bad in ["", "-d", "HEAD", "@", "a..b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", r"a\b", "a@{0}", "/a", "a/", "a//b", ".a", "a/.b", "a.", "a.lock", "a.lock/b", "a\n"] {
+        assert !is_branch(bad)
+    }
+}
+
+test "a hash has only small hex digits, and nothing Git is given looks like an option" {
+    let whole = "0123456789abcdef0123456789abcdef01234567"
+    assert is_commit("abcd") && is_commit(whole) && is_object(whole)
+    for bad in ["", "abc", "ABCD", "HEAD", "abcd~1", "--all"] { assert !is_commit(bad) && !is_object(bad) }
+    assert !is_object(whole[1..]) && !is_object("${whole}0")
+    for good in ["origin", "git@github.com:ava/viz.git", "/srv/viz.git"] { assert is_remote(good) }
+    for bad in ["", "--upload-pack=touch /tmp/x", "a\nb"] { assert !is_remote(bad) }
+}
+
+test "ids and names are read from JSON and the command line, and bad values refused" {
+    assert std.json.encode(ThreadId.new(7)) == "7" && std.json.decode<ThreadId>("7")? == ThreadId.new(7)
+    let ava = BotName.parse("ava")?
+    assert std.json.encode(ava) == "\"ava\"" && std.json.decode<BotName>("\"ava\"")? == ava
+    assert (try std.json.decode<BotName>("\"../up\"")) is .Err && (try std.json.decode<ThreadId>("\"7\"")) is .Err
+    assert cli.Value.read<TurnId>(["3"])? == TurnId.new(3) && cli.Value.read<BotName>(["ava"])? == ava
+    assert (try cli.Value.read<TurnId>(["three"])) is .Err && (try cli.Value.read<BotName>(["../x"])) is .Err
+}

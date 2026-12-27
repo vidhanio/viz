@@ -1,0 +1,129 @@
+namespace viz.config
+
+/// Why `text` is refused, or nothing.
+priv fn refusal(text: str) -> str {
+    try { let _ = parse(text)?; "" } catch { Error { message } => message }
+}
+
+const ONE: str = "[harnesses.a]\ncommand = [\"x\"]\n"
+
+test "a full config parses into typed values" {
+    let file = parse(r#"
+machines = ["studio"]
+worktree_setup = ["tools/setup", "--quick"]
+
+[harnesses.claude]
+name = "Claude Code"
+command = ["claude-agent-acp", "--verbose"]
+idle_timeout = "1h"
+env.API_KEY = { env = "API_KEY" }
+env.EXTRA = { file = "~/extra" }
+
+[presets.quick]
+harness = "claude"
+effort = "low"
+
+[bots.keeper]
+instructions = { file = "~/keeper.md" }
+
+[bots.keeper.discord]
+token = { file = "/run/secrets/discord-bot" }
+users = ["123456789012345678"]
+channels = ["7"]
+
+[[bots.keeper.schedule]]
+name = "morning"
+cron = "0 9 * * *"
+prompt = "Summarise my inbox"
+
+[bots.plain]
+instructions = "Be kind."
+"#)?
+    assert file.machines == ["studio"] && file.worktree_setup == .Some(["tools/setup", "--quick"])
+    let harness = file.harnesses.get_str("claude")?
+    assert harness.name == .Some("Claude Code") && harness.command == ["claude-agent-acp", "--verbose"]
+    assert harness.idle_timeout == .Some(viz.timer.Span.minutes(60)) && file.idle_timeout == viz.timer.Span.minutes(15)
+    assert harness.env.get_str("API_KEY")? == Secret.Env("API_KEY") && harness.env.get_str("EXTRA")? == Secret.File("~/extra")
+    assert file.presets.get_str("quick")? == Preset { harness: .Some(viz.types.HarnessName.new("claude")), effort: .Some("low") }
+    let keeper = file.bots.get_str("keeper")?
+    assert keeper.instructions == .Some(Instructions.File("~/keeper.md"))
+    assert keeper.discord == .Some(DiscordSpec {
+        token: Secret.File("/run/secrets/discord-bot"), users: [discord.UserId.from_str("123456789012345678")?], channels: [discord.ChannelId.from_str("7")?]
+    })
+    assert keeper.schedule == [Schedule { name: "morning", cron: viz.timer.Cron.parse("0 9 * * *")?, prompt: "Summarise my inbox" }]
+    let plain = file.bots.get_str("plain")?
+    assert plain.instructions == .Some(Instructions.Text("Be kind.")) && plain.discord is .None
+}
+
+test "a bot runs on the harness it names, or the default, which is the only one there is" {
+    let two = "$ONE[harnesses.b]\ncommand = [\"y\"]\n"
+    let cases: Vec<(str, Option<str>, str)> = [
+        ("$ONE[bots.k]\n", .Some("a"), "a"), ("$two[bots.k]\nharness = \"b\"\n", .None, "b"),
+        ("default_harness = \"b\"\n$two[bots.k]\n", .Some("b"), "b"), ("default_harness = \"b\"\n$two[bots.k]\nharness = \"a\"\n", .Some("b"), "a"),
+    ]
+    for (text, usual, bots) in cases {
+        let file = parse(text)?
+        assert file.default_harness == usual && file.bots.get_str("k")?.harness == bots
+    }
+}
+
+test "what is wrong is refused in one line that says where" {
+    let bot = "$ONE[bots.b]\n"
+    let on_discord = "$ONE[bots.b.discord]\ntoken = { file = \"/t\" }\n"
+    let job = "$ONE[[bots.b.schedule]]\nname = \"n\"\n"
+    let names = "must be 1-64 characters from a-z, A-Z, 0-9, '-', '_', and not begin with '-'"
+    let cases = [
+        // Keys nobody knows, at every depth.
+        ("extra = 1\n", "extra: unknown key"),
+        ("${ONE}extra = 1\n", "harnesses.a.extra: unknown key"),
+        ("${ONE}env.K = { file = \"/x\", extra = 1 }\n", "harnesses.a.env.K.extra: unknown key"),
+        ("[presets.p]\nextra = 1\n", "presets.p.extra: unknown key"),
+        ("${bot}extra = 1\n", "bots.b.extra: unknown key"),
+        ("${bot}instructions = { file = \"/x\", extra = 1 }\n", "bots.b.instructions.extra: unknown key"),
+        ("${on_discord}users = [\"1\"]\nextra = 1\n", "bots.b.discord.extra: unknown key"),
+        ("${job}cron = \"* * * * *\"\nprompt = \"p\"\nextra = 1\n", "bots.b.schedule[0].extra: unknown key"),
+        // Names.
+        ("[harnesses.\"a b\"]\ncommand = [\"x\"]\n", "harnesses.a b: $names"),
+        ("[presets.\"../p\"]\n", "presets.../p: $names"), ("[bots.\"\"]\n", "bots.: $names"), ("machines = [\"-oProxy\"]\n", "machines.-oProxy: $names"),
+        ("machines = [\"m\", \"m\"]\n", "machines: m is there twice"),
+        // Harnesses.
+        ("harnesses = 1\n", "harnesses: must be a table"),
+        ("[harnesses.a]\n", "harnesses.a: command: expected Vec, found Missing"),
+        ("[harnesses.a]\ncommand = []\n", "harnesses.a.command: must be a non-empty array of strings"),
+        ("[harnesses.a]\ncommand = \"x\"\n", "harnesses.a: command: expected a list, found Str"),
+        ("${ONE}name = \" \"\n", "harnesses.a.name: must not be empty"),
+        ("default_harness = \"c\"\n", "default_harness: undefined harness \"c\""),
+        ("${bot}harness = \"c\"\n", "bots.b.harness: undefined harness \"c\""),
+        ("[bots.b]\n", "bots.b.harness: must be set when there is no default harness"),
+        ("$ONE[harnesses.c]\ncommand = [\"y\"]\n[bots.b]\n", "bots.b.harness: must be set when there is no default harness"),
+        ("idle_timeout = \"0m\"\n", "idle_timeout: expected a duration like 1h30m, found Str"),
+        ("worktree_setup = []\n", "worktree_setup: expected a command and its arguments"),
+        // Bots.
+        ("${bot}instructions = 1\n", "bots.b.instructions: expected str or { file = \"..\" }, found Number"),
+        ("${on_discord}users = [\"12a\"]\n", "bots.b.discord.users: \"12a\" is not a Discord id"),
+        ("${on_discord}users = [\"1\"]\nchannels = [\"\"]\n", "bots.b.discord.channels: \"\" is not a Discord id"),
+        ("${on_discord}channels = [\"1\"]\n", "bots.b.discord: users: expected Vec, found Missing"),
+        ("${bot}schedule = \"x\"\n", "bots.b.schedule: must be an array of tables"),
+        ("${job}prompt = \"p\"\n", "bots.b.schedule[0]: cron: expected Cron, found Missing"),
+        ("${job}cron = \"* * * * *\"\nprompt = \"\"\n", "bots.b.schedule[0].prompt: must not be empty"),
+        (
+            "${job}cron = \"* * * * *\"\nprompt = \"p\"\n[[bots.b.schedule]]\nname = \"n\"\ncron = \"* * * * *\"\nprompt = \"q\"\n",
+            "bots.b.schedule[1].name: duplicate schedule name \"n\"",
+        ),
+    ]
+    for (text, why) in cases { assert refusal(text) == why }
+    assert refusal("${job}cron = \"0 25 * * *\"\nprompt = \"p\"\n").contains("hour field: value is out of range")
+    let syntax = refusal("x = [\n")
+    assert syntax.starts_with("line ") && syntax.contains("column ") && !syntax.contains("\n")
+}
+
+test "a secret is named by one file or variable, and one written into the config isn't shown" {
+    let sources = "{ file = \"..\" } or { env = \"..\" }"
+    for (value, why) in [
+        ("\"hunter2\"", "expected $sources, found Str"), ("{}", "expected $sources, found Other"),
+        ("{ file = \"/hunter2\", env = \"K\" }", "expected only one of file or env, found Other"), ("{ env = 1 }", "env: expected str, found Number"),
+    ] {
+        assert refusal("${ONE}env.K = $value\n") == "harnesses.a.env.K: $why"
+        assert refusal("$ONE[bots.b.discord]\ntoken = $value\nusers = [\"1\"]\n") == "bots.b.discord.token: $why"
+    }
+}
