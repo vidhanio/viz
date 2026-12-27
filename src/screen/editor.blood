@@ -61,17 +61,19 @@ fn Editor.rewrite(mut e: Editor, text: str) {
         if p.start < old.len() - tail && old.len() - tail < p.end { tail = old.len() - p.end }
     }
     let (old_tail, new_tail) = (old.len() - tail, text.len() - tail)
-    let from = head
+    // Where the last one that is still there ended, in both.
+    let (since, from) = (head, head)
     for p in pills {
         if p.end <= head { e.pills.push(p.clone()); continue }
         if p.start >= old_tail { e.pills.push(viz.protocol.Anchor { start: p.start - old_tail + new_tail, end: p.end - old_tail + new_tail, target: p.target.clone() }); continue }
         // In between, the same words may be there more than once: it is the one after as many others as before.
         let words = old[p.start..p.end].clone()
-        let before = places(old, words, head, p.start).len()
+        let before = places(old, words, since, p.start).len()
         let after = places(text, words, from, text.len())
         if after.is_empty() { continue }
         let start = after[std.num.min(before, after.len() - 1)]
         // Whoever comes next belongs behind it.
+        since = p.end
         from = start + words.len()
         e.pills.push(viz.protocol.Anchor { start, end: from, target: p.target.clone() })
     }
@@ -104,10 +106,11 @@ priv fn places(text: str, words: str, from: u64, to: u64) -> Vec<u64> {
 /// Attaches `target` in place of `from..to`.
 fn Editor.attach(mut e: Editor, from: u64, to: u64, target: viz.protocol.Target) {
     let words = e.words_for(target)
-    if !e.replace(from, to, words) { return }
-    let end = e.caret()
+    let .Some(end) = e.put(from, to, words) else { return }
     e.pills.push(viz.protocol.Anchor { start: end - words.len(), end, target: target.clone() })
     e.pills.sort_by_key { p => p.start }
+    // An accent that follows would have the caret stop before the last letter.
+    e.picked = ui.doc.Selection { anchor: end, caret: end }
 }
 
 /// Takes away the first `bytes`.
@@ -178,13 +181,16 @@ fn Editor.paste(mut e: Editor, raw: str) -> bool {
     e.insert(if e.one_line { clean.replace("\n", " ") } else { clean })
 }
 
-priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> bool {
+priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> bool { e.put(from, to, text) is .Some(_) }
+
+/// Writes `text` over `from..to`, and returns where it ends. `None` if that changes nothing.
+priv fn Editor.put(mut e: Editor, from: u64, to: u64, text: str) -> Option<u64> {
     let (first, last) = (std.num.min(from, to), std.num.max(from, to))
     // What touches a pill takes all of it.
     for p in e.pills { if p.start < last && p.end > first { first = std.num.min(first, p.start); last = std.num.max(last, p.end) } }
     let selection = ui.doc.Selection { anchor: first, caret: last }
     let done = e.doc.apply(e.doc.rev(), .Replace { selection, text: text.clone() })
-    let .Some(d) = done else { return false }
+    let .Some(d) = done else { return .None }
     let gone = d.at + d.deleted_len
     e.past.push(e.pills.clone())
     if e.past.len() > EDITS { e.past.drop_front(1) }
@@ -192,7 +198,7 @@ priv fn Editor.replace(mut e: Editor, from: u64, to: u64, text: str) -> bool {
     e.pills = [if p.start >= gone { viz.protocol.Anchor { start: p.start - d.deleted_len + d.inserted_len, end: p.end - d.deleted_len + d.inserted_len, target: p.target.clone() } } else { p.clone() }
         for p in e.pills if p.end <= d.at || p.start >= gone]
     e.go(d.at + d.inserted_len, false)
-    true
+    .Some(d.at + d.inserted_len)
 }
 
 /// Moves the caret one visible row. False when there is no row that way.

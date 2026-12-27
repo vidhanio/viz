@@ -1,0 +1,85 @@
+namespace viz.screen
+
+priv const SHIFT: u8 = terminal.MOD_SHIFT
+priv const CTRL: u8 = terminal.MOD_CTRL
+
+/// Whether the caret and what is selected are between letters and outside what is attached, and that stands on words of its own.
+priv fn is_whole(e: Editor) -> bool {
+    let text = e.text()
+    let (from, to) = ends(e.picked)
+    for at in [from, to] {
+        // An accent typed after a pill is a letter with the last of it to `ui.doc`, but the pill ends where it ends.
+        if at > text.len() || ui.doc.boundary(text, at, .Before) != at && !e.pills.any({ p => p.end == at }) { return false }
+        if e.pills.any({ p => p.start < at && at < p.end }) { return false }
+    }
+    if !e.written().is_sound() { return false }
+    // The words are what it is called, maybe with a number.
+    !e.pills.any { p =>
+        let label = p.target.label()
+        let words = text[p.start..p.end].clone()
+        words != label && !words.starts_with("${label[..label.len() - 1]} ")
+    }
+}
+
+/// Presses a key, attaches something or pastes, whatever comes up. False if the editor told wrongly whether that changed the text.
+priv fn does_something(mut e: Editor, mut t: std.Tape) -> bool {
+    let codes: Vec<u32> = [
+        terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_BACKSPACE, terminal.KEY_DELETE,
+        terminal.KEY_ENTER, 'a', 'k', 'u', 'z', 'y', 'e', ' ', '.', 0x4E16, 0x1F680, 0x301,
+    ]
+    let before = e.text()
+    match t.pick(8) {
+        0 => {
+            let (from, to) = ends(e.picked)
+            let target: viz.protocol.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
+            e.attach(from, to, target)
+            true
+        }
+        1 => { let _ = e.paste(["two words", "a\nb", "[image]", "\u{1b}[31mred", ""][t.pick(5)]); true }
+        _ => e.press(codes[t.pick(codes.len())], [0u8, 0, SHIFT, CTRL, SHIFT | CTRL, terminal.MOD_ALT][t.pick(6)]) == (before != e.text())
+    }
+}
+
+test "whatever is pressed, no letter and nothing attached is ever cut in two" (seed: u64) {
+    verify.property(name: "editor_whole", seed: seed, trials: 300) { mut t =>
+        let e = Editor.new("héllo 世界\n- 👩‍💻 x")
+        for _ in 0..t.uint_span(1, 40) { if !does_something(mut e, mut t) || !is_whole(e) { return false } }
+        true
+    }
+}
+
+test "all of it can be taken back and repeated, with what was attached" (seed: u64) {
+    verify.property(name: "editor_history", seed: seed, trials: 200) { mut t =>
+        let start = viz.protocol.Written.plain("see")
+        start.attach(.File { path: "a.txt" })
+        let e = Editor.of(start)
+        for _ in 0..t.uint_span(1, 25) { let _ = does_something(mut e, mut t) }
+        while e.press('y', CTRL) {}
+        let last = e.written()
+        while e.press('z', CTRL) {}
+        if e.written() != start { return false }
+        while e.press('y', CTRL) {}
+        e.written() == last && is_whole(e)
+    }
+}
+
+test "what someone makes of a prompt elsewhere keeps what is attached, as long as its words are there" (seed: u64) {
+    verify.property(name: "editor_rewrite", seed: seed, trials: 200) { mut t =>
+        let e = Editor.empty()
+        for _ in 0..t.uint_span(1, 12) { let _ = does_something(mut e, mut t) }
+        let pills = e.pills.len()
+        let head = ["", "So, ", "[image] "][t.pick(3)].clone()
+        let tail = ["", "?", " [image]"][t.pick(3)].clone()
+        let text = "$head${e.text()}$tail"
+        e.rewrite(text)
+        e.text() == text && e.pills.len() == pills && is_whole(e)
+    }
+}
+
+test "the same thing attached again and again is still all there after a visit elsewhere" {
+    let said = viz.protocol.Written.plain("see")
+    for _ in 0..4 { said.attach(.File { path: "a.txt" }) }
+    let e = Editor.of(said)
+    e.rewrite("Do ${said.text}!")
+    assert e.pills == [p.after(3) for p in said.anchors]
+}
