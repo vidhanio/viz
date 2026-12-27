@@ -1,0 +1,443 @@
+/// What viz counts on, whatever stands behind `Git`: each promise is asked of the `git` program and of the repository in memory
+/// that stories use. A new operation of `Git` belongs here first.
+namespace viz.git
+
+const THREAD: viz.types.ThreadId = viz.types.ThreadId.new(7)
+
+fn put(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn shown(root: str, name: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(std.path.join(root, name))).ok() ?? "-" }
+
+priv fn named(name: str) -> viz.types.BranchName { viz.types.BranchName.new(name) }
+
+priv fn on(branch: str) -> NewWorktree { NewWorktree { branch: .Some(named(branch)) } }
+
+priv fn followed(dir: str) -> Watch needs { Git } fails { Error } { Git.follow(dir, THREAD)? ?? fail Error.OutsideRepository }
+
+/// Why something wasn't done. `None` if it was.
+priv fn refusal<T>(tried: std.Result<T, Error>) -> Option<Error> { if tried is .Err(why) { .Some(why.clone()) } else { .None } }
+
+/// What someone else does to a repository, which each stand-in has its own way for.
+priv enum Meddling {
+    /// Pushes a commit to the branch, with `text` in the file at `path`.
+    Pushes { path: str, text: str }
+    /// Has the owner's hook refuse every commit, saying this.
+    Refuses { said: str }
+    /// Has it let them pass again.
+    Relents
+}
+
+priv fn follows_files(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let outside = std.path.join(std.path.parent(root) ?? "/", "outside")
+    std.sys.Fs.make_dir_all(outside)?
+    assert Git.root(outside)? is .None && Git.follow(outside, THREAD)? is .None && Git.branch(outside)? is .None
+    assert Git.list_files(outside)?.is_empty()
+    assert refusal(try Git.add_worktree(outside, on("fix"), "")) == .Some(.OutsideRepository)
+
+    // A thread in a subdirectory follows the whole checkout, and only its own.
+    let made = Git.add_worktree(root, on("aside"), "")?
+    let inner = std.path.join(root, "src")
+    std.sys.Fs.make_dir_all(inner)?
+    let w = followed(inner)?
+    let start = Git.snapshot(w)?
+    put(made.path, "elsewhere.txt", "x\n")?
+    assert Git.snapshot(w)? == start
+    put(root, "file.txt", "BASE\n")?
+    put(root, "src/new.txt", "one\ntwo\n")?
+    // In no order that anyone may count on.
+    let files = Git.list_files(root)?
+    files.sort()
+    assert files == ["file.txt", "src/new.txt"] && Git.list_files(inner)? == ["new.txt"]
+    let edited = Git.snapshot(w)?
+    let change = Git.compare(w, start, edited)?
+    assert change.files == [
+        viz.change.File { path: "file.txt", added: 1, removed: 1 }, viz.change.File { path: "src/new.txt", added: 2, fate: .Added },
+    ]
+    assert change.patch.contains("diff --git a/file.txt b/file.txt\n") && change.patch.contains("-base\n+BASE\n")
+    assert Git.compare(w, edited, start)?.files[1] == viz.change.File { path: "src/new.txt", removed: 2, fate: .Deleted }
+    assert Git.compare(w, start, start)?.files.is_empty()
+
+    // Undone edits are the same snapshot again.
+    put(root, "file.txt", "base\n")?
+    std.sys.Fs.remove(std.path.join(root, "src/new.txt"))?
+    assert Git.snapshot(w)? == start
+
+    // Only the named files go back, each to its own past, and only from the state they were last seen in.
+    put(root, "file.txt", "agent\n")?
+    put(root, "src/new.txt", "one\n")?
+    put(root, "mine.txt", "owner\n")?
+    let messy = Git.snapshot(w)?
+    let past: Vec<Past> = [Past { tree: edited.clone(), paths: ["file.txt"] }, Past { tree: start.clone(), paths: ["src/new.txt"] }]
+    let clean = Git.plan(w, messy, past)?
+    assert Git.snapshot(w)? == messy
+    Git.go(w, messy, clean)?
+    assert shown(root, "file.txt") == "BASE\n" && shown(root, "src/new.txt") == "-" && shown(root, "mine.txt") == "owner\n"
+    assert Git.snapshot(w)? == clean
+    put(root, "file.txt", "too late\n")?
+    assert (try Git.go(w, clean, start)) is .Err(_)
+    assert shown(root, "file.txt") == "too late\n"
+
+    let turn = viz.types.TurnId.new(1)
+    Git.keep(w, .Turn(turn), .End, edited)?
+    assert Git.kept(w, .Turn(turn), .End)? == .Some(edited) && Git.kept(w, .Undo(turn), .End)? is .None
+    assert Git.forget(root, THREAD) && Git.kept(w, .Turn(turn), .End)? is .None
+}
+
+priv fn commits_and_syncs(root: str, meddle: |Meddling| -> ()) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let w = followed(root)?
+    let first = Git.checkout(w)?
+    assert Git.branch(root)? == .Some(named("main")) && first.seen.branch == .Some(named("main")) && first.seen.head is .Some
+    assert first.uncommitted.is_empty() && !first.linked && first.base is .None && first.remote && first.upstream is .None
+    assert first.root == root && first.commits.len() == 1 && next(first) == .Ok(.Publish)
+
+    // A commit takes the files it names whole, and only from what was seen.
+    assert refusal(try Git.commit(w, first.seen, ["file.txt"], "Nothing")) == .Some(.NotNow { why: .Clean })
+    put(root, "a.txt", "a\n")?
+    put(root, "b.txt", "b\n")?
+    let edited = Git.checkout(w)?
+    assert edited.uncommitted == ["a.txt", "b.txt"] && edited.seen.head == first.seen.head && edited.seen.tree != first.seen.tree
+    assert refusal(try Git.commit(w, first.seen, ["a.txt"], "Stale")) == .Some(.Moved)
+    assert refusal(try Git.commit(w, edited.seen, ["file.txt"], "Same")) == .Some(.Unchanged { path: "file.txt" })
+    meddle(.Refuses { said: "not on a Sunday" })
+    assert refusal(try Git.commit(w, edited.seen, ["a.txt"], "Refused")) == .Some(.Git { stderr: "not on a Sunday" })
+    assert Git.checkout(w)? == edited
+    meddle(.Relents)
+    let id = Git.commit(w, edited.seen, ["a.txt"], "Add a\n\nBecause.")?
+    let made = Git.checkout(w)?
+    assert made.seen.head == .Some(id.clone()) && made.uncommitted == ["b.txt"] && made.seen.tree == edited.seen.tree
+    assert [c.summary.clone() for c in made.commits][0] == "Add a" && made.commits[0].id == id
+
+    // Any moment of the files can be asked for.
+    let did = Git.compare(w, Git.files(w, .Before(id.clone()))?, Git.files(w, .At(id.clone()))?)?
+    assert did.files == [viz.change.File { path: "a.txt", added: 1, fate: .Added }]
+    assert Git.files(w, .Head)? == Git.files(w, .At(id.clone()))? && Git.files(w, .Now)? == made.seen.tree
+    let nobody = viz.types.CommitId.new("0000000000")
+    assert refusal(try Git.files(w, .At(nobody.clone()))) == .Some(.NoCommit { id: nobody })
+
+    // The first push publishes the branch, and there is nothing to push after it.
+    Git.push(w, made.seen)?
+    let pushed = Git.checkout(w)?
+    assert pushed.upstream == .Some(Drift {}) && pushed.seen == made.seen
+    assert refusal(try Git.push(w, pushed.seen)) == .Some(.NotNow { why: .Pushed })
+    assert refusal(try Git.pull(w, pushed.seen)) == .Some(.NotNow { why: .Pulled })
+
+    // What others pushed is only known once it was fetched, and only comes to a checkout where all is committed.
+    meddle(.Pushes { path: "theirs.txt", text: "theirs\n" })
+    assert Git.checkout(w)?.upstream == .Some(Drift {})
+    Git.fetch(w)?
+    let behind = Git.checkout(w)?
+    assert behind.upstream == .Some(Drift { behind: 1 }) && behind.seen == pushed.seen
+    assert refusal(try Git.push(w, behind.seen)) == .Some(.NotNow { why: .Behind(1) })
+    assert refusal(try Git.pull(w, behind.seen)) == .Some(.NotNow { why: .Uncommitted }) && shown(root, "theirs.txt") == "-"
+    std.sys.Fs.remove(std.path.join(root, "b.txt"))?
+    assert refusal(try Git.pull(w, behind.seen)) == .Some(.Moved)
+    Git.pull(w, Git.checkout(w)?.seen)?
+    let pulled = Git.checkout(w)?
+    assert shown(root, "theirs.txt") == "theirs\n" && shown(root, "a.txt") == "a\n"
+    assert pulled.upstream == .Some(Drift {}) && pulled.uncommitted.is_empty() && pulled.seen.head != behind.seen.head
+
+    // A push that comes too late says how far the branches went apart, and overwrites nothing.
+    meddle(.Pushes { path: "more.txt", text: "more\n" })
+    put(root, "a.txt", "mine\n")?
+    let _ = Git.commit(w, Git.checkout(w)?.seen, ["a.txt"], "Mine")?
+    let ahead = Git.checkout(w)?
+    assert ahead.upstream == .Some(Drift { ahead: 1 })
+    let apart: Error = .NotNow { why: .WentApart(Drift { ahead: 1, behind: 1 }) }
+    assert refusal(try Git.push(w, ahead.seen)) == .Some(apart.clone()) && refusal(try Git.pull(w, ahead.seen)) == .Some(apart.clone())
+    assert shown(root, "a.txt") == "mine\n" && shown(root, "more.txt") == "-"
+}
+
+priv fn makes_worktrees(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let made = Git.add_worktree(root, on("fix/it"), "ignored")?
+    assert made.root == root && made.path != root && made.new_branch == .Some(named("fix/it"))
+    assert Git.root(made.path)? == .Some(root.clone()) && Git.root(root)? == .Some(root.clone())
+    assert Git.branch(made.path)? == .Some(named("fix/it")) && shown(made.path, "file.txt") == "base\n"
+    let c = Git.checkout(followed(made.path)?)?
+    assert c.linked && c.root == made.path && c.uncommitted.is_empty() && c.commits.is_empty()
+    assert c.base == .Some(Base { name: named("main"), drift: Drift {}, local: true, merged: true, noop: false })
+    assert refusal(try Git.add_worktree(root, on("fix/it"), "")) == .Some(.BranchCheckedOut) && refusal(try Git.add_worktree(root, on("main"), "")) == .Some(.BranchCheckedOut)
+    assert refusal(try Git.add_worktree(root, NewWorktree { base: .Some(named("nope")) }, "x")) == .Some(.Git { stderr: "no local branch called nope" })
+
+    // A title never picks up a branch that is there.
+    let titled = Git.add_worktree(root, NewWorktree {}, "Fix login")?
+    let again = Git.add_worktree(root, NewWorktree {}, "Fix login")?
+    assert titled.new_branch == .Some(named("fix-login")) && again.new_branch == .Some(named("fix-login-2"))
+    let names = Git.branches(root)?
+    assert names.len() == 4 && ["fix-login", "fix-login-2", "fix/it", "main"].all({ name => names.contains(named(name)) })
+
+    // Edits come along only when asked for, and the ones here stay.
+    put(root, "file.txt", "edited\n")?
+    put(root, "loose.txt", "loose\n")?
+    let bare = Git.add_worktree(root, on("bare"), "")?
+    let full = Git.add_worktree(root, NewWorktree { branch: .Some(named("full")), copy_uncommitted: true }, "")?
+    assert shown(bare.path, "file.txt") == "base\n" && shown(bare.path, "loose.txt") == "-"
+    assert Git.checkout(followed(full.path)?)?.uncommitted == ["file.txt", "loose.txt"] && shown(full.path, "file.txt") == "edited\n"
+    assert Git.checkout(followed(root)?)?.uncommitted == ["file.txt", "loose.txt"]
+
+    // Another base than the main branch is remembered.
+    let _ = Git.commit(followed(full.path)?, Git.checkout(followed(full.path)?)?.seen, ["loose.txt"], "Loose")?
+    let stacked = Git.add_worktree(root, NewWorktree { branch: .Some(named("stacked")), base: .Some(named("full")) }, "")?
+    assert Git.checkout(followed(stacked.path)?)?.base is .Some(base) && base.name == named("full") && shown(stacked.path, "loose.txt") == "loose\n"
+
+    // One that is dropped is gone with the branch made for it, and only that one.
+    Git.drop_worktree(again)?
+    assert !std.sys.Fs.exists(again.path)? && !Git.branches(root)?.contains(named("fix-login-2")) && Git.branches(root)?.contains(named("fix-login"))
+}
+
+/// A worktree on a new `branch` whose only commit puts `text` in the file at `path`.
+priv fn worked(root: str, branch: str, path: str, text: str) -> Watch needs { Git, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w = followed(Git.add_worktree(root, on(branch), "")?.path)?
+    put(w.place(), path, text)?
+    let _ = Git.commit(w, Git.checkout(w)?.seen, [path.clone()], "Work on $branch")?
+    w
+}
+
+priv fn lands_and_clears(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let main = followed(root)?
+    let squashed = worked(root, "squashed", "one.txt", "one\n")?
+    let merged = worked(root, "merged", "two.txt", "two\n")?
+    let clashing = worked(root, "clashing", "file.txt", "theirs\n")?
+    put(squashed.place(), "one.txt", "one\nmore\n")?
+    let _ = Git.commit(squashed, Git.checkout(squashed)?.seen, ["one.txt"], "Say more")?
+    let seen = Git.checkout(squashed)?
+    assert next(seen) == .Ok(.Merge { commits: 2, into: named("main") })
+    assert seen.base is .Some(base) && base.drift == Drift { ahead: 2 } && !base.merged && !base.noop
+    assert refusal(try Git.clear(squashed, seen.seen, false)) == .Some(.NotNow { why: .Unmerged })
+    let same = Git.compare(squashed, Git.files(squashed, .Fork)?, Git.files(squashed, .Now)?)?
+    assert same.files == [viz.change.File { path: "one.txt", added: 2, fate: .Added }]
+
+    // Nothing lands from a checkout with edits, nor over the owner's.
+    put(squashed.place(), "loose.txt", "loose\n")?
+    let dirty = Git.checkout(squashed)?
+    assert refusal(try Git.land(squashed, seen.seen, .Squash, .None)) == .Some(.Moved)
+    assert refusal(try Git.land(squashed, dirty.seen, .Squash, .None)) == .Some(.NotNow { why: .Dirty })
+    assert refusal(try Git.clear(squashed, dirty.seen, false)) == .Some(.NotNow { why: .Dirty })
+    std.sys.Fs.remove(std.path.join(squashed.place(), "loose.txt"))?
+    put(root, "file.txt", "owner\n")?
+    assert refusal(try Git.land(squashed, seen.seen, .Squash, .None)) == .Some(.NotNow { why: .BaseDirty }) && shown(root, "file.txt") == "owner\n"
+    put(root, "file.txt", "base\n")?
+
+    // Squashed, it is one commit on the base, whose checkout gets the files too.
+    let before = Git.checkout(main)?.seen.head
+    let .Landed { commit } = Git.land(squashed, seen.seen, .Squash, .None)? else { assert false; return }
+    let after = Git.checkout(main)?
+    assert after.seen.head == .Some(commit.clone()) && seen.seen.head != .Some(commit.clone()) && after.uncommitted.is_empty()
+    assert after.commits.len() == 2 && after.commits[0].summary == "Merge squashed into main" && before == .Some(after.commits[1].id.clone())
+    assert shown(root, "one.txt") == "one\nmore\n"
+    let done = Git.checkout(squashed)?
+    assert done.integrated() && done.is_merged()
+    assert refusal(try Git.land(squashed, done.seen, .Squash, .None)) == .Some(.NotNow { why: .NothingToMerge })
+
+    // Merged, the base keeps the branch's own commit.
+    let theirs = Git.checkout(merged)?
+    let .Landed { commit: joint } = Git.land(merged, theirs.seen, .Merge, .Some("Bring in two"))? else { assert false; return }
+    let both = Git.checkout(main)?
+    assert both.seen.head == .Some(joint) && both.commits[0].summary == "Bring in two" && both.commits.any({ c => theirs.seen.head == .Some(c.id.clone()) })
+    assert shown(root, "one.txt") == "one\nmore\n" && shown(root, "two.txt") == "two\n"
+
+    // A conflict names its files and touches nothing.
+    put(root, "file.txt", "ours\n")?
+    let _ = Git.commit(main, Git.checkout(main)?.seen, ["file.txt"], "Ours")?
+    let (here, there) = (Git.checkout(main)?, Git.checkout(clashing)?)
+    assert Git.land(clashing, there.seen, .Squash, .None)? == .Conflicts { files: ["file.txt"] }
+    assert Git.checkout(main)? == here && Git.checkout(clashing)? == there
+
+    // What landed can be cleared away with its branch, anything else only by force, and the repository itself never.
+    assert refusal(try Git.clear(main, here.seen, true)) == .Some(.NotNow { why: .NotLinked })
+    for (w, force) in [(squashed, false), (merged, false), (clashing, true)] {
+        let c = Git.checkout(w)?
+        assert Git.clear(w, c.seen, force)? == Cleared { removed_worktree: true, deleted_branch: true }
+        assert !std.sys.Fs.exists(w.place())?
+    }
+    assert Git.branches(root)? == [named("main")] && Git.checkout(main)? == here
+
+    // Where the base hasn't moved, merging only moves it on.
+    let ahead = worked(root, "ahead", "three.txt", "three\n")?
+    let tip = Git.checkout(ahead)?.seen
+    assert Git.land(ahead, tip, .Merge, .None)? == .Landed { commit: tip.head ?? fail Error.Moved }
+}
+
+priv fn carries_branches(root: str) needs { Git, std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let w = worked(root, "topic", "one.txt", "one\n")?
+    put(w.place(), "file.txt", "edited\n")?
+    put(w.place(), "loose.txt", "loose\n")?
+    let start = Git.checkout(w)?
+    let bundle = Git.bundle(w)?
+    assert Git.checkout(w)? == start && bundle.branch == named("topic") && bundle.base == .Some(named("main"))
+
+    // It never takes the place of a branch that is there, or that someone else waits for.
+    let at = Git.place(root, bundle, [named("topic-moved")])?
+    assert at.root == root && at.new_branch == .Some(named("topic-moved-2")) && !std.sys.Fs.exists(at.path)?
+    Git.unbundle(bundle, at)?
+    let there = Git.checkout(followed(at.path)?)?
+    assert there.seen.head == start.seen.head && there.seen.tree == start.seen.tree && there.uncommitted == ["file.txt", "loose.txt"]
+    assert there.base is .Some(base) && base.name == named("main") && base.drift == Drift { ahead: 1 }
+    assert shown(at.path, "file.txt") == "edited\n" && shown(at.path, "loose.txt") == "loose\n"
+    assert refusal(try Git.unbundle(bundle, at)) == .Some(.WorktreeExists) && Git.checkout(followed(at.path)?)? == there
+}
+
+/// `/repo` with `file.txt` committed as "base\n", which has somewhere to push.
+priv fn repo_in_memory() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    put("/repo", ".git/origin", "git@github.com:ava/viz.git")?
+    put("/repo", "file.txt", "base\n")?
+    let _ = (MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("base", viz.types.Moment { ms: 0 })?
+    "/repo"
+}
+
+priv fn meddle_in_memory(m: Meddling) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    match m {
+        .Pushes { path, text } => if MemRepo.around("/repo")? is .Some(repo) { repo.push_elsewhere(path, text, viz.types.Moment { ms: 1 })? }
+        .Refuses { said } => put("/repo", ".git/hooks/pre-commit", said)?
+        .Relents => std.sys.Fs.remove("/repo/.git/hooks/pre-commit")?
+    }
+}
+
+/// The same with the `git` program in `base`, and beside it the remote and somebody else's clone of that.
+priv const REPOSITORY: str = r#"
+set -e; cd "$1"
+git init -q --bare -b main remote.git
+git init -q -b main repo; cd repo
+printf 'base\n' >file.txt; git add file.txt; git commit -qm base
+git remote add origin ../remote.git
+"#
+
+priv const PUSHES: str = r#"
+set -e; cd "$1"
+[ -d other ] || git clone -q remote.git other
+cd other; git pull -q; printf '%s' "$3" >"$2"; git add -A; git commit -qm "$2 from elsewhere"; git push -q
+"#
+
+priv fn shell(script: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let words: Vec<str> = ["sh", "-c", script.clone(), "sh"]
+    words.append_cloned(args)
+    let _ = std.sys.Process.run(std.sys.argv_command(words))?
+}
+
+priv fn repo_on_disk(base: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    shell(REPOSITORY, [base.clone()])?
+    std.path.join(base, "repo")
+}
+
+priv fn meddle_on_disk(base: str, m: Meddling) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let hook = "$base/repo/.git/hooks/pre-commit"
+    match m {
+        .Pushes { path, text } => shell(PUSHES, [base.clone(), path.clone(), text.clone()])?
+        .Refuses { said } => shell(r#"printf '#!/bin/sh\necho "%s"; exit 1\n' "$2" >"$1"; chmod +x "$1""#, [hook, said.clone()])?
+        .Relents => shell(r#"rm "$1""#, [hook])?
+    }
+}
+
+/// None of the owner's Git settings.
+priv fn plain_env(path: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("PATH", path.clone()), ("HOME", "/nowhere"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "Ava"), ("GIT_AUTHOR_EMAIL", "ava@example.com"), ("GIT_COMMITTER_NAME", "Ava"), ("GIT_COMMITTER_EMAIL", "ava@example.com"),
+    ])?
+}
+
+test "git in memory follows files, compares them and puts them back" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } {
+        let root = repo_in_memory()?
+        assert Git.origin(root)? == viz.types.Origin.parse("https://github.com/ava/viz")
+        follows_files(root)?
+    }
+}
+
+test "the git program follows files, compares them and puts them back" {
+    let env = plain_env(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let place = std.r#test.TempDir.with_prefix("viz-git")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(place))?
+        let root = repo_on_disk(base)?
+        provide { Git.Program(std.path.join(base, "state"), .None) } {
+            assert Git.origin(base)? is .None
+            shell(r#"git -C "$1" remote set-url origin git@github.com:ava/viz.git"#, [root.clone()])?
+            assert Git.origin(root)? == viz.types.Origin.parse("https://github.com/ava/viz")
+            follows_files(root)?
+        }
+    }
+}
+
+test "git in memory commits what it is told to, and never pushes or pulls over anything" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } {
+        commits_and_syncs(repo_in_memory()?) { m => let _: Option<()> = try meddle_in_memory(m) }?
+    }
+}
+
+test "the git program commits what it is told to, and never pushes or pulls over anything" {
+    let env = plain_env(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let place = std.r#test.TempDir.with_prefix("viz-git")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(place))?
+        let root = repo_on_disk(base)?
+        provide { Git.Program(std.path.join(base, "state"), .None) } {
+            commits_and_syncs(root) { m => let _: Option<()> = try meddle_on_disk(base, m) }?
+        }
+    }
+}
+
+test "git in memory makes worktrees on branches nobody else has, and drops them whole" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { makes_worktrees(repo_in_memory()?)? }
+}
+
+test "the git program makes worktrees on branches nobody else has, and drops them whole" {
+    let env = plain_env(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let place = std.r#test.TempDir.with_prefix("viz-git")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(place))?
+        let root = repo_on_disk(base)?
+        provide { Git.Program(std.path.join(base, "state"), .None) } { makes_worktrees(root)? }
+    }
+}
+
+test "git in memory lands a branch without touching an edit, and clears only what landed" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { lands_and_clears(repo_in_memory()?)? }
+}
+
+test "the git program lands a branch without touching an edit, and clears only what landed" {
+    let env = plain_env(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let place = std.r#test.TempDir.with_prefix("viz-git")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(place))?
+        let root = repo_on_disk(base)?
+        provide { Git.Program(std.path.join(base, "state"), .None) } { lands_and_clears(root)? }
+    }
+}
+
+test "git in memory carries a branch elsewhere with its commits and edits" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { carries_branches(repo_in_memory()?)? }
+}
+
+test "the git program carries a branch elsewhere with its commits and edits" {
+    let env = plain_env(provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") } ?? "/usr/bin:/bin")?
+    provide { std.sys.Clock.Live, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.SystemProcess } {
+        let place = std.r#test.TempDir.with_prefix("viz-git")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(place))?
+        let root = repo_on_disk(base)?
+        provide { Git.Program(std.path.join(base, "state"), .None) } { carries_branches(root)? }
+    }
+}
+
+test "a trail tells each change once, and a turn outside git goes on without one" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state"), std.Log.Null } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/plain")?
+        let trail = Trail.begin("/repo", THREAD, viz.types.TurnId.new(1))
+        assert trail.changed() is .None
+        put("/repo", "a.txt", "one\n")?
+        assert (trail.changed() ?? viz.change.Change { files: [], patch: "" }).files == [viz.change.File { path: "a.txt", added: 1, fate: .Added }]
+        assert trail.changed() is .None
+        let blind = Trail.begin("/plain", THREAD, viz.types.TurnId.new(2))
+        assert blind.changed() is .None
+    }
+}
