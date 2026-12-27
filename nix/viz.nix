@@ -1,5 +1,6 @@
 {
   lib,
+  blood-ui,
   buildBloodPackage,
   git,
   makeWrapper,
@@ -10,6 +11,8 @@ buildBloodPackage {
   pname = "viz";
   version = "0.2.0";
   entry = "viz.main";
+
+  buildInputs = [ blood-ui ];
 
   src = lib.fileset.toSource {
     root = ../.;

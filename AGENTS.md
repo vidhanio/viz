@@ -20,8 +20,8 @@ Blood, with no accounts and no central hub.
 3. `blood check`, then `blood test -k TEXT` for the tests nearby. **Test a promise at the lowest place that can break it. If the promise
    is about parts working together, tell a story.** Every feature needs a story. `foo_tests.blood` sits beside `foo.blood` and needs no
    more of viz than it does; whole-viz stories are in `src/daemon/stories/` and `src/screen/stories/`.
-4. `tools/tui` opens a private viz to try, and `tools/tui --capture 140 34 C-p` prints a frame of it.
-5. `tools/gate` before every commit: every line must say `ok`. Add `--deep` for changes to tasks, processes or storage.
+4. `just tui` opens a private viz to try, and `just tui --capture 140 34 C-p` prints a frame of it.
+5. `just gate` before every commit: every line must say `ok`. Use `just gate-deep` for changes to tasks, processes or storage.
 
 Never touch `~/.local/state/viz` or a running viz.
 

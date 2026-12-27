@@ -36,20 +36,26 @@
         }:
         let
           blood = inputs.blood-nix.lib.${system};
+          blood-ui = inputs.blood-nix.packages.${system}.blood-ui;
         in
         {
           packages = {
-            viz = pkgs.callPackage ./nix/viz.nix { inherit (blood) buildBloodPackage; };
+            viz = pkgs.callPackage ./nix/viz.nix {
+              inherit (blood) buildBloodPackage;
+              inherit blood-ui;
+            };
             default = self'.packages.viz;
           };
 
           checks.viz = self'.packages.viz;
 
-          # The Blood that package.lock pins, with Git, Clang and LLD.
+          # The Blood that package.lock pins, with Git, Clang, LLD and native UI libraries.
           devShells.default = blood.mkDevShell {
             src = ./.;
+            buildInputs = [ blood-ui ];
             packages = [
               config.treefmt.build.wrapper
+              pkgs.just
               pkgs.llvm # llvm-symbolizer, for the sanitizers
               pkgs.sqlite
               pkgs.tmux

@@ -444,12 +444,12 @@ would be only problems, and everything about turns. The parts are `viz.daemon`, 
 
 ## Preview and test
 
-`tools/tui` opens a private workspace with a scripted agent and sample conversations.
+`just tui` opens a private workspace with a scripted agent and sample conversations.
 It builds viz and the agent if they changed, and starts with fresh data.
-`tools/tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
+`just tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
 or set `ANSI=1` for colour. `src/daemon/stories/terminal_tests.blood` tests what only a real terminal shows.
 
 
-Run `tools/gate` in the dev shell, or `tools/gate --deep` for sanitizers and more seeds.
-It needs no credentials. `tools/gate --deep` also asks the real Discord if the main checkout has a `.discord-test/`, which Git ignores,
+Run `just gate` in the dev shell, or `just gate-deep` for sanitizers and more seeds.
+It needs no credentials. `just gate-deep` also asks the real Discord if the main checkout has a `.discord-test/`, which Git ignores,
 with the tokens of two test bots in `ava.token` and `ben.token`, and in `channel` the id of a channel both can write in. The [Discord library](pkg/discord/README.md) also provides an in-memory client.
