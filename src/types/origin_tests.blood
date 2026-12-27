@@ -7,5 +7,5 @@ test "an origin is host/path however its url is written, and none for a path on 
         let .Some(origin) = Origin.parse(url) else { assert false; return }
         assert origin.name() == "github.com/ava/viz"
     }
-    for url in ["/srv/viz.git", "../viz", "file:///srv/viz", "", "https://github.com/", "./a:b"] { assert Origin.parse(url) is .None }
+    for url in ["/srv/viz.git", "../viz", "file:///srv/viz", "file://studio/srv/viz", "", "https://github.com/", "./a:b"] { assert Origin.parse(url) is .None }
 }

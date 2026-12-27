@@ -217,3 +217,27 @@ test "in whatever order a harness tells it, a turn ends no sooner than its work,
         (last ?? []).contains(DONE[0])
     }
 }
+
+priv const MAKES: str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","title":"make","kind":"execute","status":"in_progress","rawInput":{"command":"make"},"content":[{"type":"terminal","terminalId":"x"}]}"#
+priv const MADE: str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#
+
+priv fn exits(mut h: Harness, status: str) -> Vec<Said> fails { acp.Error } { tells(mut h, "{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"x\",\"exitStatus\":$status}")? }
+
+priv fn made(status: acp.ToolStatus) -> Said { .News(.Tool { id: acp.ToolCallId.new("t"), act: .Run { command: "make" }, status: status.clone() }) }
+
+test "a v2 command failed if its terminal says so, whichever is told first and whatever the harness calls it" {
+    let wrote = Said.Wrote(acp.ToolCallId.new("t"))
+    for (status, how) in [
+        (r#"{"exitCode":2}"#, acp.ToolStatus.Failed), (r#"{"exitCode":0}"#, .Completed), (r#"{"exitCode":0,"signal":"SIGTERM"}"#, .Failed), ("{}", .Completed),
+    ] {
+        let h = prompted()?
+        assert tells(mut h, MAKES)? == [made(.InProgress)] && exits(mut h, status)? == []
+        assert tells(mut h, MADE)? == [made(how), wrote.clone()]
+        let h = prompted()?
+        let _ = tells(mut h, MAKES)?
+        assert tells(mut h, MADE)? == [made(.Completed), wrote.clone()]
+        assert exits(mut h, status)? == (if how is .Failed { [made(.Failed)] } else { [] })
+        // It turns out not to have ended like that.
+        assert exits(mut h, "null")? == (if how is .Failed { [made(.Completed)] } else { [] })
+    }
+}
