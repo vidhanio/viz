@@ -1,0 +1,219 @@
+namespace viz.bridge
+
+/// A harness past its handshake, whose lines a test writes itself.
+priv fn by_hand(version: acp.ProtocolVersion, origin: Origin, agent: str) -> Harness fails { acp.Error } {
+    let h = Harness.open("/work", origin, .None, version)?
+    let _ = h.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$agent}")?
+    h
+}
+
+/// A v2 harness with session `s` open, asked something as request 3.
+priv fn prompted() -> Harness fails { acp.Error } {
+    let h = by_hand(.V2, .New, r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+    let _ = h.prompt_blocks([.Text { text: "go" }], true)?
+    let _ = h.take_output()
+    h
+}
+
+priv fn tells(mut h: Harness, update: str, session: str = "s") -> Vec<Said> fails { acp.Error } {
+    h.receive("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":$update}}")?
+}
+
+priv const RUNNING: str = r#"{"sessionUpdate":"state_update","state":"running"}"#
+priv const IDLE: str = r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}"#
+priv const RECEIPT: str = r#"{"jsonrpc":"2.0","id":3,"result":{"messageId":"m"}}"#
+
+priv const UNKNOWN: str = r#"{"sessionUpdate":"state_update","state":"unknown"}"#
+priv const STOPPED: str = r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}"#
+priv const REJECTED: str = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Request cancelled"}}"#
+priv const DONE: [Said; 1] = [.State(.Idle { cancelled: false })]
+priv const CANCELLED: [Said; 1] = [.State(.Idle { cancelled: true })]
+
+test "a v2 turn ends once its prompt was taken and the work on it is done, whichever is told first" {
+    let h = prompted()?
+    // About something older.
+    assert tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, RUNNING)? == [] && tells(mut h, RUNNING, "helper")? == []
+    assert tells(mut h, IDLE, "helper")? == [] && tells(mut h, IDLE)? == DONE && tells(mut h, IDLE)? == []
+
+    let h = prompted()?
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == DONE
+}
+
+test "a state the harness can't tell is neither work nor rest" {
+    let h = prompted()?
+    for name in ["dreaming", "unknown"] {
+        let h = prompted()?
+        assert tells(mut h, "{\"sessionUpdate\":\"state_update\",\"state\":\"$name\"}")? == [.State(.Unknown)]
+        // So what ended before the prompt was taken was not the work on it.
+        assert tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == []
+        assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    }
+    // Work that it loses sight of goes on.
+    assert h.receive(RECEIPT)? == [] && tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, UNKNOWN)? == [.State(.Unknown)]
+    assert tells(mut h, IDLE)? == DONE
+}
+
+test "a v2 prompt that is never taken ends its turn, but not the work that goes on without it" {
+    // Said even though the harness was at rest all along, and each time.
+    let h = prompted()?
+    assert h.receive(REJECTED)? == CANCELLED && tells(mut h, IDLE)? == []
+    let _ = h.prompt_blocks([.Text { text: "again" }], false)?
+    assert h.receive(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32800,"message":"no"}}"#)? == CANCELLED
+
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert h.receive(REJECTED)? == []
+    assert tells(mut h, IDLE)? == CANCELLED && tells(mut h, IDLE)? == []
+    // Losing sight of that work doesn't end it.
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert tells(mut h, UNKNOWN)? == [.State(.Unknown)] && h.receive(REJECTED)? == [] && tells(mut h, IDLE)? == CANCELLED
+    // Another refusal is a failure.
+    let h = prompted()?
+    let failed = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"full"}}"#)?; false } catch { acp.Error.Refused { .. } => true, _ => ? }
+    assert failed
+}
+
+test "a v2 prompt that is taken late ends with the work it is part of" {
+    // The harness went on before it said so.
+    let h = prompted()?
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == [] && tells(mut h, RUNNING)? == []
+    assert h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    // The first reason counts, however often it says that it rests.
+    let h = prompted()?
+    let _ = tells(mut h, RUNNING)?
+    assert tells(mut h, STOPPED)? == [] && tells(mut h, IDLE)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, IDLE)? == []
+    assert h.receive(RECEIPT)? == CANCELLED
+}
+
+/// A v2 harness that was asked for its old session `s`, and is told `state` of it before the answer.
+priv fn resumed(state: str) -> (Harness, Vec<Said>) fails { acp.Error } {
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("s")), r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let said = tells(mut h, state)?
+    said.append_move(h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?)
+    (h, said)
+}
+
+test "an old v2 session may be at work already, which is not the work on a new prompt" {
+    let id = acp.SessionId.new("s")
+    let (h, said) = resumed(RUNNING)?
+    assert said == [.Opened(id.clone()), .Commands([]), .State(.Running)]
+    let _ = h.prompt_blocks([.Text { text: "go" }], false)?
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == [] && h.receive(RECEIPT)? == []
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == DONE
+
+    // Unless it was taken while that went on.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt_blocks([.Text { text: "go" }], false)?
+    assert tells(mut h, r#"{"sessionUpdate":"user_message","messageId":"m","content":[]}"#)? == [] && tells(mut h, IDLE)? == []
+    assert h.receive(RECEIPT)? == DONE
+
+    let (h, said) = resumed(r#"{"sessionUpdate":"state_update","state":"requires_action"}"#)?
+    assert said == [.Opened(id.clone()), .Commands([]), .State(.RequiresAction)]
+    let (_, said) = resumed(IDLE)?
+    assert said == [.Opened(id), .Commands([])]
+
+    // A new session in its place is at rest.
+    let h = by_hand(.V2, .Resume(acp.SessionId.new("s")), r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"running","background":[]}"#)?
+    let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"gone"}}"#)?
+    assert h.receive(r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"t"}}"#)? == [.Opened(acp.SessionId.new("t")), .Commands([])]
+}
+
+test "a v2 rest from something older doesn't end a turn, even once the prompt is taken" {
+    let echo = r#"{"sessionUpdate":"user_message","messageId":"m","content":[]}"#
+    // Nothing says that the prompt was part of what the harness lost sight of.
+    let h = prompted()?
+    assert tells(mut h, UNKNOWN)? == [.State(.Unknown)] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, IDLE)? == []
+    assert tells(mut h, RUNNING)? == [.State(.Running)] && tells(mut h, IDLE)? == DONE
+    // Unless it was added during that, whichever is told first. Another message is no sign of it.
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert tells(mut h, echo)? == [] && h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, echo)? == [] && tells(mut h, IDLE)? == DONE
+    let h = prompted()?
+    let _ = tells(mut h, UNKNOWN)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, r#"{"sessionUpdate":"user_message","messageId":"other","content":[]}"#)? == [] && tells(mut h, IDLE)? == []
+
+    // Added after the older work had ended, so that was not its end.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt_blocks([.Text { text: "go" }], false)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, echo)? == [] && h.receive(RECEIPT)? == []
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == DONE
+    // The rest after it was added is, though an older one was held already.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt_blocks([.Text { text: "go" }], false)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, echo)? == [] && tells(mut h, UNKNOWN)? == [.State(.Unknown)] && tells(mut h, STOPPED)? == []
+    assert h.receive(RECEIPT)? == CANCELLED
+    // Taken while the older work went on.
+    let (h, _) = resumed(RUNNING)?
+    let _ = h.prompt_blocks([.Text { text: "go" }], false)?
+    assert h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+}
+
+test "whatever a harness answers to a title, its turn goes on" {
+    for version in [acp.ProtocolVersion.V1, .V2] {
+        for answer in [
+            r#""error":{"code":-32000,"message":"Authentication required"}"#, r#""error":{"code":-32603,"message":"no"}"#,
+            r#""error":{"code":-32002,"message":"gone"}"#, r#""result":{}"#, r#""result":null"#,
+        ] {
+            let h = titled(version)?
+            let _ = h.receive(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#)?
+            let _ = h.prompt_blocks([.Text { text: "go" }], true)?
+            h.set_title("New")
+            assert h.receive("{\"jsonrpc\":\"2.0\",\"id\":4,$answer}")? == []
+            // The prompt still counts, and so does its refusal.
+            let failed = try { let _ = h.receive(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}"#)?; false } catch { acp.Error.AuthRequired { .. } => true, _ => ? }
+            assert failed
+        }
+    }
+}
+
+/// A harness of `version` that takes titles, before it has answered to the request that opens its session.
+priv fn titled(version: acp.ProtocolVersion, origin: Origin = .New) -> Harness fails { acp.Error } {
+    let agent = if version is .V1 {
+        r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"title":{},"resume":{}}}}"#
+    } else {
+        r#"{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"title":{}}}}"#
+    }
+    let h = by_hand(version, origin, agent)?
+    let _ = h.take_output()
+    h
+}
+
+test "in whatever order a harness tells it, a turn ends no sooner than its work, and does end" (seed: u64) {
+    let echo = r#"{"sessionUpdate":"user_message","messageId":"m","content":[]}"#
+    verify.property(name: "v2_turn_ends", seed: seed, trials: 300) { mut t =>
+        let .Ok(h) = try prompted() else { return false }
+        // `working` is work since the prompt went out, and `rested` that it is over.
+        let (taken, working, rested, ended) = (false, false, false, false)
+        for _ in 0..t.uint_span(0, 8) {
+            let told = t.pick(5)
+            let said: Option<Vec<Said>> = match told {
+                0 => if taken { continue } else { taken = true; try h.receive(RECEIPT) }
+                1 => { working = true; try tells(mut h, RUNNING) }
+                2 => { working = true; try tells(mut h, echo) }
+                3 => try tells(mut h, UNKNOWN)
+                _ => { if working { rested = true }; try tells(mut h, IDLE) }
+            }
+            ended = ended || (said ?? []).contains(DONE[0])
+            if ended && !(taken && rested) { return false }
+        }
+        if ended { return true }
+        let last: Option<Vec<Said>> = try {
+            let all: Vec<Said> = []
+            if !taken { all.append_move(h.receive(RECEIPT)?) }
+            all.append_move(tells(mut h, RUNNING)?)
+            all.append_move(tells(mut h, IDLE)?)
+            all
+        }
+        (last ?? []).contains(DONE[0])
+    }
+}
