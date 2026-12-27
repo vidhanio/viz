@@ -312,18 +312,21 @@ set -e; cd "$1"
 cd other; git pull -q; printf '%s' "$3" >"$2"; git add -A; git commit -qm "$2 from elsewhere"; git push -q
 "#
 
-priv fn shell(script: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+/// Runs `script` with the environment that `Env` has: left alone, a process gets that of the tests, and the owner's Git settings.
+priv fn shell(script: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let words: Vec<str> = ["sh", "-c", script.clone(), "sh"]
     words.append_cloned(args)
-    let _ = std.sys.Process.run(std.sys.argv_command(words))?
+    let command = std.sys.argv_command(words)
+    command.env = .Some(["$key=$value" for (key, value) in std.sys.Env.vars()])
+    let _ = std.sys.Process.run(command)?
 }
 
-priv fn repo_on_disk(base: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn repo_on_disk(base: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     shell(REPOSITORY, [base.clone()])?
     std.path.join(base, "repo")
 }
 
-priv fn meddle_on_disk(base: str, m: Meddling) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn meddle_on_disk(base: str, m: Meddling) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let hook = "$base/repo/.git/hooks/pre-commit"
     match m {
         .Pushes { path, text } => shell(PUSHES, [base.clone(), path.clone(), text.clone()])?
