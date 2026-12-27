@@ -103,19 +103,19 @@ priv fn draw_composer_bar(mut v: ui.View<Msg>, s: App) {
     v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
         // Left: Harness, Model, Effort, Mode, Worktree pills.
         v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            pill_btn(mut v, "harness", "${s.harness_label()} ▾", false, t, .RunCommand(.Harness))
+            lucide_pill_btn(mut v, "harness", s.harness_label(), PillOptions { icon: .Some(.Cpu), caret: true }, t, .RunCommand(.Harness))
             if s.setting_label(viz.settings.MODEL) is .Some(m) {
-                pill_btn(mut v, "model", "$m ▾", false, t, .RunCommand(.Model))
+                lucide_pill_btn(mut v, "model", m, PillOptions { caret: true }, t, .RunCommand(.Model))
             }
             if s.setting_label(viz.settings.EFFORT) is .Some(e) {
-                pill_btn(mut v, "effort", "$e ▾", false, t, .RunCommand(.Effort))
+                lucide_pill_btn(mut v, "effort", e, PillOptions { caret: true }, t, .RunCommand(.Effort))
             }
             if s.setting_label(viz.settings.MODE) is .Some(m) {
-                pill_btn(mut v, "mode", "$m ▾", false, t, .RunCommand(.Mode))
+                lucide_pill_btn(mut v, "mode", m, PillOptions { caret: true }, t, .RunCommand(.Mode))
             }
             if s.model.active is .None && s.worktree is .Some(w) {
                 let wt = if w.base is .Some(b) { "wt:$b" } else { "new wt" }
-                pill_btn(mut v, "wt", wt, true, t, .RunCommand(.Worktree))
+                lucide_pill_btn(mut v, "wt", wt, PillOptions { active: true, icon: .Some(.GitBranch) }, t, .RunCommand(.Worktree))
             }
         }
         // Right: context meter + elapsed + Stop / Send button.
@@ -127,10 +127,10 @@ priv fn draw_composer_bar(mut v: ui.View<Msg>, s: App) {
                 v.text("ctx", "$pct% · ${viz.session.count(ctx.size)}", st)
             }
             if running {
-                btn_danger(mut v, "stop", "Stop", t, .StopTurn)
+                lucide_danger_btn(mut v, "stop", .Square, "Stop", t, .StopTurn)
             }
-            let send_lbl = if running && !s.editor.is_empty() { "Queue ↑" } else { "Send ↑" }
-            btn_primary(mut v, "send", send_lbl, t, .Send { hurry: false })
+            let send_lbl = if running && !s.editor.is_empty() { "Queue" } else { "Send" }
+            lucide_primary_btn(mut v, "send", .ArrowUp, send_lbl, t, .Send { hurry: false })
         }
     }
 }

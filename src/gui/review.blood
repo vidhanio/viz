@@ -11,6 +11,7 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
         // Header: branch route + refresh / expand / close controls.
         v.row("git_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.row("route", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                lucide_icon(mut v, "ic", .GitBranch, 14.0, t.accent)
                 let title = if r.checkout is .Some(c) { c.route() } else { "Git" }
                 let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
                 v.text_box("r", title, .Fill, .Hug, st)
@@ -19,16 +20,17 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
                 }
             }
             v.row("ctrls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
-                icon_btn(mut v, "ref", false, t, .GitRefresh) { mut ctx, ink => paint_refresh_icon(mut ctx, ink) }
-                icon_btn(mut v, "exp", s.inspector_full, t, .ToggleInspectorFull) { mut ctx, ink => paint_expand_icon(mut ctx, ink) }
-                icon_btn(mut v, "cls", false, t, .SetInspector(.Closed)) { mut ctx, ink => paint_close_icon(mut ctx, ink) }
+                lucide_btn(mut v, "ref", .RefreshCw, false, t, .GitRefresh)
+                lucide_btn(mut v, "exp", if s.inspector_full { .Minimize2 } else { .Maximize2 }, s.inspector_full, t, .ToggleInspectorFull)
+                lucide_btn(mut v, "cls", .X, false, t, .SetInspector(.Closed))
             }
         }
         hairline_h(mut v, "gh_sep", t)
         // Source segmented switcher (or Back button when inspecting one commit).
         v.row("sources", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
             if r.commit is .Some(ci) {
-                btn_secondary(mut v, "back", "← Back", t, .BackFromCommit)
+                lucide_secondary_btn(mut v, "back", .ArrowLeft, "Back", t, .BackFromCommit)
+                lucide_icon(mut v, "cic", .GitCommitHorizontal, 13.0, t.text_faint)
                 let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
                 v.text_box("ci", "${ci.id.short()} · ${ci.summary}", .Fill, .Hug, st)
             } else {
@@ -63,8 +65,11 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
             let bg = ui.Color.mix_srgb(t.surface, t.warn, 0.14)
             let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(12.0, 8.0) })
             v.col("conflicts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
-                let msg_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.warn) })
-                v.text_box("m", "Merge conflicts with ${c.base}: ${std.text.join(c.files, ", ")}", .Fill, .Hug, msg_st)
+                v.row("ch", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    lucide_icon(mut v, "ic", .AlertTriangle, 14.0, t.warn)
+                    let msg_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.warn) })
+                    v.text_box("m", "Merge conflicts with ${c.base}: ${std.text.join(c.files, ", ")}", .Fill, .Hug, msg_st)
+                }
                 btn_primary(mut v, "res", "Ask agent to resolve conflicts", t, .GitResolveConflicts)
             }
             hairline_h(mut v, "gc_sep", t)

@@ -39,18 +39,18 @@ priv fn draw_empty_workspace(mut v: ui.View<Msg>, s: App) {
         let title_st = v.style(ui.Style { font: font_heading(1), color: .Some(t.text_strong) })
         v.text("project", project, title_st)
         v.row("pills", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            pill_btn(mut v, "harness", s.harness_label(), true, t, .RunCommand(.Harness))
+            lucide_pill_btn(mut v, "harness", s.harness_label(), PillOptions { active: true, icon: .Some(.Cpu), caret: true }, t, .RunCommand(.Harness))
             if s.setting_label(viz.settings.MODEL) is .Some(m) {
-                pill_btn(mut v, "model", m, false, t, .RunCommand(.Model))
+                lucide_pill_btn(mut v, "model", m, PillOptions { icon: .Some(.Sparkles), caret: true }, t, .RunCommand(.Model))
             }
             let wt_lbl = match s.worktree {
                 .None => "Current checkout"
                 .Some(w) => if w.base is .Some(b) { "Worktree ← $b" } else { "New worktree" }
             }
-            pill_btn(mut v, "wt", wt_lbl, s.worktree is .Some, t, .RunCommand(.Worktree))
+            lucide_pill_btn(mut v, "wt", wt_lbl, PillOptions { active: s.worktree is .Some, icon: .Some(.GitBranch) }, t, .RunCommand(.Worktree))
             if !s.machines.is_empty() {
                 let m_lbl = if s.machine is .Some(m) { "$m" } else { "Local" }
-                pill_btn(mut v, "mach", m_lbl, s.machine is .Some, t, .RunCommand(.Machine))
+                lucide_pill_btn(mut v, "mach", m_lbl, PillOptions { active: s.machine is .Some, icon: .Some(.Server) }, t, .RunCommand(.Machine))
             }
         }
     }

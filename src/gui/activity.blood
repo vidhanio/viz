@@ -33,18 +33,17 @@ fn draw_tool(
     let title = act.title()
     let first_line = if title.is_empty() { "Tool" } else { std.text.lines(title)[0] }
     let summary = viz.session.client.truncate_utf8(first_line, 86)
-    let caret = if !has_body { "" } else if open { "▾" } else { "▸" }
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
             if spinning { working_spinner(mut v, "spin", dot_color, 11.0) } else { status_dot(mut v, "dot", dot_color, 7.0) }
+            lucide_icon(mut v, "ic", .Terminal, 12.5, t.text_faint)
             let sum_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text) })
             v.text_box("sum", summary, .Fill, .Hug, sum_st)
             if !changes.is_empty() {
                 badge(mut v, "chg", viz.change.describe(changes[0].files), t.ok, t.surface_raised)
             }
-            if !caret.is_empty() {
-                let c_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
-                v.text("arr", caret, c_st)
+            if has_body {
+                lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
             }
         }
         if has_body { v.on_click(.ToggleExpand(key.clone())) }
@@ -101,8 +100,7 @@ fn draw_subagent(mut v: ui.View<Msg>, key: str, s: App, title: Option<str>, stat
             let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
             v.text_box("lbl", label, .Fill, .Hug, st)
             if !messages.is_empty() {
-                let c_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
-                v.text("arr", if open { "▾" } else { "▸" }, c_st)
+                lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
             }
         }
         if !messages.is_empty() { v.on_click(.ToggleExpand(key.clone())) }
@@ -142,15 +140,14 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
     let preview = viz.session.client.truncate_utf8(first_line, 72)
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: pill }) { mut v =>
-            status_dot(mut v, "dot", t.thought, 6.0)
+            lucide_icon(mut v, "ic", .Sparkles, 12.5, t.thought)
             let lbl = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.thought) })
             v.text("lbl", "Thinking", lbl)
             if !open {
                 let pre = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
                 v.text_box("pre", preview, .Fill, .Hug, pre)
             }
-            let arr = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
-            v.text("arr", if open { "▾" } else { "▸" }, arr)
+            lucide_icon(mut v, "arr", if open { .ChevronDown } else { .ChevronRight }, 13.0, t.text_faint)
         }
         v.on_click(.ToggleExpand(key.clone()))
         if open {
@@ -182,7 +179,10 @@ fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, imag
     })
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card }) { mut v =>
         v.row("hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            section_label(mut v, "lbl", "PLAN", t)
+            v.row("hl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                lucide_icon(mut v, "ic", .ListChecks, 13.0, t.accent)
+                section_label(mut v, "lbl", "PLAN", t)
+            }
             if plan is .Markdown { path: .Some(p), .. } {
                 let pst = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
                 v.text("path", p, pst)
@@ -191,15 +191,19 @@ fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, imag
         match plan {
             .Items(steps) => for i in 0..steps.len() {
                 let step = steps[i]
-                let (sym, color) = match viz.session.client.step_sign(step.status) {
-                    .Completed => ("✓", t.ok)
-                    .InProgress => ("●", t.warn)
-                    .Cancelled => ("–", t.text_faint)
-                    .Pending => ("○", t.text_faint)
+                let step_kind = viz.session.client.step_sign(step.status)
+                let color = match step_kind {
+                    .Completed => t.ok
+                    .InProgress => t.warn
+                    .Cancelled | .Pending => t.text_faint
                 }
-                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
-                    let s_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(color) })
-                    v.text("s", sym, s_st)
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    match step_kind {
+                        .Completed => lucide_icon(mut v, "s", .Check, 12.5, color)
+                        .InProgress => working_spinner(mut v, "s", color, 11.0)
+                        .Cancelled => lucide_icon(mut v, "s", .X, 11.5, color)
+                        .Pending => lucide_icon(mut v, "s", .Circle, 11.5, color)
+                    }
                     let c_st = v.style(ui.Style { font: font_ui(), color: .Some(if step.status is .Completed { t.text_muted } else { t.text }) })
                     v.text_box("c", step.content, .Fill, .Hug, c_st)
                 }

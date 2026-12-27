@@ -241,7 +241,7 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
     let ink = if images.broken.contains(digest) { t.text_faint } else { t.text_muted }
     let txt_st = v.style(ui.Style { font: font_meta(), color: .Some(ink) })
     v.row_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card }) { mut v =>
-        badge(mut v, "tag", "IMG", t.link, t.surface_raised)
+        lucide_icon(mut v, "tag", .Image, 14.0, t.link)
         v.text("lbl", label, txt_st)
     }
 }
@@ -317,7 +317,7 @@ fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption:
                 let title = if caption.is_empty() { "${img.w}×${img.h}" } else { "$caption · ${img.w}×${img.h}" }
                 let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
                 v.text("cap", title, st)
-                btn_ghost(mut v, "close", "Close (Esc)", false, t, .OpenLightbox(.None))
+                lucide_ghost_btn(mut v, "close", .X, "Esc", false, t, .OpenLightbox(.None))
             }
         }
     }

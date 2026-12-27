@@ -12,7 +12,7 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: bar }) { mut v =>
         // Left: sidebar toggle + tab strip or breadcrumb.
         v.row("h_left", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-            icon_btn(mut v, "sb_tog", s.sidebar_open, t, .ToggleSidebar) { mut ctx, ink => paint_sidebar_icon(mut ctx, ink) }
+            lucide_btn(mut v, "sb_tog", .PanelLeft, s.sidebar_open, t, .ToggleSidebar)
             if s.model.tabs.is_empty() {
                 let title_st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
                 let label = if s.model.current() is .Some(i) { s.model.threads[i].title.clone() } else { "New thread" }
@@ -44,9 +44,9 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
                         v.button_box("tab-$tid", name, .Hug, .Fixed { pt: 26.0 }, tab_st, .SelectThread(tid))
                     }
                     if s.model.active is .Some {
-                        btn_ghost(mut v, "close_tab", "×", false, t, .CloseTab)
+                        lucide_btn(mut v, "close_tab", .X, false, t, .CloseTab)
                     }
-                    btn_ghost(mut v, "new_tab", "+", false, t, .NewThread)
+                    lucide_btn(mut v, "new_tab", .Plus, false, t, .NewThread)
                 }
             }
             // Active thread branch / machine / PR pills.
@@ -65,14 +65,14 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
         }
         // Right: Details, Git, Session, Command Palette.
         v.row("h_right", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            btn_ghost(mut v, "det", "Details", s.details, t, .ToggleDetails)
+            lucide_ghost_btn(mut v, "det", .SlidersHorizontal, "Details", s.details, t, .ToggleDetails)
             let git_open = s.inspector is .Git
             let git_count = if s.review.checkout is .Some(c) { c.uncommitted.len() } else { 0u64 }
             let git_lbl = if git_count > 0 { "Git · $git_count" } else { "Git" }
-            btn_ghost(mut v, "git", git_lbl, git_open, t, .SetInspector(if git_open { .Closed } else { .Git }))
+            lucide_ghost_btn(mut v, "git", .GitBranch, git_lbl, git_open, t, .SetInspector(if git_open { .Closed } else { .Git }))
             let sess_open = s.effective_inspector() is .Session
-            btn_ghost(mut v, "sess", "Session", sess_open, t, .SetInspector(if sess_open { .Closed } else { .Session }))
-            btn_secondary(mut v, "cmd", "Ctrl+K", t, .OpenPalette)
+            lucide_ghost_btn(mut v, "sess", .Info, "Session", sess_open, t, .SetInspector(if sess_open { .Closed } else { .Session }))
+            lucide_secondary_btn(mut v, "cmd", .Command, "K", t, .OpenPalette)
         }
     }
 }

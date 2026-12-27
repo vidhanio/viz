@@ -33,7 +33,7 @@ fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
             v.row("ph", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                 let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
                 v.text("title", menu_title(p.menu), st)
-                btn_ghost(mut v, "esc", "Esc", false, t, .DismissPicker)
+                lucide_ghost_btn(mut v, "esc", .X, "Esc", false, t, .DismissPicker)
             }
             hairline_h(mut v, "p_sep1", t)
             // Search or argument input field.

@@ -94,7 +94,7 @@ priv fn draw_code_block(mut v: ui.View<Msg>, ix: u64, lang: str, text: str, t: T
         v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: head }) { mut v =>
             let lbl = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
             v.text("lang", lang_label, lbl)
-            btn_ghost(mut v, "copy", "Copy", false, t, .CopyText(text.clone()))
+            lucide_ghost_btn(mut v, "copy", .Copy, "Copy", false, t, .CopyText(text.clone()))
         }
         hairline_h(mut v, "sep", t)
         v.col("code", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: body_pad }) { mut v =>
