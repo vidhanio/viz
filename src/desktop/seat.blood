@@ -36,7 +36,6 @@ pub layer CpuSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
     fn capture(_path: str) fails { viz.scene.Error } {
         fail viz.scene.Error { message: "CpuSeat does not render GPU pixels; use HeadlessSeat for capture" }
     }
-    fn interact() fails { viz.scene.Error } { fail viz.scene.Error { message: "CpuSeat is headless; use LiveSeat for preview" } }
 }
 
 /// A headless window with a GPU behind it, for pictures.
@@ -63,38 +62,52 @@ pub layer HeadlessSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
     fn set_theme(dark: bool, _mono: bool) { desk.with_mutex { mut d => d.wear(palette_for(palette, dark)) } }
     fn text() -> str { desk.with_mutex { mut d => d.text() } }
     fn capture(path: str) fails { viz.scene.Error } { desk.with_mutex { mut d => d.capture(path)? } }
-    fn interact() fails { viz.scene.Error } { fail viz.scene.Error { message: "HeadlessSeat has no window to use; use LiveSeat for preview" } }
 }
 
-/// A window on the screen. After its steps, `interact` hands it over as it is.
-pub layer LiveSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
+/// A window on the screen. After its steps through `LiveSeat`, `interact` hands it over as it is.
+pub struct LiveDesktop {
+    priv desk: std.sync.Shared<std.sync.Mutex<WindowDesk>>
+    priv palette: viz.theme.Palette
+}
+
+pub fn LiveDesktop.open(dir: str, palette: viz.theme.Palette) -> LiveDesktop
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, std.sys.Clock }
+    fails { viz.scene.Error }
+{
+    LiveDesktop { desk: open_live(dir, palette)?, palette }
+}
+
+pub layer LiveSeat(live: LiveDesktop): viz.scene.Seat
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, std.sys.Clock }
+{
+    fn surface() -> viz.scene.Surface { .Desktop }
+    fn feed(input: viz.scene.Input) fails { viz.scene.Error } { live.desk.with_mutex { mut d => d.feed(input)? } }
+    fn hear(news: [viz.client.News]) { live.desk.with_mutex { mut d => d.hear(news) } }
+    fn drain_errands() -> bool { live.desk.with_mutex { mut d => d.drain_errands() } }
+    fn frame(now_ms: i64, _dt_ns: u64) -> bool { live.desk.with_mutex { mut d => d.frame(now_ms) } }
+    fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
+        live.desk.with_mutex { mut d => d.find(name, scope, nth) }
+    }
+    fn offers() -> Vec<viz.scene.Spot> { live.desk.with_mutex { mut d => d.offers() } }
+    fn faults() -> Vec<str> { live.desk.with_mutex { mut d => d.faults() } }
+    fn told(latest: u64) -> viz.session.Told { live.desk.with_mutex { mut d => d.app.model.told(latest) } }
+    fn error_toast() -> Option<str> { live.desk.with_mutex { mut d => d.app.last_error() } }
+    fn resize(w: u32, h: u32) { live.desk.with_mutex { mut d => d.resize(w, h) } }
+    fn set_theme(dark: bool, _mono: bool) { live.desk.with_mutex { mut d => d.wear(palette_for(live.palette, dark)) } }
+    fn text() -> str { live.desk.with_mutex { mut d => d.text() } }
+    fn capture(path: str) fails { viz.scene.Error } { live.desk.with_mutex { mut d => d.capture(path)? } }
+}
+
+pub fn LiveDesktop.close(move live: LiveDesktop) needs { ui.WindowHost, BrandAssets, IconAssets } { close_desk(move live.desk) }
+
+pub fn LiveDesktop.interact(move live: LiveDesktop)
     needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
     fails { viz.scene.Error }
 {
-    let desk: std.sync.Shared<std.sync.Mutex<WindowDesk>> = open_live(dir, palette)?
-    defer close_desk(move desk)
-
-    fn surface() -> viz.scene.Surface { .Desktop }
-    fn feed(input: viz.scene.Input) fails { viz.scene.Error } { desk.with_mutex { mut d => d.feed(input)? } }
-    fn hear(news: [viz.client.News]) { desk.with_mutex { mut d => d.hear(news) } }
-    fn drain_errands() -> bool { desk.with_mutex { mut d => d.drain_errands() } }
-    fn frame(now_ms: i64, _dt_ns: u64) -> bool { desk.with_mutex { mut d => d.frame(now_ms) } }
-    fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
-        desk.with_mutex { mut d => d.find(name, scope, nth) }
-    }
-    fn offers() -> Vec<viz.scene.Spot> { desk.with_mutex { mut d => d.offers() } }
-    fn faults() -> Vec<str> { desk.with_mutex { mut d => d.faults() } }
-    fn told(latest: u64) -> viz.session.Told { desk.with_mutex { mut d => d.app.model.told(latest) } }
-    fn error_toast() -> Option<str> { desk.with_mutex { mut d => d.app.last_error() } }
-    fn resize(w: u32, h: u32) { desk.with_mutex { mut d => d.resize(w, h) } }
-    fn set_theme(dark: bool, _mono: bool) { desk.with_mutex { mut d => d.wear(palette_for(palette, dark)) } }
-    fn text() -> str { desk.with_mutex { mut d => d.text() } }
-    fn capture(path: str) fails { viz.scene.Error } { desk.with_mutex { mut d => d.capture(path)? } }
-    fn interact() fails { viz.scene.Error } {
-        desk.with_mutex { mut d =>
-            d.runner.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
-            if run_live_loop(mut d.app, mut d.runner) != 0 { fail viz.scene.Error { message: "the window couldn't be kept open" } }
-        }
+    defer close_desk(move live.desk)
+    live.desk.with_mutex { mut d =>
+        d.runner.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
+        if run_live_loop(mut d.app, mut d.runner) != 0 { fail viz.scene.Error { message: "the window couldn't be kept open" } }
     }
 }
 

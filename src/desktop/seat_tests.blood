@@ -105,7 +105,6 @@ test "a pasted picture is attached, and a seat without pixels says so" {
 
             assert (try viz.scene.Seat.feed(.Key { key: "Hyper" })) is .Err(viz.scene.Error { message }) && message == "unknown key: \"Hyper\""
             assert (try viz.scene.Seat.capture("/out.png")) is .Err(viz.scene.Error { message }) && message == "CpuSeat does not render GPU pixels; use HeadlessSeat for capture"
-            assert (try viz.scene.Seat.interact()) is .Err(viz.scene.Error { message }) && message == "CpuSeat is headless; use LiveSeat for preview"
         }
     }
 }

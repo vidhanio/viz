@@ -1,0 +1,113 @@
+namespace viz.stage
+
+@derive(Copy)
+struct RunReport { steps: u64 = 0, beats: u64 = 0 }
+
+const BUDGET: u64 = 2048
+
+fn pulse() -> viz.daemon.Pulse needs { viz.daemon.Simulation } fails { viz.scene.Error } {
+    viz.daemon.Simulation.beat() catch { e => fail viz.scene.Error { message: "simulation: $e" } }
+}
+
+priv fn settle(now: i64) -> u64 needs { viz.scene.Seat, viz.daemon.Simulation } fails { viz.scene.Error } {
+    let last = "none"
+    for i in 0..BUDGET {
+        let errands = viz.scene.Seat.drain_errands()
+        let p = pulse()?
+        if !p.updates.is_empty() {
+            last = "${p.updates[p.updates.len() - 1]}"
+            viz.scene.Seat.hear([viz.client.News.Changed(update.clone()) for update in p.updates])
+        }
+        let frame = viz.scene.Seat.frame(now, 16_666_667)
+        if !errands && !frame && p.updates.is_empty() && !(p.activity is .Active) { return i + 1 }
+        if i + 1 == BUDGET {
+            fail viz.scene.Error { message: "after $BUDGET beats: errands=$errands activity=${p.activity} frame=$frame last update=$last" }
+        }
+    }
+    fail viz.scene.Error { message: "empty settling budget" }
+}
+
+priv fn enabled(step: viz.scene.Step) -> bool needs { viz.scene.Seat } {
+    match step {
+        .Click { only, .. } | .Key { only, .. } | .Type { only, .. } | .Paste { only, .. } | .PasteImage { only, .. }
+        | .Wheel { only, .. } | .Resize { only, .. } | .See { only, .. } | .Hide { only, .. } => only.is_none() || only == .Some(viz.scene.Seat.surface())
+        _ => true
+    }
+}
+
+priv fn target(name: str, scope: Option<str>, nth: Option<u64>) -> viz.scene.Spot needs { viz.scene.Seat } fails { viz.scene.Error } {
+    let hits = viz.scene.Seat.find(name, scope, nth)
+    if hits.is_empty() {
+        let names = [spot.name.clone() for spot in viz.scene.Seat.offers()]
+        fail viz.scene.Error { message: "no '$name', available: $names" }
+    }
+    if hits.len() > 1 { fail viz.scene.Error { message: "ambiguous '$name': $hits" } }
+    hits[0].clone()
+}
+
+priv fn perform(scene: viz.scene.StageScene, step: viz.scene.Step, shot_dir: Option<str>, mut now: i64)
+    needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Fs } fails { viz.scene.Error }
+{
+    match step {
+        .Click { name, scope, nth, .. } => {
+            let spot = target(name, scope, nth)?
+            if !spot.clickable { fail viz.scene.Error { message: "'$name' is not clickable" } }
+            viz.scene.Seat.feed(.Click { x: spot.x + spot.w / 2.0, y: spot.y + spot.h / 2.0 })?
+        }
+        .Key { key, mods, .. } => viz.scene.Seat.feed(.Key { key: key.clone(), mods: mods.clone() })?
+        .Type { text, .. } => viz.scene.Seat.feed(.Text { text: text.clone() })?
+        .Paste { text, .. } => viz.scene.Seat.feed(.Paste { text: text.clone() })?
+        .PasteImage { name, .. } => {
+            let .Some(blob) = scene.images.find({ b => b.name == .Some(name.clone()) }) else { fail viz.scene.Error { message: "unknown image '$name'" } }
+            viz.scene.Seat.feed(.PasteImage { blob })?
+        }
+        .Wheel { dy, at, .. } => {
+            let (x, y) = if at is .Some(name) {
+                let spot = target(name, .None, .None)?
+                (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0)
+            } else { (0.0f32, 0.0f32) }
+            viz.scene.Seat.feed(.Wheel { x, y, dy })?
+        }
+        .Resize { w, h, .. } => viz.scene.Seat.resize(w, h)
+        .Theme { dark, mono } => viz.scene.Seat.set_theme(dark, mono)
+        .Wait { ms } => {
+            if ms > std.u64.MAX / 1_000_000 || now > std.i64.MAX - ms.to_i64() { fail viz.scene.Error { message: "wait exceeds clock range" } }
+            viz.daemon.Simulation.advance_time(ms * 1_000_000)
+            now += ms.to_i64()
+        }
+        .Resume { thread } => viz.daemon.Simulation.resume_agent(thread.map({ move id => viz.types.ThreadId.new(id) }))
+        .Online { machine, online } => viz.daemon.Simulation.set_online(machine_name(machine)?, online)
+        .See { text, .. } | .Hide { text, .. } => {
+            if viz.scene.Seat.text().contains(text) != (step is .See { .. }) { fail viz.scene.Error { message: "visibility assertion failed for '$text'" } }
+        }
+        .ExpectError { .. } => {}
+        .Shot { name } => if shot_dir is .Some(dir) {
+            if name.is_empty() || name.contains("/") { fail viz.scene.Error { message: "invalid shot name '$name'" } }
+            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "$dir: ${kind.message()}" } }
+            viz.scene.Seat.capture(std.path.join(dir, "$name.png"))?
+        }
+    }
+}
+
+fn run_scene(scene: viz.scene.StageScene, shot_dir: Option<str>) -> RunReport
+    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
+{
+    let now = scene.file.now_ms
+    let report = RunReport { beats: settle(now)? }
+    verify(.None)?
+    let steps = scene.file.steps
+    for i in 0..steps.len() {
+        let step = steps[i]
+        if !enabled(step) { continue }
+        try {
+            perform(scene, step, shot_dir, mut now)?
+            report.beats += settle(now)?
+            let expected: Option<str> = if step is .ExpectError { text } { .Some(text.clone()) } else { .None }
+            verify(expected)?
+        } catch {
+            viz.scene.Error { message } => fail viz.scene.Error { message: "${scene.name} step ${i + 1} $step: $message\n${viz.scene.Seat.text()}" }
+        }
+        report.steps += 1
+    }
+    report
+}

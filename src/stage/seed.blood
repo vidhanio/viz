@@ -1,0 +1,100 @@
+namespace viz.stage
+
+priv fn harness(id: str) -> viz.types.HarnessName fails { viz.scene.Error } {
+    viz.types.HarnessName.parse(id) catch { _ => fail viz.scene.Error { message: "invalid harness '$id'" } }
+}
+
+fn machine_name(name: str) -> viz.types.MachineName fails { viz.scene.Error } {
+    viz.types.MachineName.parse(name) catch { _ => fail viz.scene.Error { message: "invalid machine '$name'" } }
+}
+
+fn configuration(world: viz.scene.WorldSpec, local: bool) -> viz.config.Config fails { viz.scene.Error } {
+    let specs = world.harnesses.clone()
+    if specs.is_empty() { specs.push(viz.scene.HarnessSpec { id: "codex", name: "Codex" }) }
+    let preferred = harness(world.default_harness ?? specs[0].id)?
+    let config = viz.config.Config { machines: [], default_harness: .Some(preferred.clone()), harnesses: Map.new() }
+    for spec in specs {
+        let id = harness(spec.id)?
+        if config.harnesses.contains(id) || spec.name.trim().is_empty() { fail viz.scene.Error { message: "duplicate or unnamed harness '$id'" } }
+        let command: Vec<str> = [spec.id.clone()]
+        command.append_move(spec.args.clone())
+        config.harnesses.insert(id, viz.config.Harness {
+            command, name: .Some(spec.name.clone()), brand: spec.brand.clone(), env: Map.new(), idle_timeout: viz.timer.Span.minutes(15),
+        })
+    }
+    if !config.harnesses.contains(preferred) { fail viz.scene.Error { message: "unknown default harness '$preferred'" } }
+    if local {
+        for spec in world.machines {
+            let name = machine_name(spec.name)?
+            if config.machines.contains(name) { fail viz.scene.Error { message: "duplicate machine '$name'" } }
+            config.machines.push(name)
+        }
+    }
+    config
+}
+
+priv fn write_files(dir: str, files: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, content) in files.entries() {
+        let path = std.path.join(dir, name)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        std.sys.write_text(path, content)?
+    }
+}
+
+fn prepare(repos: [viz.scene.RepoSpec], now_ms: i64) needs { std.sys.Fs, std.sim.ClockCtrl } fails { viz.scene.Error } {
+    if now_ms > std.i64.MAX / 1_000_000 || now_ms < std.i64.MIN / 1_000_000 { fail viz.scene.Error { message: "now_ms out of range" } }
+    std.sim.ClockCtrl.set_wall_base(now_ms * 1_000_000)
+    let at = viz.types.Moment { ms: now_ms }
+    for spec in repos {
+        try {
+            std.sys.Fs.make_dir_all(std.path.join(spec.path, ".git"))?
+            let .Some(repo) = viz.git.MemRepo.around(spec.path)? else { fail viz.scene.Error { message: "no checkout at ${spec.path}" } }
+            repo.switch(viz.types.BranchName.parse(spec.branch)?)?
+            write_files(spec.path, spec.files)?
+            let _ = repo.commit("Initial commit", at)?
+            for commit in spec.commits {
+                write_files(spec.path, commit.files)?
+                let _ = repo.commit(commit.message, at)?
+            }
+            write_files(spec.path, spec.dirty)?
+        } catch {
+            std.sys.IoError { kind, path } => fail viz.scene.Error { message: "$path: ${kind.message()}" }
+            viz.types.BadName {} => fail viz.scene.Error { message: "invalid branch '${spec.branch}'" }
+            viz.scene.Error { message } => fail viz.scene.Error { message }
+            e => fail viz.scene.Error { message: "${spec.path}: ${e.message()}" }
+        }
+    }
+}
+
+priv fn quiesce() needs { viz.daemon.Simulation } fails { viz.scene.Error } {
+    for _ in 0..BUDGET {
+        let p = pulse()?
+        if !(p.activity is .Active) && p.updates.is_empty() { return }
+    }
+    fail viz.scene.Error { message: "seeding did not settle in $BUDGET beats" }
+}
+
+fn seed(scene: viz.scene.StageScene) needs { viz.client.Daemon, viz.daemon.Simulation } fails { viz.scene.Error } {
+    let world = scene.file.world
+    viz.daemon.Simulation.set_scenarios(world.scenarios) catch { e => fail viz.scene.Error { message: "$e" } }
+    for blob in scene.images {
+        let _ = viz.client.Daemon.put_blob(blob) catch { e => fail viz.scene.Error { message: "image ${blob.name}: $e" } }
+    }
+    for spec in world.bots { let _ = ask(.CreateBot { spec: spec.clone() })? }
+    quiesce()?
+    for item in world.threads {
+        let wish = viz.protocol.Wish {
+            from: item.dir.clone(), title: item.title.clone() ?? "New thread", title_locked: item.title.is_some(),
+        }
+        if item.machine is .Some(name) { wish.on = .Some(machine_name(name)?); wish.dir = .Some(item.dir.clone()) }
+        if item.harness is .Some(id) { wish.harness = .Some(harness(id)?) }
+        let .Created { thread } = ask(.Create { wish })? else { fail viz.scene.Error { message: "could not create thread in ${item.dir}" } }
+        for prompt in item.prompts {
+            let _ = ask(.To { thread, ask: .Send { prompt: prompt.clone() } })?
+            quiesce()?
+        }
+        if item.title is .Some(title) { let _ = ask(.To { thread, ask: .Rename { title: title.clone() } })? }
+    }
+    for spec in world.machines { if spec.offline { viz.daemon.Simulation.set_online(machine_name(spec.name)?, false) } }
+    quiesce()?
+}

@@ -1,0 +1,48 @@
+namespace viz.screen
+
+priv layer Bare: viz.client.Daemon {
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
+        match request {
+            .Catalogue { .. } => .Catalogue { catalogue: viz.protocol.Catalogue {} }
+            .Threads => .Threads { threads: [], silent: [] }
+            .Usage => .Usage { quotas: [] }
+            .Timers => .Timers { timers: [], silent: [] }
+            .Bots => .Bots { bots: [] }
+            _ => .Refused { why: "bare stub" }
+        }
+    }
+    fn put_blob(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } { blob.meta() }
+    fn get_blob(_digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } { .None }
+    fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } {}
+    fn listen_until(_until: u64, _on: |viz.client.News| -> bool) fails { viz.client.Error } {}
+}
+
+test "TuiSeat steps keys, resize, themes, control discovery, and rejects unknown keys" {
+    provide { std.sim.SimClockStore, std.sim.SimClock, std.sys.MemFs, Bare, Tty.Memory("", []) } {
+        provide { TuiSeat("/repo", viz.theme.Palette.standard()) } {
+            assert viz.scene.Seat.surface() is .Tui
+            let _ = viz.scene.Seat.frame(1_798_459_200_000, 16_666_667)
+            assert viz.scene.Seat.faults() == []
+            assert viz.scene.Seat.told(0).threads.is_empty()
+            assert !viz.scene.Seat.offers().is_empty()
+
+            viz.scene.Seat.feed(.Text { text: "hello world" })?
+            let _ = viz.scene.Seat.frame(1_798_459_200_000, 16_666_667)
+            assert viz.scene.Seat.text().contains("hello world")
+
+            viz.scene.Seat.resize(90, 30)
+            viz.scene.Seat.set_theme(false, false)
+            let _ = viz.scene.Seat.frame(1_798_459_200_000, 16_666_667)
+            assert viz.scene.Seat.faults() == []
+
+            viz.scene.Seat.set_theme(true, true)
+            let _ = viz.scene.Seat.frame(1_798_459_200_000, 16_666_667)
+            assert viz.scene.Seat.faults() == []
+
+            assert (try viz.scene.Seat.feed(.Key { key: "DefinitelyNotAKey" })) is .Err(viz.scene.Error { .. })
+            assert (try viz.scene.Seat.capture("/shot.png")) is .Err(viz.scene.Error { .. })
+            viz.scene.Seat.capture("/shot.txt")?
+            assert std.sys.Fs.read_text("/shot.txt")?.contains("hello world")
+        }
+    }
+}

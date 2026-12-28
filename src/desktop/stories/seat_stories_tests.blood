@@ -108,7 +108,6 @@ test "the same conversation is had in a headless window, whose pictures are as l
                     settle_seat()?
                     assert viz.scene.Seat.faults() == []
                     viz.scene.Seat.capture("$dir/light.png")?
-                    assert (try viz.scene.Seat.interact()) is .Err(viz.scene.Error { .. })
                 }
             }
         }

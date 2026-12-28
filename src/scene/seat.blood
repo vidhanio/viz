@@ -53,6 +53,4 @@ pub service Seat {
     fn set_theme(dark: bool, mono: bool)
     fn text() -> str
     fn capture(path: str) fails { Error }
-    /// Hands the live window or terminal (with its stepped state intact) to a human for interactive preview.
-    fn interact() fails { Error }
 }

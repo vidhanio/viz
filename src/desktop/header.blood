@@ -122,7 +122,7 @@ priv fn draw_tab(mut v: ui.View<Msg>, key: str, title: str, sign: Option<viz.ses
                 v.row("mark", ui.Box { w: .Fixed { pt: SIGN_W }, h: .Fixed { pt: SIGN_W }, align: .Center, justify: .Center }) { mut v => status_dot(mut v, "dot", t.text_faint, 5.0) }
             } else { thread_mark(mut v, one, t) }
         }
-        let room = width - 10.0 - (if sign is .Some { 22.0 } else { 0.0 }) - (if close is .Some { 28.0 } else { 0.0 })
+        let room = width - 16.0 - (if sign is .Some { 22.0 } else { 0.0 }) - (if close is .Some { 32.0 } else { 0.0 })
         v.text("lbl", fit_label(mut v, title, font_ui_medium(), room), words)
         v.spacer("gap", .Fill, .Hug)
         if close is .Some(msg) {
@@ -140,10 +140,9 @@ fn fit_label(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> str 
     if width < v.measure_text("…", font) { return "" }
     let lo = 0u64
     let hi = label.len()
-    let room = width - v.measure_text("…", font)
     while lo < hi {
         let mid = lo + (hi - lo + 1) / 2
-        if v.measure_text(label[..label.floor_char_boundary(mid)], font) <= room { lo = mid }
+        if v.measure_text("${label[..label.floor_char_boundary(mid)]}…", font) <= width { lo = mid }
         else { hi = mid - 1 }
     }
     "${label[..label.floor_char_boundary(lo)]}…"

@@ -216,17 +216,20 @@ priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Writt
     }
     let blocks = viz.session.content.parse_markdown(std.text.trim_start(said.text[start..]))
     let advances = measure_advances(mut v)
-    let natural = if said.anchors.is_empty() { 48.0f32 } else { 240.0f32 }
+    let natural = if said.anchors.is_empty() { 0.0f32 } else { 240.0f32 }
     for block in blocks {
         if block is .Paragraph { runs } {
-            let w = 28.0f32
-            for run in runs { w += advances.along(run, run.text) + if run.code { 6.0 } else { 0.0 } }
+            let w = 24.0f32
+            for run in runs {
+                let font = if run.code { font_mono() } else if run.bold { font_body_bold() } else { font_body() }
+                w += v.measure_text(run.text, font) + if run.code { 6.0 } else { 0.0 }
+            }
             natural = std.num.max(natural, w)
         } else if block is .Quote { lines } {
             for line in lines { natural = std.num.max(natural, v.measure_text(plain_runs(line), font_body()) + 68.0) }
         } else { natural = most }
     }
-    let size = std.num.min(most, natural)
+    let size = std.num.min(most, std.num.max(32.0f32, natural))
     v.row(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
         v.col("b", ui.Box { w: .Fixed { pt: size }, gap: 6.0, style: bubble }) { mut v =>
             for ai in 0..said.anchors.len() {
@@ -235,8 +238,8 @@ priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Writt
                 let label = fit_label(mut v, said.anchors[ai].target.label(), font_meta_medium(), size - 42.0)
                 badge(mut v, "a-$ai", label, t.link, t.accent_soft)
             }
-            draw_user_image_thumbs(mut v, said.anchors, images, t, size - 26.0)
-            for i in 0..blocks.len() { draw_block(mut v, i, blocks[i], images, t, advances, size - 26.0, true, lit) }
+            draw_user_image_thumbs(mut v, said.anchors, images, t, size - 24.0)
+            for i in 0..blocks.len() { draw_block(mut v, i, blocks[i], images, t, advances, size - 24.0, true, lit) }
         }
     }
     v.end_memo(move memo)
