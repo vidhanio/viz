@@ -33,16 +33,21 @@ service Desk {
     fn rewrite_entries(turn: viz.types.TurnId, updates: Vec<(u64, str)>) fails { sql.Error }
     /// Starts whatever is due, then waits for a note, the next timer or a minute. False once the daemon is closing.
     fn tend() -> bool fails { sql.Error }
+    /// Polls shelved sessions without blocking and folds what they said between turns into the workspace.
+    fn listen() fails { sql.Error }
     fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error }
+    /// Claims the next due background catalogue probe, or returns when the earliest idle probe comes due.
+    fn probe() -> (Option<viz.workspace.Probe>, Option<i64>)
+    fn probed(probe: viz.workspace.Probe, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>)
     /// Notes all that is known of the owner's subscriptions. Clients hear if it changed.
-    fn saw_limits(quotas: Vec<viz.limits.Quota>)
+    fn saw_usage(quotas: Vec<viz.usage.Quota>)
     /// Waits for a turn to run. `None` once the daemon is closing.
     fn next_turn() -> Option<viz.workspace.Start>
     fn commands(turn: viz.types.TurnId) -> Vec<viz.run.Command>
     /// `change` is what the step did to files.
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error }
-    /// `change` is what happened to files after the last step.
-    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>) fails { sql.Error }
+    /// `change` is what happened to files after the last step; `branch` is what Git reported outside the desk lock.
+    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>, branch: Option<Option<viz.types.BranchName>>) fails { sql.Error }
     /// Reloads live-updatable configuration (`harnesses`, `default_harness`, `presets`).
     fn reload(config: viz.config.Config) -> viz.workspace.Reloaded
     fn close()
@@ -56,6 +61,8 @@ priv struct State {
     sent: u64
     /// When clients last heard.
     told_at: u64
+    /// Set once `close` has started, so no background poll opens new turns during shutdown.
+    closed: bool = false
 }
 
 priv fn State.shared(config: viz.config.Config, dir: str, zone: time.TimeZone) -> std.sync.Shared<std.sync.Mutex<State>> {
@@ -70,7 +77,8 @@ priv fn end_starts(move starts: std.sync.Channel<viz.workspace.Start>) { std.syn
 /// `mail` is what each of the config's bots has to say, in its order. Clients hear through `server`.
 layer OpenDesk(
     config: viz.config.Config, dir: str, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
-    checks: std.sync.Channel<viz.workspace.CheckPr>, notes: std.sync.Channel<viz.connector.Note>, zone: time.TimeZone, server: http.ServerHandle,
+    checks: std.sync.Channel<viz.workspace.CheckPr>, notes: std.sync.Channel<viz.connector.Note>,
+    wake_probe: std.sync.Channel<()>, zone: time.TimeZone, server: http.ServerHandle,
 ): Desk
     needs { Pool, sql.Db, std.Log, std.sys.Clock, std.sys.Random, http.SseHub, viz.git.Git }
 {
@@ -79,14 +87,24 @@ layer OpenDesk(
     defer end_starts(move starts)
 
     fn begin(request: viz.protocol.Request) -> viz.workspace.Step fails { sql.Error } {
-        state.with_mutex { mut s =>
+        let out = state.with_mutex { mut s =>
+            if !s.closed && request is .To { thread, ask: .Send { .. } } {
+                let heard = Pool.listen(s.workspace.live_turns(), s.workspace.blocked_threads(), .Some(thread))
+                s.workspace.hear_idle(heard, now())?
+                s.workspace.go_on(thread, now())?
+            }
             if request is .To { thread, ask } && s.workspace.standing(thread) is .Some(standing) { note_ask(thread, ask, standing) }
             let out = s.workspace.begin(request, new_key(), now())?
+            if request is .To { ask: .StopWork { .. }, .. } && deliver_stops(mut s.workspace, { order => Pool.stop_work(order) }) is .Some(reply) {
+                out = .Answered(reply)
+            }
             for check in s.workspace.take_checks() { let _ = checks.send(check.clone()) }
             s.pass_on(config, mail, starts, server)
             if request is .To { ask: .Remind { .. }, .. } | .ReceiveMove { .. } { let _ = notes.send(.TimersChanged) }
             out
         }
+        Pool.drain()
+        out
     }
     fn hear_back(errand: viz.workspace.Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
@@ -99,7 +117,9 @@ layer OpenDesk(
     }
     fn opened(visit: viz.workspace.Visit, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) -> viz.workspace.Step fails { sql.Error } {
         state.with_mutex { mut s =>
-            let out = s.workspace.opened(visit, outcome, now())?
+            let at = now()
+            let out = s.workspace.opened(visit, outcome, at)?
+            if s.workspace.has_due_probe(at) { let _ = wake_probe.send(()) }
             s.pass_on(config, mail, starts, server)
             out
         }
@@ -114,11 +134,13 @@ layer OpenDesk(
         }
     }
     fn acted(chore: viz.workspace.Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> viz.workspace.Step fails { sql.Error } {
-        state.with_mutex { mut s =>
-            let out = s.workspace.acted(chore, outcome, now())?
+        let out = state.with_mutex { mut s =>
+            let out = s.workspace.acted(chore, outcome)?
             s.pass_on(config, mail, starts, server)
             out
         }
+        Pool.drain()
+        out
     }
     fn enquired(enquiry: viz.workspace.Enquiry, answered: bool) -> viz.protocol.Reply fails { sql.Error } {
         state.with_mutex { mut s =>
@@ -175,15 +197,36 @@ layer OpenDesk(
         }
         true
     }
+    fn listen() fails { sql.Error } {
+        state.with_mutex { mut s =>
+            if s.closed { return }
+            let heard = Pool.listen(s.workspace.live_turns(), s.workspace.blocked_threads(), .None)
+            s.workspace.hear_idle(heard, now())?
+            s.workspace.go_on_all(now())?
+            s.pass_on(config, mail, starts, server)
+        }
+        Pool.drain()
+    }
     fn saw_pr(check: viz.workspace.CheckPr, answer: std.Result<Option<viz.forge.PullRequest>, viz.forge.Error>) fails { sql.Error } {
         state.with_mutex { mut s =>
             s.workspace.saw_pr(check, answer)?
             s.tell_clients(server)
         }
     }
-    fn saw_limits(quotas: Vec<viz.limits.Quota>) {
+    fn probe() -> (Option<viz.workspace.Probe>, Option<i64>) {
         state.with_mutex { mut s =>
-            s.workspace.saw_limits(quotas)
+            if s.workspace.probe(now()) is .Some(probe) { (.Some(probe), .None) } else { (.None, s.workspace.next_probe_due()) }
+        }
+    }
+    fn probed(probe: viz.workspace.Probe, outcome: std.Result<viz.workspace.Opened, viz.workspace.NotOpened>) {
+        state.with_mutex { mut s =>
+            s.workspace.probed(probe, outcome, now())
+            s.tell_clients(server)
+        }
+    }
+    fn saw_usage(quotas: Vec<viz.usage.Quota>) {
+        state.with_mutex { mut s =>
+            s.workspace.saw_usage(quotas)
             s.tell_clients(server)
         }
     }
@@ -195,21 +238,34 @@ layer OpenDesk(
         }
     }
     fn follow(turn: viz.types.TurnId, step: viz.run.Step, change: Option<viz.change.Change>) fails { sql.Error } {
-        state.with_mutex { mut s => s.workspace.follow(turn, step, change, now())? }
-    }
-    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>) fails { sql.Error } {
         state.with_mutex { mut s =>
-            wrap_up(mut s.workspace, turn, end, change)?
-            s.pass_on(config, mail, starts, server)
+            let at = now()
+            s.workspace.follow(turn, step, change, at)?
+            if s.workspace.has_due_probe(at) { let _ = wake_probe.send(()) }
         }
     }
+    fn ended(turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>, branch: Option<Option<viz.types.BranchName>>) fails { sql.Error } {
+        state.with_mutex { mut s =>
+            wrap_up(mut s.workspace, turn, end, change, branch)?
+            s.pass_on(config, mail, starts, server)
+        }
+        Pool.drain()
+    }
     fn reload(next: viz.config.Config) -> viz.workspace.Reloaded {
-        let res = state.with_mutex { mut s => s.workspace.reload(s.boot_config, next) }
+        let res = state.with_mutex { mut s =>
+            let result = s.workspace.reload(s.boot_config, next)
+            s.tell_clients(server)
+            result
+        }
         for h in res.changed_harnesses { Pool.forget_harness(h) }
+        for _ in 0..2 { let _ = wake_probe.send(()) }
         res
     }
     fn close() {
-        state.with_mutex { mut s => s.workspace.save_all() catch { e => viz.journal.write(.Error, .Daemon, "the last words of running turns weren't saved", [log.OwnedField.str("why", "$e")]) } }
+        state.with_mutex { mut s =>
+            s.closed = true
+            s.workspace.save_all() catch { e => viz.journal.write(.Error, .Daemon, "the last words of running turns weren't saved", [log.OwnedField.str("why", "$e")]) }
+        }
         Pool.close_all()
         starts.close()
         notes.close()
@@ -230,6 +286,16 @@ priv fn note_ask(thread: viz.types.ThreadId, ask: viz.protocol.Ask, standing: vi
     ])
 }
 
+/// A session may have been checked out for settings or evicted since its last work report.
+@inline
+fn deliver_stops(mut workspace: viz.workspace.Workspace, send: |viz.workspace.StopOrder| -> bool) -> Option<viz.protocol.Reply> {
+    let failure: Option<viz.protocol.Reply> = .None
+    for order in workspace.take_stop_orders() {
+        if !send(order) { failure = .Some(.Refused { why: "that background item is no longer available or its session is busy. Try again" }) }
+    }
+    failure
+}
+
 /// Hands on whatever the workspace left for others.
 priv fn State.pass_on(
     mut s: State, config: viz.config.Config, mail: Vec<std.sync.Channel<viz.connector.Outgoing>>,
@@ -237,6 +303,7 @@ priv fn State.pass_on(
 ) needs { Pool, std.sys.Clock, http.SseHub } {
     // Before anything else can start in a session that has to go.
     for thread in s.workspace.take_forgetful() { Pool.forget(thread) }
+    let _ = deliver_stops(mut s.workspace, { order => Pool.stop_work(order) })
     for post in s.workspace.take_posts() {
         if config.bots.find_index({ bot => bot.name == post.bot }) is .Some(i) { let _ = mail[i].send(post.message.clone()) }
     }

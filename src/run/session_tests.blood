@@ -1,0 +1,216 @@
+namespace viz.run
+
+priv fn place_for(command: Vec<str>) -> Place {
+    Place {
+        thread: .Some(viz.types.ThreadId.new(1))
+        harness: viz.types.HarnessName.new("mock")
+        config: viz.config.Harness { command: command.clone(), idle_timeout: viz.timer.Span.minutes(15), env: Map.new() }
+        cwd: "/repo"
+        origin: .New
+    }
+}
+
+priv fn exchange_all(mut a: Scripted, mut s: Session) {
+    for _ in 0..200 {
+        let before = a.is_silent()
+        a.exchange(mut s)
+        if before && a.is_silent() { break }
+    }
+}
+
+test "between-turn output stays in aside, take_up finishes on idle in v2 and after quiet in v1, and cancel flushes first" {
+    for v1 in [false, true] {
+        let ver: acp.ProtocolVersion = if v1 { .V1 } else { .V2 }
+        let place = place_for(if v1 { ["mock", "--v1"] } else { ["mock"] })
+        let s = Session.open(place, ver)?
+        let a = Scripted.new(1, ver)
+        // Run Turn 1: leave a background command running.
+        s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 1; echo done"), first: true })
+        let t = 0u64
+        for _ in 0..200 {
+            if s.is_ready() { s.prompt([.Text { text: "background sleep 1; echo done" }]) }
+            a.exchange(mut s)
+            let _ = s.take_steps()
+            if s.take_end(t) is .Some(_) { break }
+        }
+        assert s.is_idle()
+        if !v1 { assert s.is_at_work() && s.work() is .Some(w) && w.len() == 1 && w[0].title == "sleep 1; echo done" }
+        else { assert s.work() is .None }
+
+        // Between turns, the command finishes at t = 1s.
+        a.look_after(0, { _ => "done" })
+        a.look_after(1_000_000_000, { _ => "done" })
+        exchange_all(mut a, mut s)
+        // Turn steps stay empty while between turns; output lands in `aside`.
+        assert s.take_steps().is_empty()
+        let aside = s.take_aside()
+        assert aside.any({ step => step is .Heard(.Text { text, .. }) && text.contains("It printed: done") })
+        if !v1 { assert s.work() == .Some([]) && !s.is_at_work() }
+
+        // `take_up` finishes immediately in v2 (already rested) and after QUIET_NS in v1.
+        s.take_up()
+        assert s.is_unasked()
+        assert s.take_steps().is_empty()
+        if !v1 {
+            assert s.take_end(2_000_000_000) == .Some(.Completed)
+        } else {
+            assert s.take_end(2_000_000_000) is .None
+            assert s.take_end(2_000_000_000 + QUIET_NS - 1) is .None
+            assert s.take_end(2_000_000_000 + QUIET_NS) == .Some(.Completed)
+        }
+        assert s.is_idle() && !s.is_unasked()
+    }
+
+    // Cancelling an unasked v1 turn waits until `session/cancel` is flushed through `take_output`.
+    let place = place_for(["mock", "--v1"])
+    let s = Session.open(place, .V1)?
+    let a = Scripted.new(2, .V1)
+    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 1; echo hi"), first: true })
+    for _ in 0..200 {
+        if s.is_ready() { s.prompt([.Text { text: "background sleep 1; echo hi" }]) }
+        a.exchange(mut s)
+        let _ = s.take_steps()
+        if s.take_end(0) is .Some(_) { break }
+    }
+    a.look_after(0, { _ => "hi" })
+    a.look_after(1_000_000_000, { _ => "hi" })
+    exchange_all(mut a, mut s)
+    let _ = s.take_aside()
+    s.take_up()
+    let _ = s.take_steps()
+    s.order(.Cancel, 2_000_000_000)
+    // Not finished before `take_output` flushes `session/cancel`.
+    assert s.take_end(2_000_000_000) is .None
+    let out = s.take_output()
+    assert std.text.from_utf8_lossy(out.view_of()).contains("session/cancel")
+    assert s.take_end(2_000_000_000) == .Some(.Cancelled)
+    assert s.is_idle()
+}
+
+test "a whole unprompted turn unread before a prompt is sent becomes aside, and the new turn holds only its own answer" {
+    let place = place_for(["mock"])
+    let s = Session.open(place, .V2)?
+    let a = Scripted.new(4, .V2)
+    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 0; echo old"), first: true })
+    for _ in 0..200 {
+        if s.is_ready() { s.prompt([.Text { text: "background sleep 0; echo old" }]) }
+        a.exchange(mut s)
+        let _ = s.take_steps()
+        if s.take_end(0) is .Some(_) { break }
+    }
+    assert s.is_idle() && s.work() is .Some(w) && w.len() == 1
+    // The harness wakes by itself and rests before the owner sends anything, and nobody has read the pipe yet.
+    a.look_after(0, { _ => "old" })
+    assert !a.is_silent()
+
+    // The owner sends a new prompt. Before it is written, the already-waiting turn is read between turns.
+    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("real"), first: false })
+    assert s.is_ready()
+    // Force short reads, including a partial first line. The real process must poll again until it runs out of bytes.
+    let polls = 0u64
+    let eof = read_waiting(mut s) { mut more =>
+        polls += 1
+        if a.arriving.is_empty() { return .Err(std.sys.io(.TimedOut, "stdout")) }
+        let n = std.num.min(97u64, a.arriving.len())
+        more.push_bytes(a.arriving.view_range(0, n))
+        a.arriving.consume(n)
+        .Ok(n)
+    }?
+    assert !eof && a.is_silent() && polls > 2 && polls < LOOK_READS
+    let aside = s.take_aside()
+    assert aside.any({ step => step is .Heard(.Text { text, .. }) && text.contains("It printed: old") })
+    let already = s.take_steps()
+    assert !already.any({ step => step is .Heard(_) })
+
+    // The prompt goes out now; the old rest didn't end its turn, and the real answer does.
+    if s.is_ready() { s.prompt([.Text { text: "real" }]) }
+    assert s.take_end(2_000_000_000) is .None
+    exchange_all(mut a, mut s)
+    let steps = s.take_steps()
+    assert steps.any({ step => step is .Heard(.Text { text, .. }) && text.contains("echo: real") })
+    assert !steps.any({ step => step is .Heard(.Text { text, .. }) && text.contains("old") })
+    assert s.take_end(2_000_000_001) == .Some(.Completed)
+}
+
+test "a continuously writable stdout cannot keep the prompt waiting forever" {
+    let s = Session.open(place_for(["mock"]))?
+    let polls = 0u64
+    let eof = read_waiting(mut s) { mut more =>
+        polls += 1
+        more.push_str(" ")
+        .Ok(1)
+    }?
+    assert !eof && polls == LOOK_READS
+}
+
+test "a question in the same batch as idle stays open through take_up, and a dead rested session still completes" {
+    // Question + Idle in the same between-turn batch: `take_up` must stay Working until answered.
+    let place = place_for(["mock"])
+    let s = Session.open(place, .V2)?
+    let a = Scripted.new(5, .V2)
+    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("hello"), first: true })
+    for _ in 0..200 {
+        if s.is_ready() { s.prompt([.Text { text: "hello" }]) }
+        a.exchange(mut s)
+        let _ = s.take_steps()
+        if s.take_end(0) is .Some(_) { break }
+    }
+    assert s.is_idle()
+    let batch = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted\",\"title\":\"Approve?\",\"options\":[]}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n"
+    s.receive(std.bytes.of_str(batch))
+    assert !s.take_aside().is_empty()
+    s.take_up()
+    assert s.take_end(1_000_000) is .None
+    s.order(.Choose { id: jsonrpc.Id.Str("q1"), choice: .None }, 2_000_000)
+    assert s.take_end(2_000_000) == .Some(.Completed)
+
+    // Rested then died before claim: `take_up` finishes Completed. Died without resting: Failed.
+    let rested = Session.open(place, .V2)?
+    let b = Scripted.new(6, .V2)
+    rested.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("hello"), first: true })
+    for _ in 0..200 {
+        if rested.is_ready() { rested.prompt([.Text { text: "hello" }]) }
+        b.exchange(mut rested)
+        let _ = rested.take_steps()
+        if rested.take_end(0) is .Some(_) { break }
+    }
+    rested.receive(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"done\"}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n"))
+    rested.hung_up()
+    assert rested.is_dead() && rested.has_aside()
+    rested.take_up()
+    assert rested.take_end(1_000_000) == .Some(.Completed)
+}
+
+test "Scripted.look_after cancels on Kill and dies on kill $PPID" {
+    let place = place_for(["mock"])
+    let s = Session.open(place, .V2)?
+    let a = Scripted.new(3, .V2)
+    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 5; echo never"), first: true })
+    for _ in 0..200 {
+        if s.is_ready() { s.prompt([.Text { text: "background sleep 5; echo never" }]) }
+        a.exchange(mut s)
+        let _ = s.take_steps()
+        if s.take_end(0) is .Some(_) { break }
+    }
+    assert s.work() is .Some(w) && w.len() == 1
+    s.order(.StopWork { kind: .Terminal, id: "left-1" }, 0)
+    exchange_all(mut a, mut s)
+    assert s.work() == .Some([]) && a.is_silent()
+    // Advancing past 5s does nothing because the terminal was killed.
+    a.look_after(10_000_000_000, { _ => "should not run" })
+    exchange_all(mut a, mut s)
+    assert !s.take_aside().any({ step => step is .Heard(.Text { .. }) })
+
+    // Harness dying between turns via `kill $PPID`.
+    s.run(Spec { place, prompt: viz.protocol.Written.plain("background sleep 1; kill $$PPID"), first: false })
+    for _ in 0..200 {
+        if s.is_ready() { s.prompt([.Text { text: "background sleep 1; kill $$PPID" }]) }
+        a.exchange(mut s)
+        let _ = s.take_steps()
+        if s.take_end(0) is .Some(_) { break }
+    }
+    a.look_after(0, { _ => "" })
+    a.look_after(1_000_000_000, { _ => "" })
+    exchange_all(mut a, mut s)
+    assert s.is_dead()
+}

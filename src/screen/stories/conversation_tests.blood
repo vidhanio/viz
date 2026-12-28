@@ -7,7 +7,7 @@ test "screen follows a conversation from the first prompt through an edit, a que
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "run echo hi > made")
@@ -18,12 +18,13 @@ test "screen follows a conversation from the first prompt through an edit, a que
             assert !std.sys.Fs.exists("/repo/made")?
             watch(mut s)
             assert s.model.turns.is_empty() && s.editor.text() == "run echo hi > made"
-            assert_shows(mut s, ["Undone: made  +0 −1"])
+            assert_shows(mut s, ["Undone: made  +0 −1", "↶ 1 turn undone · Redo   ctrl+x z"])
             act(mut s, 'x', terminal.MOD_CTRL)
             act(mut s, 'z')
             watch(mut s)
             assert s.editor.is_empty()
             assert_shows(mut s, ["Run a command", "+ hi"])
+            assert_hides(mut s, ["1 turn undone"])
             say(mut s, "ask")
             watch(mut s)
             assert_shows(mut s, ["Which colour?"])
@@ -59,9 +60,9 @@ test "screen shows a bot's thread as a chat, and all of it when asked for detail
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
-        std.sys.write_text("/config.toml", "default_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
+        std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n[bots.ben]\nharness = \"mock\"\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/")?
             watch(mut s)
             let ava = s.model.threads.find_index({ t => t.title == "ava" }) ?? 0
@@ -81,6 +82,7 @@ test "screen shows a bot's thread as a chat, and all of it when asked for detail
             watch(mut s)
             assert_shows(mut s, ["ava is typing…"])
             act(mut s, 't', terminal.MOD_CTRL)
+            act(mut s, 'o', terminal.MOD_CTRL)
             assert_shows(mut s, ["Run a command", "All green.", "→ you", "Tools"])
         }
     }
@@ -132,7 +134,7 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
                 viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
             } {
                 let config = one_repo()?
-                provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
+                provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
             }
             if !struck { break }
             n += 8
@@ -148,7 +150,7 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -170,11 +172,13 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
             assert_shows(mut s, ["Mock Code · Large · High · Plan"])
             say(mut s, "options")
             watch(mut s)
-            assert_shows(mut s, ["model=large effort=high mode=plan"])
+            assert_shows(mut s, ["◇ Model Small → Large · Effort Low → High · Mode Build → Plan", "model=large effort=high mode=plan"])
             // A compaction says what it took out, and the line under the prompt how full the context is now.
             say(mut s, "compact")
             watch(mut s)
-            assert_shows(mut s, ["✓  Context compacted  180k → 12k", "7% / 200k", "14k / 200k", "Cached"])
+            assert_hides(mut s, ["Cached"])
+            act(mut s, 'o', terminal.MOD_CTRL)
+            assert_shows(mut s, ["✓ Context compacted  180k → 12k", "7% / 200k", "14k / 200k", "Cached"])
         }
     }
 }
@@ -186,7 +190,7 @@ test "screen walks through a form with the keyboard, and the agent hears every a
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "survey")
@@ -218,7 +222,7 @@ test "screen calls an agent's commands, follows its plans, and sends its owner t
             std.sys.write_text("/config.toml", std.sys.Fs.read_text("/config.toml")?.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#))?
             config = viz.config.load("/config.toml", "/")?
         }
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -277,7 +281,7 @@ test "screen takes its harness's title until the owner names the thread, and sho
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = one_repo_of(v1)?
-            provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+            provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
                 let s = begin("/repo")?
                 watch(mut s)
                 // The prompt is only a first title for a new thread.
@@ -315,7 +319,7 @@ test "screen picks from the models used last, and stands on the one in use" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "small talk")
@@ -333,7 +337,7 @@ test "screen picks from the models used last, and stands on the one in use" {
             let _ = dispatch(mut s, s.pick(small))
             say(mut s, "/model")
             let listed = [(one.title.clone(), one.hint.clone()) for one in s.items()]
-            assert listed == [("Large", "recent"), ("Small", "current")]
+            assert listed == [("Large", "Mock Code · recent"), ("Small", "Mock Code · current")]
             assert s.cursor == 1
             act(mut s, terminal.KEY_ESCAPE)
 
@@ -346,4 +350,22 @@ test "screen picks from the models used last, and stands on the one in use" {
             assert [one.title.clone() for one in s.items()] == ["Small", "Large"] && s.cursor == 0
         }
     }
+}
+
+test "screen keeps slash commands and picker titles ahead of hints" {
+    let s = Screen { dir: "/repo" }
+    s.editor.set_text("/")
+    for width in [80u16, 108, 150] {
+        let menu = frame(mut s, width, 24)
+        assert menu.contains("/harder  ") && menu.contains("Think harder") && menu.contains("shift+tab")
+    }
+    s.model.commands = [acp.AvailableCommand { name: "調べる", description: "Look around\nfor an extremely long description that wraps endlessly" }]
+    s.editor.set_text("/調")
+    let agent = frame(mut s, 32, 16)
+    assert agent.contains("/調べる") && agent.contains("Look around…   (agent)")
+    let _ = s.menu(.Commands)
+    assert frame(mut s, 108, 24).contains("/harder  ") && frame(mut s, 108, 24).contains("shift+tab")
+    s.dir = "/some/very/long/repository/name"
+    let _ = s.menu(.Repos([]))
+    assert frame(mut s, 30, 16).contains("This repository  ")
 }

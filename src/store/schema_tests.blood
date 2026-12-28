@@ -143,6 +143,24 @@ test "what waited through an upgrade has nothing attached, and a stop was for on
     }
 }
 
+test "nobody knows what turns from before an upgrade ran on, and no session is lost by it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        migrate_before(19)?
+        let id = old_thread("a")?
+        let turn = old_turn(id, "go")?
+        let _ = sql"INSERT INTO seats (thread, harness, session, seen) VALUES ($id, 'claude', 's1', $turn)".exec()?
+        migrate()?
+        let kept = seat(id, viz.types.HarnessName.new("claude"))? ?? fail std.NotFound {}
+        assert last_ran(id)? is .None && !kept.lost && !kept.loses(acp.SessionId.new("s1")) && kept.loses(acp.SessionId.new("s2"))
+        let ran = viz.protocol.Ran { harness: viz.types.HarnessName.new("claude"), settings: [viz.settings.Shown { key: "model", value: "a", name: "Opus" }] }
+        save_ran(turn, ran)?
+        assert last_ran(id)? == .Some(ran)
+        // Whatever an undone turn ran on doesn't count.
+        mark_undone(id, turn)?
+        assert last_ran(id)? is .None && undone(id)? == 1
+    }
+}
+
 @derive(sql.Row)
 priv struct Named { name: str, made: str }
 

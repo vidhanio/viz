@@ -1,0 +1,54 @@
+/// What goes on beside the open thread's conversation, for the Session pane of any client.
+namespace viz.session.client
+
+/// One row of the Background section. Subagents stay in their own list.
+@derive(Eq, Show)
+pub struct BackgroundRow {
+    pub kind: viz.tool.WorkKind
+    pub id: str
+    /// What kind it is, for people (`Terminal` or `Tool`).
+    pub kind_label: str
+    /// What it runs, on one line.
+    pub title: str
+    /// How long it has been running (`0s`, `12s`, `1m 5s`).
+    pub elapsed: str
+    /// Whether the harness lets the owner stop just this.
+    pub can_stop: bool
+}
+
+/// The non-subagent background work of the open thread, as rows. Empty when nothing runs, when the harness doesn't report it,
+/// or when its machine is out of sight.
+pub fn background_rows(model: viz.session.Model, now: viz.types.Moment) -> Vec<BackgroundRow> {
+    if model.current() is .Some(i) && model.lost_sight(model.threads[i]) { return [] }
+    let .Some(all) = model.background else { return [] }
+    let out: Vec<BackgroundRow> = []
+    for one in all {
+        if one.kind is .Subagent { continue }
+        let kind_label = match one.kind { .Terminal => "Terminal", .Tool => "Tool", .Subagent => "Subagent" }
+        let clean = std.text.join(std.text.split_whitespace(one.title), " ")
+        let title = if clean.is_empty() { kind_label.clone() } else { clean }
+        let elapsed = viz.session.elapsed_text(now.ms - one.started_at.ms)
+        out.push(BackgroundRow { kind: one.kind, id: one.id.clone(), kind_label, title, elapsed, can_stop: one.can_stop })
+    }
+    out
+}
+
+/// Whether the open thread has anything running beside the conversation, including detached subagents.
+pub fn has_background(model: viz.session.Model) -> bool {
+    if model.current() is .Some(i) && model.lost_sight(model.threads[i]) { return false }
+    model.background is .Some(all) && !all.is_empty()
+}
+
+/// Whether the harness still reports `session` as running in the background.
+pub fn subagent_running(model: viz.session.Model, session: acp.SessionId) -> bool {
+    if model.current() is .Some(i) && model.lost_sight(model.threads[i]) { return false }
+    model.background is .Some(all) && all.any({ one => one.kind is .Subagent && one.id == session.as_str() })
+}
+
+/// A note for confirmations that end the session, when background work would stop with it.
+pub fn background_warning(model: viz.session.Model) -> Option<str> {
+    if model.current() is .Some(i) && model.lost_sight(model.threads[i]) { return .None }
+    let .Some(all) = model.background else { return .None }
+    if all.is_empty() { return .None }
+    .Some(if all.len() == 1 { "This ends the session and stops 1 background task." } else { "This ends the session and stops ${all.len()} background tasks." })
+}

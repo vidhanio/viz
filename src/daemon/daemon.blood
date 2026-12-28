@@ -10,11 +10,16 @@ priv const CLERKS: u64 = 8
 /// How long a request may take to arrive. One with a whole thread in it may come over a slow line.
 priv const LONGEST_WAIT_MS: u64 = 600_000
 
+/// How often shelved sessions are polled for between-turn output and background work changes.
+priv const LISTEN_NS: u64 = 50_000_000
+
 /// What one of the daemon's tasks does until the daemon closes.
 enum Duty {
     RunTurns
     CheckPr
-    WatchLimits
+    WatchUsage
+    Discover
+    Listen
     Supervise
     Tend
     /// Take requests from clients, for a clerk to answer.
@@ -27,7 +32,9 @@ enum Duty {
 }
 
 priv fn duties(config: viz.config.Config) -> Vec<Duty> {
-    let all: Vec<Duty> = [.Supervise, .Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchLimits]
+    let all: Vec<Duty> = [.Supervise, .Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchUsage]
+    for _ in 0..viz.workspace.MAX_PROBES { all.push(.Discover) }
+    all.push(.Listen)
     for _ in 0..RUNNERS { all.push(.RunTurns) }
     for _ in 0..CLERKS { all.push(.AnswerClients) }
     for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
@@ -88,7 +95,7 @@ pub fn claim(socket: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails 
 /// Serves clients until a signal stops it. `claim` its socket first unless `activated` carries a pre-bound
 /// listening socket from systemd socket activation. `source` is where providers say how much is used.
 pub fn serve(
-    places: Places, config: viz.config.Config, source: viz.limits.Source = viz.limits.Source {},
+    places: Places, config: viz.config.Config, source: viz.usage.Source = viz.usage.Source {},
     move activated: Option<std.os.Fd> = .None,
 )
     needs {
@@ -117,6 +124,8 @@ pub fn serve(
     defer std.sync.Channel.release(move owing)
     let checks = std.sync.Channel.unbounded<viz.workspace.CheckPr>()
     defer std.sync.Channel.release(move checks)
+    let wake_probe = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move wake_probe)
     let jobs = new_jobs()
     defer end_jobs(move jobs)
     let workers = new_workers()
@@ -128,7 +137,7 @@ pub fn serve(
     // Watch SIGHUP too before spawning workers so every thread inherits the blocked mask (`Type=notify-reload`).
     let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { let _ = try std.sys.Signals.close(move signals) }
-    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.limits.Limits.Live(viz.limits.Source { agy: viz.limits.agy_program(config), ..source.clone() }) } {
+    provide { http.SseHub.Memory(.{}), viz.git.Git.Program(places.data, config.worktree_setup), viz.forge.Forge.Gh, viz.blobs.Blobs.Disk("${places.data}/blobs"), OpenPool, viz.usage.Usage.Live(source.configured(config)) } {
         viz.workspace.settle_threads(config.machines)?
         let tick_ms: Option<u64> = systemd.Notify.watchdog_usec().map({ move usec => systemd.watchdog_interval_ms(usec) })
         let server_cfg = http.ServerConfig {
@@ -139,7 +148,7 @@ pub fn serve(
             .None => http.BoundServer.bind_unix(places.socket, move server_cfg)?
         }
         defer handle.release()
-        provide { OpenDesk(config, places.data, mail, checks, notes, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
+        provide { OpenDesk(config, places.data, mail, checks, notes, wake_probe, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
@@ -148,6 +157,7 @@ pub fn serve(
                     Desk.close()
                     jobs.close()
                     checks.close()
+                    wake_probe.close()
                     owing.close()
                     workers.close()
                     for i in 0..mail.len() { mail[i].close() }
@@ -162,7 +172,9 @@ pub fn serve(
                                 let answer = try viz.forge.Forge.current(check.dir, check.branch)
                                 Desk.saw_pr(check, answer) catch { e => viz.journal.write(.Warn, .Git, "couldn't save the pull request", [log.OwnedField.str("why", "$e")]) }
                             }
-                            .Ok(.WatchLimits) => watch_limits(viz.limits.Poller.new(config), source.every_ns, closing)
+                            .Ok(.Discover) => discover(wake_probe, closing)
+                            .Ok(.WatchUsage) => watch_usage(viz.usage.Poller.new(config), source.every_ns, closing)
+                            .Ok(.Listen) => listen_idle(closing)
                             .Ok(.Supervise) => supervise(handle, closing)
                             .Ok(.Tend) => tend()
                             .Ok(.TakeRequests) => workers.run()
@@ -243,19 +255,38 @@ priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
     }
 }
 
+/// Probes configured harnesses in the background without blocking startup, sleeping until the next refresh or reload.
+priv fn discover(wake: std.sync.Channel<()>, closing: std.sync.WaitFlag) needs { Desk, Pool, std.sys.Clock } {
+    while !closing.is_set() {
+        let (next, due) = Desk.probe()
+        if next is .Some(probe) {
+            Desk.probed(probe, try Pool.visit(probe.visit))
+            continue
+        }
+        let wait_ms = std.num.min(TIMER_CHECK_MS, std.num.max(100i64, if due is .Some(at) { at - now().ms } else { TIMER_CHECK_MS }))
+        if wake.recv_timeout(wait_ms.to_u64() * 1_000_000) is .Err(.Closed) { return }
+    }
+}
+
 /// Keeps the desk informed of how much of the owner's subscriptions is used, until the daemon closes. Nobody ever waits for a provider
 /// but this task.
-priv fn watch_limits(move poller: viz.limits.Poller, every_ns: u64, closing: std.sync.WaitFlag) needs { Desk, viz.limits.Limits, std.Log } {
+priv fn watch_usage(move poller: viz.usage.Poller, every_ns: u64, closing: std.sync.WaitFlag) needs { Desk, viz.usage.Usage, std.Log } {
     let providers = poller.providers()
     if providers.is_empty() { return }
     loop {
         for provider in providers {
             poller.ask(provider)
             if closing.is_set() { return }
-            Desk.saw_limits(poller.quotas())
+            Desk.saw_usage(poller.quotas())
         }
         // Cancelling a task doesn't wake it from `Clock.sleep`.
         if closing.wait_timeout(every_ns) { return }
+    }
+}
+
+priv fn listen_idle(closing: std.sync.WaitFlag) needs { Desk, std.Log } {
+    while !closing.wait_timeout(LISTEN_NS) {
+        Desk.listen() catch { e => viz.journal.write(.Warn, .Daemon, "could not read an idle harness", [log.OwnedField.str("why", "$e")]) }
     }
 }
 
@@ -275,7 +306,7 @@ priv fn tend() needs { Desk, std.Log, std.sys.Clock } {
 /// Runs turns, one after another, until the desk closes.
 priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     while Desk.next_turn() is .Some(start) {
-        let context = viz.journal.about(start.thread, start.turn, start.spec.place.harness)
+        let context = viz.journal.about(start.thread, start.turn, start.harness)
         provide { log.With(move context) } { run_turn(start) }
         if std.tasks.scope_cancelled() { return }
     }
@@ -284,11 +315,12 @@ priv fn run_turns() needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, s
 priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let began = std.sys.Clock.now()
     viz.journal.write(.Info, .Turn, "started")
-    let trail = viz.git.Trail.begin(start.spec.place.cwd, start.thread, start.turn)
+    let trail = viz.git.Trail.begin(start.cwd, start.thread, start.turn)
     let end = play(start, mut trail) catch { e => .Failed { error: "could not save what the harness said: $e" } }
     // A turn cut short by the daemon closing is marked interrupted with the others.
     if std.tasks.scope_cancelled() { return }
-    ingest_for_turn(start.turn, start.spec.place.cwd)
+    ingest_for_turn(start.turn, start.cwd)
+    let branch = (try viz.git.Git.branch(start.cwd)).ok()
     let ms = (std.sys.Clock.now() - began) / 1_000_000
     match end {
         .Completed => viz.journal.write(.Info, .Turn, "completed", [log.OwnedField.uint("ms", ms)])
@@ -297,7 +329,7 @@ priv fn run_turn(start: viz.workspace.Start) needs { Desk, Pool, viz.blobs.Blobs
         .Failed { .. } => viz.journal.write(.Warn, .Turn, "failed", [log.OwnedField.uint("ms", ms), log.OwnedField.str("why", end.public_error() ?? "")])
     }
     // Restarting the daemon marks a turn whose ending wasn't saved as interrupted.
-    Desk.ended(start.turn, end, trail.changed()) catch { e => viz.journal.write(.Error, .Turn, "its ending wasn't saved", [log.OwnedField.str("why", "$e")]) }
+    Desk.ended(start.turn, end, trail.changed(), branch) catch { e => viz.journal.write(.Error, .Turn, "its ending wasn't saved", [log.OwnedField.str("why", "$e")]) }
 }
 
 /// Ingests any local Markdown image files referenced by `turn` outside `Desk`'s mutex, then rewrites their entries.
@@ -329,11 +361,18 @@ priv fn ingest_for_turn(turn: viz.types.TurnId, cwd: str) needs { Desk, viz.blob
 priv fn play(start: viz.workspace.Start, mut trail: viz.git.Trail) -> viz.protocol.End
     needs { Desk, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Clock, std.sys.Process } fails { sql.Error }
 {
-    let Kept { place, session, link, since } = Pool.open(start.spec.place) catch { viz.workspace.NotOpened { why } => return .Failed { error: why } }
+    let kept = match start.spec {
+        .Some(spec) => Pool.open(spec.place) catch { viz.workspace.NotOpened { why } => return .Failed { error: why } }
+        .None => Pool.claim(start.thread, start.harness) ?? return .Failed { error: viz.run.HUNG_UP.clone() }
+    }
+    let Kept { place, session, link, since } = move kept
     defer Pool.keep(Kept { place, session, link, since })
-    session.run(start.spec)
+    if start.spec is .Some(spec) { session.run(spec) } else { session.take_up() }
     loop {
         if std.tasks.scope_cancelled() { session.hung_up() }
+        // Read what was already waiting before this turn's prompt is written, so an earlier unprompted turn in the pipe is
+        // never taken for work on this one.
+        if session.is_ready() { link.look(mut session) }
         if beat(mut session, mut trail, Desk.commands(start.turn), { mut s => link.exchange(mut s) }, { step, change => Desk.follow(start.turn, step, change)? }) is .Some(end) {
             return end
         }
@@ -369,17 +408,20 @@ priv fn over(mut session: viz.run.Session) -> Option<viz.protocol.End> needs { s
     end
 }
 
-/// Records how a turn went, and what happened to files after its last step.
-fn wrap_up(mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.protocol.End, change: Option<viz.change.Change>)
-    needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error }
+/// Records how a turn went, what happened to files after its last step, and which branch the folder ended on.
+fn wrap_up(
+    mut w: viz.workspace.Workspace, turn: viz.types.TurnId, end: viz.protocol.End,
+    change: Option<viz.change.Change>, branch: Option<Option<viz.types.BranchName>>,
+)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error }
 {
     if change is .Some(done) { w.changed(turn, .None, done)? }
-    w.look_around(turn)?
+    if branch is .Some(seen) { w.note_turn_branch(turn, seen)? }
     w.ended(turn, end, now())?
 }
 
 /// Tells the workspace what a connector had to say.
-fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock, viz.git.Git } fails { sql.Error } {
+fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     match note {
         .Message { bot, text, source } => w.deliver_to(bot, text, source, now())?
         .Did { call, outcome } => w.did(call, outcome)?

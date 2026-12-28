@@ -1,0 +1,237 @@
+namespace viz.desktop
+
+fn agent_thread(i: i64, parent: Option<viz.types.ThreadId>, status: viz.protocol.Status) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id: viz.types.ThreadId.new(i)
+        title: "Agent $i"
+        repo: "/code"
+        cwd: "/code"
+        parent
+        harness: viz.types.HarnessName.new("mock")
+        settings: viz.protocol.Tuned { all: [] }
+        bot: .None
+        archived: false
+        updated_at: viz.types.Moment { ms: 0 }
+        status: .Some(status)
+    }
+}
+
+priv fn agents_input(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut app, move msg, mut cmds)
+    cmds
+}
+
+test "desktop lists threads by what they need, and an idle child only in the pane of its parent, which opens it" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    let root = viz.types.ThreadId.new(1)
+    let asking = viz.types.ThreadId.new(3)
+    let idle = viz.types.ThreadId.new(2)
+    app.model.replace_threads([
+        agent_thread(1, .None, .Completed),
+        agent_thread(2, .Some(root), .Completed),
+        agent_thread(3, .Some(root), .Running),
+        agent_thread(4, .None, .Running),
+        agent_thread(5, .Some(viz.types.ThreadId.new(4)), .Running),
+    ], [])
+    app.model.threads[4].machine = .Some(viz.types.MachineName.new("laptop"))
+    app.model.waiting = [asking]
+    app.model.created(root)
+    let sink = ui.Cmds.new<Msg>()
+    app.editor.set_text("notes")
+
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let workspace = ui.key("root").child("workspace")
+    let list = workspace.child("sidebar").child("sb_list")
+    let order = [list.child("head-Needs you"), list.child("thr-$asking"), list.child("head-Working"), list.child("thr-4"), list.child("thr-5"),
+        list.child("head-Recent"), list.child("thr-$root"), list.child("more_wrap")]
+    let rects = [scene.rect_of(id) ?? fail std.NotFound {} for id in order]
+    for i in 1..rects.len() { assert rects[i].y >= rects[i - 1].y + rects[i - 1].h }
+    assert rects[3].h == 28.0 && rects[4].h == 44.0
+    let parent = scene.rect_of(order[3].child("top").child("title")) ?? fail std.NotFound {}
+    let child = scene.rect_of(order[4].child("top").child("title")) ?? fail std.NotFound {}
+    assert child.x - parent.x == 16.0
+    assert scene.rect_of(list.child("thr-$idle")) is .None
+
+    // Somebody asks, so a line above the composer leads to all of them.
+    scene.input_with(mut app, .Activate { id: workspace.child("center").child("agents").child("dock").child("summary") }, draw, agents_input)
+    assert app.inspector is .Session
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let pane = workspace.child("inspector").child("sess_root").child("sess_body").child("agents")
+    let body = workspace.child("inspector").child("sess_root").child("sess_body")
+    assert scene.rect_of(body.child("stats")) is .None && scene.rect_of(body.child("actions")) is .None
+    scene.input_with(mut app, .Activate { id: body.child("more") }, draw, agents_input)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(body.child("stats").child("Thread")) is .Some && scene.rect_of(body.child("actions")) is .Some
+    scene.input_with(mut app, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { ctrl: true } }, draw, agents_input)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(body.child("stats")) is .None
+    let first = scene.rect_of(pane.child("agent-$asking")) ?? fail std.NotFound {}
+    let second = scene.rect_of(pane.child("agent-$idle")) ?? fail std.NotFound {}
+    assert first.h == 28.0 && second.y > first.y
+    assert scene.rect_of(workspace.child("center").child("agents")) is .None
+    scene.input_with(mut app, .Activate { id: pane.child("agent-$idle") }, draw, agents_input)
+    assert app.model.active == .Some(idle) && app.editor.is_empty()
+    update(mut app, .SelectThread(root), mut sink)
+    assert app.editor.text() == "notes"
+
+    // The rest of the threads are one click away.
+    scene.input_with(mut app, .Activate { id: list.child("more_wrap").child("more") }, draw, agents_input)
+    assert app.picker is .Some(PickerState { menu: .Threads, .. })
+}
+
+test "completed tool groups stop at a failure, live tool, or response" {
+    let read: viz.transcript.Entry = .Tool { id: acp.ToolCallId.new("read"), act: .Other { title: "Read" }, status: .Completed }
+    let entries: Vec<viz.transcript.Entry> = [
+        read.clone(), read.clone(),
+        .Tool { id: acp.ToolCallId.new("error"), act: .Other { title: "Error" }, status: .Failed },
+        read.clone(),
+        .Tool { id: acp.ToolCallId.new("pending"), act: .Other { title: "Pending" }, status: .Pending },
+        read.clone(), .Text { text: "Working" }, read.clone(),
+    ]
+    assert viz.session.client.routine_count(entries, 0) == 2
+    assert viz.session.client.routine_count(entries, 2) == 0
+    assert viz.session.client.routine_count(entries, 3) == 1
+    assert viz.session.client.routine_count(entries, 5) == 1
+    assert viz.session.client.routine_count(entries, 7) == 1
+}
+
+test "desktop shows background work under Subagents in the Session pane, stops a terminal, and keeps detached subagents Working" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+            let app = start_app("/repo")?
+            watch(mut app)
+            let _ = app.editor.insert("background sleep 60")
+            step(mut app, .Send { hurry: false })
+            step(mut app, .SetInspector(.Session))
+            app.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+
+            let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            let shell = ui.FakeShell {}
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            let body = ui.key("root").child("workspace").child("inspector").child("sess_root").child("sess_body")
+            let bg = body.child("background")
+            let row = bg.child("bg-terminal-left-1")
+            let stop_btn = row.child("stop")
+            assert scene.rect_of(row) is .Some && scene.rect_of(stop_btn) is .Some
+
+            // Clicking the stop button dispatches StopWork and clears the Background section.
+            scene.input_with(mut app, .Activate { id: stop_btn }, draw, agents_input)
+            flush_sync(mut app)
+            watch(mut app)
+            let after = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            after.prefer(.Instant)
+            let _ = after.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert after.rect_of(bg) is .None
+
+            // Detached subagent outlives its turn as Working under Subagents, and Background stays hidden.
+            step(mut app, .NewThread)
+            let _ = app.editor.insert("detach sleep 60")
+            step(mut app, .Send { hurry: false })
+            assert viz.session.client.subagents(app.model).any({ one => one.title == "Look further" && one.state == "Working" })
+            let subagents_scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            subagents_scene.prefer(.Instant)
+            let _ = subagents_scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert subagents_scene.rect_of(body.child("agents")) is .Some && subagents_scene.rect_of(bg) is .None
+        }
+    }
+}
+
+test "desktop shows the open thread's schedule, updates when it changes, and cancels only reminders" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
+        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
+    } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", r#"detect_harnesses = false
+default_harness = "mock"
+[harnesses.mock]
+name = "Mock Code"
+command = ["mock"]
+[bots.keeper]
+harness = "mock"
+[[bots.keeper.schedule]]
+name = "tidy"
+cron = "0 3 * * *"
+prompt = "Tidy up"
+"#)?
+        let config = viz.config.load("/config.toml", "/")?
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+            let app = start_app("/repo")?
+            watch(mut app)
+            app.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+            step(mut app, .SetInspector(.Session))
+            let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            let shell = ui.FakeShell {}
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            let body = ui.key("root").child("workspace").child("inspector").child("sess_root").child("sess_body")
+            let tidy = app.model.timers.find({ one => one.timer.prompt == "Tidy up" }) ?? fail std.NotFound {}
+            assert scene.rect_of(body.child("scheduled")) is .Some
+            let bot_row = body.child("scheduled").child("sched-${tidy.timer.id}")
+            assert scene.rect_of(bot_row) is .Some && scene.rect_of(bot_row.child("cancel")) is .None
+
+            // Another client's reminder appears at once, and its cancel button removes it.
+            step(mut app, .NewThread)
+            let _ = app.editor.insert("hi")
+            step(mut app, .Send { hurry: false })
+            watch(mut app)
+            let thread = app.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Remind { when: "1h30m", prompt: "Check\nlogs" } })?
+            watch(mut app)
+            app.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+            let shown = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            shown.prefer(.Instant)
+            let _ = shown.step_with(app, mut shell, ui.OutlineText {}, draw)
+            let check = app.model.timers.find({ one => one.timer.prompt == "Check\nlogs" }) ?? fail std.NotFound {}
+            let row = body.child("scheduled").child("sched-${check.timer.id}")
+            let cancel = row.child("cancel")
+            assert shown.rect_of(row) is .Some && shown.rect_of(cancel) is .Some
+            shown.input_with(mut app, .Activate { id: cancel }, draw, agents_input)
+            flush_sync(mut app)
+            watch(mut app)
+            let after_cancel = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            after_cancel.prefer(.Instant)
+            let _ = after_cancel.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert after_cancel.rect_of(body.child("scheduled")) is .None
+
+            // One forgotten by someone else vanishes too, and one that fires leaves the schedule.
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Remind { when: "2h", prompt: "Later" } })?
+            watch(mut app)
+            let .Timers { timers, .. } = viz.client.Daemon.ask(.Timers)? else { assert false; return }
+            let later = timers.find({ one => one.thread == .Some(thread) && one.timer.prompt == "Later" }) ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.Forget { timer: later.timer.id, on: .None })?
+            watch(mut app)
+            let gone = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            gone.prefer(.Instant)
+            let _ = gone.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert gone.rect_of(body.child("scheduled")) is .None
+
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Remind { when: "3h", prompt: "Soon" } })?
+            watch(mut app)
+            let upcoming = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            upcoming.prefer(.Instant)
+            let _ = upcoming.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert upcoming.rect_of(body.child("scheduled")) is .Some
+            std.sim.ClockCtrl.advance(14_400_000_000_000)
+            watch(mut app)
+            let fired = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            fired.prefer(.Instant)
+            let _ = fired.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert fired.rect_of(body.child("scheduled")) is .None
+        }
+    }
+}

@@ -1,0 +1,82 @@
+namespace viz.session.client
+
+priv fn scheduled_timer(id: i64, thread: i64, due_ms: i64, prompt: str, repeat: Option<viz.protocol.Repeat> = .None) -> viz.protocol.Timer {
+    viz.protocol.Timer {
+        id: viz.types.TimerId.new(id), thread: viz.types.ThreadId.new(thread),
+        due_at: viz.types.Moment { ms: due_ms }, repeat: repeat.clone(), prompt: prompt.clone(),
+    }
+}
+
+test "the open thread's timers are one row each with short due words and one-line words" {
+    let model = viz.session.Model {}
+    let now = viz.types.Moment { ms: 1_000_000 }
+    assert scheduled_rows(model, now).is_empty()
+
+    let thread = viz.types.ThreadId.new(1)
+    model.active = .Some(thread)
+    model.threads = [viz.protocol.Thread {
+        id: thread, title: "t", repo: "/w", cwd: "/w", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+        updated_at: now, status: .Some(.Running),
+    }]
+    let cron = viz.timer.Cron.parse("0 9 * * *") catch { _ => fail std.NotFound {} }
+    model.timers = [
+        viz.protocol.Scheduled { timer: scheduled_timer(7, 1, now.ms + 300_000, "Check logs"), thread: .Some(thread) },
+        viz.protocol.Scheduled {
+            timer: scheduled_timer(8, 1, now.ms + 5_400_000, "  Tidy   the\nworkspace  ", .Some(viz.protocol.Repeat { name: "nightly", cron })),
+            thread: .Some(thread),
+        },
+        viz.protocol.Scheduled { timer: scheduled_timer(9, 2, now.ms + 60_000, "Other thread"), thread: .Some(viz.types.ThreadId.new(2)) },
+        viz.protocol.Scheduled {
+            timer: scheduled_timer(10, 1, now.ms + 120_000, "Remote"),
+            thread: .Some(thread), machine: .Some(viz.types.MachineName.new("laptop")),
+        },
+    ]
+    let rows = scheduled_rows(model, now)
+    assert rows == [
+        ScheduledRow { timer: viz.types.TimerId.new(7), due: "in 5m", prompt: "Check logs", can_cancel: true, machine: .None },
+        ScheduledRow { timer: viz.types.TimerId.new(8), due: "in 1h 30m", prompt: "Tidy the workspace", can_cancel: false, machine: .None },
+        ScheduledRow { timer: viz.types.TimerId.new(10), due: "in 2m", prompt: "Remote", can_cancel: true, machine: .Some(viz.types.MachineName.new("laptop")) },
+    ]
+    // A machine out of sight isn't shown stale.
+    model.silent = [viz.types.MachineName.new("laptop")]
+    assert [row.timer for row in scheduled_rows(model, now)] == [viz.types.TimerId.new(7), viz.types.TimerId.new(8)]
+
+    assert cancel_request(rows[0].timer, rows[0].machine.clone()) == .Forget { timer: viz.types.TimerId.new(7), on: .None }
+    assert cancel_request(rows[2].timer, rows[2].machine.clone()) == .Forget { timer: viz.types.TimerId.new(10), on: .Some(viz.types.MachineName.new("laptop")) }
+    // Repeating timers from a bot's config are cancelled in the config, not here.
+    assert !rows[1].can_cancel
+}
+
+test "due words stay short, long prompts are one line and cut, and SessionFacts carries them" {
+    let now = viz.types.Moment { ms: 1_000_000 }
+    assert due_text(viz.types.Moment { ms: now.ms - 1 }, now) == "now"
+    assert due_text(viz.types.Moment { ms: now.ms }, now) == "now"
+    assert due_text(viz.types.Moment { ms: now.ms + 30_000 }, now) == "in <1m"
+    assert due_text(viz.types.Moment { ms: now.ms + 60_000 }, now) == "in 1m"
+    assert due_text(viz.types.Moment { ms: now.ms + 3_600_000 }, now) == "in 1h"
+    assert due_text(viz.types.Moment { ms: now.ms + 2 * 86_400_000 + 1 }, now) == "in 2d"
+    let long = std.text.repeat("word ", 30)
+    let cut = one_line(long)
+    assert cut.len() <= 72 && cut.ends_with("…") && !cut.contains("\n")
+    assert one_line("  a\n b\t c  ") == "a b c"
+
+    let thread = viz.types.ThreadId.new(1)
+    let model = viz.session.Model { active: .Some(thread), threads: model_thread(thread, .Some(.Running)) }
+    model.see_timers([viz.protocol.Scheduled {
+        timer: scheduled_timer(4, 1, now.ms + 120_000, "Ping"), thread: .Some(thread),
+    }])
+    let facts = session_facts(model, "/", now: now)
+    assert facts.scheduled.len() == 1 && facts.scheduled[0].due == "in 2m" && facts.scheduled[0].prompt == "Ping"
+    assert session_facts(model, "/", chat: true, now: now).scheduled.len() == 1
+    model.see_timers([])
+    assert session_facts(model, "/", now: now).scheduled.is_empty()
+}
+
+priv fn model_thread(id: viz.types.ThreadId, status: Option<viz.protocol.Status>) -> Vec<viz.protocol.Thread> {
+    [viz.protocol.Thread {
+        id, title: "t", repo: "/w", cwd: "/w", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+        updated_at: viz.types.Moment { ms: 0 }, status,
+    }]
+}

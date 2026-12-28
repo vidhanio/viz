@@ -205,6 +205,13 @@ priv const TOOLS: str = r#"
 CREATE INDEX entries_tools ON entries(turn) WHERE json_extract(body, '$.kind') = 'tool';
 "#
 
+/// What a turn `ran` on is a `viz.protocol.Ran`, kept where it isn't what the turn before it ran on. A seat that `lost` its session has
+/// another one, and no turn has said so yet.
+priv const RAN: str = r#"
+ALTER TABLE turns ADD COLUMN ran TEXT;
+ALTER TABLE seats ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -230,5 +237,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 16, name: "blobs", up: BLOBS.clone() },
         sql.Migration { version: 17, name: "trees", up: TREES.clone() },
         sql.Migration { version: 18, name: "tools", up: TOOLS.clone() },
+        sql.Migration { version: 19, name: "ran", up: RAN.clone() },
     ]
 }

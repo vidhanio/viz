@@ -1,5 +1,5 @@
 /// Shared question / permission form state driven by `viz.session.Form` and `viz.session.edit.Editor`.
-/// Both the terminal (`viz.screen`) and desktop (`viz.gui`) frontends present and interact with this
+/// Both the terminal (`viz.screen`) and desktop (`viz.desktop`) frontends present and interact with this
 /// without duplicating validation or answer encoding.
 namespace viz.session.client
 
@@ -76,7 +76,7 @@ pub fn Asking.sync_typed(mut a: Asking) {
     if a.typing() { a.form.fields[a.form.at].text = a.editor.text() }
 }
 
-/// Sets the active text/number field directly (convenient for GUI text inputs).
+/// Sets the active text/number field directly (convenient for desktop text inputs).
 pub fn Asking.set_text(mut a: Asking, text: str) {
     if a.typing() {
         a.editor.set_text(text)

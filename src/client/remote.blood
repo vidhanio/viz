@@ -44,7 +44,8 @@ pub layer Daemon.Remote(machine: viz.types.MachineName, room: str): Daemon
         put_over(dial(machine, room)?, move request)?
     }
     fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(dial(machine, room)?, digest, true)? }
-    fn listen(on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, on)? }
+    fn listen(on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, std.u64.MAX, on)? }
+    fn listen_until(until: u64, on: |News| -> bool) fails { Error } { listen_over(dial(machine, room)?, until, on)? }
 }
 
 priv fn dial(machine: viz.types.MachineName, room: str) -> std.os.Fd needs { Ssh, std.sys.Unix } fails { Error } {

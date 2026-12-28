@@ -1,0 +1,113 @@
+namespace viz.desktop
+
+priv fn all_brands() -> Vec<Brand> { [.Claude, .Codex, .OpenCode, .Pi, .Omp, .Dsh, .Agy] }
+
+priv fn alpha_at(img: DecodedImage, x: u64, y: u64) -> u8 {
+    img.pixels[(y * img.w.to_u64() + x) * 4u64 + 3u64]
+}
+
+priv fn rgb_at(img: DecodedImage, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w.to_u64() + x) * 4u64
+    (img.pixels[at], img.pixels[at + 1u64], img.pixels[at + 2u64])
+}
+
+priv fn has_colour(img: DecodedImage, colour: (u8, u8, u8)) -> bool {
+    for i in 0..img.w.to_u64() * img.h.to_u64() {
+        let x = i % img.w.to_u64()
+        let y = i / img.w.to_u64()
+        if alpha_at(img, x, y) == 255u8 && rgb_at(img, x, y) == colour { return true }
+    }
+    false
+}
+
+test "every mark is square, fills most of its box and is centred within a pixel" {
+    let ids = ["claude", "codex", "opencode", "pi", "omp", "dsh", "agy"]
+    let brands = all_brands()
+    assert brands.len() == ids.len()
+    for i in 0..brands.len() { assert Brand.parse(ids[i]) == .Some(brands[i]) }
+    for brand in brands {
+        for dark in [false, true] {
+            let img = render_brand(brand, 256u32, dark) ?? fail std.NotFound {}
+            assert img.w == 256u32 && img.h == 256u32 && img.pixels.len() == 256u64 * 256u64 * 4u64
+            let min_x = 256u64
+            let min_y = 256u64
+            let max_x = 0u64
+            let max_y = 0u64
+            let lit = false
+            for i in 0..256u64 * 256u64 {
+                let x = i % 256u64
+                let y = i / 256u64
+                if alpha_at(img, x, y) > 0u8 {
+                    lit = true
+                    min_x = std.num.min(min_x, x)
+                    max_x = std.num.max(max_x, x)
+                    min_y = std.num.min(min_y, y)
+                    max_y = std.num.max(max_y, y)
+                }
+            }
+            assert lit
+            let bw = max_x - min_x + 1u64
+            let bh = max_y - min_y + 1u64
+            let longest = std.num.max(bw, bh)
+            assert longest >= 220u64 && longest <= 231u64
+            let cx = (min_x + max_x + 1u64).to_f32() * 0.5
+            let cy = (min_y + max_y + 1u64).to_f32() * 0.5
+            assert std.f32.abs(cx - 128.0) <= 1.0 && std.f32.abs(cy - 128.0) <= 1.0
+        }
+    }
+}
+
+test "marks keep their official colours, light and dark variants, and drop to the exact device pixels" {
+    for brand in all_brands() {
+        let img = render_brand(brand, 17u32, true) ?? fail std.NotFound {}
+        assert img.w == 17u32 && img.h == 17u32 && img.pixels.len() == 17u64 * 17u64 * 4u64
+        assert alpha_at(img, 0u64, 0u64) == 0u8 && alpha_at(img, 16u64, 16u64) == 0u8
+        let lit = false
+        for i in 0..17u64 * 17u64 { if alpha_at(img, i % 17u64, i / 17u64) > 0u8 { lit = true } }
+        assert lit
+    }
+    assert has_colour(render_brand(.Codex, 64u32, false) ?? fail std.NotFound {}, (0u8, 0u8, 0u8))
+    assert has_colour(render_brand(.Codex, 64u32, true) ?? fail std.NotFound {}, (255u8, 255u8, 255u8))
+    assert has_colour(render_brand(.Dsh, 64u32, true) ?? fail std.NotFound {}, (0x4du8, 0x6bu8, 0xfeu8))
+    assert has_colour(render_brand(.Claude, 64u32, true) ?? fail std.NotFound {}, (0xd9u8, 0x77u8, 0x57u8))
+    let dark = render_brand(.OpenCode, 100u32, true) ?? fail std.NotFound {}
+    assert alpha_at(dark, 50u64, 32u64) == 0u8
+    assert rgb_at(dark, 50u64, 60u64) == (0x4bu8, 0x4bu8, 0x4bu8)
+    let light = render_brand(.OpenCode, 100u32, false) ?? fail std.NotFound {}
+    assert alpha_at(light, 50u64, 32u64) == 0u8
+    assert rgb_at(light, 50u64, 60u64) == (0xd2u8, 0xd2u8, 0xd2u8)
+    assert mark_px(16.0, 2.0) == 32u32 && mark_px(14.0, 1.5) == 21u32 && mark_px(0.1, 1.0) == 1u32
+}
+
+test "averaging down keeps edges clean over transparent ink" {
+    let pixels: Vec<u8> = [255u8, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let one = average_down(DecodedImage { w: 2u32, h: 2u32, pixels }, 1u32)
+    assert rgb_at(one, 0u64, 0u64) == (255u8, 0u8, 0u8) && alpha_at(one, 0u64, 0u64) == 64u8
+    let opaque: Vec<u8> = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+    let mixed = average_down(DecodedImage { w: 2u32, h: 2u32, pixels: opaque }, 1u32)
+    assert rgb_at(mixed, 0u64, 0u64) == (128u8, 128u8, 128u8) && alpha_at(mixed, 0u64, 0u64) == 255u8
+}
+
+test "a harness with no mark gets a letter" {
+    assert Brand.parse("gemini") is .None && Brand.parse("nope") is .None
+    assert letter_of("mock") == "M" && letter_of("9lives") == "9" && letter_of("cloud") == "C" && letter_of("!!!") == "?"
+}
+
+test "the mark cache keeps what is wanted and retires the rest" {
+    let key = MarkKey { brand: .Claude, px: 16u32, dark: true }
+    let other = MarkKey { brand: .Codex, px: 16u32, dark: true }
+    let cache = MarkCache {}
+    assert cache.sync_wanted([key]) == [key]
+    let blank = DecodedImage { w: 1u32, h: 1u32, pixels: [] }
+    cache.pending.push((key, blank))
+    assert cache.sync_wanted([key]).is_empty()
+    cache.pending.clear()
+    cache.ready.push(MarkTexture { key, id: ui.ImageId { raw: 7u32 }, px: 16u32 })
+    assert cache.find(key) == .Some(ui.ImageId { raw: 7u32 })
+    assert cache.sync_wanted([key]).is_empty()
+    assert cache.sync_wanted([other]) == [other]
+    assert cache.retire == [ui.ImageId { raw: 7u32 }] && cache.ready.is_empty()
+    cache.pending.clear()
+    cache.mark_broken(other)
+    assert cache.sync_wanted([other]).is_empty()
+}

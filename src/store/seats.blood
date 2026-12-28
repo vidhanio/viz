@@ -9,10 +9,15 @@ pub struct Seat {
     pub settings: Vec<viz.settings.Setting> = []
     /// What the owner chose from that.
     pub picks: Vec<viz.settings.Pick> = []
+    /// Its session took the place of one that the harness lost, and no turn ran in it since.
+    pub lost: bool = false
 }
 
+/// Whether the harness lost what was said to it, now that it opened `session`.
+pub fn Seat.loses(s: Seat, session: acp.SessionId) -> bool { s.lost || s.seen is .Some && s.session is .Some(old) && old != session }
+
 @derive(sql.Row)
-priv struct SeatRow { session: Option<str>, seen: Option<viz.types.TurnId>, settings: str, picks: str }
+priv struct SeatRow { session: Option<str>, seen: Option<viz.types.TurnId>, settings: str, picks: str, lost: bool }
 
 /// What a column holds as JSON.
 fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
@@ -21,7 +26,7 @@ fn read<T: std.Json>(text: str) -> T fails { sql.Error } {
 
 pub fn seat(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
     let found = sql"""
-        SELECT CASE WHEN u.undone IS NULL THEN s.session END AS session, CASE WHEN u.undone IS NULL THEN s.seen END AS seen, s.settings, s.picks
+        SELECT CASE WHEN u.undone IS NULL THEN s.session END AS session, CASE WHEN u.undone IS NULL THEN s.seen END AS seen, s.settings, s.picks, s.lost
         FROM seats s LEFT JOIN turns u ON u.id = s.seen WHERE s.thread = $thread AND s.harness = $harness
     """.query_opt<SeatRow>()?
     let .Some(row) = found else { return .None }
@@ -29,6 +34,7 @@ pub fn seat(thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Optio
         session: row.session.map({ move raw => acp.SessionId.new(raw) }), seen: row.seen
         settings: read<Vec<viz.settings.Setting>>(row.settings)?
         picks: read<Vec<viz.settings.Pick>>(row.picks)?
+        lost: row.lost
     })
 }
 
@@ -50,19 +56,19 @@ pub fn save_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, 
     let raw = session.as_str()
     let _ = sql"""
         INSERT INTO seats (thread, harness, session, seen) VALUES ($thread, $harness, $raw, $turn)
-        ON CONFLICT (thread, harness) DO UPDATE SET session = excluded.session, seen = excluded.seen
+        ON CONFLICT (thread, harness) DO UPDATE SET session = excluded.session, seen = excluded.seen, lost = 0
     """.exec()?
 }
 
-/// The harness opened `session` without a turn. Unless it is the one that was there before, it has seen none.
-pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, session: acp.SessionId)
+/// The harness opened `session` without a turn. Unless it is the one that was there before, it has seen none. `lost` says that this one should have.
+pub fn save_warm_session(thread: viz.types.ThreadId, harness: viz.types.HarnessName, session: acp.SessionId, lost: bool = false)
     needs { sql.Db } fails { sql.Error }
 {
     let raw = session.as_str()
     let _ = sql"""
-        INSERT INTO seats (thread, harness, session) VALUES ($thread, $harness, $raw)
+        INSERT INTO seats (thread, harness, session, lost) VALUES ($thread, $harness, $raw, $lost)
         ON CONFLICT (thread, harness) DO UPDATE SET
-            session = excluded.session, seen = CASE WHEN seats.session = excluded.session THEN seats.seen END
+            session = excluded.session, lost = excluded.lost, seen = CASE WHEN seats.session = excluded.session THEN seats.seen END
     """.exec()?
 }
 

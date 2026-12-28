@@ -1,0 +1,107 @@
+namespace viz.desktop
+
+/// The sidebar and the horizontal tabs are two ways to navigate the same workspace.
+fn draw_header(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let width = s.center_width()
+    let bar = ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }
+    v.row("header", bar) { mut v =>
+        lucide_btn(mut v, "sb_tog", .PanelLeft, false, t, .ToggleSidebar)
+        v.describe_click_label("Toggle sidebar")
+        if s.model.current() is .Some(i) && s.model.threads[i].parent is .Some(parent) && s.model.index(parent) is .Some {
+            lucide_btn(mut v, "parent", .ArrowLeft, false, t, .SelectThread(parent))
+            v.describe_click_label("Return to parent thread")
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.row("navigation", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: clip }) { mut v =>
+            if !s.sidebar_open && !s.model.tabs.is_empty() && s.model.active is .Some {
+                draw_tabs(mut v, s, width)
+            } else if s.model.current() is .Some(i) {
+                let thread = s.model.threads[i]
+                let muted = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                if width >= 600.0 {
+                    let repo = std.path.file_name_view(thread.repo) ?? thread.repo
+                    let location = if thread.machine is .Some(m) { "$m · $repo" } else { "$repo" }
+                    let place = fit_label(mut v, location, font_ui(), 160.0)
+                    v.text("repo", place, muted)
+                    v.text("slash", "/", muted)
+                }
+                let title = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_strong) })
+                v.text("title", thread.title, title)
+            } else {
+                let title = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                v.text("title", "New thread", title)
+            }
+        }
+        if s.sidebar_open && s.model.active is .Some {
+            v.on_click(.OpenMenu(.Threads))
+            v.describe_click_label("Switch thread")
+        }
+        if !s.sidebar_open {
+            if s.model.active is .Some {
+                lucide_btn(mut v, "close_tab", .X, false, t, .CloseTab)
+                v.describe_click_label("Close tab")
+            }
+            lucide_btn(mut v, "new_tab", .Plus, false, t, .NewThread)
+            v.describe_click_label("New thread")
+        }
+        if s.model.current() is .Some(i) {
+            let thr = s.model.threads[i]
+            if width >= 810.0 && thr.costs.own is .Some(cost) {
+                let ink = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                v.text("cost", viz.session.cost_text(cost), ink)
+            }
+            lucide_btn(mut v, "details", .SlidersHorizontal, s.details, t, .ToggleDetails)
+            v.describe_click_label("Toggle activity details")
+            let git = s.inspector is .Git
+            let toggle: Msg = .SetInspector(if git { .Closed } else { .Git })
+            if width >= 720.0 && thr.branch is .Some(branch) {
+                let name = fit_label(mut v, "$branch", font_ui_medium(), 112.0)
+                lucide_ghost_btn(mut v, "git", .GitBranch, name, git, t, move toggle)
+            } else {
+                lucide_btn(mut v, "git", .GitBranch, git, t, move toggle)
+            }
+            v.describe_click_label("Toggle Git review")
+        }
+        let session = s.inspector is .Session
+        lucide_btn(mut v, "sess", .Info, session, t, .SetInspector(if session { .Closed } else { .Session }))
+        v.describe_click_label("Toggle session details")
+        lucide_btn(mut v, "cmd", .Command, false, t, .OpenPalette)
+        v.describe_click_label("Command palette")
+    }
+}
+
+priv fn draw_tabs(mut v: ui.View<Msg>, s: App, width: f32) {
+    let t = s.theme
+    let capacity = if width >= 1060.0 { 5u64 } else if width >= 760.0 { 3u64 } else { 1u64 }
+    let end = std.num.max(s.model.tab_index() ?? 0u64, capacity - 1) + 1
+    for ti in end - capacity..std.num.min(end, s.model.tabs.len()) {
+        let tid = s.model.tabs[ti]
+        let active = s.model.active == .Some(tid)
+        let title = if s.model.index(tid) is .Some(i) { s.model.threads[i].title.clone() } else { "#$tid" }
+        let st = v.style(ui.Style {
+            font: font_ui_medium()
+            bg: .Some(if active { t.selected } else { ui.Color.clear() })
+            hover_bg: .Some(t.hover)
+            color: .Some(if active { t.text_strong } else { t.text_muted })
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 0.0)
+        })
+        let name = fit_label(mut v, title, font_ui_medium(), 108.0)
+        v.button_box("tab-$tid", name, .Hug, .Fixed { pt: 28.0 }, st, .SelectThread(tid))
+    }
+}
+
+/// Bound the number of probes even for unusually long titles.
+fn fit_label(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(label, font) <= width { return label.clone() }
+    let lo = 0u64
+    let hi = label.len()
+    let room = width - v.measure_text("…", font)
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if v.measure_text(label[..label.floor_char_boundary(mid)], font) <= room { lo = mid }
+        else { hi = mid - 1 }
+    }
+    "${label[..label.floor_char_boundary(lo)]}…"
+}

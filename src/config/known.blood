@@ -1,0 +1,98 @@
+/// The harnesses viz knows on its own: their names, their marks, and the program to look for on `PATH`.
+namespace viz.config
+
+/// One harness viz knows: what it is called, its brand, and how it is started.
+pub struct Known {
+    pub id: str
+    pub name: str
+    pub brand: str
+    pub command: Vec<str>
+    /// Another program that speaks the same protocol, when the first is absent.
+    pub alternative: Option<Vec<str>> = .None
+}
+
+/// All harnesses viz knows, in the order it lists them.
+pub fn all() -> Vec<Known> {
+    [
+        Known { id: "claude", name: "Claude Code", brand: "claude", command: ["claude-agent-acp"] },
+        Known { id: "codex", name: "Codex", brand: "codex", command: ["codex-acp"] },
+        Known { id: "opencode", name: "OpenCode", brand: "opencode", command: ["opencode", "acp"], alternative: .Some(["opencode2", "acp"]) },
+        Known { id: "omp", name: "Oh My Pi", brand: "omp", command: ["omp", "acp"] },
+        Known { id: "pi", name: "Pi", brand: "pi", command: ["pi-acp"] },
+        Known { id: "dsh", name: "DeepSeek Harness", brand: "dsh", command: ["dsh", "--profile", "acp"] },
+        Known { id: "agy", name: "Antigravity", brand: "agy", command: ["agy", "acp"] },
+        Known { id: "gemini", name: "Gemini CLI", brand: "gemini", command: ["gemini", "--acp"] },
+        Known { id: "cursor", name: "Cursor", brand: "cursor", command: ["cursor-agent", "acp"] },
+        Known { id: "amp", name: "Amp", brand: "amp", command: ["amp-acp"] },
+        Known { id: "goose", name: "Goose", brand: "goose", command: ["goose", "acp"] },
+        Known { id: "copilot", name: "GitHub Copilot", brand: "copilot", command: ["copilot", "--acp"] },
+        Known { id: "qwen", name: "Qwen Code", brand: "qwen", command: ["qwen", "--acp"] },
+        Known { id: "kimi", name: "Kimi", brand: "kimi", command: ["kimi", "acp"] },
+    ]
+}
+
+/// Whether `id` is one of the harnesses viz knows.
+pub fn is_known_id(id: str) -> bool {
+    for known in all() { if known.id == id { return true } }
+    false
+}
+
+/// A harness found on `PATH`.
+pub struct Detected {
+    pub id: str
+    pub name: str
+    pub brand: str
+    pub command: Vec<str>
+}
+
+/// The known harnesses whose program is on `PATH`, with the command to run.
+pub fn detect() -> Vec<Detected> needs { std.sys.Fs, std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("PATH") ?? ""
+    let dirs = std.path.split_paths(raw)
+    let out: Vec<Detected> = []
+    for known in all() {
+        let found = find_program(known.command[0], dirs)
+        let command = if found { known.command.clone() } else {
+            let .Some(alternative) = known.alternative else { continue }
+            if !find_program(alternative[0], dirs) { continue }
+            alternative.clone()
+        }
+        out.push(Detected { id: known.id.clone(), name: known.name.clone(), brand: known.brand.clone(), command })
+    }
+    out
+}
+
+/// The brand of a configured harness, from its command's program first and its id second.
+pub fn brand_for(id: str, command: [str]) -> Option<str> {
+    if !command.is_empty() {
+        let program = std.path.file_name(command[0]) ?? command[0].clone()
+        for known in all() {
+            if program == known.command[0] || known.alternative is .Some(other) && program == other[0] { return .Some(known.brand.clone()) }
+        }
+    }
+    for known in all() { if known.id == id { return .Some(known.brand.clone()) } }
+    .None
+}
+
+priv fn find_program(program: str, dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    if program.contains("/") { return runnable(program) }
+    for dir in dirs {
+        if dir.is_empty() {
+            if runnable(std.path.join(".", program)) { return true }
+        } else if runnable(std.path.join(dir, program)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `path` leads to an executable file, following links as a shell would.
+priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let real = std.path.resolve(path)?
+        let meta = std.sys.Fs.stat(real)?
+        meta.kind is .File && (meta.mode & 0o111u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

@@ -1,0 +1,365 @@
+/// Stories for between-turn harness reading, unprompted turns, background work lists, StopWork, and real-process shutdown.
+namespace viz.daemon
+
+priv fn shown_of(thread: viz.types.ThreadId) -> viz.protocol.Reply needs { viz.client.Daemon } fails { viz.client.Error } {
+    viz.client.Daemon.ask(.To { thread, ask: .Show {} })?
+}
+
+test "a harness speaking between turns opens its own turn, never filed under a later prompt, in either version" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        for v1 in [false, true] {
+            viz.store.wipe_for_tests()?
+            let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
+            provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+                let id = sh("new bg")?
+                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let _ = sh("send $id 'background sleep 1; echo ready'")?
+                // Wait until Turn 1 ends and, in v2, the daemon has listened to the shelved harness.
+                let turn1_done = false
+                let _ = try viz.client.Daemon.listen() { news =>
+                    if news is .Changed(.In { thread: t, event: .Turn { turn } }) && t == thread && turn.ending is .Some(_) { turn1_done = true }
+                    if turn1_done && (v1 || ((try shown_of(thread)) is .Ok(.Shown { background: .Some(_), .. }))) { return false }
+                    true
+                }
+                assert turn1_done
+                let .Shown { background, turns, .. } = shown_of(thread)? else { fail std.NotFound {} }
+                assert turns.len() == 1
+                if !v1 {
+                    let work = background ?? fail std.NotFound {}
+                    assert work.len() == 1 && work[0].kind == .Terminal && work[0].title == "sleep 1; echo ready" && work[0].can_stop
+                } else {
+                    assert background is .None
+                }
+
+                // Let the background command finish between turns: it opens Turn 2 with Source.Harness.
+                settle()
+                let .Shown { background: after, turns: all, .. } = shown_of(thread)? else { fail std.NotFound {} }
+                assert all.len() == 2
+                assert all[1].turn.source == .Some(.Harness) && all[1].turn.status() == .Completed
+                assert all[1].entries.any({ e => e is .Text { text } && text.contains("It printed: ready") })
+                if !v1 { assert after == .Some([]) } else { assert after is .None }
+
+                // A later user turn stays separate and clean.
+                let _ = sh("send $id 'afterwards'")?
+                settle()
+                let .Shown { turns: final_turns, .. } = shown_of(thread)? else { fail std.NotFound {} }
+                assert final_turns.len() == 3 && final_turns[2].turn.source is .None
+                assert final_turns[2].entries.any({ e => e is .Text { text } && text.contains("echo: afterwards") })
+                assert !final_turns[2].entries.any({ e => e is .Text { text } && text.contains("ready") })
+            }
+        }
+    }
+}
+
+test "a new turn sent while the shelved harness speaks unprompted keeps them apart" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            let id = sh("new race")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id 'background sleep 0; echo ready'")?
+            // Stop listening when Turn 1 ends, before the shelved harness is polled again.
+            let turn1_done = false
+            let _ = try viz.client.Daemon.listen() { news =>
+                if news is .Changed(.In { thread: t, event: .Turn { turn } }) && t == thread && turn.ending is .Some(_) { turn1_done = true; return false }
+                true
+            }
+            assert turn1_done
+            // The owner sends before the listener runs: the daemon hears the harness first, so its unprompted
+            // work opens its own turn and the owner's prompt gets its own turn after it.
+            let _ = sh("send $id 'afterwards'")?
+            settle()
+            let .Shown { turns, background, .. } = shown_of(thread)? else { fail std.NotFound {} }
+            assert turns.len() == 3
+            assert turns[1].turn.source == .Some(.Harness) && turns[1].turn.status() == .Completed
+            assert turns[1].entries.any({ e => e is .Text { text } && text.contains("It printed: ready") })
+            assert turns[2].turn.source is .None && turns[2].turn.status() == .Completed
+            assert turns[2].entries.any({ e => e is .Text { text } && text.contains("echo: afterwards") })
+            assert !turns[2].entries.any({ e => e is .Text { text } && text.contains("ready") })
+            assert background == .Some([])
+        }
+    }
+}
+
+test "stopping a background terminal between turns, detached subagents updating in place, and a harness dying between turns" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            // 1. Stop a running background terminal between turns via Ask.StopWork: no ghost turn is opened.
+            let id = sh("new stop-bg")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let _ = sh("send $id 'background sleep 60'")?
+            settle()
+            let .Shown { background, turns, .. } = shown_of(thread)? else { fail std.NotFound {} }
+            let work = background ?? fail std.NotFound {}
+            assert turns.len() == 1 && work.len() == 1 && work[0].can_stop
+            let term_id = work[0].id.clone()
+            assert viz.client.Daemon.ask(.To { thread, ask: .StopWork { kind: .Terminal, id: term_id } })? == .Done
+            settle()
+            let .Shown { background: cleared, turns: after_stop, .. } = shown_of(thread)? else { fail std.NotFound {} }
+            assert cleared == .Some([]) && after_stop.len() == 1
+
+            // 2. Detached subagent stays listed in background after Turn 1 ends, then updates Turn 1 in place when it finishes.
+            let sid = sh("new detach-bg")?
+            let sub_thread = viz.types.ThreadId.new(std.num.parse_i64(sid)?)
+            let _ = sh("send $sid 'detach sleep 1; echo found'")?
+            let saw_sub_bg = false
+            let _ = try viz.client.Daemon.listen() { _news =>
+                if (try shown_of(sub_thread)) is .Ok(.Shown { turns, background: .Some(items), .. }) && turns.len() == 1 && turns[0].turn.ending is .Some(_) {
+                    saw_sub_bg = items.any({ one => one.kind == .Subagent && one.title == "Look further" })
+                    return false
+                }
+                true
+            }
+            assert saw_sub_bg
+            // Attempting to StopWork a subagent is refused.
+            assert viz.client.Daemon.ask(.To { thread: sub_thread, ask: .StopWork { kind: .Subagent, id: "helper-1" } })? is .Refused { .. }
+            settle()
+            let .Shown { background: sub_after, turns: sub_turns, .. } = shown_of(sub_thread)? else { fail std.NotFound {} }
+            assert sub_after == .Some([]) && sub_turns.len() == 1
+            assert sub_turns[0].entries.any({ e => e is .Subagent { status: .Completed, messages, .. } && messages.any({ m => m.text.contains("It printed: found") }) })
+
+            // 3. Harness dying between turns clears background cleanly without opening a failed turn, and the next prompt starts fresh.
+            let did = sh("new die-bg")?
+            let die_thread = viz.types.ThreadId.new(std.num.parse_i64(did)?)
+            let _ = sh("send $did 'background sleep 1; kill $$PPID'")?
+            settle()
+            let .Shown { background: dead_bg, turns: dead_turns, .. } = shown_of(die_thread)? else { fail std.NotFound {} }
+            assert dead_bg is .None && dead_turns.len() == 1 && dead_turns[0].turn.status() == .Completed
+            let _ = sh("send $did 'back online'")?
+            settle()
+            let .Shown { turns: recovered, .. } = shown_of(die_thread)? else { fail std.NotFound {} }
+            assert recovered.len() == 2 && recovered[1].turn.status() == .Completed
+        }
+    }
+}
+
+/// Real v2 harness shell script for end-to-end process/task concurrency tests.
+priv const V2_BG_AGENT: str = r#"
+echo $$ >>"${0%/*}/pids"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+upd() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":%s}}\n' "$1"; }
+n=0
+while read -r line; do
+  id=${line#*'"id":'}; id=${id%%[,\}]*}
+  case $line in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":2,"info":{"name":"v2bg","version":"1"},"capabilities":{"session":{"prompt":{},"options":{}}}}';;
+    *'"session/new"'*) answer "$id" '{"sessionId":"s","configOptions":[],"availableCommands":[]}';;
+    *'"session/resume"'*)
+      upd '{"sessionUpdate":"state_update","state":"idle","background":[]}'
+      answer "$id" '{"configOptions":[],"availableCommands":[]}';;
+    *'"session/close"'*) answer "$id" '{}'; exit 0;;
+    *'"terminal/cancel"'*)
+      if test -n "$large"; then
+        case $line in
+          *"\"terminalId\":\"$large\""*) touch "${0%/*}/received";;
+          *) exit 1;;
+        esac
+      fi
+      answer "$id" '{}'
+      upd '{"sessionUpdate":"terminal_update","terminalId":"t-stop","exitStatus":{"signal":"SIGTERM"},"capabilities":null}'
+      upd '{"sessionUpdate":"state_update","state":"idle","background":[]}';;
+    *'"session/prompt"'*)
+      n=$((n+1))
+      answer "$id" "{\"messageId\":\"u$n\"}"
+      upd "{\"sessionUpdate\":\"user_message\",\"messageId\":\"u$n\",\"content\":[]}"
+      upd '{"sessionUpdate":"state_update","state":"running"}'
+      case $line in
+        *bg-speak*)
+          upd '{"sessionUpdate":"terminal_update","terminalId":"t-speak","command":"build","capabilities":{"cancel":{}}}'
+          upd '{"sessionUpdate":"tool_call_update","toolCallId":"t-speak","title":"build","kind":"execute","status":"completed","rawInput":{"command":"build"},"content":[{"type":"terminal","terminalId":"t-speak"}]}'
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"t-speak"}]}'
+          (
+            sleep 0.12
+            printf '%s\n%s\n%s\n%s\n' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"terminal_update","terminalId":"t-speak","exitStatus":{"exitCode":0},"capabilities":null}}}' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"running","background":[]}}}' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"bg1","content":{"type":"text","text":"Build finished"}}}}' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}'
+          ) &;;
+        *bg-stop*)
+          upd '{"sessionUpdate":"terminal_update","terminalId":"t-stop","command":"watch","capabilities":{"cancel":{}}}'
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"t-stop"}]}';;
+        *bg-pressure*)
+          # The cancel request exceeds a pipe. Start reading it only after the client gets its reply.
+          large=$(printf '%098304d' 0)
+          upd "{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$large\",\"capabilities\":{\"cancel\":{}}}"
+          upd "{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"background\":[{\"type\":\"terminal\",\"terminalId\":\"$large\"}]}"
+          i=0
+          while ! test -e "${0%/*}/release"; do
+            i=$((i+1))
+            if test "$i" -gt 250; then exit 1; fi
+            sleep 0.02
+          done;;
+        *bg-die*)
+          upd '{"sessionUpdate":"terminal_update","terminalId":"t-die","command":"doomed","capabilities":{"cancel":{}}}'
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"t-die"}]}'
+          sleep 0.12
+          exit 0;;
+        *bg-wake*)
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}'
+          (
+            sleep 0.12
+            printf '%s\n%s\n%s\n' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"running"}}}' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"w1","content":{"type":"text","text":"old news from before"}}}}' \
+              '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}'
+            touch "${0%/*}/woke"
+          ) &;;
+        *afterwards*)
+          upd '{"sessionUpdate":"agent_message_chunk","messageId":"real","content":{"type":"text","text":"the real answer"}}'
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}';;
+        *bg-linger*)
+          upd '{"sessionUpdate":"terminal_update","terminalId":"t-linger","command":"linger","capabilities":{"cancel":{}}}'
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"t-linger"}]}';;
+        *)
+          upd "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"a$n\",\"content\":{\"type\":\"text\",\"text\":\"ok-$n\"}}"
+          upd '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}';;
+      esac;;
+  esac
+done
+"#
+
+priv fn wait_until(pred: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..200 {
+        if pred() { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn bg_open_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list("/proc/self/fd")?.len() }
+
+priv fn bg_agents_left(dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let left = 0u64
+    for pid in std.text.lines(std.sys.Fs.read_text("$dir/pids")?) {
+        if (try std.sys.Process.kill(std.num.parse_u64(pid)?, 0)) is .Ok(_) { left += 1 }
+    }
+    left
+}
+
+/// Whether the unprompted turn already waiting before the owner's prompt stayed its own turn, and the owner's turn holds only
+/// its own answer.
+priv fn wake_kept_apart(thread: viz.types.ThreadId) -> bool needs { viz.client.Daemon } {
+    let outcome = try shown_of(thread)
+    let .Ok(.Shown { turns, .. }) = outcome else { return false }
+    if turns.len() != 3 { return false }
+    let old = turns[1]
+    let mine = turns[2]
+    old.turn.source == .Some(.Harness) && old.turn.status() == .Completed
+        && old.entries.any({ e => e is .Text { text } && text.contains("old news from before") })
+        && mine.turn.source is .None && mine.turn.status() == .Completed
+        && mine.entries.any({ e => e is .Text { text } && text.contains("the real answer") })
+        && !mine.entries.any({ e => e is .Text { text } && text.contains("old news from before") })
+}
+
+test "the real daemon listens to shelved v2 harnesses, stops background work, reaps dead ones and shuts down cleanly" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, systemd.Notify.None } {
+        let watched = std.sys.Signals.open([.Term])?
+        defer { let _ = try std.sys.Signals.close(move watched) }
+        let environment = std.sys.Env.snapshot()
+        let place = std.r#test.TempDir.with_prefix("viz-bg-serve")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        std.sys.write_text("$dir/agent", V2_BG_AGENT)?
+        std.sys.write_text("$dir/config.toml", "detect_harnesses = false\nusage = false\ndefault_harness = \"sh\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
+        let config = viz.config.load("$dir/config.toml", "/")?
+        let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
+        provide { std.sys.Env.Fixed(move environment), log.File(viz.journal.file(dir)), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
+            viz.store.migrate()?
+            claim(places.socket)?
+            let before = bg_open_files()?
+            let outcome: std.Result<str, viz.client.Error> = .Err(.Down)
+            let ended: Option<()> = .None
+            scope {
+                let client: std.tasks.Task<std.Result<str, viz.client.Error>, std.tasks.NoError> = fork {
+                    let res = provide { viz.client.Daemon.Socket(places.socket) } { try {
+                        arrive()
+                        // 1. Unprompted speech after background terminal exits opens Turn 2 with Source.Harness.
+                        let t1 = starts(dir, "bg-speak")?
+                        let _ = went(t1, "completed")?
+                        assert wait_until() {
+                            (try shown_of(t1)) is .Ok(.Shown { turns, background: .Some(bg), .. })
+                                && turns.len() == 2 && turns[1].turn.source == .Some(.Harness)
+                                && turns[1].turn.status() == .Completed && bg.is_empty()
+                                && turns[1].entries.any({ e => e is .Text { text } && text.contains("Build finished") })
+                        }
+
+                        // 2. Stopping background work between turns reaches the shelved process.
+                        let t2 = starts(dir, "bg-stop")?
+                        let _ = went(t2, "completed")?
+                        assert wait_until() {
+                            (try shown_of(t2)) is .Ok(.Shown { background: .Some(bg), .. }) && bg.len() == 1 && bg[0].id == "t-stop"
+                        }
+                        assert viz.client.Daemon.ask(.To { thread: t2, ask: .StopWork { kind: .Terminal, id: "t-stop" } })? == .Done
+                        assert wait_until() {
+                            (try shown_of(t2)) is .Ok(.Shown { turns, background: .Some(bg), .. }) && bg.is_empty() && turns.len() == 1
+                        }
+
+                        // A full pipe must leave the desk responsive. Later polls deliver the whole request in order.
+                        let slow = starts(dir, "bg-pressure")?
+                        let _ = went(slow, "completed")?
+                        assert wait_until() {
+                            (try shown_of(slow)) is .Ok(.Shown { background: .Some(bg), .. }) && bg.len() == 1 && bg[0].can_stop
+                        }
+                        let .Shown { background: .Some(items), .. } = shown_of(slow)? else { fail viz.client.Error.Down }
+                        assert items[0].id.len() == 98_304
+                        assert viz.client.Daemon.ask(.To { thread: slow, ask: .StopWork { kind: .Terminal, id: items[0].id.clone() } })? == .Done
+                        assert shown_of(t2)? is .Shown { .. }
+                        assert (try std.sys.write_text("$dir/release", "")) is .Ok(_)
+                        assert wait_until() {
+                            (try std.sys.Fs.exists("$dir/received")) is .Ok(true)
+                                && (try shown_of(slow)) is .Ok(.Shown { background: .Some(bg), .. }) && bg.is_empty()
+                        }
+
+                        // 3. Harness dying between turns clears background, opens no failed turn, and recovers on next prompt.
+                        let t3 = starts(dir, "bg-die")?
+                        let _ = went(t3, "completed")?
+                        assert wait_until() {
+                            (try shown_of(t3)) is .Ok(.Shown { background: .Some(bg), .. }) && bg.len() == 1 && bg[0].id == "t-die"
+                        }
+                        assert wait_until() {
+                            (try shown_of(t3)) is .Ok(.Shown { turns, background: .None, .. }) && turns.len() == 1
+                        }
+                        let _ = viz.client.Daemon.ask(.To { thread: t3, ask: .Send { prompt: "recover" } })?
+                        assert went(t3, "completed completed")? == "completed completed"
+
+                        // 4. A whole unprompted turn already waiting before the owner's prompt stays its own turn, and the owner's
+                        // turn ends only after its own answer and holds only that.
+                        let t5 = starts(dir, "bg-wake")?
+                        let _ = went(t5, "completed")?
+                        assert wait_until() { (try std.sys.Fs.exists("$dir/woke")) is .Ok(true) }
+                        let _ = viz.client.Daemon.ask(.To { thread: t5, ask: .Send { prompt: "afterwards" } })?
+                        assert wait_until() { wake_kept_apart(t5) }
+
+                        // 5. Leave a session with background work on the shelf when SIGTERM shuts the daemon down.
+                        let t4 = starts(dir, "bg-linger")?
+                        let _ = went(t4, "completed")?
+                        assert wait_until() {
+                            (try shown_of(t4)) is .Ok(.Shown { background: .Some(bg), .. }) && bg.len() == 1
+                        }
+                        "ok"
+                    } }
+                    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
+                    res
+                }
+                ended = try serve(places, config)
+                outcome = std.tasks.Task.join_ok(move client)
+            }
+            assert outcome? == "ok"
+            assert ended is .Some && bg_agents_left(dir)? == 0 && bg_open_files()? == before
+        }
+    }
+}

@@ -1,0 +1,88 @@
+namespace viz.usage
+
+/// How much of something is used up.
+pub type Percent = u64 where self <= 100
+
+impl std.Show for Percent { fn show(x: Self, mut s: str) { s.push_u64(x) } }
+
+/// One reported window.
+@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+pub struct Window {
+    pub used_percent: Percent
+    /// When it starts over, if the provider said.
+    @std.Json(omit_empty)
+    pub resets_at: Option<viz.types.Moment> = .None
+}
+
+/// Who sells subscriptions whose limits viz can ask about.
+@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(rename_all: "snake_case")
+pub enum Provider { Claude, Codex, Opencode, Agy }
+
+/// What people call it, which is also what its own program is called.
+pub fn Provider.as_str(p: Provider) -> str {
+    match p {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Opencode => "opencode"
+        .Agy => "agy"
+    }
+}
+
+/// What one provider last said of the owner's subscription, or of one group of models in it if each has limits of its own.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Quota {
+    pub provider: Provider
+    /// The provider's own name for the group: `Gemini Models`.
+    @std.Json(omit_empty)
+    pub group: Option<str> = .None
+    @std.Json(omit_empty)
+    pub five_hour: Option<Window> = .None
+    @std.Json(omit_empty)
+    pub weekly: Option<Window> = .None
+    @std.Json(omit_empty)
+    pub monthly: Option<Window> = .None
+    /// When it said so. It may have been silent since.
+    pub updated_at: viz.types.Moment
+}
+
+/// The most bytes of a group's name in a label.
+priv const GROUP_MAX: u64 = 20
+
+/// What to call it where there is little room: `claude`, or `agy Gemini` and `agy Claude/GPT` for groups.
+pub fn Quota.label(q: Quota) -> str {
+    if q.provider is .Opencode { return "Go" }
+    let short = ""
+    let gap = ""
+    for word in std.text.split_whitespace(q.group ?? "") {
+        match std.text.lower(word) {
+            "models" | "model" => {}
+            "and" => if !short.is_empty() { gap = "/" }
+            _ => { short.push("$gap$word"); gap = " " }
+        }
+    }
+    if short.is_empty() { return q.provider.as_str() }
+    if short.len() > GROUP_MAX { short = "${short[..short.floor_char_boundary(GROUP_MAX - 3)]}…" }
+    "${q.provider.as_str()} $short"
+}
+
+/// Only windows the provider reported, in display order.
+pub fn Quota.meters(q: Quota) -> Vec<(str, Window)> {
+    let out: Vec<(str, Window)> = []
+    if q.five_hour is .Some(w) { out.push(("5h", w)) }
+    if q.weekly is .Some(w) { out.push(("7d", w)) }
+    if q.monthly is .Some(w) { out.push(("mo", w)) }
+    out
+}
+
+/// Time until a reported reset. Never infer a fresh allowance from the clock.
+pub fn Window.reset_text(w: Window, now: viz.types.Moment) -> str {
+    let .Some(at) = w.resets_at else { return "" }
+    let left = at.ms - now.ms
+    if left <= 0 { return "due" }
+    let mins = (left + 59_999) / 60_000
+    if mins < 60 { return "${mins}m" }
+    if mins >= 1440 { return "${mins / 1440}d ${mins % 1440 / 60}h" }
+    if mins % 60 == 0 { return "${mins / 60}h" }
+    "${mins / 60}h ${mins % 60}m"
+}

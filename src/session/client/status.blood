@@ -1,4 +1,4 @@
-/// How a client says how things stand, shared by every view. Nothing here knows about a terminal, TUI or GUI.
+/// How a client says how things stand, shared by every view. Nothing here knows about a terminal, TUI or desktop app.
 namespace viz.session.client
 
 /// How a thread is doing, as one sign.
@@ -40,7 +40,7 @@ pub const NEARLY_FULL_PERCENT: u64 = 85
 priv const WARN_PERCENT: u64 = 70
 
 /// How loudly `used` should be shown: danger at `NEARLY_FULL_PERCENT`, warning from 70 percent.
-pub fn limit_tone(used: viz.limits.Percent) -> LimitTone {
+pub fn limit_tone(used: viz.usage.Percent) -> LimitTone {
     if used >= NEARLY_FULL_PERCENT { .Danger } else if used >= WARN_PERCENT { .Warn } else { .Normal }
 }
 
@@ -140,23 +140,44 @@ priv fn score_one(mut m: fuzzy.Matcher, query: str, target: str) -> Option<i64> 
 /// Indices of `titles` that fit `query`, best first, trying each title and then its hint.
 /// An empty query keeps every title in its original order.
 pub fn fuzzy_order(titles: [str], hints: [str], query: str) -> Vec<u64> {
+    fuzzy_order_with_search(titles, hints, [], query)
+}
+
+/// Indices of `titles` whose title, hint or extra search text fit every word in `query`, best first.
+pub fn fuzzy_order_with_search(titles: [str], hints: [str], searches: [str], query: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let n = titles.len()
-    if query.is_empty() {
+    let words = std.text.split_whitespace(query)
+    if words.is_empty() {
         for i in 0..n { out.push(i) }
         return out
     }
     let scores = Vec.filled<i64>(n, 0)
     let matcher = fuzzy.Matcher.new(.Smart)
     for i in 0..n {
-        let score: Option<i64> = match score_one(mut matcher, query, titles[i]) {
-            .Some(value) => .Some(value),
-            .None => if i < hints.len() {
-                score_one(mut matcher, query, hints[i]).map({ move value => value - HINT_PENALTY })
-            } else { .None }
-        }
-        if score is .Some(value) {
-            scores[i] = value
+        let total = 0i64
+        let matched = for word in words {
+            let best: Option<i64> = match score_one(mut matcher, word, titles[i]) {
+                .Some(value) => .Some(value)
+                .None => {
+                    let from_hint: Option<i64> = if i < hints.len() && !hints[i].is_empty() {
+                        score_one(mut matcher, word, hints[i]).map({ move value => value - HINT_PENALTY })
+                    } else { .None }
+                    match from_hint {
+                        .Some(value) => .Some(value)
+                        .None => if i < searches.len() && !searches[i].is_empty() {
+                            score_one(mut matcher, word, searches[i]).map({ move value => value - HINT_PENALTY })
+                        } else { .None }
+                    }
+                }
+            }
+            match best {
+                .Some(value) => total += value
+                .None => break false
+            }
+        } else { true }
+        if matched {
+            scores[i] = total
             out.push(i)
         }
     }
@@ -179,4 +200,21 @@ pub fn ReviewSource.label(s: ReviewSource) -> str {
         .Thread => "Thread"
         .Turn => "Turn"
     }
+}
+
+pub const SPIN_NS: u64 = 120_000_000
+pub const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// One frame for every active mark, even when the terminal skips a beat.
+pub fn spinner(now_ns: u64) -> str { SPINNER[(now_ns / SPIN_NS) % SPINNER.len()].clone() }
+
+/// Never fold a failure, a pending tool or a diff into a completed group.
+pub fn routine_tool(entry: viz.transcript.Entry) -> bool {
+    entry is .Tool { status: .Completed, changes, .. } && changes.is_empty()
+}
+
+pub fn routine_count(entries: [viz.transcript.Entry], start: u64) -> u64 {
+    let end = start
+    while end < entries.len() && routine_tool(entries[end]) { end += 1 }
+    end - start
 }

@@ -1,0 +1,15 @@
+namespace viz.session
+
+test "a model learns each harness's name and brand once, and keeps the first" {
+    let model = Model {}
+    let work = viz.types.HarnessName.new("work")
+    let claude = viz.types.HarnessName.new("claude")
+    model.meet([
+        viz.protocol.Harness { id: work.clone(), name: "Work", brand: .Some("claude") },
+        viz.protocol.Harness { id: claude.clone(), name: "Claude", brand: .None },
+    ])
+    assert model.brand_of(work) == .Some("claude") && model.name_of(work) == "Work"
+    assert model.brand_of(claude) is .None && model.name_of(claude) == "Claude"
+    model.meet([viz.protocol.Harness { id: work.clone(), name: "Other", brand: .Some("codex") }])
+    assert model.name_of(work) == "Work" && model.brand_of(work) == .Some("claude")
+}

@@ -1,0 +1,129 @@
+namespace viz.command
+
+priv fn thread(id: i64, status: Option<viz.protocol.Status>) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id: viz.types.ThreadId.new(id), title: "Fix login", repo: "/w", cwd: "/w/fix", branch: .Some(viz.types.BranchName.new("fix")),
+        harness: viz.types.HarnessName.new("codex"), settings: viz.protocol.Tuned { all: [] }, parent: .Some(viz.types.ThreadId.new(3)), bot: .None,
+        archived: false, updated_at: viz.types.Moment { ms: 0 }, status,
+    }
+}
+
+priv fn turn(move how: Option<viz.protocol.End>, words: str) -> viz.protocol.PastTurn {
+    viz.protocol.PastTurn {
+        turn: viz.protocol.Turn {
+            id: viz.types.TurnId.new(31), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 1_000 },
+            ending: (move how).map({ move how => viz.protocol.Ending { how, at: viz.types.Moment { ms: 313_000 } } }),
+        },
+        entries: if words.is_empty() { [] } else { [.Text { text: words.clone() }] },
+    }
+}
+
+priv fn now() -> viz.types.Moment { viz.types.Moment { ms: 9_000 } }
+
+test "a turn is one object: how it went, what it said and what it asks" {
+    let done = summary(thread(7, .Some(.Completed)), [turn(.Some(.Completed), "Done.\n")], [], now())
+    assert done == r#"{"thread":7,"title":"Fix login","turn":31,"status":"completed","reply":"Done.","error":null,"questions":[],"tools":0,"seconds":312}"#
+    let failed = summary(thread(7, .Some(.Failed)), [turn(.Some(.Failed { error: "no model" }), "")], [], now())
+    assert failed.contains(r#""status":"failed","reply":"","error":"no model""#)
+    let new = summary(thread(7, .None), [], [], now())
+    assert new.contains(r#""turn":null,"status":"new""#)
+    let questions = [
+        viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Which?", kind: .Choice { choices: [acp.Choice { id: acp.ChoiceId.new("yes"), name: "Yes", kind: .AllowOnce }] } },
+        viz.protocol.Question { id: viz.types.QuestionId.new(2), text: "What?", kind: .Form { schema: r#"{"type":"object"}"# } },
+        viz.protocol.Question { id: viz.types.QuestionId.new(3), text: "Sign in", kind: .Url { url: "https://forge.test", elicitation_id: acp.ElicitationId.new("p") } },
+    ]
+    let asking = summary(thread(7, .Some(.Running)), [turn(.None, "")], questions, now())
+    assert asking.contains(r#""status":"asking""#) && asking.contains(r#""seconds":8"#)
+    assert asking.contains(r#"{"id":1,"text":"Which?","kind":"choice","choices":[{"id":"yes","name":"Yes"}]}"#)
+    assert asking.contains(r#"{"id":2,"text":"What?","kind":"form","schema":{"type":"object"}}"#)
+    assert asking.contains(r#"{"id":3,"text":"Sign in","kind":"url","url":"https://forge.test"}"#)
+}
+
+test "a question comes before a failure, and a failure before work that goes on" {
+    assert exit_of([.Completed, .New]) == 0
+    assert exit_of([.Completed, .Running]) == WORKING
+    assert exit_of([.Running, .Interrupted]) == FAILED && exit_of([.Cancelled]) == FAILED
+    assert exit_of([.Failed, .Asking]) == ASKING
+}
+
+test "every reply has its own shape" {
+    provide { std.sys.Clock.Fixed } {
+        let seven: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(7))
+        let file = viz.change.File { path: "a", added: 1, removed: 1 }
+        let restored = viz.git.Restored { files: [file.clone()] }
+        let seen = viz.git.Seen.parse("fix:c0ffee:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef") ?? fail std.NotFound {}
+        let checkout = viz.git.Checkout {
+            linked: true, root: "/w/fix", base: .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1 }, local: true, merged: false, noop: false }),
+            upstream: .None, remote: false, uncommitted: [], staged: false, seen,
+            commits: [viz.git.CommitInfo { id: viz.types.CommitId.new("c0ffee"), summary: "Say why", at: viz.types.Moment { ms: 5 } }],
+        }
+        let eventful = turn(.Some(.Completed), "Done.")
+        eventful.entries.push(.Compacted { id: acp.CompactionId.new("c"), state: .Cancelled })
+        eventful.entries.push(.System { event: .Moved { to: viz.types.MachineName.new("desk") } })
+        let replies: Vec<(viz.protocol.Reply, str)> = [
+            (.Done, r#"{"thread":7}"#),
+            (.Harnesses { harnesses: [viz.protocol.Harness { id: viz.types.HarnessName.new("codex"), name: "Codex" }], preferred: .Some(viz.types.HarnessName.new("codex")), machines: [viz.types.MachineName.new("laptop")] },
+                r#"{"harnesses":[{"id":"codex","name":"Codex","default":true}],"machines":["laptop"]}"#),
+            (.Catalogue { catalogue: viz.protocol.Catalogue {
+                revision: 3,
+                preferred: .Some(viz.types.HarnessName.new("codex")),
+                offers: [viz.protocol.Offer {
+                    harness: viz.protocol.Harness { id: viz.types.HarnessName.new("codex"), name: "Codex", brand: .Some("codex") },
+                    settings: .Some([viz.settings.Setting {
+                        key: "model", name: "Model", current: "a", choices: [viz.settings.Choice { value: "a", name: "A" }], id: "model", control: .Select,
+                    }]),
+                    problem: .None,
+                    contexts: [viz.protocol.Context { cwd: "/w", model: "a", settings: [] }],
+                }],
+                machines: [viz.types.MachineName.new("laptop")],
+            } },
+                r#"{"revision":3,"preferred":"codex","offers":[{"harness":{"id":"codex","name":"Codex","brand":"codex"},"settings":[{"key":"model","current":"a","choices":[{"id":"a","name":"A"}]}],"problem":null,"contexts":[{"cwd":"/w","model":"a","settings":[]}]}],"machines":["laptop"]}"#),
+            (.Threads { threads: [thread(7, .Some(.Completed))], silent: [] },
+                r#"{"threads":[{"thread":7,"title":"Fix login","status":"completed","harness":"codex","parent":3,"branch":"fix","dir":"/w/fix","machine":null}],"silent":[]}"#),
+            (.Settings { harness: viz.types.HarnessName.new("codex"), settings: [viz.settings.Setting {
+                key: "model", name: "Model", current: "a", choices: [viz.settings.Choice { value: "a", name: "A" }], id: "model", control: .Select,
+            }] }, r#"{"harness":"codex","settings":[{"key":"model","current":"a","choices":[{"id":"a","name":"A"}]}]}"#),
+            (.Branches { names: [viz.types.BranchName.new("main")] }, r#"{"branches":["main"]}"#),
+            (.Shown { thread: thread(7, .Some(.Completed)), turns: [eventful], questions: [], followup: .None, has_more: true, turn_count: 2, tool_count: 0, undone: 0,
+                background: .Some([viz.protocol.Background { kind: .Terminal, id: "t", title: "build", started_at: viz.types.Moment { ms: 500 }, can_stop: true }]) },
+                r#"{"thread":7,"title":"Fix login","older":31,"turns":[{"turn":31,"prompt":"go","status":"completed","reply":"Done.","error":null,"tools":0,"seconds":312,"events":["Compaction cut off","Moved to desk"]}],"questions":[],"waiting":null,"background":[{"kind":"terminal","id":"t","title":"build","started_at":500,"can_stop":true}]}"#),
+            (.Unsent { prompt: viz.protocol.Written.plain("also this") }, r#"{"thread":7,"prompt":"also this"}"#),
+            (.Undone { prompt: viz.protocol.Written.plain("go"), restored }, r#"{"thread":7,"prompt":"go","files":[{"path":"a","fate":"modified","added":1,"removed":1,"binary":false}],"unknown":0}"#),
+            (.Diff { change: viz.change.Change { files: [file], patch: "p\n" } },
+                r#"{"thread":7,"files":[{"path":"a","fate":"modified","added":1,"removed":1,"binary":false}],"patch":"p\n"}"#),
+            (.Checkout { checkout },
+                r#"{"thread":7,"branch":"fix","base":{"name":"main","ahead":1,"behind":0},"upstream":null,"uncommitted":[],"commits":[{"commit":"c0ffee","summary":"Say why","at_ms":5}],"next":"Merge 1 commit into main","seen":"fix:c0ffee:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef","pr":null}"#),
+            (.Committed { commit: viz.types.CommitId.new("c0ffee") }, r#"{"thread":7,"commit":"c0ffee"}"#),
+            (.Landed { outcome: .Landed { commit: viz.types.CommitId.new("c0ffee") } }, r#"{"thread":7,"commit":"c0ffee"}"#),
+            (.Cleared { removed_worktree: true, deleted_branch: false }, r#"{"thread":7,"removed_worktree":true,"deleted_branch":false}"#),
+            (.Proposed { pr: viz.forge.PullRequest { number: 4, title: "t", url: "u", state: .Open, checks: .NoChecks } }, r#"{"thread":7,"number":4,"url":"u"}"#),
+            (.Drafted { message: "m" }, r#"{"thread":7,"message":"m"}"#),
+            (.DraftedPr { title: "t", body: "b" }, r#"{"thread":7,"title":"t","body":"b"}"#),
+            (.Repos { repos: [viz.protocol.Repo { path: "/w" }] }, r#"{"repos":[{"path":"/w","origin":null}]}"#),
+            (.Timers { timers: [viz.protocol.Scheduled {
+                timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: viz.types.ThreadId.new(9), due_at: viz.types.Moment { ms: 5 }, repeat: .None, prompt: "check" },
+                thread: seven,
+            }], silent: [] }, r#"{"timers":[{"timer":1,"machine":null,"thread":7,"due_ms":5,"repeat":null,"prompt":"check"}],"silent":[]}"#),
+            (.Files { paths: ["a"] }, r#"{"paths":["a"]}"#),
+            (.Hits { hits: [viz.protocol.Hit { thread: viz.types.ThreadId.new(7), title: "t", turn: viz.types.TurnId.new(31), snippet: "s", started_at: viz.types.Moment { ms: 5 } }], silent: [] },
+                r#"{"hits":[{"thread":7,"turn":31,"at_ms":5,"title":"t","snippet":"s"}],"silent":[]}"#),
+            (.Usage { quotas: [viz.usage.Quota { provider: .Claude, five_hour: .Some(viz.usage.Window { used_percent: 42 }), updated_at: viz.types.Moment { ms: 5 } }] },
+                r#"{"quotas":[{"provider":"claude","group":null,"five_hour":{"used_percent":42,"resets_ms":null},"weekly":null,"monthly":null,"updated_ms":5}]}"#),
+        ]
+        for (reply, want) in replies {
+            let got = report(reply.clone(), seven)?
+            assert got == want
+        }
+        assert (try report(.Refused { why: "no" }, seven)) is .Err(_)
+        assert (try report(.Landed { outcome: .Conflicts { files: ["a"] } }, seven)) is .Err(_)
+        assert (try report(.Settings { harness: viz.types.HarnessName.new("codex"), settings: [] }, seven)) is .Err(_)
+        assert report(.Done, .None)? == "{}"
+    }
+}
+
+test "what is not a reply has a shape too" {
+    assert made(thread(7, .None)) == r#"{"thread":7,"title":"Fix login","dir":"/w/fix","branch":"fix","machine":null}"#
+    assert failure("refused", "there is no thread 9") == r#"{"error":{"code":"refused","message":"there is no thread 9"}}"#
+    assert logged(["one"]) == r#"{"lines":["one"]}"#
+    assert outcome(.Some(viz.types.ThreadId.new(7)), "sent") == r#"{"thread":7,"outcome":"sent"}"#
+}

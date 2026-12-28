@@ -1,0 +1,333 @@
+/// Native GPU image loading, aspect-ratio sizing, inline Markdown/attachment rendering,
+/// and click-to-zoom lightbox for `viz.desktop`.
+namespace viz.desktop
+
+/// Maximum logical display dimensions for inline assistant images inside the 840pt column.
+priv const MAX_INLINE_W: f32 = 540.0
+priv const MAX_INLINE_H: f32 = 380.0
+/// Maximum logical display dimensions for user-attached thumbnails inside the 620pt bubble.
+priv const MAX_THUMB_W: f32 = 320.0
+priv const MAX_THUMB_H: f32 = 220.0
+/// Maximum pixel edge uploaded to the GPU (keeps 2x Retina sharp while capping VRAM usage).
+priv const MAX_TEXTURE_PX: u32 = 2048
+/// Maximum number of images retained per thread (bounds GPU memory well below renderer texture slot limits).
+priv const MAX_CACHED_IMAGES: u64 = 32
+
+/// Decoded straight-alpha RGBA8 bitmap queued for upload on the window thread.
+pub struct DecodedImage {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+/// Outcome of a background blob fetch + decode request.
+pub enum FetchOutcome {
+    Ready(DecodedImage)
+    /// Permanent failure (missing blob or invalid/corrupt image bytes).
+    Invalid
+    /// Temporary transport failure (daemon/remote unreachable); eligible for retry on reconnect.
+    Transient
+}
+
+/// One GPU-uploaded texture cached for the active thread.
+pub struct CachedImage {
+    pub digest: viz.blobs.Digest
+    pub id: ui.ImageId
+    pub w: u32
+    pub h: u32
+}
+
+/// Per-window image cache bridging background blob decoding and GPU texture lifetimes.
+pub struct ImageStore {
+    pub wanted: Vec<viz.blobs.Digest> = []
+    pub ready: Vec<CachedImage> = []
+    pub pending: Vec<(viz.blobs.Digest, DecodedImage)> = []
+    pub retire: Vec<ui.ImageId> = []
+    pub inflight: Vec<viz.blobs.Digest> = []
+    pub broken: Vec<viz.blobs.Digest> = []
+}
+
+/// Another number whenever a drawing of images may come out different.
+fn ImageStore.stamp(store: ImageStore) -> u64 {
+    let all = 0u64
+    for img in store.ready { all = std.Hash.hash((all, img.digest.clone(), 0u64)) }
+    for (digest, _) in store.pending { all = std.Hash.hash((all, digest.clone(), 1u64)) }
+    for digest in store.broken { all = std.Hash.hash((all, digest.clone(), 2u64)) }
+    all
+}
+
+fn ImageStore.find_ready(store: ImageStore, digest: viz.blobs.Digest) -> Option<CachedImage> {
+    store.ready.find({ img => img.digest == digest })
+}
+
+fn ImageStore.find_pending(store: ImageStore, digest: viz.blobs.Digest) -> Option<(u32, u32)> {
+    for (d, img) in store.pending {
+        if d == digest { return .Some((img.w, img.h)) }
+    }
+    .None
+}
+
+fn ImageStore.has_known(store: ImageStore, digest: viz.blobs.Digest) -> bool {
+    store.ready.any({ img => img.digest == digest })
+        || store.pending.any({ one => one.0 == digest })
+        || store.inflight.contains(digest)
+        || store.broken.contains(digest)
+}
+
+/// Records a completed background decode result for `digest`.
+/// Discards stale completions for digests no longer wanted by the active thread.
+fn ImageStore.receive(mut store: ImageStore, digest: viz.blobs.Digest, move outcome: FetchOutcome) {
+    store.inflight.retain { d => d != digest }
+    if !store.wanted.contains(digest) { return }
+    if store.ready.any({ img => img.digest == digest }) || store.pending.any({ one => one.0 == digest }) {
+        return
+    }
+    match move outcome {
+        .Ready(img) if img.w > 0 && img.h > 0 && img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4 => {
+            store.pending.push((digest.clone(), move img))
+        }
+        .Ready(_) | .Invalid => if !store.broken.contains(digest) { store.broken.push(digest.clone()) }
+        .Transient => {}
+    }
+}
+
+/// Drops cached textures not in `wanted` (queuing GPU IDs for release) and returns new digests to fetch.
+fn ImageStore.sync_wanted(mut store: ImageStore, wanted: Vec<viz.blobs.Digest>) -> Vec<viz.blobs.Digest> {
+    store.wanted = wanted.clone()
+    let kept_ready: Vec<CachedImage> = []
+    for img in std.mem.take(mut store.ready) {
+        if wanted.contains(img.digest) { kept_ready.push(img.clone()) } else { store.retire.push(img.id) }
+    }
+    store.ready = kept_ready
+    store.pending.retain { one => wanted.contains(one.0) }
+    store.broken.retain { d => wanted.contains(d) }
+    let fetch: Vec<viz.blobs.Digest> = []
+    for digest in wanted {
+        if !store.has_known(digest) {
+            store.inflight.push(digest.clone())
+            fetch.push(digest.clone())
+        }
+    }
+    fetch
+}
+
+/// Queues all remaining GPU texture IDs for release (used on thread reset or window close).
+fn ImageStore.retire_all(mut store: ImageStore) {
+    for img in std.mem.take(mut store.ready) { store.retire.push(img.id) }
+    store.wanted.clear()
+    store.pending.clear()
+    store.inflight.clear()
+    store.broken.clear()
+}
+
+/// Collects up to `MAX_CACHED_IMAGES` picture digests displayed in the active thread, latest first.
+fn collect_thread_images(turns: [viz.protocol.PastTurn]) -> Vec<viz.blobs.Digest> {
+    let wanted: Vec<viz.blobs.Digest> = []
+    let n = turns.len()
+    while n > 0 && wanted.len() < MAX_CACHED_IMAGES {
+        n -= 1
+        let past = turns[n]
+        let e = past.entries.len()
+        while e > 0 && wanted.len() < MAX_CACHED_IMAGES {
+            e -= 1
+            match past.entries[e] {
+                .Text { text } | .Said { text } => {
+                    for digest in viz.session.content.extract_blob_digests(text) {
+                        if wanted.len() >= MAX_CACHED_IMAGES { break }
+                        if !wanted.contains(digest) { wanted.push(digest.clone()) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for a in past.turn.anchors {
+            if wanted.len() >= MAX_CACHED_IMAGES { break }
+            if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) && !wanted.contains(digest) {
+                wanted.push(digest.clone())
+            }
+        }
+    }
+    wanted
+}
+
+/// Computes logical point dimensions fitting inside `(max_w, max_h)` using a single uniform scale factor,
+/// strictly preserving aspect ratio and never upscaling past 1x unless `allow_upscale` is true.
+fn fit_image_size(img_w: u32, img_h: u32, max_w: f32, max_h: f32, allow_upscale: bool = false) -> ui.Size {
+    if img_w == 0 || img_h == 0 || !(max_w > 0.0) || !(max_h > 0.0) {
+        return ui.Size { w: 120.0, h: 80.0 }
+    }
+    let fw = img_w.to_f32()
+    let fh = img_h.to_f32()
+    let sw = max_w / fw
+    let sh = max_h / fh
+    let scale = if sw < sh { sw } else { sh }
+    if !allow_upscale && scale > 1.0 { scale = 1.0 }
+    let w = std.num.max(1.0f32, fw * scale)
+    let h = std.num.max(1.0f32, fh * scale)
+    ui.Size { w, h }
+}
+
+/// Fetches a blob from the daemon and decodes it to straight-alpha RGBA8 on a background worker.
+fn fetch_and_decode_image(digest: viz.blobs.Digest) -> FetchOutcome needs { viz.client.Daemon } {
+    let fetched = try viz.client.Daemon.get_blob(digest)
+    match fetched {
+        .Ok(.Some(blob)) => match try decode_image_bytes(blob.bytes) {
+            .Ok(img) => .Ready(img)
+            .Err(_) => .Invalid
+        }
+        .Ok(.None) => .Invalid
+        .Err(.Down) | .Err(.Lost) | .Err(.Unreachable { .. }) => .Transient
+        .Err(_) => .Invalid
+    }
+}
+
+/// Decodes PNG/JPEG/GIF/WebP bytes and downscales oversized images past `MAX_TEXTURE_PX`.
+fn decode_image_bytes(bytes: [u8]) -> DecodedImage fails { image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    let scaled = if img.w > MAX_TEXTURE_PX || img.h > MAX_TEXTURE_PX {
+        let (w, h) = (img.w.to_u64(), img.h.to_u64())
+        let lim = MAX_TEXTURE_PX.to_u64()
+        let (nw, nh) = if w >= h { (lim, std.num.max(1u64, h * lim / w)) } else { (std.num.max(1u64, w * lim / h), lim) }
+        image.resize(img, nw.to_u32(), nh.to_u32())?
+    } else {
+        img
+    }
+    DecodedImage { w: scaled.w, h: scaled.h, pixels: scaled.pixels }
+}
+
+/// Stable `ui.Id` for the modal lightbox card so focus transfers cleanly on open/close.
+fn lightbox_card_id() -> ui.Id {
+    ui.key("root").child("lightbox_backdrop").child("lightbox_card")
+}
+
+/// Renders an inline Markdown assistant image card (`Block.Image`), clickable to open the lightbox.
+fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.Digest, images: ImageStore, t: Theme) {
+    let caption = std.text.trim(alt)
+    if images.find_ready(digest) is .Some(img) {
+        let size = fit_image_size(img.w, img.h, MAX_INLINE_W, MAX_INLINE_H)
+        let frame = v.style(ui.Style {
+            bg: .Some(t.surface)
+            border_w: 1.0
+            border: .Some(t.border)
+            hover_border: .Some(t.border_focus)
+            corners: .Squircle
+            radius: 10.0
+            clip_children: true
+        })
+        let img_st = v.style(ui.Style { corners: .Squircle, radius: 9.0 })
+        v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+            v.col("card", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
+                v.on_click(.OpenLightbox(.Some((digest.clone(), caption.clone()))))
+                v.image_styled("img", size, img.id, img_st)
+            }
+            v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !caption.is_empty() {
+                    let cap_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+                    v.text("cap", caption, cap_st)
+                }
+                let dim_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                v.text("dim", "${img.w}×${img.h}", dim_st)
+            }
+        }
+        return
+    }
+    // Pending upload (including pure-CPU headless tests), loading, or unavailable fallback card.
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let label = if images.find_pending(digest) is .Some((w, h)) {
+        if caption.is_empty() { "Image · ${w}×${h}" } else { "$caption · ${w}×${h}" }
+    } else if images.broken.contains(digest) {
+        if caption.is_empty() { "Image unavailable" } else { "Image unavailable: $caption" }
+    } else {
+        if caption.is_empty() { "Loading image…" } else { "Loading image: $caption" }
+    }
+    let ink = if images.broken.contains(digest) { t.text_faint } else { t.text_muted }
+    let txt_st = v.style(ui.Style { font: font_meta(), color: .Some(ink) })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card }) { mut v =>
+        lucide_icon(mut v, "tag", .Image, 14.0, t.link)
+        v.text("lbl", label, txt_st)
+    }
+}
+
+/// Renders compact thumbnails for user-attached images inside a prompt bubble, constrained to never overflow 560pt.
+fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], images: ImageStore, t: Theme) {
+    let thumbs: Vec<(viz.blobs.Digest, str, CachedImage)> = []
+    for a in anchors {
+        if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) {
+            if images.find_ready(digest) is .Some(img) && !thumbs.any({ x => x.0 == digest }) {
+                thumbs.push((digest.clone(), a.target.label(), img))
+            }
+        }
+    }
+    if thumbs.is_empty() { return }
+    let count = thumbs.len()
+    let per_w = if count <= 1 { MAX_THUMB_W } else { std.num.min(MAX_THUMB_W, std.num.max(80.0f32, (560.0 - 8.0 * (count - 1).to_f32()) / count.to_f32())) }
+    v.row("thumbs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        for ti in 0..count {
+            let (digest, label, img) = thumbs[ti]
+            let size = fit_image_size(img.w, img.h, per_w, MAX_THUMB_H)
+            let frame = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: 1.0
+                border: .Some(t.border)
+                hover_border: .Some(t.border_focus)
+                corners: .Squircle
+                radius: 8.0
+                clip_children: true
+            })
+            let img_st = v.style(ui.Style { corners: .Squircle, radius: 7.0 })
+            v.col("th-$ti", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
+                v.on_click(.OpenLightbox(.Some((digest.clone(), label.clone()))))
+                v.image_styled("img", size, img.id, img_st)
+            }
+        }
+    }
+}
+
+/// Full-window modal click-to-zoom lightbox overlay for an uploaded image.
+fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption: str) {
+    let t = s.theme
+    let .Some(img) = s.images.find_ready(digest) else { return }
+    let max_w = std.num.max(240.0f32, s.viewport.w - 140.0)
+    let max_h = std.num.max(200.0f32, s.viewport.h - 170.0)
+    let size = fit_image_size(img.w, img.h, max_w, max_h)
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, if t.dark { 0.72 } else { 0.44 }))
+        overlay: true
+        blocks_input: true
+    })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface_raised)
+        border_w: 1.0
+        border: .Some(t.border)
+        corners: .Squircle
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+        shadow_blur: 32.0
+        shadow_dy: 10.0
+        shadow_alpha: if t.dark { 0.52 } else { 0.22 }
+        clip_children: true
+    })
+    let img_st = v.style(ui.Style { corners: .Squircle, radius: 8.0 })
+    v.col("lightbox_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
+        v.on_click(.OpenLightbox(.None))
+        v.col("lightbox_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: card }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
+            v.on_click(.Noop)
+            v.image_styled("img", size, img.id, img_st)
+            v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                let title = if caption.is_empty() { "${img.w}×${img.h}" } else { "$caption · ${img.w}×${img.h}" }
+                let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+                v.text("cap", title, st)
+                lucide_ghost_btn(mut v, "close", .X, "Esc", false, t, .OpenLightbox(.None))
+            }
+        }
+    }
+}

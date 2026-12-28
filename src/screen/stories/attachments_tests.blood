@@ -18,7 +18,7 @@ test "screen offers files after an @, and keeps the one picked whole" (seed: u64
         let config = one_repo_of(seed % 2 == 0)?
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood"] { std.sys.write_text("/repo/$path", "")? }
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "look at @")
@@ -101,7 +101,7 @@ test "screen pastes a picture into the prompt, and shows it in the conversation"
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", red), std.sys.SystemStdio,
     } {
         let config = one_repo_of(seed % 2 == 0)?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "what is ")
@@ -181,7 +181,7 @@ test "screen asks a terminal that can for its clipboard, and the desktop when th
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             s.clipboard.works = true
@@ -240,7 +240,7 @@ test "screen pastes only what it asked for, and not too much, and keeps pictures
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             s.clipboard.works = true
@@ -273,7 +273,7 @@ test "screen renders assistant markdown images inline with Kitty graphics and fa
     } {
         let config = one_repo()?
         std.sys.Fs.write("/repo/preview.png", shot)?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "Look at ![UI preview](preview.png)")

@@ -1,20 +1,19 @@
 # viz
 
 A persistent workspace for coding agents, written in [Blood](https://github.com/anomalyco/blood).
-Use the native desktop GUI (`viz gui`), terminal UI (`viz`), and CLI against the same daemon.
+Use the native desktop app (`viz desktop`), terminal UI (`viz`), and CLI against the same daemon.
 
 ## Try it
 
 On Linux, `nix build` produces `result/bin/viz`, with the compiler from
 [blood-nix](https://github.com/grisetio/blood-nix). In the dev shell you can also run
-`blood build viz.main -o ./viz`. This example assumes `dsh` is installed and configured for ACP.
+`blood build viz.main -o ./viz`. This example assumes `dsh` is installed for ACP; viz finds it on `PATH`.
 
 ```sh
 nix build
 export PATH="$PWD/result/bin:$PATH"
 unset VIZ_CONFIG VIZ_THREAD
 export VIZ_DIR="$(mktemp -d "$HOME/viz-try.XXXXXX")"
-printf '[harnesses.dsh]\ncommand = ["dsh", "--profile", "acp"]\n' > "$VIZ_DIR/config.toml"
 viz serve &
 daemon=$!
 ```
@@ -23,7 +22,7 @@ Once the daemon starts, use the same shell to try a thread. Keep the daemon runn
 
 ```sh
 viz                               # opens the terminal UI, Ctrl+Q returns to the shell
-viz gui                           # opens the native Blood desktop GUI (Ctrl+K command palette)
+viz desktop                       # opens the native Blood desktop app (Ctrl+K command palette)
 id=$(viz new "First thread")
 viz send "$id" "What is in this directory?"
 viz wait "$id"
@@ -32,20 +31,24 @@ viz send --attach shot.png --attach notes.txt "$id" "What is wrong here?"
 viz files scr/edi                 # files whose path fits these letters, best first
 viz search directory
 viz remind --thread "$id" 1h30m "Check again"
+viz run "Run the tests"           # a new thread, its answer, and an exit status that says how it went
 viz watch                         # Ctrl-C stops watching
 kill "$daemon"                    # when finished
 ```
 
 `VIZ_DIR` holds the database, socket, worktrees and bot homes. Use a private directory separate from Rust viz.
-`VIZ_CONFIG` overrides the path to config.toml. Choose a harness with `viz new --harness dsh "Title"` or
-set `default_harness` at the top of your config if there is more than one.
+`VIZ_CONFIG` overrides the path to config.toml. With `dsh` on `PATH`, viz finds it on its own. Write a
+`[harnesses.<id>]` entry to pin its command or add a harness; choose one with `viz new --harness dsh "Title"` or
+`viz new --model dsh/flash "Title"`, or set `default_harness` at the top of your config if there is more than one.
 
 ## Terminal workspace
 
 Run `viz` or `viz tui` with the daemon running. Open agents from the list, or use the switcher. Those that
 need you are at the top, then those that work, then the rest, the latest used first. An agent that another one started is only there while
 it works or needs you; the Session pane (Ctrl+R) of the thread that started it lists all of them. The desktop app has the same list.
-Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the agents running.
+Tabs and drafts belong to this terminal. The tab strip hides when the list already shows every open thread. Below 96 columns
+the list hides by default and the top row counts who is waiting and working. Click the counts for the switcher.
+Closing a tab or quitting leaves the agents running.
 
 | Action | Keys or command |
 |---|---|
@@ -55,7 +58,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Start a thread on another machine | Ctrl+X O or `/machine` |
 | Start it in another repository, move a thread to another machine | `/repo`, `/move` |
 | Choose Here or New worktree | Ctrl+X V or `/worktree` |
-| Move to another harness, or start with one | `/harness` |
+| Switch harness as well as model | `/model` |
 | Every key that follows Ctrl+X | Ctrl+X, then look |
 | Switch agent | Ctrl+X L, type a name, then Enter |
 | Next thread with an open question | Ctrl+X J |
@@ -77,6 +80,7 @@ Tabs and drafts belong to this terminal. Closing a tab or quitting leaves the ag
 | Scroll, return to latest | PgUp / PgDn or wheel, Esc. At the top this brings in older turns |
 | Show thoughts, commands, what tools put out and long changes in full, or a row each | Ctrl+T, `/details` |
 | Toggle agents, session | Ctrl+B, Ctrl+R |
+| Show or hide more in Session | Ctrl+O or click More |
 | Empty the prompt, quit | Ctrl+C, then Ctrl+C or Ctrl+Q |
 
 An attachment is one piece in the prompt: the arrows step over it and Backspace takes all of it. Each can have 20 MiB, and all of a
@@ -93,13 +97,30 @@ What the agent can be called to do is listed under `/` too, marked `(agent)`: on
 any other is sent at once. Where both have a command of the same name viz's own runs, and `//name` calls the agent's. viz knows them
 once the agent ran.
 
-The session pane shows context, cost and how much came from the prompt cache when the agent reports them. When its context is
-compacted, the conversation says so: `Context compacted  180k → 12k`. The pane also shows each plan the agent keeps, of steps or in
-Markdown. In the conversation a plan is a row, and all of it with `/details`.
+Session opens beside the conversation on wide terminals. It shows the thread’s state, context and cost, unfinished plans,
+subagents, background work and the working directory and branch. A Markdown plan stays until the agent drops it. **More** shows the
+thread number, turn and tool counts, tree cost and how much came from the prompt cache when reported. The desktop app keeps thread
+actions there too. When context is compacted, the conversation shows how much changed, for example `Context compacted  180k → 12k`.
+The conversation also has a row for what happened to the thread itself: another harness (`Handed over from Claude Code to Codex · Opus 5.6 →
+6.3 Astra`), another model, effort or mode, a move to another machine, and a session that the harness lost. What you try between two turns
+isn't listed, only what the next turn runs with.
+When a harness reports background terminals or tools, the session pane lists them under **Background** below **Subagents**, with
+how long each has run and a way to stop it where the harness allows that; the section stays hidden when nothing runs or the harness
+doesn't report it. Detached subagents stay in **Subagents** while running. The daemon keeps listening to shelved harnesses between
+turns so background updates arrive as they happen and unprompted agent output opens its own turn rather than being filed under a
+later one. Before it writes a prompt to a warm session it reads what the harness already wrote, so a whole unprompted turn waiting
+in the pipe is not taken for work on the new prompt.
+Under **Background**, **Scheduled** lists the open thread's reminders and repeating timers, one row each: when each is due, what it
+says on one line, and a way to cancel it; it stays hidden when there are none. A repeating timer from a bot's config is cancelled
+in the config, not there. The list updates when a timer is set, fires or is forgotten, in this client or another.
+
+In the conversation, a plan takes one row. Consecutive successful tools with no file changes share a row.
+Ctrl+T or `/details` opens them in full.
 
 With `/details` a tool shows the end of what it put out, up to 80 rows, and a session that the agent started for itself shows what it said. viz
-keeps the last 16 KiB of each and says when there was more. The line under the prompt counts the seconds a turn runs, and `/model` lists the
-models you used last first.
+keeps the last 16 KiB of each and says when there was more. The Working line counts the seconds a turn runs.
+Running marks turn together while in view. With `BLOOD_TERM_GLYPHS=ascii` they stay still as `*`.
+The model picker (`/model`) lists the models by harness, the pairs used last first.
 
 The conversation opens on the latest 50 turns, or fewer if they are very long, and the session pane counts all of them. `viz show 12` does the
 same, and says how to see what came before: `viz show --before 340 12`. Narrow terminals hide sidebars automatically,
@@ -150,6 +171,35 @@ in their diffs; give each its own branch with `viz new --branch` to keep them ap
 
 Every agent is told that it runs in viz, as which thread, and how to have other agents work for it. Harnesses that take a
 system prompt over ACP, such as Claude and Codex, get it there. Others read it above the first prompt of a session.
+
+## Agents and scripts
+
+`viz run "prompt"` starts a thread, gives it the prompt, waits and prints the answer. It takes `viz new`'s options,
+`--detach` to only start it, and `--timeout 10m`. The thread is called after the prompt until its harness names it, and its
+number goes to stderr at once.
+
+```sh
+viz run "Fix the login test"
+viz run --worktree --detach "Try the other parser"    # prints the thread's number
+git diff | viz run -                                  # `-` reads a prompt from stdin
+```
+
+`run` and `wait` exit with 0 when the turn completed, 1 when refused, 2 for a bad command line, 3 when a question is open, 4
+when it failed or was cancelled, and 124 when the time ran out and it still works. In an agent's shell they give up after
+100 seconds unless told otherwise, before the shell tool cuts them off; `viz wait` carries on. An open question is printed
+with the `viz answer` line that answers it, filled in as an example for a form.
+
+A thread made from an agent's shell is a child of that agent's thread, as `VIZ_THREAD` says which one that is.
+
+`--json` goes before or after any command and prints one object, or for `wait` one per thread as each is ready. Errors are
+`{"error":{"code":…,"message":…}}` on stderr, with the code `usage`, `refused`, `down`, `lost`, `unreachable`, `foreign`,
+`confused`, `config` or `io`. Ids are the numbers the CLI takes and times are milliseconds since 1970. Fields are only ever
+added. `viz watch` is the daemon's own format instead, and may change.
+
+```sh
+viz run --json "Which tests are slow?"
+# {"thread":7,"title":"Which tests are slow?","turn":31,"status":"completed","reply":"…","error":null,"questions":[],"tools":14,"seconds":312}
+```
 
 ## Review
 
@@ -224,28 +274,48 @@ the background. A failed refresh leaves the previous result visible.
 `viz undo "$id"` takes back a thread's last turn, and `--from TURN` everything since that turn. Only files those turns changed
 go back, each to how it was before the first of them. If you edited one of these files too, that edit goes with it, and
 `viz redo "$id"` brings everything back until the thread's next turn. Redo is refused if it would lose an edit made after the
-undo. The next prompt starts a fresh session that is told what is left of the conversation. What a turn did outside the
+undo. Until then the conversation ends with `2 turns undone · Redo`, which you can click in the desktop app. The next prompt starts a fresh session that is told what is left of the conversation. What a turn did outside the
 repository's files, or to files Git ignores, isn't undone.
 
 ## Models and harnesses
 
 The line under the prompt shows how the agent is doing, what the next turn runs with, and how much of its context is used:
 `● Claude Code · Opus 5.6 · High · Build` and `42% / 200k`. A choice is kept for the thread, takes effect with its next
-turn, and is where new threads start. viz learns what a harness offers when it first runs.
+turn, and is where new threads start. In the desktop app, harness and model are one selector; in the terminal `/model` picks both.
+Switching model keeps the effort when the new model offers it, and otherwise uses its default. A choice the target does not
+offer is refused.
+
+Each machine asks its configured harnesses, then those it found on `PATH`, what they offer in the background after the
+daemon starts: the default harness first, configured ones before detected ones, and at most two at once, without delaying
+startup. Probes end at once, never send a prompt, and are killed after a time limit. The catalogue is kept in memory and
+refreshed on a config reload or when a session shows different options. Failed probes retry with backoff up to one hour.
+Pickers open from it at once; what depends on the folder or model is corrected when a session answers.
 
 ```sh
-viz harnesses                                      # configured harnesses
+viz models                                         # harness, model, name, default
+viz harnesses                                      # configured and detected harnesses
 viz settings "$id"                                 # what there is to choose
 viz new --harness dsh --model flash --effort high "Small fix"
+viz new --model dsh/astra "Small fix"              # or harness/model without --harness
 viz set "$id" --model pro                          # any part of a name that fits only one
+viz set "$id" --model dsh/pro                     # both harness and model
 viz set "$id" --harness codex                      # carries on there
 viz rename "$id" "Better title"                    # rename, archive, or remove a thread
-viz archive "$id" && viz archive --undo "$id"
+viz archive "$id" && viz archive --undo "$id"      # both take several ids
 viz delete "$id"
 ```
 
 A thread can move between harnesses. Each keeps its own session. The handoff includes the first request and as many recent
 turns as fit in 48 KB, with command outcomes and changed files. A bot's `harness` is only where it starts.
+
+On the daemon's `PATH`, viz finds the harnesses it knows: Claude Code (`claude-agent-acp`), Codex (`codex-acp`),
+OpenCode (`opencode acp`, else `opencode2 acp`), Oh My Pi (`omp acp`), Pi (`pi-acp`), DeepSeek Harness
+(`dsh --profile acp`), Antigravity (`agy acp`), Gemini CLI (`gemini --acp`), Cursor (`cursor-agent acp`), Amp
+(`amp-acp`), Goose (`goose acp`), GitHub Copilot (`copilot --acp`), Qwen Code (`qwen --acp`) and Kimi (`kimi acp`).
+A configured entry with the same id or a known harness's command replaces what was found; other configured entries
+stay. Without `default_harness`, a sole configured harness is the default, or with none configured a sole detected one.
+Set `detect_harnesses = false` to only use the config. The desktop app shows each harness's mark in the prompt selector,
+pickers, Session pane and sidebar, and a letter tile for one without official artwork.
 
 A preset supplies defaults for `viz new --as flash "Small fix"`. Set any of these fields in the config on the machine
 that will run the thread. An explicit flag such as `--effort high` overrides that field. Use `options` for other keys
@@ -259,7 +329,8 @@ effort = "low"
 mode = "build"
 ```
 
-Use `viz wait 12 14 --brief` to see both results once each turn ends or asks a question. Add `--any` for the first one.
+Use `viz wait 12 14 --brief` to see both results once each turn ends or asks a question. Add `--any` for the first one, and
+`--timeout 5m` to stop waiting for them.
 `viz stop --tree 12` stops the thread and its descendants and prints queued follow-ups by thread.
 The session pane, `viz show` and `viz threads` show reported costs. The tree total uses each thread’s latest context report
 once, skips missing costs and keeps currencies separate.
@@ -276,15 +347,16 @@ command = ["claude-agent-acp"]
 idle_timeout = "1h"
 ```
 
-At most eight wait like that. When there are more, the one unused for longest goes first.
+At most eight idle sessions wait like that, and up to eight more stay running (for up to 24 hours) while they have background work.
+When either group is full, the one unused for longest goes first. Undo, move and delete end a thread's session and its background work.
 
 ## Usage limits
 
 If you use a harness with a subscription, viz shows how much of its 5-hour and weekly limits is used, at the foot of the agents and with
-`viz limits`:
+`viz usage`:
 
 ```console
-$ viz limits
+$ viz usage
 claude	5h 42%, resets 2027-01-15 09:00:00	7d 18%, resets 2027-01-19 12:00:00	as of 2027-01-15 06:58:12
 codex	5h 88%	7d -	as of 2027-01-15 06:58:13
 agy Gemini	5h 12%, resets 2027-01-15 09:30:00	7d 40%, resets 2027-01-18 00:00:00	as of 2027-01-15 06:58:15
@@ -293,11 +365,12 @@ agy Gemini	5h 12%, resets 2027-01-15 09:30:00	7d 40%, resets 2027-01-18 00:00:00
 The daemon asks the providers when it starts and every five minutes after that, so nothing ever waits for them. These are their own
 numbers; a `-` means that the provider said nothing of that window. One that can't be reached keeps the numbers it gave last, and `viz logs`
 says why. viz knows Claude, Codex, OpenCode Go and Antigravity, which counts its groups of
-models apart. It only asks about those that you have a harness for, called or running `claude`,
-`codex`, `opencode` or `agy`, and with the login which that program keeps on this machine. To have it ask nobody:
+models apart. It only asks about those that you have written a harness for in the config, called or running `claude`,
+`codex`, `opencode` or `agy`, and with the login which that program keeps on this machine. A harness merely found on
+`PATH` never causes a login to be read or a provider to be called. To have it ask nobody:
 
 ```toml
-usage_limits = false
+usage = false
 ```
 
 ## Other machines
@@ -322,7 +395,8 @@ offline. Take it out of the config, and they go from this list but not from `lap
 `laptop` you can name this one.
 
 In the terminal workspace, `/machine` or Ctrl+X O picks where the next thread runs. The harnesses and models to choose from
-are then the ones that machine has; `viz settings --on laptop` lists them. `/repo` picks one of its repositories. Agents can use `--on` too, and the threads they
+are then the ones that machine has; `viz models --on laptop` and `viz settings --on laptop` list them, and `viz harnesses`
+ends with the machines `--on` takes. `/repo` picks one of its repositories. Agents can use `--on` too, and the threads they
 start are listed under them.
 
 viz on `laptop` runs the agent and keeps its files, conversation and undo history. The viz here lists the thread, passes on
@@ -413,6 +487,30 @@ transcript as interrupted turns. You choose which ones to retry.
 Use Discord's own numeric IDs. `viz show` includes the source, channel and message links. Quotes and requested
 history can include strangers' words, marked as untrusted. Only give trusted people access to a bot that runs
 commands on your machine. Discord has been tested against the local fake. Blood's TLS is still unaudited.
+
+## Shell completions
+
+The Nix package and Home Manager module install live tab completions for bash, zsh, fish and nushell automatically.
+Without Nix, load the script for your shell:
+
+```sh
+# bash (~/.bashrc)
+source <(viz completions bash)
+
+# zsh (~/.zshrc, after compinit)
+source <(viz completions zsh)
+
+# fish (~/.config/fish/completions/viz.fish)
+viz completions fish > ~/.config/fish/completions/viz.fish
+```
+
+```nu
+# nushell (vendor autoload, runs after config.nu and chains onto any existing external completer)
+mkdir ($nu.data-dir | path join vendor/autoload)
+viz completions nushell | save -f ($nu.data-dir | path join vendor/autoload/viz.nu)
+```
+
+Completions query the running daemon with a short deadline and fall back to static commands, options and paths when nothing answers.
 
 ## Home Manager
 

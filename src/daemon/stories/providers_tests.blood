@@ -16,7 +16,7 @@ layer Provider(dir: str): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
     }
 }
 
-priv fn provide_limits(dir: str, servers: std.sync.Channel<http.BoundServer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn provide_usage(dir: str, servers: std.sync.Channel<http.BoundServer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let taken = servers.try_recv()
     let .Ok(server) = move taken else { return }
     provide { Provider(dir), http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
@@ -40,48 +40,49 @@ priv fn ask_again(dir: str, provider: str) -> bool needs { std.sys.Clock, std.sy
 }
 
 /// What the daemon knows now, as `claude 42/18 codex 90/-`, and whether it took its time to say so.
-priv fn known_limits() -> str needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
+priv fn known_usage() -> str needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
     let start = std.sys.Clock.now()
-    let .Limits { quotas } = viz.client.Daemon.ask(.Limits)? else { return "no limits" }
+    let .Usage { quotas } = viz.client.Daemon.ask(.Usage)? else { return "no limits" }
     if std.sys.Clock.now() - start > 1_000_000_000 { return "slow" }
-    shown_limits(quotas)
+    shown_usage(quotas)
 }
 
-priv fn shown_limits(quotas: [viz.limits.Quota]) -> str {
+priv fn shown_usage(quotas: [viz.usage.Quota]) -> str {
     let out: Vec<str> = []
     for q in quotas {
         let five = if q.five_hour is .Some(w) { "${w.used_percent}" } else { "-" }
         let week = if q.weekly is .Some(w) { "${w.used_percent}" } else { "-" }
-        out.push("${q.label()} $five/$week")
+        let month = if q.monthly is .Some(w) { "/${w.used_percent}" } else { "" }
+        out.push("${q.label()} $five/$week$month")
     }
     std.text.join(out, " ")
 }
 
 /// Listens until the daemon says that `want` is all it knows. The last thing heard, if it never does.
-priv fn hear_limits(want: str) -> str needs { viz.client.Daemon, std.sys.Clock } {
+priv fn hear_usage(want: str) -> str needs { viz.client.Daemon, std.sys.Clock } {
     let heard = ""
     let start = std.sys.Clock.now()
     let _ = try viz.client.Daemon.listen() { news =>
-        if news is .Changed(.Limits { quotas }) { heard = shown_limits(quotas) }
+        if news is .Changed(.Usage { quotas }) { heard = shown_usage(quotas) }
         heard != want && std.sys.Clock.now() - start < 5_000_000_000
     }
     heard
 }
 
 /// Follows the limits of someone subscribed to Claude and Codex, through answers good and bad. Says what went wrong.
-priv fn follows_limits(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error, std.sys.IoError } {
+priv fn follows_usage(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error, std.sys.IoError } {
     let out: Vec<str> = []
     arrive()
     // The first provider hasn't answered yet, and nobody waits for it.
     for _ in 0..1000 { if times_asked(dir, "claude") > 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
     if times_asked(dir, "claude") != 1 || times_asked(dir, "codex") != 0 { out.push("asked ${std.sys.Fs.read_text("$dir/asked") ?? "nobody"}") }
-    if known_limits()? != "" { out.push("before any answer: ${known_limits()?}") }
+    if known_usage()? != "" { out.push("before any answer: ${known_usage()?}") }
     let start = std.sys.Clock.now()
     let first = ""
     // Someone who listens hears of it.
     let _ = try viz.client.Daemon.listen() { news =>
         if news is .Behind { let _ = try std.sys.Fs.remove("$dir/hold") }
-        if news is .Changed(.Limits { quotas }) { first = shown_limits(quotas) }
+        if news is .Changed(.Usage { quotas }) { first = shown_usage(quotas) }
         first != "claude 42/18 codex 61/9" && std.sys.Clock.now() - start < 5_000_000_000
     }
     if first != "claude 42/18 codex 61/9" { out.push("first: $first") }
@@ -91,11 +92,11 @@ priv fn follows_limits(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.
         std.sys.write_text("$dir/said/claude", claude)?
         std.sys.write_text("$dir/said/codex", codex)?
         if !ask_again(dir, "claude") || !ask_again(dir, "codex") { out.push("stopped asking") }
-        if known_limits()? != "claude 42/18 codex 61/9" { out.push("after $claude and $codex: ${known_limits()?}") }
+        if known_usage()? != "claude 42/18 codex 61/9" { out.push("after $claude and $codex: ${known_usage()?}") }
     }
     // Whoever logs out has no limits any more.
     std.sys.Fs.remove("$dir/home/codex/auth.json")?
-    let left = hear_limits("claude 42/18")
+    let left = hear_usage("claude 42/18")
     if left != "claude 42/18" { out.push("after logging out: $left") }
     // The daemon closes while a provider keeps it waiting.
     let before = times_asked(dir, "claude")
@@ -110,10 +111,10 @@ priv fn follows_opencode(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sy
     let out: Vec<str> = []
     arrive()
     for _ in 0..1000 { if std.text.join(viz.journal.read(dir, .None, 500) ?? [], "\n").contains("provider=opencode") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
-    if known_limits()? != "" { out.push("too slow: ${known_limits()?}") }
+    if known_usage()? != "" { out.push("too slow: ${known_usage()?}") }
     let _ = try std.sys.Fs.remove("$dir/hold")
-    let heard = hear_limits("opencode 5/77")
-    if heard != "opencode 5/77" { out.push("opencode: $heard") }
+    let heard = hear_usage("Go 5/77/12")
+    if heard != "Go 5/77/12" { out.push("opencode: $heard") }
     out
 }
 
@@ -122,12 +123,12 @@ priv fn follows_agy(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clo
     let out: Vec<str> = []
     arrive()
     let known = "agy Gemini -/100 agy Claude/GPT 25/0"
-    let heard = hear_limits(known)
+    let heard = hear_usage(known)
     if heard != known { out.push("agy: $heard") }
     for said in ["1\n{}", "0\nnot JSON", "0\n{\"command\":{\"data\":{\"groups\":[]}}}", "hang\n"] {
         std.sys.write_text("$dir/said/agy", said)?
         if !ask_again(dir, "agy") { out.push("stopped asking agy") }
-        if known_limits()? != known { out.push("after $said: ${known_limits()?}") }
+        if known_usage()? != known { out.push("after $said: ${known_usage()?}") }
     }
     out
 }
@@ -136,7 +137,7 @@ priv fn follows_agy(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clo
 priv fn follows_nobody(_dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
     arrive()
     std.sys.Clock.sleep(std.time.millis(200))
-    if known_limits()? == "" { [] } else { ["asked anyway"] }
+    if known_usage()? == "" { [] } else { ["asked anyway"] }
 }
 
 priv fn hand_over(servers: std.sync.Channel<http.BoundServer>, move server: http.BoundServer) needs { std.sys.Net } {
@@ -148,7 +149,7 @@ priv fn hand_over(servers: std.sync.Channel<http.BoundServer>, move server: http
 }
 
 /// Runs the daemon with one config after another, whose providers are at `url`. Says what went wrong.
-priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
+priv fn rounds_of_usage(dir: str, url: str) -> Vec<str>
     needs {
         http.Tls, viz.client.Ssh, sql.Db, systemd.Notify, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
         std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -157,10 +158,10 @@ priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
 {
     let out: Vec<str> = []
     let rounds = [
-        ("[harnesses.claude]\ncommand = [\"sh\"]\n[harnesses.work]\ncommand = [\"/nowhere/codex-acp\"]\n", 5_000u64),
-        ("[harnesses.opencode]\ncommand = [\"sh\"]\n", 300u64),
-        ("usage_limits = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n[harnesses.agy]\ncommand = [\"$dir/agy\"]\n", 300u64),
-        ("[harnesses.antigravity]\ncommand = [\"$dir/agy\", \"acp\"]\n", 300u64),
+        ("detect_harnesses = false\n[harnesses.claude]\ncommand = [\"sh\"]\n[harnesses.work]\ncommand = [\"/nowhere/codex-acp\"]\n", 5_000u64),
+        ("detect_harnesses = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n", 300u64),
+        ("detect_harnesses = false\nusage = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n[harnesses.agy]\ncommand = [\"$dir/agy\"]\n", 300u64),
+        ("detect_harnesses = false\n[harnesses.antigravity]\ncommand = [\"$dir/agy\", \"acp\"]\n", 300u64),
     ]
     let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
     for round in 0..rounds.len() {
@@ -169,7 +170,7 @@ priv fn rounds_of_limits(dir: str, url: str) -> Vec<str>
         let config = viz.config.load("$dir/config.toml", "/") catch { viz.config.Error { message } => return [message] }
         let asked = std.sys.Fs.read_text("$dir/asked") ?? ""
         claim(places.socket) catch { AlreadyServing {} => return ["another daemon is serving"], e => fail e }
-        let source = viz.limits.Source { claude: "$url/claude", codex: "$url/codex", opencode: "$url/opencode", patience_ms, program_patience_ms: patience_ms, every_ns: 20_000_000, local: true }
+        let source = viz.usage.Source { claude: "$url/claude", codex: "$url/codex", opencode: "$url/opencode", patience_ms, program_patience_ms: patience_ms, every_ns: 20_000_000, local: true }
         scope {
             let client: std.tasks.Task<std.Result<Vec<str>, viz.client.Error>, std.tasks.NoError> = fork {
                 let found = provide { viz.client.Daemon.Socket(places.socket) } { try { follows(dir, round)? } }
@@ -219,13 +220,14 @@ test "the daemon hears from the providers themselves how much is used, tells its
         std.sys.write_text("$dir/said/codex", r#"200
 {"rate_limit":{"primary_window":{"used_percent":61,"limit_window_seconds":18000},"secondary_window":{"used_percent":9,"limit_window_seconds":604800}}}"#)?
         std.sys.write_text("$dir/said/opencode", r#"200
-{"five_hour":{"used_percent":5},"weekly":{"used_percent":77}}"#)?
+{"usage":{"rolling":{"percent":5},"weekly":{"percent":77},"monthly":{"percent":12}}}"#)?
         std.sys.write_text("$dir/said/agy", r#"0
 {"command":{"data":{"groups":[
 {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0},{"window":"5h","disabled":true,"remaining_fraction":1}]},
 {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1},{"window":"5h","remaining_fraction":0.75}]}]}}}"#)?
         std.sys.write_text("$dir/agy", r#"#!/bin/sh
 cd "$(dirname "$0")"
+[ "$*" = "usage --json" ] || exit 0
 echo "agy $*" >>asked
 echo secret-agy >&2
 { read -r status; [ "$status" = hang ] && exec sleep 60; cat; } <said/agy
@@ -243,8 +245,8 @@ exit "$status"
             viz.store.migrate()?
             let wrong: std.Result<Vec<str>, std.sys.IoError> = .Ok([])
             scope {
-                let provider = fork { provide_limits(dir, servers) }
-                wrong = try rounds_of_limits(dir, "http://127.0.0.1:${handle.port()}")
+                let provider = fork { provide_usage(dir, servers) }
+                wrong = try rounds_of_usage(dir, "http://127.0.0.1:${handle.port()}")
                 http.ServerHandle.shutdown(handle)
                 std.tasks.Task.join_ok(move provider)
             }
@@ -263,7 +265,7 @@ exit "$status"
 
 priv fn follows(dir: str, round: u64) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error } {
     try {
-        match round { 0 => follows_limits(dir)?, 1 => follows_opencode(dir)?, 3 => follows_agy(dir)?, _ => follows_nobody(dir)? }
+        match round { 0 => follows_usage(dir)?, 1 => follows_opencode(dir)?, 3 => follows_agy(dir)?, _ => follows_nobody(dir)? }
     } catch {
         std.sys.IoError { kind, path } => ["$path: ${kind.message()}"]
         e => fail e

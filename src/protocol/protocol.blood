@@ -7,9 +7,12 @@ pub const LONGEST: u64 = 128 * 1024 * 1024
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
+    Catalogue { on: Option<viz.types.MachineName> = .None }
     /// Something for one thread. It goes to the machine that the thread runs on.
     To { thread: viz.types.ThreadId, ask: Ask }
     Threads
+    /// Archived threads, latest activity first.
+    Archived
     Create { wish: Wish }
     /// Bases for a new worktree in this repository.
     Branches { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None }
@@ -18,7 +21,7 @@ pub enum Request {
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
     /// How much of the owner's subscriptions is used, as this machine's daemon last heard.
-    Limits
+    Usage
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
     Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
     /// What is planned, on every machine.
@@ -60,6 +63,8 @@ pub enum Ask {
     Unsend
     /// Stops the running turn, and takes back what is waiting.
     Stop { tree: bool = false }
+    /// Stops one thing the thread's harness runs beside the conversation.
+    StopWork { kind: viz.tool.WorkKind, id: str }
     /// Takes back the last turn, or `from` and all that followed it, with what they did to files.
     Undo { from: Option<viz.types.TurnId> = .None }
     /// Takes back the latest undo, unless there was a turn since.
@@ -128,6 +133,8 @@ pub struct Parcel {
     pub harness: viz.types.HarnessName
     pub picks: Vec<viz.settings.Pick>
     pub turns: Vec<PastTurn>
+    /// What the last of them ran on.
+    pub ran: Option<Ran> = .None
     pub reminders: Vec<Timer>
     /// `None` if it worked outside Git.
     pub bundle: Option<viz.git.Bundle>
@@ -156,6 +163,7 @@ pub struct Wish {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Reply {
+    Catalogue { catalogue: Catalogue }
     /// What threads can run on: harnesses, and other `machines` by name. Of whichever machine was asked.
     Harnesses { harnesses: Vec<Harness>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
@@ -166,16 +174,20 @@ pub enum Reply {
     Created { thread: viz.types.ThreadId }
     Branches { names: Vec<viz.types.BranchName> }
     /// A page of a thread's `turns`. `has_more` if there are older ones, and `turn_count` and `tool_count` are of all of them. `followup` is what
-    /// waits for the running turn, and `commands` is what the thread's harness can be called to do, as it last said.
+    /// waits for the running turn, `commands` is what the thread's harness can be called to do, as it last said, and `background` is
+    /// what goes on beside it. After the latest page, `undone` turns can still be redone.
     Shown {
         thread: Thread
         turns: Vec<PastTurn>
         questions: Vec<Question>
         followup: Option<Written>
         commands: Vec<acp.AvailableCommand> = []
+        /// What goes on beside the conversation. `None` if the harness doesn't say.
+        background: Option<Vec<Background>> = .None
         has_more: bool
         turn_count: u64
         tool_count: u64
+        undone: u64
     }
     /// This was waiting, and won't run now.
     Unsent { prompt: Written }
@@ -205,13 +217,70 @@ pub enum Reply {
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     /// Empty until a provider has answered.
-    Limits { quotas: Vec<viz.limits.Quota> }
+    Usage { quotas: Vec<viz.usage.Quota> }
     Refused { why: str }
 }
 
-/// A harness: what viz calls it, and what people do.
+/// A harness: what viz calls it, what people do, and the mark it carries if viz knows it.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
-pub struct Harness { pub id: viz.types.HarnessName, pub name: str }
+pub struct Harness { pub id: viz.types.HarnessName, pub name: str, pub brand: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct Catalogue {
+    pub revision: u64 = 0
+    pub preferred: Option<viz.types.HarnessName> = .None
+    pub offers: Vec<Offer> = []
+    pub machines: Vec<viz.types.MachineName> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Offer {
+    pub harness: Harness
+    /// None until the first successful inspection. Some([]) means there is nothing to choose.
+    pub settings: Option<Vec<viz.settings.Setting>> = .None
+    pub problem: Option<str> = .None
+    pub contexts: Vec<Context> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Context {
+    pub cwd: str
+    pub model: str
+    pub settings: Vec<viz.settings.Setting>
+}
+
+/// Best-known settings for `offer` in `cwd` (and `model` if named), from learned contexts or generic defaults.
+pub fn Offer.settings_for(offer: Offer, cwd: str, model: Option<str> = .None) -> Vec<viz.settings.Setting> {
+    let default_model: Option<str> = match offer.settings {
+        .Some(base) => match viz.settings.find(base, viz.settings.MODEL) {
+            .Some(i) => .Some(base[i].current.clone()),
+            .None => .Some(""),
+        },
+        .None => .None,
+    }
+    let want: Option<str> = if model.is_some() { model.clone() } else { default_model.clone() }
+    if want is .Some(m) {
+        if !cwd.is_empty() && offer.contexts.find({ c => c.cwd == cwd && c.model == m }) is .Some(found) { return found.settings }
+        if default_model != .Some(m.clone()) && offer.contexts.find({ c => c.model == m }) is .Some(found) { return found.settings }
+    }
+    if offer.settings is .Some(base) { return base.clone() }
+    if !cwd.is_empty() && offer.contexts.find({ c => c.cwd == cwd }) is .Some(found) { return found.settings }
+    if !offer.contexts.is_empty() { return offer.contexts[0].settings.clone() }
+    []
+}
+
+/// Something a thread's harness runs beside the conversation.
+@derive(Eq, Show, std.Json)
+pub struct Background {
+    pub kind: viz.tool.WorkKind
+    /// What the harness calls it. Another kind may have the same.
+    pub id: str
+    pub title: str
+    /// When viz first saw it running.
+    pub started_at: viz.types.Moment
+    /// The harness takes a request to stop just this.
+    pub can_stop: bool = false
+}
 
 /// Which protocol this program speaks. Any change to a message changes it, so programs that agree on it understand each other.
 pub fn dialect() -> str {
@@ -241,6 +310,7 @@ pub enum QuestionKind {
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 @std.Json(tag: "changed", rename_all: "snake_case")
 pub enum Update {
+    CatalogueChanged { on: Option<viz.types.MachineName>, revision: u64 }
     Thread { thread: Thread }
     Deleted { thread: viz.types.ThreadId }
     In { thread: viz.types.ThreadId, event: Event }
@@ -248,7 +318,9 @@ pub enum Update {
     /// Another machine fell silent, or can be heard again. What its threads did meanwhile wasn't told, so look again.
     Machine { machine: viz.types.MachineName, silent: bool }
     /// Providers said how much of the owner's subscriptions is used now. This is all that is known.
-    Limits { quotas: Vec<viz.limits.Quota> }
+    Usage { quotas: Vec<viz.usage.Quota> }
+    /// What is planned changed: a timer was set, fired, moved or forgotten. Ask for them again.
+    TimersChanged
 }
 
 /// What happened in a thread.
@@ -271,4 +343,6 @@ pub enum Event {
     Followup { prompt: Option<Written> }
     /// The thread's harness can now be called to do these, and nothing else.
     Commands { commands: Vec<acp.AvailableCommand> }
+    /// What goes on beside the conversation now. `None` if the harness doesn't say, or is gone.
+    Background { work: Option<Vec<Background>> }
 }

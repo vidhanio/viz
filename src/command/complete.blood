@@ -1,0 +1,1654 @@
+/// Shell completions for `viz`: one pure engine walking `cli.Spec` and thin adapters for bash, zsh, fish and nushell.
+namespace viz.command
+
+/// How long live completion waits for the daemon before falling back to static candidates.
+pub const COMPLETE_TIMEOUT_MS: u64 = 250
+
+/// One completion candidate: the text to insert and a short description for shells that show one.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub value: str
+    pub description: str = ""
+}
+
+/// A configured preset and its name.
+@derive(Eq, Show)
+pub struct PresetInfo {
+    pub name: str
+    pub preset: viz.config.Preset
+}
+
+/// Open questions and turns of one thread, used to complete `answer`, `undo`, `diff`, and `show`.
+@derive(Eq, Show)
+pub struct ThreadDetail {
+    pub questions: Vec<viz.protocol.Question> = []
+    pub turns: Vec<viz.protocol.Turn> = []
+}
+
+/// All live data a pure completion test can supply without I/O or a daemon.
+pub struct Snapshot {
+    pub threads: Vec<viz.protocol.Thread> = []
+    pub archived: Vec<viz.protocol.Thread> = []
+    pub details: Map<viz.types.ThreadId, ThreadDetail> = Map.new()
+    pub harnesses: Vec<viz.protocol.Harness> = []
+    pub remote_harnesses: Map<viz.types.MachineName, Vec<viz.protocol.Harness>> = Map.new()
+    pub catalogues: Map<str, viz.protocol.Catalogue> = Map.new()
+    pub default_harness: Option<viz.types.HarnessName> = .None
+    pub machines: Vec<viz.types.MachineName> = []
+    pub presets: Vec<PresetInfo> = []
+    pub bots: Vec<viz.types.BotName> = []
+    /// Settings keyed by harness id, or `""` for fallback. When empty for a harness, `known_settings` derives them from `threads` and `presets`.
+    pub settings: Map<str, Vec<viz.settings.Setting>> = Map.new()
+    pub repos: Vec<viz.protocol.Repo> = []
+    pub remote_repos: Map<viz.types.MachineName, Vec<viz.protocol.Repo>> = Map.new()
+    pub branches: Vec<viz.types.BranchName> = []
+    pub timers: Vec<viz.protocol.Scheduled> = []
+    pub uncommitted: Map<viz.types.ThreadId, Vec<str>> = Map.new()
+    pub commits: Map<viz.types.ThreadId, Vec<viz.git.CommitInfo>> = Map.new()
+    /// Filesystem entries (`/` suffix marks directories).
+    pub files: Vec<str> = []
+}
+
+/// Lazy source of live values for tab completion. Each method runs only when the cursor needs that kind of value.
+pub service Source {
+    fn threads() -> Vec<viz.protocol.Thread>
+    fn archived() -> Vec<viz.protocol.Thread>
+    fn detail(thread: viz.types.ThreadId) -> ThreadDetail
+    fn harnesses(on: Option<viz.types.MachineName>) -> (Vec<viz.protocol.Harness>, Option<viz.types.HarnessName>)
+    fn catalogue(on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue>
+    fn settings(harness: Option<viz.types.HarnessName>, on: Option<viz.types.MachineName>, thread: Option<viz.types.ThreadId>) -> Vec<viz.settings.Setting>
+    fn presets() -> Vec<PresetInfo>
+    fn machines() -> Vec<viz.types.MachineName>
+    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo>
+    fn branches(on: Option<viz.types.MachineName>, dir: Option<str>) -> Vec<viz.types.BranchName>
+    fn timers() -> Vec<viz.protocol.Scheduled>
+    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str>
+    fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo>
+    fn bots() -> Vec<viz.types.BotName>
+    fn paths(prefix: str, dirs_only: bool) -> Vec<str>
+}
+
+/// Pure in-memory source for tests.
+pub layer Source.Memory(data: Snapshot): Source {
+    fn threads() -> Vec<viz.protocol.Thread> { data.threads.clone() }
+    fn archived() -> Vec<viz.protocol.Thread> { data.archived.clone() }
+    fn detail(thread: viz.types.ThreadId) -> ThreadDetail { data.details.get_cloned(thread) ?? ThreadDetail {} }
+    fn harnesses(on: Option<viz.types.MachineName>) -> (Vec<viz.protocol.Harness>, Option<viz.types.HarnessName>) {
+        match on {
+            .Some(machine) => (data.remote_harnesses.get_cloned(machine) ?? [], .None)
+            .None => (data.harnesses.clone(), data.default_harness.clone())
+        }
+    }
+    fn catalogue(on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue> {
+        data.catalogues.get_cloned(catalogue_key(on))
+    }
+    fn settings(harness: Option<viz.types.HarnessName>, on: Option<viz.types.MachineName>, thread: Option<viz.types.ThreadId>) -> Vec<viz.settings.Setting> {
+        let key = resolve_harness_name(harness, thread, data.threads, data.default_harness)
+        if key is .Some(name) && data.settings.get_cloned("$name") is .Some(list) && !list.is_empty() { return list }
+        let derived = live_settings(harness, on, thread, data.threads, data.presets, data.catalogues.get_cloned(catalogue_key(on)))
+        if !derived.is_empty() { return derived }
+        data.settings.get_cloned("") ?? []
+    }
+    fn presets() -> Vec<PresetInfo> { data.presets.clone() }
+    fn machines() -> Vec<viz.types.MachineName> { data.machines.clone() }
+    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo> {
+        match on {
+            .Some(machine) => data.remote_repos.get_cloned(machine) ?? []
+            .None => data.repos.clone()
+        }
+    }
+    fn branches(_on: Option<viz.types.MachineName>, _dir: Option<str>) -> Vec<viz.types.BranchName> { data.branches.clone() }
+    fn timers() -> Vec<viz.protocol.Scheduled> { data.timers.clone() }
+    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str> { data.uncommitted.get_cloned(thread) ?? [] }
+    fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo> { data.commits.get_cloned(thread) ?? [] }
+    fn bots() -> Vec<viz.types.BotName> { data.bots.clone() }
+    fn paths(prefix: str, dirs_only: bool) -> Vec<str> {
+        [p.clone() for p in data.files if p.starts_with(prefix) && (!dirs_only || p.ends_with("/"))]
+    }
+}
+
+/// Live source talking to the running daemon (with a short timeout) and local config/filesystem.
+/// Never starts a daemon or a harness, and silently yields empty results on any error.
+pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: bool): Source
+    needs { viz.client.Daemon, std.sys.Env, std.sys.Fs }
+{
+    fn threads() -> Vec<viz.protocol.Thread> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Threads) {
+            .Ok(.Threads { threads, .. }) => threads
+            _ => []
+        }
+    }
+    fn archived() -> Vec<viz.protocol.Thread> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Archived) {
+            .Ok(.Threads { threads, .. }) => threads
+            _ => []
+        }
+    }
+    fn detail(thread: viz.types.ThreadId) -> ThreadDetail {
+        if !has_daemon { return ThreadDetail {} }
+        match try viz.client.Daemon.ask(.To { thread, ask: .Show {} }) {
+            .Ok(.Shown { questions, turns, .. }) => ThreadDetail { questions, turns: [p.turn.clone() for p in turns] }
+            _ => ThreadDetail {}
+        }
+    }
+    fn harnesses(on: Option<viz.types.MachineName>) -> (Vec<viz.protocol.Harness>, Option<viz.types.HarnessName>) {
+        if has_daemon {
+            if (try viz.client.Daemon.ask(.Harnesses { on: on.clone() })) is .Ok(.Harnesses { harnesses, preferred, .. }) {
+                return (harnesses, preferred)
+            }
+        }
+        if on is .None && config is .Some(cfg) {
+            return (config_harnesses(cfg), cfg.default_harness.clone().map({ move name => viz.types.HarnessName.new(name) }))
+        }
+        ([], .None)
+    }
+    fn catalogue(on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue> {
+        ask_catalogue(has_daemon, on)
+    }
+    fn settings(harness: Option<viz.types.HarnessName>, on: Option<viz.types.MachineName>, thread: Option<viz.types.ThreadId>) -> Vec<viz.settings.Setting> {
+        let listed: Vec<viz.protocol.Thread> = if has_daemon {
+            match try viz.client.Daemon.ask(.Threads) {
+                .Ok(.Threads { threads, .. }) => threads
+                _ => []
+            }
+        } else { [] }
+        let presets = if config is .Some(cfg) { config_presets(cfg) } else { [] }
+        live_settings(harness, on, thread, listed, presets, ask_catalogue(has_daemon, on))
+    }
+    fn presets() -> Vec<PresetInfo> { if config is .Some(cfg) { config_presets(cfg) } else { [] } }
+    fn machines() -> Vec<viz.types.MachineName> {
+        if has_daemon {
+            if (try viz.client.Daemon.ask(.Harnesses {})) is .Ok(.Harnesses { machines, .. }) { return machines }
+        }
+        if config is .Some(cfg) { return [viz.types.MachineName.new(m) for m in cfg.machines] }
+        []
+    }
+    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Repos { on: on.clone() }) {
+            .Ok(.Repos { repos }) => repos
+            _ => []
+        }
+    }
+    fn branches(on: Option<viz.types.MachineName>, target_dir: Option<str>) -> Vec<viz.types.BranchName> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Branches { from: dir.clone(), on: on.clone(), dir: target_dir.clone() }) {
+            .Ok(.Branches { names }) => names
+            _ => []
+        }
+    }
+    fn timers() -> Vec<viz.protocol.Scheduled> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Timers) {
+            .Ok(.Timers { timers, .. }) => timers
+            _ => []
+        }
+    }
+    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.To { thread, ask: .Checkout { fetch: false } }) {
+            .Ok(.Checkout { checkout }) => checkout.uncommitted
+            _ => []
+        }
+    }
+    fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo> {
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.To { thread, ask: .Checkout { fetch: false } }) {
+            .Ok(.Checkout { checkout }) => checkout.commits
+            _ => []
+        }
+    }
+    fn bots() -> Vec<viz.types.BotName> {
+        if config is .Some(cfg) { return [viz.types.BotName.new(name) for name in cfg.bots.keys_view()] }
+        []
+    }
+    fn paths(prefix: str, dirs_only: bool) -> Vec<str> { list_local_paths(dir, prefix, dirs_only) }
+}
+
+/// Single hook for daemon-backed model/effort/mode/option discovery without starting a harness.
+/// Uses the daemon's catalogue once it has an offer for the harness; until this machine's or another's
+/// catalogue has it, settings come from what threads on that harness have already reported and what presets configure.
+priv fn live_settings(
+    harness: Option<viz.types.HarnessName>,
+    on: Option<viz.types.MachineName>,
+    thread: Option<viz.types.ThreadId>,
+    threads: [viz.protocol.Thread],
+    presets: [PresetInfo],
+    catalogue: Option<viz.protocol.Catalogue>,
+) -> Vec<viz.settings.Setting> {
+    if catalogue is .Some(cat) {
+        let wanted = resolve_harness_name(harness, thread, threads, cat.preferred)
+        let chosen: Option<viz.types.HarnessName> = .None
+        if wanted is .Some(name) {
+            if cat.offers.any({ o => o.harness.id == name }) { chosen = .Some(name.clone()) }
+        } else if cat.preferred is .Some(name) {
+            if cat.offers.any({ o => o.harness.id == name }) { chosen = .Some(name.clone()) }
+        }
+        if chosen is .Some(name) {
+            if cat.offers.find({ o => o.harness.id == name }) is .Some(offer) {
+                if offer.settings is .Some(settings) { return settings }
+            }
+        }
+    }
+    known_settings(harness, on, thread, threads, presets)
+}
+
+priv fn catalogue_key(on: Option<viz.types.MachineName>) -> str {
+    if on is .Some(machine) { "$machine" } else { "" }
+}
+
+priv fn ask_catalogue(has_daemon: bool, on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue> needs { viz.client.Daemon } {
+    if !has_daemon { return .None }
+    match try viz.client.Daemon.ask(.Catalogue { on: on.clone() }) {
+        .Ok(.Catalogue { catalogue }) => .Some(catalogue)
+        _ => .None
+    }
+}
+
+/// Derives known settings for `harness` (or `thread`'s harness) from threads and presets without asking any harness.
+pub fn known_settings(
+    harness: Option<viz.types.HarnessName>,
+    on: Option<viz.types.MachineName>,
+    thread: Option<viz.types.ThreadId>,
+    threads: [viz.protocol.Thread],
+    presets: [PresetInfo],
+) -> Vec<viz.settings.Setting> {
+    let target_machine = on.clone()
+    let target_harness = harness.clone()
+    if thread is .Some(id) {
+        for found in threads {
+            if found.id == id {
+                if target_harness is .None { target_harness = .Some(found.harness.clone()) }
+                if target_machine is .None { target_machine = found.machine.clone() }
+                break
+            }
+        }
+    }
+    let out: Vec<viz.settings.Setting> = []
+    // Put the selected thread's own reported settings first so its current values stay at the top.
+    if thread is .Some(id) {
+        for t in threads {
+            if t.id == id && (target_harness is .None || target_harness == .Some(t.harness.clone())) {
+                for shown in t.settings.all { record_choice(mut out, shown.key, shown.value, shown.name) }
+            }
+        }
+    }
+    for t in threads {
+        if t.machine != target_machine { continue }
+        if target_harness is .Some(want) && t.harness != want { continue }
+        for shown in t.settings.all { record_choice(mut out, shown.key, shown.value, shown.name) }
+    }
+    if target_machine is .None {
+        for info in presets {
+            if target_harness is .Some(want) && info.preset.harness is .Some(ph) && ph != want { continue }
+            if info.preset.model is .Some(v) { record_choice(mut out, viz.settings.MODEL, v, v) }
+            if info.preset.effort is .Some(v) { record_choice(mut out, viz.settings.EFFORT, v, v) }
+            if info.preset.mode is .Some(v) { record_choice(mut out, viz.settings.MODE, v, v) }
+            for (k, v) in info.preset.options.entries() { record_choice(mut out, k, v, v) }
+        }
+    }
+    out
+}
+
+priv fn record_choice(mut out: Vec<viz.settings.Setting>, key: str, value: str, name: str) {
+    if key.is_empty() || value.is_empty() { return }
+    if out.find_index({ s => s.key == key }) is .Some(i) {
+        if !out[i].choices.any({ c => c.value == value }) {
+            out[i].choices.push(viz.settings.Choice { value: value.clone(), name: name.clone() })
+        }
+    } else {
+        out.push(viz.settings.Setting {
+            key: key.clone(),
+            name: setting_label(key),
+            current: value.clone(),
+            choices: [viz.settings.Choice { value: value.clone(), name: name.clone() }],
+            id: key.clone(),
+            control: .Select,
+        })
+    }
+}
+
+priv fn setting_label(key: str) -> str {
+    if key == viz.settings.MODEL { "Model" }
+    else if key == viz.settings.EFFORT { "Effort" }
+    else if key == viz.settings.MODE { "Mode" }
+    else { key.clone() }
+}
+
+priv fn resolve_harness_name(
+    harness: Option<viz.types.HarnessName>,
+    thread: Option<viz.types.ThreadId>,
+    threads: [viz.protocol.Thread],
+    fallback: Option<viz.types.HarnessName>,
+) -> Option<viz.types.HarnessName> {
+    if harness is .Some { return harness.clone() }
+    if thread is .Some(id) {
+        for found in threads { if found.id == id { return .Some(found.harness.clone()) } }
+    }
+    fallback.clone()
+}
+
+priv fn config_harnesses(cfg: viz.config.File) -> Vec<viz.protocol.Harness> {
+    let out: Vec<viz.protocol.Harness> = []
+    for (id, spec) in cfg.harnesses.entries() {
+        out.push(viz.protocol.Harness { id: viz.types.HarnessName.new(id), name: spec.name.clone() ?? id.clone() })
+    }
+    out
+}
+
+priv fn config_presets(cfg: viz.config.File) -> Vec<PresetInfo> {
+    [PresetInfo { name: name.clone(), preset: preset.clone() } for (name, preset) in cfg.presets.entries()]
+}
+
+/// Runs tab completion for `viz complete`, never starting a daemon or harness and never failing.
+pub fn complete_live(words: [str], cursor: Option<u64>, dir: str, data: Option<str>, config_path: Option<str>) -> str
+    needs { http.Tls, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix }
+{
+    let spec = cli.with_version(cli.describe<Typed>("viz"), viz.types.VERSION)
+    let at = cursor ?? if words.is_empty() { 0 } else { words.len() - 1 }
+    let cfg = read_config_quiet(data, config_path)
+    let socket = match data {
+        .Some(root) => "$root/viz.sock",
+        .None => "",
+    }
+    let has_daemon = if socket.is_empty() { false } else { (try std.sys.Fs.exists(socket)).ok() ?? false }
+    let candidates = provide { viz.client.Daemon.Socket(socket), viz.client.Daemon.SocketQuick(socket, COMPLETE_TIMEOUT_MS) } {
+        provide { Source.Live(dir, cfg, has_daemon) } { complete(spec, words, at) }
+    }
+    format_candidates(candidates)
+}
+
+priv fn read_config_quiet(data: Option<str>, config_path: Option<str>) -> Option<viz.config.File> needs { std.sys.Fs } {
+    let path = match (config_path, data) {
+        (.Some(p), _) => p
+        (.None, .Some(d)) => "$d/config.toml"
+        (.None, .None) => return .None
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return .None
+    (try viz.config.parse(text)).ok()
+}
+
+/// Pure convenience entry point using a fixed `Snapshot`.
+priv fn complete_with(spec: cli.Spec, words: [str], cursor: u64, data: Snapshot) -> Vec<Candidate> {
+    provide { Source.Memory(data) } { complete(spec, words, cursor) }
+}
+
+/// Formats candidates as `value<TAB>description` lines, stripping tabs, newlines and terminal controls.
+pub fn format_candidates(candidates: [Candidate]) -> str {
+    let out = ""
+    for c in candidates {
+        let val = clean_field(c.value)
+        if val.is_empty() { continue }
+        let desc = clean_field(c.description)
+        out.push("$val\t$desc\n")
+    }
+    out
+}
+
+priv fn clean_field(text: str) -> str {
+    let clean = terminal.sanitize(text)
+    let first = std.text.lines(clean).get_cloned(0) ?? ""
+    std.text.trim(first.replace("\t", " "))
+}
+
+// ============================================================================
+// Spec extraction from `cli.Spec`
+// ============================================================================
+
+@derive(Eq, Show)
+priv enum ValueHint {
+    Files
+    Dirs
+    None
+    Words(Vec<str>)
+    Dynamic(str)
+}
+
+priv struct OptNode {
+    spellings: Vec<str>
+    canonical: str
+    help: str
+    takes_value: bool
+    optional_value: bool
+    arity: u64
+    repeatable: bool
+    hint: ValueHint
+}
+
+priv struct PosNode {
+    metavar: str
+    repeatable: bool
+    hint: ValueHint
+}
+
+priv struct CmdNode {
+    id: u64
+    name: str
+    hidden: bool
+    parent: Option<u64> = .None
+    help: str = ""
+    aliases: Vec<str> = []
+    children: Vec<u64> = []
+    options: Vec<OptNode> = []
+    positionals: Vec<PosNode> = []
+}
+
+priv struct SpecTree {
+    cmds: Vec<CmdNode>
+}
+
+/// Extracts the command tree, options, positionals and completion hints from `spec`.
+/// Reads `spec.cmds` alongside the zsh description emitted by `cli.complete(spec, .Zsh)` so any new command,
+/// subcommand, flag or positional declared on `Cli` completes automatically.
+priv fn extract_tree(spec: cli.Spec) -> SpecTree {
+    let cmds: Vec<CmdNode> = []
+    for i in 0..spec.cmds.len() {
+        cmds.push(CmdNode { id: i, name: spec.cmds[i].name.clone(), hidden: spec.cmds[i].hidden })
+    }
+    let script = cli.complete(spec, .Zsh)
+    let lines = std.text.lines(script)
+    let cur_cmd: Option<u64> = .None
+    let in_commands = false
+    let in_args = false
+    let in_case = false
+    let pending_names: Vec<str> = []
+    let help_by_cmd: Vec<Map<str, str>> = Vec.with_capacity(cmds.len())
+    for _ in 0..cmds.len() { help_by_cmd.push(Map.new()) }
+
+    for raw_line in lines {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !raw_line.starts_with(" ") && line.ends_with("() {") {
+            let fn_name = line[..line.len() - 4]
+            cur_cmd = parse_fn_cmd_id(fn_name, cmds.len())
+            in_commands = false
+            in_args = false
+            in_case = false
+            pending_names = []
+            continue
+        }
+        let .Some(cid) = cur_cmd else { continue }
+        if raw_line == "}" {
+            cur_cmd = .None
+            in_commands = false
+            in_args = false
+            in_case = false
+            continue
+        }
+        if line == "commands=(" { in_commands = true; continue }
+        if in_commands {
+            if line == ")" { in_commands = false; continue }
+            let tokens = split_squoted(line)
+            if !tokens.is_empty() {
+                let (cname, chelp) = split_zdesc_pair(tokens[0])
+                help_by_cmd[cid].insert(cname, chelp)
+            }
+            continue
+        }
+        if line.starts_with("_arguments -C") { in_args = true; continue }
+        if in_args {
+            let continues = line.ends_with("\\")
+            let body = if continues { std.text.trim(line[..line.len() - 1]) } else { line.clone() }
+            if !body.is_empty() { parse_arg_line(body, mut cmds[cid]) }
+            if !continues { in_args = false }
+            continue
+        }
+        if line == "case $$words[1] in" { in_case = true; continue }
+        if in_case {
+            if line == "esac" { in_case = false; continue }
+            if line.ends_with(")") && !line.starts_with("*") {
+                let pat = line[..line.len() - 1]
+                pending_names = parse_case_names(pat)
+                continue
+            }
+            if !pending_names.is_empty() && !line.starts_with(";;") {
+                if parse_fn_cmd_id(line, cmds.len()) is .Some(child_id) && child_id != cid {
+                    cmds[child_id].parent = .Some(cid)
+                    if !cmds[cid].children.contains(child_id) { cmds[cid].children.push(child_id) }
+                    for nm in pending_names {
+                        if nm != cmds[child_id].name && !cmds[child_id].aliases.contains(nm) {
+                            cmds[child_id].aliases.push(nm.clone())
+                        }
+                    }
+                    if help_by_cmd[cid].get_cloned(cmds[child_id].name) is .Some(h) {
+                        cmds[child_id].help = h
+                    }
+                }
+                pending_names = []
+            }
+        }
+    }
+    SpecTree { cmds }
+}
+
+/// Parses `_prog_complete` -> `0`, `_prog_complete_12` -> `12`.
+priv fn parse_fn_cmd_id(fn_name: str, count: u64) -> Option<u64> {
+    if !fn_name.starts_with("_") { return .None }
+    if fn_name.ends_with("_complete") { return if count > 0 { .Some(0) } else { .None } }
+    let marker = "_complete_"
+    let idx = fn_name.find(marker) catch { std.NotFound {} => return .None }
+    let tail = fn_name[idx + marker.len()..]
+    let id = std.num.parse_u64(tail) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if id < count { .Some(id) } else { .None }
+}
+
+/// Splits `'foo'|'bar'` into `["foo", "bar"]`.
+priv fn parse_case_names(pat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(pat, "|") {
+        let tokens = split_squoted(std.text.trim(part))
+        if !tokens.is_empty() { out.push(tokens[0].clone()) }
+    }
+    out
+}
+
+/// Splits a shell line containing single-quoted tokens (`'...'` with `'\''` escapes) into unquoted strings.
+priv fn split_squoted(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        if line.byte(i) != '\'' {
+            let start = i
+            while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+            out.push(line[start..i].clone())
+            continue
+        }
+        i += 1
+        let buf = std.bytes.Bytes.new()
+        while i < n {
+            if line.byte(i) == '\'' {
+                if i + 3 < n && line.byte(i + 1) == '\\' && line.byte(i + 2) == '\'' && line.byte(i + 3) == '\'' {
+                    buf.push_byte('\'')
+                    i += 4
+                } else {
+                    i += 1
+                    break
+                }
+            } else {
+                buf.push_byte(line.byte(i))
+                i += 1
+            }
+        }
+        out.push(buf.into_str_lossy())
+    }
+    out
+}
+
+/// Splits a zsh `_describe` entry `escaped_name:help` at the first unescaped `:`.
+priv fn split_zdesc_pair(entry: str) -> (str, str) {
+    let n = entry.len()
+    let i = 0u64
+    let name = std.bytes.Bytes.new()
+    while i < n {
+        let b = entry.byte(i)
+        if b == '\\' && i + 1 < n {
+            name.push_byte(entry.byte(i + 1))
+            i += 2
+        } else if b == ':' {
+            let rest = entry[i + 1..].clone()
+            return (buf_to_str(move name), rest)
+        } else {
+            name.push_byte(b)
+            i += 1
+        }
+    }
+    (buf_to_str(move name), "")
+}
+
+priv fn buf_to_str(move buf: std.bytes.Bytes) -> str { buf.into_str_lossy() }
+
+/// Parses one `_arguments` line into an option or positional on `cmd`.
+priv fn parse_arg_line(line: str, mut cmd: CmdNode) {
+    let tokens = split_squoted(line)
+    if tokens.is_empty() { return }
+    let first = tokens[0]
+    if first == "1:command:->command" || first == "*::arg:->args" { return }
+
+    // Positional tokens start with a digit (`1:MV:ACT`) or `*:MV:ACT`.
+    let is_pos = (first.len() >= 2 && first.byte(0) == '*' && first.byte(1) == ':')
+        || (!first.is_empty() && std.text.is_ascii_digit(first.byte(0)))
+    if is_pos {
+        if parse_positional(first) is .Some(pos) { cmd.positionals.push(pos) }
+        return
+    }
+
+    let spellings: Vec<str> = []
+    let help = ""
+    let takes_value = false
+    let optional_value = false
+    let arity = 0u64
+    let repeatable = false
+    let hint = ValueHint.None
+
+    for tok in tokens {
+        let s = tok.clone()
+        if s.starts_with("!") { continue }
+        if s.starts_with("(") {
+            let close = find_unescaped(s, ')')
+            if close < s.len() { s = s[close + 1..].clone() }
+        }
+        if s.starts_with("*") {
+            repeatable = true
+            s = s[1..].clone()
+        }
+        if s.is_empty() { continue }
+        let open_bracket = find_unescaped(s, '[')
+        let raw_head = if open_bracket < s.len() { s[..open_bracket].clone() } else { s.clone() }
+        let after_desc = ""
+        if open_bracket < s.len() {
+            let close_bracket = find_unescaped_from(s, ']', open_bracket + 1)
+            if close_bracket < s.len() {
+                if help.is_empty() { help = unescape_backslash(s[open_bracket + 1..close_bracket].clone()) }
+                after_desc = s[close_bracket + 1..].clone()
+            }
+        }
+        let has_val = after_desc.starts_with(":")
+        let is_opt_val = after_desc.starts_with("::")
+        let spelling = strip_zsh_opt_marker(unescape_backslash(raw_head), has_val, is_opt_val)
+        if !spelling.is_empty() && !spellings.contains(spelling) { spellings.push(spelling) }
+        if has_val && !takes_value {
+            takes_value = true
+            optional_value = is_opt_val
+            let val_part = if is_opt_val { after_desc[2..] } else { after_desc[1..] }
+            let (parsed_arity, parsed_hint) = parse_zsh_actions(val_part)
+            arity = parsed_arity
+            hint = parsed_hint
+        }
+    }
+    if spellings.is_empty() { return }
+    let canonical = canonical_opt_name(spellings)
+    cmd.options.push(OptNode { spellings, canonical, help, takes_value, optional_value, arity, repeatable, hint })
+}
+
+priv fn strip_zsh_opt_marker(head: str, has_val: bool, is_opt_val: bool) -> str {
+    if !has_val { return head.clone() }
+    if is_opt_val && head.ends_with("=-") { return head[..head.len() - 2].clone() }
+    if head.ends_with("=") || head.ends_with("+") { return head[..head.len() - 1].clone() }
+    if is_opt_val && head.ends_with("-") && head.len() > 2 { return head[..head.len() - 1].clone() }
+    head.clone()
+}
+
+priv fn canonical_opt_name(spellings: [str]) -> str {
+    for sp in spellings {
+        if sp.starts_with("--") { return sp[2..].clone() }
+    }
+    let first = spellings[0]
+    if first.starts_with("-") { first[1..].clone() } else { first.clone() }
+}
+
+priv fn parse_positional(tok: str) -> Option<PosNode> {
+    let repeatable = tok.starts_with("*:")
+    let first_colon = find_unescaped(tok, ':')
+    if first_colon >= tok.len() { return .None }
+    let rest = tok[first_colon + 1..]
+    let second_colon = find_unescaped(rest, ':')
+    if second_colon >= rest.len() { return .None }
+    let metavar = unescape_backslash(rest[..second_colon].clone())
+    let action = rest[second_colon + 1..]
+    .Some(PosNode { metavar, repeatable, hint: parse_action_body(action) })
+}
+
+/// Parses `:mv:act[:mv:act...]` after the leading `:` (already stripped). Returns `(arity, first_hint)`.
+priv fn parse_zsh_actions(text: str) -> (u64, ValueHint) {
+    let fields = split_unescaped(text, ':')
+    if fields.len() < 2 { return (1, .None) }
+    let arity = fields.len() / 2
+    let hint = parse_action_body(fields[1])
+    (if arity == 0 { 1 } else { arity }, hint)
+}
+
+priv fn parse_action_body(action: str) -> ValueHint {
+    let trimmed = std.text.trim(action)
+    if trimmed.is_empty() { return .None }
+    if trimmed == "_files" { return .Files }
+    if trimmed == "_files -/" { return .Dirs }
+    if trimmed.starts_with("(") && trimmed.ends_with(")") {
+        let inner = trimmed[1..trimmed.len() - 1]
+        let words = split_zwords(inner)
+        if words.len() == 1 && words[0].starts_with("@") {
+            return .Dynamic(words[0][1..].clone())
+        }
+        return .Words(words)
+    }
+    .None
+}
+
+priv fn split_zwords(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        let buf = std.bytes.Bytes.new()
+        while i < n {
+            let b = inner.byte(i)
+            if b == '\\' && i + 1 < n {
+                buf.push_byte(inner.byte(i + 1))
+                i += 2
+            } else if b == ' ' || b == '\t' {
+                break
+            } else {
+                buf.push_byte(b)
+                i += 1
+            }
+        }
+        out.push(buf.into_str_lossy())
+    }
+    out
+}
+
+priv fn unescape_backslash(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == '\\' && i + 1 < n {
+            buf.push_byte(text.byte(i + 1))
+            i += 2
+        } else {
+            buf.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn find_unescaped(text: str, needle: u8) -> u64 { find_unescaped_from(text, needle, 0) }
+
+priv fn find_unescaped_from(text: str, needle: u8, start: u64) -> u64 {
+    let n = text.len()
+    let i = start
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == needle { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn split_unescaped(text: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == sep {
+            out.push(text[start..i].clone())
+            i += 1
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+// ============================================================================
+// Pure completion engine
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct OptRef { cmd: u64, index: u64 }
+
+priv struct ScanContext {
+    cmd: u64
+    after_dd: bool
+    unknown_cmd: bool
+    pending_opt: Option<OptRef>
+    pos_count: u64
+    /// All options present anywhere on the line (before or after cursor), keyed by canonical name.
+    opts: Map<str, Vec<str>>
+    /// Flag canonical names present anywhere on the line.
+    flags: Vec<str>
+    /// Non-repeatable options already used anywhere on the line (excluding the current word).
+    used_opts: Vec<OptRef>
+    /// Positional values on `cmd` (excluding the word at `cursor`), by positional slot index.
+    pos_before: Vec<str>
+    pos_after: Vec<str>
+}
+
+/// Computes completion candidates for `words` (arguments after the program name) with the cursor at word index `cursor`.
+pub fn complete(spec: cli.Spec, words: [str], cursor: u64) -> Vec<Candidate> needs { Source } {
+    let tree = extract_tree(spec)
+    if tree.cmds.is_empty() { return [] }
+    let at = if cursor > words.len() { words.len() } else { cursor }
+    let raw_cur = if at < words.len() { words[at].clone() } else { "" }
+    let cur = strip_outer_quotes(raw_cur)
+
+    let ctx = scan_line(tree, words, at)
+    if ctx.unknown_cmd { return [] }
+
+    // 1. Completing the value of a preceding option (`--model <TAB>`).
+    if ctx.pending_opt is .Some(oref) {
+        let opt = tree.cmds[oref.cmd].options[oref.index]
+        return complete_hint(tree, ctx, opt.hint, cur, [])
+    }
+
+    // 2. Completing `--opt=value` (only before `--`).
+    if !ctx.after_dd && cur.starts_with("--") {
+        if (try cur.find("=")) is .Ok(eq) {
+            let flag = cur[..eq].clone()
+            let val_prefix = strip_outer_quotes(cur[eq + 1..].clone())
+            let .Some(oref) = find_option_up(tree, ctx.cmd, flag) else { return [] }
+            let opt = tree.cmds[oref.cmd].options[oref.index]
+            if !opt.takes_value { return [] }
+            let inner = complete_hint(tree, ctx, opt.hint, val_prefix, [])
+            return [Candidate { value: "$flag=${c.value}", description: c.description.clone() } for c in inner]
+        }
+    }
+
+    // 3. Completing an option/flag name (`-` or `--`, only before `--`).
+    if !ctx.after_dd && cur.starts_with("-") {
+        return complete_options(tree, ctx, cur)
+    }
+
+    // 4. Completing a subcommand if the active command has visible children.
+    let visible_kids = [k for k in tree.cmds[ctx.cmd].children if !tree.cmds[k].hidden]
+    if !visible_kids.is_empty() {
+        let out: Vec<Candidate> = []
+        for k in visible_kids {
+            let child = tree.cmds[k]
+            if child.name.starts_with(cur) {
+                out.push(Candidate { value: child.name.clone(), description: child.help.clone() })
+            }
+        }
+        return out
+    }
+
+    // 5. Completing a positional argument of the active command.
+    let positionals = tree.cmds[ctx.cmd].positionals
+    if positionals.is_empty() { return [] }
+    let slot_idx = if ctx.pos_count < positionals.len() {
+        ctx.pos_count
+    } else if positionals[positionals.len() - 1].repeatable {
+        positionals.len() - 1
+    } else {
+        return []
+    }
+    let pos = positionals[slot_idx]
+    let already: Vec<str> = []
+    if pos.repeatable {
+        for i in slot_idx..ctx.pos_before.len() { already.push(ctx.pos_before[i].clone()) }
+        for v in ctx.pos_after { already.push(v.clone()) }
+    }
+    complete_hint(tree, ctx, pos.hint, cur, already)
+}
+
+/// Strips matching outer quotes or an unclosed leading quote (`"foo` -> `foo`, `'bar'` -> `bar`).
+priv fn strip_outer_quotes(word: str) -> str {
+    if word.is_empty() { return word.clone() }
+    let first = word.byte(0)
+    if first != '"' && first != '\'' { return word.clone() }
+    if word.len() >= 2 && word.byte(word.len() - 1) == first {
+        return word[1..word.len() - 1].clone()
+    }
+    word[1..].clone()
+}
+
+priv fn scan_line(tree: SpecTree, words: [str], cursor: u64) -> ScanContext {
+    let cmd = 0u64
+    let after_dd = false
+    let unknown_cmd = false
+    let pending: Option<(OptRef, u64)> = .None
+    let pos_count = 0u64
+    let opts: Map<str, Vec<str>> = Map.new()
+    let flags: Vec<str> = []
+    let used_opts: Vec<OptRef> = []
+    let pos_before: Vec<str> = []
+    let pos_after: Vec<str> = []
+
+    // Pass 1: tokens strictly before `cursor` establish the exact parser state at `cursor`.
+    for i in 0..cursor {
+        let w = strip_outer_quotes(words[i])
+        if pending is .Some((oref, rem)) {
+            let opt = tree.cmds[oref.cmd].options[oref.index]
+            push_opt_val(mut opts, opt.canonical, w)
+            pending = if rem > 1 { .Some((oref, rem - 1)) } else { .None }
+            continue
+        }
+        if !after_dd && w == "--" {
+            after_dd = true
+            continue
+        }
+        if !after_dd && w.starts_with("-") && w != "-" {
+            if w.starts_with("--") && (try w.find("=")) is .Ok(eq) {
+                let flag = w[..eq].clone()
+                let val = strip_outer_quotes(w[eq + 1..].clone())
+                if find_option_up(tree, cmd, flag) is .Some(oref) {
+                    let opt = tree.cmds[oref.cmd].options[oref.index]
+                    if !opt.repeatable && !used_opts.contains(oref) { used_opts.push(oref) }
+                    push_opt_val(mut opts, opt.canonical, val)
+                }
+                continue
+            }
+            if find_option_up(tree, cmd, w) is .Some(oref) {
+                let opt = tree.cmds[oref.cmd].options[oref.index]
+                if !opt.repeatable && !used_opts.contains(oref) { used_opts.push(oref) }
+                if opt.takes_value && !opt.optional_value {
+                    pending = .Some((oref, if opt.arity == 0 { 1 } else { opt.arity }))
+                } else {
+                    if !flags.contains(opt.canonical) { flags.push(opt.canonical.clone()) }
+                }
+                continue
+            }
+        }
+        // Positional or subcommand.
+        if !tree.cmds[cmd].children.is_empty() {
+            if find_child_cmd(tree, cmd, w) is .Some(child_id) {
+                cmd = child_id
+                pos_count = 0
+                pos_before = []
+            } else {
+                unknown_cmd = true
+            }
+        } else {
+            pos_count += 1
+            pos_before.push(w)
+        }
+    }
+
+    let pending_opt = pending.map({ move pair => pair.0 })
+
+    // Pass 2: tokens strictly after `cursor` supply context (e.g. `viz set --model <TAB> 12` or `viz archive <TAB> --undo`).
+    if !unknown_cmd && tree.cmds[cmd].children.is_empty() {
+        let post_dd = after_dd
+        let post_pending: Option<(OptRef, u64)> = .None
+        let start = if cursor < words.len() { cursor + 1 } else { words.len() }
+        for i in start..words.len() {
+            let w = strip_outer_quotes(words[i])
+            if post_pending is .Some((oref, rem)) {
+                let opt = tree.cmds[oref.cmd].options[oref.index]
+                push_opt_val(mut opts, opt.canonical, w)
+                post_pending = if rem > 1 { .Some((oref, rem - 1)) } else { .None }
+                continue
+            }
+            if !post_dd && w == "--" { post_dd = true; continue }
+            if !post_dd && w.starts_with("-") && w != "-" {
+                if w.starts_with("--") && (try w.find("=")) is .Ok(eq) {
+                    let flag = w[..eq].clone()
+                    let val = strip_outer_quotes(w[eq + 1..].clone())
+                    if find_option_up(tree, cmd, flag) is .Some(oref) {
+                        let opt = tree.cmds[oref.cmd].options[oref.index]
+                        if !opt.repeatable && !used_opts.contains(oref) { used_opts.push(oref) }
+                        push_opt_val(mut opts, opt.canonical, val)
+                    }
+                    continue
+                }
+                if find_option_up(tree, cmd, w) is .Some(oref) {
+                    let opt = tree.cmds[oref.cmd].options[oref.index]
+                    if !opt.repeatable && !used_opts.contains(oref) { used_opts.push(oref) }
+                    if opt.takes_value && !opt.optional_value {
+                        post_pending = .Some((oref, if opt.arity == 0 { 1 } else { opt.arity }))
+                    } else {
+                        if !flags.contains(opt.canonical) { flags.push(opt.canonical.clone()) }
+                    }
+                    continue
+                }
+            }
+            pos_after.push(w)
+        }
+    }
+
+    ScanContext { cmd, after_dd, unknown_cmd, pending_opt, pos_count, opts, flags, used_opts, pos_before, pos_after }
+}
+
+priv fn push_opt_val(mut opts: Map<str, Vec<str>>, key: str, value: str) {
+    let list = opts.get_cloned(key) ?? []
+    list.push(value.clone())
+    opts.insert(key.clone(), list)
+}
+
+priv fn find_child_cmd(tree: SpecTree, parent: u64, word: str) -> Option<u64> {
+    for cid in tree.cmds[parent].children {
+        if tree.cmds[cid].name == word || tree.cmds[cid].aliases.contains(word) { return .Some(cid) }
+    }
+    .None
+}
+
+priv fn find_option_up(tree: SpecTree, cmd: u64, spelling: str) -> Option<OptRef> {
+    let cur = Option.Some(cmd)
+    while cur is .Some(cid) {
+        let options = tree.cmds[cid].options
+        for i in 0..options.len() {
+            if options[i].spellings.contains(spelling) { return .Some(OptRef { cmd: cid, index: i }) }
+        }
+        cur = tree.cmds[cid].parent
+    }
+    .None
+}
+
+priv fn complete_options(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let seen: Vec<str> = []
+    let cur = Option.Some(ctx.cmd)
+    while cur is .Some(cid) {
+        let options = tree.cmds[cid].options
+        for i in 0..options.len() {
+            let oref = OptRef { cmd: cid, index: i }
+            let opt = options[i]
+            if !opt.repeatable && ctx.used_opts.contains(oref) { continue }
+            // Prefer long spellings when user types `--`; include short spellings when matching `-` or `-x`.
+            for sp in opt.spellings {
+                if !sp.starts_with(prefix) || seen.contains(sp) { continue }
+                seen.push(sp.clone())
+                out.push(Candidate { value: sp.clone(), description: opt.help.clone() })
+            }
+        }
+        cur = tree.cmds[cid].parent
+    }
+    out
+}
+
+// ============================================================================
+// Live value resolution
+// ============================================================================
+
+priv fn complete_hint(tree: SpecTree, ctx: ScanContext, hint: ValueHint, prefix: str, exclude: [str]) -> Vec<Candidate> needs { Source } {
+    let raw = match hint {
+        .None => []
+        .Words(words) => [Candidate { value: w.clone() } for w in words if w.starts_with(prefix)]
+        .Files => [Candidate { value: p.clone() } for p in Source.paths(prefix, false)]
+        .Dirs => [Candidate { value: p.clone() } for p in Source.paths(prefix, true)]
+        .Dynamic(tag) => complete_dynamic(tree, ctx, tag, prefix)
+    }
+    if exclude.is_empty() { return raw }
+    [c.clone() for c in raw if !exclude.any({ x => x == c.value })]
+}
+
+priv fn complete_dynamic(tree: SpecTree, ctx: ScanContext, tag: str, prefix: str) -> Vec<Candidate> needs { Source } {
+    if tag == "thread" { return complete_threads(Source.threads(), .All, prefix) }
+    if tag == "thread:waiting" { return complete_threads(Source.threads(), .Waiting, prefix) }
+    if tag == "thread:running" { return complete_threads(Source.threads(), .Running, prefix) }
+    if tag == "thread:idle" { return complete_threads(Source.threads(), .Idle, prefix) }
+    if tag == "thread:movable" { return complete_threads(Source.threads(), .Movable, prefix) }
+    if tag == "thread:archive" {
+        return if ctx.flags.contains("undo") {
+            complete_threads(Source.archived(), .All, prefix)
+        } else {
+            complete_threads(Source.threads(), .All, prefix)
+        }
+    }
+    if tag == "question" { return complete_questions(ctx, prefix) }
+    if tag == "answer" { return complete_answers(ctx, prefix) }
+    if tag == "turn" { return complete_turns(tree, ctx, prefix) }
+    if tag == "commit" { return complete_commits(tree, ctx, prefix) }
+    if tag == "harness" { return complete_harnesses(ctx, prefix) }
+    if tag == "model" { return complete_setting_value(tree, ctx, viz.settings.MODEL, prefix) }
+    if tag == "effort" { return complete_setting_value(tree, ctx, viz.settings.EFFORT, prefix) }
+    if tag == "mode" { return complete_setting_value(tree, ctx, viz.settings.MODE, prefix) }
+    if tag == "option" { return complete_option_kv(tree, ctx, prefix) }
+    if tag == "preset" { return complete_presets(prefix) }
+    if tag == "machine" { return complete_machines(prefix) }
+    if tag == "repo" { return complete_repos(ctx_target_machine(tree, ctx), prefix) }
+    if tag == "dir" { return complete_dir_or_repo(ctx, prefix) }
+    if tag == "branch" { return complete_branches(ctx, prefix) }
+    if tag == "timer" { return complete_timers(ctx, prefix) }
+    if tag == "whose" { return complete_whose(ctx, prefix) }
+    if tag == "uncommitted" { return complete_uncommitted(tree, ctx, prefix) }
+    if tag == "bot" { return complete_bots(prefix) }
+    []
+}
+
+@derive(Copy, Eq)
+priv enum ThreadFilter { All, Waiting, Running, Idle, Movable }
+
+priv fn complete_threads(threads: [viz.protocol.Thread], filter: ThreadFilter, prefix: str) -> Vec<Candidate> {
+    let ordered = sort_latest_first(threads)
+    let out: Vec<Candidate> = []
+    for t in ordered {
+        let keep = match filter {
+            .All => true
+            .Waiting => t.waiting
+            .Running => t.status == .Some(.Running)
+            .Idle => t.status != .Some(.Running)
+            .Movable => t.status != .Some(.Running) && t.bot is .None
+        }
+        if !keep { continue }
+        let id = "${t.id}"
+        if !id.starts_with(prefix) { continue }
+        out.push(Candidate { value: id, description: thread_description(t) })
+    }
+    out
+}
+
+priv fn sort_latest_first(threads: [viz.protocol.Thread]) -> Vec<viz.protocol.Thread> {
+    let indexed: Vec<(u64, viz.protocol.Thread)> = []
+    for i in 0..threads.len() { indexed.push((i, threads[i].clone())) }
+    indexed.sort_by { a, b =>
+        let by_time = b.1.updated_at.ms.cmp(a.1.updated_at.ms)
+        if by_time != .Equal { by_time } else { a.0.cmp(b.0) }
+    }
+    [pair.1.clone() for pair in indexed]
+}
+
+priv fn thread_description(t: viz.protocol.Thread) -> str {
+    let status = if t.archived { "archived" }
+        else if t.waiting { "waiting" }
+        else if t.status is .Some(s) { "$s" }
+        else { "new" }
+    let place = if t.machine is .Some(m) { ", @$m" } else { "" }
+    "${t.title} ($status$place)"
+}
+
+priv fn complete_questions(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let .Some(tid) = first_thread_id(ctx) else { return [] }
+    let detail = Source.detail(tid)
+    let out: Vec<Candidate> = []
+    for q in detail.questions {
+        let id = "${q.id}"
+        if !id.starts_with(prefix) { continue }
+        out.push(Candidate { value: id, description: first_line(q.text) })
+    }
+    out
+}
+
+priv fn complete_answers(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let .Some(tid) = first_thread_id(ctx) else { return [] }
+    let .Some(qid) = second_question_id(ctx) else { return [] }
+    let detail = Source.detail(tid)
+    let .Some(q) = detail.questions.find({ one => one.id == qid }) else { return [] }
+    match q.kind {
+        .Choice { choices } => [
+            Candidate { value: c.id.as_str(), description: c.name.clone() }
+            for c in choices if c.id.as_str().starts_with(prefix)
+        ]
+        _ => []
+    }
+}
+
+priv fn complete_turns(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let .Some(tid) = context_thread_id(tree, ctx) else { return [] }
+    let detail = Source.detail(tid)
+    let out: Vec<Candidate> = []
+    let i = detail.turns.len()
+    while i > 0 {
+        i -= 1
+        let turn = detail.turns[i]
+        let id = "${turn.id}"
+        if !id.starts_with(prefix) { continue }
+        let prompt = first_line(turn.prompt)
+        let desc = if prompt.is_empty() { "${turn.status()}" } else { "$prompt (${turn.status()})" }
+        out.push(Candidate { value: id, description: desc })
+    }
+    out
+}
+
+priv fn complete_commits(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let .Some(tid) = context_thread_id(tree, ctx) else { return [] }
+    [
+        Candidate { value: c.id.short(), description: c.summary.clone() }
+        for c in Source.commits(tid) if c.id.short().starts_with(prefix) || "${c.id}".starts_with(prefix)
+    ]
+}
+
+priv fn complete_harnesses(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let (harnesses, preferred) = Source.harnesses(ctx_opt_machine(ctx, "on"))
+    let out: Vec<Candidate> = []
+    for h in harnesses {
+        let id = "${h.id}"
+        if !id.starts_with(prefix) { continue }
+        let is_default = preferred == .Some(h.id.clone())
+        let desc = if is_default { "${h.name} (default)" } else { h.name.clone() }
+        out.push(Candidate { value: id, description: desc })
+    }
+    out
+}
+
+priv fn complete_setting_value(tree: SpecTree, ctx: ScanContext, key: str, prefix: str) -> Vec<Candidate> needs { Source } {
+    let out: Vec<Candidate> = []
+    // With no explicit harness, --model also accepts harness/model from any offer.
+    if key == viz.settings.MODEL && ctx_opt_harness(ctx) is .None && Source.catalogue(ctx_opt_machine(ctx, "on")) is .Some(cat) {
+        for offer in cat.offers {
+            let .Some(options) = offer.settings else { continue }
+            let .Some(i) = viz.settings.find(options, key) else { continue }
+            for c in options[i].choices {
+                let value = "${offer.harness.id}/${c.value}"
+                if value.starts_with(prefix) { out.push(Candidate { value, description: c.name.clone() }) }
+            }
+        }
+    }
+    let settings = active_settings(tree, ctx)
+    let .Some(idx) = viz.settings.find(settings, key) else { return out }
+    for c in settings[idx].choices {
+        if !c.value.starts_with(prefix) { continue }
+        let desc = match c.hint {
+            .Some(hint) if !hint.is_empty() => "${c.name} · $hint"
+            _ => c.name.clone()
+        }
+        out.push(Candidate { value: c.value.clone(), description: desc })
+    }
+    out
+}
+
+priv fn complete_option_kv(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let settings = active_settings(tree, ctx)
+    if (try prefix.find("=")) is .Ok(eq) {
+        let key = prefix[..eq].clone()
+        let val_prefix = prefix[eq + 1..].clone()
+        let .Some(idx) = viz.settings.find(settings, key) else { return [] }
+        return [
+            Candidate { value: "$key=${c.value}", description: c.name.clone() }
+            for c in settings[idx].choices if c.value.starts_with(val_prefix)
+        ]
+    }
+    let out: Vec<Candidate> = []
+    for s in settings {
+        if s.key == viz.settings.MODEL || s.key == viz.settings.EFFORT || s.key == viz.settings.MODE { continue }
+        let kv = "${s.key}="
+        if kv.starts_with(prefix) { out.push(Candidate { value: kv, description: s.name.clone() }) }
+    }
+    out
+}
+
+priv fn active_settings(tree: SpecTree, ctx: ScanContext) -> Vec<viz.settings.Setting> needs { Source } {
+    let on = ctx_opt_machine(ctx, "on")
+    let harness = ctx_opt_harness(ctx)
+    let thread = context_thread_id(tree, ctx)
+    // If `--as PRESET` was chosen without an explicit `--harness`, follow that preset's harness.
+    if harness is .None && ctx_last_opt(ctx, "as") is .Some(pname) {
+        if Source.presets().find({ p => p.name == pname }) is .Some(found) {
+            harness = found.preset.harness.clone()
+        }
+    }
+    Source.settings(harness, on, thread)
+}
+
+priv fn complete_presets(prefix: str) -> Vec<Candidate> needs { Source } {
+    let out: Vec<Candidate> = []
+    for info in Source.presets() {
+        if !info.name.starts_with(prefix) { continue }
+        out.push(Candidate { value: info.name.clone(), description: preset_description(info.preset) })
+    }
+    out
+}
+
+priv fn preset_description(p: viz.config.Preset) -> str {
+    let parts: Vec<str> = []
+    if p.harness is .Some(h) { parts.push("$h") }
+    if p.model is .Some(m) { parts.push(m.clone()) }
+    if p.effort is .Some(e) { parts.push(e.clone()) }
+    if p.mode is .Some(m) { parts.push(m.clone()) }
+    std.text.join(parts, " · ")
+}
+
+priv fn complete_machines(prefix: str) -> Vec<Candidate> needs { Source } {
+    [Candidate { value: "$m", description: "machine" } for m in Source.machines() if "$m".starts_with(prefix)]
+}
+
+priv fn complete_repos(on: Option<viz.types.MachineName>, prefix: str) -> Vec<Candidate> needs { Source } {
+    let out: Vec<Candidate> = []
+    for r in Source.repos(on) {
+        if !r.path.starts_with(prefix) { continue }
+        let desc = if r.origin is .Some(o) { o.name() } else { "repository" }
+        out.push(Candidate { value: r.path.clone(), description: desc })
+    }
+    out
+}
+
+priv fn complete_dir_or_repo(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    if ctx_opt_machine(ctx, "on") is .Some(machine) {
+        return complete_repos(.Some(machine), prefix)
+    }
+    let out: Vec<Candidate> = []
+    let seen: Vec<str> = []
+    for p in Source.paths(prefix, true) {
+        seen.push(p.clone())
+        out.push(Candidate { value: p.clone(), description: "directory" })
+    }
+    for r in Source.repos(.None) {
+        if !r.path.starts_with(prefix) || seen.contains(r.path) || seen.contains("${r.path}/") { continue }
+        seen.push(r.path.clone())
+        let desc = if r.origin is .Some(o) { o.name() } else { "repository" }
+        out.push(Candidate { value: r.path.clone(), description: desc })
+    }
+    out
+}
+
+priv fn complete_branches(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let on = ctx_opt_machine(ctx, "on")
+    let dir = ctx_last_opt(ctx, "dir")
+    [Candidate { value: "$b", description: "branch" } for b in Source.branches(on, dir) if "$b".starts_with(prefix)]
+}
+
+priv fn complete_timers(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let want_machine = ctx_opt_machine(ctx, "on")
+    let out: Vec<Candidate> = []
+    for s in Source.timers() {
+        if s.machine != want_machine { continue }
+        let id = "${s.timer.id}"
+        if !id.starts_with(prefix) { continue }
+        let who = if s.thread is .Some(tid) { "#$tid · " } else { "" }
+        let what = if s.timer.repeat is .Some(rep) { rep.name.clone() } else { first_line(s.timer.prompt) }
+        out.push(Candidate { value: id, description: "$who$what" })
+    }
+    out
+}
+
+priv fn complete_whose(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let on = ctx_opt_machine(ctx, "on")
+    let has_harness = ctx_last_opt(ctx, "harness") is .Some
+    if on is .Some { return complete_harnesses(ctx, prefix) }
+    if has_harness { return complete_threads(Source.threads(), .All, prefix) }
+    let out = complete_threads(Source.threads(), .All, prefix)
+    out.append_move(complete_harnesses(ctx, prefix))
+    out
+}
+
+priv fn complete_uncommitted(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
+    let .Some(tid) = context_thread_id(tree, ctx) else { return [] }
+    [Candidate { value: f.clone(), description: "uncommitted" } for f in Source.uncommitted(tid) if f.starts_with(prefix)]
+}
+
+priv fn complete_bots(prefix: str) -> Vec<Candidate> needs { Source } {
+    [Candidate { value: "$b", description: "bot" } for b in Source.bots() if "$b".starts_with(prefix)]
+}
+
+// ============================================================================
+// Context helpers
+// ============================================================================
+
+priv fn ctx_last_opt(ctx: ScanContext, name: str) -> Option<str> {
+    let .Some(vals) = ctx.opts.get_view(name) else { return .None }
+    if vals.is_empty() { .None } else { .Some(vals[vals.len() - 1].clone()) }
+}
+
+priv fn ctx_opt_machine(ctx: ScanContext, name: str) -> Option<viz.types.MachineName> {
+    let .Some(raw) = ctx_last_opt(ctx, name) else { return .None }
+    (try viz.types.MachineName.parse(raw)).ok()
+}
+
+priv fn ctx_opt_harness(ctx: ScanContext) -> Option<viz.types.HarnessName> {
+    let .Some(raw) = ctx_last_opt(ctx, "harness") else { return .None }
+    (try viz.types.HarnessName.parse(raw)).ok()
+}
+
+/// Destination machine for `@repo`: `--on` if set, else a positional `@machine` argument (as in `move <thread> <to>`).
+priv fn ctx_target_machine(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.MachineName> {
+    if ctx_opt_machine(ctx, "on") is .Some(m) { return .Some(m) }
+    let positionals = tree.cmds[ctx.cmd].positionals
+    let all_pos = all_positionals(ctx)
+    for i in 0..positionals.len() {
+        if positionals[i].hint == .Dynamic("machine") && i < all_pos.len() {
+            if (try viz.types.MachineName.parse(all_pos[i])).ok() is .Some(m) { return .Some(m) }
+        }
+    }
+    .None
+}
+
+priv fn first_thread_id(ctx: ScanContext) -> Option<viz.types.ThreadId> {
+    if ctx.pos_before.is_empty() { return .None }
+    parse_thread_id(ctx.pos_before[0])
+}
+
+priv fn second_question_id(ctx: ScanContext) -> Option<viz.types.QuestionId> {
+    if ctx.pos_before.len() < 2 { return .None }
+    let n = std.num.parse_i64(ctx.pos_before[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(viz.types.QuestionId.new(n))
+}
+
+/// Finds a thread id from `--thread`, or from any positional slot typed as `@thread*` before or after the cursor.
+priv fn context_thread_id(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.ThreadId> {
+    if ctx_last_opt(ctx, "thread") is .Some(raw) {
+        if parse_thread_id(raw) is .Some(id) { return .Some(id) }
+    }
+    let positionals = tree.cmds[ctx.cmd].positionals
+    let all_pos = all_positionals(ctx)
+    for i in 0..positionals.len() {
+        let is_thread_slot = match positionals[i].hint {
+            .Dynamic(tag) => tag == "thread" || tag.starts_with("thread:") || tag == "whose"
+            _ => false
+        }
+        if is_thread_slot && i < all_pos.len() {
+            if parse_thread_id(all_pos[i]) is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+/// Positional tokens before cursor followed by those after cursor.
+priv fn all_positionals(ctx: ScanContext) -> Vec<str> {
+    let out = ctx.pos_before.clone()
+    for v in ctx.pos_after { out.push(v.clone()) }
+    out
+}
+
+priv fn parse_thread_id(raw: str) -> Option<viz.types.ThreadId> {
+    if raw.is_empty() || !std.text.is_ascii_digit(raw.byte(0)) { return .None }
+    let n = std.num.parse_i64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(viz.types.ThreadId.new(n))
+}
+
+priv fn first_line(text: str) -> str {
+    let trimmed = std.text.trim(text)
+    std.text.lines(trimmed).get_cloned(0) ?? ""
+}
+
+// ============================================================================
+// Local filesystem path completion
+// ============================================================================
+
+priv fn list_local_paths(cwd: str, prefix: str, dirs_only: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let (dir_prefix, base_prefix) = split_path_prefix(prefix)
+    let search_dir = resolve_search_dir(cwd, dir_prefix)
+    let entries = (try std.sys.Fs.list(search_dir)).ok() ?? return []
+    let show_hidden = base_prefix.starts_with(".")
+    let out: Vec<str> = []
+    for entry in entries {
+        if !show_hidden && entry.name.starts_with(".") { continue }
+        if !entry.name.starts_with(base_prefix) { continue }
+        let is_dir = match entry.kind {
+            .Dir => true
+            .Symlink => (try std.sys.Fs.stat(std.path.join(search_dir, entry.name))).ok().map({ move st => st.kind is .Dir }) ?? false
+            _ => false
+        }
+        if dirs_only && !is_dir { continue }
+        let suffix = if is_dir { "/" } else { "" }
+        out.push("$dir_prefix${entry.name}$suffix")
+    }
+    out.sort()
+    out
+}
+
+priv fn split_path_prefix(prefix: str) -> (str, str) {
+    let i = prefix.len()
+    while i > 0 {
+        i -= 1
+        if prefix.byte(i) == '/' {
+            return (prefix[..i + 1].clone(), prefix[i + 1..].clone())
+        }
+    }
+    ("", prefix.clone())
+}
+
+priv fn resolve_search_dir(cwd: str, dir_prefix: str) -> str needs { std.sys.Env } {
+    if dir_prefix.is_empty() { return cwd.clone() }
+    if dir_prefix == "~/" { return std.sys.home_dir() ?? cwd.clone() }
+    if dir_prefix.starts_with("~/") {
+        let home = std.sys.home_dir() ?? return cwd.clone()
+        return std.path.join(home, dir_prefix[2..].clone())
+    }
+    if dir_prefix.starts_with("/") { return dir_prefix.clone() }
+    std.path.join(cwd, dir_prefix)
+}
+
+// ============================================================================
+// Shell adapters
+// ============================================================================
+
+/// Returns the completion adapter script for `shell`.
+pub fn shell_script(shell: Shell) -> str {
+    match shell {
+        .Bash => BASH_SCRIPT.clone()
+        .Zsh => ZSH_SCRIPT.clone()
+        .Fish => FISH_SCRIPT.clone()
+        .Nushell => NUSHELL_SCRIPT.clone()
+    }
+}
+
+priv const BASH_SCRIPT: str = r##"# bash completion for viz
+_viz_completions() {
+    local -a words=()
+    local cword=0
+    local i=1
+    local n=${#COMP_WORDS[@]}
+    local cur_has_eq=0
+    local eq_prefix=""
+    while (( i < n )); do
+        local w="${COMP_WORDS[i]}"
+        if (( i + 1 < n )) && [[ "$w" == --* && "${COMP_WORDS[i+1]}" == "=" ]]; then
+            local joined="${w}="
+            if (( i + 2 < n )) && [[ -z "${COMP_LINE:-}" || "$COMP_LINE" == *"${w}=${COMP_WORDS[i+2]}"* ]]; then
+                if (( i + 2 == COMP_CWORD )); then
+                    cur_has_eq=1
+                    eq_prefix="$joined"
+                fi
+                if (( i == COMP_CWORD || i + 1 == COMP_CWORD || i + 2 == COMP_CWORD )); then
+                    cword=${#words[@]}
+                fi
+                joined="${joined}${COMP_WORDS[i+2]}"
+                words+=("$joined")
+                i=$((i + 3))
+                continue
+            else
+                if (( i == COMP_CWORD || i + 1 == COMP_CWORD )); then
+                    cword=${#words[@]}
+                    cur_has_eq=1
+                    eq_prefix="$joined"
+                fi
+                words+=("$joined")
+                i=$((i + 2))
+                continue
+            fi
+        fi
+        if (( i == COMP_CWORD )); then
+            cword=${#words[@]}
+        fi
+        words+=("$w")
+        i=$((i + 1))
+    done
+    if (( COMP_CWORD >= n )); then
+        cword=${#words[@]}
+        words+=("")
+    fi
+    local out
+    out="$("${COMP_WORDS[0]}" complete --cursor "$cword" -- "${words[@]}" 2>/dev/null)" || return 0
+    COMPREPLY=()
+    local line val nospace=0
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        val="${line%%$'\t'*}"
+        if (( cur_has_eq )) && [[ "$val" == "${eq_prefix}"* ]]; then
+            val="${val#"${eq_prefix}"}"
+        fi
+        if [[ "$val" == */ || "$val" == *= ]]; then
+            nospace=1
+        fi
+        if [[ "$val" == *[[:space:]]* ]]; then
+            printf -v val '%q' "$val"
+        fi
+        COMPREPLY+=("$val")
+    done <<< "$out"
+    if (( nospace )) && type compopt >/dev/null 2>&1; then
+        compopt -o nospace 2>/dev/null
+    fi
+}
+complete -F _viz_completions viz
+"##
+
+priv const ZSH_SCRIPT: str = r##"#compdef viz
+# zsh completion for viz
+_viz() {
+    local -a raw normal nospace
+    local line val desc esc
+    local cursor=$(( CURRENT - 2 ))
+    (( cursor < 0 )) && cursor=0
+    raw=("${(@f)$("${words[1]}" complete --cursor "$cursor" -- "${words[@]:1}" 2>/dev/null)}")
+    for line in "${raw[@]}"; do
+        [[ -z "$line" ]] && continue
+        val="${line%%$'\t'*}"
+        if [[ "$line" == *$'\t'* ]]; then
+            desc="${line#*$'\t'}"
+        else
+            desc=""
+        fi
+        esc="${val//\\/\\\\}"
+        esc="${esc//:/\\:}"
+        if [[ "$val" == */ || "$val" == *= ]]; then
+            if [[ -n "$desc" ]]; then
+                nospace+=("${esc}:${desc}")
+            else
+                nospace+=("${esc}")
+            fi
+        else
+            if [[ -n "$desc" ]]; then
+                normal+=("${esc}:${desc}")
+            else
+                normal+=("${esc}")
+            fi
+        fi
+    done
+    (( ${#normal} > 0 )) && _describe -V 'viz' normal
+    (( ${#nospace} > 0 )) && _describe -V 'viz' nospace -S ''
+}
+if [[ "$funcstack[1]" == "_viz" ]]; then
+    _viz "$@"
+else
+    compdef _viz viz
+fi
+"##
+
+priv const FISH_SCRIPT: str = r##"# fish completion for viz
+function __viz_complete
+    set -l before (commandline -opc)
+    set -l cur (commandline -ct)
+    set -l cmd $before[1]
+    set -l args $before[2..-1]
+    set -l cursor (count $args)
+    set -l all (commandline -po)
+    set -l after
+    if test (count $all) -gt (math $cursor + 2)
+        set after $all[(math $cursor + 3)..-1]
+    end
+    $cmd complete --cursor $cursor -- $args $cur $after 2>/dev/null
+end
+complete -c viz -f -a '(__viz_complete)'
+"##
+
+priv const NUSHELL_SCRIPT: str = r##"# nushell completion for viz
+let _viz_prev_completer = ($env.config.completions.external.completer? | default null)
+let _viz_completer = {|spans: list<string>|
+    let cmd = ($spans.0 | str trim --left --char '^')
+    let base = ($cmd | path basename)
+    if $base == "viz" {
+        let args = ($spans | skip 1)
+        let cursor = if ($args | is-empty) { 0 } else { ($args | length) - 1 }
+        let raw = (do -i { ^$cmd complete --cursor ($cursor | into string) -- ...$args } | complete)
+        if $raw.exit_code != 0 { return [] }
+        $raw.stdout
+        | lines
+        | where { |line| not ($line | is-empty) }
+        | each { |line|
+            let parts = ($line | split row "\t" -n 2)
+            let val = $parts.0
+            let quoted = if ($val =~ '[\s"'']') { $"`($val)`" } else { $val }
+            let desc = if ($parts | length) > 1 { $parts.1 } else { "" }
+            { value: $quoted, description: $desc }
+        }
+    } else if $_viz_prev_completer != null {
+        do $_viz_prev_completer $spans
+    } else {
+        null
+    }
+}
+$env.config = ($env.config | upsert completions.external.enable true | upsert completions.external.completer { $_viz_completer })
+"##

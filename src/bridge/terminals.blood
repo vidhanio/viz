@@ -6,6 +6,7 @@ const OUTPUT_LIMIT: u64 = 65_536
 
 /// What is known of one of the agent's terminals.
 struct Terminal {
+    command: Option<str> = .None
     output: std.bytes.Bytes = std.bytes.Bytes.new()
     /// It says the client may cancel it.
     cancel: bool = false

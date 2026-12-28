@@ -10,21 +10,167 @@ pub fn thread_harness(model: viz.session.Model, next: Option<viz.types.HarnessNa
     if model.current() is .Some(i) { .Some(model.threads[i].harness.clone()) } else { next.clone() }
 }
 
+/// The directory the open thread works in, or where a new thread will.
+pub fn active_cwd(model: viz.session.Model, dir: str, repo: Option<str>) -> str {
+    if model.current() is .Some(i) { return model.threads[i].cwd.clone() }
+    repo.clone() ?? dir.clone()
+}
+
+priv fn pick_value(picks: [viz.settings.Pick], key: str) -> Option<str> {
+    for p in picks { if p.key == key { return .Some(p.value.clone()) } }
+    .None
+}
+
 /// The harness by name, or that there is one to choose.
 pub fn harness_label(model: viz.session.Model, next: Option<viz.types.HarnessName>) -> str {
-    if thread_harness(model, next) is .Some(name) { model.name_of(name) } else { "Choose harness" }
+    if thread_harness(model, next) is .Some(name) { model.name_of(name) } else { "Choose model" }
 }
 
-/// How its harness is set. `fresh` was picked from what is `offered`.
-pub fn thread_settings(model: viz.session.Model, offered: Vec<viz.settings.Setting>, fresh: Vec<viz.settings.Pick>) -> Vec<viz.settings.Shown> {
-    if model.current() is .Some(i) { model.threads[i].settings.all.clone() }
-    else if model.active is .None { viz.settings.shown(offered, fresh) }
-    else { [] }
+/// Combined harness and model label for a single prompt selector (`Claude Code · Opus 5.6`).
+pub fn model_selector_label(model: viz.session.Model, next: Option<viz.types.HarnessName>, settings: [viz.settings.Shown]) -> str {
+    let .Some(harness) = thread_harness(model, next) else { return "Choose model" }
+    let label = model.name_of(harness)
+    for one in settings {
+        if one.key == viz.settings.MODEL && !one.name.is_empty() { return "$label · ${one.name}" }
+    }
+    label
 }
 
-/// Asks what there is to choose.
-pub fn settings_request(model: viz.session.Model, machine: Option<viz.types.MachineName>, harness: Option<viz.types.HarnessName>) -> viz.protocol.Request {
-    if model.active is .Some(thread) { .To { thread, ask: .Settings {} } } else { .Settings { on: machine.clone(), harness: harness.clone() } }
+/// Best-known settings for `harness` on `machine` in `cwd` (and `current_model` if known) from the cached catalogue.
+pub fn catalogue_settings(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    harness: Option<viz.types.HarnessName>,
+    cwd: str,
+    current_model: Option<str> = .None,
+) -> Vec<viz.settings.Setting> {
+    let .Some(h) = harness else { return [] }
+    let .Some(cat) = model.catalogue(machine) else { return [] }
+    let .Some(offer) = cat.offers.find({ o => o.harness.id == h }) else { return [] }
+    offer.settings_for(cwd, current_model)
+}
+
+/// Current model value of the open thread or new-thread draft, from reported settings, picks or catalogue defaults.
+pub fn active_model(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    next: Option<viz.types.HarnessName>,
+    dir: str,
+    repo: Option<str>,
+    fresh: [viz.settings.Pick],
+) -> Option<str> {
+    let offered = active_settings(model, machine, next, dir, repo, fresh)
+    if viz.settings.find(offered, viz.settings.MODEL) is .Some(i) { return .Some(offered[i].current.clone()) }
+    if model.current() is .Some(i) {
+        for one in model.threads[i].settings.all { if one.key == viz.settings.MODEL { return .Some(one.value.clone()) } }
+    } else if model.active is .None {
+        for one in fresh { if one.key == viz.settings.MODEL { return .Some(one.value.clone()) } }
+    }
+    .None
+}
+
+/// Settings as they stand for the open thread (or draft), built purely from the cached catalogue and thread state.
+pub fn active_settings(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    next: Option<viz.types.HarnessName>,
+    dir: str,
+    repo: Option<str>,
+    fresh: [viz.settings.Pick],
+) -> Vec<viz.settings.Setting> {
+    let on = thread_machine(model, machine)
+    let harness = thread_harness(model, next)
+    let cwd = active_cwd(model, dir, repo)
+    if model.current() is .Some(i) {
+        let t = model.threads[i]
+        let cur_model = t.settings.all.find({ s => s.key == viz.settings.MODEL }).map({ move s => s.value })
+        let base = catalogue_settings(model, on, harness, cwd, cur_model)
+        let picks = [viz.settings.Pick { key: s.key.clone(), value: s.value.clone() } for s in t.settings.all]
+        return viz.settings.tuned(base, picks)
+    }
+    if model.active is .Some { return [] }
+    let cur_model = pick_value(fresh, viz.settings.MODEL)
+    let base = catalogue_settings(model, on, harness, cwd, cur_model)
+    viz.settings.tuned(base, fresh)
+}
+
+/// How its harness is set. Falls back to the cached catalogue before a thread's first turn.
+pub fn thread_settings(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    next: Option<viz.types.HarnessName>,
+    dir: str,
+    repo: Option<str>,
+    fresh: [viz.settings.Pick],
+) -> Vec<viz.settings.Shown> {
+    if model.current() is .Some(i) {
+        let reported = model.threads[i].settings.all
+        if !reported.is_empty() { return reported.clone() }
+        let base = catalogue_settings(model, model.threads[i].machine, .Some(model.threads[i].harness.clone()), model.threads[i].cwd)
+        return viz.settings.shown(base, [])
+    }
+    if model.active is .None {
+        let cur_model = pick_value(fresh, viz.settings.MODEL)
+        let base = catalogue_settings(model, machine, next, active_cwd(model, dir, repo), cur_model)
+        return viz.settings.shown(base, fresh)
+    }
+    []
+}
+
+/// Updates draft harness and picks when picking `(harness, value)` in `/model`, keeping effort if the new model has it.
+/// Refuses a model or a choice the new offering no longer has.
+pub fn pick_draft_model(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    dir: str,
+    repo: Option<str>,
+    current_harness: Option<viz.types.HarnessName>,
+    fresh: [viz.settings.Pick],
+    harness: viz.types.HarnessName,
+    value: Option<str>,
+) -> std.Result<(Option<viz.types.HarnessName>, Vec<viz.settings.Pick>), viz.settings.NotOffered> {
+    let cwd = active_cwd(model, dir, repo)
+    let before = active_settings(model, machine, current_harness, dir, repo, fresh)
+    let old_effort: Option<str> = if viz.settings.find(before, viz.settings.EFFORT) is .Some(i) {
+        .Some(before[i].current.clone())
+    } else {
+        pick_value(fresh, viz.settings.EFFORT)
+    }
+    let offered = catalogue_settings(model, machine, .Some(harness.clone()), cwd, value)
+    let more: Vec<viz.settings.Pick> = if value is .Some(v) { [viz.settings.Pick { key: viz.settings.MODEL.clone(), value: v.clone() }] } else { [] }
+    if current_harness == .Some(harness.clone()) {
+        let next_picks = viz.settings.reconcile(offered, fresh, more) catch { e => return .Err(e) }
+        return .Ok((.Some(harness.clone()), next_picks))
+    }
+    let next_picks: Vec<viz.settings.Pick> = []
+    for pick in more {
+        let kept = viz.settings.settle(offered, pick) catch { e => return .Err(e) }
+        next_picks.push(kept)
+    }
+    if value is .Some(_) && old_effort is .Some(effort) {
+        if offered.is_empty() {
+            next_picks.push(viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: effort })
+        } else if viz.settings.find(offered, viz.settings.EFFORT) is .Some(i) && offered[i].resolve(effort) is .Some(resolved) {
+            next_picks.push(viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: resolved })
+        }
+    }
+    .Ok((.Some(harness.clone()), next_picks))
+}
+
+/// Why setting `key` cannot be picked on `harness` right now.
+pub fn option_missing_message(
+    model: viz.session.Model,
+    machine: Option<viz.types.MachineName>,
+    harness: Option<viz.types.HarnessName>,
+    key: str,
+) -> str {
+    let .Some(h) = harness else { return "Choose a model first" }
+    let name = model.name_of(h)
+    if model.catalogue(machine) is .Some(cat) && cat.offers.find({ o => o.harness.id == h }) is .Some(offer) {
+        if offer.problem is .Some(why) { return "$name: $why" }
+        if offer.settings is .None { return "Checking what $name offers…" }
+    }
+    "$name has no $key to choose"
 }
 
 /// Asks which files fit `query` where it works: in `repo` on `machine`, or else in `dir`.
@@ -49,7 +195,7 @@ pub fn settle(wanted: Option<Wanted>, offered: [viz.settings.Setting]) -> Settle
     let (key, stepping) = match wanted {
         .Some(.Pick { key }) => (key.clone(), false)
         .Some(.Step { key }) => (key.clone(), true)
-        .Some(.Harness | .Machine) | .None => return .Nothing
+        .Some(.Model | .Machine) | .None => return .Nothing
     }
     let .Some(i) = viz.settings.find(offered, key) else { return .Missing { key: key.clone() } }
     let setting = offered[i]

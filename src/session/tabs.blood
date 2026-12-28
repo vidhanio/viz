@@ -19,10 +19,12 @@ pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, said: viz.pr
     s.loading_older = false
     s.earlier_turns = 0
     s.earlier_tools = 0
+    s.undone = 0
     s.stopping = .None
     s.questions.clear()
     s.followup = .None
     s.commands.clear()
+    s.background = .None
     s.active = next
     if next is .Some(id) { s.created(id) }
     let kept = s.drafts.find_index({ draft => draft.thread == next }) ?? return viz.protocol.Written.plain("")

@@ -1,0 +1,17 @@
+namespace viz.desktop
+
+test "every Lucide icon emits crisp bounded strokes with zero drops" {
+    let all: Vec<Lucide> = [
+        .PanelLeft, .Plus, .X, .RefreshCw, .Maximize2, .Minimize2, .ChevronDown, .ChevronRight,
+        .ArrowUp, .ArrowLeft, .Square, .Check, .Circle, .GitBranch, .GitPullRequest,
+        .GitCommitHorizontal, .Search, .Command, .Copy, .Sparkles, .Terminal, .Undo2, .Redo2,
+        .Pencil, .Archive, .Trash2, .Folder, .Server, .Cpu, .Info, .SlidersHorizontal, .Image,
+        .ListChecks, .AlertTriangle, .ArrowRightLeft,
+    ]
+    let ink = ui.Color.from_rgb(0xffffffu32, 1.0)
+    for icon in all {
+        let ctx = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 16.0, h: 16.0 }, 0u64)
+        paint_lucide(mut ctx, icon, 16.0, ink)
+        assert ctx.len() > 0 && ctx.dropped() == 0
+    }
+}

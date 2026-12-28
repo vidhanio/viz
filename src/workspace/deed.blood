@@ -13,6 +13,8 @@ pub struct Chore {
     repo: str
     /// Another checkout affected by the deed (the base branch's checkout while landing).
     also: Option<str> = .None
+    /// Threads in checkouts affected by this chore, recorded when it begins.
+    threads: Vec<viz.types.ThreadId> = []
     /// The thread moves to another machine after this.
     leave: Option<Leave> = .None
 }
@@ -100,10 +102,15 @@ fn Workspace.set_out(mut w: Workspace, id: viz.types.ThreadId, ask: viz.protocol
 }
 
 /// Writes it down, and keeps others out of the folder until it is over.
-fn Workspace.begin_chore(mut w: Workspace, chore: Chore) -> Step needs { sql.Db } fails { sql.Error } {
+fn Workspace.begin_chore(mut w: Workspace, chore: Chore) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     viz.store.begin_deed(chore.thread, chore.seen, chore.deed)?
-    w.chores.push(chore.clone())
-    .Act(chore.clone())
+    let threads: Vec<viz.types.ThreadId> = [chore.thread]
+    for (id, dir) in viz.store.places(chore.repo)? {
+        if !threads.contains(id) && chore.is_in(dir, try viz.git.Git.follow(dir, id)) { threads.push(id) }
+    }
+    let started = Chore { threads, ..chore.clone() }
+    w.chores.push(started.clone())
+    .Act(started)
 }
 
 /// Why nobody else may change the files where `thread` works now: viz is doing something to them, or an agent is. `None` if they may.
@@ -167,8 +174,8 @@ fn Workspace.folder_changed(mut w: Workspace, thread: viz.protocol.Thread) -> Ve
     out
 }
 
-/// The chore was done, or refused. Threads that waited for it go on.
-pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>, now: viz.types.Moment) -> Step
+/// The chore was done, or refused.
+pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.git.Acted, viz.git.Error>) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
     let result = outcome.clone()
@@ -181,7 +188,9 @@ pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.g
     }
     if result is .Ok(.Cleared(_)) && chore.deed is .Clear { root, repo, .. } {
         for moved in relocate(chore.thread, root, repo)? {
-            w.forgetful.push(moved)
+            w.forget(moved)
+            // What was undone there can't be redone any more.
+            w.updates.push(.In { thread: moved, event: .Rewound })
             w.thread_changed(moved)?
         }
         w.note_branch(repo)?
@@ -194,7 +203,6 @@ pub fn Workspace.acted(mut w: Workspace, chore: Chore, outcome: std.Result<viz.g
     for (id, dir) in viz.store.places(chore.repo)? {
         if id != chore.thread && !(result is .Ok(.Cleared(_)) && dir == chore.repo) && !chore.is_in(dir, try viz.git.Git.follow(dir, id)) { continue }
         w.updates.push(.In { thread: id, event: .Folder })
-        w.go_on(id, now)?
     }
     .Answered(match result {
         .Ok(.Packed(bundle)) => return if chore.leave is .Some(leave) { w.depart(chore.thread, leave, .Some(bundle))? } else { .Answered(.Done) }

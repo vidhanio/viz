@@ -41,6 +41,8 @@ pub service Daemon {
     fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error }
     /// Passes on every update until `on` returns false or the daemon goes away.
     fn listen(on: |News| -> bool) fails { Error }
+    /// The same, but returns too once `std.sys.Clock.now` reads `until`.
+    fn listen_until(until: u64, on: |News| -> bool) fails { Error }
 }
 
 /// The one serving the Unix socket at `path`.
@@ -51,7 +53,17 @@ pub layer Daemon.Socket(path: str): Daemon needs { http.Tls, std.sys.Clock, std.
         put_over(next_door(path)?, move request)?
     }
     fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { Error } { get_over(next_door(path)?, digest)? }
-    fn listen(on: |News| -> bool) fails { Error } { listen_over(next_door(path)?, on)? }
+    fn listen(on: |News| -> bool) fails { Error } { listen_over(next_door(path)?, std.u64.MAX, on)? }
+    fn listen_until(until: u64, on: |News| -> bool) fails { Error } { listen_over(next_door(path)?, until, on)? }
+}
+
+/// The same socket, giving up after `timeout_ms` on requests so shell completions stay instant.
+pub layer Daemon.SocketQuick(path: str, timeout_ms: u64): Daemon needs { Daemon, http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { Error } {
+        let limit = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+        ask_over_with(next_door(path)?, request, limit)?
+    }
+    ..
 }
 
 priv fn next_door(path: str) -> std.os.Fd needs { std.sys.Unix } fails { Error } { std.sys.Unix.connect(path) catch { _ => fail Error.Down } }
@@ -73,7 +85,13 @@ pub const LOCAL_ONLY: str = "viz-local"
 fn ask_over(move way: std.os.Fd, request: viz.protocol.Request) -> viz.protocol.Reply
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(pace(request).patience()))?
+    ask_over_with(move way, request, pace(request).patience())?
+}
+
+fn ask_over_with(move way: std.os.Fd, request: viz.protocol.Request, timeout: http.ClientTimeout) -> viz.protocol.Reply
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let stream = open(move way, http.ClientRequest.post("http://viz/ask").with_json_body(std.json.encode(request)).with_timeout(timeout))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == LOST { fail Error.Lost }
@@ -113,14 +131,15 @@ priv fn pace(request: viz.protocol.Request) -> Pace {
             .Undo { .. } | .Redo | .Set { .. } | .Settings { .. } => .Moving
             .Checkout { fetch } => if fetch { .Moving } else { .Default }
             .Stop { tree } => if tree { .Moving } else { .Default }
-            .Show | .Send { .. } | .Files { .. } | .Hurry | .Unsend | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete
+            .Show | .Send { .. } | .Files { .. } | .Hurry | .Unsend | .StopWork { .. } | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete
                 | .Remind { .. } | .Say { .. } | .Message { .. } | .Discord { .. } => .Default
         }
         // A new worktree is set up by a command of the owner's.
         .Create { .. } | .Host { .. } | .ReceiveMove { .. } => .Slow
+        .Catalogue { on } => if on is .Some { .Moving } else { .Default }
         .Branches { .. } | .BranchesHere { .. } | .Files { .. } | .FilesHere { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } | .Repos { .. } | .Timers => .Moving
         .Forget { on, .. } => if on is .Some { .Moving } else { .Default }
-        .Threads | .TimersHere | .SearchHere { .. } | .Limits => .Default
+        .Threads | .Archived | .TimersHere | .SearchHere { .. } | .Usage => .Default
     }
 }
 
@@ -175,17 +194,25 @@ pub fn named(header: Option<str>) -> Option<str> {
     if name.is_empty() { .None } else { .Some(name) }
 }
 
-fn listen_over(move way: std.os.Fd, on: |News| -> bool)
+fn listen_over(move way: std.os.Fd, until: u64, on: |News| -> bool)
     needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
 {
-    let stream = open(move way, http.ClientRequest.get("http://viz/updates").with_timeout(http.ClientTimeout.streaming()))?
+    let patience = http.ClientTimeout.streaming()
+    if until != std.u64.MAX {
+        // Whole milliseconds, never short of `until`, and a moment at least to get there.
+        patience.total_ms = std.num.max(std.u64.saturating_sub(until, std.sys.Clock.now()) / 1_000_000 + 1, 1_000)
+    }
+    let stream = open(move way, http.ClientRequest.get("http://viz/updates").with_timeout(patience))?
     defer http.HttpStream.close(move stream)
     if stream.status() == FOREIGN { fail Error.Foreign }
     let parser = http.SseParser.new()
     let last: Option<u64> = .None
     if !on(.Behind) { return }
     loop {
-        let next = stream.next_sse(mut parser) catch { _ => fail Error.Down }
+        let next = stream.next_sse(mut parser) catch { _ => {
+            if std.sys.Clock.now() >= until { return }
+            fail Error.Down
+        } }
         let .Some(event) = next else { fail Error.Down }
         let number = std.num.parse_u64(event.id) catch { _ => fail Error.Confused { why: "an update has no number" } }
         let missed = if last is .Some(before) { number != before + 1 } else { false }

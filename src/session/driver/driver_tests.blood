@@ -5,6 +5,7 @@ layer FailingDaemon: viz.client.Daemon {
     fn put_blob(_blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } { fail .Down }
     fn get_blob(_digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } { .None }
     fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
+    fn listen_until(_until: u64, _on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
 }
 
 test "follow_with reports Offline when the daemon is down and stops when handler returns false" {

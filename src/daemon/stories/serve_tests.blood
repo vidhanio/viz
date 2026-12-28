@@ -143,6 +143,10 @@ priv fn works(dir: str) -> Vec<str>
     out.push(attached ?? "attaching failed")
     let many = [starts(dir, "linger")? for _ in 0..12]
     out.push(std.text.join([went(thread, "running")? for thread in many], " "))
+    // Those say nothing more, and whoever listens only for a while gets on with it.
+    let began = std.sys.Clock.now()
+    viz.client.Daemon.listen_until(began + 1_500_000_000) { _news => true }?
+    if std.sys.Clock.now() - began < 1_500_000_000 { out.push("stopped listening early") }
     for i in 0i64..40 {
         let thread = starts(dir, "linger")?
         std.sys.Clock.sleep(std.time.millis(i % 8))
@@ -305,7 +309,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
         let path = environment.get("PATH") ?? ""
         environment = std.sys.EnvMap.set(move environment, "PATH", "$dir:$path")?
         std.sys.write_text("$dir/agent", AGENT)?
-        std.sys.write_text("$dir/config.toml", "default_harness = \"sh\"\nworktree_setup = [\"sh\", \"$dir/setup\"]\nworktree_setup_timeout = \"5s\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
+        std.sys.write_text("$dir/config.toml", "detect_harnesses = false\ndefault_harness = \"sh\"\nworktree_setup = [\"sh\", \"$dir/setup\"]\nworktree_setup_timeout = \"5s\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
         std.sys.write_text("$dir/setup", SETUP)?
         let config = viz.config.load("$dir/config.toml", "/")?
         let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }

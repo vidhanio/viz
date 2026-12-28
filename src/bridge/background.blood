@@ -1,0 +1,49 @@
+/// What goes on beside the conversation, as far as a harness says so: something in one of its terminals, a tool, or a child session.
+namespace viz.bridge
+
+@derive(Eq, Show)
+pub struct Work {
+    pub kind: viz.tool.WorkKind
+    /// What the harness calls it. Another kind may have the same.
+    pub id: str
+    pub title: str
+    /// The harness takes a request to stop just this.
+    pub can_stop: bool = false
+    /// The tool call that shows it, for a terminal.
+    pub tool: Option<acp.ToolCallId> = .None
+}
+
+/// A list can be older than the news that a terminal exited, and can name both a terminal and the tool that runs it.
+fn V2Conn.work(c: V2Conn) -> Option<Vec<Work>> {
+    let .Some(listed) = c.background else { return .None }
+    let out: Vec<Work> = []
+    for one in acp.Open.known(listed.clone()) {
+        if one is .Terminal { terminal_id } && !c.exits.contains(terminal_id) { out.push(c.in_terminal(terminal_id)) }
+        if one is .Subagent { session_id } {
+            let title: str = if c.family.children.get_view(session_id) is .Some(child) && child.title is .Set(name) { name.clone() } else { "Subagent" }
+            out.push(Work { kind: .Subagent, id: session_id.as_str(), title })
+        }
+    }
+    for one in acp.Open.known(listed.clone()) {
+        let .ToolCall { tool_call_id } = one else { continue }
+        if out.any({ work => work.tool == .Some(tool_call_id.clone()) }) { continue }
+        let call = c.calls.get_view(tool_call_id)
+        if call is .Some(known) && known.terminal is .Some(tid) && c.exits.contains(tid) { continue }
+        out.push(Work {
+            kind: .Tool, id: tool_call_id.as_str(), can_stop: call is .Some(known) && known.cancel
+            title: if call is .Some(known) { act_of(known, c.root).title() } else { "A tool" }
+        })
+    }
+    .Some(out)
+}
+
+priv fn V2Conn.in_terminal(c: V2Conn, id: acp.TerminalId) -> Work {
+    let shown: Option<acp.ToolCallId> = .None
+    let title = "A command"
+    for call_id in c.calls.keys_view() {
+        if c.calls.get_view(call_id) is .Some(call) && call.terminal == .Some(id.clone()) { shown = .Some(call_id.clone()); title = act_of(call, c.root).title() }
+    }
+    let terminal = c.terminals.get_view(id)
+    if terminal is .Some(known) && known.command is .Some(command) && !std.text.trim(command).is_empty() { title = command.clone() }
+    Work { kind: .Terminal, id: id.as_str(), title, can_stop: terminal is .Some(known) && known.cancel, tool: shown }
+}

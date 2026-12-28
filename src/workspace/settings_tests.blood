@@ -1,0 +1,75 @@
+namespace viz.workspace
+
+priv fn carry_setting(key: str, current: str, values: [str]) -> viz.settings.Setting {
+    viz.settings.Setting {
+        key: key.clone(), name: key.clone(), id: key.clone(), control: .Select, current: current.clone(),
+        choices: [viz.settings.Choice { value: v.clone(), name: v.clone() } for v in values],
+    }
+}
+
+priv fn carry_pick(key: str, value: str) -> viz.settings.Pick {
+    viz.settings.Pick { key: key.clone(), value: value.clone() }
+}
+
+priv fn carry_config() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.write_text("/cfg.toml", "detect_harnesses = false\ndefault_harness = \"alpha\"\n[harnesses.alpha]\ncommand = [\"alpha\"]\n[harnesses.beta]\ncommand = [\"beta\"]\n")?
+    viz.config.load("/cfg.toml", "/")?
+}
+
+test "changing a thread's settings keeps its seat's own settings, refuses unsupported picks, and carries effort only where offered" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        viz.store.migrate()?
+        let config = carry_config()?
+        let w = Workspace.new(config, time.TimeZone.utc(), [])
+        let alpha = viz.types.HarnessName.new("alpha")
+        let beta = viz.types.HarnessName.new("beta")
+        let id = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: alpha.clone() }, viz.types.Moment { ms: 0 })?
+        let full: Vec<viz.settings.Setting> = [
+            carry_setting("model", "large", ["small", "large"]),
+            carry_setting("effort", "low", ["low", "high"]),
+            carry_setting("mode", "build", ["build", "plan"]),
+        ]
+        let narrow: Vec<viz.settings.Setting> = [
+            carry_setting("model", "small", ["small", "large"]),
+            carry_setting("effort", "low", ["low"]),
+            carry_setting("mode", "build", ["build"]),
+        ]
+        let seat_settings: Vec<viz.settings.Setting> = [
+            carry_setting("model", "large", ["small", "large"]),
+            carry_setting("effort", "low", ["low"]),
+        ]
+        let seat_picks: Vec<viz.settings.Pick> = [carry_pick("effort", "high")]
+
+        // Changing nothing keeps the seat's own settings, not the catalogue defaults offered for checking.
+        viz.store.save_settings(id, alpha, seat_settings, seat_picks)?
+        let _ = w.choose(id, alpha, full, [], .None, false)?
+        let kept = viz.store.seat(id, alpha)? ?? fail std.NotFound {}
+        assert kept.settings == seat_settings && kept.picks == seat_picks
+
+        // An explicit effort the target doesn't offer is refused, and the seat is left as it was.
+        match w.choose(id, alpha, narrow, [carry_pick("effort", "high")], .None, true)? {
+            .Refused { why } => assert why.contains("effort")
+            _ => assert false
+        }
+        assert (viz.store.seat(id, alpha)? ?? fail std.NotFound {}).picks == seat_picks
+
+        // A carried effort the target offers is kept.
+        viz.store.save_settings(id, beta, full, seat_picks)?
+        let _ = w.choose(id, beta, full, [carry_pick("model", "large")], .Some("high"), true)?
+        let carried = viz.store.seat(id, beta)? ?? fail std.NotFound {}
+        assert carried.picks.contains(carry_pick("model", "large")) && carried.picks.contains(carry_pick("effort", "high"))
+
+        // One it doesn't offer falls to the new model's default instead.
+        viz.store.save_settings(id, beta, full, seat_picks)?
+        let _ = w.choose(id, beta, narrow, [carry_pick("model", "small")], .Some("high"), true)?
+        assert (viz.store.seat(id, beta)? ?? fail std.NotFound {}).picks == [carry_pick("model", "small")]
+
+        // A mode the new offering lacks is refused, not dropped.
+        viz.store.save_settings(id, beta, full, [carry_pick("mode", "plan")])?
+        match w.choose(id, beta, narrow, [carry_pick("model", "small")], .None, true)? {
+            .Refused { why } => assert why.contains("mode")
+            _ => assert false
+        }
+    }
+}

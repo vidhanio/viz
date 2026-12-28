@@ -1,0 +1,118 @@
+/// Desktop message types routed through `viz.desktop.update`.
+/// Keeps every user interaction, daemon completion, and timer tick explicit and testable.
+namespace viz.desktop
+
+/// What the pane on the right shows.
+@derive(Copy, Eq, Show)
+pub enum InspectorTab { Closed, Session, Git }
+
+/// Background work handed off from `update` to the desktop app's worker tasks.
+enum Errand {
+    Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0 }
+    FetchImage { digest: viz.blobs.Digest }
+}
+
+/// Top-level message enum delivered to `viz.desktop.update`.
+pub enum Msg {
+    /// SSE stream event from the shared daemon driver.
+    Stream(viz.session.driver.StreamEvent)
+    /// Completion of a daemon request.
+    Answered {
+        request: viz.protocol.Request
+        after: viz.session.client.After
+        seq: u64 = 0
+        reply: std.Result<viz.protocol.Reply, viz.client.Error>
+    }
+    /// Completion of a background blob fetch + RGBA decode.
+    ImageDecoded { digest: viz.blobs.Digest, outcome: FetchOutcome }
+    /// Signals that newly decoded images were uploaded to GPU textures and need a repaint.
+    ImagesUploaded
+    /// Opens or dismisses the full-size image lightbox overlay.
+    OpenLightbox(Option<(viz.blobs.Digest, str)>)
+    /// Absorbs clicks inside a modal card so backdrop click-to-dismiss doesn't fire.
+    Noop
+    /// Periodic tick for relative timestamps and running turn elapsed timers.
+    Tick
+    /// Window geometry update from `Shell.on_change`.
+    WindowChanged(ui.WindowInfo)
+    /// Dismiss transient toast banner.
+    DismissToast
+
+    // --- Navigation & layout ---
+    SelectThread(viz.types.ThreadId)
+    NewThread
+    CloseTab
+    PrevTab
+    ToggleSidebar
+    SetInspector(InspectorTab)
+    ToggleInspectorFull
+    /// Drags a splitter until `pane` is `to` points wide.
+    ResizePane { pane: SidePane, to: f32 }
+    ResetPane(SidePane)
+    ToggleDetails
+    SidebarFilter(str)
+    LoadOlder
+    ToggleExpand(str)
+    CopyText(str)
+
+    // --- Composer & editing ---
+    ComposerInput(ui.InputEvent)
+    Send { hurry: bool }
+    StopTurn
+    StopWork { kind: viz.tool.WorkKind, id: str }
+    CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
+    HurryFollowup
+    UnsendFollowup
+    RemoveAttachment(u64)
+    AttachFile(str)
+    InlineChoose(u64)
+    PasteText(str)
+    RequestPaste
+    RecallPrompt(bool)
+    FocusComposer
+
+    // --- Questions / permissions ---
+    AnswerPick(u64)
+    AnswerText(str)
+    AnswerSubmit
+    AnswerDecline
+    AnswerTab(bool)
+
+    // --- Command palette & contextual pickers ---
+    OpenPalette
+    OpenMenu(viz.session.client.Menu)
+    RunCommand(viz.session.client.Command)
+    PickerQuery(str)
+    PickerChoose(u64)
+    PickerMove(bool)
+    /// The wheel turned this many points over the picker's rows.
+    PickerWheel(f32)
+    PickerSubmit
+    DismissPicker
+
+    // --- Git review & deeds ---
+    PickReviewSource(viz.session.client.ReviewSource)
+    SelectReviewRow(u64)
+    OpenCommit(viz.git.CommitInfo)
+    BackFromCommit
+    ToggleTick(str)
+    QuoteLine(viz.session.content.QuotedLine)
+    GitNextStep
+    GitCommitOpen
+    GitCommitDraft
+    GitCommitText(str)
+    GitCommitSubmit
+    GitCommitClose
+    GitPushPull
+    GitLand(viz.git.LandMode)
+    GitClear(bool)
+    GitPrOpen(bool)
+    GitPrDraft
+    GitPrTitle(str)
+    GitPrBody(str)
+    GitPrSubmit
+    GitPrClose
+    GitResolveConflicts
+    GitRefresh
+    ToggleDiffFull
+}

@@ -1,0 +1,138 @@
+/// The same Session as in the terminal, with room for thread actions under More.
+namespace viz.desktop
+
+/// Renders the Session inspector pane.
+fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let open = s.expanded.contains("session-more")
+    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), chat: s.chatting(), more: open, offline: s.offline, now: s.now)
+    let width = s.panes().inspector - 28.0
+    v.col("sess_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.model.current() is .Some {
+            v.key(.Char { ch: 'o' }, ui.Mods { ctrl: true }, .ToggleExpand("session-more"))
+        }
+        v.row("sess_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
+            v.text("title", "Session", st)
+            lucide_btn(mut v, "cls", .X, false, t, .SetInspector(.Closed))
+        }
+        hairline_h(mut v, "sh_sep", t)
+        v.scroll("sess_body", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.row("state", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                thread_mark(mut v, facts.sign, t)
+                let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
+                v.text("label", facts.state, st)
+                v.spacer("gap", .Fill, .Hug)
+                if viz.session.client.thread_harness(s.model, s.preferred) is .Some(harness) {
+                    v.row("hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        harness_mark(mut v, "mark", s, harness, SIZE_INSPECTOR)
+                        let name = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+                        v.text("name", s.model.name_of(harness), name)
+                    }
+                }
+            }
+            if s.model.current() is .Some {
+                v.col("ctx", ui.Box { gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "Context", t)
+                    if facts.tokens is .Some(tokens) {
+                        let color = if facts.percent >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.accent }
+                        progress_bar(mut v, "ctx_bar", facts.percent.to_u8(), color, t, 5.0)
+                        stat_row(mut v, "tok", tokens, "${facts.percent}%", t)
+                    } else {
+                        let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+                        v.text("none", "Not reported", st)
+                    }
+                    if facts.cost is .Some(cost) { stat_row(mut v, "cost", "Cost", cost, t) }
+                }
+                for i in 0..facts.plans.len() { draw_plan_card(mut v, "plan-$i", facts.plans[i], s.images, t, width, facts.sign is .Running) }
+                if !facts.agents.is_empty() { draw_subagents(mut v, s, facts.agents, width) }
+                if !facts.background.is_empty() {
+                    v.col("background", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        section_label(mut v, "lbl", "Background", t)
+                        for one in facts.background {
+                            let prefix = match one.kind { .Terminal => "terminal", .Tool => "tool", .Subagent => "subagent" }
+                            background_row(mut v, "bg-$prefix-${one.id}", one, width, t)
+                        }
+                    }
+                }
+                if !facts.scheduled.is_empty() {
+                    v.col("scheduled", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        section_label(mut v, "lbl", "Scheduled", t)
+                        for one in facts.scheduled {
+                            scheduled_row(mut v, "sched-${one.timer}", one, width, t)
+                        }
+                    }
+                }
+                lucide_ghost_btn(mut v, "more", if open { .ChevronDown } else { .ChevronRight }, "More", false, t, .ToggleExpand("session-more"))
+            }
+            if !facts.more.is_empty() {
+                v.col("stats", ui.Box { gap: 6.0 }) { mut v =>
+                    for (key, value) in facts.more { stat_row(mut v, key, key, value, t) }
+                }
+                v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    section_label(mut v, "lbl", "Actions", t)
+                    v.row("a1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        lucide_secondary_btn(mut v, "undo", .Undo2, "Undo", t, .RunCommand(.Undo))
+                        lucide_secondary_btn(mut v, "redo", .Redo2, "Redo", t, .RunCommand(.Redo))
+                        lucide_secondary_btn(mut v, "ren", .Pencil, "Rename", t, .RunCommand(.Rename))
+                    }
+                    v.row("a2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        if !s.machines.is_empty() { lucide_secondary_btn(mut v, "mv", .Server, "Move", t, .RunCommand(.Move)) }
+                        lucide_secondary_btn(mut v, "arch", .Archive, "Archive", t, .RunCommand(.Archive))
+                        lucide_danger_btn(mut v, "del", .Trash2, "Delete", t, .RunCommand(.Delete))
+                    }
+                }
+            }
+        }
+        v.col("dir", ui.Box { pad: ui.Insets.all(14.0) }) { mut v =>
+            let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
+            let cell = std.num.max(1.0f32, v.measure_text("0", font_mono_small()))
+            let short = ui.tokens.fit(facts.path, (std.num.max(0.0f32, width) / cell).to_u64(), .Left)
+            let shown = if short != facts.path && (try std.text.find(short, "/")) is .Ok(at) && !short[..at].contains(" · ") {
+                "…${short[at..]}"
+            } else { short }
+            v.text("p", shown, st)
+        }
+    }
+}
+
+priv fn background_row(mut v: ui.View<Msg>, key: str, one: viz.session.client.BackgroundRow, width: f32, t: Theme) {
+    let label = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+    let meta = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let btn_w = if one.can_stop { 34.0f32 } else { 0.0f32 }
+    let room = std.num.max(24.0f32, width - 36.0 - btn_w - v.measure_text(one.elapsed, font_meta()))
+    let icon: Lucide = if one.kind is .Terminal { .Terminal } else { .Cpu }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        lucide_icon(mut v, "ic", icon, 13.0, t.warn)
+        v.text_box("title", fit_label(mut v, one.title, font_ui(), room), .Fill, .Hug, label)
+        v.text("elapsed", one.elapsed, meta)
+        if one.can_stop {
+            lucide_btn(mut v, "stop", .Square, false, t, .StopWork { kind: one.kind, id: one.id.clone() })
+            v.describe_click_label("Stop ${one.title}")
+        }
+    }
+}
+
+priv fn scheduled_row(mut v: ui.View<Msg>, key: str, one: viz.session.client.ScheduledRow, width: f32, t: Theme) {
+    let label = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+    let meta = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let btn_w = if one.can_cancel { 30.0f32 } else { 0.0f32 }
+    let room = std.num.max(24.0f32, width - 40.0 - btn_w - v.measure_text(one.due, font_meta()))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text_box("due", one.due, .Hug, .Hug, meta)
+        v.text_box("prompt", fit_label(mut v, one.prompt, font_ui(), room), .Fill, .Hug, label)
+        if one.can_cancel {
+            lucide_btn(mut v, "cancel", .X, false, t, .CancelTimer { timer: one.timer, machine: one.machine.clone() })
+            v.describe_click_label("Cancel ${one.prompt}")
+        }
+    }
+}
+
+priv fn stat_row(mut v: ui.View<Msg>, key: str, k: str, val: str, t: Theme) {
+    let k_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
+    let v_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("k", k, k_st)
+        v.text("v", val, v_st)
+    }
+}

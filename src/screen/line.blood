@@ -30,6 +30,9 @@ struct Link { start: u64, end: u64, url: str }
 struct Line {
     text: str = ""
     ink: Ink = .Body
+    /// Cell column of a spinner on this row, if any.
+    spin_col: Option<u64> = .None
+    elapsed: Option<i64> = .None
     /// Only what has a face, in order.
     spans: Vec<Span> = []
     /// Only what carries an OSC 8 target, in order.

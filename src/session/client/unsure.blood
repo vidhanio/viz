@@ -34,7 +34,7 @@ pub fn look_after(request: viz.protocol.Request, after: After, model: viz.sessio
         .Create { wish } => .Threads { unsure: .Some(.Thread { title: wish.title.clone(), known: [t.id for t in model.threads] }) }
         .To { ask, .. } if is_deed(ask) && !(ask is .Move { .. }) => .Folder
         .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads | .Repos { .. } | .Branches { .. }
-            | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => .Harmless
+            | .Catalogue { .. } | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => .Harmless
         _ => .Threads { unsure: .None }
     }
 }

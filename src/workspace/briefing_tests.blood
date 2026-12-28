@@ -1,0 +1,8 @@
+namespace viz.workspace
+
+test "an agent is told of other machines only when there are some" {
+    let thread = viz.types.ThreadId.new(4)
+    let alone = about_viz(thread, [])
+    assert alone.contains("You are running in viz, as thread 4.") && !alone.contains("--on")
+    assert about_viz(thread, [viz.types.MachineName.new("laptop")]).contains("`--on MACHINE` has it work on another machine (laptop).")
+}

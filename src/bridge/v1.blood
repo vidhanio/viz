@@ -66,7 +66,6 @@ fn V1Conn.prompt(mut c: V1Conn, blocks: Vec<acp.ContentBlock>) -> Vec<Said> fail
 
 /// The client gives up on what the harness asked, so nobody else has to answer that either.
 fn V1Conn.cancel(mut c: V1Conn) -> Vec<Said> fails { acp.Error } {
-    if !c.prompting { return [] }
     let .Some(session) = c.session else { return [] }
     let gone = c.client.cancel(session)?
     c.asks = [ask.clone() for ask in c.asks if !gone.contains(ask)]
@@ -283,6 +282,7 @@ priv fn V1Conn.refused(mut c: V1Conn, e: acp.Error) -> Vec<Said> fails { acp.Err
     if e is .Refused { request, method, code, .. } {
         // It may still open the session it has no options to tell of, or say that it is lost.
         if c.opening is .Some(.Inspecting) && c.origin.session() is .Some(_) { c.reopen(.Resuming)?; return [] }
+        if c.opening is .Some(.Inspecting) && code == jsonrpc.ERR_METHOD_NOT_FOUND && c.origin is .Inspect { session: .None } { c.reopen(.Starting)?; return [] }
         // Loading it opens the same session, so that is worth a try whatever was wrong. Starting anew forgets it.
         let loads = c.client.agent() is .Some(agent) && agent.capabilities.load_session
         if c.opening is .Some(.Resuming) && loads && code != acp.REQUEST_CANCELLED { c.reopen(.Loading)?; return [] }

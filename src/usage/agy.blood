@@ -1,0 +1,76 @@
+/// Antigravity has no address to ask at. Its own program, `agy`, asks with the login that it keeps.
+namespace viz.usage
+
+/// The program to ask: the first that a harness runs as `agy`, wherever that is, or else the one on the `PATH`.
+pub fn agy_program(config: viz.config.Config) -> str {
+    for (_, harness) in config.harnesses.entries() {
+        if harness.detected { continue }
+        if (std.path.file_name(harness.command[0]) ?? "") == "agy" { return harness.command[0].clone() }
+    }
+    "agy"
+}
+
+/// What `program usage --json` prints. It is stopped, with all it started, after `patience_ms`, once it printed more than an answer
+/// can be, or when viz closes. What it complains of is dropped, as that may hold secrets.
+fn agy_usage(program: str, patience_ms: u64) -> std.json.Value needs { std.sys.Clock, std.sys.Process } fails { Unavailable } {
+    let command = std.sys.argv_command([program.clone(), "usage", "--json"])
+    let until = std.sys.Clock.now() + patience_ms * 1_000_000
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+        e => fail Unavailable { why: "couldn't run $program: ${e.kind.message()}" }
+    }
+    let said = std.bytes.Bytes.new()
+    let ended: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        while said.len() <= LONGEST_ANSWER {
+            if child.read_stdout_within(mut said, std.u64.saturating_sub(until, std.sys.Clock.now()))? == 0 { break }
+        }
+        if said.len() > LONGEST_ANSWER { .None } else { child.wait_within(std.u64.saturating_sub(until, std.sys.Clock.now()))? }
+    }
+    std.sys.IoChild.abort(move child)
+    if said.len() > LONGEST_ANSWER { fail Unavailable { why: "$program: the answer is too long" } }
+    match ended {
+        .Ok(.Some(.Code { code: 0 })) => {}
+        .Ok(.Some(.Code { code })) => fail Unavailable { why: "$program: exit status $code" }
+        .Ok(.Some(_)) => fail Unavailable { why: "$program was killed" }
+        .Ok(.None) => fail Unavailable { why: "$program took too long" }
+        .Err(e) => fail Unavailable { why: if e.kind is .TimedOut { "$program took too long" } else { "$program: ${e.kind.message()}" } }
+    }
+    let text = std.bytes.to_str(said.view_of()) catch { _ => fail Unavailable { why: "$program: the answer isn't text" } }
+    std.json.Value.parse(text) catch { _ => fail Unavailable { why: "$program: the answer isn't JSON" } }
+}
+
+/// One for each group of models in what `agy` answered. A limit that doesn't apply now is left out, and so is a group with no other.
+fn agy_quotas(answer: std.json.Value, updated_at: viz.types.Moment) -> Vec<Quota> fails { Unavailable } {
+    let out: Vec<Quota> = []
+    let paused = false
+    for group in groups_in(answer) ?? [] {
+        let quota = Quota { provider: .Agy, group: text_at(group, "name"), updated_at }
+        for bucket in list_at(group, "buckets") {
+            if bucket.get_view("disabled") is .Some(said) && said.as_bool() == .Some(true) { paused = true; continue }
+            match text_at(bucket, "window") {
+                .Some("5h") => quota.five_hour = window_left(bucket)
+                .Some("weekly") => quota.weekly = window_left(bucket)
+                _ => {}
+            }
+        }
+        if quota.five_hour is .Some || quota.weekly is .Some { out.push(quota) }
+    }
+    if out.is_empty() && !paused { fail Unavailable { why: NO_USAGE } }
+    out
+}
+
+priv fn groups_in(answer: std.json.Value) -> Option<Vec<std.json.Value>> { .Some(list_at(answer.get_view("command")?.get_view("data")?, "groups")) }
+
+/// It says how much is left, from 1 down to 0, and nothing of a reset while all of it is.
+priv fn window_left(bucket: std.json.Value) -> Option<Window> {
+    let left = bucket.get_view("remaining_fraction")?.as_f64()?
+    .Some(Window { used_percent: percent_of(100.0 * (1.0 - left))?, resets_at: moment_of(first(bucket, ["reset_time"])) })
+}
+
+/// What is in the list at `key`. Nothing if there is none.
+priv fn list_at(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(list) = value.get_view(key) else { return [] }
+    if !list.is_array() { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+    out
+}

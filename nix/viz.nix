@@ -1,9 +1,11 @@
 {
   lib,
+  stdenv,
   blood-src,
   blood-ui,
   buildBloodPackage,
   git,
+  installShellFiles,
   makeWrapper,
   procps,
   tzdata,
@@ -15,6 +17,7 @@ buildBloodPackage {
 
   buildInputs = [ blood-ui ];
   extraTestFlags = [
+    "--all-reaching"
     "viz"
     "acp"
     "discord"
@@ -38,7 +41,10 @@ buildBloodPackage {
     ];
   };
 
-  nativeBuildInputs = [ makeWrapper ];
+  nativeBuildInputs = [
+    installShellFiles
+    makeWrapper
+  ];
   nativeCheckInputs = [
     git
     procps
@@ -51,22 +57,30 @@ buildBloodPackage {
       --replace-fail /etc/zoneinfo ${tzdata}/share/zoneinfo
   '';
 
-  postInstall = ''
-    wrapProgram $out/bin/viz --suffix PATH : "${
-      lib.makeBinPath [
-        git
-        # `ps` tells what is left of a Git operation that was cut short.
-        procps
-      ]
-    }"
-  '';
+  postInstall =
+    lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+      installShellCompletion --cmd viz \
+        --bash <($out/bin/viz completions bash) \
+        --zsh <($out/bin/viz completions zsh) \
+        --fish <($out/bin/viz completions fish) \
+        --nushell <($out/bin/viz completions nushell)
+    ''
+    + ''
+      wrapProgram $out/bin/viz --suffix PATH : "${
+        lib.makeBinPath [
+          git
+          # `ps` tells what is left of a Git operation that was cut short.
+          procps
+        ]
+      }"
+    '';
 
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
     export VIZ_DIR="$TMPDIR/try"
     mkdir -m 700 "$VIZ_DIR"
-    printf '[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_DIR/config.toml"
+    printf 'usage = false\n[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_DIR/config.toml"
     viz=$out/bin/viz
     serve() {
       "$viz" serve &

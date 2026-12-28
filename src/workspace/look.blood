@@ -30,10 +30,10 @@ fn Workspace.checkout(mut w: Workspace, id: viz.types.ThreadId, now: viz.types.M
     .Checkout { checkout }
 }
 
-/// Looks up which branch `turn` leaves its folder on.
-pub fn Workspace.look_around(mut w: Workspace, turn: viz.types.TurnId) needs { sql.Db, viz.git.Git } fails { sql.Error } {
+/// Records which branch `turn` left its folder on, looked up by the runner outside the desk lock.
+pub fn Workspace.note_turn_branch(mut w: Workspace, turn: viz.types.TurnId, branch: Option<viz.types.BranchName>) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
-    if viz.store.thread(w.live[i].thread)? is .Some(thread) { w.note_branch(thread.cwd)? }
+    if viz.store.thread(w.live[i].thread)? is .Some(thread) { w.on_branch(thread.cwd, branch)? }
 }
 
 /// Looks up which branch is checked out in `dir`. What Git can't tell now stays as it was last seen.

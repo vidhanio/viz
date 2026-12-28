@@ -1,0 +1,35 @@
+namespace viz.desktop
+
+/// Ten points for each character, and twenty for bold ones.
+priv fn even_advances() -> Advances {
+    Advances { size: 10.0, plain: Vec.filled<f32>(128, 10.0), bold: Vec.filled<f32>(128, 20.0), code: Vec.filled<f32>(128, 10.0) }
+}
+
+priv fn broken(runs: [viz.session.content.Run], width: f32) -> Vec<str> {
+    [std.text.join([piece.text.clone() for piece in line], "|") for line in flow_runs(runs, even_advances(), width)]
+}
+
+priv fn plain(text: str) -> Vec<viz.session.content.Run> { [viz.session.content.Run { text: text.clone() }] }
+
+test "prose breaks at spaces and newlines, and in a word only when it must" {
+    assert broken(plain("one two three"), 80.0) == ["one two", "three"]
+    assert broken(plain("one two three"), 70.0) == ["one two", "three"]
+    assert broken(plain("one\n\ntwo"), 80.0) == ["one", "", "two"]
+    assert broken(plain("abcdefghij kl"), 40.0) == ["abcd", "efgh", "ij", "kl"]
+    assert broken(plain("重连事件流"), 20.0) == ["重连", "事件", "流"]
+    assert broken(plain(""), 80.0).is_empty()
+    // Nothing is lost or repeated however little room there is.
+    assert broken(plain("ab"), 1.0) == ["a", "b"]
+}
+
+test "prose keeps the face of each run across a break" {
+    let runs = [
+        viz.session.content.Run { text: "see " }
+        viz.session.content.Run { text: "the docs", bold: true }
+        viz.session.content.Run { text: " now" }
+    ]
+    assert broken(runs, 200.0) == ["see |the docs", "now"]
+    let lines = flow_runs(runs, even_advances(), 110.0)
+    assert [std.text.join([piece.text.clone() for piece in line], "|") for line in lines] == ["see |the", "docs", "now"]
+    assert lines[1][0].run == 1
+}

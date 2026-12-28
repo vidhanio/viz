@@ -22,6 +22,8 @@ struct Live {
     next_question: viz.types.QuestionId
     /// Last cost reported on this turn, so `.Context` only broadcasts `.Thread` updates when cost changes.
     reported_cost: Option<acp.Cost> = .None
+    /// Its harness lost the session, which the turn has yet to say.
+    lost: bool = false
 }
 
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
@@ -75,6 +77,7 @@ fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Optio
 
 fn Workspace.stop(mut w: Workspace, i: u64, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     w.live[i].cancel()
+    if !w.live[i].questions.is_empty() { w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: [] } }) }
     if w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
 }
 
@@ -128,14 +131,24 @@ fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sq
     }
 }
 
-/// Stores something the bot did through viz among the things its turn said.
+/// Stores something the bot did through viz, or that viz has to say, among the things its turn said.
 fn Workspace.note(mut w: Workspace, i: u64, place: u64) needs { sql.Db } fails { sql.Error } {
     w.save_streamed(i)?
     viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
     if !w.live[i].touched.contains(place) { w.live[i].touched.push(place) }
 }
 
-fn Live.open_questions(live: Live) -> Vec<viz.protocol.Question> { [asked.question.clone() for asked in live.questions] }
+/// Has the turn say what viz knows.
+fn Workspace.mention(mut w: Workspace, i: u64, event: viz.transcript.SystemEvent) needs { sql.Db } fails { sql.Error } {
+    let place = w.live[i].transcript.note(.System { event: event.clone() })
+    w.note(i, place)?
+}
+
+/// What waits to be answered. A turn that was told to stop has no more use for that.
+fn Live.open_questions(live: Live) -> Vec<viz.protocol.Question> {
+    if live.lane.stopping { return [] }
+    [asked.question.clone() for asked in live.questions]
+}
 
 fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind: viz.protocol.QuestionKind) {
     let id = w.live[i].next_question
@@ -189,7 +202,8 @@ fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.
         w.updates.push(.In { thread, event: .Questions { questions: w.live[i].open_questions() } })
         return .Done
     }
-    refused("that question was already answered")
+    let open = ["${asked.question.id}" for asked in w.live[i].questions]
+    refused(if open.is_empty() { "the thread has no open questions" } else { "question $question isn't open; answer ${std.text.join(open, " or ")}" })
 }
 
 @derive(Copy, Show)

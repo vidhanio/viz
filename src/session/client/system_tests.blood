@@ -1,0 +1,79 @@
+namespace viz.session.client
+
+priv fn past(ending: Option<viz.protocol.End>, ms: i64, entries: Vec<viz.transcript.Entry>) -> viz.protocol.PastTurn {
+    let over: Option<viz.protocol.Ending> = if ending is .Some(how) { .Some(viz.protocol.Ending { how: how.clone(), at: viz.types.Moment { ms } }) } else { .None }
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: over }
+    viz.protocol.PastTurn { turn, entries: entries.clone() }
+}
+
+priv fn swap(key: str, name: str, was: str, now: str) -> viz.settings.Swap {
+    viz.settings.Swap { key: key.clone(), name: name.clone(), was: was.clone(), now: now.clone() }
+}
+
+priv fn used(tokens: u64) -> viz.transcript.Entry { .Usage { context: acp.Usage { used: tokens, size: 200_000, cost: .None } } }
+
+/// Every row of the first turn, as its icon and text.
+priv fn said_by_viz(model: viz.session.Model) -> Vec<str> {
+    let all: Vec<SystemRow> = []
+    for place in 0..model.turns[0].entries.len() { if system_row(model, 0, place) is .Some(row) { all.push(row) } }
+    if ending_row(model.turns[0].turn) is .Some(row) { all.push(row) }
+    all.append_move(moved_rows(model.turns[0]))
+    ["${row.icon} ${row.text}" for row in all]
+}
+
+test "what happened to a thread is said in names, and a move after how the turn ended" {
+    let (claude, codex) = (viz.types.HarnessName.new("claude"), viz.types.HarnessName.new("codex"))
+    let model = viz.session.Model {}
+    model.meet([viz.protocol.Harness { id: claude.clone(), name: "Claude Code" }, viz.protocol.Harness { id: codex.clone(), name: "Codex" }])
+    model.turns = [past(.Some(.Completed), 75_000, [
+        .System { event: .Harness { from: claude.clone(), to: codex.clone(), model: .Some(swap("model", "Model", "Opus 5.6", "6.3 Astra")) } }
+        .System { event: .Moved { to: viz.types.MachineName.new("laptop") } }
+        .Text { text: "Hello" }
+        .System { event: .Settings { changes: [swap("effort", "Effort", "High", "Low"), swap("mode", "Mode", "Plan", "Build")] } }
+        .System { event: .SessionLost }
+    ])]
+    assert said_by_viz(model) == [
+        "SystemIcon.Handoff Handed over from Claude Code to Codex · Opus 5.6 → 6.3 Astra"
+        "SystemIcon.Settings Effort High → Low · Mode Plan → Build"
+        "SystemIcon.Session Session lost · Started over with the conversation so far"
+        "SystemIcon.Done Worked for 1m 15s"
+        "SystemIcon.Machine Moved to laptop"
+    ]
+    model.turns = [past(.None, 0, [.System { event: .Harness { from: codex, to: viz.types.HarnessName.new("omp") } }])]
+    assert said_by_viz(model) == ["SystemIcon.Handoff Handed over from Codex to omp"]
+}
+
+test "a turn says how it ended, unless it was over at once, and only a failure is loud" {
+    let endings: Vec<(viz.protocol.End, Option<str>, SystemTone)> = [
+        (.Cancelled, .Some("Stopped"), .Quiet), (.Interrupted, .Some("Interrupted"), .Quiet), (.Completed, .None, .Quiet),
+        (.Failed { error: "it exited", detail: .Some("no key") }, .Some("it exited: no key"), .Bad),
+    ]
+    for (how, text, tone) in endings {
+        let row = ending_row(past(.Some(how.clone()), 900, []).turn)
+        assert if row is .Some(one) { one.tone == tone && text == .Some(one.text.clone()) } else { text is .None }
+    }
+    assert ending_row(past(.None, 0, []).turn) is .None
+}
+
+test "a compaction says what it took out, if anyone knows, and how far it is" {
+    let states: Vec<(viz.transcript.Compaction, str, SystemTone)> = [
+        (.Done, "Context compacted  180k → 12k", .Quiet), (.Running, "Compacting context…", .Busy), (.Cancelled, "Compaction cut off", .Quiet),
+        (.Failed { error: .Some("too long") }, "Compaction failed: too long", .Bad),
+    ]
+    for (state, text, tone) in states {
+        let model = viz.session.Model { turns: [past(.None, 0, [used(180_000), .Compacted { id: acp.CompactionId.new("c"), state: state.clone() }, used(12_000)])] }
+        assert system_row(model, 0, 1) == .Some(SystemRow { icon: .Compaction, text: text.clone(), tone })
+        assert system_row(model, 0, 0) is .None
+    }
+    let grown = viz.session.Model { turns: [past(.None, 0, [used(1_000), .Compacted { id: acp.CompactionId.new("c"), state: .Done }, used(2_000)])] }
+    assert said_by_viz(grown) == ["SystemIcon.Compaction Context compacted"]
+    let cut_off = viz.session.Model { turns: [past(.Some(.Interrupted), 0, [.Compacted { id: acp.CompactionId.new("c"), state: .Running }])] }
+    assert said_by_viz(cut_off) == ["SystemIcon.Compaction Compaction cut off", "SystemIcon.Stopped Interrupted"]
+}
+
+test "undone turns are offered back until there is another turn" {
+    let model = viz.session.Model { active: .Some(viz.types.ThreadId.new(1)), undone: 2 }
+    assert undone_row(model) == .Some(SystemRow { icon: .Undone, text: "2 turns undone · Redo", command: .Some(.Redo) })
+    let _ = model.update(.In { thread: viz.types.ThreadId.new(1), event: .Turn { turn: past(.None, 0, []).turn } })
+    assert undone_row(model) is .None
+}

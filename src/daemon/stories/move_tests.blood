@@ -39,7 +39,7 @@ test "a branch moves between real repositories with its commits, and staged and 
         environment = std.sys.EnvMap.set(move environment, "PATH", "$dir/bin:$path")?
         // Setup sees the files that came along, and may not like them.
         std.sys.write_text("$dir/setup", "if test -e refuse; then echo 'setup error' >&2; exit 1; fi")?
-        std.sys.write_text("$dir/config.toml", "machines = [\"laptop\"]\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        std.sys.write_text("$dir/config.toml", "detect_harnesses = false\nmachines = [\"laptop\"]\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("$dir/config.toml", "/")?
         provide {
             std.sys.Env.Fixed(move environment), std.sim.SimClockStore(), std.sim.SimClock, std.Log.Null, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None,
@@ -47,7 +47,7 @@ test "a branch moves between real repositories with its commits, and staged and 
         } {
             provide { viz.forge.Forge.None, viz.blobs.Blobs.Memory, Links.InMemory(viz.types.MachineName.new("laptop"), config, 1) } {
                 provide { sql.sqlite.Memory, viz.blobs.Blobs.Memory, viz.git.Git.Program("$dir/here", .None) } {
-                    provide { viz.limits.Limits.None, InMemory(config, 2) } {
+                    provide { viz.usage.Usage.None, InMemory(config, 2) } {
                         let id = sh("new --dir $dir/near traveller")?
                         let _ = sh("send $id hello")?
                         settle()

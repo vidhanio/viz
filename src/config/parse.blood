@@ -74,7 +74,7 @@ priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> O
     let .Some(name) = raw else {
         return if harnesses.len() == 1 { .Some(harnesses.keys_view()[0].clone()) } else { .None }
     }
-    if !harnesses.contains_str(name) { fail Error { message: "default_harness: undefined harness \"${name}\"" } }
+    if !harnesses.contains_str(name) && !viz.config.is_known_id(name) { fail Error { message: "default_harness: undefined harness \"${name}\"" } }
     .Some(name.clone())
 }
 
@@ -83,6 +83,6 @@ priv fn harness_of(bot: str, named: str, file: File) -> str fails { Error } {
     if named.is_empty() {
         return file.default_harness.clone() ?? fail Error { message: "bots.$bot.harness: must be set when there is no default harness" }
     }
-    if !file.harnesses.contains_str(named) { fail Error { message: "bots.$bot.harness: undefined harness \"$named\"" } }
+    if !file.harnesses.contains_str(named) && !viz.config.is_known_id(named) { fail Error { message: "bots.$bot.harness: undefined harness \"$named\"" } }
     named.clone()
 }

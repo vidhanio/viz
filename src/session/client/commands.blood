@@ -1,5 +1,5 @@
 /// Shared client command catalogue, menu/choice model, and transient status values
-/// consumed by both the terminal (`viz.screen`) and desktop (`viz.gui`) frontends.
+/// consumed by both the terminal (`viz.screen`) and desktop (`viz.desktop`) frontends.
 namespace viz.session.client
 
 /// Every workspace command. The palette, slash commands, hints, and shortcut maps all derive from here.
@@ -17,8 +17,6 @@ pub enum Command {
     Harder
     @Bound(hint: "Switch mode")
     Mode
-    @Bound(hint: "Switch harness", after: "h")
-    Harness
     @Bound(hint: "New thread on another machine", after: "o")
     Machine
     @Bound(hint: "Choose repository for a new thread")
@@ -77,11 +75,11 @@ pub enum After { Nothing, DeleteThread, ClearComposer }
 @derive(Eq, Show)
 pub enum Toast { Good(str), Bad(str) }
 
-/// What to do with fetched settings or harnesses once they arrive.
+/// What to do once a catalogue arrives.
 @derive(Eq, Show)
 pub enum Wanted {
-    /// Open the harness picker.
-    Harness
+    /// Open the unified model picker.
+    Model
     /// Start the next thread on the machine that was asked.
     Machine
     /// Open the value picker for setting `key`.
@@ -91,7 +89,13 @@ pub enum Wanted {
 }
 
 /// A row in a command palette, contextual picker, or autocomplete list.
-pub struct Item { pub title: str, pub hint: str = "", pub choice: Choice }
+pub struct Item {
+    pub title: str
+    pub hint: str = ""
+    pub group: str = ""
+    pub search: str = ""
+    pub choice: Choice
+}
 
 /// Semantic action taken when selecting an `Item`.
 pub enum Choice {
@@ -99,7 +103,10 @@ pub enum Choice {
     /// Invoke a harness-advertised slash command on the open thread.
     Call(acp.AvailableCommand)
     Open(viz.types.ThreadId)
-    Harness(viz.types.HarnessName)
+    /// Choose `value` on `harness`, or just `harness` when it offers no models.
+    Model { pub harness: viz.types.HarnessName, pub value: Option<str> }
+    /// Non-actionable status row (for example a logged-out or failed harness).
+    Note(str)
     /// `None` selects this machine.
     Machine(Option<viz.types.MachineName>)
     Move { pub thread: viz.types.ThreadId, pub to: viz.types.MachineName }
@@ -122,7 +129,7 @@ pub enum Choice {
 pub enum Menu {
     Commands
     Threads
-    Harnesses
+    Models
     Machines
     Move(viz.types.ThreadId)
     Repos(Vec<viz.protocol.Repo>)
@@ -167,6 +174,9 @@ pub fn Bind.keys(b: Bind) -> str {
     if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.after != 0 { "ctrl+x ${letter(b.after)}" } else { "" }
 }
 
+/// The shortcut for `command`.
+pub fn keys_of(command: Command) -> str { if Command.binds().find({ b => b.command == command }) is .Some(b) { b.keys() } else { "" } }
+
 /// Renders a single Unicode scalar code point as a 1-character string.
 pub fn letter(key: u32) -> str {
     let out = ""
@@ -174,7 +184,7 @@ pub fn letter(key: u32) -> str {
     out
 }
 
-/// Standard command palette items for all built-in `Command`s.
+/// Standard command palette items for all visible built-in `Command`s.
 pub fn palette() -> Vec<Item> {
     [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
 }

@@ -3,5 +3,7 @@ Package {
     name: "fake_agent"
     entry: "fake_agent.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    // To wait for its client no longer than it wants to.
+    ffi: Ffi {}
     deps: [Dep { name: "acp", source: .Path { path: "../../pkg/acp" }, caps: [] }]
 }

@@ -1,0 +1,21 @@
+namespace viz.screen
+
+test "menu hints leave two cells after a title, even when a letter takes two" {
+    assert menu_hint("東京", "hello", 11, .Unicode) == "hello"
+    assert menu_hint("東京", "hello", 10, .Unicode) == "hel…"
+    assert menu_hint("東京", "hello", 7, .Unicode) == ""
+    assert menu_hint("東京", "hello", 3, .Unicode) == ""
+    assert menu_hint("/harder", "Think harder, or least again", 15, .Unicode) == "Think…"
+}
+
+test "menu descriptions shrink and disappear before the shortcut or agent tag" {
+    let hint = "Think harder, or least again   shift+tab"
+    assert menu_hint("/harder", hint, 48, .Unicode) == "Think harder, or least aga…   shift+tab"
+    assert menu_hint("/harder", hint, 23, .Unicode) == "T…   shift+tab"
+    assert menu_hint("/harder", hint, 22, .Unicode) == "shift+tab"
+    assert menu_hint("/harder", hint, 18, .Unicode) == "shift+tab"
+    assert menu_hint("/harder", hint, 15, .Unicode) == "shift…"
+    assert menu_hint("/harder", hint, 10, .Unicode) == ""
+    assert menu_hint("/調べる", "Look around for an extremely long description   (agent)", 32, .Unicode) == "Look around…   (agent)"
+    assert menu_hint("/調べる", "   (agent)", 32, .Unicode) == "(agent)"
+}

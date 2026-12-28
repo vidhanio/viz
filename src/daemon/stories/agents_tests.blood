@@ -1,0 +1,159 @@
+/// An agent at its shell: what it types, and what it can tell from what is printed and how that ends.
+namespace viz.daemon
+
+/// Types `viz` and `line` in `/repo` with `stdin` to read, and returns how it exits, what it printed and what it said beside that.
+fn typed(line: str, thread: Option<viz.types.ThreadId> = .None, stdin: str = "") -> (u8, str, str)
+    needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed }
+{
+    let given = cli.parse<viz.command.Typed>(words(line))?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin)
+        let code: u8 = 1
+        try { code = viz.command.run(given.command, viz.command.Here { dir: "/repo", thread }, given.json)? } catch {
+            viz.command.Refused { why } | viz.client.Error.Refused { why } => return (1, "", why.clone())
+            viz.client.Error.Down => return (1, "", "down")
+            viz.client.Error.Lost => return (1, "", "lost")
+            viz.client.Error.Confused { why } | viz.client.Error.Unreachable { why } => return (1, "", why.clone())
+            viz.client.Error.Foreign => return (1, "", "foreign")
+            std.sys.IoError { path, .. } => return (1, "", path.clone())
+        }
+        (code, std.text.trim_end(std.sys.Stdio.Capture.stdout_text()?).clone(), std.text.trim_end(std.sys.Stdio.Capture.stderr_text()?).clone())
+    }
+}
+
+/// The last line of what was printed.
+fn last_line(text: str) -> str {
+    let lines = std.text.lines(text)
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+}
+
+test "an agent runs other agents, and answers them with what viz prints" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let lead = sh("new lead")?
+            let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
+
+            let (code, said, aside) = typed("run 'run echo hi > made'", me)?
+            assert code == 0 && said.starts_with("*completed") && std.sys.Fs.exists("/repo/made")?
+            let made = aside["viz: thread ".len..].clone()
+            assert sh("threads")?.contains("$made\tcompleted\tmock\trun echo hi > made\t$lead")
+
+            let (code, said, aside) = typed("run ask", me)?
+            let child = aside["viz: thread ".len..].clone()
+            assert code == 3 && said.contains("? 1: Which colour?")
+            let command = std.text.trim(last_line(said)).clone()
+            assert command == "viz answer $child 1 '{\"color\":\"…\"}'"
+            let typed_back = "${command.replace("viz ", "").replace("…", "teal")}"
+            assert sh(typed_back, me)? == ""
+            let (code, said, _) = typed("wait $child --brief", me)?
+            assert code == 0 && said.contains("teal")
+
+            let (code, said, _) = typed("run crash", me)?
+            assert code == 4 && said.contains("the harness exited before finishing")
+
+            // Inside an agent the wait ends by itself, long before its shell would cut it off.
+            let began = std.sys.Clock.now()
+            let (code, said, aside) = typed("run wait-cancel", me)?
+            let slow = std.text.split(aside, "\n")[0]["viz: thread ".len..].clone()
+            assert code == 124 && said.starts_with("*running") && aside.contains("viz wait $slow")
+            assert std.sys.Clock.now() - began >= 100_000_000_000
+            let (code, both, _) = typed("wait $made $slow --any --brief --timeout 1s", me)?
+            assert code == 0 && both.contains("*completed") && !both.contains("*running")
+            let (code, both, _) = typed("wait $made $slow --brief --timeout 1s", me)?
+            assert code == 124 && both.contains("*completed") && both.contains("*running")
+
+            let (code, _, why) = typed("wait $made $lead", me)?
+            assert code == 1 && why == "thread $lead is your own, so waiting for it would never end"
+
+            assert sh("stop $slow")? == ""
+            let (code, said, _) = typed("wait $slow --brief", me)?
+            assert code == 4 && said.starts_with("*cancelled")
+
+            // A question that a stop took back isn't waited for.
+            let (_, _, aside) = typed("run --detach ask", me)?
+            assert aside == ""
+            let asking = sh("threads")?
+            let stopped = std.text.split(std.text.lines(asking)[0], "\t")[0].clone()
+            let (code, _, _) = typed("wait $stopped", me)?
+            assert code == 3
+            assert sh("stop $stopped")? == ""
+            let (code, said, _) = typed("wait $stopped", me)?
+            assert code == 4 && !said.contains("? 1:")
+
+            let (code, _, _) = typed("send $made -", me, "options\n")?
+            assert code == 0
+            let (_, said, _) = typed("wait $made --brief", me)?
+            assert said.contains("model=small")
+            assert typed("send $made -", me)? == (1u8, "", "nothing came on stdin")
+        }
+    }
+}
+
+test "a script reads the same as objects" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let (code, new, aside) = typed("--json new first")?
+            assert code == 0 && aside == "" && new.starts_with(r#"{"thread":3,"title":"first","dir":"/repo","branch":"#) && new.ends_with(r#","machine":null}"#)
+            let (code, run, aside) = typed("run --json --detach ask")?
+            assert code == 0 && aside == "" && run.starts_with(r#"{"thread":4,"title":"ask","dir":"/repo","#)
+            assert typed("send 3 preview --json")? == (0u8, r#"{"thread":3}"#, "")
+            let (code, said, aside) = typed("wait 3 4 --json")?
+            assert code == 3 && aside == ""
+            let each = std.text.lines(said)
+            assert each.len() == 2
+            assert each.any({ line => line.starts_with(r#"{"thread":3,"title":"first","turn":"#) && line.contains(r#""status":"completed","reply":"The client now reconnects"#) && line.contains(r#""tools":1,"#) })
+            assert each.any({ line => line.starts_with(r#"{"thread":4,"#) && line.contains(r#""status":"asking""#) && line.contains(r#""kind":"form","schema":{"#) })
+            let (_, brief, _) = typed("show 4 --brief --json")?
+            assert brief.contains(r#""status":"asking""#)
+            let (_, list, _) = typed("threads --json")?
+            assert list.contains(r#"{"thread":4,"title":"ask","status":"asking","harness":"mock","parent":null"#)
+            assert typed("diff 3 --json")?.1 == r#"{"thread":3,"files":[],"patch":""}"#
+            assert typed("stop 4 --json")?.1 == r#"{"thread":4}"#
+        }
+    }
+}
+
+test "what isn't there is refused by every command, and nothing changed is said" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            for line in ["stop 99", "stop --tree 99", "hurry 99", "unsend 99", "answer 99 1 x", "show 99", "diff 99", "send 99 hi", "wait 99",
+                "rename 99 t", "settings 99", "archive 99", "delete 99", "redo 99", "files --thread 99"]
+            {
+                let said = sh(line)?
+                assert said == "viz: there is no thread 99"
+            }
+            assert sh("new --harness none x")? == "viz: no harness is called none; choose mock or spare"
+
+            let one = sh("new one")?
+            let two = sh("new two")?
+            let _ = sh("send $one options")?
+            settle()
+            assert typed("diff $one")? == (0u8, "", "viz: nothing changed")
+            let _ = sh("send $one ask")?
+            settle()
+            assert sh("answer $one 5 x")? == "viz: question 5 isn't open; answer 1"
+
+            assert sh("archive $one 99 $two")? == "viz: there is no thread 99"
+            let left = sh("threads")?
+            assert !left.contains("\tone\t") && !left.contains("\ttwo\t")
+            assert sh("archive --undo $one $two")? == ""
+            let back = sh("threads")?
+            assert back.contains("\tone\t") && back.contains("\ttwo\t")
+        }
+    }
+}

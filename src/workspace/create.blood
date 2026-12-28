@@ -7,6 +7,11 @@ fn Workspace.harness_for(w: Workspace, wish: viz.protocol.Wish) -> std.Result<vi
     .Ok(harness)
 }
 
+/// A harness that isn't configured, and those that are.
+fn Workspace.no_harness(w: Workspace, name: viz.types.HarnessName) -> viz.protocol.Reply {
+    refused("no harness is called $name; choose ${std.text.join(["$h" for h in w.harnesses.keys_view()], " or ")}")
+}
+
 /// Where on this machine the thread is to work.
 fn dir_of(from: str, dir: Option<str>) -> str { if dir is .Some(path) { std.path.join(from, path) } else { from.clone() } }
 
@@ -14,15 +19,26 @@ fn dir_of(from: str, dir: Option<str>) -> str { if dir is .Some(path) { std.path
 /// offers what was picked, so it is asked before there is a thread.
 fn Workspace.create(mut w: Workspace, requested: viz.protocol.Wish, key: Option<viz.types.StartKey>, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let wish = requested.clone()
+    match w.split_model_pick(wish.harness, wish.picks) {
+        .Ok((agent, picks)) => { wish.harness = agent; wish.picks = picks }
+        .Err(why) => return .Answered(refused(why))
+    }
     if wish.preset.take() is .Some(name) {
-        let .Some(preset) = w.presets.get_view(name) else { return .Answered(refused("unknown preset $name")) }
+        let .Some(preset) = w.presets.get_view(name) else {
+            let known = ["$p" for p in w.presets.keys_view()]
+            return .Answered(refused("unknown preset $name; ${if known.is_empty() { "none is set up" } else { "choose ${std.text.join(known, " or ")}" }}"))
+        }
         if wish.harness is .None { wish.harness = preset.harness.clone() }
         let options = [viz.settings.Pick { key: k.clone(), value: v.clone() } for (k, v) in preset.options.entries()]
         let defaults = viz.settings.merge(options, viz.settings.picks(preset.model, preset.effort, preset.mode))
         wish.picks = viz.settings.merge(defaults, wish.picks)
+        match w.split_model_pick(wish.harness, wish.picks) {
+            .Ok((agent, picks)) => { wish.harness = agent; wish.picks = picks }
+            .Err(why) => return .Answered(refused(why))
+        }
     }
     let harness = match w.harness_for(wish) { .Ok(name) => name, .Err(why) => return .Answered(refused(why)) }
-    let config = w.harnesses.get(harness) catch { std.NotFound {} => return .Answered(refused("no harness is called $harness")) }
+    let config = w.harnesses.get(harness) catch { std.NotFound {} => return .Answered(w.no_harness(harness)) }
     if wish.picks.is_empty() { return w.create_thread(wish, key, harness, .None, now)? }
     // The agent's process starts now, and has to know whose it is.
     let thread = viz.store.reserve_thread()?
@@ -85,7 +101,7 @@ fn Workspace.create_thread(mut w: Workspace, wish: viz.protocol.Wish, key: Optio
 pub fn Workspace.worktree_made(mut w: Workspace, plot: Plot, outcome: std.Result<viz.git.Worktree, viz.git.Error>, now: viz.types.Moment) -> Housed needs { sql.Db, viz.git.Git } fails { sql.Error } {
     w.building.retain { key => plot.key != .Some(key.clone()) }
     // The session that told what the harness offers began in the old folder, and can't move.
-    if plot.tenant is .New { ready: .Some(all), .. } { w.forgetful.push(all.thread) }
+    if plot.tenant is .New { ready: .Some(all), .. } { w.forget(all.thread) }
     let at = match outcome {
         .Ok(at) => at
         .Err(e) => {

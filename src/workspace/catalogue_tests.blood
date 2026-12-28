@@ -1,0 +1,252 @@
+namespace viz.workspace
+
+priv fn sample_config(toml: str) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.write_text("/cfg.toml", "detect_harnesses = false\n${toml}")?
+    viz.config.load("/cfg.toml", "/")?
+}
+
+priv fn make_setting(key: str, current: str, values: [str]) -> viz.settings.Setting {
+    viz.settings.Setting {
+        key: key.clone(), name: key.clone(), id: key.clone(), control: .Select, current: current.clone(),
+        choices: [viz.settings.Choice { value: v.clone(), name: v.clone() } for v in values],
+    }
+}
+
+priv fn at_ms(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
+test "catalogue probes default harness first, deduplicates in-flight probes, backs off failures and leaves successful harnesses alone" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let cfg = sample_config(r#"
+default_harness = "beta"
+[harnesses.alpha]
+command = ["alpha"]
+[harnesses.beta]
+name = "Beta"
+command = ["beta"]
+[harnesses.gamma]
+command = ["gamma"]
+"#)?
+        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        // Default harness is claimed first; concurrent claims are deduplicated.
+        let .Some(p1) = w.probe(at_ms(1_000)) else { assert false; return }
+        let .Some(p2) = w.probe(at_ms(1_000)) else { assert false; return }
+        assert "${p1.visit.place.harness}" == "beta" && "${p2.visit.place.harness}" == "alpha"
+        assert p1.visit.place.origin == .Inspect { session: .None } && p1.visit.prompt is .None
+        // At most two probes are in flight, even when another harness is due.
+        assert w.probe(at_ms(1_000)) is .None
+
+        // Successful probe stores settings.
+        let offered: Vec<viz.settings.Setting> = [make_setting("model", "b1", ["b1", "b2"]), make_setting("effort", "low", ["low", "high"])]
+        w.probed(p1, .Ok(Opened { session: .None, settings: offered.clone() }), at_ms(1_000))
+        assert w.catalogue.snapshot.offers[0].settings == .Some(offered.clone())
+        assert w.catalogue.snapshot.offers[0].problem is .None
+        assert w.catalogue.snapshot.revision == 1
+        assert w.take_updates().contains(.CatalogueChanged { on: .None, revision: 1 })
+
+        // Failed probe records reason and backs off (30s, then 60s), retaining any earlier settings.
+        w.probed(p2, .Err(NotOpened { why: "login required" }), at_ms(1_000))
+        assert w.catalogue.snapshot.offers[1].settings is .None
+        assert w.catalogue.snapshot.offers[1].problem == .Some("login required")
+
+        // Third harness is claimed next; alpha isn't due yet before 30s.
+        let .Some(p3) = w.probe(at_ms(20_000)) else { assert false; return }
+        assert "${p3.visit.place.harness}" == "gamma"
+        w.probed(p3, .Ok(Opened { session: .None, settings: [] }), at_ms(20_000))
+        assert w.catalogue.snapshot.offers[2].settings == .Some([])
+        assert w.probe(at_ms(30_999)) is .None
+
+        // At 31s alpha retries and fails again; next retry backs off to 60s.
+        let .Some(retry1) = w.probe(at_ms(31_000)) else { assert false; return }
+        assert "${retry1.visit.place.harness}" == "alpha"
+        w.probed(retry1, .Err(NotOpened { why: "login required" }), at_ms(31_000))
+        assert w.probe(at_ms(90_999)) is .None
+        let .Some(retry2) = w.probe(at_ms(91_000)) else { assert false; return }
+        assert "${retry2.visit.place.harness}" == "alpha"
+        w.probed(retry2, .Ok(Opened { session: .None, settings: offered.clone() }), at_ms(91_000))
+        assert w.catalogue.snapshot.offers[1].problem is .None && w.catalogue.snapshot.offers[1].settings == .Some(offered.clone())
+
+        // An idle daemon never restarts successful harnesses just to check again.
+        assert w.next_probe_due() is .None
+        assert w.probe(at_ms(86_400_000)) is .None
+        // A session with different choices triggers a refresh. Keep earlier settings on failure.
+        w.observe(viz.types.HarnessName.new("beta"), "/repo", [make_setting("model", "b1", ["b1", "b3"])], at_ms(86_401_000))
+        let .Some(exp) = w.probe(at_ms(86_401_000)) else { assert false; return }
+        assert "${exp.visit.place.harness}" == "beta"
+        w.probed(exp, .Err(NotOpened { why: "timed out" }), at_ms(86_401_000))
+        assert w.catalogue.snapshot.offers[0].settings == .Some(offered)
+        assert w.catalogue.snapshot.offers[0].problem == .Some("timed out")
+    }
+}
+
+test "a fresh catalogue answers at once with the default first and every configured harness pending" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let cfg = sample_config(r#"
+default_harness = "beta"
+[harnesses.alpha]
+command = ["alpha"]
+[harnesses.beta]
+command = ["beta"]
+[harnesses.gamma]
+command = ["gamma"]
+"#)?
+        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let snapshot = w.catalogue.snapshot
+        assert snapshot.preferred == .Some(viz.types.HarnessName.new("beta"))
+        assert [o.harness.id.clone() for o in snapshot.offers] == [
+            viz.types.HarnessName.new("beta"), viz.types.HarnessName.new("alpha"), viz.types.HarnessName.new("gamma"),
+        ]
+        assert snapshot.offers.all({ offer => offer.settings is .None && offer.problem is .None })
+        assert snapshot.revision == 0 && w.take_updates().is_empty()
+    }
+}
+
+test "catalogue reload replaces generation, drops stale probes, and preserves unchanged offers while refreshing" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let first = sample_config(r#"
+default_harness = "alpha"
+[harnesses.alpha]
+command = ["alpha"]
+[harnesses.beta]
+command = ["beta"]
+"#)?
+        let w = Workspace.new(first, time.TimeZone.utc(), [])
+        let .Some(in_flight) = w.probe(at_ms(1_000)) else { assert false; return }
+        let .Some(beta_probe) = w.probe(at_ms(1_000)) else { assert false; return }
+        let kept: Vec<viz.settings.Setting> = [make_setting("model", "b1", ["b1"])]
+        w.probed(beta_probe, .Ok(Opened { session: .None, settings: kept.clone() }), at_ms(1_000))
+
+        // Reload removes alpha, keeps beta unchanged, adds gamma.
+        let second = sample_config(r#"
+default_harness = "gamma"
+[harnesses.beta]
+command = ["beta"]
+[harnesses.gamma]
+command = ["gamma"]
+"#)?
+        let reloaded = w.reload(first, second)
+        assert reloaded.changed_harnesses.contains(viz.types.HarnessName.new("alpha"))
+        assert reloaded.changed_harnesses.contains(viz.types.HarnessName.new("gamma"))
+        assert !reloaded.changed_harnesses.contains(viz.types.HarnessName.new("beta"))
+
+        // Stale in-flight probe from before reload is ignored.
+        w.probed(in_flight, .Err(NotOpened { why: "old error" }), at_ms(2_000))
+        assert [o.harness.id.clone() for o in w.catalogue.snapshot.offers] == [viz.types.HarnessName.new("gamma"), viz.types.HarnessName.new("beta")]
+        assert w.catalogue.snapshot.offers[1].settings == .Some(kept)
+        assert w.catalogue.snapshot.offers[1].problem is .None
+        // Both gamma (new default) and beta (refresh) are due after reload.
+        assert w.has_due_probe(at_ms(2_000))
+        let .Some(next) = w.probe(at_ms(2_000)) else { assert false; return }
+        assert "${next.visit.place.harness}" == "gamma"
+    }
+}
+
+test "observe keeps folder and model contexts apart from defaults and wakes refresh on recovery or new options" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let cfg = sample_config(r#"
+default_harness = "alpha"
+[harnesses.alpha]
+command = ["alpha"]
+"#)?
+        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let alpha = viz.types.HarnessName.new("alpha")
+        let base: Vec<viz.settings.Setting> = [make_setting("model", "small", ["small", "large"]), make_setting("effort", "low", ["low", "high"])]
+
+        // Initial probe fails (logged out), then a real session succeeds after login -> triggers immediate refresh.
+        let .Some(p0) = w.probe(at_ms(1_000)) else { assert false; return }
+        w.probed(p0, .Err(NotOpened { why: "login required" }), at_ms(1_000))
+        assert !w.has_due_probe(at_ms(5_000))
+        w.observe(alpha, "/repo", base, at_ms(5_000))
+        assert w.has_due_probe(at_ms(5_000))
+
+        // Generic probe succeeds.
+        let .Some(p1) = w.probe(at_ms(5_000)) else { assert false; return }
+        w.probed(p1, .Ok(Opened { session: .None, settings: base.clone() }), at_ms(5_000))
+        assert !w.has_due_probe(at_ms(6_000))
+
+        // Observing a model-specific narrower effort keeps generic base intact and does not thrash re-probes.
+        let narrowed: Vec<viz.settings.Setting> = [make_setting("model", "large", ["small", "large"]), make_setting("effort", "low", ["low"])]
+        w.observe(alpha, "/repo", narrowed, at_ms(6_000))
+        assert w.catalogue.snapshot.offers[0].settings == .Some(base.clone())
+        assert w.catalogue_settings(alpha, "/repo", .Some("large")) == narrowed
+        assert w.catalogue_settings(alpha, "/other", .None) == base
+        assert !w.has_due_probe(at_ms(7_000))
+
+        // Observing a new model choice schedules a background refresh.
+        let expanded: Vec<viz.settings.Setting> = [make_setting("model", "small", ["small", "large", "astra"]), make_setting("effort", "low", ["low", "high"])]
+        w.observe(alpha, "/repo", expanded, at_ms(7_000))
+        assert w.has_due_probe(at_ms(7_000))
+    }
+}
+
+test "split_model_pick separates harness/model only for configured harnesses and leaves slashed model IDs alone" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let cfg = sample_config(r#"
+default_harness = "dsh"
+[harnesses.dsh]
+command = ["dsh"]
+[harnesses.spare]
+command = ["spare"]
+"#)?
+        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let spare = viz.types.HarnessName.new("spare")
+        let dsh = viz.types.HarnessName.new("dsh")
+
+        assert w.split_model_pick(.None, [viz.settings.Pick { key: "model", value: "spare/large" }])
+            == .Ok((.Some(spare.clone()), [viz.settings.Pick { key: "model", value: "large" }]))
+        // Nested slash in model ID keeps everything after the first slash.
+        assert w.split_model_pick(.None, [viz.settings.Pick { key: "model", value: "dsh/ds/v4.1-flash" }])
+            == .Ok((.Some(dsh.clone()), [viz.settings.Pick { key: "model", value: "ds/v4.1-flash" }]))
+        // Non-harness prefix stays intact as a model ID on the default harness.
+        assert w.split_model_pick(.None, [viz.settings.Pick { key: "model", value: "ds/v4.1-flash" }])
+            == .Ok((.None, [viz.settings.Pick { key: "model", value: "ds/v4.1-flash" }]))
+        // Explicit --harness disables splitting so provider-prefixed model IDs pass through.
+        assert w.split_model_pick(.Some(dsh.clone()), [viz.settings.Pick { key: "model", value: "spare/large" }])
+            == .Ok((.Some(dsh.clone()), [viz.settings.Pick { key: "model", value: "spare/large" }]))
+        // Trailing slash without a model is refused.
+        assert w.split_model_pick(.None, [viz.settings.Pick { key: "model", value: "spare/" }]) is .Err(_)
+    }
+}
+
+/// Puts a script called `name` on the test's path, executable.
+priv fn executable(dir: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.write_text(path, "#!/bin/sh\nexit 0\n")?
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", path]))?
+}
+
+test "detected harnesses are asked after the default and configured ones, two at a time, and keep their mark" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-catalogue-known")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        executable("$dir/bin", "claude-agent-acp")?
+        executable("$dir/bin", "codex-acp")?
+        std.sys.write_text("$dir/config.toml", "default_harness = \"work\"\n[harnesses.work]\ncommand = [\"sh\"]\n[harnesses.spare]\ncommand = [\"sh\"]\n")?
+        let env = std.sys.EnvMap.from([("PATH", "$dir/bin".clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let config = viz.config.load("$dir/config.toml", "/")?
+            let w = Workspace.new(config, time.TimeZone.utc(), [])
+            let ids = [o.harness.id.clone() for o in w.catalogue.snapshot.offers]
+            assert ids == [
+                viz.types.HarnessName.new("work"), viz.types.HarnessName.new("spare"),
+                viz.types.HarnessName.new("claude"), viz.types.HarnessName.new("codex"),
+            ]
+            assert w.catalogue.snapshot.offers[2].harness.brand == .Some("claude")
+            assert w.catalogue.snapshot.offers[3].harness.brand == .Some("codex")
+            // The configured ones are asked before any detected one, and only two are in flight.
+            let .Some(first) = w.probe(at_ms(1_000)) else { assert false; return }
+            let .Some(second) = w.probe(at_ms(1_000)) else { assert false; return }
+            assert "${first.visit.place.harness}" == "work" && "${second.visit.place.harness}" == "spare"
+            assert w.probe(at_ms(1_000)) is .None
+            w.probed(first, .Ok(Opened { session: .None, settings: [] }), at_ms(1_000))
+            let .Some(detected) = w.probe(at_ms(1_000)) else { assert false; return }
+            assert "${detected.visit.place.harness}" == "claude"
+        }
+    }
+}

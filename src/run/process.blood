@@ -9,11 +9,16 @@ priv const EOF_DRAIN_SLICE_NS: u64 = 20_000_000
 priv const EOF_DRAIN_SLICES: u64 = 4
 
 priv const STDERR_BYTES: u64 = 4096
+/// A ready harness may write continuously. Give the prompt a chance after this many successful reads.
+priv const LOOK_READS: u64 = 128
 
 /// A harness process of its own. Nothing it started outlives `stop`.
 pub linear struct Process {
     priv child: std.sys.IoChild
     priv stderr: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A shelf poll may only write part of a message. Finish it before taking any more.
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv offset: u64 = 0
     /// What it was started with.
     priv command: std.sys.Command
 }
@@ -29,26 +34,49 @@ priv fn spawn(command: std.sys.Command) -> std.sys.IoChild needs { std.sys.Proce
     std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
 }
 
-/// Sends what the session has to say, then waits a moment for an answer and hands it over. Starts the harness again if that is
+/// Never block waiting for pipe space: polling runs under the desk lock, and a runner must stay able to cancel a stuck harness.
+priv fn Process.send(mut p: Process, mut session: Session) fails { std.sys.IoError } {
+    loop {
+        if p.pending.is_empty() {
+            p.pending = session.take_output()
+            p.offset = 0
+            if p.pending.is_empty() { return }
+        }
+        let n = p.child.write_some(p.pending.view_of()[p.offset..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            _ => ?
+        }
+        if n == 0 { return }
+        p.offset += n
+        if p.offset == p.pending.len() {
+            p.pending.clear()
+            p.offset = 0
+        }
+    }
+}
+
+/// Sends what the session has to say, then waits `wait_ns` for an answer and hands it over. Starts the harness again if that is
 /// what the session needs. What the session has to say to that is sent as well: after its last turn for now nobody may ask again.
-pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Process } {
+pub fn Process.exchange(mut p: Process, mut session: Session, wait_ns: u64 = READ_SLICE_NS) needs { std.sys.Process } {
     let more = std.bytes.Bytes.new()
     let got = try {
         if session.take_redial() {
             std.sys.IoChild.abort(std.mem.replace(mut p.child, spawn(p.command)?))
             p.stderr.clear()
+            p.pending.clear()
+            p.offset = 0
         }
         if session.take_fresh_turn() {
             p.drain_errors()
             p.stderr.clear()
         }
-        p.child.write_all(session.take_output().view_of())?
-        p.child.read_stdout_within(mut more, READ_SLICE_NS)?
+        p.send(mut session)?
+        p.child.read_stdout_within(mut more, wait_ns)?
     } catch {
-        e => { p.failed(mut session, e); return }
+        e => { p.failed(mut session, e, wait_ns); return }
     }
     if got == 0 {
-        p.drain_errors(EOF_DRAIN_SLICE_NS, 32)
+        p.drain_errors(if wait_ns == 0 { 0 } else { EOF_DRAIN_SLICE_NS }, 32)
         session.hung_up(p.diagnostic())
         return
     }
@@ -56,7 +84,35 @@ pub fn Process.exchange(mut p: Process, mut session: Session) needs { std.sys.Pr
     session.receive(more.view_of())
     // One that is to be started again has nothing to say to this harness.
     if session.redial { return }
-    p.child.write_all(session.take_output().view_of()) catch { e => p.failed(mut session, e) }
+    p.send(mut session) catch { e => p.failed(mut session, e, wait_ns) }
+}
+
+/// A single poll may return only the start of an earlier turn.
+pub fn Process.look(mut p: Process, mut session: Session) {
+    let eof = read_waiting(mut session, { mut more => try p.child.read_stdout_within(mut more, 0) }) catch {
+        e => { p.failed(mut session, e, 0); return }
+    }
+    if eof {
+        p.drain_errors(0, 32)
+        session.hung_up(p.diagnostic())
+    } else { p.drain_errors() }
+}
+
+/// Read up to the first timeout, EOF or budget. Returns true only at EOF.
+@inline
+fn read_waiting(mut session: Session, poll: |mut std.bytes.Bytes| -> std.Result<u64, std.sys.IoError>) -> bool fails { std.sys.IoError } {
+    let more = std.bytes.Bytes.new()
+    for _ in 0..LOOK_READS {
+        match poll(mut more) {
+            .Err(e) if e.kind is .TimedOut => break
+            .Err(e) => fail e
+            .Ok(0) => return true
+            .Ok(_) => session.receive(more.view_of())
+        }
+        if session.is_dead() || session.redial { break }
+        more.clear()
+    }
+    false
 }
 
 /// IoChild drains both pipes during reads and writes. Collect what it buffered even on a stdout timeout.
@@ -84,11 +140,11 @@ priv fn Process.drain_errors(mut p: Process, slice_ns: u64 = 0, limit: u64 = 16)
 
 priv fn Process.diagnostic(p: Process) -> str { std.text.trim(std.text.from_utf8_lossy(p.stderr.view_of())) }
 
-priv fn Process.failed(mut p: Process, mut session: Session, error: std.sys.IoError) {
+priv fn Process.failed(mut p: Process, mut session: Session, error: std.sys.IoError, wait_ns: u64) {
     match error.kind {
         .TimedOut => p.drain_errors()
         .BrokenPipe => {
-            p.drain_errors(EOF_DRAIN_SLICE_NS, 32)
+            p.drain_errors(if wait_ns == 0 { 0 } else { EOF_DRAIN_SLICE_NS }, 32)
             session.hung_up(p.diagnostic())
         }
         _ => {

@@ -18,8 +18,9 @@ fn relay(away: viz.store.Away, ask: viz.protocol.Ask, stopping: Option<StopTree>
 fn Workspace.send_away(mut w: Workspace, machine: viz.types.MachineName, wish: viz.protocol.Wish, key: viz.types.StartKey, now: viz.types.Moment) -> Step
     needs { sql.Db, viz.git.Git } fails { sql.Error }
 {
-    // A preset belongs to the destination. With no preset the local default still travels with the order.
-    let harness = if wish.preset is .Some {
+    // A preset or a `harness/model` pick belongs to the destination. Otherwise the local default still travels with the order.
+    let pair = wish.harness is .None && wish.picks.any({ p => p.key == viz.settings.MODEL && p.value.contains("/") })
+    let harness = if wish.preset is .Some || pair {
         wish.harness.clone()
     } else { match w.harness_for(wish) { .Ok(name) => Option.Some(name), .Err(why) => return .Answered(refused(why)) } }
     let site = match site_on(machine, wish.from, wish.dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
@@ -123,10 +124,10 @@ priv fn translate(away: viz.store.Away, reply: viz.protocol.Reply) -> viz.protoc
     let thread = away.thread
     match reply {
         .Created { .. } => .Created { thread }
-        .Shown { thread: there, turns, questions, followup, commands, has_more, turn_count, tool_count } => {
+        .Shown { thread: there, turns, questions, followup, commands, background, has_more, turn_count, tool_count, undone } => {
             viz.store.seen_away(thread, away.machine, there)?
             let .Some(here) = viz.store.listed(thread)? else { return refused("there is no thread $thread") }
-            .Shown { thread: here, turns: turns.clone(), questions: questions.clone(), followup: followup.clone(), commands: commands.clone(), has_more, turn_count, tool_count }
+            .Shown { thread: here, turns: turns.clone(), questions: questions.clone(), followup: followup.clone(), commands: commands.clone(), background: background.clone(), has_more, turn_count, tool_count, undone }
         }
         _ => reply.clone()
     }
@@ -184,8 +185,11 @@ pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, upd
             if event is .Questions { questions } { viz.store.note_away_waiting(thread, !questions.is_empty())? }
             w.updates.push(.In { thread, event: event.clone() })
         }
+        .CatalogueChanged { on: .None, revision } => w.updates.push(.CatalogueChanged { on: .Some(machine.clone()), revision })
+        .CatalogueChanged { on: .Some(_), .. } => {}
+        .TimersChanged => w.updates.push(.TimersChanged)
         // These are its own affair.
-        .Machine { .. } | .Did { .. } | .Limits { .. } => {}
+        .Machine { .. } | .Did { .. } | .Usage { .. } => {}
     }
 }
 

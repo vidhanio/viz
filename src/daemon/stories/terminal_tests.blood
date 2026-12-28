@@ -7,7 +7,7 @@ priv const DRESS: str = r##"
 set -e
 mkdir -m 700 bin near run work
 cp "$1/viz" "$1/harness" bin
-printf 'default_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$PWD" >near/config.toml
+printf 'detect_harnesses = false\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$PWD" >near/config.toml
 for i in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >near/theme.toml
 printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$PWD" >bin/herdr
 printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen

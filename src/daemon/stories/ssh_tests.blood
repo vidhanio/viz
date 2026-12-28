@@ -10,7 +10,7 @@ set -e
 port=$1
 mkdir -m 700 bin near far run work
 cp "$2/viz" "$2/harness" bin
-config() { printf '%s\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$1" "$PWD"; }
+config() { printf '%s\ndetect_harnesses = false\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$1" "$PWD"; }
 config 'machines = ["far", "nobody"]' >near/config.toml
 config 'machines = ["near"]' >far/config.toml
 for key in host key back; do ssh-keygen -qt ed25519 -N '' -f $key; done

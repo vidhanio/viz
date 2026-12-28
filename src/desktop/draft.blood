@@ -1,0 +1,69 @@
+/// The new thread's wordmark and location controls flank the shared editor.
+namespace viz.desktop
+
+priv fn draw_draft_brand(mut v: ui.View<Msg>, t: Theme) {
+    let height = v.height()
+    let unit = if height < 700.0 { 5.0f32 } else { 8.0f32 }
+    let top = std.num.max(12.0f32, std.num.min((height - 44.0) * 0.254, height - 490.0))
+    let pad = ui.Insets { top, bottom: 32.0 }
+    v.col("welcome", ui.Box { align: .Center, pad }) { mut v =>
+        let ink = ui.Color.mix_srgb(t.surface, t.text_muted, 0.32)
+        let dot = ui.Color.mix_srgb(t.surface, t.accent, 0.72)
+        v.canvas_static("viz", ui.Size { w: 21.0 * unit, h: 10.0 * unit }) { mut ctx =>
+            // The v and z share a stepped diagonal on a 21 × 10 grid.
+            brand_block(mut ctx, unit, 0.0, 3.0, 2.0, 3.0, ink)
+            brand_block(mut ctx, unit, 6.0, 3.0, 2.0, 3.0, ink)
+            brand_block(mut ctx, unit, 1.0, 6.0, 2.0, 2.0, ink)
+            brand_block(mut ctx, unit, 5.0, 6.0, 2.0, 2.0, ink)
+            brand_block(mut ctx, unit, 2.0, 8.0, 4.0, 1.0, ink)
+            brand_block(mut ctx, unit, 3.0, 9.0, 2.0, 1.0, ink)
+
+            brand_block(mut ctx, unit, 10.0, 0.0, 2.0, 2.0, dot)
+            brand_block(mut ctx, unit, 10.0, 3.0, 2.0, 7.0, ink)
+
+            brand_block(mut ctx, unit, 14.0, 3.0, 7.0, 2.0, ink)
+            brand_block(mut ctx, unit, 17.0, 5.0, 3.0, 1.0, ink)
+            brand_block(mut ctx, unit, 16.0, 6.0, 3.0, 1.0, ink)
+            brand_block(mut ctx, unit, 15.0, 7.0, 3.0, 1.0, ink)
+            brand_block(mut ctx, unit, 14.0, 8.0, 7.0, 2.0, ink)
+        }
+        v.describe_image("viz")
+    }
+}
+
+priv fn brand_block(mut ctx: ui.canvas.Ctx, unit: f32, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x * unit, y * unit)
+    let b = a.translate(w * unit, 0.0)
+    let c = b.translate(0.0, h * unit)
+    let d = a.translate(0.0, h * unit)
+    ctx.tri_solid(a, b, c, ink, 0)
+    ctx.tri_solid(a, c, d, ink, 0)
+}
+
+priv fn draw_draft_location(mut v: ui.View<Msg>, s: App, width: f32) {
+    let t = s.theme
+    let dir = s.repo ?? s.dir
+    let project = std.path.file_name(dir) ?? dir.clone()
+    let machine = if s.machine is .Some(m) { "$m" } else { "Local" }
+    let checkout = match s.worktree {
+        .None => "Current checkout"
+        .Some(w) => if w.base is .Some(b) { "From $b" } else { "New worktree" }
+    }
+    let pad = ui.Insets.xy(6.0, 0.0)
+    v.row("location", ui.Box { max_w: width, h: .Fixed { pt: 36.0 }, gap: 2.0, align: .Center, pad }) { mut v =>
+        let room = (width - 16.0) / 3.0
+        prompt_selector(mut v, "project", project, .Repo, s, room, .Some(.Folder))
+        prompt_selector(mut v, "mach", machine, .Machine, s, room, .Some(.Server))
+        prompt_selector(mut v, "wt", checkout, .Worktree, s, room, .Some(.GitBranch))
+        if width >= 560.0 {
+            // Three icon selectors take 49 points of padding and glyphs each.
+            let free = width - 168.0 - v.measure_text(project, font_ui_medium())
+                - v.measure_text(machine, font_ui_medium()) - v.measure_text(checkout, font_ui_medium())
+            if free >= 96.0 {
+                let path = v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint), text_align: .Some(.Right) })
+                let shown = prompt_label(mut v, dir, free, font_ui(), .Left)
+                v.text_box("path", shown, .Fill, .Fixed { pt: 18.0 }, path)
+            }
+        }
+    }
+}

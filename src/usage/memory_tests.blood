@@ -1,0 +1,13 @@
+namespace viz.usage
+
+/// Nobody is logged in anywhere.
+pub layer Usage.None: Usage {
+    fn ask(_provider: Provider) -> Vec<Quota> fails { Unavailable } { [] }
+}
+
+/// Providers that always say the same, for tests.
+pub layer Usage.Memory(quotas: Vec<Quota>): Usage {
+    fn ask(provider: Provider) -> Vec<Quota> fails { Unavailable } {
+        [quota.clone() for quota in quotas if quota.provider == provider]
+    }
+}

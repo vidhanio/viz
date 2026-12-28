@@ -14,7 +14,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             lead(mut s, 'g')
@@ -23,7 +23,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
                 say(mut s, prompt)
                 watch(mut s)
             }
-            assert_shows(mut s, ["Session", "Branch", "fix-login"])
+            assert_shows(mut s, ["Session", "/repo · fix-login"])
 
             // Others may work in this folder too, so it begins with what this thread saw change.
             lead(mut s, 'g')
@@ -114,7 +114,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             for prompt in ["run echo a > made", "run echo one > old"] { say(mut s, prompt); watch(mut s) }
@@ -250,7 +250,7 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/old", "half\n")?
         std.sys.write_text("/repo/loose", "new\n")?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "/worktree")
@@ -288,7 +288,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             // A thread in a worktree of its own begins with the whole branch.
             let wish = viz.protocol.Wish { from: "/repo", title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
             let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
@@ -368,7 +368,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
         std.sys.write_text("/repo/shared", "base\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.limits.Limits.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
             // 1. Linked worktree: draft & open PR via `r`, see PR + checks in top line and sidebar, then squash land via `m` and clear via `g`.
             let wish1 = viz.protocol.Wish { from: "/repo", title: "Login fix", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) }
             let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: wish1 })? else { fail std.NotFound {} }

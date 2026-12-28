@@ -5,18 +5,67 @@ namespace viz.config
 /// and reads instruction files. A bot whose secret or instructions fail keeps its problem as text.
 pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let text = if (try std.sys.Fs.exists(path)) == .Ok(false) { "" } else { read(path)? }
-    let File { worktree_setup, worktree_setup_timeout, default_harness, idle_timeout, usage_limits, machines, harnesses, presets, bots } = parse(text)?
+    let File { worktree_setup, worktree_setup_timeout, default_harness, idle_timeout, usage, detect_harnesses, machines, harnesses, presets, bots } = parse(text)?
     let named: Map<viz.types.PresetName, Preset> = Map.new()
     for (name, preset) in move presets.into_entries() { named.insert(viz.types.PresetName.new(name), preset) }
+    let configured = resolve_harnesses(move harnesses, idle_timeout, home)?
+    let (harnesses, default_harness) = merge_detected(mut configured, move default_harness, detect_harnesses, idle_timeout)?
+    for (name, spec) in bots.entries() {
+        let named = spec.harness
+        if !harnesses.contains(viz.types.HarnessName.new(named)) {
+            fail Error { message: "bots.$name.harness: undefined harness \"$named\"" }
+        }
+    }
     Config {
         worktree_setup: worktree_setup.map { move command => viz.git.Setup { command, limit: worktree_setup_timeout } },
         presets: named,
         default_harness: default_harness.map { move name => viz.types.HarnessName.new(name) },
         machines: [viz.types.MachineName.new(name) for name in machines],
-        harnesses: resolve_harnesses(move harnesses, idle_timeout, home)?,
+        harnesses,
         bots: resolve_bots(move bots, home),
-        usage_limits,
+        usage,
     }
+}
+
+/// Keeps configured harnesses, adds those found on `PATH` that the config doesn't already cover, and settles the default.
+priv fn merge_detected(
+    mut harnesses: Map<viz.types.HarnessName, Harness>, move default_harness: Option<str>, detect: bool, idle: viz.timer.Span,
+) -> (Map<viz.types.HarnessName, Harness>, Option<str>) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let had_configured = !harnesses.is_empty()
+    if detect {
+        for found in viz.config.detect() {
+            if claimed(harnesses, found.id, found.brand) { continue }
+            let env: Map<str, std.Redacted<str>> = Map.new()
+            harnesses.insert(viz.types.HarnessName.new(found.id), Harness {
+                command: found.command.clone(), name: .Some(found.name.clone()), idle_timeout: idle, env: env,
+                brand: .Some(found.brand.clone()), detected: true,
+            })
+        }
+    }
+    let settled: Option<str> = match move default_harness {
+        .Some(name) => {
+            if !harnesses.contains(viz.types.HarnessName.new(name)) {
+                fail Error { message: "default_harness: undefined harness \"$name\"" }
+            }
+            .Some(name)
+        }
+        .None => if !had_configured && harnesses.len() == 1 {
+            let only = harnesses.keys_view()[0].clone()
+            .Some("$only")
+        } else {
+            .None
+        }
+    }
+    let out = std.mem.take(mut harnesses)
+    (out, settled)
+}
+
+/// Whether the config already says how to run a found harness, by id or by brand.
+priv fn claimed(harnesses: Map<viz.types.HarnessName, Harness>, id: str, brand: str) -> bool {
+    for (key, harness) in harnesses.entries() {
+        if "$key" == id || harness.brand == .Some(brand.clone()) { return true }
+    }
+    false
 }
 
 /// Reads a file, or says what is wrong with it.
@@ -39,7 +88,8 @@ priv fn resolve_harnesses(
             let value = resolve_secret(secret, home, "harnesses.$name.env.$key")?
             resolved.insert(key, value)
         }
-        out.insert(viz.types.HarnessName.new(name), Harness { command, name: title, idle_timeout: idle_timeout ?? idle, env: resolved })
+        let brand = viz.config.brand_for(name, command)
+        out.insert(viz.types.HarnessName.new(name), Harness { command, name: title, idle_timeout: idle_timeout ?? idle, env: resolved, brand, detected: false })
     }
     out
 }

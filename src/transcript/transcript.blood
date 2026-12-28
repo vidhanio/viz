@@ -46,6 +46,22 @@ pub enum Entry {
     Said { text: str }
     /// A message to another bot.
     Told { bot: viz.types.BotName, text: str }
+    /// Something that viz knows and no agent said.
+    System { event: SystemEvent }
+}
+
+/// What happened to the thread itself.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case")
+pub enum SystemEvent {
+    /// This turn went to another harness than the one before it. `model` changed with that, if both said theirs.
+    Harness { from: viz.types.HarnessName, to: viz.types.HarnessName, @std.Json(omit_empty) model: Option<viz.settings.Swap> = .None }
+    /// The harness isn't set to what it was before.
+    Settings { changes: Vec<viz.settings.Swap> }
+    /// The thread left for that machine after the turn.
+    Moved { to: viz.types.MachineName }
+    /// The harness no longer had the session, and began another.
+    SessionLost
 }
 
 /// What a child session said, as far as it is said. One without an id goes on until something else is said.
@@ -130,7 +146,7 @@ pub fn Entry.words(entry: Entry) -> str {
         .Plan { plan: .Items(steps), .. } => std.text.join([step.content.clone() for step in steps], "\n")
         .Plan { plan: .Markdown { content, .. }, .. } => content.clone()
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
-        .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } => ""
+        .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } | .System { .. } => ""
     }
 }
 
@@ -175,10 +191,36 @@ pub fn Entry.is_blank(entry: Entry) -> bool {
 pub struct Transcript {
     entries: Vec<Entry> = []
     /// Which message is in which entry. One that was interrupted is in several, and one without an id in none.
-    parts: Vec<Part> = []
+    parts: Vec<Spoken> = []
 }
 
-struct Part { place: u64, message: acp.MessageId }
+struct Spoken { place: u64, message: acp.MessageId }
+
+/// Rebuilds a transcript from stored entries so updates to an earlier turn can be folded in.
+pub fn Transcript.from_entries(entries: Vec<Entry>) -> Transcript { Transcript { entries: entries.clone() } }
+
+/// The entry that `news` is more of, if there is one.
+pub fn Transcript.place_of(t: Transcript, news: News) -> Option<u64> {
+    match news {
+        .Tool { id, .. } => t.tool_place(id)
+        .Subagent(child) => t.subagent_place(child.session_id)
+        .SubagentMessage { session, .. } => t.subagent_place(session)
+        .Compaction { id, .. } => t.compaction_place(id)
+        .Plan { id, .. } | .PlanRemoved(id) => t.plan_place(id)
+        .Rewritten { id, .. } => t.parts.find({ part => part.message == id }).map({ move part => part.place })
+        .Text { id: .Some(id), .. } | .Thought { id: .Some(id), .. } => if !t.entries.is_empty() && t.message_at(t.entries.len() - 1) == .Some(id.clone()) { .Some(t.entries.len() - 1) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether more is to be expected of it: a tool, a child session or a compaction that isn't over.
+pub fn Entry.is_open(entry: Entry) -> bool {
+    match entry {
+        .Tool { status, .. } | .Subagent { status, .. } => !status.is_over()
+        .Compacted { state, .. } => state is .Running
+        _ => false
+    }
+}
 
 pub fn Transcript.entries(t: Transcript) -> [Entry] from { t } { t.entries }
 
@@ -211,7 +253,7 @@ pub fn Transcript.reached_out(t: Transcript) -> bool {
     t.entries.any({ e => e is .Told { .. } || e is .Discord { action, .. } && !(action is .Read { .. }) })
 }
 
-/// Adds something the bot did through viz, and returns its place.
+/// Adds something the bot did through viz, or that viz has to say, and returns its place.
 pub fn Transcript.note(mut t: Transcript, entry: Entry) -> u64 { t.push(entry.clone()) }
 
 /// Records how a call went, and returns its place.
@@ -263,7 +305,7 @@ pub fn Transcript.apply(mut t: Transcript, news: News) -> Vec<u64> {
             .None => return []
         }
         .Context(context) => t.put(t.old_usage(), .Usage { context: context.clone() })
-        .Compaction { id, state } => t.put(t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id }), .Compacted { id: id.clone(), state: state.clone() })
+        .Compaction { id, state } => t.put(t.compaction_place(id), .Compacted { id: id.clone(), state: state.clone() })
         .Took(tokens) => t.push(.Took { tokens })
         .Permission { .. } | .Form { .. } | .Url { .. } | .ElicitationComplete(_) | .Withdrawn(_) | .Title(_) | .Notice { .. } => return []
     }]
@@ -271,6 +313,10 @@ pub fn Transcript.apply(mut t: Transcript, news: News) -> Vec<u64> {
 
 priv fn Transcript.subagent_place(t: Transcript, id: acp.SessionId) -> Option<u64> {
     t.entries.find_index({ e => e is .Subagent { id: known, .. } && known == id })
+}
+
+priv fn Transcript.compaction_place(t: Transcript, id: acp.CompactionId) -> Option<u64> {
+    t.entries.find_index({ e => e is .Compacted { id: known, .. } && known == id })
 }
 
 /// A child session said more, or this `whole` message. False if that changes nothing.
@@ -354,7 +400,7 @@ priv fn Transcript.say(mut t: Transcript, message: Option<acp.MessageId>, move n
 
 priv fn Transcript.begin(mut t: Transcript, message: Option<acp.MessageId>, move entry: Entry) -> u64 {
     let place = t.push(entry)
-    if message is .Some(id) { t.parts.push(Part { place, message: id.clone() }) }
+    if message is .Some(id) { t.parts.push(Spoken { place, message: id.clone() }) }
     place
 }
 

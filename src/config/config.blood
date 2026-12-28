@@ -200,7 +200,9 @@ pub struct File {
     pub default_harness: Option<str> = .None
     /// How long a session nobody uses stays open, for harnesses that don't say.
     pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
-    pub usage_limits: bool = true
+    pub usage: bool = true
+    /// Whether to look for known harnesses on `PATH`.
+    pub detect_harnesses: bool = true
     pub machines: Vec<str> = []
     pub harnesses: Map<str, HarnessSpec> = Map.new<str, HarnessSpec>()
     pub presets: Map<str, Preset> = Map.new<str, Preset>()
@@ -214,6 +216,10 @@ pub struct Harness {
     /// How long a session nobody uses stays open.
     pub idle_timeout: viz.timer.Span
     pub env: Map<str, std.Redacted<str>>
+    /// The mark it carries, if viz knows it or its command.
+    pub brand: Option<str> = .None
+    /// Whether viz found it on `PATH` rather than in the config.
+    pub detected: bool = false
 }
 
 impl std.Show for Harness {
@@ -246,5 +252,5 @@ pub struct Config {
     pub harnesses: Map<viz.types.HarnessName, Harness>
     pub bots: Vec<Bot>
     /// Whether to ask the providers of these harnesses how much of the owner's subscriptions is used.
-    pub usage_limits: bool = true
+    pub usage: bool = true
 }

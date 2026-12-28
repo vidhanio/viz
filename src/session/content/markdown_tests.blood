@@ -325,8 +325,8 @@ test "viz-blob images parse as Block.Image alongside text, lists and quotes" {
     assert blob_digest("https://example.com/a.png") is .None
     assert blob_digest("viz-blob://not-a-digest") is .None
 
-    let standalone = parse_markdown("![GUI preview]($BLOB_SCHEME$d1)")
-    assert standalone == [Block.Image { alt: "GUI preview", digest: d1.clone() }]
+    let standalone = parse_markdown("![Desktop preview]($BLOB_SCHEME$d1)")
+    assert standalone == [Block.Image { alt: "Desktop preview", digest: d1.clone() }]
 
     let inline = parse_markdown("Before\n![Shot]($BLOB_SCHEME$d1)\nAfter")
     assert inline == [
@@ -356,7 +356,7 @@ test "rewrite_markdown_images rewrites real images and skips code, links and rem
     let space = viz.blobs.Digest.of("space")
 
     let md_src = std.text.join([
-        "Look at ![GUI](out.png \"title\") and ![spaced](<my shot.png>).",
+        "Look at ![Desktop](out.png \"title\") and ![spaced](<my shot.png>).",
         "Remote ![web](https://example.com/a.png) and link [file](out.png) stay.",
         "Inline code `![ignored](out.png)` stays.",
         "```markdown",
@@ -374,7 +374,7 @@ test "rewrite_markdown_images rewrites real images and skips code, links and rem
         else { .None }
     }
     assert changed
-    assert out.contains("![GUI]($BLOB_SCHEME$shot \"title\")")
+    assert out.contains("![Desktop]($BLOB_SCHEME$shot \"title\")")
     assert out.contains("![spaced]($BLOB_SCHEME$space)")
     assert out.contains("![web](https://example.com/a.png)")
     assert out.contains("[file](out.png)")

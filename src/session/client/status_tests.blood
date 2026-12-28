@@ -140,8 +140,8 @@ test "only updates that finish work or change a folder may touch files" {
     assert !may_touch_files(gone)
     let offline: viz.protocol.Update = .Machine { machine: viz.types.MachineName.new("laptop"), silent: true }
     assert !may_touch_files(offline)
-    let limits: viz.protocol.Update = .Limits { quotas: [] }
-    assert !may_touch_files(limits)
+    let usage: viz.protocol.Update = .Usage { quotas: [] }
+    assert !may_touch_files(usage)
 }
 
 test "deeds are the asks that change the folder or move the thread" {
@@ -240,4 +240,28 @@ test "review sources step through the panel's views and name them" {
     assert ReviewSource.label(.Uncommitted) == "Uncommitted"
     assert ReviewSource.label(.Thread) == "Thread"
     assert ReviewSource.label(.Turn) == "Turn"
+}
+
+test "completed tool groups stop at a failure, live tool, or response" {
+    let read: viz.transcript.Entry = .Tool { id: acp.ToolCallId.new("read"), act: .Other { title: "Read" }, status: .Completed }
+    let entries: Vec<viz.transcript.Entry> = [
+        read.clone(), read.clone(),
+        .Tool { id: acp.ToolCallId.new("error"), act: .Other { title: "Error" }, status: .Failed },
+        read.clone(),
+        .Tool { id: acp.ToolCallId.new("pending"), act: .Other { title: "Pending" }, status: .Pending },
+        read.clone(), .Text { text: "Working" }, read.clone(),
+        .Tool { id: acp.ToolCallId.new("edit"), act: .Other { title: "Edit" }, status: .Completed,
+            changes: [viz.change.Change { files: [viz.change.File { path: "README.md" }], patch: "" }] },
+    ]
+    assert routine_count(entries, 0) == 2
+    assert routine_count(entries, 2) == 0
+    assert routine_count(entries, 3) == 1
+    assert routine_count(entries, 5) == 1
+    assert routine_count(entries, 7) == 1 && routine_count(entries, 8) == 0
+}
+
+test "the spinner shares a beat, skips missed frames and comes back around" {
+    assert spinner(0) == "⠋" && spinner(SPIN_NS - 1) == "⠋"
+    assert spinner(SPIN_NS) == "⠙" && spinner(SPIN_NS * 9) == "⠏"
+    assert spinner(SPIN_NS * 10) == "⠋"
 }

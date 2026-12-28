@@ -141,6 +141,10 @@ pub fn import_thread(p: viz.protocol.Parcel, at: viz.git.Worktree, came_back: Op
                 let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
             }
         }
+        if p.ran is .Some(ran) {
+            let body = std.json.encode(ran)
+            let _ = tx.exec(sql"UPDATE turns SET ran = $body WHERE id = (SELECT max(id) FROM turns WHERE thread = $thread)")?
+        }
         for timer in p.reminders {
             let _ = tx.exec(sql"INSERT INTO timers (thread, due_at, prompt) VALUES ($thread, ${timer.due_at}, ${timer.prompt})")?
         }

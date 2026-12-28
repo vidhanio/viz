@@ -17,10 +17,14 @@ pub struct Model {
     earlier_turns: u64 = 0
     earlier_tools: u64 = 0
     pub questions: Vec<viz.protocol.Question> = []
+    /// How many turns were undone since the last one, and can be redone.
+    pub undone: u64 = 0
     /// What waits for the running turn.
     pub followup: Option<viz.protocol.Written> = .None
     /// What the open thread's harness can be called to do.
     pub commands: Vec<acp.AvailableCommand> = []
+    /// What the open thread's harness runs beside the conversation. `None` if it doesn't say.
+    pub background: Option<Vec<viz.protocol.Background>> = .None
     /// The turn that was told to stop.
     stopping: Option<viz.types.TurnId> = .None
     /// Threads known to have an open question.
@@ -28,16 +32,65 @@ pub struct Model {
     drafts: Vec<Draft> = []
     /// What people call the harnesses heard of so far.
     names: Map<viz.types.HarnessName, str> = Map.new()
+    /// The mark each of those carries, where viz knows it.
+    brands: Map<viz.types.HarnessName, str> = Map.new()
+    /// Model catalogues, keyed by machine name ("" for this machine).
+    pub catalogues: Map<str, viz.protocol.Catalogue> = Map.new()
+    /// Timers of every machine, as the daemon last gathered them.
+    pub timers: Vec<viz.protocol.Scheduled> = []
     /// How much of the owner's subscriptions is used.
-    pub quotas: Vec<viz.limits.Quota> = []
+    pub quotas: Vec<viz.usage.Quota> = []
+}
+
+/// A harness and model pair used recently on a machine.
+@derive(Eq, Show)
+pub struct RecentModel {
+    pub harness: viz.types.HarnessName
+    pub value: Option<str>
 }
 
 @derive(Copy, Eq, Show)
 pub enum Change { Unchanged, Threads, Conversation, Reload, Reopen(viz.types.ThreadId) }
 
+priv fn machine_key(on: Option<viz.types.MachineName>) -> str { if on is .Some(m) { "$m" } else { "" } }
+
 /// Learns what people call these. This machine's own name for a harness is learnt first, and stays.
 pub fn Model.meet(mut s: Model, harnesses: [viz.protocol.Harness]) {
-    for one in harnesses { if !s.names.contains(one.id) { s.names.insert(one.id.clone(), one.name.clone()) } }
+    for one in harnesses {
+        if !s.names.contains(one.id) { s.names.insert(one.id.clone(), one.name.clone()) }
+        if one.brand is .Some(brand) && !s.brands.contains(one.id) { s.brands.insert(one.id.clone(), brand.clone()) }
+    }
+}
+
+/// The brand of `harness`, if viz knows it.
+pub fn Model.brand_of(s: Model, harness: viz.types.HarnessName) -> Option<str> { s.brands.get_cloned(harness) }
+/// Keeps `catalogue` for `on` and updates known harness names.
+pub fn Model.see_catalogue(mut s: Model, on: Option<viz.types.MachineName>, catalogue: viz.protocol.Catalogue) {
+    if on is .None {
+        for offer in catalogue.offers {
+            s.names.insert(offer.harness.id.clone(), offer.harness.name.clone())
+            if offer.harness.brand is .Some(brand) { s.brands.insert(offer.harness.id.clone(), brand.clone()) }
+        }
+    } else {
+        s.meet([offer.harness.clone() for offer in catalogue.offers])
+    }
+    s.catalogues.insert(machine_key(on), catalogue.clone())
+}
+
+/// Cached catalogue for `on`, if fetched.
+pub fn Model.catalogue(s: Model, on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue> {
+    s.catalogues.get_cloned(machine_key(on))
+}
+
+/// Whether the cached catalogue for `on` is missing or older than `revision`.
+pub fn Model.catalogue_stale(s: Model, on: Option<viz.types.MachineName>, revision: u64) -> bool {
+    let .Some(cached) = s.catalogues.get_view(machine_key(on)) else { return true }
+    revision == 0 || cached.revision < revision
+}
+
+/// Keeps the timers the daemon last gathered.
+pub fn Model.see_timers(mut s: Model, move timers: Vec<viz.protocol.Scheduled>) {
+    s.timers = move timers
 }
 
 /// What people call the harness.
@@ -52,7 +105,7 @@ pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
 /// Takes in the open thread as it is now, and nothing about another one.
 pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
-    let .Shown { thread, turns, questions, followup, commands, has_more, turn_count, tool_count } = shown else { return }
+    let .Shown { thread, turns, questions, followup, commands, background, has_more, turn_count, tool_count, undone } = shown else { return }
     if s.active != .Some(thread.id) { return }
     s.upsert(thread)
     s.turns = turns.clone()
@@ -63,6 +116,8 @@ pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
     s.questions = questions.clone()
     s.followup = followup.clone()
     s.commands = commands.clone()
+    s.background = background.clone()
+    s.undone = undone
     s.note_questions(thread.id, !questions.is_empty())
 }
 
@@ -98,13 +153,23 @@ pub fn Model.running_since(s: Model) -> Option<viz.types.Moment> {
     if last.ending is .None { .Some(last.started_at) } else { .None }
 }
 
-/// The models that threads of `harness` are set to, the latest used first.
-pub fn Model.recent_models(s: Model, harness: viz.types.HarnessName) -> Vec<str> {
-    let used = [i for i in 0..s.threads.len() if s.threads[i].harness == harness]
+/// Recent (harness, model) pairs on `on`, the latest used first.
+pub fn Model.recent_pairs(s: Model, on: Option<viz.types.MachineName>) -> Vec<RecentModel> {
+    let used = [i for i in 0..s.threads.len() if s.threads[i].machine == on]
     used.sort_by { a, b => s.threads[b].updated_at.ms.cmp(s.threads[a].updated_at.ms) }
-    let out: Vec<str> = []
+    let cat = s.catalogue(on)
+    let out: Vec<RecentModel> = []
     for i in used {
-        for one in s.threads[i].settings.all { if one.key == viz.settings.MODEL && !out.contains(one.value) { out.push(one.value.clone()) } }
+        let t = s.threads[i]
+        let found: Option<str> = .None
+        for one in t.settings.all { if one.key == viz.settings.MODEL { found = .Some(one.value.clone()); break } }
+        let entry: Option<RecentModel> = match found {
+            .Some(value) => .Some(RecentModel { harness: t.harness.clone(), value: .Some(value) })
+            .None => if cat is .Some(c) && c.offers.find({ o => o.harness.id == t.harness }) is .Some(offer) && offer.settings is .Some(settings) && viz.settings.find(settings, viz.settings.MODEL) is .None {
+                .Some(RecentModel { harness: t.harness.clone(), value: .None })
+            } else { .None }
+        }
+        if entry is .Some(pair) && !out.contains(pair) { out.push(pair) }
     }
     out
 }
@@ -161,8 +226,10 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
             if event is .Questions { questions } { s.note_questions(thread, !questions.is_empty()) }
             if s.active == .Some(thread) { s.follow(thread, event) } else if event is .Questions { .. } { .Threads } else { .Unchanged }
         }
-        .Limits { quotas } => { s.quotas = quotas.clone(); .Threads }
+        .CatalogueChanged { .. } => .Unchanged
+        .Usage { quotas } => { s.quotas = quotas.clone(); .Threads }
         .Did { .. } => .Unchanged
+        .TimersChanged => .Unchanged
     }
 }
 
@@ -175,9 +242,13 @@ priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protoc
         .Questions { questions } => s.questions = questions.clone()
         .Followup { prompt } => s.followup = prompt.clone()
         .Commands { commands } => s.commands = commands.clone()
+        .Background { work } => s.background = work.clone()
         .Turn { turn } => {
             if s.place_of(turn.id) is .Some(i) { s.turns[i].turn = turn.clone() }
-            else { s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] }) }
+            else {
+                s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] })
+                s.undone = 0
+            }
         }
         .Entry { turn, place, entry } => {
             let .Some(i) = s.place_of(turn) else { return .Reopen(thread) }

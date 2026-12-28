@@ -9,6 +9,7 @@ enum Msg {
     New
     /// Lists every thread.
     Everyone
+    More
     Select(u64)
     /// Clicks in the Git panel: on a source, and on a row of its list.
     Look(viz.session.client.ReviewSource)
@@ -20,6 +21,10 @@ enum Msg {
     Pictured { digest: viz.blobs.Digest, picture: Option<Picture> }
     /// A click on something to pick in a question.
     Choose(u64)
+    /// A click to stop one background item in the Session pane.
+    StopWork { kind: viz.tool.WorkKind, id: str }
+    /// A click to cancel a scheduled timer.
+    CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
 }
 
 /// Opens the terminal workspace with `palette`. The screen never touches the filesystem.
@@ -73,8 +78,8 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
 
 priv const MAX_RX_BATCH: u64 = 64
 priv const SETTLE_RETRY_NS: u64 = 16_000_000
-priv const SECOND_NS: u64 = 1_000_000_000
-priv const MINUTE_NS: u64 = 60_000_000_000
+priv const HOST_TICK_RUN_NS: u64 = 1_000_000_000
+priv const HOST_TICK_IDLE_NS: u64 = 60_000_000_000
 
 /// Runs one terminal session until quit or `$EDITOR` handoff, using `render_with_canvas` so OSC 8 links
 /// stay first-class on the real host. What else is told to the terminal goes out between frames, from `Screen.outbox`.
@@ -111,16 +116,21 @@ priv fn run_screen(
         s.send_pictures()
         if !s.outbox.is_empty() && !tell(mut h, std.mem.take(mut s.outbox), rt.caps.mux) { status = 1; break }
         let retry_dl = 0u64
+        let now = h.now()
         if rt.is_dirty() {
-            let now = h.now()
             s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
             present_frame(mut rt, mut s, now)
             if !rt.flush(mut h) { status = 1; break }
             if rt.is_dirty() { retry_dl = h.now() + SETTLE_RETRY_NS }
+        } else if s.motion.next != 0 && now >= s.motion.next {
+            s.motion.paint(mut rt.grid, now, rt.theme.warn.foreground)
+            if rt.commit() > 0 && !rt.flush(mut h) { status = 1; break }
         }
-        // What was `now` is `1m` ago a minute later, and how long a turn runs is told in seconds.
-        let stale = h.now() + if s.model.running_since() is .Some { SECOND_NS } else { MINUTE_NS }
-        let deadline = rt.keys.wait_deadline(if retry_dl > 0 { retry_dl } else { stale })
+        // What was `now` is `1m` ago a minute later, and how long a turn or background work runs is told in seconds.
+        let stale = h.now() + if s.model.running_since() is .Some || viz.session.client.has_background(s.model) { HOST_TICK_RUN_NS } else { HOST_TICK_IDLE_NS }
+        let wake_at = if retry_dl > 0 && retry_dl < stale { retry_dl } else { stale }
+        if s.motion.next != 0 && s.motion.next < wake_at { wake_at = s.motion.next }
+        let deadline = rt.keys.wait_deadline(wake_at)
         rt.compact_rx()
         let fresh = rt.rx.len()
         let ready = rt.poll_host(mut h, wake, if more_rx { 1u64 } else { deadline }, mut scratch)
@@ -178,6 +188,8 @@ priv fn tell(mut h: terminal.Host, commands: Vec<str>, mux: terminal.Mux) -> boo
 /// Lays out, paints, stamps OSC 8 hyperlinks onto the grid, and encodes the frame delta.
 fn present_frame(mut rt: tui.Runtime<Msg>, mut s: Screen, now: u64) {
     rt.paint_with_canvas(now, { mut v => draw(mut s, mut v) }, { _d, _l, mut _g => {} })
+    s.motion.locate(rt)
+    s.motion.paint(mut rt.grid, now, rt.theme.warn.foreground)
     stamp_links(s, mut rt.grid)
     let _ = rt.commit()
 }
@@ -245,14 +257,11 @@ fn write_outside(mut s: Screen) needs { Tty } {
     if Tty.edit(s.editor.text()) is .Some(text) { s.editor.rewrite(text) } else { s.toast = .Some(.Bad(r#"The editor failed. Check $EDITOR"#)) }
 }
 
-/// A screen that knows which harnesses there are.
+/// A screen that starts with this machine's model catalogue.
 fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Error } {
     let s = Screen { dir: dir.clone() }
-    if viz.client.Daemon.ask(.Harnesses {})? is .Harnesses { harnesses, preferred, machines } {
-        s.model.meet(harnesses)
-        s.harnesses = [one.id.clone() for one in harnesses]
-        s.machines = machines.clone()
-        s.preferred = preferred.clone()
+    if viz.client.Daemon.ask(.Catalogue {})? is .Catalogue { catalogue } {
+        s.see_catalogue(.None, catalogue)
     }
     s
 }

@@ -25,7 +25,7 @@ test "a new-style daemon signals READY, WATCHDOG, SIGHUP reload, and STOPPING" {
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
         let cfg_path = "$dir/config.toml"
-        std.sys.write_text(cfg_path, "[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
+        std.sys.write_text(cfg_path, "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
         let config = viz.config.load(cfg_path, "/")?
         let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz", config: cfg_path.clone() }
         let environment = std.sys.Env.snapshot()
@@ -49,7 +49,7 @@ test "a new-style daemon signals READY, WATCHDOG, SIGHUP reload, and STOPPING" {
                     let names: Vec<str> = []
                     if await_notification(events, mut seen, "READY=1") && await_notification(events, mut seen, "WATCHDOG=1") {
                         // Rewrite config with a second harness and send SIGHUP.
-                        let _ = try std.sys.write_text(cfg_path, "[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n[harnesses.beta]\ncommand = [\"/bin/sh\"]\n")
+                        let _ = try std.sys.write_text(cfg_path, "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n[harnesses.beta]\ncommand = [\"/bin/sh\"]\n")
                         let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 1)
                         if await_notification(events, mut seen, "RELOADING=1") && await_notification(events, mut seen, "READY=1") {
                             let reply = provide { viz.client.Daemon.Socket(places.socket) } { try viz.client.Daemon.ask(.Harnesses {}) }
@@ -108,7 +108,7 @@ test "a socket-activated daemon serves on its passed listener and preserves the 
         let dir = std.r#test.TempDir.path(place).clone()
         let sock_path = "$dir/viz.sock"
         let cfg_path = "$dir/config.toml"
-        std.sys.write_text(cfg_path, "[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
+        std.sys.write_text(cfg_path, "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
         let config = viz.config.load(cfg_path, "/")?
         let places = Places { socket: sock_path.clone(), data: dir.clone(), room: dir.clone(), program: "viz", config: cfg_path }
 
@@ -140,7 +140,7 @@ test "a socket-activated daemon serves on its passed listener and preserves the 
                     let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
                     ok
                 }
-                ended = try serve(places, config, viz.limits.Source {}, .Some(move fd))
+                ended = try serve(places, config, viz.usage.Source {}, .Some(move fd))
                 answered = std.tasks.Task.join_ok(move client)
             }
             assert ended is .Some && answered

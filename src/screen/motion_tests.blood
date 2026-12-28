@@ -1,0 +1,91 @@
+namespace viz.screen
+
+test "a screen tick touches only visible running marks and the clock" {
+    let id = viz.types.ThreadId.new(1)
+    let thread = viz.protocol.Thread {
+        id, title: "Job", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+        updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
+    }
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(1), prompt: "Keep ⠋", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: .None }
+    let s = Screen { dir: "/", details: true }
+    s.model.threads = [thread]
+    s.model.created(id)
+    s.model.turns = [viz.protocol.PastTurn { turn, entries: [
+        .Plan { id: .None, plan: .Items([
+            acp.PlanStep { content: "Trace the request", status: .Completed }
+            acp.PlanStep { content: "Verify the fix", status: .InProgress }
+        ]) }
+        .Tool { id: acp.ToolCallId.new("read"), act: .Other { title: "Read" }, status: .InProgress }
+        .Subagent { id: acp.SessionId.new("a"), title: .Some("Scout"), status: .InProgress }
+    ] }]
+    let app = tui.TestApp.new<Msg>(150, 40)
+    present_frame(mut app.rt, mut s, 0)
+    let step = viz.session.client.SPIN_NS
+    // Agents thread, timeline plan head + in-progress step + tool + subagent + working line,
+    // plus Session state + plan in-progress step + subagent = 9 marks.
+    assert s.motion.next == step && s.motion.marks.len() == 9
+    assert app.contains("⠋ Job") && app.contains("⠋ Plan  1 of 2 done") && app.contains("  ⠋ Verify the fix")
+    assert app.contains("⠋ Read") && app.contains("⠋ Scout") && app.contains("⠋ Working · 0s") && app.contains("⠋ Verify the fix")
+    let first = app.text()
+    s.motion.paint(mut app.rt.grid, step, app.rt.theme.warn.foreground)
+    let bytes = app.rt.commit()
+    assert bytes > 0 && bytes < 512
+    assert app.text() == first.replace("⠋", "⠙").replace("Keep ⠙", "Keep ⠋")
+    s.motion.paint(mut app.rt.grid, step * 10, app.rt.theme.warn.foreground)
+    assert app.contains("⠋ Working · 1s")
+    assert s.motion.next == step * 11
+
+    app.resize(80, 24)
+    present_frame(mut app.rt, mut s, step)
+    // Tab + timeline plan head + plan step + tool + subagent + working line = 6 marks.
+    assert s.motion.marks.len() == 6 && app.contains("⠙ Read") && app.contains("⠙ Verify the fix")
+
+    // Waiting, offline, or finished never wake, even with an unfinished plan step still marked in progress.
+    s.model.waiting = [id]
+    present_frame(mut app.rt, mut s, step)
+    assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0 && !app.contains("Working ·")
+    s.model.waiting = []
+    s.offline = true
+    present_frame(mut app.rt, mut s, step)
+    assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0
+    s.offline = false
+    s.model.threads[0].status = .Some(.Completed)
+    app.resize(150, 40)
+    present_frame(mut app.rt, mut s, step)
+    assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0
+    assert app.contains("• Verify the fix")
+
+    // A running child off-screen never wakes either (narrow layout hides both sidebars, and scrolled Agents hides it on wide).
+    let child_id = viz.types.ThreadId.new(2)
+    let child = viz.protocol.Thread {
+        id: child_id, title: "Busy kid", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .Some(id), bot: .None, archived: false,
+        updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
+    }
+    s.model.threads.push(child)
+    app.resize(80, 24)
+    present_frame(mut app.rt, mut s, step)
+    assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0 && app.contains("1 working")
+
+    // On a wide terminal too, once Session is closed and Agents scrolls past the running child, nothing wakes.
+    for n in 3i64..30i64 {
+        s.model.threads.push(viz.protocol.Thread {
+            id: viz.types.ThreadId.new(n), title: "Done $n", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+            settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+            updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Completed),
+        })
+    }
+    s.side = .Closed
+    s.tree_pane.top = 10
+    app.resize(150, 16)
+    present_frame(mut app.rt, mut s, step)
+    assert !app.contains("Busy kid") && s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0
+    s.side = .Auto
+    s.tree_pane.top = 0
+
+    // ASCII mode keeps running marks still as `*` without waking for spinner frames.
+    let plain = tui.TestApp.new_mono<Msg>(150, 40)
+    present_frame(mut plain.rt, mut s, step)
+    assert s.motion.next == 0 && plain.contains("* Busy kid")
+}

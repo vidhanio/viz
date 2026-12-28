@@ -30,6 +30,9 @@
 ///   work COMMAND   the same, then goes on until it is cancelled
 ///   flood N LINES  runs N tools, each of which prints that many lines, half at a time and in green
 ///   delegate COMMAND  has a child session run a shell command and say in pieces what it printed, then goes on until it is cancelled
+///   background COMMAND  leaves a shell command running in a terminal and ends the turn. Once that is over it says so, though nobody asked
+///   detach COMMAND  has a child session run a shell command and ends the turn, but not that session
+/// Only v2 says what it left running, one thing at a time, and lets a terminal be cancelled.
 /// Whoever runs the script improvises an answer to anything else.
 namespace acp
 
@@ -41,6 +44,10 @@ pub enum Effect {
     Exit { stderr: str = "" }
     /// Run this, then call `Script.ran` with what it printed.
     Run { command: str }
+    /// Run this while the script goes on, then call `Script.over` with what it printed.
+    Leave { command: str }
+    /// Stop what was left running. The script has said that it is over.
+    Kill
     /// This prompt isn't in the script. Call `Script.reply` with what the agent says to it.
     Improvise { prompt: str }
 }
@@ -57,6 +64,10 @@ enum Beat {
     /// It ran in a terminal of the agent's.
     Terminal { id: str, title: str, returned: i64 }
     ToolDone { id: str }
+    /// A tool began something in a terminal that goes on without it. In v1 the tool goes on.
+    Left { id: str, title: str }
+    /// It ended, and `returned` nothing if it was killed.
+    Over { id: str, returned: Option<i64> }
     /// A tool made some `more` text after `before`. v1 always sends all of it.
     Printed { id: str, before: str, more: str }
     /// A child session began, or changed. It is `running` or `idle`.
@@ -85,6 +96,18 @@ pub struct Skills {
     pub instructions: bool = true
     /// Images in a prompt.
     pub images: bool = true
+    /// Offers model, effort and mode options.
+    pub options: bool = true
+    /// Advertises `session/options`; when false, inspection falls back to `session/new`.
+    pub advertise_options: bool = true
+    /// Refuses options and sessions with `AUTH_REQUIRED`.
+    pub logged_out: bool = false
+    /// Refuses options and sessions with an error.
+    pub broken: bool = false
+    /// `small` only offers `low` effort; other models offer `low` and `high`.
+    pub model_efforts: bool = false
+    /// Offers `astra` ("Astra") alongside `small` and `large`.
+    pub astra: bool = false
 }
 
 /// Who plays the agent.
@@ -103,7 +126,13 @@ struct Actor {
     /// The child session that runs the command.
     child: str = ""
     deaf: bool = false
+    /// What it left running, and how many times it left something.
+    left: Option<Left> = .None
+    times: u64 = 0
 }
+
+/// Something that goes on when its turn is over: a terminal, or a child session.
+struct Left { id: str, is_child: bool }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -160,6 +189,8 @@ fn Actor.reset(mut a: Actor) {
     a.effort = "low"
     a.mode = "build"
     a.commands = first_commands()
+    a.left = .None
+    a.times = 0
 }
 
 priv fn first_commands() -> Vec<AvailableCommand> {
@@ -199,6 +230,18 @@ fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
         beats.push(.ChildSays { id: a.child.clone(), message: "h2", text: "It pri" })
         beats.push(.ChildSays { id: a.child.clone(), message: "h1", text: "." })
         return (beats, .Run { command: std.text.trim(command) })
+    }
+    if (try order.strip_prefix("background ")) is .Ok(command) {
+        a.times += 1
+        let (id, title): (str, str) = ("left-${a.times}", std.text.trim(command))
+        a.left = .Some(Left { id: id.clone(), is_child: false })
+        return ([.Left { id, title: title.clone() }, .Say("That goes on in the background."), .End { took: .None }], .Leave { command: title })
+    }
+    if (try order.strip_prefix("detach ")) is .Ok(command) {
+        a.times += 1
+        let id = "helper-${a.times}"
+        a.left = .Some(Left { id: id.clone(), is_child: true })
+        return ([.Child { id, title: "Look further", state: "running" }, .Say("Someone stays on it."), .End { took: .None }], .Leave { command: std.text.trim(command) })
     }
     if (try order.strip_prefix("flood ")) is .Ok(sizes) {
         let numbers = [std.num.parse_u64(word) ?? 0 for word in std.text.split_whitespace(sizes)]
@@ -264,6 +307,24 @@ fn Actor.ran(a: Actor, printed: str) -> Vec<Beat> {
     ]
 }
 
+/// What it does once what it left running `printed` that. Only the end of a terminal gives it something to say.
+fn Actor.over(mut a: Actor, printed: str) -> Vec<Beat> {
+    let .Some(Left { id, is_child }) = a.left.take() else { return [] }
+    if is_child {
+        [.ChildSays { id: id.clone(), message: "h1", text: "It printed: $printed", whole: true }, .Child { id, title: "Look further", state: "idle" }]
+    } else { [.Over { id, returned: .Some(0) }, .Say("That is over. It printed: $printed")] }
+}
+
+/// The member that says what it left running, once it ever left something.
+fn Actor.background(a: Actor) -> str {
+    if a.times == 0 { return "" }
+    ",\"background\":[${match a.left {
+        .Some(Left { id, is_child: true }) => "{\"type\":\"subagent\",\"sessionId\":\"$id\"}"
+        .Some(Left { id, is_child: false }) => "{\"type\":\"terminal\",\"terminalId\":\"$id\"}"
+        .None => ""
+    }}]"
+}
+
 priv fn flood(tools: u64, lines: u64) -> Vec<Beat> {
     let halves = ["", ""]
     for n in 0..lines { halves[if n < lines / 2 { 0u64 } else { 1 }].push("\u{1b}[32mok\u{1b}[0m line ${n + 1}\n") }
@@ -295,10 +356,11 @@ priv fn long_turn() -> Tokens { Tokens { total_tokens: 195_000, input_tokens: .S
 
 /// Sets an option to a value as it is in JSON, or says why it can't.
 fn Actor.set(mut a: Actor, option: str, json: str) -> Option<str> {
+    if !a.skills.options { return .Some("unknown config option: $option") }
     let value = std.json.decode<str>(json) catch { std.json.Bad { .. } => return .Some("that is no value for $option") }
     let known = match option {
-        "model" => value == "small" || value == "large"
-        "effort" => value == "low" || value == "high"
+        "model" => value == "small" || value == "large" || a.skills.astra && value == "astra"
+        "effort" => value == "low" || value == "high" && !(a.skills.model_efforts && a.model == "small")
         "mode" => value == "build" || value == "plan"
         _ => return .Some("unknown config option: $option")
     }
@@ -322,8 +384,11 @@ fn Actor.initial(mut a: Actor, options: [GivenOption]) -> Option<str> {
 
 /// Its options. The versions name an option's id by another `key`.
 fn Actor.options(a: Actor, key: str) -> str {
-    let model = option(key, "model", .Model, a.model, ["small", "large"])
-    let effort = option(key, "effort", .ThoughtLevel, a.effort, ["low", "high"])
+    if !a.skills.options { return "[]" }
+    let models: Vec<str> = if a.skills.astra { ["small", "large", "astra"] } else { ["small", "large"] }
+    let efforts: Vec<str> = if a.skills.model_efforts && a.model == "small" { ["low"] } else { ["low", "high"] }
+    let model = option(key, "model", .Model, a.model, models)
+    let effort = option(key, "effort", .ThoughtLevel, a.effort, efforts)
     let mode = option(key, "mode", .Mode, a.mode, ["build", "plan"])
     "[$model,$effort,$mode]"
 }
@@ -403,6 +468,9 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> Effect { s.on({ mut one => o
 
 /// Answers `Effect.Run` with what it printed.
 pub fn Script.ran(mut s: Script, printed: str) { s.on({ mut one => one.ran(printed) }, { mut one => one.ran(printed) }) }
+
+/// Answers `Effect.Leave` with what it printed.
+pub fn Script.over(mut s: Script, printed: str) { s.on({ mut one => one.over(printed) }, { mut one => one.over(printed) }) }
 
 /// Answers `Effect.Improvise` with what the agent says, which ends the turn.
 pub fn Script.reply(mut s: Script, text: str) { s.on({ mut one => one.reply(text) }, { mut one => one.reply(text) }) }

@@ -5,13 +5,122 @@ namespace viz.daemon
 /// The one unused for longest goes first.
 priv const MOST_IDLE: u64 = 8
 
+/// So many more are kept while something goes on in them, for at least this long.
+priv const MOST_AT_WORK: u64 = 8
+priv const LONGEST_WORK_NS: u64 = 86_400_000_000_000
+
 /// A session, and the `link` that reaches its harness.
 struct Kept<L> { place: viz.run.Place, session: viz.run.Session, link: L, since: u64 }
 
 struct Shelf<L> {
     kept: Vec<Kept<L>>
+    /// Removed, evicted or dead sessions waiting to be closed outside the desk lock.
+    gone: Vec<Kept<L>> = []
     /// Those that only speak ACP v1, as far as this daemon has seen. Each knows only by being started for v2 first.
     old: Set<viz.types.HarnessName> = Set.new()
+    /// Whose sessions are in use, and will be back or ended.
+    lent: Vec<(viz.types.ThreadId, viz.types.HarnessName)> = []
+}
+
+/// Notes that the session of `place` is in use. Whoever asked for it says when it is `back`.
+fn Shelf.lend<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) { if place.thread is .Some(id) { s.lent.push((id, place.harness.clone())) } }
+
+fn Shelf.back<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) {
+    let .Some(id) = place.thread else { return }
+    s.lent.retain({ one => !(one.0 == id && one.1 == place.harness) })
+}
+
+/// Sessions that left the shelf and still need to be closed.
+fn Shelf.take_gone<L: ?Discard>(mut s: Shelf<L>) -> Vec<Kept<L>> {
+    let out: Vec<Kept<L>> = []
+    while s.gone.try_remove(0) is .Some(one) { out.push(move one) }
+    out
+}
+
+/// Removes the shelved session of `(thread, harness)`, dead or alive, so a runner can finish its unprompted turn.
+fn Shelf.claim<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId, harness: viz.types.HarnessName) -> Option<Kept<L>> {
+    let i = s.kept.find_index({ one => one.place.thread == .Some(thread) && one.place.harness == harness })?
+    let kept = (try s.kept.swap_remove(i)).ok()?
+    s.lend(kept.place)
+    .Some(move kept)
+}
+
+/// Exchanges bytes with every idle session (or only `only`), and collects what they said of themselves.
+/// Any `(thread, harness)` with a live turn is skipped (a runner owns or is claiming it); one whose thread has a turn
+/// with another harness or an active Git chore keeps its words until that is over. Those that ended with no words left go to `gone`.
+@inline
+fn Shelf.listen<L: ?Discard>(
+    mut s: Shelf<L>,
+    turns: [(viz.types.ThreadId, viz.types.HarnessName)],
+    blocked: [viz.types.ThreadId],
+    now: u64,
+    only: Option<viz.types.ThreadId>,
+    exchange: |move str, mut L, mut viz.run.Session| -> (),
+) -> viz.workspace.Hearsay {
+    let heard = viz.workspace.Hearsay { lent: s.lent.clone(), whole: only is .None }
+    let count = s.kept.len()
+    for _ in 0..count {
+        let .Some(one) = s.kept.try_remove(0) else { break }
+        let Kept { place, session, link, since } = move one
+        if only is .Some(target) && place.thread != .Some(target) {
+            s.kept.push(Kept { place, session, link, since })
+            continue
+        }
+        if turns.any({ t => place.thread == .Some(t.0) && t.1 == place.harness }) {
+            s.kept.push(Kept { place, session, link, since })
+            continue
+        }
+        let worked = session.is_at_work()
+        if !session.is_dead() { let cwd = place.cwd.clone(); exchange(move cwd, mut link, mut session) }
+        let .Some(thread) = place.thread else {
+            let _ = session.take_aside()
+            if session.is_dead() { s.gone.push(Kept { place, session, link, since }) }
+            else { s.kept.push(Kept { place, session, link, since }) }
+            continue
+        }
+        // The first batch may open a turn. Leave all later batches on their sessions until the workspace is free again.
+        let must_wait = turns.any({ turn => turn.0 == thread }) || blocked.any({ id => id == thread })
+            || heard.sessions.any({ one => one.thread == thread && !one.steps.is_empty() })
+        let steps = if must_wait { [] } else { session.take_aside() }
+        let delivered = !steps.is_empty()
+        if worked && !session.is_at_work() || delivered { since = now }
+        // Keep a dead session on the shelf until its last unprompted steps have been claimed or finished.
+        let is_gone = session.is_dead() && !must_wait && !delivered
+        heard.sessions.push(viz.workspace.Overheard {
+            thread, harness: place.harness.clone(), steps,
+            work: if session.is_dead() { .None } else { session.work() },
+            is_gone,
+        })
+        if is_gone { s.gone.push(Kept { place, session, link, since }) }
+        else { s.kept.push(Kept { place, session, link, since }) }
+    }
+    // Give other harnesses first chance next time, even if this one talks on every poll.
+    for one in heard.sessions {
+        if one.steps.is_empty() || one.is_gone { continue }
+        if s.kept.find_index({ k => k.place.thread == .Some(one.thread) && k.place.harness == one.harness }) is .Some(i)
+            && s.kept.try_remove(i) is .Some(kept) { s.kept.push(move kept) }
+    }
+    heard
+}
+
+/// Delivers a request to stop one background item to its shelved session, if it is on the shelf.
+@inline
+fn Shelf.stop_work<L: ?Discard>(
+    mut s: Shelf<L>,
+    order: viz.workspace.StopOrder,
+    now: u64,
+    exchange: |mut L, mut viz.run.Session| -> (),
+) -> bool {
+    let .Some(i) = s.kept.find_index({ one => one.place.thread == .Some(order.thread) && one.place.harness == order.harness && !one.session.is_dead() }) else { return false }
+    let work = s.kept[i].session.work() ?? []
+    if !work.any({ item => item.kind == order.kind && item.id == order.id && item.can_stop }) { return false }
+    let .Some(one) = s.kept.try_remove(i) else { return false }
+    let Kept { place, session, link, since } = move one
+    session.order(.StopWork { kind: order.kind, id: order.id.clone() }, now)
+    exchange(mut link, mut session)
+    let sent = !session.is_dead()
+    s.kept.push(Kept { place, session, link, since })
+    sent
 }
 
 /// What to speak to `harness`.
@@ -28,7 +137,7 @@ fn Shelf.learn<L: ?Discard>(mut s: Shelf<L>, one: Kept<L>) {
 fn Shelf.take<L: ?Discard>(mut s: Shelf<L>, place: viz.run.Place) -> Option<Kept<L>> {
     for i in 0..s.kept.len() {
         let found = s.kept[i].place.clone()
-        if found.harness != place.harness || found.cwd != place.cwd || !same_harness(found.config, place.config) { continue }
+        if !s.kept[i].session.is_idle() || found.harness != place.harness || found.cwd != place.cwd || !same_harness(found.config, place.config) { continue }
         let right = found.thread == place.thread && match place.origin {
             // A thread that starts anew wants nothing that was said in an old session.
             .New => place.thread is .None
@@ -55,43 +164,54 @@ fn only_looked(place: viz.run.Place, session: viz.run.Session) -> bool {
     place.origin is .Inspect { session: asked } && (asked is .None || session.id() is .None)
 }
 
-/// Keeps `one`, which has just been used. Returns those it takes the place of.
-fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) -> Vec<Kept<L>> {
+/// Keeps `one`, which has just been used. Any sessions it displaces go to `gone`.
+fn Shelf.put<L: ?Discard>(mut s: Shelf<L>, move one: Kept<L>) {
     let place = one.place.clone()
-    let gone = s.remove_if({ old, _since => old.thread == place.thread && old.harness == place.harness })
-    while s.kept.len() >= MOST_IDLE {
-        let oldest = 0u64
-        for i in 1..s.kept.len() { if s.kept[i].since < s.kept[oldest].since { oldest = i } }
-        if (try s.kept.swap_remove(oldest)) is .Ok(old) { gone.push(move old) }
-    }
+    s.remove_if({ old, _at_work, _since => old.thread == place.thread && old.harness == place.harness })
     s.kept.push(move one)
-    gone
+    while s.oldest(false, MOST_IDLE) is .Some(i) && (try s.kept.swap_remove(i)) is .Ok(old) { s.gone.push(move old) }
+    while s.oldest(true, MOST_AT_WORK) is .Some(i) && (try s.kept.swap_remove(i)) is .Ok(old) { s.gone.push(move old) }
 }
 
-/// The sessions that `thread` has talked in.
-fn Shelf.remove_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) -> Vec<Kept<L>> {
-    s.remove_if({ place, _since => place.thread == .Some(thread) })
+/// Which of the sessions that are `at_work`, or of the others, was used first, if there are more than `most` of them.
+priv fn Shelf.oldest<L: ?Discard>(s: Shelf<L>, at_work: bool, most: u64) -> Option<u64> {
+    let (oldest, count): (Option<u64>, u64) = (.None, 0)
+    for i in 0..s.kept.len() {
+        if s.kept[i].session.is_at_work() != at_work { continue }
+        count += 1
+        if oldest is .None || oldest is .Some(j) && s.kept[i].since < s.kept[j].since { oldest = .Some(i) }
+    }
+    if count > most { oldest } else { .None }
 }
 
-/// Every idle session running `harness`, evicted when that harness's config changes on reload.
-fn Shelf.remove_harness<L: ?Discard>(mut s: Shelf<L>, harness: viz.types.HarnessName) -> Vec<Kept<L>> {
-    s.remove_if({ place, _since => place.harness == harness })
+/// Moves the sessions that `thread` has talked in to `gone`.
+fn Shelf.remove_thread<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId) {
+    s.remove_if({ place, _at_work, _since => place.thread == .Some(thread) })
 }
 
-/// Those that nobody has used for as long as their harness allows.
-fn Shelf.expired<L: ?Discard>(mut s: Shelf<L>, now: u64) -> Vec<Kept<L>> {
-    s.remove_if({ place, since => std.u64.saturating_sub(now, since) >= place.config.idle_timeout.ns() })
+/// Moves every idle session running `harness` to `gone`, when that harness's config changes on reload.
+fn Shelf.remove_harness<L: ?Discard>(mut s: Shelf<L>, harness: viz.types.HarnessName) {
+    let _ = s.old.remove(harness)
+    s.remove_if({ place, _at_work, _since => place.harness == harness })
+}
+
+/// Moves sessions nobody has used for as long as their harness allows (or much longer while at work) to `gone`.
+fn Shelf.expired<L: ?Discard>(mut s: Shelf<L>, now: u64) {
+    s.remove_if({ place, at_work, since =>
+        let most = place.config.idle_timeout.ns()
+        std.u64.saturating_sub(now, since) >= if at_work { std.num.max(most, LONGEST_WORK_NS) } else { most }
+    })
+    while s.oldest(false, MOST_IDLE) is .Some(i) && (try s.kept.swap_remove(i)) is .Ok(old) { s.gone.push(move old) }
+    while s.oldest(true, MOST_AT_WORK) is .Some(i) && (try s.kept.swap_remove(i)) is .Ok(old) { s.gone.push(move old) }
 }
 
 priv fn Shelf.remove_if<L: ?Discard>(
-    mut s: Shelf<L>, gone: |viz.run.Place, u64| -> bool from { gone },
-) -> Vec<Kept<L>> {
-    let out: Vec<Kept<L>> = []
+    mut s: Shelf<L>, gone: |viz.run.Place, bool, u64| -> bool from { gone },
+) {
     let i: u64 = 0
     while i < s.kept.len() {
-        if gone(s.kept[i].place, s.kept[i].since) {
-            if (try s.kept.swap_remove(i)) is .Ok(one) { out.push(move one) }
+        if gone(s.kept[i].place, s.kept[i].session.is_at_work(), s.kept[i].since) {
+            if (try s.kept.swap_remove(i)) is .Ok(one) { s.gone.push(move one) }
         } else { i += 1 }
     }
-    out
 }

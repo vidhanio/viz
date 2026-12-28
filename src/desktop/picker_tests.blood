@@ -1,0 +1,28 @@
+namespace viz.desktop
+
+test "a picker shows whole rows, and follows the wheel and the chosen one through all of them" {
+    let items = [viz.session.client.Item { title: "$i", choice: .Cancel } for i in 0..100]
+    let p = PickerState { menu: .Threads }
+    assert p.sight_end(items, 0) == 11
+    p.cursor = 10
+    p.reveal(items)
+    assert p.top == 0
+    p.cursor = 11
+    p.reveal(items)
+    assert p.top == 1
+    p.cursor = 99
+    p.reveal(items)
+    assert p.top == 89 && p.sight_end(items, p.top) == 100
+
+    // It stops at either end, and small turns add up.
+    p.turn(items, 500.0)
+    assert p.top == 89
+    p.turn(items, -10_000.0)
+    assert p.top == 0
+    p.turned = 0.0
+    for _ in 0..4 { p.turn(items, 10.0) }
+    assert p.top == 1
+    p.cursor = 0
+    p.reveal(items)
+    assert p.top == 0
+}

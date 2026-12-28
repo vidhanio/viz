@@ -26,6 +26,15 @@ test "a pick follows the harness when it changes its mind, and outlives a stale 
     assert [s.name.clone() for s in shown(now, [pick("model", "b")])] == ["build", "b"]
 }
 
+priv fn named(key: str, value: str, name: str) -> Setting { Setting { choices: [Choice { value: value.clone(), name: name.clone() }], ..setting(key, value, []) } }
+
+test "only what is offered before and after and has another name now is a change" {
+    let were = shown([named("model", "a", "Opus"), named("effort", "high", "High"), named("fast", "on", "On"), named("mode", "x", "Build")], [])
+    let now = [named("model", "b", "Sonnet"), named("fast", "on", "Yes"), named("mode", "y", "Build"), named("tone", "dry", "Dry")]
+    assert swaps(were, now) == [Swap { key: "model", name: "model", was: "Opus", now: "Sonnet" }]
+    assert swaps([], now).is_empty() && swaps(were, []).is_empty()
+}
+
 /// A harness being tuned, and whether it got its prompt.
 @derive(Eq, Hash, Show)
 priv struct Tuning { picks: Vec<Pick>, harness: Vec<Setting>, tuner: Tuner, prompted: bool }
@@ -86,4 +95,22 @@ test "no harness is prompted before it is set as asked" {
 
 test "the check notices an effort lost to a later change of model" {
     verify.spec<Harness, Tuning, Answer>(Harness { hasty: true }).try_explore(.{ name: "tuning" }).verdict.assert_violated()
+}
+
+test "reconcile keeps compatible effort, drops unsupported effort, and rejects incompatible modes" {
+    let full = [setting("model", "large", ["small", "large"]), setting("effort", "low", ["low", "high"]), setting("mode", "build", ["build", "plan"])]
+    let narrow = [setting("model", "small", ["small", "large"]), setting("effort", "low", ["low"]), setting("mode", "build", ["build"])]
+
+    // Switching harness+model keeps carried effort when offered.
+    assert reconcile(full, [], [pick("model", "large")], .Some("high"))? == [pick("effort", "high"), pick("model", "large")]
+    // Unsupported carried effort is dropped so the new model's default takes effect.
+    assert reconcile(narrow, [pick("effort", "low")], [pick("model", "small")], .Some("high"))? == [pick("model", "small")]
+    // Same-harness model change drops unsupported old effort.
+    assert reconcile(narrow, [pick("model", "large"), pick("effort", "high")], [pick("model", "small")])? == [pick("model", "small")]
+    // Explicit invalid effort is still refused.
+    assert (try reconcile(narrow, [], [pick("effort", "high")])) is .Err(_)
+    // Incompatible retained mode is refused instead of silently dropped.
+    assert (try reconcile(narrow, [pick("mode", "plan")], [pick("model", "small")])) is .Err(_)
+    // Restoring a destination harness without carrying effort keeps its own valid picks.
+    assert reconcile(full, [pick("mode", "plan"), pick("effort", "high")], [])? == [pick("mode", "plan"), pick("effort", "high")]
 }

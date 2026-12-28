@@ -11,7 +11,7 @@ Package {
             name: "values"
             include: [
                 "src/blobs/blobs.blood", "src/connector/connector.blood", "src/connector/post.blood", "src/forge/pull_request.blood",
-                "src/git/checkout.blood", "src/git/requests.blood", "src/limits/quota.blood", "src/timer", "src/tool",
+                "src/git/checkout.blood", "src/git/requests.blood", "src/usage/quota.blood", "src/timer", "src/tool",
             ]
             exclude: ["src/*_tests.blood"]
         },
@@ -20,11 +20,11 @@ Package {
         Batch { name: "services", include: ["src/away", "src/blobs", "src/bridge", "src/forge", "src/journal", "src/session", "src/theme"], exclude: ["src/session/driver", "src/*_tests.blood"] },
         Batch { name: "git", include: ["src/git"], exclude: ["src/*_tests.blood"] },
         Batch { name: "config", include: ["src/config", "src/connector/discord/config.blood"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "storage", include: ["src/store", "src/limits"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "storage", include: ["src/store", "src/usage"], exclude: ["src/*_tests.blood"] },
         Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood"] },
         Batch { name: "driver", include: ["src/session/driver"], exclude: ["src/*_tests.blood"] },
         Batch { name: "workspace", include: ["src/workspace"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "frontends", include: ["src/command", "src/screen", "src/gui"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "frontends", include: ["src/command", "src/screen", "src/desktop"], exclude: ["src/*_tests.blood"] },
         Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood"] },
         Batch { name: "main", marks: [.Leaf], include: ["src/main.blood"] },
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] },

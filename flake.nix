@@ -59,6 +59,7 @@
               config.treefmt.build.wrapper
               pkgs.just
               pkgs.llvm # llvm-symbolizer, for the sanitizers
+              pkgs.resvg
               pkgs.sqlite
               pkgs.tmux
             ];

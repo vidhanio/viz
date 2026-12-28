@@ -1,0 +1,258 @@
+/// Shared picker item construction & fuzzy filtering for the desktop command palette
+/// and contextual pickers, built directly over `viz.session.client`.
+namespace viz.desktop
+
+/// Returns all rows for `menu` before query filtering.
+fn App.menu_choices(s: App, menu: viz.session.client.Menu) -> Vec<viz.session.client.Item> {
+    match menu {
+        .Argument(_) | .Message { .. } | .PullRequest { .. } => []
+        .ConfirmClear { thread, checkout: c } => [
+            viz.session.client.Item { title: "Cancel", hint: "Keep worktree and branch", choice: .Cancel },
+            viz.session.client.Item { title: "Force remove worktree and branch", hint: "Discards edits and unmerged commits", choice: .ForceClear { thread, seen: c.seen.clone() } },
+        ]
+        .DeleteWorktree { thread } => {
+            let all = [viz.session.client.Item { title: "Cancel", hint: "Keep thread and worktree", choice: .Cancel }]
+            all.append_move(viz.session.client.delete_worktree_items(thread))
+            all
+        }
+        .ConfirmDelete { thread, title } => [
+            viz.session.client.Item { title: "Cancel", hint: "Keep thread", choice: .Cancel },
+            viz.session.client.Item { title: "Delete \"$title\"", hint: "Permanently removes history and snapshots", choice: .DeleteOnly(thread) },
+        ]
+        .Commands => s.picker_commands()
+        .Threads => viz.session.client.thread_items(s.model)
+        .Models => {
+            let machine = viz.session.client.thread_machine(s.model, s.machine)
+            let harness = viz.session.client.thread_harness(s.model, s.preferred)
+            let current = viz.session.client.active_model(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
+            let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
+            viz.session.client.model_items(s.model, machine, harness, current, cwd)
+        }
+        .Worktrees => [
+            viz.session.client.Item { title: "Here", hint: "Current checkout", choice: .Worktree(.None) },
+            viz.session.client.Item { title: "New worktree", hint: "Branch named after the title", choice: .NewWorktree },
+        ]
+        .Bases(names) => viz.session.client.base_items(names)
+        .Edits(base) => viz.session.client.edit_items(base)
+        .Repos(repos) => viz.session.client.repo_items(s.dir, repos)
+        .Move(thread) => viz.session.client.move_items(s.model, s.machines, thread)
+        .Machines => viz.session.client.machine_items(s.model, s.machines)
+        .Values { key } => viz.session.client.setting_items(s.active_settings(), key)
+        .Results { hits } => [viz.session.client.Item {
+            title: hit.title.clone()
+            hint: "${hit.snippet}${s.home_suffix(hit.thread)}"
+            choice: .Open(hit.thread)
+        } for hit in hits]
+    }
+}
+
+/// Returns the filtered items for the active picker, ordered by `viz.session.client.fuzzy_order`.
+/// Confirmations are never filtered: they are checked choices, not a searchable list.
+fn App.picker_items(s: App) -> Vec<viz.session.client.Item> {
+    let .Some(p) = s.picker else { return [] }
+    let options = s.menu_choices(p.menu)
+    if menu_is_confirmation(p.menu) { options } else { viz.session.client.filter_items(options, p.query) }
+}
+
+/// Inline autocomplete suggestions above the composer (`@file` mentions or `/command` prefix).
+fn App.inline_suggestions(s: App) -> Vec<viz.session.client.Item> {
+    if s.picker is .Some || s.asking is .Some { return [] }
+    if s.finding is .Some(open) {
+        return if open.declined { [] } else { viz.session.client.file_items(open.paths) }
+    }
+    if viz.session.client.command_query(s.editor.text()) is .Some(query) { viz.session.client.filter_items(s.callable_commands(), query) } else { [] }
+}
+
+/// Built-in commands followed by harness-advertised slash commands.
+/// Hints describe the action for people; keys come from the desktop's real bindings.
+fn App.callable_commands(s: App) -> Vec<viz.session.client.Item> {
+    let all = command_items()
+    for c in s.model.commands {
+        let desc = std.text.join(std.text.split_whitespace(c.description), " ")
+        let shown = viz.session.client.truncate_utf8(desc, 64)
+        all.push(viz.session.client.Item {
+            title: "/${c.name}"
+            hint: if shown.is_empty() { "Agent command" } else { shown }
+            choice: .Call(c.clone())
+        })
+    }
+    all
+}
+
+priv fn command_items() -> Vec<viz.session.client.Item> {
+    [viz.session.client.Item {
+        title: "/${b.name}"
+        hint: clean_command_hint(b.hint)
+        choice: .Run(b.command)
+    } for b in viz.session.client.Command.binds()]
+}
+
+priv fn clean_command_hint(hint: str) -> str {
+    let cut = std.text.find(hint, "   ") ?? hint.len()
+    std.text.trim(hint[..cut]).clone()
+}
+
+/// Command palette rows grouped into quiet, readable sections.
+fn App.picker_commands(s: App) -> Vec<viz.session.client.Item> {
+    let all = s.callable_commands()
+    let out: Vec<viz.session.client.Item> = []
+    for section in 0u8..3u8 {
+        for item in all {
+            if item.choice is .Run(cmd) && command_section(cmd) == section { out.push(item.clone()) }
+        }
+    }
+    for item in all {
+        if item.choice is .Call(_) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Palette section for a built-in command: thread work, agent controls, then workspace controls.
+priv fn command_section(cmd: viz.session.client.Command) -> u8 {
+    match cmd {
+        .New | .Switch | .Previous | .Close | .Rename | .Archive | .Delete => 0u8
+        .Model | .Effort | .Harder | .Mode | .Stop | .Now | .Unsend | .Undo | .Redo | .NextQuestion | .Decline => 1u8
+        _ => 2u8
+    }
+}
+
+/// Readable section caption for a picker row, or empty when the row has no group.
+fn picker_group(item: viz.session.client.Item) -> str {
+    if !item.group.is_empty() { return item.group.clone() }
+    if item.choice is .Run(cmd) {
+        return match command_section(cmd) {
+            0u8 => "Threads"
+            1u8 => "Agent"
+            _ => "Workspace"
+        }
+    }
+    if item.choice is .Call(_) { return "Agent commands" }
+    ""
+}
+
+/// What a row says first, and then in a quieter ink. A command leads with what it does, and only then says what to type for it.
+fn picker_words(item: viz.session.client.Item) -> (str, str) {
+    if item.choice is .Run(_) { (item.hint.clone(), item.title.clone()) } else { (item.title.clone(), item.hint.clone()) }
+}
+
+/// Desktop keycaps for `item`, derived only from bindings `layout.blood` actually wires.
+fn picker_keycaps(item: viz.session.client.Item) -> Vec<str> {
+    if item.choice is .Run(cmd) { return command_keycaps(cmd) }
+    []
+}
+
+priv fn command_keycaps(cmd: viz.session.client.Command) -> Vec<str> {
+    match cmd {
+        .New => ["Ctrl", "N"]
+        .Previous => ["Ctrl", "Tab"]
+        .Close => ["Ctrl", "W"]
+        .Harder => ["Shift", "Tab"]
+        .Details => ["Ctrl", "T"]
+        .Tree => ["Ctrl", "B"]
+        .Info => ["Ctrl", "R"]
+        .Git => ["Ctrl", "G"]
+        .Quit => ["Ctrl", "Q"]
+        _ => []
+    }
+}
+
+/// Whether `menu` asks to confirm a destructive action instead of searching a list.
+fn menu_is_confirmation(menu: viz.session.client.Menu) -> bool {
+    match menu {
+        .ConfirmClear { .. } | .DeleteWorktree { .. } | .ConfirmDelete { .. } => true
+        _ => false
+    }
+}
+
+/// Muted context lines shown above a confirmation's actions.
+fn confirmation_details(menu: viz.session.client.Menu, model: viz.session.Model) -> Vec<str> {
+    match menu {
+        .ConfirmClear { checkout: c, .. } => {
+            let files = if c.staged || !c.uncommitted.is_empty() { "Uncommitted changes" } else { "Clean" }
+            let merged = if c.is_merged() { "Merged" } else { "Not merged" }
+            let lines: Vec<str> = [c.root.clone(), "${c.route()} · $files · $merged"]
+            if !c.ignored.is_empty() { lines.push("Ignored: ${std.text.join(c.ignored, ", ")}") }
+            if !c.affected.is_empty() {
+                lines.push("Threads moving to main checkout: ${std.text.join(["$id" for id in c.affected], ", ")}")
+            }
+            lines
+        }
+        .ConfirmDelete { .. } => {
+            let lines: Vec<str> = ["This cannot be undone."]
+            if viz.session.client.background_warning(model) is .Some(note) { lines.push(note) }
+            lines
+        }
+        .DeleteWorktree { .. } => {
+            let lines: Vec<str> = ["Choose whether the linked worktree stays."]
+            if viz.session.client.background_warning(model) is .Some(note) { lines.push(note) }
+            lines
+        }
+        _ => []
+    }
+}
+
+/// Whether selecting `choice` removes data; such actions take semantic danger ink in confirmations.
+fn choice_is_destructive(choice: viz.session.client.Choice) -> bool {
+    match choice {
+        .ForceClear { .. } | .DeleteOnly(_) | .DeleteAndClear(_) => true
+        _ => false
+    }
+}
+
+/// Placeholder describing what the search or argument field filters.
+fn picker_placeholder(menu: viz.session.client.Menu) -> str {
+    match menu {
+        .Argument(.Rename) => "New thread title…"
+        .Argument(.Search) => "Search thread history…"
+        .Argument(_) => "Enter value…"
+        .Commands => "Search commands…"
+        .Threads => "Switch thread…"
+        .Models => "Choose model…"
+        .Machines => "Choose machine…"
+        .Move(_) => "Move thread to…"
+        .Repos(_) => "Choose repository…"
+        .Worktrees => "Choose worktree…"
+        .Bases(_) => "Choose base branch…"
+        .Edits(_) => "Choose uncommitted work…"
+        .Values { key } => "Choose ${viz.session.client.title_case(key)}…"
+        .Results { .. } => "Filter results…"
+        .Message { .. } => "Commit message…"
+        .PullRequest { .. } => "Pull request title…"
+        .ConfirmClear { .. } | .DeleteWorktree { .. } | .ConfirmDelete { .. } => ""
+    }
+}
+
+/// Leading glyph in the search field: an editor pencil for renaming, otherwise the magnifier.
+fn picker_leading_icon(menu: viz.session.client.Menu) -> Lucide {
+    if menu is .Argument(.Rename) { .Pencil } else { .Search }
+}
+
+priv fn App.home_suffix(s: App, thread: viz.types.ThreadId) -> str {
+    let home = viz.session.client.home_of(s.model, thread)
+    if home.is_empty() { "" } else { " · $home" }
+}
+
+/// Title shown at the top of a confirmation or argument card.
+fn menu_title(menu: viz.session.client.Menu) -> str {
+    match menu {
+        .Commands => "Command Palette"
+        .Threads => "Switch Thread"
+        .Models => "Select Model"
+        .Machines => "Select Machine"
+        .Move(_) => "Move Thread to Machine"
+        .Repos(_) => "Select Repository"
+        .Worktrees => "Worktree Mode"
+        .Bases(_) => "Base Branch"
+        .Edits(_) => "Uncommitted Work"
+        .Values { key } => "Select ${viz.session.client.title_case(key)}"
+        .Results { .. } => "Search Results"
+        .Argument(.Rename) => "Rename Thread"
+        .Argument(.Search) => "Search History"
+        .Argument(_) => "Enter Value"
+        .Message { .. } => "Commit Message"
+        .PullRequest { draft, .. } => if draft { "Draft Pull Request" } else { "Open Pull Request" }
+        .ConfirmClear { .. } => "Force remove worktree?"
+        .DeleteWorktree { .. } => "Delete thread?"
+        .ConfirmDelete { title, .. } => "Delete \"$title\"?"
+    }
+}

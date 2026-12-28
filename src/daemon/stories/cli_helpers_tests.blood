@@ -2,6 +2,7 @@
 namespace viz.daemon
 
 const CONFIG: str = r#"
+detect_harnesses = false
 default_harness = "mock"
 [harnesses.mock]
 command = ["mock"]

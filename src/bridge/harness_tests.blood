@@ -156,6 +156,14 @@ test "a v2 rest from something older doesn't end a turn, even once the prompt is
     let (h, _) = resumed(RUNNING)?
     let _ = h.prompt_blocks([.Text { text: "go" }], false)?
     assert h.receive(RECEIPT)? == [] && tells(mut h, IDLE)? == DONE
+    // An unprompted wake-up that finishes before the prompt's user message is echoed must not end the prompted turn.
+    let h = prompted()?
+    assert tells(mut h, RUNNING)? == [.State(.Running)]
+    assert tells(mut h, IDLE)? == []
+    assert tells(mut h, echo)? == []
+    assert h.receive(RECEIPT)? == []
+    assert tells(mut h, RUNNING)? == []
+    assert tells(mut h, IDLE)? == DONE
 }
 
 test "whatever a harness answers to a title, its turn goes on" {
@@ -240,4 +248,37 @@ test "a v2 command failed if its terminal says so, whichever is told first and w
         // It turns out not to have ended like that.
         assert exits(mut h, "null")? == (if how is .Failed { [made(.Completed)] } else { [] })
     }
+}
+
+test "a v2 harness reports background terminals, tools and subagents, deduplicates owning tools and drops exited terminals" {
+    let h = prompted()?
+    // Absent background list means "not reported", not empty.
+    assert h.work() is .None
+    assert tells(mut h, r#"{"sessionUpdate":"state_update","state":"running","background":[]}"#)? == [.State(.Running)]
+    assert h.work() == .Some([])
+
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"term-1","command":"npm test","capabilities":{"cancel":{}}}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"Run npm test","kind":"execute","status":"completed","rawInput":{"command":"npm test"},"content":[{"type":"terminal","terminalId":"term-1"}]}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"tool_call_update","toolCallId":"call-2","title":"Index files","kind":"search","status":"in_progress","capabilities":{"cancel":{}}}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"subagent_update","sessionId":"sub-1","title":"Check logs","state":{"state":"running"}}"#)?
+    let _ = tells(mut h, r#"{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[{"type":"terminal","terminalId":"term-1"},{"type":"tool_call","toolCallId":"call-1"},{"type":"tool_call","toolCallId":"call-2"},{"type":"subagent","sessionId":"sub-1"}]}"#)?
+    let work = h.work() ?? fail std.NotFound {}
+    assert work == [
+        Work { kind: .Terminal, id: "term-1", title: "npm test", can_stop: true, tool: .Some(acp.ToolCallId.new("call-1")) },
+        Work { kind: .Subagent, id: "sub-1", title: "Check logs", can_stop: false },
+        Work { kind: .Tool, id: "call-2", title: "Index files", can_stop: true },
+    ]
+    assert h.cancel_terminal(acp.TerminalId.new("term-1"))
+    assert !h.cancel_terminal(acp.TerminalId.new("missing"))
+    assert h.cancel_tool(acp.ToolCallId.new("call-2"))
+
+    // Terminal exit drops it from `work()` even before the next state_update arrives.
+    let _ = tells(mut h, r#"{"sessionUpdate":"terminal_update","terminalId":"term-1","exitStatus":{"signal":"SIGTERM"},"capabilities":null}"#)?
+    assert !h.cancel_terminal(acp.TerminalId.new("term-1"))
+    let after = h.work() ?? fail std.NotFound {}
+    assert [w.id.clone() for w in after] == ["sub-1", "call-2"]
+
+    // v1 never reports a background list.
+    let v1 = by_hand(.V1, .New, r#"{"protocolVersion":1}"#)?
+    assert v1.work() is .None
 }

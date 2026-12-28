@@ -1,0 +1,87 @@
+/// What viz itself has to say in a conversation, a row each. Clients only draw them.
+namespace viz.session.client
+
+/// What a row is about.
+@derive(Copy, Eq, Show)
+pub enum SystemIcon { Handoff, Settings, Machine, Session, Compaction, Undone, Stopped, Failed, Done }
+
+@derive(Copy, Eq, Show)
+pub enum SystemTone { Quiet, Busy, Bad }
+
+@derive(Eq, Show)
+pub struct SystemRow {
+    pub icon: SystemIcon
+    pub text: str
+    pub tone: SystemTone = .Quiet
+    /// What choosing the row does.
+    pub command: Option<Command> = .None
+}
+
+/// The entry at `place` in `model.turns[turn]` as a row, if viz says it. That a thread moved is for `moved_rows`.
+pub fn system_row(model: viz.session.Model, turn: u64, place: u64) -> Option<SystemRow> {
+    match model.turns[turn].entries[place] {
+        .Compacted { state, .. } => .Some(compaction_row(model.turns, turn, place, state))
+        .System { event: .Harness { from, to, model: swap } } => {
+            let models = if swap is .Some(one) { " · ${one.was} → ${one.now}" } else { "" }
+            .Some(SystemRow { icon: .Handoff, text: "Handed over from ${model.name_of(from)} to ${model.name_of(to)}$models" })
+        }
+        .System { event: .Settings { changes } } =>
+            .Some(SystemRow { icon: .Settings, text: std.text.join(["${one.name} ${one.was} → ${one.now}" for one in changes], " · ") })
+        .System { event: .SessionLost } => .Some(SystemRow { icon: .Session, text: "Session lost · Started over with the conversation so far" })
+        _ => .None
+    }
+}
+
+/// Where a thread went after `past`. It only moves between turns, so this goes below how the turn ended.
+pub fn moved_rows(past: viz.protocol.PastTurn) -> Vec<SystemRow> {
+    let out: Vec<SystemRow> = []
+    for entry in past.entries { if entry is .System { event: .Moved { to } } { out.push(SystemRow { icon: .Machine, text: "Moved to $to" }) } }
+    out
+}
+
+/// How a turn ended. One that took no time worth telling has nothing to say.
+pub fn ending_row(turn: viz.protocol.Turn) -> Option<SystemRow> {
+    let .Some(ending) = turn.ending else { return .None }
+    .Some(match ending.how {
+        .Completed => {
+            let took = ending.at.ms - turn.started_at.ms
+            if took < 1000 { return .None }
+            SystemRow { icon: .Done, text: "Worked for ${viz.session.elapsed_text(took)}" }
+        }
+        .Cancelled => SystemRow { icon: .Stopped, text: "Stopped" }
+        .Interrupted => SystemRow { icon: .Stopped, text: "Interrupted" }
+        .Failed { .. } => SystemRow { icon: .Failed, text: ending.how.owner_error() ?? "Failed", tone: .Bad }
+    })
+}
+
+/// What was undone after the last turn, as long as it can be redone.
+pub fn undone_row(model: viz.session.Model) -> Option<SystemRow> {
+    if model.undone == 0 { return .None }
+    .Some(SystemRow { icon: .Undone, text: "${counted(model.undone, "turn")} undone · Redo", command: .Some(.Redo) })
+}
+
+/// Its harness never says how much a compaction took out, but how full the context was before and after.
+priv fn compaction_row(turns: [viz.protocol.PastTurn], turn: u64, place: u64, state: viz.transcript.Compaction) -> SystemRow {
+    let past = turns[turn]
+    match state {
+        .Running if past.turn.ending is .None => SystemRow { icon: .Compaction, text: "Compacting context…", tone: .Busy }
+        .Running | .Cancelled => SystemRow { icon: .Compaction, text: "Compaction cut off" }
+        .Failed { error } => SystemRow { icon: .Compaction, text: "Compaction failed${if error is .Some(why) { ": $why" } else { "" }}", tone: .Bad }
+        .Done => {
+            let was: Option<u64> = .None
+            for one in turns[..turn] { if last_used(one.entries) is .Some(used) { was = .Some(used) } }
+            if last_used(past.entries[..place]) is .Some(used) { was = .Some(used) }
+            let now: Option<u64> = .None
+            for entry in past.entries[place + 1..] { if entry is .Usage { context } { now = .Some(context.used); break } }
+            // One that didn't shrink was reported too early to say anything.
+            let shrank = if was is .Some(before) && now is .Some(after) && after < before { "  ${viz.session.count(before)} → ${viz.session.count(after)}" } else { "" }
+            SystemRow { icon: .Compaction, text: "Context compacted$shrank" }
+        }
+    }
+}
+
+priv fn last_used(entries: [viz.transcript.Entry]) -> Option<u64> {
+    let used: Option<u64> = .None
+    for entry in entries { if entry is .Usage { context } { used = .Some(context.used) } }
+    used
+}

@@ -79,10 +79,41 @@ test "the open thread's agents are its own threads, those that ask first, and th
     assert [one.thread is .Some for one in all] == [true, true, true, false, false]
     assert subagents_label(all) == .Some("1 needs you · 1 working · 1 failed")
 
-    // A turn that is over leaves nobody working in it.
+    // A turn that is over leaves nobody working in it, unless the harness still lists the subagent in background.
     model.turns[0].turn.ending = .Some(viz.protocol.Ending { how: .Cancelled, at: viz.types.Moment { ms: 1 } })
     model.waiting = []
     model.threads[3].status = .Some(.Completed)
     assert subagents(model)[3].state == "Stopped"
     assert subagents_label(subagents(model)) == .None
+
+    model.background = .Some([viz.protocol.Background { kind: .Subagent, id: "a", title: "Look around", started_at: viz.types.Moment { ms: 0 } }])
+    assert subagents(model)[3].state == "Working" && subagents(model)[3].sign == .Running
+    assert subagents_label(subagents(model)) == .Some("1 working · 1 failed")
+
+    // Even after a later turn, an earlier detached subagent still listed in background stays visible as Working.
+    let turn2 = viz.protocol.Turn { id: viz.types.TurnId.new(2), prompt: "next", source: .None, started_at: viz.types.Moment { ms: 2 }, ending: .Some(viz.protocol.Ending { how: .Completed, at: viz.types.Moment { ms: 3 } }) }
+    model.turns.push(viz.protocol.PastTurn { turn: turn2, entries: [] })
+    let after = subagents(model)
+    assert after[after.len() - 1].title == "Look around" && after[after.len() - 1].state == "Working"
+}
+
+test "Session shows the question, unfinished plans and context, keeping totals under More" {
+    let model = viz.session.Model { active: .Some(at(1)), waiting: [at(1)], threads: [listed_at(1, 0, .Some(.Running))] }
+    model.threads[0].branch = .Some(viz.types.BranchName.new("main"))
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(1), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: .None }
+    model.turns = [viz.protocol.PastTurn { turn, entries: [
+        .Plan { id: .None, plan: .Items([acp.PlanStep { content: "Read", status: .Completed }, acp.PlanStep { content: "Run", status: .Cancelled }]) }
+        .Plan { id: .Some(acp.PlanId.new("other")), plan: .Items([acp.PlanStep { content: "Verify", status: .Pending }]) }
+        .Usage { context: acp.Usage { used: 500, size: 1000, cost: .None } }
+        .Subagent { id: acp.SessionId.new("a"), status: .InProgress }
+    ] }]
+    let facts = session_facts(model, "/")
+    assert facts.state == "Needs you" && facts.sign is .Waiting && facts.agents[0].sign is .Waiting
+    assert facts.path == "/repo · main" && facts.tokens == .Some("500 / 1k") && facts.percent == 50
+    assert facts.plans.len() == 1 && facts.plans[0] is .Items(steps) && steps[0].content == "Verify"
+    assert facts.more.is_empty()
+    assert session_facts(model, "/", more: true).more == [("Thread", "#1"), ("Turns", "1"), ("Tools", "0")]
+    assert session_facts(model, "/", offline: true).sign is .Offline
+    let chat = session_facts(model, "/", chat: true, more: true)
+    assert chat.agents.is_empty() && chat.plans.is_empty() && chat.more.len() == 2
 }

@@ -1,0 +1,40 @@
+namespace viz.session.client
+
+test "background_rows hides unreported, empty, subagents and offline threads, and formats elapsed and stoppable rows" {
+    let model = viz.session.Model {}
+    let t1 = viz.types.ThreadId.new(1)
+    model.threads = [thread_at(t1, .Some(.Completed))]
+    model.active = .Some(t1)
+    let now = viz.types.Moment { ms: 65_000 }
+
+    // Unreported -> hidden.
+    assert background_rows(model, now).is_empty() && !has_background(model) && background_warning(model) is .None
+    // Reported empty -> hidden.
+    model.background = .Some([])
+    assert background_rows(model, now).is_empty() && !has_background(model) && background_warning(model) is .None
+
+    // Terminals and tools become rows; subagents stay in Subagents.
+    model.background = .Some([
+        viz.protocol.Background { kind: .Terminal, id: "t1", title: "  npm   test\n", started_at: viz.types.Moment { ms: 0 }, can_stop: true },
+        viz.protocol.Background { kind: .Subagent, id: "s1", title: "Look further", started_at: viz.types.Moment { ms: 50_000 }, can_stop: false },
+        viz.protocol.Background { kind: .Tool, id: "c1", title: "", started_at: viz.types.Moment { ms: 60_000 }, can_stop: false },
+    ])
+    let rows = background_rows(model, now)
+    assert rows == [
+        BackgroundRow { kind: .Terminal, id: "t1", kind_label: "Terminal", title: "npm test", elapsed: "1m 5s", can_stop: true },
+        BackgroundRow { kind: .Tool, id: "c1", kind_label: "Tool", title: "Tool", elapsed: "5s", can_stop: false },
+    ]
+    assert has_background(model)
+    assert subagent_running(model, acp.SessionId.new("s1"))
+    assert !subagent_running(model, acp.SessionId.new("s2"))
+    assert background_warning(model) == .Some("This ends the session and stops 3 background tasks.")
+
+    // Single item warning wording.
+    model.background = .Some([viz.protocol.Background { kind: .Terminal, id: "t1", title: "sleep 60", started_at: viz.types.Moment { ms: 65_000 }, can_stop: true }])
+    assert background_warning(model) == .Some("This ends the session and stops 1 background task.")
+
+    // Offline machine hides stale background work.
+    model.threads[0].machine = .Some(viz.types.MachineName.new("laptop"))
+    model.silent = [viz.types.MachineName.new("laptop")]
+    assert background_rows(model, now).is_empty() && !has_background(model) && !subagent_running(model, acp.SessionId.new("s1")) && background_warning(model) is .None
+}

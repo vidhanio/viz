@@ -1,0 +1,43 @@
+namespace viz.workspace
+
+test "a harness that comes back missed only turns that somebody answered" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        viz.store.migrate()?
+        let at = viz.types.Moment { ms: 1 }
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at)?
+        let noted: viz.transcript.Entry = .System { event: .Harness { from: viz.types.HarnessName.new("h"), to: viz.types.HarnessName.new("kiwi") } }
+        let turns: Vec<viz.types.TurnId> = []
+        let said: Vec<Vec<viz.transcript.Entry>> = [[noted.clone(), .Text { text: "hi" }], [noted], []]
+        for entries in said {
+            let turn = viz.store.start_turn(thread, "go", .None, at)?
+            for place in 0..entries.len() { viz.store.save_entry(turn, place, entries[place])? }
+            viz.store.end_turn(turn, .Cancelled, at)?
+            turns.push(turn)
+        }
+        let missed = missed_turns(thread, .None, turns[2])?
+        assert [past.turn.id for past in missed] == [turns[0]]
+        assert !catch_up(thread, missed).contains("kiwi")
+    }
+}
+
+test "speaking unprompted does not skip another harness's answer or repeat the session's own words" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        viz.store.migrate()?
+        let at = viz.types.Moment { ms: 1 }
+        let a = viz.types.HarnessName.new("alpha")
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: a.clone() }, at)?
+        let first = viz.store.start_turn(thread, "start", .None, at)?
+        viz.store.end_turn(first, .Completed, at)?
+        let other = viz.store.start_turn(thread, "ask beta", .None, at)?
+        viz.store.save_entry(other, 0, .Text { text: "beta answered" })?
+        viz.store.end_turn(other, .Completed, at)?
+        let aside = viz.store.start_turn(thread, "", .Some(.Harness), at)?
+        viz.store.save_ran(aside, viz.protocol.Ran { harness: a.clone(), settings: [] })?
+        viz.store.save_entry(aside, 0, .Text { text: "alpha finished" })?
+        viz.store.end_turn(aside, .Completed, at)?
+        let next = viz.store.start_turn(thread, "continue", .None, at)?
+        let missed = missed_turns(thread, .Some(first), next, .Some(a))?
+        assert [past.turn.id for past in missed] == [other]
+        assert missed_turns(thread, .None, next)?.len() == 2
+    }
+}

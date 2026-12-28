@@ -125,6 +125,11 @@ pub fn threads() -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error 
     listed
 }
 
+/// Archived threads, latest activity first.
+pub fn archived_threads() -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    select_threads(sql"WHERE t.archived = 1 ORDER BY t.updated_at DESC, t.id DESC").query_as<viz.protocol.Thread>()?
+}
+
 pub fn thread(id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
     select_threads(sql"WHERE t.id = $id").query_opt<viz.protocol.Thread>()?
 }

@@ -13,7 +13,7 @@ test "what is attached reaches the agent in the order it was written, in either 
         std.sys.Fs.write("/repo/again.png", png)?
         std.sys.write_text("/repo/my notes.txt", "remember")?
         std.sys.write_text("/repo/src/screen.blood", "")?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send --attach shot.png --attach 'my notes.txt' --attach /repo/again.png $id look")? == ""
             let shown = sh("wait $id")?
@@ -62,7 +62,7 @@ test "a harness that takes no images gets links to them" (seed: u64) {
         let config = settings_from(CONFIG.replace(r#"["mock"]"#, if seed % 2 == 0 { r#"["mock", "--blind"]"# } else { r#"["mock", "--v1", "--blind"]"# }))?
         let png = picture(4, [30, 200, 30, 255])?
         std.sys.Fs.write("/repo/shot.png", png)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send --attach shot.png $id look")? == ""
             assert sh("wait $id")?.contains("[link shot.png file://${viz.blobs.Blobs.path(viz.blobs.Digest.of(png))}]")
@@ -84,7 +84,7 @@ test "nothing too big or unknown is attached" {
         big.push(0)
         std.sys.Fs.write("/repo/over", big)?
         std.sys.write_text("/repo/c", "one more")?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
             let id = sh("new t")?
             assert sh("send --attach over $id look")? == "viz: /repo/over is over 20 MiB, the most viz attaches"
             assert (try viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: big, mime: "" })) is .Err(.Refused { .. })
@@ -122,7 +122,7 @@ test "a picture weighs as much each time it is attached, also to what waits alre
         heavy.append_move(Vec.filled(viz.blobs.MAX_PROMPT_BYTES / 5 * 2, 0u8))
         std.sys.Fs.write("/repo/shot.png", heavy)?
         std.sys.write_text("/repo/note", "a note")?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
             let id = sh("new t")?
             let much = "viz: a prompt can have 40 MiB attached to it, and this is more"
             assert sh("send --attach shot.png --attach shot.png --attach shot.png $id look")? == much && statuses(id)? == ""
@@ -154,7 +154,7 @@ test "files are found by some letters of their path, where a thread works or any
         let config = settings()?
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood", "src/screen/view.blood"] { std.sys.write_text("/repo/$path", "")? }
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
             assert std.text.lines(sh("files")?).len() == 4
             assert sh("files edit")? == "src/screen/editor.blood"
             assert std.text.lines(sh("files scrblood")?) == ["src/screen/view.blood", "src/screen/editor.blood"]
@@ -181,7 +181,7 @@ test "assistant markdown images are ingested into blobs and survive source remov
         std.sys.Fs.write("/repo/shot.png", png)?
         std.sys.write_text("/repo/notes.txt", "plain text")?
         let digest = viz.blobs.Digest.of(png)
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let prompt = "Here:\n![Preview](shot.png)\n![Uri](file:///repo/shot.png)\n![NotImg](notes.txt)\n![Web](https://example.com/x.png)\n`![Code](shot.png)`"
             assert sh("send $id '$prompt'")? == ""

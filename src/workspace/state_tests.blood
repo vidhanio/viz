@@ -1,0 +1,45 @@
+namespace viz.workspace
+
+test "timers announce when one is set, fires, repeats or is forgotten" {
+    let env = std.sys.EnvMap.from([])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory("/state") } {
+        viz.store.migrate()?
+        std.sys.write_text("/cfg.toml", "detect_harnesses = false\ndefault_harness = \"alpha\"\n[harnesses.alpha]\ncommand = [\"alpha\"]\n")?
+        let config = viz.config.load("/cfg.toml", "/")?
+        let w = Workspace.new(config, time.TimeZone.utc(), [])
+        let thread = viz.store.create_thread(viz.store.NewThread {
+            title: "t", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("alpha"),
+        }, viz.types.Moment { ms: 0 })?
+        let _ = w.take_updates()
+
+        // Set.
+        let soon = viz.types.Moment { ms: 1_000 }
+        assert w.remind(thread, "1m", "Check", soon)? == .Done
+        assert w.take_updates() == [.TimersChanged]
+
+        // Fire: a one-shot is gone.
+        assert w.fire_timers(viz.types.Moment { ms: 61_000 })? is .None
+        assert w.take_updates().contains(.TimersChanged)
+        assert viz.store.timers()?.is_empty()
+        // Nothing due, nothing said.
+        assert w.fire_timers(viz.types.Moment { ms: 62_000 })? is .None
+        assert w.take_updates().is_empty()
+
+        // Forgotten by someone else.
+        let id = viz.store.add_reminder(thread, viz.types.Moment { ms: 100_000 }, "Later")?
+        let _ = w.take_updates()
+        let step = w.begin(.Forget { timer: id, on: .None }, viz.types.StartKey.new("k"), viz.types.Moment { ms: 2_000 })?
+        assert step is .Answered(.Done)
+        assert w.take_updates() == [.TimersChanged]
+        assert viz.store.timers()?.is_empty()
+
+        // A repeating timer stays, with its next time and an announcement.
+        let cron = viz.timer.Cron.parse("0 9 * * *") catch { _ => fail std.NotFound {} }
+        viz.store.set_schedule(thread, "morning", cron, viz.types.Moment { ms: 10_000 }, "Tidy up")?
+        let _ = w.take_updates()
+        let next = w.fire_timers(viz.types.Moment { ms: 11_000 })?
+        assert next is .Some(_)
+        assert w.take_updates() == [.TimersChanged]
+        assert viz.store.timers()?.len() == 1
+    }
+}

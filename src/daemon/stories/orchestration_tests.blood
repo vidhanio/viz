@@ -7,7 +7,7 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let root = sh("new lead")?
             let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
             let one = sh("new --branch one first", .Some(parent))?
@@ -42,7 +42,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
             // It reads about viz there, so it isn't told twice.
@@ -74,7 +74,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
     } {
         let config = settings(seed)?
         let ids: Vec<str> = []
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             for _ in 0..12 { ids.push(sh("new t")?) }
             ids.push(bot("relay")?)
             for id in ids { let _ = sh("send $id wait-cancel")? }
@@ -83,7 +83,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
             let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
             assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
         }
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
             let _ = sh("send ${ids[0]} 'back again'")?
             settle()
@@ -100,7 +100,7 @@ test "a tree reports each session once and stopping it returns all waiting promp
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
             let root = sh("new root")?
             let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
             let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
@@ -126,7 +126,7 @@ test "a tree reports each session once and stopping it returns all waiting promp
     }
 }
 
-test "usage limits are what the providers of configured harnesses said, and nobody else is asked" {
+test "usage are what the providers of configured harnesses said, and nobody else is asked" {
     let env = std.sys.EnvMap.from([])?
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
@@ -134,31 +134,33 @@ test "usage limits are what the providers of configured harnesses said, and nobo
     } {
         let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n[harnesses.agy]\ncommand = [\"agy\", \"acp\"]\n"
         let at = viz.types.Moment { ms: 1000 }
-        let quotas: Vec<viz.limits.Quota> = [
-            viz.limits.Quota { provider: .Claude, five_hour: .Some(viz.limits.Window { used_percent: 42, resets_at: .Some(at) }), weekly: .Some(viz.limits.Window { used_percent: 18 }), updated_at: at }
-            viz.limits.Quota { provider: .Codex, five_hour: .Some(viz.limits.Window { used_percent: 88 }), updated_at: at }
+        let quotas: Vec<viz.usage.Quota> = [
+            viz.usage.Quota { provider: .Claude, five_hour: .Some(viz.usage.Window { used_percent: 42, resets_at: .Some(at) }), weekly: .Some(viz.usage.Window { used_percent: 18 }), updated_at: at }
+            viz.usage.Quota { provider: .Codex, five_hour: .Some(viz.usage.Window { used_percent: 88 }), updated_at: at }
             // The owner is logged in there, but has no harness for it.
-            viz.limits.Quota { provider: .Opencode, weekly: .Some(viz.limits.Window { used_percent: 7 }), updated_at: at }
-            viz.limits.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.limits.Window { used_percent: 100 }), updated_at: at }
-            viz.limits.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.limits.Window { used_percent: 0 }), updated_at: at }
+            viz.usage.Quota { provider: .Opencode, weekly: .Some(viz.usage.Window { used_percent: 7 }), updated_at: at }
+            viz.usage.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.usage.Window { used_percent: 100 }), updated_at: at }
+            viz.usage.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.usage.Window { used_percent: 0 }), updated_at: at }
         ]
         let silence = "# no provider has said how much is used"
-        provide { Links.None, viz.limits.Limits.Memory(quotas) } {
+        provide { Links.None, viz.usage.Usage.Memory(quotas) } {
             let config = settings_from(subscribed)?
             provide { InMemory(config, 1) } {
                 // Whoever asks gets what is known, and never waits for a provider.
-                assert sh("limits")? == silence
+                assert sh("usage")? == silence
                 settle()
-                let said = std.text.lines(sh("limits")?)
-                assert said.len() == 4 && said[0].starts_with("claude\t5h 42%, resets ") && said[0].contains("\t7d 18%\tas of ")
-                assert said[1].starts_with("codex\t5h 88%\t7d -\tas of ")
-                assert said[2].starts_with("agy Gemini\t5h -\t7d 100%\tas of ") && said[3].starts_with("agy Claude/GPT\t5h 0%\t7d -\tas of ")
+                let said = std.text.lines(sh("usage")?)
+                assert said.len() == 9 && said[0].starts_with("claude · as of ")
+                assert said[1].starts_with("  5h  █") && said[1].contains("42% · resets ") && said[2].contains("18%")
+                assert said[3].starts_with("codex ·") && said[4].contains("88%")
+                assert said[5].starts_with("agy Gemini ·") && said[6].contains("100%")
+                assert said[7].starts_with("agy Claude/GPT ·") && said[8].contains("0%")
             }
-            for text in [CONFIG.clone(), "usage_limits = false\n$subscribed"] {
+            for text in [CONFIG.clone(), "usage = false\n$subscribed"] {
                 let config = settings_from(text)?
                 provide { InMemory(config, 1) } {
                     settle()
-                    assert sh("limits")? == silence
+                    assert sh("usage")? == silence
                 }
             }
         }

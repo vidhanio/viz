@@ -45,7 +45,7 @@ enum Reason {
     /// Someone wants a pull request title and body.
     DraftPr
     /// The owner chose these for the thread.
-    Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick> }
+    Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick>, carried_effort: Option<str> = .None }
     /// This number is reserved for the thread.
     Create { thread: viz.types.ThreadId, wish: viz.protocol.Wish, key: Option<viz.types.StartKey> }
 }
@@ -81,9 +81,11 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .BranchesHere { site } => match directory(site)? { .Ok(dir) => bases(dir), .Err(why) => refused(why) }
         .Host { order } => return w.receive(order, now)?
         .ReceiveMove { parcel } => return w.take_in(parcel, now)?
+        .Catalogue { on: .Some(machine) } => return browse(machine, .Catalogue {})
+        .Catalogue { on: .None } => .Catalogue { catalogue: w.catalogue.snapshot.clone() }
         .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
         .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
-        .Limits => .Limits { quotas: w.quotas.clone() }
+        .Usage => .Usage { quotas: w.quotas.clone() }
         .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
         .Settings { on: .None, harness } => return w.offers(harness)
         .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })
@@ -95,6 +97,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Files { from, on: .None, dir, query } => files_in(dir_of(from, dir), query)
         .FilesHere { site, query } => match directory(site)? { .Ok(dir) => files_in(dir, query), .Err(why) => refused(why) }
         .Threads => .Threads { threads: w.list_threads()?, silent: w.silent.clone() }
+        .Archived => .Threads { threads: viz.store.archived_threads()?, silent: [] }
         .Repos { on: .Some(machine) } => return browse(machine, .Repos {})
         .Repos { on: .None } => .Repos { repos: [viz.protocol.Repo {
             path: path.clone(), origin: viz.git.Git.origin(path) ?? .None,
@@ -102,7 +105,10 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Timers => return w.gather(.Timers(scheduled()?))
         .TimersHere => .Timers { timers: scheduled()?, silent: [] }
         .Forget { timer, on: .Some(machine) } => return browse(machine, .Forget { timer })
-        .Forget { timer, on: .None } => if viz.store.delete_timer(timer)? { .Done } else { refused("there is no timer $timer") }
+        .Forget { timer, on: .None } => if viz.store.delete_timer(timer)? {
+            w.timers_changed()
+            .Done
+        } else { refused("there is no timer $timer") }
     })
 }
 
@@ -112,7 +118,7 @@ priv fn bases(dir: str) -> viz.protocol.Reply needs { viz.git.Git } {
 }
 
 priv fn Workspace.named_harnesses(w: Workspace) -> Vec<viz.protocol.Harness> {
-    [viz.protocol.Harness { id: id.clone(), name: config.name.clone() ?? "$id" } for (id, config) in w.harnesses.entries()]
+    [viz.protocol.Harness { id: id.clone(), name: config.name.clone() ?? "$id", brand: config.brand.clone() } for (id, config) in w.harnesses.entries()]
 }
 
 /// Does what is asked of a thread of this machine.
@@ -123,6 +129,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         // Nobody can be asked any more. Whatever arrived there stays there.
         if !(ask is .Delete && viz.store.leaving_for(thread)? is .Some(machine) && !w.machines.contains(machine)) { return .Answered(refused(why)) }
     }
+    if viz.store.thread(thread)? is .None { return .Answered(refused("there is no thread $thread")) }
     .Answered(match ask {
         .Move { to, dir } => return w.send_off(thread, to, dir, key)?
         .Set { harness, picks } => return w.set(thread, harness, picks)?
@@ -141,6 +148,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         }
         .Stop { tree: true } => return w.stop_tree(thread, now)?,
         .Stop { tree: false } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
+        .StopWork { kind, id } => w.stop_work(thread, kind, id)?
         .Answer { question, answer } => w.answer(thread, question, answer)
         .Undo { from } => w.undo_turns(thread, from)?
         .Redo => w.redo_turns(thread)?

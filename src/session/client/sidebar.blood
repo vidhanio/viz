@@ -83,7 +83,8 @@ pub struct Subagent {
     pub state: str
     /// The thread it is. A session that a harness runs by itself has none, and lives in its parent's transcript.
     pub thread: Option<viz.types.ThreadId> = .None
-    pub updated_at: Option<viz.types.Moment> = .None
+    /// The harness's own session id for a subagent that isn't a thread.
+    pub work_id: Option<str> = .None
 }
 
 /// Who works for the open thread, whatever they are doing: its threads, first those that ask, and then the sessions of its latest turn.
@@ -97,24 +98,33 @@ pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
         let sign = thread_sign(model, thread)
         let one = Subagent {
             title: thread.title.clone(), sign, state: state_of(sign, thread.status),
-            thread: .Some(thread.id), updated_at: .Some(thread.updated_at),
+            thread: .Some(thread.id),
         }
         if sign is .Waiting { asking.push(one) } else { rest.push(one) }
     }
     asking.append_move(move rest)
-    if model.turns.is_empty() { return asking }
-    let latest = model.turns[model.turns.len() - 1]
-    for entry in latest.entries {
-        let .Subagent { title, status, .. } = entry else { continue }
-        let (sign, state): (ThreadSign, str) = match status {
-            .Completed => (.Idle, "Done")
-            .Failed => (.Failed, "Failed")
-            .Cancelled => (.Idle, "Stopped")
-            .Paused => (.Idle, "Paused")
-            // Nothing more comes of a turn that is over.
-            .Pending | .InProgress | .Other(_) => if latest.turn.ending is .None { (.Running, "Working") } else { (.Idle, "Stopped") }
+    let seen_subagents: Vec<str> = []
+    if !model.turns.is_empty() {
+        let latest = model.turns[model.turns.len() - 1]
+        for entry in latest.entries {
+            let .Subagent { id, title, status, .. } = entry else { continue }
+            seen_subagents.push(id.as_str())
+            let (sign, state): (ThreadSign, str) = match status {
+                .Completed => (.Idle, "Done")
+                .Failed => (.Failed, "Failed")
+                .Cancelled => (.Idle, "Stopped")
+                .Paused => (.Idle, "Paused")
+                // Nothing more comes of a turn that is over, unless the harness still lists it as running.
+                .Pending | .InProgress | .Other(_) => if latest.turn.ending is .None || subagent_running(model, id) { (.Running, "Working") } else { (.Idle, "Stopped") }
+            }
+            asking.push(Subagent { title: title.clone() ?? "Subagent", sign, state, work_id: .Some(id.as_str().clone()) })
         }
-        asking.push(Subagent { title: title.clone() ?? "Subagent", sign, state })
+    }
+    if !(model.current() is .Some(i) && model.lost_sight(model.threads[i])) && model.background is .Some(all) {
+        for one in all {
+            if !(one.kind is .Subagent) || seen_subagents.contains(one.id) { continue }
+            asking.push(Subagent { title: one.title.clone(), sign: .Running, state: "Working", work_id: .Some(one.id.clone()) })
+        }
     }
     asking
 }
@@ -143,4 +153,69 @@ pub fn subagents_label(agents: [Subagent]) -> Option<str> {
     if parts.is_empty() { return .None }
     if failed > 0 { parts.push("$failed failed") }
     .Some(std.text.join(parts, " · "))
+}
+
+/// What both Session panes show. A plan without checkboxes stays until its author drops it.
+pub struct SessionFacts {
+    pub sign: ThreadSign = .Idle
+    pub state: str = "New thread"
+    pub path: str
+    pub tokens: Option<str> = .None
+    pub percent: u64 = 0
+    pub cost: Option<str> = .None
+    pub plans: Vec<viz.transcript.Plan> = []
+    pub agents: Vec<Subagent> = []
+    pub background: Vec<BackgroundRow> = []
+    pub scheduled: Vec<ScheduledRow> = []
+    pub more: Vec<(str, str)> = []
+}
+
+@derive(Copy)
+pub struct SessionView {
+    pub chat: bool = false
+    pub more: bool = false
+    pub offline: bool = false
+    pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
+}
+
+pub fn session_facts(model: viz.session.Model, dir: str, view: SessionView = SessionView {}) -> SessionFacts {
+    let .Some(i) = model.current() else { return SessionFacts { path: dir.clone() } }
+    let thread = model.threads[i]
+    let sign = if view.offline { ThreadSign.Offline } else { thread_sign(model, thread) }
+    let state = if sign is .Offline && thread.machine is .Some(machine) { "Offline · $machine" }
+        else if model.is_stopping() && sign is .Running { "Stopping" } else { state_of(sign, thread.status) }
+    let path = if thread.branch is .Some(branch) { "${thread.cwd} · $branch" } else { thread.cwd.clone() }
+    let facts = SessionFacts { sign, state, path }
+    let summary = model.summary()
+    if summary.usage is .Some(u) && context_percent(u) is .Some(percent) {
+        facts.percent = std.num.min(100u64, percent)
+        facts.tokens = .Some("${viz.session.count(u.used)} / ${viz.session.count(u.size)}")
+    }
+    if thread.costs.own is .Some(cost) { facts.cost = .Some(viz.session.cost_text(cost)) }
+    if !view.chat {
+        for one in summary.plans {
+            if one.plan is .Items(steps) && steps.all({ step => step.status is .Completed | .Cancelled }) { continue }
+            facts.plans.push(one.plan.clone())
+        }
+    }
+    facts.agents = subagents(model)
+    if view.chat { facts.agents.retain { one => one.thread is .Some } }
+    for one in mut facts.agents {
+        if view.offline || one.thread is .None && sign is .Offline { one.sign = .Offline; one.state = "Offline" }
+        else if one.thread is .None && one.sign is .Running && !(one.work_id is .Some(id) && model.background is .Some(all) && all.any({ work => work.kind is .Subagent && work.id == id })) {
+            if sign is .Waiting { one.sign = .Waiting; one.state = "Waiting" }
+            else if !(sign is .Running) { one.sign = .Idle; one.state = "Stopped" }
+        }
+    }
+    facts.background = if view.chat { [] } else { background_rows(model, view.now) }
+    facts.scheduled = scheduled_rows(model, view.now)
+    if view.more {
+        facts.more.push(("Thread", "#${thread.id}"))
+        facts.more.push(("Turns", "${model.turn_count()}"))
+        if !view.chat { facts.more.push(("Tools", "${model.tool_count()}")) }
+        if !thread.costs.tree.is_empty() { facts.more.push(("Tree cost", viz.session.tree_cost(thread.costs))) }
+        if summary.cached is .Some(percent) { facts.more.push(("Cached", "$percent%")) }
+        if thread.pr is .Some(pr) { facts.more.push(("Pull request", pr.badge())) }
+    }
+    facts
 }

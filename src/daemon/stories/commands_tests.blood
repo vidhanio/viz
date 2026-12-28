@@ -9,14 +9,16 @@ priv enum Asked {
 /// A new request or ask variant won't compile until decided here and verified end-to-end.
 priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
     match req {
+        .Catalogue { .. } => .ByCli("models --on laptop")
         .Threads => .ByCli("threads")
+        .Archived => .Internal("archived threads for shell completion of archive --undo")
         .Branches { .. } => .ByCli("branches --on laptop --dir /repo")
         .BranchesHere { .. } => .Internal("daemon-to-daemon base branch listing")
-        .Create { wish } if !wish.title_locked => .Internal("the terminal workspace takes its title from the first prompt")
+        .Create { wish } if !wish.title_locked => .Internal("the terminal workspace and viz run take the title from the first prompt")
         .Create { wish } if wish.worktree is .Some(new) && new.branch is .None => .ByCli("new --worktree title")
         .Create { .. } => .ByCli("new --as flash --harness mock --model large --effort high --mode plan --branch work --base main --copy-uncommitted --on laptop --dir /repo title")
         .Harnesses { .. } => .ByCli("harnesses --on laptop")
-        .Limits => .ByCli("limits")
+        .Usage => .ByCli("usage")
         .Settings { .. } => .ByCli("settings --on laptop mock")
         .Timers => .ByCli("timers")
         .Forget { .. } => .ByCli("forget --on laptop 1")
@@ -40,6 +42,7 @@ priv fn cli_for_ask(ask: viz.protocol.Ask) -> Asked {
         .Hurry => .ByCli("hurry 1")
         .Unsend => .ByCli("unsend 1")
         .Stop { tree } => .ByCli(if tree { "stop --tree 1" } else { "stop 1" })
+        .StopWork { .. } => .Internal("stopping one background item from a client pane")
         .Undo { .. } => .ByCli("undo --from 2 1")
         .Redo => .ByCli("redo 1")
         .Look { view } => .ByCli(match view {
@@ -92,6 +95,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Create { wish: viz.protocol.Wish { from: "/repo", parent: .Some(thread), title: "title", worktree: .Some(viz.git.NewWorktree {}) } },
         .Create { wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false, worktree: .Some(worktree.clone()) } },
         .Threads,
+        .Archived,
         .Create { wish: viz.protocol.Wish {
             on: .Some(laptop.clone()), from: "/repo", dir: .Some("/repo"), worktree: .Some(worktree.clone()),
             preset: .Some(viz.types.PresetName.new("flash")), harness: .Some(mock.clone()), title: "title", parent: .Some(thread),
@@ -101,8 +105,9 @@ test "every request has a CLI command (or reason not to) and round-trips through
                 viz.settings.Pick { key: viz.settings.MODE.clone(), value: "plan" },
             ],
         } },
+        .Catalogue { on: .Some(laptop.clone()) },
         .Harnesses { on: .Some(laptop.clone()) },
-        .Limits,
+        .Usage,
         .Settings { on: .Some(laptop.clone()), harness: .Some(mock.clone()) },
         .Timers,
         .Forget { timer: viz.types.TimerId.new(1), on: .Some(laptop.clone()) },
@@ -128,6 +133,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .To { thread, ask: .Unsend },
         .To { thread, ask: .Stop {} },
         .To { thread, ask: .Stop { tree: true } },
+        .To { thread, ask: .StopWork { kind: .Terminal, id: "left-1" } },
         .To { thread, ask: .Undo { from: .Some(turn) } },
         .To { thread, ask: .Redo },
         .To { thread, ask: .Look { view: .Thread } },
@@ -182,9 +188,22 @@ test "every request has a CLI command (or reason not to) and round-trips through
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(0)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
             let harnesses = sh("harnesses")?
             assert harnesses.contains("mock\tmock\tdefault") && harnesses.contains("spare\tspare")
+            settle()
+            let models = sh("models")?
+            assert models.contains("mock\tsmall\tSmall\tdefault") && models.contains("mock\tlarge\tLarge")
+            assert models.contains("spare\tsmall\tSmall\tdefault") && models.contains("spare\tlarge\tLarge")
+            // `--model harness/model` picks both harness and model for a new thread and when setting one.
+            let paired = sh("new --model spare/large pair")?
+            assert sh("threads")?.contains("$paired\tnew\tspare\tpair")
+            assert sh("settings $paired")?.contains("model\tlarge")
+            assert sh("set $paired --model mock/large")? == ""
+            let _ = sh("send $paired options")?;
+            settle()
+            assert sh("show $paired")?.contains("model=large") && sh("threads")?.contains("$paired\tcompleted\tmock\tpair")
+
             let id = sh("new Original")?
             assert sh("rename $id 'Better title'")? == ""
             assert sh("threads")?.contains("Better title")

@@ -1,0 +1,25 @@
+namespace viz.usage
+
+test "a group is told from the others in few words" {
+    let at = viz.types.Moment { ms: 1000 }
+    assert Quota { provider: .Claude, updated_at: at }.label() == "claude"
+    for (group, want) in [
+        ("Gemini Models", "agy Gemini"), ("Claude and GPT models", "agy Claude/GPT"), ("Gemini Pro", "agy Gemini Pro"), (" Gemini\n\tFlash ", "agy Gemini Flash"),
+        ("Models", "agy"), ("and", "agy"), ("", "agy"), ("ééééééééééééé", "agy éééééééé…"),
+    ] {
+        assert "$group: ${Quota { provider: .Agy, group: .Some(group.clone()), updated_at: at }.label()}" == "$group: $want"
+    }
+}
+
+test "usage windows and group names round-trip over the wire" {
+    let at = viz.types.Moment { ms: 1000 }
+    let window = Window { used_percent: 25, resets_at: .Some(at) }
+    for quota in [Quota { provider: .Agy, group: .Some("Gemini Models"), five_hour: .Some(window), updated_at: at }, Quota { provider: .Claude, weekly: .Some(window), updated_at: at }] {
+        assert std.json.decode<Quota>(std.json.encode(quota))? == quota
+    }
+    let go = Quota { provider: .Opencode, monthly: .Some(window), updated_at: at }
+    assert std.json.decode<Quota>(std.json.encode(go))? == go
+    assert window.reset_text(at) == "due"
+    assert Window { used_percent: 40 }.reset_text(at).is_empty()
+    assert Window { used_percent: 40, resets_at: .Some(viz.types.Moment { ms: 7501000 }) }.reset_text(at) == "2h 5m"
+}

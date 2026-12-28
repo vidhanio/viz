@@ -4,17 +4,13 @@ namespace viz.screen
 /// What can be typed after a slash: viz's own commands, then those of the open thread's harness.
 fn Screen.callable(s: Screen) -> Vec<viz.session.client.Item> {
     let all = viz.session.client.palette()
-    for c in s.model.commands { all.push(viz.session.client.Item { title: "/${c.name}", hint: s.said_of(c), choice: .Call(c.clone()) }) }
+    for c in s.model.commands {
+        let description = std.text.join(std.text.split_whitespace(c.description), " ")
+        let hint = if description.is_empty() { "(agent)" } else { "$description   (agent)" }
+        all.push(viz.session.client.Item { title: "/${c.name}", hint, choice: .Call(c.clone()) })
+    }
     all
 }
-
-/// What a harness says of a command, and that it is the harness's. Some write whole paragraphs, which would leave no room for the name.
-priv fn Screen.said_of(s: Screen, c: acp.AvailableCommand) -> str {
-    let room = std.u64.saturating_sub(s.wrap_width, c.name.str_width() + OURS.str_width() + 3)
-    "${ui.tokens.fit(std.text.join(std.text.split_whitespace(terminal.sanitize(c.description)), " "), room, .Right)}$OURS"
-}
-
-priv const OURS: str = "   (agent)"
 
 /// The key after Ctrl+X. One that means nothing is dropped.
 fn Screen.lead(mut s: Screen, ev: terminal.Event) -> Effect {

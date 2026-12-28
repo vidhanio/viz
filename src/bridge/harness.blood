@@ -37,6 +37,7 @@
 /// | `compaction`        | `compaction_update`          | a context that shrank                         |
 /// | `terminals`         | live output bytes, bounded   | nothing; v1 has no terminals of the agent's   |
 /// | `subagents`         | announced child sessions     | nothing; a foreign session stays out          |
+/// | `background`        | a list beside the state      | nothing; v1 has no such list                  |
 ///
 /// A harness that sees no images says so, and `viz.run` links to their files instead. A new gap is a new row here. Both connections
 /// match every update of their version, so a new one can't go unnoticed.
@@ -183,7 +184,7 @@ pub fn Harness.tool_output(h: Harness, id: acp.ToolCallId) -> Option<str> {
 pub fn Harness.state(h: Harness) -> State { match h.conn { .V2(c) => c.now, .V1(c) => c.state } }
 
 /// What goes on beside the conversation. `None` if it doesn't say, which is not the same as nothing.
-pub fn Harness.background(h: Harness) -> Option<Vec<acp.Open<acp.BackgroundWork>>> { match h.conn { .V2(c) => c.background.clone(), .V1(_) => .None } }
+pub fn Harness.work(h: Harness) -> Option<Vec<Work>> { match h.conn { .V2(c) => c.work(), .V1(_) => .None } }
 
 /// Asks it to stop the turn, and returns what that means already. It still ends with `State.Idle`.
 pub fn Harness.cancel(mut h: Harness) -> Vec<Said> fails { acp.Error } {

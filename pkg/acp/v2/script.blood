@@ -46,6 +46,16 @@ pub fn Script.ran(mut s: Script, printed: str) {
     if !s.actor.tireless { s.end(.EndTurn) }
 }
 
+/// What it left running is over. It says so of a terminal, whether or not anyone is talking to it.
+pub fn Script.over(mut s: Script, printed: str) {
+    let rested = !s.busy
+    for beat in s.actor.over(printed) {
+        if beat is .Say(_) && rested { s.state("running") }
+        s.play(beat)
+    }
+    s.state(if rested { "idle" } else { "running" })
+}
+
 /// Says that, and ends the turn.
 pub fn Script.reply(mut s: Script, text: str) {
     s.say(text)
@@ -55,6 +65,10 @@ pub fn Script.reply(mut s: Script, text: str) {
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct Wanted { protocol_version: i64 = 0, replay_from: Option<ReplayFrom> = .None, idempotency_key: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Cancelled { terminal_id: str = "" }
 
 priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
     let told = acp.Told.of(request)
@@ -70,15 +84,21 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             }
             let instructed = if s.actor.skills.instructions { r#","systemPrompt":{}"# } else { "" }
             let seen = if s.actor.skills.images { r#""image":{}"# } else { "" }
-            s.actor.reply(request.id, "{\"protocolVersion\":2,\"info\":{\"name\":\"scripted\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{$seen},\"delete\":{},\"options\":{},\"title\":{}$instructed},\"auth\":{\"status\":{}}}}")
+            let opts = if s.actor.skills.advertise_options { r#","options":{}"# } else { "" }
+            let auth = if s.actor.skills.logged_out { r#","authMethods":[{"type":"agent","methodId":"key","name":"API key"}]"# } else { "" }
+            s.actor.reply(request.id, "{\"protocolVersion\":2,\"info\":{\"name\":\"scripted\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{$seen},\"delete\":{}$opts,\"title\":{}$instructed},\"auth\":{\"status\":{}}}$auth}")
         }
         "session/new" => {
+            if s.actor.skills.logged_out { s.actor.refuse(request.id, acp.AUTH_REQUIRED, "login required"); return .Nothing }
+            if s.actor.skills.broken { s.actor.refuse(request.id, jsonrpc.ERR_INTERNAL_ERROR, "adapter failed"); return .Nothing }
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reset()
             if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             s.actor.reply(request.id, "{\"sessionId\":${std.json.encode(s.actor.session)},${s.offers()}}")
         }
         "session/resume" => {
+            if s.actor.skills.logged_out { s.actor.refuse(request.id, acp.AUTH_REQUIRED, "login required"); return .Nothing }
+            if s.actor.skills.broken { s.actor.refuse(request.id, jsonrpc.ERR_INTERNAL_ERROR, "adapter failed"); return .Nothing }
             if !here { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session"); return .Nothing }
             if s.actor.instruct(request) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
             if s.actor.initial(told.config_options) is .Some(why) { s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why); return .Nothing }
@@ -89,13 +109,26 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             s.state(if s.busy { "running" } else { "idle" })
             s.actor.reply(request.id, "{${s.offers()}}")
         }
-        "session/options" => if told.session_id.is_empty() || here { s.actor.reply(request.id, "{${s.offers()}}") } else { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session") }
+        "session/options" => {
+            if s.actor.skills.logged_out { s.actor.refuse(request.id, acp.AUTH_REQUIRED, "login required"); return .Nothing }
+            if s.actor.skills.broken { s.actor.refuse(request.id, jsonrpc.ERR_INTERNAL_ERROR, "adapter failed"); return .Nothing }
+            if told.session_id.is_empty() || here { s.actor.reply(request.id, "{${s.offers()}}") } else { s.actor.refuse(request.id, acp.NOT_FOUND, "no such session") }
+        }
         "session/set_config_option" => match s.actor.set(told.config_id, told.value) {
             .Some(why) => s.actor.refuse(request.id, jsonrpc.ERR_INVALID_PARAMS, why)
             .None => s.actor.reply(request.id, "{\"configOptions\":${s.actor.options("configId")}}")
         }
         "session/set_title" => s.actor.reply(request.id, "{\"title\":${std.json.encode(std.text.trim(told.title))}}")
-        "session/close" | "session/delete" | "tool_call/cancel" | "terminal/cancel" | "auth/logout" => s.actor.reply(request.id, "{}")
+        "terminal/cancel" => {
+            s.actor.reply(request.id, "{}")
+            let wants = std.json.decode<Cancelled>(request.params ?? "{}") ?? Cancelled {}
+            if !(s.actor.left is .Some(left) && !left.is_child && left.id == wants.terminal_id) { return .Nothing }
+            s.actor.left = .None
+            s.play(.Over { id: wants.terminal_id.clone(), returned: .None })
+            s.state(if s.busy { "running" } else { "idle" })
+            return .Kill
+        }
+        "session/close" | "session/delete" | "tool_call/cancel" | "auth/logout" => s.actor.reply(request.id, "{}")
         "auth/status" => s.actor.reply(request.id, r#"{"state":"not_required"}"#)
         "session/prompt" => {
             if !wanted.idempotency_key.is_empty() && s.taken.get_view(wanted.idempotency_key) is .Some(message) {
@@ -131,7 +164,7 @@ priv fn Script.next_message(mut s: Script) -> str {
     "m${s.messages}"
 }
 
-priv fn Script.state(mut s: Script, name: str) { s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"$name\"}") }
+priv fn Script.state(mut s: Script, name: str) { s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"$name\"${s.actor.background()}}") }
 
 priv fn Script.say(mut s: Script, text: str) {
     let message = s.next_message()
@@ -152,6 +185,15 @@ priv fn Script.play(mut s: Script, beat: acp.Beat) {
             s.actor.update("{\"sessionUpdate\":\"terminal_output_chunk\",\"terminalId\":\"$id\",\"data\":\"bm8K\"}")
             s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"exitStatus\":{\"exitCode\":$returned},\"capabilities\":null}")
             s.play(.ToolDone { id: id.clone() })
+        }
+        .Left { id, title } => {
+            let command = std.json.encode(title)
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"command\":$command,\"capabilities\":{\"cancel\":{}}}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":$command,\"kind\":\"execute\",\"status\":\"completed\",\"rawInput\":{\"command\":$command},\"content\":[{\"type\":\"terminal\",\"terminalId\":\"$id\"}]}")
+        }
+        .Over { id, returned } => {
+            let how = if returned is .Some(code) { "\"exitCode\":$code" } else { "\"signal\":\"SIGTERM\"" }
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"exitStatus\":{$how},\"capabilities\":null}")
         }
         .Printed { id, more, .. } => s.actor.update("{\"sessionUpdate\":\"tool_call_content_chunk\",\"toolCallId\":\"$id\",\"content\":{\"type\":\"content\",\"content\":${acp.text_block(more)}}}")
         .Child { id, title, state } => s.actor.introduce(id, title, state)
@@ -196,5 +238,5 @@ priv fn Script.ask(mut s: Script) {
 priv fn Script.end(mut s: Script, reason: acp.StopReason) {
     if !s.busy { return }
     s.busy = false
-    s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"${reason.as_str()}\"}")
+    s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"${reason.as_str()}\"${s.actor.background()}}")
 }

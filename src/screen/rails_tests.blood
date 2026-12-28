@@ -1,0 +1,11 @@
+namespace viz.screen
+
+test "the foot of Session keeps the last folders and the branch" {
+    assert folder_line("/repo · main", 20, .Unicode) == "/repo · main"
+    assert folder_line("/tmp/long-folder/viz · main", 16, .Unicode) == "…/viz · main"
+    assert folder_line("/tmp/viz-demo.98V48I/code/viz · main", 24, .Unicode) == "…/code/viz · main"
+    assert folder_line("/tmp/東京 · main", 14, .Unicode) == "…/東京 · main"
+    assert folder_line("/tmp/東京 · main", 12, .Unicode) == "…東京 · main"
+    assert folder_line("/tmp/long-folder/viz · feat/login", 25, .Unicode) == "…/viz · feat/login"
+    assert folder_line("/tmp/long-folder/viz · feat/login", 16, .Unicode) == "…iz · feat/login"
+}

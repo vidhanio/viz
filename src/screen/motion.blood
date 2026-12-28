@@ -1,0 +1,56 @@
+/// A tick changes cells of the last frame. Only a new frame can move them.
+namespace viz.screen
+
+struct Motion {
+    nodes: Vec<(u32, u64)> = []
+    marks: Vec<Cell> = []
+    next: u64 = 0
+    clock: Option<ClockRow> = .None
+}
+
+@derive(Copy)
+struct ClockRow { at: Cell, width: u64, elapsed: i64, since: u64 }
+
+fn Motion.mark(mut m: Motion, mut v: tui.View<Msg>, mark: str, meaning: ui.tokens.Ink) {
+    v.text("$mark ", foreground: ink(v, meaning))
+    if mark == viz.session.client.SPINNER[0] { m.nodes.push((v.last_node, 0)) }
+}
+
+/// Keep only marks left in sight after layout, including the start of a tool, plan step or working line.
+fn Motion.locate(mut m: Motion, rt: tui.Runtime<Msg>) {
+    for (node, col) in m.nodes {
+        let area = tui.engine.node_visible_inner_rect(rt.view.decl, rt.laid, node.to_u64())
+        if !area.is_empty() && col < area.w.to_u64() {
+            m.marks.push(Cell { col: area.x.to_u64() + col, row: area.y.to_u64() })
+        }
+    }
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// The clock keeps the time of the turn when it was drawn, then only counts monotonic time.
+fn Motion.paint(mut m: Motion, mut g: terminal.Grid, now: u64, color: tui.Color) {
+    let still = g.glyphs is .Ascii
+    let frame = if still { "*" } else { viz.session.client.spinner(now) }
+    for cell in m.marks {
+        let style = terminal.cell_style(g, cell.col, cell.row)
+        terminal.put_grapheme(mut g, cell.col, cell.row, frame, terminal.Style { fg: color.to_term(), ..style })
+    }
+    let step = viz.session.client.SPIN_NS
+    m.next = if still || m.marks.is_empty() { 0 } else { now - now % step + step }
+    if m.clock is .Some(clock) {
+        let passed = std.u64.saturating_sub(now, clock.since)
+        if passed >= SECOND_NS {
+            let elapsed = clock.elapsed + (passed / SECOND_NS).to_i64() * 1000
+            if clock.at.col < g.cols && clock.at.row < g.rows {
+                let style = terminal.cell_style(g, clock.at.col, clock.at.row)
+                let text = viz.session.elapsed_text(elapsed)
+                let erase = std.u64.saturating_sub(viz.session.elapsed_text(clock.elapsed).len(), text.len())
+                text.push(std.text.repeat(" ", erase))
+                let _ = terminal.put_str_clipped(mut g, clock.at.col, clock.at.row, clock.width, text, style)
+            }
+            m.clock = .Some(ClockRow { elapsed, since: now - passed % SECOND_NS, ..clock })
+        }
+        if still || m.next == 0 { m.next = now - passed % SECOND_NS + SECOND_NS }
+    }
+}

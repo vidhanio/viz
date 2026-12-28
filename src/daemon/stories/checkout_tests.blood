@@ -12,7 +12,7 @@ test "new worktrees start at their chosen base with only the edits requested" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
             let here = sh("new here")?
             works_through(here, ["echo old > file", "git commit Begin", "git switch release", "echo release > version", "git commit Release",
                 "git switch main", "echo edited > file", "echo half > loose"])?
@@ -53,7 +53,7 @@ test "a folder is looked at from every side, and says what comes next" (seed: u6
     } {
         let config = settings(seed)?
         std.sys.write_text("/repo/old", "one\n")?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             // Before the first commit everything is new.
             assert patched(sh("diff --uncommitted $id")?) == "old" && sh("diff --branch $id")? == sh("diff --uncommitted $id")?
@@ -116,7 +116,7 @@ test "git failing while someone looks says so, and looking again works" (seed: u
     } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
-            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+            provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
                 let id = sh("new t")?
                 std.sys.write_text("/repo/made", "hi\n")?
                 let failed = 0u64
@@ -139,9 +139,9 @@ test "chosen files are committed, pushed and pulled, and everything else stays a
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
-            assert sh("commit -m 'Say so' $id")? == "viz: name the files to commit, or say --all if there are any"
+            assert sh("commit -m 'Say so' $id")? == "viz: name the files to commit, or say --all"
             assert sh("commit -m 'Say so' $id one nowhere")? == "viz: there is nothing to commit in nowhere"
             assert sh("commit -m ' ' $id one")? == "viz: say what the commit does"
             let made = sh("commit -m 'Say so' $id one new")?
@@ -152,7 +152,7 @@ test "chosen files are committed, pushed and pulled, and everything else stays a
             assert sh("pull $id")? == "viz: Nothing to pull"
             assert sh("push $id")? == "" && sh("push $id")? == "viz: Nothing to push"
             assert sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
-            assert sh("commit --all -m 'The rest' $id")?.len() == 40 && sh("commit --all -m Nothing $id")? == "viz: name the files to commit, or say --all if there are any"
+            assert sh("commit --all -m 'The rest' $id")?.len() == 40 && sh("commit --all -m Nothing $id")? == "viz: there is nothing to commit"
             assert sh("checkout $id")?.contains("next\tPush 1 commit\n") && sh("push $id")? == ""
 
             // Someone else was first. That is only known once someone asks the remote.
@@ -182,7 +182,7 @@ test "a commit is refused when the folder isn't as it was seen, when a hook obje
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let before = seen_now(id)?
             std.sys.write_text("/repo/two", "edited since\n")?
@@ -233,7 +233,7 @@ test "what others called a commit or a file is only text to a terminal" {
         let repo = half_done()?
         let _ = repo.commit("\u{1b}[2J\u{1b}]0;mine\u{7}Tidy\u{9b}31m up", viz.types.Moment { ms: 1 })?
         std.sys.write_text("/repo/\u{1b}[31mlong\nseen\tnever", "x\n".repeat(50_000))?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
             let id = sh("new t")?
             // Only the patch itself is as Git has it.
             let (stands, about) = (sh("checkout $id")?, std.text.split(sh("diff --uncommitted $id")?, "\n")[0].clone())
@@ -251,7 +251,7 @@ test "a harness writes a commit message, and the thread never hears of it" (seed
     } {
         let config = settings(seed)?
         let _ = half_done()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id hello")?
             settle()
@@ -284,7 +284,7 @@ test "a commit, a push and a pull lose nothing wherever git fails, and trying ag
                 let config = settings(seed / 8)?
                 let repo = half_done()?
                 provide { viz.git.Git.Faulty } {
-                    provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+                    provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
                         let id = sh("new t")?
                         if id.starts_with("viz: ") { id = sh("new t")? }
                         // Each is tried until the folder says that it is done. That takes one more try at most.
@@ -324,7 +324,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         let repo = half_done()?
         let seen = ""
         let id = ""
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
             id = sh("new t")?
             seen = seen_now(id)?
             assert sh("commit --all -m Done $id")?.len() == 40 && sh("push $id")? == ""
@@ -332,7 +332,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
         // The commit was there, and viz went before it could say so.
         viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Commit { paths: ["one", "two", "new"], message: "Done" })?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 2) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 2) } {
             assert viz.store.deeds()?.is_empty() && sh("checkout $id")?.contains("\tDone\n") && sh("checkout $id")?.contains("next\tNothing")
             repo.push_elsewhere("one", "theirs\n", viz.types.Moment { ms: 1 })?
             assert sh("checkout --fetch $id")?.contains("next\tPull 1 commit")
@@ -340,7 +340,7 @@ test "a restart takes back a pull that was cut short, keeps a commit that was ma
         }
         viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? fail std.NotFound {}, .Pull)?
         std.sys.write_text("/repo/one", "theirs\n")?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 3) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 3) } {
             assert viz.store.deeds()?.is_empty() && std.sys.Fs.read_text("/repo/one")? == "one, changed\n"
             assert sh("checkout $id")?.contains("next\tPull 1 commit") && sh("pull $id")? == "" && std.sys.Fs.read_text("/repo/one")? == "theirs\n"
         }

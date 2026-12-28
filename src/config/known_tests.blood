@@ -1,0 +1,117 @@
+namespace viz.config
+
+/// Puts a script called `name` on the test's path, executable when `run` is true.
+priv fn known_program(dir: str, name: str, run: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.write_text(path, "#!/bin/sh\nexit 0\n")?
+    if run { let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", path]))? }
+}
+
+priv fn known_load(dir: str, path_dir: str, text: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    std.sys.write_text("$dir/config.toml", text)?
+    let env = std.sys.EnvMap.from([("PATH", path_dir.clone())])?
+    provide { std.sys.Env.Fixed(move env) } { load("$dir/config.toml", "/")? }
+}
+
+priv fn known_refusal(dir: str, path_dir: str, text: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = known_load(dir, path_dir, text)?
+        ""
+    } catch {
+        Error { message } => message,
+        std.sys.IoError { .. } | std.Malformed { .. } => "failed"
+    }
+}
+
+test "the table knows each harness, its mark and how to find it" {
+    let all = all()
+    let ids = ["claude", "codex", "opencode", "omp", "pi", "dsh", "agy", "gemini", "cursor", "amp", "goose", "copilot", "qwen", "kimi"]
+    assert all.len() == ids.len()
+    for id in ids {
+        assert all.any({ k => k.id == id && k.brand == id && !k.name.is_empty() && !k.command.is_empty() })
+        assert is_known_id(id)
+    }
+    assert !is_known_id("mock")
+    let opencode = all.find({ k => k.id == "opencode" }) ?? fail std.NotFound {}
+    assert opencode.command == ["opencode", "acp"] && opencode.alternative == .Some(["opencode2", "acp"])
+    assert brand_for("work", ["/opt/bin/claude-agent-acp"]) == .Some("claude")
+    assert brand_for("work", ["/opt/bin/opencode2", "acp"]) == .Some("opencode")
+    assert brand_for("claude", ["sh"]) == .Some("claude")
+    assert brand_for("codex", ["/opt/bin/claude-agent-acp"]) == .Some("claude")
+    assert brand_for("mine", ["sh"]) is .None
+}
+
+test "only known programs that can run are detected, in table order" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-known")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        known_program("$dir/bin", "claude-agent-acp", true)?
+        known_program("$dir/bin", "codex-acp", false)?
+        known_program("$dir/bin", "opencode2", true)?
+        let env = std.sys.EnvMap.from([("PATH", "$dir/bin".clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let found = detect()
+            assert found.len() == 2 && found[0].id == "claude" && found[1].id == "opencode"
+            assert found[0].command == ["claude-agent-acp"] && found[1].command == ["opencode2", "acp"]
+            assert found[0].brand == "claude" && found[0].name == "Claude Code"
+        }
+    }
+}
+
+test "config entries win over detection, a sole detected harness can be the default, and detection can be turned off" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-known-config")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        known_program("$dir/bin", "claude-agent-acp", true)?
+        known_program("$dir/bin", "codex-acp", true)?
+        let both = "$dir/bin"
+        // Two detected, no config: both listed, no default.
+        let config = known_load(dir, both, "")?
+        assert config.harnesses.len() == 2 && config.default_harness is .None
+        let claude = config.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}
+        assert claude.detected && claude.brand == .Some("claude") && claude.name == .Some("Claude Code") && claude.command == ["claude-agent-acp"]
+        let codex = config.harnesses.get_view(viz.types.HarnessName.new("codex")) ?? fail std.NotFound {}
+        assert codex.detected && codex.brand == .Some("codex")
+        // A configured harness is the default, even when detection adds more.
+        let with_mock = known_load(dir, both, "[harnesses.mock]\ncommand = [\"mock\"]\n")?
+        assert with_mock.harnesses.len() == 3 && with_mock.default_harness == .Some(viz.types.HarnessName.new("mock"))
+        assert !(with_mock.harnesses.get_view(viz.types.HarnessName.new("mock")) ?? fail std.NotFound {}).detected
+        // A sole detected harness becomes the default, and a known id can name it.
+        std.sys.Fs.make_dir_all("$dir/only")?
+        known_program("$dir/only", "claude-agent-acp", true)?
+        let sole = known_load(dir, "$dir/only", "default_harness = \"claude\"\n")?
+        assert sole.harnesses.len() == 1 && sole.default_harness == .Some(viz.types.HarnessName.new("claude"))
+        let worker = known_load(dir, "$dir/only", "[harnesses.work]\ncommand = [\"claude-agent-acp\"]\n")?
+        let work = worker.harnesses.get_view(viz.types.HarnessName.new("work")) ?? fail std.NotFound {}
+        assert work.brand == .Some("claude") && work.detected == false
+        // A configured entry with the same id or brand replaces detection.
+        let same_id = known_load(dir, both, "[harnesses.claude]\ncommand = [\"sh\"]\n")?
+        let same_claude = same_id.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}
+        assert same_id.harnesses.len() == 2 && same_claude.command == ["sh"]
+        assert !(same_id.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}).detected
+        let same_brand = known_load(dir, both, "[harnesses.mine]\ncommand = [\"/bin/claude-agent-acp\"]\n")?
+        assert same_brand.harnesses.len() == 2 && !same_brand.harnesses.contains(viz.types.HarnessName.new("claude"))
+        let mine = same_brand.harnesses.get_view(viz.types.HarnessName.new("mine")) ?? fail std.NotFound {}
+        assert mine.brand == .Some("claude")
+        // Turning detection off leaves only what the config says, and known ids then have to exist there.
+        let off = known_load(dir, both, "detect_harnesses = false\n")?
+        assert off.harnesses.is_empty() && off.default_harness is .None
+        assert known_refusal(dir, both, "detect_harnesses = false\ndefault_harness = \"claude\"\n") == "default_harness: undefined harness \"claude\""
+        assert known_refusal(dir, both, "detect_harnesses = false\n[bots.k]\nharness = \"claude\"\n") == "bots.k.harness: undefined harness \"claude\""
+        assert known_refusal(dir, both, "detect_harnesses = false\n[bots.k]\ninstructions = \"hi\"\nharness = \"mock\"\n") == "bots.k.harness: undefined harness \"mock\""
+    }
+}
+
+test "parse accepts known ids without a config entry for them" {
+    let file = parse("default_harness = \"claude\"\n[bots.k]\nharness = \"codex\"\n")?
+    assert file.default_harness == .Some("claude") && file.bots.get_str("k")?.harness == "codex"
+    assert known_parse_refusal("default_harness = \"nobody\"\n") == "default_harness: undefined harness \"nobody\""
+}
+
+priv fn known_parse_refusal(text: str) -> str {
+    try { let _ = parse(text)?; "" } catch { Error { message } => message }
+}

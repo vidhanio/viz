@@ -11,6 +11,8 @@ pub enum Source {
     Timer { name: Option<str> }
     /// viz itself, when a person seems to have been left without an answer.
     Nudge
+    /// The harness spoke or acted between turns, without a new prompt.
+    Harness
 }
 
 /// The message a person sent the bot and expects an answer to, if that is what this is.
@@ -29,6 +31,7 @@ pub fn Source.introduce(source: Source, prompt: str) -> str {
         .Timer { name: .Some(name) } => "[Your schedule \"$name\"]\n$prompt"
         .Timer { name: .None } => "[Your reminder]\n$prompt"
         .Nudge => "[viz] $prompt"
+        .Harness => prompt.clone()
     }
 }
 

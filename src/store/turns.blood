@@ -99,6 +99,11 @@ pub fn waiting(thread: viz.types.ThreadId) -> Option<Prompt> needs { sql.Db } fa
     .Some(Prompt { said: viz.protocol.Written { text: next.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(next.anchors)? }, source: source_of(next.source)?, receipt: .Some(next.id) })
 }
 
+/// Threads with a prompt waiting in the inbox, in order of arrival.
+pub fn waiting_threads() -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.column<viz.types.ThreadId>(sql"SELECT thread FROM inbox GROUP BY thread ORDER BY MIN(id)")?
+}
+
 /// Records a prompt as running, before anything acts on it.
 pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment) -> viz.types.TurnId
     needs { sql.Db } fails { sql.Error, Busy }
@@ -161,6 +166,26 @@ pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit
     """.query_as<TurnRow>()?
     page.reverse()
     [turn_of(row)? for row in page]
+}
+
+/// Notes what `turn` runs on.
+pub fn save_ran(turn: viz.types.TurnId, ran: viz.protocol.Ran) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.encode(ran)
+    let _ = sql"UPDATE turns SET ran = $body WHERE id = $turn".exec()?
+}
+
+/// The harness recorded on an unprompted turn, for handoffs back to that session.
+pub fn ran_on(turn: viz.types.TurnId) -> Option<viz.types.HarnessName> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT ran FROM turns WHERE id = $turn AND ran IS NOT NULL".scalar_opt<str>()?
+    let .Some(body) = found else { return .None }
+    .Some(read<viz.protocol.Ran>(body)?.harness)
+}
+
+/// What the thread's latest turn ran on, as far as anyone knows.
+pub fn last_ran(thread: viz.types.ThreadId) -> Option<viz.protocol.Ran> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT ran FROM turns WHERE thread = $thread AND undone IS NULL AND ran IS NOT NULL ORDER BY id DESC LIMIT 1".scalar_opt<str>()?
+    let .Some(body) = found else { return .None }
+    .Some(read<viz.protocol.Ran>(body)?)
 }
 
 /// How many turns a thread has, and how many tools ran in them.

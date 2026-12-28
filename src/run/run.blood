@@ -9,6 +9,8 @@ pub enum Command {
     Choose { id: jsonrpc.Id, choice: Option<acp.ChoiceId> }
     Submit { id: jsonrpc.Id, answer: acp.ElicitationAnswer }
     SetTitle { title: str }
+    /// Of what goes on beside the conversation, stop just this.
+    StopWork { kind: viz.tool.WorkKind, id: str }
 }
 
 /// The session to talk in: a new one, or one a harness still has.
@@ -48,7 +50,12 @@ pub enum Step {
     Commands(Vec<acp.AvailableCommand>)
     /// This tool is done and may have written files.
     Wrote(acp.ToolCallId)
+    /// What goes on beside the conversation now. `None` if the harness doesn't say.
+    Background(Option<Vec<viz.bridge.Work>>)
 }
+
+/// How long a harness that doesn't say what it does has to be quiet before what it began on its own counts as done.
+pub const QUIET_NS: u64 = 3_000_000_000
 
 /// How long a harness told to stop may take before it is killed.
 pub const PATIENCE_NS: u64 = 10_000_000_000
@@ -68,7 +75,7 @@ pub fn why(e: acp.Error) -> str {
             .Instructions => "instructions"
             .OverridingInstructions => "instructions in place of its own"
         }}"
-        .AuthRequired { methods, .. } => "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}"
+        .AuthRequired { methods, .. } => if methods.is_empty() { "the harness needs you to log in" } else { "the harness needs you to log in: ${std.text.join([m.name.clone() for m in methods], ", ")}" }
         .DowngradeToV1 => "the harness only speaks ACP v1"
         .UnsupportedVersion { offered, .. } => "the harness speaks no version of ACP that viz does, only ${std.text.join(["v$v" for v in offered], ", ")}"
     }

@@ -7,7 +7,7 @@ test "a busy thread keeps a prompt until its tool is done, or cuts itself off fo
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("send $id 'hello there'")? == "" && sh("wait $id")?.contains("echo: hello there")
             assert sh("send $id wait-cancel")? == ""
@@ -44,7 +44,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new models")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -76,7 +76,7 @@ test "a permission is granted without asking" (seed: u64) {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id choose")?
             assert sh("wait $id")?.contains("selected") && statuses(id)? == "completed"
@@ -91,7 +91,7 @@ test "a thread whose harness lost the session carries on with what was said" (se
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id 'good morning'")?
             settle()
@@ -101,6 +101,70 @@ test "a thread whose harness lost the session carries on with what was said" (se
             assert statuses(id)? == "completed completed completed"
             let shown = sh("show $id")?
             assert shown.contains("echo: <earlier_conversation>") && shown.contains("User: good morning")
+            assert shown.split("- Session lost · ").len() == 2
+
+            // The same goes for one that was only found lost when its owner chose another model.
+            viz.store.save_session(thread, viz.types.HarnessName.new("mock"), acp.SessionId.new("cleaned up"), viz.store.turns(thread, .None, 1)?[0].id)?
+            assert sh("set $id --model large")? == ""
+            for prompt in ["again", "options"] { let _ = sh("send $id $prompt")?; settle() }
+            let after = sh("show $id")?
+            assert after.split("- Session lost · ").len() == 3 && after.contains("- Model Small → Large\n\n- Session lost · ")
+        }
+    }
+}
+
+/// What viz itself says in a thread.
+priv fn remarks(id: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed } {
+    [line.clone() for line in std.text.lines(sh("show $id")?) if line.starts_with("- ")]
+}
+
+test "a thread says what it runs on when that changed, once a turn does, and whether what was undone can come back" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(seed)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let id = sh("new t")?
+            let _ = sh("send $id hello")?
+            settle()
+            assert remarks(id)?.is_empty()
+            // Whatever was tried in between is nobody's business.
+            for model in ["large", "small", "large"] { assert sh("set $id --model $model")? == "" }
+            assert sh("set $id --effort high")? == "" && remarks(id)?.is_empty()
+            for prompt in ["one", "two"] { let _ = sh("send $id $prompt")?; settle() }
+            assert remarks(id)? == ["- Model Small → Large · Effort Low → High"]
+
+            // It changed its mode itself, in the middle of a turn.
+            let _ = sh("send $id replan")?
+            settle()
+            let all: Vec<str> = ["- Model Small → Large · Effort Low → High", "- Mode Build → Plan"]
+            assert remarks(id)? == all
+
+            assert sh("set $id --harness spare")? == ""
+            let _ = sh("send $id crash")?
+            settle()
+            all.push("- Handed over from mock to spare · Large → Small")
+            assert remarks(id)? == all && sh("show $id")?.contains("**Failed:**")
+            // Nobody answered that, so there is nothing to tell the one that was there all along.
+            assert sh("set $id --harness mock")? == ""
+            let _ = sh("send $id 'what did I miss?'")?
+            settle()
+            all.push("- Handed over from spare to mock · Small → Large")
+            assert remarks(id)? == all && !sh("show $id --brief")?.contains("earlier_conversation")
+
+            // What was undone is no more what the thread last ran on.
+            let _ = sh("undo $id")?
+            let _ = sh("undo $id")?
+            assert remarks(id)? == [all[0].clone(), all[1].clone(), "- 2 turns undone · Redo"]
+            let _ = sh("redo $id")?
+            assert remarks(id)? == [all[0].clone(), all[1].clone(), all[2].clone(), "- 1 turn undone · Redo"]
+            let _ = sh("undo $id")?
+            let _ = sh("send $id 'and now?'")?
+            settle()
+            // The harness starts afresh, in the mode it starts in.
+            assert remarks(id)? == [all[0].clone(), all[1].clone(), "- Mode Plan → Build"]
         }
     }
 }
@@ -112,7 +176,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
             let offered = sh("settings mock")?
             assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")
@@ -136,7 +200,8 @@ test "a cold harness answers settings live and creates tuned threads in one step
             assert sh("show $id")?.contains("model=large effort=low mode=plan")
             let _ = sh("send $id brief")?
             settle()
-            assert sh("show $id --brief")?.contains("You are running in viz, as thread $id.")
+            let told = sh("show $id --brief")?
+            assert told.contains("You are running in viz, as thread $id.") && told.contains("Only when it helps or you are asked to") && told.contains("`viz run")
         }
     }
 }
@@ -148,7 +213,7 @@ test "threads never share a session, whoever else asks their harness something" 
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings(seed)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let first = sh("new --effort high first")?
             let _ = sh("send $first options")?
             settle()
@@ -169,7 +234,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
     } {
         let config = settings(seed)?
         let id = ""
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             id = sh("new t")?
             assert callable(id)? == ""
             let _ = sh("send $id plans")?
@@ -194,7 +259,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
             assert callable(id)? == ""
         }
         // Commands are only known again once the harness ran. Plans were stored.
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             assert callable(id)? == "" && sh("show $id")?.contains("*plan in docs/plan.md*")
             let _ = sh("send $id hello")?
             settle()
@@ -220,7 +285,7 @@ test "a harness title names only a thread whose title nobody chose, in either ve
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
-            provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
                 // The TUI's prompt snippet is only a first guess.
                 let thread = match viz.client.Daemon.ask(.Create {
                     wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false },
@@ -263,7 +328,7 @@ test "a notice reaches clients and is no part of the thread, in either version" 
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
-            provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+            provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
                 let id = sh("new t")?
                 let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
                 let _ = sh("send $id notice")?
@@ -289,6 +354,7 @@ test "a preset tunes a new thread and explicit choices override it" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
     } {
         let config = settings_from(r#"
+detect_harnesses = false
 default_harness = "mock"
 [harnesses.mock]
 command = ["mock"]
@@ -300,8 +366,8 @@ model = "large"
 effort = "high"
 mode = "plan"
 "#)?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 0) } {
-            assert sh("new --as missing oops")? == "viz: unknown preset missing"
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
+            assert sh("new --as missing oops")? == "viz: unknown preset missing; choose flash"
             let one = sh("new --as flash fast")?
             let two = sh("new --as flash --harness mock --model small --mode build other")?
             assert sh("threads")?.contains("$one\tnew\tspare\tfast")
@@ -312,6 +378,137 @@ mode = "plan"
             assert first.contains("model=") && first.contains("thread $one:") != first.contains("thread $two:")
             let all = sh("wait $one $two --brief")?
             assert all.contains("model=large effort=high mode=plan") && all.contains("model=small effort=high mode=build")
+        }
+    }
+}
+
+test "the catalogue answers before its probes do and says why a harness can't be asked" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings_from(r#"
+detect_harnesses = false
+default_harness = "mock"
+[harnesses.mock]
+command = ["mock"]
+[harnesses.spare]
+command = ["spare", "--v1"]
+[harnesses.pi]
+command = ["pi", "--logged-out"]
+[harnesses.plain]
+command = ["plain", "--plain"]
+"#)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let .Catalogue { catalogue: pending } = viz.client.Daemon.ask(.Catalogue {})? else { assert false; return }
+            assert pending.preferred == .Some(viz.types.HarnessName.new("mock")) && pending.offers.len() == 4
+            assert pending.offers.all({ offer => offer.settings is .None && offer.problem is .None })
+            settle()
+            let .Catalogue { catalogue } = viz.client.Daemon.ask(.Catalogue {})? else { assert false; return }
+            assert catalogue.revision >= 4
+            let mock = catalogue.offers.find({ offer => offer.harness.id == viz.types.HarnessName.new("mock") }) ?? fail std.NotFound {}
+            assert mock.settings is .Some(_) && mock.problem is .None
+            let spare = catalogue.offers.find({ offer => offer.harness.id == viz.types.HarnessName.new("spare") }) ?? fail std.NotFound {}
+            assert spare.settings is .Some(_) && spare.problem is .None
+            let plain = catalogue.offers.find({ offer => offer.harness.id == viz.types.HarnessName.new("plain") }) ?? fail std.NotFound {}
+            assert plain.settings == .Some([]) && plain.problem is .None
+            let pi = catalogue.offers.find({ offer => offer.harness.id == viz.types.HarnessName.new("pi") }) ?? fail std.NotFound {}
+            assert pi.settings is .None && pi.problem is .Some(why) && why.contains("log in")
+        }
+    }
+}
+
+test "a thread keeps effort where the next model has it, refuses what it lacks, and never writes catalogue defaults over its seat" (seed: u64) {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings_from(r#"
+detect_harnesses = false
+default_harness = "alpha"
+[harnesses.alpha]
+command = ["alpha", "--model-efforts"]
+[harnesses.beta]
+command = ["beta", "--model-efforts"]
+[harnesses.gamma]
+command = ["gamma", "--model-efforts"]
+"#)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let id = sh("new --model large --effort high t")?
+            let _ = sh("send $id options")?;
+            settle()
+            assert sh("show $id")?.contains("model=large effort=high")
+
+            // The new model offers only low effort, so high falls to its default instead of being kept or refused.
+            assert sh("set $id --model small")? == ""
+            let _ = sh("send $id options")?;
+            settle()
+            assert sh("show $id")?.contains("model=small effort=low")
+
+            // An explicit effort the target does not offer is an error.
+            let refused = sh("set $id --model small --effort high")?
+            assert refused.starts_with("viz: ") && refused.contains("effort")
+
+            assert sh("set $id --model large --effort high")? == ""
+            // Moving to another harness with a model that offers high keeps the thread's effort.
+            assert sh("set $id --harness beta --model large")? == ""
+            let _ = sh("send $id options")?;
+            settle()
+            assert sh("show $id")?.contains("model=large effort=high")
+            // Moving to one whose model offers only low drops it to the default.
+            assert sh("set $id --harness alpha --model small")? == ""
+            let _ = sh("send $id options")?;
+            settle()
+            assert sh("show $id")?.contains("model=small effort=low")
+
+            // While a turn runs, a new model loses an effort it doesn't offer as soon as the catalogue knows the model.
+            let tid = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let alpha = viz.types.HarnessName.new("alpha")
+            let gamma = viz.types.HarnessName.new("gamma")
+            assert sh("set $id --model large --effort high")? == ""
+            let _ = sh("send $id wait-cancel")?
+            assert sh("set $id --model small")? == ""
+            let running = viz.store.seat(tid, alpha)? ?? fail std.NotFound {}
+            assert running.picks.contains(viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "small" })
+            assert !running.picks.any({ pick => pick.key == viz.settings.EFFORT })
+            let _ = sh("stop $id")?
+            settle()
+            // Changing only the harness while running keeps the destination seat's own (here empty) settings.
+            let _ = sh("send $id wait-cancel")?
+            assert sh("set $id --harness gamma")? == ""
+            let seat = viz.store.seat(tid, gamma)? ?? fail std.NotFound {}
+            assert seat.settings.is_empty() && seat.picks.is_empty()
+            let _ = sh("stop $id")?
+            settle()
+        }
+    }
+}
+
+test "a harness reporting background results after a switch still receives the intervening conversation" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings(0)?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            let id = sh("new handoff")?
+            let _ = sh("send $id 'background sleep 5; echo ready'")?
+            let _ = sh("wait $id")?
+            let _ = sh("set $id --harness spare")?
+            let _ = sh("send $id intervening")?
+            settle()
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let all = viz.store.turns(thread, .None, 4)?
+            assert all.len() == 3 && all[2].source == .Some(.Harness)
+            let _ = sh("set $id --harness mock")?
+            let _ = sh("send $id continue")?
+            settle()
+            let reply = sh("show $id --brief")?
+            assert reply.contains("earlier_conversation") && reply.contains("intervening")
+            assert !reply.contains("It printed: ready")
         }
     }
 }

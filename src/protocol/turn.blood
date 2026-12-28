@@ -47,6 +47,10 @@ pub struct Turn {
     pub ending: Option<Ending>
 }
 
+/// What a turn ran on, and what that was set to.
+@derive(Eq, Show, std.Json)
+pub struct Ran { pub harness: viz.types.HarnessName, pub settings: Vec<viz.settings.Shown> }
+
 /// What was asked.
 pub fn Turn.asked(t: Turn) -> Written { Written { text: t.prompt.clone(), anchors: t.anchors.clone() } }
 

@@ -11,7 +11,7 @@ test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty b
         std.sys.write_text("/repo/other", "stay\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let main_t = sh("new main")?
             // 1. Squash land on a linked worktree.
             let sq = sh("new --branch feat/squash 'Squash work'")?
@@ -108,7 +108,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
                 let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
                 let wt = ""
                 let wt_dir = ""
-                provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+                provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
                     wt = sh("new --branch feat/fault Fault")?
                     let wt_id = viz.types.ThreadId.new(std.num.parse_i64(wt)?)
                     let .Shown { thread: wt_thread, .. } = viz.client.Daemon.ask(.To { thread: wt_id, ask: .Show {} })? else { assert false; return }
@@ -118,7 +118,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
                     let _ = wt_repo.commit("Add file", viz.types.Moment { ms: 1 })?
                 }
                 provide { viz.git.Git.Faulty } {
-                    provide { Links.None, viz.limits.Limits.None, InMemory(config, seed + 1) } {
+                    provide { Links.None, viz.usage.Usage.None, InMemory(config, seed + 1) } {
                         // Retry land until main has the landed file.
                         let tries = 0u64
                         while !std.sys.Fs.exists("/repo/added")? {
@@ -160,7 +160,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
     } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, seed) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let id = sh("new --branch fix/pr 'PR work'")?
             works_through(id, ["echo ok > ready", "git commit Ready for PR"])?
 
@@ -208,7 +208,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
         }
         // Forge.None refuses `viz pr` cleanly and never breaks `viz checkout`.
         provide { viz.forge.Forge.None } {
-            provide { Links.None, viz.limits.Limits.None, InMemory(config, seed + 1) } {
+            provide { Links.None, viz.usage.Usage.None, InMemory(config, seed + 1) } {
                 let id = sh("new --branch fix/nogh 'No gh'")?
                 works_through(id, ["echo x > x", "git commit Add x"])?
                 assert sh("checkout $id")?.contains("branch\tfix/nogh")
@@ -229,7 +229,7 @@ test "clearing a landed worktree retires undo, redo and harness sessions across 
         std.sys.write_text("/repo/base", "root\n")?
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         let id = ""
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 1) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
             id = sh("new --branch undo-scope Scope")?
             works_through(id, ["echo first > shared", "git commit First"])?
             assert sh("land $id")?.len() == 40
@@ -241,7 +241,7 @@ test "clearing a landed worktree retires undo, redo and harness sessions across 
             assert sh("undo $id")?.contains("removed worktree")
             assert sh("redo $id")?.contains("nothing to redo")
         }
-        provide { Links.None, viz.limits.Limits.None, InMemory(config, 2) } {
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 2) } {
             assert sh("undo $id")?.contains("removed worktree")
             assert sh("undo --from 1 $id")?.contains("removed worktree")
             assert sh("redo $id")?.contains("nothing to redo")
@@ -261,7 +261,7 @@ test "a PR push releases the checkout before and after a lost forge reply and ne
         } {
             let config = settings(n)?
             let repo = half_done()?
-            provide { viz.forge.Forge.Faulty, Links.None, viz.limits.Limits.None, InMemory(config, n) } {
+            provide { viz.forge.Forge.Faulty, Links.None, viz.usage.Usage.None, InMemory(config, n) } {
                 let id = sh("new --branch offer Offer")?
                 works_through(id, ["echo done > finished", "git commit Done"])?
                 let before = seen_now(id)?

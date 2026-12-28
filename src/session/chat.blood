@@ -49,7 +49,7 @@ priv fn heard(source: viz.connector.Source, prompt: str) -> Option<str> {
         .Discord { post } => if post.why == .Nearby { .None } else { .Some("${post.author}, ${place(post)}: $prompt") }
         .Bot { name, .. } => .Some("$name: $prompt")
         .Timer { name } => .Some("${name ?? "Reminder"}: $prompt")
-        .Nudge => .None
+        .Nudge | .Harness => .None
     }
 }
 

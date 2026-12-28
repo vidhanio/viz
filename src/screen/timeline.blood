@@ -97,6 +97,28 @@ priv fn Timeline.write_row(mut t: Timeline, text: str, ink: Ink) {
     t.lines.push(Line { text: ui.tokens.fit(std.text.replace(terminal.sanitize(text), "\n", " "), t.room(), .Right), ink })
 }
 
+/// Writes what viz has to say, with the keys for what it offers. Only what went wrong may take more than a row.
+priv fn Timeline.system(mut t: Timeline, row: viz.session.client.SystemRow, live: bool = false) {
+    let sign = match row.tone {
+        .Bad => "×"
+        .Busy => if live { viz.session.client.SPINNER[0].clone() } else { "•" }
+        .Quiet => match row.icon {
+            .Handoff => "⇄"
+            .Settings => "◇"
+            .Machine => "→"
+            .Session => "↻"
+            .Undone => "↶"
+            .Stopped => "–"
+            .Compaction | .Done | .Failed => "✓"
+        }
+    }
+    let keys = if row.command is .Some(command) { "   ${viz.session.client.keys_of(command)}" } else { "" }
+    if row.tone is .Bad { t.write("$sign ${row.text}", .Bad); return }
+    let first = t.lines.len()
+    t.write_row("$sign ${row.text}$keys", .Aside)
+    if live && row.tone is .Busy { t.lines[first].spin_col = .Some(0) }
+}
+
 /// Writes what someone asked, with their pictures under it.
 priv fn Timeline.asked(mut t: Timeline, said: viz.protocol.Written, pictures: Pictures) {
     let line = Line { ink: .Prompt }
@@ -147,48 +169,71 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
         .Bot { name, .. } => t.write("From $name", .From)
         .Timer { name } => t.write(name ?? "Reminder", .From)
         .Nudge => t.write("viz", .From)
+        .Harness => t.write("Background", .From)
     }
 }
 
+/// The mark takes one cell. It stays out of copied text even as it turns.
+priv fn Timeline.activity(mut t: Timeline, title: str, status: acp.ToolStatus, live: bool, wrap: bool) {
+    let mark = match status {
+        .Completed => "✓"
+        .Failed => "×"
+        .Cancelled => "–"
+        .Paused => "‖"
+        .InProgress | .Pending | .Other(_) => if live { viz.session.client.SPINNER[0].clone() } else { "–" }
+    }
+    let ink: Ink = if status is .Failed { .Bad } else { .Aside }
+    let first = t.lines.len()
+    if wrap { t.write("$mark $title", ink) } else { t.write_row("$mark $title", ink) }
+    t.lines[first].lead = mark.len() + 1
+    if mark == viz.session.client.SPINNER[0] { t.lines[first].spin_col = .Some(0) }
+}
+
+priv const WORKING: str = "Working · "
+
 /// Writes one thing the agent said or did. Unless `details` are asked for, what it thought and what it is done with take a row
 /// each. Changes to files always show.
-fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline, pictures: Pictures = Pictures {}) {
+priv fn Timeline.entry(mut t: Timeline, entry: viz.transcript.Entry, details: bool, links: LinkView = .Inline, pictures: Pictures = Pictures {}, live: bool = false) {
     if entry.is_blank() { return }
     match entry {
         .Text { text } => t.markdown(text, links, pictures)
         .Thought { text } => if details { t.write(text, .Aside) } else { t.write_row("› ${headline(text)}", .Aside) }
         .Changed { change } => t.change(change, details)
         .Tool { act, status, changes, output, truncated, .. } => {
-            let mark = match status { .Completed => "✓", .Failed => "×", .Cancelled => "–", _ => "•" }
-            let ink: Ink = if status is .Failed { .Bad } else { .Aside }
             let files = viz.change.files_of(changes)
             let named = act.only_changed(files)
             let title = if named is .Some { "${act.title()}${viz.change.count_lines(files)}" }
                 else if details { act.title() } else { viz.transcript.short_title(act) }
-            if !details && status.is_over() { t.write_row("$mark  $title", ink) } else { t.write("$mark  $title", ink) }
+            t.activity(title, status, live, details || !status.is_over())
             if details { t.printed(output ?? "", truncated) }
             for change in changes { t.change(change, details, named) }
         }
         .Subagent { title, status, messages, truncated, .. } => {
-            let mark = match status { .Completed => "✓", .Failed => "×", .Cancelled => "–", _ => "•" }
-            let ink: Ink = if status is .Failed { .Bad } else { .Aside }
-            let label = title ?? "Subagent"
-            t.write_row("$mark  Subagent: $label (${status.as_str()})", ink)
+            t.activity(title ?? "Subagent", status, live, false)
             if details { t.printed(std.text.join([one.text.clone() for one in messages], "\n"), truncated) }
         }
         .Plan { plan: .Items(steps), .. } => {
             let (done, all) = viz.transcript.progress(steps)
-            t.write_row("•  Plan  $done of $all done", .Aside)
+            let active = live && steps.any({ step => viz.session.client.step_sign(step.status) is .InProgress })
+            let head = if active { viz.session.client.SPINNER[0].clone() } else { "•" }
+            let first = t.lines.len()
+            t.write_row("$head Plan  $done of $all done", .Aside)
+            if active { t.lines[first].spin_col = .Some(0) }
             if details {
-                for step in steps { t.write("   ${step_sign(step.status).0}  ${step.content}${if step.priority is .Some(.High) { "  (high)" } else { "" }}", .Aside) }
+                for step in steps {
+                    let (mark, _) = step_sign(step.status, live)
+                    let row = t.lines.len()
+                    t.write("  $mark ${step.content}${if step.priority is .Some(.High) { "  (high)" } else { "" }}", .Aside)
+                    if mark == viz.session.client.SPINNER[0] { t.lines[row].spin_col = .Some(2) }
+                }
             }
         }
         .Plan { plan: .Markdown { content, path }, .. } => {
-            t.write_row("•  Plan  ${path ?? headline(content)}", .Aside)
+            t.write_row("• Plan  ${path ?? headline(content)}", .Aside)
             if details { t.markdown(content, links) }
         }
-        // `write_turns` says these, as it takes the turns around them.
-        .Compacted { .. } | .Usage { .. } | .Took { .. } => {}
+        // `write_turns` says the first two, as it takes the turns around them.
+        .Compacted { .. } | .System { .. } | .Usage { .. } | .Took { .. } => {}
         .Said { text } => { t.markdown(text, links, pictures); t.write("→ you", .Aside) }
         .Told { bot, text } => { t.write(text, .Body); t.write("→ $bot", .Aside) }
         .Discord { action, outcome, .. } => {
@@ -239,6 +284,11 @@ priv const OLDER: str = "↑ PageUp for older turns"
 fn Screen.measure(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: s.gutter }
     if s.chatting() { s.write_chat(mut t) } else { s.write_turns(mut t) }
+    if s.working() && !s.chatting() && s.model.running_since() is .Some(began) {
+        let elapsed = s.now.ms - began.ms
+        let text = "${viz.session.client.SPINNER[0]} $WORKING${viz.session.elapsed_text(elapsed)}"
+        t.lines.push(Line { lead: text.len(), text, ink: .Aside, spin_col: .Some(0), elapsed: .Some(elapsed) })
+    }
     s.write_questions(mut t)
     // `scroll` counts from the end, which older turns above don't move.
     let above = std.mem.replace(mut s.prepended, false)
@@ -256,6 +306,10 @@ fn Screen.measure(mut s: Screen, width: u64) {
 /// Whether the open thread reads as a chat: it is a bot's, and nobody asked for details.
 fn Screen.chatting(s: Screen) -> bool { !s.details && s.model.bot() is .Some }
 
+priv fn Screen.working(s: Screen) -> bool {
+    !s.offline && s.model.current() is .Some(i) && viz.session.client.thread_sign(s.model, s.model.threads[i]) is .Running
+}
+
 /// A bot's thread as messages. What went on elsewhere takes a dim row each.
 priv fn Screen.write_chat(s: Screen, mut t: Timeline) {
     let links: LinkView = if s.osc8 { .Osc8 } else { .Inline }
@@ -270,7 +324,7 @@ priv fn Screen.write_chat(s: Screen, mut t: Timeline) {
             .Said { text } => t.markdown(text, links, s.pictures)
             .Elsewhere { text } => t.write_row(text, .Aside)
             .Trouble { text } => t.write(text, .Bad)
-            .Typing => if s.model.bot() is .Some(name) { t.write("$name is typing…", .Aside) }
+            .Typing => if s.model.bot() is .Some(name) { t.activity("$name is typing…", .InProgress, s.working(), false) }
         }
     }
     if !s.model.questions.is_empty() { t.write("", .Body) }
@@ -281,29 +335,46 @@ priv fn Screen.write_turns(s: Screen, mut t: Timeline) {
     for n in 0..s.model.turns.len() {
         let past = s.model.turns[n]
         if !t.lines.is_empty() { t.write("", .Body) }
-        t.write("", .Prompt)
-        t.asked(past.turn.asked(), s.pictures)
-        if past.turn.source is .Some(source) { t.source(source, s.details) }
-        t.write("", .Prompt)
-        t.write("", .Body)
+        if past.turn.source is .Some(.Harness) && past.turn.prompt.is_empty() {
+            t.source(.Harness, s.details)
+            t.write("", .Body)
+        } else {
+            t.write("", .Prompt)
+            t.asked(past.turn.asked(), s.pictures)
+            if past.turn.source is .Some(source) { t.source(source, s.details) }
+            t.write("", .Prompt)
+            t.write("", .Body)
+        }
         let links: LinkView = if s.osc8 && !s.details { .Osc8 } else { .Inline }
+        let live = past.turn.ending is .None && s.working()
+        let folded = 0u64
+        let after_tool = false
         for place in 0..past.entries.len() {
+            if place < folded { continue }
             let entry = past.entries[place]
-            t.entry(entry, s.details, links, s.pictures)
-            if entry is .Compacted { state, .. } {
-                let mark = match state { .Done => "✓", .Failed { .. } => "×", _ => "•" }
-                t.write_row("$mark  ${viz.session.compaction_text(s.model.turns, n, place)}", if state is .Failed { .. } { .Bad } else { .Aside })
+            if !s.details {
+                let count = viz.session.client.routine_count(past.entries, place)
+                if count > 1 {
+                    t.activity("$count tools", .Completed, false, false)
+                    folded = place + count
+                    after_tool = true
+                    continue
+                }
             }
-        }
-        match past.turn.ending {
-            .None => {}
-            .Some(viz.protocol.Ending { how: .Completed, at }) => {
-                let took = at.ms - past.turn.started_at.ms
-                if s.details && took >= 1000 { t.write_row("Done · ${viz.session.elapsed_text(took)}", .Aside) }
+            if after_tool && entry is .Text { .. } | .Said { .. } && !entry.is_blank() {
+                t.write("", .Body)
+                after_tool = false
             }
-            .Some(viz.protocol.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { t.write(error, .Bad) }
-            .Some(ending) => t.write("${ending.how.status()}", .Aside)
+            if entry is .Tool { .. } | .Subagent { .. } | .Changed { .. } | .Plan { .. } | .Thought { .. } { after_tool = true }
+            t.entry(entry, s.details, links, s.pictures, live)
+            if viz.session.client.system_row(s.model, n, place) is .Some(row) { t.system(row, live) }
         }
+        if viz.session.client.ending_row(past.turn) is .Some(row) && (s.details || !(row.icon is .Done)) { t.system(row) }
+        for row in viz.session.client.moved_rows(past) { t.system(row) }
+    }
+    if viz.session.client.undone_row(s.model) is .Some(row) {
+        if !t.lines.is_empty() { t.write("", .Body) }
+        t.system(row)
     }
 }
 

@@ -1,0 +1,81 @@
+namespace viz.command
+
+/// Question 1 of thread 3, as text.
+priv fn asked(move kind: viz.protocol.QuestionKind) -> str {
+    question_text(viz.types.ThreadId.new(3), viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Which?", kind })
+}
+
+test "an open question ends with what to run to answer it, filled in from its form" {
+    let form = r#"{"type":"object","properties":{"color":{"type":"string"}},"required":["color"]}"#
+    assert asked(.Form { schema: form.clone() }) == "? 1: Which?\n  $form\n  viz answer 3 1 '{\"color\":\"…\"}'"
+    // What it must have, and what it starts with.
+    assert filled(r#"{"properties":{"store":{"enum":["sqlite","pg"]},"tags":{"type":"array","items":{"enum":["a"]}},"size":{"type":"integer"},"note":{"type":"string"}},"required":["store","tags","size"]}"#)
+        == r#"{"store":"sqlite","tags":["a"],"size":1}"#
+    assert filled(r#"{"properties":{"yes":{"type":"boolean","default":false},"name":{"type":"string"}}}"#) == r#"{"yes":false,"name":"…"}"#
+    assert filled(r#"{"properties":{"deep":{"type":"object"}}}"#) == "{…}"
+    let choice = asked(.Choice { choices: [acp.Choice { id: acp.ChoiceId.new("it's fine"), name: "Fine", kind: .AllowOnce }] })
+    assert choice == "? 1: Which?\n  it's fine: Fine\n  viz answer 3 1 'it'\\''s fine'"
+    assert asked(.Url { url: "https://forge.test", elicitation_id: acp.ElicitationId.new("p") }).ends_with("viz answer 3 1 'done'")
+}
+
+test "a prompt of - is what comes on stdin" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("two\nlines\n\n")
+        assert or_stdin("-")? == "two\nlines"
+        assert or_stdin("--")? == "--"
+        let nothing: Option<str> = try or_stdin("-")
+        assert nothing is .None
+    }
+}
+
+test "inside an agent a wait gives up by itself" {
+    provide { std.sys.Clock.Fixed } {
+        let now = std.sys.Clock.now()
+        let agent = Here { dir: "/", thread: .Some(viz.types.ThreadId.new(1)) }
+        let owner = Here { dir: "/", thread: .None }
+        assert deadline(.None, owner) == std.u64.MAX
+        assert deadline(.None, agent) == now + 100_000_000_000
+        let asked = viz.timer.Span.parse("10m")?
+        assert deadline(.Some(asked), agent) == now + 600_000_000_000 && deadline(.Some(asked), owner) == now + 600_000_000_000
+    }
+}
+
+test "--json goes before or after the command" {
+    for line in [["--json", "threads"], ["threads", "--json"]] {
+        let typed = cli.parse<Typed>(["$word" for word in line])?
+        assert typed.json && typed.command is .Threads
+    }
+    assert !cli.parse<Typed>(["threads"])?.json
+    assert cli.parse<Typed>(["wait", "--timeout", "1h30m", "4"])?.command is .Wait { .. }
+    assert (try cli.parse<Typed>(["wait", "--timeout", "soon", "4"])) is .Err(_)
+}
+
+test "harnesses says which machines --on takes" {
+    provide { std.sys.Clock.Fixed } {
+        let codex = viz.protocol.Harness { id: viz.types.HarnessName.new("codex"), name: "Codex" }
+        assert lines(.Harnesses { harnesses: [codex.clone()], preferred: .None, machines: [] })? == ["codex\tCodex"]
+        assert lines(.Harnesses { harnesses: [codex], preferred: .None, machines: [viz.types.MachineName.new("laptop")] })? == ["codex\tCodex", "# machines for --on: laptop"]
+    }
+}
+
+test "models lists each harness's models with the current one marked, and harnesses without any" {
+    provide { std.sys.Clock.Fixed } {
+        let setting = viz.settings.Setting {
+            key: "model", name: "Model", current: "pro", id: "model", control: .Select,
+            choices: [viz.settings.Choice { value: "flash", name: "Flash" }, viz.settings.Choice { value: "pro", name: "Pro" }],
+        }
+        let catalogue = viz.protocol.Catalogue {
+            preferred: .Some(viz.types.HarnessName.new("codex")),
+            offers: [
+                viz.protocol.Offer { harness: viz.protocol.Harness { id: viz.types.HarnessName.new("codex"), name: "Codex" }, settings: .Some([setting]) },
+                viz.protocol.Offer { harness: viz.protocol.Harness { id: viz.types.HarnessName.new("plain"), name: "Plain" }, settings: .Some([]) },
+                viz.protocol.Offer { harness: viz.protocol.Harness { id: viz.types.HarnessName.new("pi"), name: "Pi" }, problem: .Some("log in") },
+                viz.protocol.Offer { harness: viz.protocol.Harness { id: viz.types.HarnessName.new("checking"), name: "Checking" } },
+            ],
+        }
+        assert lines(.Catalogue { catalogue })? == [
+            "codex\tflash\tFlash", "codex\tpro\tPro\tdefault", "plain\t-\tPlain\tdefault",
+            "# pi: log in", "# checking: checking",
+        ]
+    }
+}

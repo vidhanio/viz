@@ -1,0 +1,214 @@
+/// Harness marks: official square artwork embedded as PNGs, averaged down to the pixels a window shows.
+namespace viz.desktop
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Brand { Claude, Codex, OpenCode, Pi, Omp, Dsh, Agy }
+
+pub fn Brand.parse(text: str) -> Option<Brand> {
+    match text {
+        "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.OpenCode), "pi" => .Some(.Pi),
+        "omp" => .Some(.Omp), "dsh" => .Some(.Dsh), "agy" => .Some(.Agy), _ => .None,
+    }
+}
+
+/// Device pixels for a mark shown at `size` points on a window of `scale`.
+pub fn mark_px(size: f32, scale: f32) -> u32 {
+    let raw = if std.f32.is_finite(size) && std.f32.is_finite(scale) && size > 0.0 && scale > 0.0 { size * scale } else { size }
+    let rounded = std.f32.round(raw)
+    if !(rounded >= 1.0) { 1u32 } else if rounded > 512.0 { 512u32 } else { rounded.to_u32() }
+}
+
+/// How much of its square the official artwork fills, so a letter tile looks the same size.
+const MARK_FILL: f32 = 0.88
+
+pub const SIZE_SELECTOR: f32 = 16.0
+pub const SIZE_PICKER: f32 = 16.0
+pub const SIZE_INSPECTOR: f32 = 14.0
+pub const SIZE_SIDEBAR: f32 = 12.0
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MarkKey { pub brand: Brand, pub px: u32, pub dark: bool }
+
+@derive(Copy)
+pub struct MarkTexture { pub key: MarkKey, pub id: ui.ImageId, pub px: u32 }
+
+pub struct MarkCache {
+    pub ready: Vec<MarkTexture> = []
+    pub pending: Vec<(MarkKey, DecodedImage)> = []
+    pub retire: Vec<ui.ImageId> = []
+    broken: Vec<MarkKey> = []
+    wanted: Vec<MarkKey> = []
+}
+
+/// Drops marks no longer wanted and says which new keys still need rasterizing.
+fn MarkCache.sync_wanted(mut c: MarkCache, wanted: Vec<MarkKey>) -> Vec<MarkKey> {
+    c.wanted = wanted.clone()
+    let kept: Vec<MarkTexture> = []
+    for tex in std.mem.take(mut c.ready) {
+        if wanted.contains(tex.key) { kept.push(tex) } else { c.retire.push(tex.id) }
+    }
+    c.ready = kept
+    c.pending.retain { one => wanted.contains(one.0) }
+    c.broken.retain { key => wanted.contains(key) }
+    let missing: Vec<MarkKey> = []
+    for key in wanted {
+        if c.broken.contains(key) { continue }
+        if c.ready.any({ tex => tex.key == key }) || c.pending.any({ one => one.0 == key }) { continue }
+        missing.push(key)
+    }
+    missing
+}
+
+pub fn MarkCache.find(c: MarkCache, key: MarkKey) -> Option<ui.ImageId> {
+    for tex in c.ready { if tex.key == key { return .Some(tex.id) } }
+    .None
+}
+
+pub fn MarkCache.retire_all(mut c: MarkCache) {
+    for tex in std.mem.take(mut c.ready) { c.retire.push(tex.id) }
+    c.pending.clear()
+    c.broken.clear()
+    c.wanted.clear()
+}
+
+pub fn MarkCache.mark_broken(mut c: MarkCache, key: MarkKey) {
+    if !c.broken.contains(key) { c.broken.push(key) }
+}
+
+/// Every mark texture the window needs for the harnesses it can show.
+pub fn wanted_marks(s: App) -> Vec<MarkKey> {
+    let sizes = [SIZE_SELECTOR, SIZE_PICKER, SIZE_INSPECTOR, SIZE_SIDEBAR]
+    let names: Vec<viz.types.HarnessName> = []
+    if s.preferred.clone() is .Some(h) { if !names.contains(h) { names.push(h.clone()) } }
+    if s.model.catalogue(s.machine) is .Some(cat) {
+        for offer in cat.offers { if !names.contains(offer.harness.id) { names.push(offer.harness.id.clone()) } }
+    }
+    for thread in s.model.threads { if !names.contains(thread.harness) { names.push(thread.harness.clone()) } }
+    let out: Vec<MarkKey> = []
+    for name in names {
+        let .Some(text) = s.model.brand_of(name) else { continue }
+        let .Some(brand) = Brand.parse(text) else { continue }
+        for size in sizes {
+            let key = MarkKey { brand, px: mark_px(size, s.scale), dark: s.theme.dark }
+            if !out.contains(key) { out.push(key) }
+        }
+    }
+    out
+}
+
+/// The first letter a fallback tile shows for a harness.
+pub fn letter_of(name: str) -> str {
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            let out = ""
+            out.push_byte(b - 32u8)
+            return out
+        }
+        if b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' {
+            let out = ""
+            out.push_byte(b)
+            return out
+        }
+    }
+    "?"
+}
+
+/// Shows a harness's mark at `size` points, or its letter tile when viz doesn't know it.
+pub fn harness_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, harness: viz.types.HarnessName, size: f32) {
+    let brand: Option<Brand> = match s.model.brand_of(harness) { .Some(text) => Brand.parse(text), .None => .None }
+    if brand is .Some(b) {
+        let wanted = MarkKey { brand: b, px: mark_px(size, s.scale), dark: s.theme.dark }
+        if s.marks.find(wanted) is .Some(id) {
+            v.image_styled(key, ui.Size { w: size, h: size }, id, ui.StyleId.none())
+            return
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: clear })
+        return
+    }
+    draw_letter_tile(mut v, key, s.model.name_of(harness), size, s.theme)
+}
+
+priv fn draw_letter_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, t: Theme) {
+    let side = size * MARK_FILL
+    let tile = v.style(ui.Style { bg: .Some(t.accent_soft), corners: .Squircle, radius: side * 0.24 })
+    let text_st = v.style(ui.Style {
+        font: ui.Font { size_pt: std.num.max(7.0, side * 0.6), face: ui.FACE_SEMIBOLD, explicit_face: true }
+        color: .Some(t.text_muted)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: tile }) { mut v =>
+            v.text("l", letter_of(name), text_st)
+        }
+    }
+}
+
+/// The official 256 px artwork for a mark, decoded straight from its embedded PNG.
+pub fn brand_source(brand: Brand, dark: bool) -> Option<DecodedImage> {
+    let encoded = brand_png(brand, dark) ?? return .None
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => return .None }
+    let img = decode_image_bytes(bytes) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
+    }
+    .Some(img)
+}
+
+/// The mark at exactly `px` by `px` device pixels.
+pub fn render_brand(brand: Brand, px: u32, dark: bool) -> Option<DecodedImage> {
+    let source = brand_source(brand, dark) ?? return .None
+    .Some(average_down(source, px))
+}
+
+/// Averages `source` down to `px` square, in premultiplied alpha so transparent edges don't darken the mark.
+fn average_down(source: DecodedImage, px: u32) -> DecodedImage {
+    let side = std.num.min(px, source.w)
+    let w = side.to_u64()
+    let sw = source.w.to_u64()
+    let sh = source.h.to_u64()
+    let n = w * w
+    let pixels: Vec<u8> = Vec.filled(n * 4u64, 0u8)
+    let scale_x = sw.to_f32() / w.to_f32()
+    let scale_y = sh.to_f32() / w.to_f32()
+    for y in 0..w {
+        let y0 = y.to_f32() * scale_y
+        let y1 = (y + 1u64).to_f32() * scale_y
+        let sy_start = std.f32.floor(y0).to_u64()
+        let sy_end = std.num.min(sh, std.f32.ceil(y1).to_u64())
+        for x in 0..w {
+            let x0 = x.to_f32() * scale_x
+            let x1 = (x + 1u64).to_f32() * scale_x
+            let sx_start = std.f32.floor(x0).to_u64()
+            let sx_end = std.num.min(sw, std.f32.ceil(x1).to_u64())
+            let sum_w = 0.0f32
+            let sum_a = 0.0f32
+            let sum_r = 0.0f32
+            let sum_g = 0.0f32
+            let sum_b = 0.0f32
+            for sy in sy_start..sy_end {
+                let wy = std.f32.min(y1, (sy + 1u64).to_f32()) - std.f32.max(y0, sy.to_f32())
+                if !(wy > 0.0) { continue }
+                for sx in sx_start..sx_end {
+                    let wx = std.f32.min(x1, (sx + 1u64).to_f32()) - std.f32.max(x0, sx.to_f32())
+                    if !(wx > 0.0) { continue }
+                    let weight = wx * wy
+                    let at = (sy * sw + sx) * 4u64
+                    let a = source.pixels[at + 3u64].to_f32() / 255.0
+                    sum_w += weight
+                    sum_a += a * weight
+                    sum_r += source.pixels[at].to_f32() * a * weight
+                    sum_g += source.pixels[at + 1u64].to_f32() * a * weight
+                    sum_b += source.pixels[at + 2u64].to_f32() * a * weight
+                }
+            }
+            if sum_a > 0.0 && sum_w > 0.0 {
+                let out = (y * w + x) * 4u64
+                pixels[out] = std.num.clamp(std.f32.round(sum_r / sum_a), 0.0, 255.0).to_u8()
+                pixels[out + 1u64] = std.num.clamp(std.f32.round(sum_g / sum_a), 0.0, 255.0).to_u8()
+                pixels[out + 2u64] = std.num.clamp(std.f32.round(sum_b / sum_a), 0.0, 255.0).to_u8()
+                pixels[out + 3u64] = std.num.clamp(std.f32.round(sum_a / sum_w * 255.0), 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    DecodedImage { w: side, h: side, pixels }
+}

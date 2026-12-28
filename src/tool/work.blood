@@ -1,0 +1,6 @@
+namespace viz.tool
+
+/// What can go on beside a conversation.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkKind { Terminal, Tool, Subagent }

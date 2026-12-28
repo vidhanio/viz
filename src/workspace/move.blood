@@ -61,9 +61,10 @@ fn Workspace.depart(w: Workspace, id: viz.types.ThreadId, leave: Leave, bundle: 
     for turn in viz.store.turns(id, .None, std.i64.MAX.to_u64())? {
         turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: viz.store.entries(turn.id)? })
     }
+    if !turns.is_empty() { turns[turns.len() - 1].entries.push(.System { event: .Moved { to: leave.to.clone() } }) }
     let parcel = viz.protocol.Parcel {
         key: leave.key.clone(), was: thread.started_as.clone(), site: leave.site.clone(), title: thread.title.clone(), title_locked: viz.store.locked(id)?,
-        harness: thread.harness.clone(), picks: seat_in(id, thread.harness)?.picks, turns, bundle: bundle.clone(),
+        harness: thread.harness.clone(), picks: seat_in(id, thread.harness)?.picks, turns, ran: viz.store.last_ran(id)?, bundle: bundle.clone(),
         reminders: [timer.clone() for timer in viz.store.timers()? if timer.thread == id],
     }
     let errand = transfer(id, leave.to, parcel.clone(), true)
@@ -100,9 +101,10 @@ fn Workspace.move_in(mut w: Workspace, p: viz.protocol.Parcel, at: viz.git.Workt
     let came_back = viz.store.left_as(p.was)?
     if came_back is .Some(old) && viz.store.thread(old)? is .Some(stood) && stood.machine is .None { let _ = viz.git.Git.forget(stood.cwd, old) }
     let thread = viz.store.import_thread(p, at, came_back, now)?
+    w.timers_changed()
     if came_back is .Some {
         w.callable.retain { one => one.thread != thread }
-        w.forgetful.push(thread)
+        w.forget(thread)
         w.updates.push(.In { thread, event: .Rewound })
     }
     Housed { reply: try w.settle_in(thread, at), lives: true }
@@ -138,7 +140,8 @@ fn Workspace.arrived(mut w: Workspace, thread: viz.types.ThreadId, machine: viz.
     if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
     viz.store.moved(thread, machine, key, far)?
     w.callable.retain { one => one.thread != thread }
-    w.forgetful.push(thread)
+    w.timers_changed()
+    w.forget(thread)
     // Its turns have other numbers over there.
     w.updates.push(.In { thread, event: .Rewound })
     w.thread_changed(thread)?

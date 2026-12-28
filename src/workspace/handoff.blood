@@ -5,14 +5,16 @@ namespace viz.workspace
 const HANDOFF: u64 = 48_000
 
 /// Turns that went to other harnesses since this one last took part, oldest first. One nobody answered isn't among them.
-fn missed_turns(thread: viz.types.ThreadId, seen: Option<viz.types.TurnId>, now: viz.types.TurnId) -> Vec<viz.protocol.PastTurn>
+fn missed_turns(thread: viz.types.ThreadId, seen: Option<viz.types.TurnId>, now: viz.types.TurnId, returning: Option<viz.types.HarnessName> = .None) -> Vec<viz.protocol.PastTurn>
     needs { sql.Db } fails { sql.Error }
 {
     let out: Vec<viz.protocol.PastTurn> = []
     for turn in viz.store.turns(thread, .Some(now), 1000)? {
         if seen is .Some(last) && turn.id <= last { continue }
+        if returning is .Some && turn.source is .Some(.Harness) && viz.store.ran_on(turn.id)? == returning { continue }
         let entries = viz.store.entries(turn.id)?
-        if !entries.is_empty() { out.push(viz.protocol.PastTurn { turn: turn.clone(), entries }) }
+        // What viz itself noted is no answer.
+        if entries.any({ entry => !(entry is .System { .. }) }) { out.push(viz.protocol.PastTurn { turn: turn.clone(), entries }) }
     }
     out
 }
@@ -89,7 +91,8 @@ priv fn said_in(past: viz.protocol.PastTurn) -> str {
     }
     let prompt = cut(defuse(past.turn.prompt), HANDOFF / 8)
     let work = "${cut(defuse(commands), HANDOFF / 16)}${cut(defuse(changed), HANDOFF / 16)}"
-    "User: $prompt\n$work${cut(defuse(said), HANDOFF / 4)}"
+    let asked = if past.turn.source is .Some(.Harness) && past.turn.prompt.is_empty() { "" } else { "User: $prompt\n" }
+    "$asked$work${cut(defuse(said), HANDOFF / 4)}"
 }
 
 /// Keeps both ends of a text that is too long: how it began, and where it got to.

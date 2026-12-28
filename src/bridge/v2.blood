@@ -91,7 +91,7 @@ fn V2Conn.prompt(mut c: V2Conn, blocks: Vec<acp.ContentBlock>) -> Vec<Said> fail
 }
 
 fn V2Conn.cancel(mut c: V2Conn) fails { acp.Error } {
-    if c.turn is .Some(_) && c.session is .Some(session) { c.client.cancel(session)? }
+    if (c.turn is .Some(_) || c.active) && c.session is .Some(session) { c.client.cancel(session)? }
 }
 
 fn V2Conn.set(mut c: V2Conn, step: viz.settings.Step) fails { acp.Error } {
@@ -217,10 +217,12 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
             let .Some(turn) = c.turn.take() else { return [] }
             if turn.request != request { c.turn = .Some(turn); return [] }
             turn.inserted = .Some(message.clone())
-            if !turn.mine {
-                if turn.added.find({ one => one.message == message }) is .Some(added) { turn.mine = true; turn.held = added.end.clone() }
+            if turn.added.find({ one => one.message == message }) is .Some(added) {
+                turn.mine = true
+                turn.held = added.end.clone()
+            } else if !turn.mine && c.active {
                 // It was at work all along, so that is what the prompt was added to.
-                else if c.active { turn.mine = true }
+                turn.mine = true
             }
             let held = turn.held.take()
             c.turn = .Some(turn)
@@ -275,6 +277,7 @@ priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Err
     if e is .Refused { request, method, code, .. } {
         // It may still open the session it has no options to tell of, or say that it is lost.
         if method == "session/options" && c.origin.session() is .Some(old) { c.resume(old)?; return [] }
+        if method == "session/options" && code == jsonrpc.ERR_METHOD_NOT_FOUND && c.origin is .Inspect { session: .None } { c.start()?; return [] }
         if code == acp.NOT_FOUND && c.resuming == .Some(request.clone()) {
             c.resuming = .None
             c.session = .None
@@ -440,7 +443,15 @@ priv fn V2Conn.moved(mut c: V2Conn, state: acp.SessionState) -> Vec<Said> fails 
 
 /// The harness has nothing left to do, for what that is worth to the turn.
 priv fn V2Conn.rested(mut c: V2Conn, end: acp.SessionState) -> Vec<Said> fails { acp.Error } {
-    let .Some(turn) = c.turn else { return c.told.become(c.now) }
+    let .Some(turn) = c.turn else {
+        // Nobody asked for it, so nothing was refused, and the session goes on.
+        let said: Vec<Said> = if end is .Idle { reason: .Some(.Error), error } {
+            [.News(.Notice { severity: .Error, title: "The harness gave up", description: if error is .Some(fault) { .Some(fault.message.clone()) } else { .None } })]
+        } else { [] }
+        said.append_move(took(c.took.take()))
+        said.append_move(c.told.become(c.now))
+        return said
+    }
     if turn.rejected { c.turn = .None; return c.ended(true) }
     if turn.inserted is .Some(_) { return if turn.mine { c.finish(end)? } else { [] } }
     let now = turn.clone()
@@ -513,6 +524,7 @@ priv fn V2Conn.made(c: V2Conn, mut call: Call, more: acp.Open<acp.v2.ToolContent
 priv fn V2Conn.returned_now(mut c: V2Conn, terminal: acp.v2.TerminalUpdate) -> Vec<Said> fails { acp.Error } {
     let id = terminal.terminal_id.clone()
     let all = c.terminals.remove(id.clone()) ?? Terminal {}
+    terminal.command.clone().onto(mut all.command)
     match terminal.output {
         .Keep => {}
         .Clear => all.output.clear()
