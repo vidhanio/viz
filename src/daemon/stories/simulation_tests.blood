@@ -54,6 +54,27 @@ test "a lasting subscription covers requests, pauses, edits and answers without 
     }
 }
 
+test "a follow-up waits for a paused agent, and doesn't keep the world busy" (seed: u64) {
+    provide { Memory } {
+        let config = settings(seed)?
+        provide { InMemory(config, seed) } {
+            let routes = Map.new<str, acp.Scenario>()
+            routes.insert("edit", acp.Scenario { steps: [.Chunk { text: "Starting" }, .Pause, .Chunk { text: "Finished" }, .Finish] })
+            Simulation.set_scenarios(routes)?
+            let id = sh("new t")?
+            assert sh("send $id edit")? == ""
+            let _ = collect_until(.Paused)?
+            assert sh("send $id 'and then this'")? == ""
+            let _ = collect_until(.Paused)?
+            assert statuses(id)? == "running"
+            Simulation.resume_agent(.None)
+            let _ = collect_until(.Idle)?
+            let shown = sh("show $id")?
+            assert shown.contains("Finished") && shown.contains("echo: and then this")
+        }
+    }
+}
+
 test "only explicit time fires a reminder, even while host files are in scope" (seed: u64) {
     provide { Memory } {
         let config = settings(seed)?

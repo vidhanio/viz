@@ -1,0 +1,23 @@
+namespace viz.screen
+
+test "a picture of the terminal has every cell where it was" {
+    let app = tui.TestApp.new<Msg>(12, 2)
+    let _ = app.draw() { mut v => v.text("ab █▀ ─│ ⠋") }
+    let sheet = Sheet.of(app.rt.grid, viz.theme.Palette.standard(), .Truecolor)
+    assert sheet.size() == (12.0 * CELL_W, 2.0 * CELL_H)
+    // Words in one go, blocks, lines and dots as shapes.
+    assert [one.text.clone() for one in sheet.words] == ["ab"]
+    assert sheet.shapes.any({ one => one.at == ui.Rect { x: 3.0 * CELL_W, y: 0.0, w: CELL_W, h: CELL_H } })
+    assert sheet.shapes.any({ one => one.at.x == 4.0 * CELL_W && one.at.h < CELL_H })
+}
+
+test "a picture of a terminal without colours has only its own two" {
+    let palette = viz.theme.Palette.standard()
+    let app = tui.TestApp.new<Msg>(12, 1)
+    app.rt.set_theme(painted(palette, .Truecolor))
+    let _ = app.draw() { mut v => v.text("careful", foreground: ink(v, .Danger)) }
+    let coloured = Sheet.of(app.rt.grid, palette, .Truecolor)
+    let mono = Sheet.of(app.rt.grid, palette, .Mono)
+    assert [one.ink for one in coloured.words] == [ui.Color.from_rgb(palette.base(0x08).rgb(), 1.0)]
+    assert [one.ink for one in mono.words] == [ui.Color.from_rgb(palette.base(0x05).rgb(), 1.0)]
+}

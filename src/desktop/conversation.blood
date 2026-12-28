@@ -239,7 +239,8 @@ priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Writt
                 badge(mut v, "a-$ai", label, t.link, t.accent_soft)
             }
             draw_user_image_thumbs(mut v, said.anchors, images, t, size - 24.0)
-            for i in 0..blocks.len() { draw_block(mut v, i, blocks[i], images, t, advances, size - 24.0, true, lit) }
+            // Lines break by the advances of letters, which add up to more than the words measure. What fits on one line is given room for it.
+            for i in 0..blocks.len() { draw_block(mut v, i, blocks[i], images, t, advances, most - 24.0, true, lit) }
         }
     }
     v.end_memo(move memo)

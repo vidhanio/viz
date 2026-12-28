@@ -1,99 +1,62 @@
+/// The `stage` program: plays scenes in the real clients, against a daemon in memory.
 namespace viz.stage
 
 @derive(Copy, Eq, Show, cli.Value)
 enum Choice { Tui, Desktop, All }
 
+@derive(Copy, Eq, Show, cli.Value)
+enum Shade { Dark, Light }
+
+/// What to play, and how.
+@derive(cli.Command)
+struct Cast {
+    @cli.Command(positional: true, value_name: "SCENE", complete: "files", help: "A scene's JSON file, a directory of them, or - for stdin")
+    path: str
+    @cli.Command(help: "tui, desktop or all, which is the default")
+    surface: Option<Choice>
+    @cli.Command(help: "The palette to begin with: dark, which is the default, or light")
+    theme: Option<Shade>
+}
+
 @derive(cli.Command)
 enum Command {
-    Test { @cli.Command(positional: true) path: str, surface: Option<Choice> }
-    Capture { @cli.Command(positional: true) path: str, @cli.Command(positional: true) out: str, surface: Option<Choice> }
-    Preview { @cli.Command(positional: true) path: str, surface: Option<Choice> }
-}
-
-struct Job { surface: viz.scene.Surface, out: Option<str> = .None, live: bool = false }
-
-priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
-
-// Each simulated machine owns its own disk, clock and database, retaining the links below it.
-priv bundle Machine = {
-    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-    viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty,
-}
-
-priv fn drive(scene: viz.scene.StageScene, job: Job) -> RunReport
-    needs {
-        viz.client.Daemon, viz.daemon.Simulation, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random,
-        std.tasks.Tasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets,
+    @cli.Command(help: "Play scenes without a window, and check every frame and what the client knows")
+    Test { cast: Cast }
+    @cli.Command(help: "Play scenes and write a PNG at every shot")
+    Capture {
+        cast: Cast
+        @cli.Command(positional: true, value_name: "OUT", complete: "files", help: "The directory to write to")
+        out: str
     }
-    fails { viz.scene.Error }
-{
-    let dir = scene.file.dir
-    let palette = viz.theme.Palette.standard()
-    match job.surface {
-        .Desktop => {
-            if job.live {
-                let live = viz.desktop.LiveDesktop.open(dir, palette)?
-                match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None)? } } {
-                    .Ok(report) => { live.interact()?; return report }
-                    .Err(e) => { live.close(); fail e }
-                }
-            }
-            if job.out.is_some() {
-                provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out)? }
-            }
-            provide { viz.desktop.CpuSeat(dir, palette) } { run_scene(scene, .None)? }
-        }
-        .Tui => provide { viz.screen.Tty.Device } {
-            if job.live {
-                let live = viz.screen.LiveTui.open(dir, palette)?
-                match try { provide { viz.screen.LiveTuiSeat(live) } { run_scene(scene, .None)? } } {
-                    .Ok(report) => { provide { viz.herdr.Herdr.None } { live.interact()? }; return report }
-                    .Err(e) => { live.close(); fail e }
-                }
-            }
-            if job.out.is_some() {
-                provide { viz.screen.TuiCaptureSeat(dir, palette) } { return run_scene(scene, job.out)? }
-            }
-            provide { viz.screen.TuiSeat(dir, palette) } { run_scene(scene, .None)? }
-        }
-    }
+    @cli.Command(help: "Play one scene in a window or this terminal, and carry on from there")
+    Preview { cast: Cast }
 }
 
-priv fn prepare_remote(scene: viz.scene.StageScene, index: u64) -> (viz.types.MachineName, viz.config.Config)
-    needs { std.sys.Fs, std.sim.ClockCtrl } fails { viz.scene.Error }
-{
-    let world = scene.file.world
-    prepare(world.machines[index].repos, scene.file.now_ms)?
-    (machine_name(world.machines[index].name)?, configuration(world, false)?)
-}
+priv fn name_of(surface: viz.scene.Surface) -> str { match surface { .Tui => "tui", .Desktop => "desktop" } }
 
-priv fn prepare_local(scene: viz.scene.StageScene) -> viz.config.Config
-    needs { std.sys.Fs, std.sim.ClockCtrl } fails { viz.scene.Error }
-{
-    prepare(scene.file.world.repos, scene.file.now_ms)?
-    configuration(scene.file.world, true)?
-}
-
-priv fn plan(command: Command) -> Vec<(viz.scene.StageScene, Job)>
+/// Every scene and client that `command` asks for. The pictures of a whole directory, or of both clients, go in directories of their own.
+fn plan(command: Command) -> Vec<(viz.scene.Scene, Job)>
     needs { std.sys.Fs, std.sys.Stdio } fails { viz.scene.Error }
 {
-    let (path, out, choice): (str, Option<str>, Choice) = match command {
-        .Test { path, surface } | .Preview { path, surface } => (path.clone(), .None, surface ?? .All)
-        .Capture { path, out, surface } => (path.clone(), .Some(out.clone()), surface ?? .All)
+    let (cast, out): (Cast, Option<str>) = match command {
+        .Test { cast } | .Preview { cast } => (cast.clone(), .None)
+        .Capture { cast, out } => (cast.clone(), .Some(out.clone()))
     }
+    let path = cast.path
+    let choice = cast.surface ?? .All
     let live = command is .Preview { .. }
     let bulk = path != "-" && (std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "$path: ${kind.message()}" } }).kind is .Dir
-    if live && (bulk || choice is .All) { fail viz.scene.Error { message: "preview requires one scene and one surface (--surface desktop or --surface tui)" } }
+    if live && (bulk || choice is .All) { fail viz.scene.Error { message: "preview takes one scene and one client: --surface desktop or --surface tui" } }
     let paths: Vec<str> = if bulk { viz.scene.list(path)? } else { [path] }
     let surfaces: Vec<viz.scene.Surface> = match choice { .Tui => [.Tui], .Desktop => [.Desktop], .All => [.Tui, .Desktop] }
-    let jobs: Vec<(viz.scene.StageScene, Job)> = []
+    let jobs: Vec<(viz.scene.Scene, Job)> = []
     for file in paths {
-        let scene = viz.scene.load_stage(file)?
+        let scene = viz.scene.load(file)?
         for surface in surfaces {
             let dest = out.clone()
             if bulk && dest is .Some(dir) { dest = .Some(std.path.join(dir, scene.name)) }
-            if choice is .All && dest is .Some(dir) { dest = .Some(std.path.join(dir, if surface is .Tui { "tui" } else { "desktop" })) }
-            jobs.push((scene.clone(), Job { surface, out: dest, live }))
+            if choice is .All && dest is .Some(dir) { dest = .Some(std.path.join(dir, name_of(surface))) }
+            jobs.push((scene.clone(), Job { surface, light: cast.theme == .Some(.Light), out: dest, live }))
         }
     }
     jobs
@@ -101,57 +64,35 @@ priv fn plan(command: Command) -> Vec<(viz.scene.StageScene, Job)>
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
-        let command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(usage) }
+        let command = cli.parse_versioned<Command>("stage", viz.types.VERSION, std.os.args()) catch { usage => return cli.report(usage) }
         let jobs = plan(command) catch { viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: $message"); return 1 } }
+        // One that fails doesn't keep the others from being played.
+        let failed = 0u8
         for (scene, job) in jobs {
-            let world = scene.file.world
-            let seed_n = scene.file.seed
-            let report = {
-                match world.machines.len() {
-                    0 => provide { viz.daemon.Memory } {
-                        let config = prepare_local(scene)?
-                        provide { viz.usage.Usage.Memory(world.quotas.clone()), viz.daemon.InMemory(config, seed_n) } {
-                            seed(scene)?
-                            provide { std.sys.Host } { drive(scene, job)? }
-                        }
-                    }
-                    1 => provide { viz.daemon.Memory } {
-                        let (m0, c0) = prepare_remote(scene, 0)?
-                        provide { viz.daemon.Links.InMemory(m0, c0, seed_n) } {
-                            provide { Machine } {
-                                let config = prepare_local(scene)?
-                                provide { viz.usage.Usage.Memory(world.quotas.clone()), viz.daemon.InMemory(config, seed_n) } {
-                                    seed(scene)?
-                                    provide { std.sys.Host } { drive(scene, job)? }
-                                }
-                            }
-                        }
-                    }
-                    2 => provide { viz.daemon.Memory } {
-                        let (m0, c0) = prepare_remote(scene, 0)?
-                        provide { viz.daemon.Links.InMemory(m0, c0, seed_n) } {
-                            provide { Machine } {
-                                let (m1, c1) = prepare_remote(scene, 1)?
-                                provide { viz.daemon.Links.InMemory(m1, c1, seed_n) } {
-                                    provide { Machine } {
-                                        let config = prepare_local(scene)?
-                                        provide { viz.usage.Usage.Memory(world.quotas.clone()), viz.daemon.InMemory(config, seed_n) } {
-                                            seed(scene)?
-                                            provide { std.sys.Host } { drive(scene, job)? }
-                                        }
+            let seed = scene.file.seed
+            let report = try {
+                provide { viz.daemon.Memory } {
+                    let (first, first_config) = prepare_remote(scene, 0)?
+                    provide { viz.daemon.Links.InMemory(first, first_config, seed) } {
+                        provide { Machine } {
+                            let (second, second_config) = prepare_remote(scene, 1)?
+                            provide { viz.daemon.Links.InMemory(second, second_config, seed) } {
+                                provide { Machine } {
+                                    let config = prepare_local(scene)?
+                                    provide { viz.usage.Usage.Memory(scene.file.world.quotas.clone()), viz.daemon.InMemory(config, seed) } {
+                                        provide { std.sys.Host } { play(scene, job)? }
                                     }
                                 }
                             }
                         }
                     }
-                    _ => fail viz.scene.Error { message: "stage supports at most 2 remote machines per scene" }
                 }
             } catch {
-                viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: $message"); return 1 }
-                e => { std.sys.Stdio.eprintln("database: $e"); return 1 }
+                viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: ${name_of(job.surface)}: $message"); failed = 1; continue }
+                e => { std.sys.Stdio.eprintln("stage: database: $e"); return 1 }
             }
-            std.sys.Stdio.write_out("ok ${scene.name} ${job.surface} (${report.steps} steps, ${report.beats} beats)\n") catch { e => { std.sys.Stdio.eprintln("stage: $e"); return 1 } }
+            std.sys.Stdio.write_out("ok ${scene.name} ${name_of(job.surface)} (${report.steps} steps, ${report.beats} beats)\n") catch { e => { std.sys.Stdio.eprintln("stage: $e"); return 1 } }
         }
-        0
+        failed
     }
 }

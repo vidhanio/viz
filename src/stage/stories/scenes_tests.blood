@@ -1,0 +1,79 @@
+/// Every scene in `scenes/` holds in both clients, and a scene that doesn't is told so.
+namespace viz.stage
+
+test "every scene holds in both clients, dark and light" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+        let jobs = plan(.Test { cast: Cast { path: "scenes", surface: .None, theme: .Some(.Dark) } })?
+        jobs.append_move(plan(.Test { cast: Cast { path: "scenes", surface: .None, theme: .Some(.Light) } })?)
+        assert jobs.len() == 4 * viz.scene.list("scenes")?.len()
+        for (scene, job) in jobs {
+            let seed = scene.file.seed
+            provide { viz.daemon.Memory } {
+                let (first, first_config) = prepare_remote(scene, 0)?
+                provide { viz.daemon.Links.InMemory(first, first_config, seed) } {
+                    provide { Machine } {
+                        let (second, second_config) = prepare_remote(scene, 1)?
+                        provide { viz.daemon.Links.InMemory(second, second_config, seed) } {
+                            provide { Machine } {
+                                let config = prepare_local(scene)?
+                                provide { viz.usage.Usage.Memory(scene.file.world.quotas.clone()), viz.daemon.InMemory(config, seed) } {
+                                    provide { std.sys.Host } {
+                                        match try play(scene, job) {
+                                            .Ok(report) => assert report.steps > 0 && report.beats > report.steps
+                                            .Err(viz.scene.Error { message }) => { dbg("${job.surface}, light ${job.light}: $message"); assert false }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A scene of `steps` in a small world, where they go wrong.
+priv fn flawed(steps: str) -> viz.scene.Scene needs { std.sys.Fs } fails { viz.scene.Error } {
+    let world = r#"{ "repos": [{ "path": "/repo", "files": { "a": "1\n" } }] }"#
+    viz.scene.parse("flawed", ".", "{ \"dir\": \"/repo\", \"world\": $world, \"steps\": [$steps] }")?
+}
+
+test "a step that doesn't hold fails the scene, and says why" {
+    let cases = [
+        (r#"{ "do": "see", "text": "Nobody wrote this" }"#, "step 1 Step.See { text: Nobody wrote this, only: Option.None }: visibility assertion failed")
+        (r#"{ "do": "hide", "text": "New" }"#, "visibility assertion failed for 'New'")
+        (r#"{ "do": "click", "name": "No such button" }"#, "no 'No such button', available: [")
+        (r#"{ "do": "expect_error", "text": "Out of paper" }"#, "expected error 'Out of paper', got Option.None")
+        (r#"{ "do": "online", "machine": "not a name", "online": true }"#, "invalid machine 'not a name'")
+        (r#"{ "do": "paste_image", "name": "missing.png" }"#, "unknown image 'missing.png'")
+        (r#"{ "do": "key", "key": "Hyper" }"#, "unknown ")
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+        for (steps, why) in cases {
+            let scene = flawed(steps)?
+            for surface in [viz.scene.Surface.Tui, viz.scene.Surface.Desktop] {
+                provide { viz.daemon.Memory } {
+                    let config = prepare_local(scene)?
+                    provide { viz.daemon.InMemory(config, 1) } {
+                        provide { std.sys.Host } {
+                            let .Err(viz.scene.Error { message }) = try play(scene, Job { surface }) else { dbg("$surface: $steps"); assert false; continue }
+                            let told = message.contains(why)
+                            if !told { dbg(message) }
+                            assert told
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a scene has no more machines than there is room for" {
+    let scene = provide { std.sys.MemFs } {
+        viz.scene.parse("crowded", ".", r#"{ "world": { "machines": [{ "name": "one" }, { "name": "two" }, { "name": "three" }] } }"#)?
+    }
+    provide { viz.daemon.Memory } {
+        assert (try prepare_local(scene)) is .Err(viz.scene.Error { message }) && message == "world.machines: at most 2"
+    }
+}

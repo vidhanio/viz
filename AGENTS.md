@@ -11,6 +11,7 @@ Blood, with no accounts and no central hub.
 - **Clients** (`src/screen` in the terminal, `src/desktop` as a native Blood desktop app, `src/command` in a shell) only ask it. What any client shares is in `src/session`.
 - **Agents** all speak ACP. Only `src/bridge` knows how they differ.
 - **Other machines** run their own daemon, reached over `ssh`. A thread belongs to the machine it runs on.
+- **Stage** (`src/stage`) plays the scenes in `scenes/` in the real clients, against a daemon in memory. `src/scene` is their format, and what a client offers it.
 - `pkg/` holds libraries that know nothing of viz.
 
 ## Dev loop
@@ -20,8 +21,9 @@ Blood, with no accounts and no central hub.
 3. `blood check`, then `blood test path/to/foo_tests.blood -k TEXT` for the tests nearby (targeting the file is ~2× faster than `blood test viz -k TEXT`). **Test a promise at the lowest place that can break it. If the promise
    is about parts working together, tell a story.** Every feature needs a story. `foo_tests.blood` sits beside `foo.blood` and needs no
    more of viz than it does; whole-viz stories are in `src/daemon/stories/`, `src/screen/stories/`, and `src/desktop/stories/`.
-4. `just tui` prints an offline frame and `just desktop` opens an offline preview, both of a scene in `scenes/`. To look at your work: `just desktop capture scenes/working.json out.png`,
-   or `just tui capture scenes out --format png` for all of them. Write a new scene as JSON; `src/scene/scene.blood` says what it may hold.
+4. `just stage test scenes` plays every scene in `scenes/` in both clients, against a real daemon in memory. To look at your work:
+   `just stage capture scenes/working.json out` writes a PNG at every `shot`, and `just desktop` or `just tui preview scenes/working.json --surface tui`
+   opens one to try. Write a new scene as JSON; `src/scene/scene.blood` says what it may hold.
 5. `just gate` before every commit: every line must say `ok`. Use `just gate-deep` for changes to tasks, processes or storage.
 
 ## Principles

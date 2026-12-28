@@ -1,128 +1,119 @@
 {
-  "now_ms": 1798459200000,
   "dir": "/projects/atlas",
-  "inspector": "git",
-  "active": 41,
-  "catalogue": {
-    "revision": 1,
-    "preferred": "codex",
-    "offers": [
+  "world": {
+    "repos": [
       {
-        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
-        "settings": [
+        "path": "/projects/atlas",
+        "branch": "fix/chart-resize",
+        "files": {
+          "README.md": "# Atlas\n\nInteractive charting library.\n",
+          "src/chart.blood": "pub fn redraw(bounds: Rect) {\n    canvas.clear()\n    canvas.paint(bounds)\n}\n",
+          "old.css": ".bar { flash: yes }\n",
+          "guide.md": "# Guide\n\nResize the window.\n"
+        },
+        "commits": [
           {
-            "key": "model",
-            "name": "Model",
-            "current": "GPT-5.4",
-            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
-            "id": "model",
-            "control": "select"
+            "message": "Record resize events",
+            "files": { "src/events.blood": "pub fn on_resize(bounds: Rect) { redraw(bounds) }\n" }
           },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
+          { "message": "Measure frame retention", "files": { "src/measure.blood": "pub fn blank_frames() -> u64 { 0 }\n" } }
+        ],
+        "dirty": {
+          "guide.md": "# Guide\n\nResize the window. The last frame stays until the next one.\n",
+          "notes.md": "Compare at 760 points too.\n"
+        }
       }
     ],
-    "machines": ["studio"]
-  },
-  "threads": [
-    {
-      "id": 41,
-      "title": "Smooth chart updates",
-      "repo": "/projects/atlas",
-      "cwd": "/projects/atlas",
-      "branch": "fix/chart-resize",
-      "pr": {
-        "number": 128,
-        "title": "Smooth chart updates",
-        "url": "https://github.com/example/atlas/pull/128",
-        "state": "open",
-        "checks": "passing"
+    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "scenarios": {
+      "Keep the last frame while the window is resized.": {
+        "steps": [
+          { "step": "tool_start", "id": "edit", "title": "Edit src/chart.blood", "kind": "edit" },
+          {
+            "step": "write",
+            "path": "src/chart.blood",
+            "content": "pub fn redraw(bounds: Rect) {\n    if bounds.empty() { return }\n    canvas.retain()\n    canvas.paint(bounds)\n}\n"
+          },
+          { "step": "tool_done", "id": "edit" },
+          { "step": "chunk", "text": "The renderer keeps its last frame." },
+          { "step": "finish" }
+        ]
       },
-      "harness": "codex",
-      "settings": [
-        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
-        { "key": "effort", "value": "High", "name": "High" },
-        { "key": "mode", "value": "Build", "name": "Build" }
-      ],
-      "archived": false,
-      "updated_at": 1798459140000,
-      "status": "completed"
-    }
-  ],
-  "turns": [
-    {
-      "turn": {
-        "id": 2,
-        "prompt": "Prepare the chart fix for review.",
-        "started_at": 1798459020000,
-        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
-      },
-      "entries": [
-        {
-          "kind": "text",
-          "text": "The renderer keeps its last frame. I added a resize regression test and updated the guide."
-        }
-      ]
-    }
-  ],
-  "checkout": {
-    "linked": false,
-    "root": "/projects/atlas",
-    "base": { "name": "main", "drift": {"ahead": 2, "behind": 3}, "local": true, "merged": false, "noop": false },
-    "upstream": { "ahead": 1, "behind": 2 },
-    "remote": true,
-    "uncommitted": ["src/chart.blood", "tests/resize.blood", "old.css", "notes.md", "guide.md", "assets/chart.png"],
-    "staged": false,
-    "seen": {
-      "branch": "fix/chart-resize",
-      "head": "694ce9baca9a450d236da319bdbac1809b8751d0",
-      "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    },
-    "commits": [
-      {
-        "id": "694ce9baca9a450d236da319bdbac1809b8751d0",
-        "summary": "Measure frame retention",
-        "at": 1798458000000
-      },
-      { "id": "bc8631e2", "summary": "Record resize events", "at": 1798455600000 }
-    ],
-    "pr": {
-      "number": 128,
-      "title": "Smooth chart updates",
-      "url": "https://github.com/example/atlas/pull/128",
-      "state": "open",
-      "checks": "passing"
+      "Now prepare it for review.": {
+        "steps": [
+          { "step": "tool_start", "id": "test", "title": "Write tests/resize.blood", "kind": "edit" },
+          {
+            "step": "write",
+            "path": "tests/resize.blood",
+            "content": "test \"resize\" { assert retained(redraw(Rect.zero())) }\n"
+          },
+          { "step": "tool_done", "id": "test" },
+          { "step": "tool_start", "id": "rm", "title": "rm old.css", "kind": "execute" },
+          { "step": "run", "command": "rm old.css" },
+          { "step": "tool_done", "id": "rm" },
+          { "step": "chunk", "text": "I added a resize regression test and removed the old stylesheet." },
+          { "step": "finish" }
+        ]
+      }
     }
   },
-  "source": "branch",
-  "change": {
-    "files": [
-      { "path": "src/chart.blood", "added": 2, "removed": 1, "binary": false, "fate": "modified" },
-      { "path": "tests/resize.blood", "added": 1, "removed": 0, "binary": false, "fate": "added" },
-      { "path": "old.css", "added": 0, "removed": 1, "binary": false, "fate": "deleted" },
-      { "path": "notes.md", "added": 0, "removed": 0, "binary": false, "fate": "deleted" },
-      { "path": "guide.md", "added": 0, "removed": 0, "binary": false, "fate": "added" },
-      { "path": "assets/chart.png", "added": 0, "removed": 0, "binary": true, "fate": "modified" }
-    ],
-    "patch": "diff --git a/src/chart.blood b/src/chart.blood\n--- a/src/chart.blood\n+++ b/src/chart.blood\n@@ -10024,2 +10024,3 @@\n-    canvas.clear()\n+    if bounds.empty() { return }\n+    canvas.retain()\n     canvas.paint(bounds)\ndiff --git a/tests/resize.blood b/tests/resize.blood\nnew file mode 100644\n--- /dev/null\n+++ b/tests/resize.blood\n@@ -0,0 +1 @@\n+test \"resize\" { assert retained() }\ndiff --git a/old.css b/old.css\ndeleted file mode 100644\n--- a/old.css\n+++ /dev/null\n@@ -1 +0,0 @@\n-.chart { opacity: 0 }\ndiff --git a/notes.md b/guide.md\nsimilarity index 100%\nrename from notes.md\nrename to guide.md\n"
-  }
+  "steps": [
+    { "do": "type", "text": "Keep the last frame while the window is resized." },
+    { "do": "key", "key": "Enter" },
+    { "do": "see", "text": "keeps its last frame" },
+    { "do": "type", "text": "Now prepare it for review." },
+    { "do": "key", "key": "Enter" },
+    { "do": "see", "text": "removed the old stylesheet" },
+    { "do": "click", "name": "Toggle Git review", "only": "desktop" },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "g", "only": "tui" },
+    { "do": "see", "text": "resize.blood" },
+    { "do": "see", "text": "Thread" },
+    { "do": "shot", "name": "01-thread" },
+    { "do": "click", "name": "Turn", "only": "desktop" },
+    { "do": "key", "key": "Right", "only": "tui" },
+    { "do": "see", "text": "resize.blood" },
+    { "do": "shot", "name": "02-turn" },
+    { "do": "click", "name": "Branch", "only": "desktop" },
+    { "do": "key", "key": "Right", "only": "tui" },
+    { "do": "see", "text": "Measure frame retention" },
+    { "do": "shot", "name": "03-branch" },
+    { "do": "wheel", "dy": 200.0, "at": "A notes.md +1", "only": "desktop" },
+    { "do": "click", "name": "5b9846c6 Measure frame retention", "only": "desktop" },
+    { "do": "key", "key": "Enter", "only": "tui" },
+    { "do": "see", "text": "blank_frames" },
+    { "do": "shot", "name": "04-commit" },
+    { "do": "click", "name": "Back", "only": "desktop" },
+    { "do": "click", "name": "Uncommitted", "only": "desktop" },
+    { "do": "key", "key": "Right", "only": "tui" },
+    { "do": "key", "key": "Right", "only": "tui" },
+    { "do": "see", "text": "guide.md" },
+    { "do": "shot", "name": "05-uncommitted" },
+    { "do": "click", "name": "M guide.md +1 -1", "only": "desktop" },
+    { "do": "see", "text": "The last frame stays until" },
+    { "do": "key", "key": "Enter", "only": "tui" },
+    { "do": "key", "key": "Down", "only": "tui" },
+    { "do": "key", "key": "Down", "only": "tui" },
+    { "do": "key", "key": "Tab", "only": "tui" },
+    { "do": "click", "name": "Quote line 3", "nth": 1, "only": "desktop" },
+    { "do": "see", "text": "guide.md:3" },
+    { "do": "shot", "name": "06-quoted" },
+    { "do": "theme", "dark": false },
+    { "do": "shot", "name": "07-light" },
+    { "do": "theme", "dark": true },
+    { "do": "click", "name": "Leave notes.md out of the commit", "only": "desktop" },
+    { "do": "click", "name": "Commit 4 files", "only": "desktop" },
+    { "do": "key", "key": "c", "only": "tui" },
+    { "do": "see", "text": "What does the commit do?", "only": "tui" },
+    { "do": "click", "name": "Commit message…", "only": "desktop" },
+    { "do": "type", "text": "Keep the last frame" },
+    { "do": "shot", "name": "08-message" },
+    { "do": "click", "name": "Commit", "nth": 0, "only": "desktop" },
+    { "do": "key", "key": "Enter", "only": "tui" },
+    { "do": "see", "text": "Files (1)", "only": "desktop" },
+    { "do": "see", "text": "Nothing changed", "only": "tui" },
+    { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
+    { "do": "resize", "w": 80, "h": 24, "only": "tui" },
+    { "do": "shot", "name": "09-committed" }
+  ]
 }

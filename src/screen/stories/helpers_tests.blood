@@ -95,24 +95,6 @@ fn lead(mut s: Screen, code: u32) needs { Tty, viz.client.Daemon } {
     act(mut s, code)
 }
 
-/// What a clipboard holds.
-priv struct Board { text: str = "", picture: Vec<u8> = [] }
-
-/// A clipboard in memory, for tests, with a `picture` on it until something is copied. The editor adds `pen` to what it is
-/// given, and fails with nothing to add.
-pub layer Tty.Memory(pen: str, picture: Vec<u8>): Tty {
-    let board: std.sync.Mutex<Board> = holding(picture)
-    defer wipe(move board)
-    fn edit(text: str) -> Option<str> { if pen.is_empty() { .None } else { .Some("$text$pen") } }
-    fn copy(text: str) -> bool { board.with { mut b => b = Board { text: text.clone() } }; true }
-    fn paste() -> Option<str> { board.with { mut b => .Some(b.text.clone()) } }
-    fn paste_image() -> Option<viz.blobs.Blob> { board.with { mut b => picture_of(b.picture) } }
-}
-
-priv fn holding(picture: Vec<u8>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { picture: picture.clone() }) }
-
-priv fn wipe(move board: std.sync.Mutex<Board>) { let _ = std.sync.Mutex.into_inner(move board) }
-
 test "keys and clicks reach the screen the way the terminal's own do" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?

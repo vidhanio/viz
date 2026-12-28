@@ -1,0 +1,139 @@
+/// Small apps for tests that need something on the screen, but no daemon.
+namespace viz.desktop
+
+priv fn fixture_thread(id: i64, title: str) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id: viz.types.ThreadId.new(id), title: title.clone(), repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Completed),
+    }
+}
+
+/// A turn that is over.
+priv fn fixture_turn(id: i64, prompt: str, entries: Vec<viz.transcript.Entry>) -> viz.protocol.PastTurn {
+    let at = viz.types.Moment { ms: 0 }
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(id), prompt: prompt.clone(), source: .None, started_at: at, ending: .Some(viz.protocol.Ending { how: .Completed, at }) }
+    viz.protocol.PastTurn { turn, entries: entries.clone() }
+}
+
+fn fixture_change() -> viz.change.Change {
+    viz.change.Change {
+        files: [viz.change.File { path: "src/chart.blood", added: 2, removed: 1 }]
+        patch: "diff --git a/src/chart.blood b/src/chart.blood\n--- a/src/chart.blood\n+++ b/src/chart.blood\n@@ -1,2 +1,3 @@\n-    canvas.clear()\n+    if bounds.empty() { return }\n+    canvas.retain()\n     canvas.paint(bounds)\n"
+    }
+}
+
+/// Two threads, and the first is open. Its second turn, `t2`, reads, runs and edits (`t2-e2`, which is unfolded) before it answers.
+fn talking_app() -> App {
+    let app = App.new("/repo", viz.theme.Palette.standard())
+    app.initial = false
+    app.model.replace_threads([fixture_thread(41, "Smooth chart updates"), fixture_thread(44, "Tighten focus rings")], [])
+    app.model.active = .Some(viz.types.ThreadId.new(41))
+    app.model.tabs = [viz.types.ThreadId.new(41)]
+    app.model.turns = [
+        fixture_turn(1, "Can you trace why the bars flash?", [.Text { text: "The resize handler drops the previous frame. I'll check the paint path." }]),
+        fixture_turn(2, "Keep the last frame and compare the results.", [
+            .Tool { id: acp.ToolCallId.new("read"), act: .Read { path: "src/chart.blood" }, status: .Completed },
+            .Tool { id: acp.ToolCallId.new("run"), act: .Run { command: "just test chart" }, status: .Completed, output: .Some("12 passed in 84 ms") },
+            .Tool { id: acp.ToolCallId.new("edit"), act: .Edit { paths: ["src/chart.blood"] }, status: .Completed, changes: [fixture_change()] },
+            .Text { text: "## Resize results\n\n- Retained the last frame.\n- Skipped empty bounds.\n\n```blood\ncanvas.paint(bounds)\n```\n\nThe frame that was there stays until the next one is painted.${std.text.repeat("\n\nThe same goes for every other chart.", 12)}" },
+        ]),
+    ]
+    app.expanded = ["t2-e2"]
+    app
+}
+
+priv fn fixture_setting(key: str, current: str, values: [str]) -> viz.settings.Setting {
+    viz.settings.Setting {
+        key: key.clone(), name: key.clone(), current: current.clone(), id: key.clone(), control: .Select,
+        choices: [viz.settings.Choice { value: v.clone(), name: v.clone() } for v in values],
+    }
+}
+
+/// The same with the model picker open, for a model with three efforts.
+fn choosing_app() -> App {
+    let app = talking_app()
+    let mock = viz.types.HarnessName.new("mock")
+    app.see_catalogue(.None, viz.protocol.Catalogue {
+        preferred: .Some(mock.clone())
+        offers: [viz.protocol.Offer {
+            harness: viz.protocol.Harness { id: mock, name: "Mock" }
+            settings: .Some([fixture_setting(viz.settings.MODEL, "large", ["large", "mini"]), fixture_setting(viz.settings.EFFORT, "High", ["High", "Medium", "Low"])])
+        }]
+    })
+    app.picker = .Some(PickerState { menu: .Models })
+    app
+}
+
+/// The same, while the agent works on a third turn.
+fn working_app() -> App {
+    let app = talking_app()
+    let turn = fixture_turn(3, "Check the keyboard too.", [.Tool { id: acp.ToolCallId.new("test"), act: .Run { command: "just test keys" }, status: .InProgress }])
+    turn.turn.ending = .None
+    app.model.turns.push(turn)
+    app.model.threads[app.model.current() ?? 0].status = .Some(.Running)
+    app
+}
+
+/// The same with the Git review open, of a branch with a commit and something to commit.
+fn reviewing_app() -> App {
+    let app = talking_app()
+    let head = viz.types.CommitId.new("694ce9baca9a450d236da319bdbac1809b8751d0")
+    app.inspector = .Git
+    app.review = viz.session.client.Review {
+        source: .Some(.Branch), fetched: true, shown: .Change(fixture_change()),
+        checkout: .Some(viz.git.Checkout {
+            linked: false, root: "/repo", upstream: .Some(viz.git.Drift { ahead: 1 }), remote: true, uncommitted: ["src/chart.blood"], staged: false,
+            base: .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1 }, local: true, merged: false, noop: false }),
+            seen: viz.git.Seen { branch: .Some(viz.types.BranchName.new("fix/chart")), head: .Some(head.clone()), tree: viz.git.Tree.new("4b825dc642cb6eb9a060e54bf8d69288fbee4904") },
+            commits: [viz.git.CommitInfo { id: head, summary: "Measure frame retention", at: viz.types.Moment { ms: 0 } }],
+        }),
+    }
+    app
+}
+
+/// Everything that a window shows an icon or a control for: each kind of entry and question, work beside the conversation,
+/// timers, limits, bots, and threads in every state.
+fn crowded_app() -> App {
+    let app = reviewing_app()
+    let at = viz.types.Moment { ms: 0 }
+    let studio = viz.types.MachineName.new("studio")
+    let nova = viz.types.BotName.new("nova")
+    let away = fixture_thread(45, "Refresh snapshots")
+    away.machine = .Some(studio.clone())
+    let child = fixture_thread(46, "Check the keyboard")
+    child.parent = .Some(viz.types.ThreadId.new(41))
+    child.status = .Some(.Running)
+    let failed = fixture_thread(47, "Index the archive")
+    failed.status = .Some(.Failed)
+    let bot = fixture_thread(48, "nova")
+    bot.bot = .Some(nova.clone())
+    app.model.threads.append_move([away, child, failed, bot])
+    app.model.silent = [studio.clone()]
+    app.machines = [studio]
+    let kinds: Vec<viz.tool.Act> = [
+        .Write { path: "notes.md" }, .Search { words: "clear" }, .Find { pattern: "*.blood" }, .List { place: "src" },
+        .Fetch { url: "https://example.org" }, .LookUp { query: "resize" }, .Other { title: "Ask around" },
+    ]
+    let entries: Vec<viz.transcript.Entry> = [.Tool { id: acp.ToolCallId.new("k$i"), act: kinds[i].clone(), status: if i == 0 { .Failed } else { .Completed } } for i in 0..kinds.len()]
+    entries.append_move([
+        .Thought { text: "The canvas clears too early." },
+        .Plan { plan: .Items([acp.PlanStep { content: "Trace", status: .Completed }, acp.PlanStep { content: "Fix", status: .InProgress }, acp.PlanStep { content: "Ship", status: .Pending }]) },
+        .Subagent { id: acp.SessionId.new("audit"), title: .Some("Keyboard audit"), status: .InProgress, messages: [viz.transcript.Message { text: "Checking tab order." }] },
+        .Usage { context: acp.Usage { used: 72840, size: 200000, cost: .Some(acp.Cost { currency: "USD", amount: 1.24 }) } },
+        .Changed { change: fixture_change() },
+        .Question { question: "Publish it?", answer: .Some("Yes") },
+        .System { event: .SessionLost },
+    ])
+    app.model.turns.push(fixture_turn(3, "And the rest?", entries))
+    app.model.background = .Some([viz.protocol.Background { kind: .Terminal, id: "preview", title: "just preview", started_at: at, can_stop: true }])
+    app.model.timers = [viz.protocol.Scheduled {
+        timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: viz.types.ThreadId.new(41), due_at: viz.types.Moment { ms: 60_000 }, repeat: .None, prompt: "Check CI" }, thread: .Some(viz.types.ThreadId.new(41)),
+    }]
+    app.model.quotas = [viz.usage.Quota { provider: .Claude, five_hour: .Some(viz.usage.Window { used_percent: 32, resets_at: .Some(viz.types.Moment { ms: 60_000 }) }), updated_at: at }]
+    app.model.questions = [
+        viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Publish this preview?", kind: .Choice { choices: [acp.Choice { id: acp.ChoiceId.new("once"), name: "Allow once", kind: .AllowOnce }] } },
+        viz.protocol.Question { id: viz.types.QuestionId.new(2), text: "Sign in", kind: .Url { url: "https://example.org/login", elicitation_id: acp.ElicitationId.new("login") } },
+    ]
+    app.asking = viz.session.client.sync_asking(.None, app.model)
+    app
+}

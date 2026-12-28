@@ -1,142 +1,57 @@
 {
-  "now_ms": 1798459200000,
   "dir": "/projects/atlas",
-  "inspector": "session",
-  "more": true,
-  "active": 41,
-  "catalogue": {
-    "revision": 1,
-    "preferred": "codex",
-    "offers": [
+  "world": {
+    "repos": [
       {
-        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "GPT-5.4",
-            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
+        "path": "/projects/atlas",
+        "branch": "fix/chart-resize",
+        "files": {
+          "README.md": "# Atlas\n\nInteractive charting library.\n",
+          "src/chart.blood": "pub fn redraw(bounds: Rect) {\n    canvas.clear()\n    canvas.paint(bounds)\n}\n"
+        }
       }
     ],
-    "machines": ["studio"]
+    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "threads": [
+      { "dir": "/projects/atlas", "title": "Smooth chart updates", "timers": [{ "when": "30m", "prompt": "Check CI results" }] }
+    ],
+    "scenarios": {
+      "Audit the keyboard and keep a preview running.": {
+        "steps": [
+          { "step": "child", "title": "Keyboard audit", "text": "Tab order is right, but Escape leaves the menu open." },
+          { "step": "terminal", "command": "just preview" },
+          { "step": "usage", "used": 72840, "size": 200000, "cost": { "currency": "USD", "amount": 1.24 } },
+          { "step": "chunk", "text": "The preview is running." },
+          { "step": "pause" },
+          { "step": "chunk", "text": " I’ll keep an eye on it." },
+          { "step": "finish" }
+        ]
+      }
+    }
   },
-  "threads": [
-    {
-      "id": 41,
-      "title": "Smooth chart updates",
-      "repo": "/projects/atlas",
-      "cwd": "/projects/atlas",
-      "branch": "fix/chart-resize",
-      "harness": "codex",
-      "settings": [
-        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
-        { "key": "effort", "value": "High", "name": "High" },
-        { "key": "mode", "value": "Build", "name": "Build" }
-      ],
-      "archived": false,
-      "updated_at": 1798459140000,
-      "status": "running",
-      "costs": { "own": {"amount": 1.24, "currency": "USD"}, "tree": [{"amount": 1.57, "currency": "USD"}] }
-    },
-    {
-      "id": 42,
-      "title": "Check keyboard navigation",
-      "repo": "/projects/atlas",
-      "cwd": "/projects/atlas",
-      "branch": "fix/chart-resize",
-      "harness": "codex",
-      "settings": [],
-      "parent": 41,
-      "archived": false,
-      "updated_at": 1798459140000,
-      "status": "running",
-      "costs": { "own": {"amount": 0.33, "currency": "USD"} }
-    },
-    {
-      "id": 43,
-      "title": "Refresh snapshots",
-      "repo": "/projects/prism",
-      "cwd": "/projects/prism",
-      "branch": "fix/chart-resize",
-      "harness": "codex",
-      "settings": [],
-      "machine": "studio",
-      "archived": false,
-      "updated_at": 1798459140000,
-      "status": "completed"
-    }
-  ],
-  "silent": ["studio"],
-  "turns": [
-    {
-      "turn": { "id": 2, "prompt": "Fix resize flicker and check keyboard navigation.", "started_at": 1798459020000 },
-      "entries": [
-        {
-          "kind": "usage",
-          "context": { "used": 72840, "size": 200000, "cost": {"amount": 1.24, "currency": "USD"} }
-        },
-        {
-          "kind": "plan",
-          "steps": [
-            { "content": "Reproduce flicker", "status": "completed" },
-            { "content": "Retain the last frame", "status": "in_progress" },
-            { "content": "Compare snapshots", "status": "pending" }
-          ]
-        },
-        {
-          "kind": "thought",
-          "text": "The canvas clears before the new bounds arrive. Keeping the texture avoids a blank frame."
-        },
-        {
-          "kind": "subagent",
-          "id": "keys",
-          "title": "Keyboard audit",
-          "status": "in_progress",
-          "messages": [{"text": "Checking tab order…"}]
-        },
-        {
-          "kind": "tool",
-          "id": "tests",
-          "act": { "kind": "run", "command": "blood test src/chart_tests.blood" },
-          "status": "in_progress"
-        },
-        { "kind": "text", "text": "The first resize now keeps the chart visible. I’m checking" }
-      ]
-    }
-  ],
-  "followup": { "text": "Include the mobile breakpoint too." },
-  "background": [
-    {
-      "kind": "terminal",
-      "id": "preview",
-      "title": "just preview",
-      "started_at": 1798459080000,
-      "can_stop": true
-    }
-  ],
-  "timers": [{"timer": {"id": 1, "thread": 41, "due_at": 1798461000000, "prompt": "Check CI results"}, "thread": 41}]
+  "steps": [
+    { "do": "click", "name": "Smooth chart updates", "only": "desktop" },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "l", "only": "tui" },
+    { "do": "key", "key": "Enter", "only": "tui" },
+    { "do": "type", "text": "Audit the keyboard and keep a preview running." },
+    { "do": "key", "key": "Enter" },
+    { "do": "click", "name": "Toggle session details", "only": "desktop" },
+    { "do": "see", "text": "Check CI" },
+    { "do": "shot", "name": "01-session" },
+    { "do": "wait", "ms": 720000 },
+    { "do": "see", "text": "just preview" },
+    { "do": "shot", "name": "02-later" },
+    { "do": "resume" },
+    { "do": "shot", "name": "03-running" },
+    { "do": "click", "name": "More", "only": "desktop" },
+    { "do": "key", "key": "o", "mods": ["ctrl"], "only": "tui" },
+    { "do": "shot", "name": "04-more" },
+    { "do": "theme", "dark": false },
+    { "do": "shot", "name": "05-light" },
+    { "do": "theme", "dark": true },
+    { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
+    { "do": "resize", "w": 80, "h": 24, "only": "tui" },
+    { "do": "shot", "name": "06-narrow" }
+  ]
 }

@@ -74,7 +74,7 @@ priv fn quiesce() needs { viz.daemon.Simulation } fails { viz.scene.Error } {
     fail viz.scene.Error { message: "seeding did not settle in $BUDGET beats" }
 }
 
-fn seed(scene: viz.scene.StageScene) needs { viz.client.Daemon, viz.daemon.Simulation } fails { viz.scene.Error } {
+fn seed(scene: viz.scene.Scene) needs { viz.client.Daemon, viz.daemon.Simulation } fails { viz.scene.Error } {
     let world = scene.file.world
     viz.daemon.Simulation.set_scenarios(world.scenarios) catch { e => fail viz.scene.Error { message: "$e" } }
     for blob in scene.images {
@@ -93,6 +93,7 @@ fn seed(scene: viz.scene.StageScene) needs { viz.client.Daemon, viz.daemon.Simul
             let _ = ask(.To { thread, ask: .Send { prompt: prompt.clone() } })?
             quiesce()?
         }
+        for timer in item.timers { let _ = ask(.To { thread, ask: .Remind { when: timer.when.clone(), prompt: timer.prompt.clone() } })? }
         if item.title is .Some(title) { let _ = ask(.To { thread, ask: .Rename { title: title.clone() } })? }
     }
     for spec in world.machines { if spec.offline { viz.daemon.Simulation.set_online(machine_name(spec.name)?, false) } }

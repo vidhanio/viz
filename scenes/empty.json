@@ -1,62 +1,35 @@
 {
-  "now_ms": 1798459200000,
   "dir": "/projects/atlas",
-  "active": 41,
-  "catalogue": {
-    "revision": 1,
-    "preferred": "codex",
-    "offers": [
+  "world": {
+    "repos": [
       {
-        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "GPT-5.4",
-            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
+        "path": "/projects/atlas",
+        "branch": "fix/chart-resize",
+        "files": {
+          "README.md": "# Atlas\n\nInteractive charting library.\n",
+          "src/chart.blood": "pub fn redraw(bounds: Rect) {\n    canvas.clear()\n    canvas.paint(bounds)\n}\n"
+        }
       }
     ],
-    "machines": ["studio"]
+    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "machines": [{ "name": "studio", "repos": [{ "path": "/projects/prism", "files": { "README.md": "# Prism\n" } }] }]
   },
-  "threads": [
-    {
-      "id": 41,
-      "title": "New thread",
-      "repo": "/projects/atlas",
-      "cwd": "/projects/atlas",
-      "branch": "fix/chart-resize",
-      "harness": "codex",
-      "settings": [
-        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
-        { "key": "effort", "value": "High", "name": "High" },
-        { "key": "mode", "value": "Build", "name": "Build" }
-      ],
-      "archived": false,
-      "updated_at": 1798459140000
-    }
+  "steps": [
+    { "do": "see", "text": "No threads yet", "only": "desktop" },
+    { "do": "see", "text": "/projects/atlas" },
+    { "do": "shot", "name": "01-dark" },
+    { "do": "theme", "dark": false },
+    { "do": "shot", "name": "02-light" },
+    { "do": "theme", "dark": true, "mono": true },
+    { "do": "shot", "name": "03-mono" },
+    { "do": "theme", "dark": true },
+    { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
+    { "do": "resize", "w": 80, "h": 24, "only": "tui" },
+    { "do": "shot", "name": "04-narrow" },
+    { "do": "resize", "w": 1440, "h": 920, "only": "desktop" },
+    { "do": "resize", "w": 140, "h": 40, "only": "tui" },
+    { "do": "type", "text": "/re" },
+    { "do": "see", "text": "Rename thread" },
+    { "do": "shot", "name": "05-commands" }
   ]
 }

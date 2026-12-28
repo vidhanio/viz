@@ -263,7 +263,6 @@ test "harnesses, models, efforts, modes, options, presets, machines, repos, bran
 
     // Static choices & files.
     assert vals(complete_with(spec, ["completions", ""], 1, sample_snapshot())) == ["bash", "zsh", "fish", "nushell"]
-    assert vals(complete_with(spec, ["desktop", "capture", "--theme", ""], 3, sample_snapshot())) == ["dark", "light"]
     assert vals(complete_with(spec, ["send", "--attach", ""], 2, sample_snapshot())) == ["notes.txt", "my notes.txt", "src/", "docs/"]
 }
 

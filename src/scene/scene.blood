@@ -1,95 +1,136 @@
-/// A workspace as a client would see it, written down as JSON. `scenes/` has examples. Both clients show the same file, so
-/// a picture of either one can be taken without a daemon, a harness or a clock.
-///
-/// Most fields hold what the daemon would send, in the same words as on the wire. Only `now_ms` and `dir` have to be there.
-/// Times are in milliseconds since 1970, and `now_ms` is what the clock says.
+/// A scene is a small world and what happens in it, written down as JSON: `world` is what is there to begin with, and `steps`
+/// are what a person does and what goes on around them. `scenes/` has examples. Stage plays the same scene in any client,
+/// against a real daemon in memory.
 namespace viz.scene
 
-/// What a scene file holds.
-@derive(std.Json)
+/// What a scene file holds. Only what differs from the defaults has to be in it.
+@derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields: true)
 pub struct File {
-    pub now_ms: i64
-    /// The directory viz was opened in.
-    pub dir: str
-    /// Pictures of it are taken in a small window unless a size is asked for.
-    pub narrow: bool = false
-    /// The pane on the right.
-    pub inspector: Inspector = .Closed
-    /// A menu that lies over the workspace.
-    pub overlay: Option<Overlay> = .None
-    /// Whether thoughts, plans and long changes are shown in full.
-    pub details: bool = false
-    /// Whether the session pane shows everything it knows.
-    pub more: bool = false
-    /// Tools whose output is shown.
-    pub expanded: Vec<Place> = []
-    /// The open thread. Without one it is a new thread.
-    pub active: Option<viz.types.ThreadId> = .None
-    pub catalogue: viz.protocol.Catalogue = viz.protocol.Catalogue {}
-    pub threads: Vec<viz.protocol.Thread> = []
-    /// Machines that can't be heard.
-    pub silent: Vec<viz.types.MachineName> = []
-    pub turns: Vec<viz.protocol.PastTurn> = []
-    pub questions: Vec<viz.protocol.Question> = []
-    pub followup: Option<viz.protocol.Written> = .None
-    pub commands: Vec<acp.AvailableCommand> = []
-    pub background: Option<Vec<viz.protocol.Background>> = .None
+    /// What the clock says to begin with, in milliseconds since 1970. It only moves on by `wait`.
+    pub now_ms: i64 = 1_798_459_200_000
+    /// The directory viz is opened in.
+    pub dir: str = "/projects/atlas"
+    /// Decides who gets to act first where that is open.
+    pub seed: u64 = 1
+    pub world: WorldSpec = WorldSpec {}
+    pub steps: Vec<Step> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct WorldSpec {
+    pub repos: Vec<RepoSpec> = []
+    /// Codex alone if there are none.
+    pub harnesses: Vec<HarnessSpec> = []
+    /// The first of them unless it says otherwise.
+    pub default_harness: Option<str> = .None
+    /// Other machines, which have the same harnesses.
+    pub machines: Vec<MachineSpec> = []
     pub quotas: Vec<viz.usage.Quota> = []
-    pub timers: Vec<viz.protocol.Scheduled> = []
-    pub bots: Vec<BotFiles> = []
-    pub checkout: Option<viz.git.Checkout> = .None
-    /// What the Git pane compares, and what came of it.
-    pub source: Option<viz.session.client.ReviewSource> = .None
-    pub change: Option<viz.change.Change> = .None
-    /// The pictures that turns attach or show.
+    pub bots: Vec<viz.protocol.BotSpec> = []
+    pub threads: Vec<ThreadSeed> = []
+    /// What an agent does for a prompt. It repeats one that isn't here.
+    pub scenarios: Map<str, acp.Scenario> = Map.new()
+    /// Pictures for `paste_image`.
     pub images: Vec<Picture> = []
 }
 
-/// The pane on the right. `bot` is about the bot whose thread is open.
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum Inspector { Closed, Session, Git, Bot }
-
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum Overlay { Commands, Threads, Models, Machines }
-
-/// An entry, by where it is in its turn.
-@derive(Copy, Eq, Show, std.Json)
+/// A repository with one commit of `files`, then `commits`, and `dirty` files that aren't committed.
+@derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields: true)
-pub struct Place { pub turn: viz.types.TurnId, pub entry: u64 }
+pub struct RepoSpec {
+    pub path: str
+    pub branch: str = "main"
+    pub files: Map<str, str> = Map.new()
+    pub commits: Vec<CommitSpec> = []
+    pub dirty: Map<str, str> = Map.new()
+}
 
-/// A bot, with what it has on disk.
-@derive(Eq, Show, std.Json)
+@derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields: true)
-pub struct BotFiles { pub bot: viz.protocol.Bot, pub identity: str = "", pub memory: str = "" }
+pub struct CommitSpec {
+    pub message: str
+    pub files: Map<str, str> = Map.new()
+}
 
-/// A picture: its bytes in `base64`, or a `path` as seen from the scene's directory. Turns know it by the SHA-256 of its bytes.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct HarnessSpec {
+    pub id: str
+    pub name: str
+    pub brand: Option<str> = .None
+    /// What sets its script apart, like `--v1` or `--blind`.
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct MachineSpec {
+    pub name: str
+    pub repos: Vec<RepoSpec> = []
+    /// Whether it can't be heard once its threads are there.
+    pub offline: bool = false
+}
+
+/// A thread from before viz was opened. Its prompts were sent one by one, and played as far as they go.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct ThreadSeed {
+    pub dir: str
+    pub machine: Option<str> = .None
+    pub harness: Option<str> = .None
+    pub title: Option<str> = .None
+    pub prompts: Vec<str> = []
+    pub timers: Vec<TimerSeed> = []
+}
+
+/// A prompt for later: `when` is `1h30m` or `2027-01-05 09:00`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct TimerSeed { pub when: str, pub prompt: str }
+
+/// A picture: its bytes in `base64`, or a `path` as seen from the scene's directory.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields: true)
 pub struct Picture { pub name: str, pub base64: Option<str> = .None, pub path: Option<str> = .None }
 
-/// A scene, ready for a client to show.
-pub struct Snapshot {
+/// One thing that is done, or looked for. Clients differ in their keys and names, so a step may be for `only` one of them.
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Step {
+    /// Clicks the control called `name`. `scope` is what is said beside the one that is meant, and `nth` counts from 0.
+    Click { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, only: Option<Surface> = .None }
+    Key { key: str, mods: Vec<Mod> = [], only: Option<Surface> = .None }
+    Type { text: str, only: Option<Surface> = .None }
+    Paste { text: str, only: Option<Surface> = .None }
+    /// Pastes one of the world's `images`.
+    PasteImage { name: str, only: Option<Surface> = .None }
+    Wheel { dy: f32, at: Option<str> = .None, only: Option<Surface> = .None }
+    /// In points for the desktop, and in cells for the terminal.
+    Resize { w: u32, h: u32, only: Option<Surface> = .None }
+    Theme { dark: bool, mono: bool = false }
+    Wait { ms: u64 }
+    /// Has the agent of `thread` go on from its `pause`, or every agent.
+    Resume { thread: Option<i64> = .None }
+    Online { machine: str, online: bool }
+    See { text: str, only: Option<Surface> = .None }
+    Hide { text: str, only: Option<Surface> = .None }
+    /// The step before led to this error. Any other error fails the scene.
+    ExpectError { text: str }
+    /// Where `capture` takes a picture.
+    Shot { name: str }
+}
+
+/// A scene that was read, with its pictures.
+pub struct Scene {
     /// What the file is called, without `.json`.
     pub name: str
-    pub dir: str
-    pub now: viz.types.Moment
-    pub narrow: bool
-    pub inspector: Inspector
-    pub overlay: Option<Overlay>
-    pub details: bool
-    pub more: bool
-    pub expanded: Vec<Place>
-    pub catalogue: viz.protocol.Catalogue
-    pub model: viz.session.Model
-    pub review: viz.session.client.Review
-    pub bots: Vec<BotFiles>
+    pub file: File
     pub images: Vec<viz.blobs.Blob>
 }
 
-/// What is wrong with a scene, as a single line.
+/// What is wrong with a scene.
 @derive(Eq)
 pub struct Error { pub message: str }
 
@@ -97,25 +138,17 @@ impl std.Show for Error {
     fn show(x: Self, mut s: str) { s.push(x.message) }
 }
 
-/// The menu to open over the workspace.
-pub fn Overlay.menu(o: Overlay) -> viz.session.client.Menu {
-    match o { .Commands => .Commands, .Threads => .Threads, .Models => .Models, .Machines => .Machines }
-}
-
-/// The bot whose thread is open.
-pub fn Snapshot.bot(s: Snapshot) -> Option<BotFiles> {
-    if s.model.active is .None { return .None }
-    s.bots.find({ one => one.bot.thread == s.model.active })
-}
+/// The most bytes a scene on stdin may have.
+priv const LONGEST: u64 = 64 * 1024 * 1024
 
 /// Reads the scene at `path`, or from stdin if that is `-`.
-pub fn load(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+pub fn load(path: str) -> Scene needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     if path == "-" {
         let text = try { std.sys.Stdio.read_all_bytes(LONGEST)?.to_str()? } catch {
             std.sys.IoError { kind, .. } => fail Error { message: "stdin: ${kind.message()}" }
             std.Malformed { .. } => fail Error { message: "stdin: not valid UTF-8" }
         }
-        return read("stdin", ".", text)?
+        return parse("stdin", ".", text)?
     }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
@@ -123,7 +156,7 @@ pub fn load(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Stdio } fails { E
     }
     let file = std.path.file_name_view(path) ?? path
     let name = file.strip_suffix(".json") ?? file.to_owned()
-    read(name, std.path.parent(path) ?? ".", text) catch { Error { message } => fail Error { message: "$path: $message" } }
+    parse(name, std.path.parent(path) ?? ".", text) catch { Error { message } => fail Error { message: "$path: $message" } }
 }
 
 /// The scenes in `dir`, by name.
@@ -135,10 +168,8 @@ pub fn list(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     [std.path.join(dir, name) for name in names]
 }
 
-/// The most bytes a scene on stdin may have.
-priv const LONGEST: u64 = 64 * 1024 * 1024
-
-priv fn read(name: str, dir: str, text: str) -> Snapshot needs { std.sys.Fs } fails { Error } {
+/// Reads a scene called `name` from `text`. Its pictures are found from `dir`.
+pub fn parse(name: str, dir: str, text: str) -> Scene needs { std.sys.Fs } fails { Error } {
     let file = std.json.decode<File>(text) catch {
         std.json.Bad { at, field, expected, found } => {
             let line = 1u64
@@ -146,8 +177,11 @@ priv fn read(name: str, dir: str, text: str) -> Snapshot needs { std.sys.Fs } fa
             fail Error { message: "line $line: ${field ?? "scene"}: expected $expected, found $found" }
         }
     }
-    let images = pictures(file.images, dir)?
-    snapshot(name, file, images)?
+    for (key, scenario) in file.world.scenarios.entries() {
+        if !scenario.valid() { fail Error { message: "world.scenarios.$key: an agent can't play that" } }
+    }
+    let images = pictures(file.world.images, dir)?
+    Scene { name: name.clone(), file, images }
 }
 
 priv fn pictures(all: [Picture], dir: str) -> Vec<viz.blobs.Blob> needs { std.sys.Fs } fails { Error } {
@@ -167,39 +201,5 @@ priv fn pictures(all: [Picture], dir: str) -> Vec<viz.blobs.Blob> needs { std.sy
         if !viz.blobs.is_picture(blob.mime) { fail Error { message: "${one.name}: not a picture" } }
         out.push(blob)
     }
-    out
-}
-
-/// Checks that the parts of a scene fit together, as the daemon would have seen to.
-priv fn snapshot(name: str, file: File, move images: Vec<viz.blobs.Blob>) -> Snapshot fails { Error } {
-    if file.active is .Some(id) && !file.threads.any({ t => t.id == id }) { fail Error { message: "active: there is no thread $id" } }
-    if file.active is .None && !file.turns.is_empty() { fail Error { message: "turns: they need an active thread" } }
-    let known = [viz.blobs.Digest.of(one.bytes) for one in images]
-    for past in file.turns {
-        let asked = past.turn.asked()
-        if !asked.is_sound() { fail Error { message: "turn ${past.turn.id}: its anchors don't fit the prompt" } }
-        for digest in asked.digests() {
-            if !known.contains(digest) {
-                let have = std.text.join(["${images[i].name ?? "image"} is ${known[i]}" for i in 0..known.len()], ", ")
-                fail Error { message: "turn ${past.turn.id}: no image is $digest${if have.is_empty() { "" } else { " ($have)" }}" }
-            }
-        }
-    }
-    let model = viz.session.Model {
-        active: file.active, tabs: if file.active is .Some(id) { [id] } else { [] }, threads: file.threads.clone(), silent: file.silent.clone(),
-        turns: file.turns.clone(), questions: file.questions.clone(), followup: file.followup.clone(), commands: file.commands.clone(),
-        background: file.background.clone(), quotas: file.quotas.clone(), timers: file.timers.clone(),
-        waiting: [t.id for t in file.threads if t.waiting],
-    }
-    let now = viz.types.Moment { ms: file.now_ms }
-    let review = viz.session.client.Review {
-        source: file.source, checkout: file.checkout.clone(), fetched: true, looked_at: now,
-        shown: if file.change is .Some(change) { .Change(change.clone()) } else { .Nothing },
-    }
-    let out = Snapshot {
-        name: name.clone(), dir: file.dir.clone(), now, narrow: file.narrow, inspector: file.inspector, overlay: file.overlay, details: file.details,
-        more: file.more, expanded: file.expanded.clone(), catalogue: file.catalogue.clone(), model, review, bots: file.bots.clone(), images,
-    }
-    if file.inspector is .Bot && out.bot() is .None { fail Error { message: "inspector: the active thread belongs to no bot" } }
     out
 }

@@ -310,7 +310,10 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
             v.text("lbl", "Thinking", lbl)
             if !open {
                 let pre = v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint) })
-                v.text_box("pre", preview, .Fill, .Hug, pre)
+                // The tile, the chevron, the gaps around them and the row's own padding.
+                let room = reply_width(s) - v.measure_text("Thinking", font_ui_medium()) - 76.0
+                v.text("pre", fit_label(mut v, preview, font_ui(), room), pre)
+                v.spacer("sp", .Fill, .Hug)
             } else {
                 v.spacer("sp", .Fill, .Hug)
             }

@@ -277,9 +277,12 @@ priv fn on_desk(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
     cmds
 }
 
+/// Without a host every letter is laid out as wide as `View.measure_text` then says it is.
+priv const LETTERS: ui.OutlineText = ui.OutlineText { advance: 7.8 }
+
 priv fn CpuDesk.paint(mut d: CpuDesk) {
     let shell = ui.FakeShell {}
-    let _ = d.scene.step_with(d.app, mut shell, ui.OutlineText {}, draw)
+    let _ = d.scene.step_with(d.app, mut shell, LETTERS, draw)
 }
 
 priv fn CpuDesk.send(mut d: CpuDesk, move msg: Msg) { ui.dispatch_with(mut d.scene, mut d.app, move msg, draw, on_desk) }

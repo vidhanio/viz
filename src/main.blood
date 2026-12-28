@@ -10,7 +10,7 @@ priv const EXIT_NOT_CONFIGURED: u8 = 6
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, pty.PtySys, ui.terminal.KittyTransferSys } {
         let raw = std.os.args()
-        let (typed, json): (viz.command.Cli, bool) = if raw.is_empty() { (.Tui { action: .Open }, false) } else {
+        let (typed, json): (viz.command.Cli, bool) = if raw.is_empty() { (.Tui, false) } else {
             let given = cli.parse_versioned<viz.command.Typed>("viz", viz.types.VERSION, raw) catch { usage => return misused(usage, raw) }
             (given.command.clone(), given.json)
         }
@@ -24,10 +24,6 @@ pub fn main() -> u8 {
             if typed is .Complete { cursor, words } {
                 return complete_cli(words, cursor)
             }
-            if typed is .Tui { action: .Preview { scene } } { return preview(false, scene)? }
-            if typed is .Desktop { action: .Preview { scene } } { return preview(true, scene)? }
-            if typed is .Tui { action: .Capture { shot, format } } { return capture(false, shot, format)? }
-            if typed is .Desktop { action: .Capture { shot } } { return capture(true, shot, .Some(.Png))? }
             let data = state_dir()
             if typed is .Logs { last, thread } {
                 let found = viz.journal.read(data, thread, last ?? 50)?
@@ -54,8 +50,8 @@ pub fn main() -> u8 {
             }
             let dir = std.path.resolve(".")?
             provide { viz.client.Daemon.Socket(socket) } {
-                if typed is .Tui { .. } { return tui(dir)? }
-                if typed is .Desktop { action: .Open { thread } } { return desktop(dir, thread)? }
+                if typed is .Tui { return tui(dir)? }
+                if typed is .Desktop { thread } { return desktop(dir, thread)? }
                 viz.command.run(typed, viz.command.Here { dir, thread: own_thread() }, json)?
             }
         } catch {
@@ -66,7 +62,6 @@ pub fn main() -> u8 {
             viz.client.Error.Unreachable { why } => report("unreachable", "couldn't get to $why", json, 1, journald)
             viz.client.Error.Foreign => report("foreign", "the daemon speaks another protocol; update viz here or there, and restart it", json, 1, journald)
             viz.client.Error.Refused { why } | viz.command.Refused { why } => report("refused", why, json, 1, journald)
-            viz.scene.Error { message } => report("scene", message, json, 1, journald)
             viz.config.Error { message } => report("config", "config: $message", json, EXIT_NOT_CONFIGURED, journald)
             systemd.BadActivation { message } => report("config", "socket activation: $message", json, EXIT_NOT_CONFIGURED, journald)
             viz.daemon.AlreadyServing {} => report("refused", "another viz is serving this directory", json, 1, journald)
@@ -228,126 +223,4 @@ priv fn report(kind: str, message: str, json: bool = false, code: u8 = 1, journa
     let prefix = if journald { systemd.syslog_prefix(.Error) } else { "" }
     std.sys.Stdio.eprintln(if json { viz.command.failure(kind, message) } else { "${prefix}viz: ${terminal.sanitize(message)}" })
     code
-}
-
-/// One picture in the manifest of a directory of them.
-@derive(std.Json)
-priv struct Frame {
-    scene: str
-    theme: str
-    width: u64
-    height: u64
-    file: str
-    audit: Vec<str>
-}
-
-/// How large to show a scene. `None` if `size` isn't one.
-priv fn dimensions(size: Option<str>, desktop: bool, narrow: bool) -> Option<(u64, u64)> {
-    let .Some(raw) = size else {
-        return .Some(match (desktop, narrow) { (true, false) => (1440, 920), (true, true) => (760, 720), (false, false) => (140, 34), (false, true) => (80, 24) })
-    }
-    let pair = raw.split("x")
-    if pair.len() != 2 { return .None }
-    let w = std.num.parse_u64(pair[0]) ?? 0
-    let h = std.num.parse_u64(pair[1]) ?? 0
-    let fits = if desktop { w >= 320 && h >= 240 && w <= 8192 && h <= 8192 } else { w >= 28 && h >= 8 && w <= 1000 && h <= 500 }
-    if fits { .Some((w, h)) } else { .None }
-}
-
-priv fn bad_size(size: Option<str>, desktop: bool) -> u8 needs { std.sys.Stdio } {
-    report("usage", "--size ${size ?? ""}: expected WxH, ${if desktop { "from 320x240 to 8192x8192 points" } else { "from 28x8 to 1000x500 cells" }}", false, 2)
-}
-
-priv fn palette_of(shade: viz.command.Shade) -> viz.theme.Palette { match shade { .Dark => viz.theme.Palette.standard(), .Light => viz.theme.Palette.light() } }
-
-/// Shows a scene until it is closed.
-priv fn preview(on_desktop: bool, args: viz.command.SceneArgs) -> u8
-    needs {
-        ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
-        terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
-    }
-    fails { viz.scene.Error }
-{
-    let snap = viz.scene.load(args.scene)?
-    let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
-    let palette = palette_of(args.look.theme ?? .Dark)
-    if on_desktop {
-        if !viz.desktop.preview(snap, palette, w, h) { return report("io", "couldn't open a window") }
-        return 0
-    }
-    // Without a size it fills the terminal.
-    let most: Option<(u16, u16)> = if args.look.size is .Some { .Some((w.to_u16(), h.to_u16())) } else { .None }
-    provide { viz.screen.Tty.Device } { viz.screen.preview(snap, palette, most) }
-}
-
-/// Takes a picture of a scene, or of every one in a directory. Says what their layouts do wrong, and fails if anything.
-priv fn capture(on_desktop: bool, args: viz.command.CaptureArgs, format: Option<viz.command.Format>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets } fails { std.sys.IoError, viz.scene.Error }
-{
-    let bulk = args.scene != "-" && (std.sys.Fs.stat(args.scene) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "${args.scene}: ${kind.message()}" } }).kind is .Dir
-    let out = args.out ?? "-"
-    if bulk && out == "-" { return report("usage", "say which directory to write the pictures of ${args.scene} to", false, 2) }
-    let kind: viz.command.Format = format ?? if bulk || out == "-" { .Txt } else if out.ends_with(".png") { .Png } else if out.ends_with(".ansi") { .Ansi } else { .Txt }
-    if out == "-" && kind is .Png && std.sys.Stdio.is_tty(1) { return report("usage", "a PNG can't be shown here; say where to write it, or pipe it on", false, 2) }
-    if !bulk {
-        let snap = viz.scene.load(args.scene)?
-        let shade = args.look.theme ?? .Dark
-        let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
-        let .Some(audit) = shoot(on_desktop, snap, shade, w, h, kind, out)? else { return report("io", "couldn't render ${args.scene}") }
-        for issue in audit { std.sys.Stdio.eprintln("viz: ${args.scene}: $issue") }
-        return if audit.is_empty() { 0 } else { 1 }
-    }
-    let shades: Vec<viz.command.Shade> = if args.look.theme is .Some(one) { [one] } else { [.Dark, .Light] }
-    let extension = match kind { .Png => "png", .Txt => "txt", .Ansi => "ansi" }
-    let frames: Vec<Frame> = []
-    for path in viz.scene.list(args.scene)? {
-        let snap = viz.scene.load(path)?
-        let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
-        for shade in shades {
-            let theme = match shade { .Dark => "dark", .Light => "light" }
-            let file = if shades.len() > 1 { "$theme/${snap.name}.$extension" } else { "${snap.name}.$extension" }
-            let to = std.path.join(out, file)
-            std.sys.Fs.make_dir_all(std.path.parent(to) ?? out)?
-            let .Some(audit) = shoot(on_desktop, snap, shade, w, h, kind, to)? else { return report("io", "couldn't render $path ($theme)") }
-            for issue in audit { std.sys.Stdio.eprintln("viz: $path ($theme): $issue") }
-            frames.push(Frame { scene: snap.name.clone(), theme, width: w, height: h, file, audit })
-        }
-    }
-    std.sys.write_text(std.path.join(out, "manifest.json"), std.json.encode(frames))?
-    if frames.any({ one => !one.audit.is_empty() }) { 1 } else { 0 }
-}
-
-/// Writes one picture to `out`, and says what its layout does wrong. `None` if there is no picture.
-priv fn shoot(on_desktop: bool, snap: viz.scene.Snapshot, shade: viz.command.Shade, w: u64, h: u64, kind: viz.command.Format, out: str) -> Option<Vec<str>>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets } fails { std.sys.IoError }
-{
-    let palette = palette_of(shade)
-    if on_desktop {
-        if !write_png(out, { path => viz.desktop.capture(snap, palette, w, h, path) })? { return .None }
-        return .Some(viz.desktop.audit(snap, palette, w, h))
-    }
-    let shot = viz.screen.capture(snap, palette, w.to_u16(), h.to_u16())
-    if kind is .Png {
-        if !write_png(out, { path => shot.png(path) })? { return .None }
-    } else {
-        let text = if kind is .Ansi { shot.ansi() } else { shot.text() }
-        if out == "-" { std.sys.Stdio.write_out(text)? } else { std.sys.write_text(out, text)? }
-    }
-    .Some(shot.issues.clone())
-}
-
-/// Windows only write pictures to files, so one for stdout goes by way of a private directory.
-priv fn write_png(out: str, draw: |str| -> bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
-    if out != "-" { return draw(out) }
-    let name = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return false }
-    let dir = std.path.join(std.sys.temp_dir(), "viz-${std.enc.hex_str(name)}")
-    std.sys.Fs.create_dir_mode(dir, 0o700)?
-    let path = std.path.join(dir, "scene.png")
-    // Gone before anything is written: whoever reads stdout may stop, which ends this program.
-    let png: std.Result<Vec<u8>, std.sys.IoError> = if draw(path) { try std.sys.Fs.read(path) } else { .Ok([]) }
-    std.sys.Fs.remove_tree(dir)?
-    let bytes = png?
-    if bytes.is_empty() { return false }
-    std.sys.Stdio.write_out(bytes)?
-    true
 }

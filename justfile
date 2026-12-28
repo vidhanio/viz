@@ -41,8 +41,10 @@ check-names:
 [private]
 check-dag:
     graph=$(blood map src --deps) && ! grep -q '^cycle:' <<<"$graph"
-    ! grep -rnE 'viz\.(daemon|store|workspace|desktop|screen|command)\.' src/scene
-    ! grep -rnE --include='*.blood' --exclude='*_tests.blood' 'viz\.(daemon|store|workspace)\.' src/screen src/command src/desktop
+    ! grep -rnE 'viz\.(daemon|store|workspace|desktop|screen|command|stage)\.' src/scene
+    ! grep -rnE --include='*.blood' --exclude='*_tests.blood' 'viz\.(daemon|store|workspace|stage)\.' src/screen src/command src/desktop
+    ! grep -rnE 'viz\.stage\.' src/main.blood
+    ! grep -rnE 'viz\.scene\.' src/main.blood
 
 # Verify unit tests sit beside their modules and do not pull in the daemon
 [private]
@@ -57,11 +59,12 @@ check-beside:
 # Check repository layout invariants
 structure: check-names check-dag check-beside
 
-# Build viz and the fake harness into OUT
+# Build viz, the fake harness and stage into OUT
 build out=built:
     mkdir -p .blood {{ out }}
     flock .blood/build.lock blood build viz.main -o {{ out }}/viz
     flock .blood/build.lock blood build fake_agent.main -o {{ out }}/harness
+    flock .blood/build.lock blood build viz.stage.main -o {{ out }}/stage
 
 [private]
 test-ssh-only out=built:
@@ -98,10 +101,14 @@ seeds *args:
 # Run the deep gate (dev tests + sanitizers + 50 seeds)
 gate-deep: gate test-dev asan tsan seeds
 
-# Run `viz tui` on a scene (pass e.g. `preview scenes/working.json`, `capture scenes OUT --format png`)
-tui *args='capture scenes/conversation.json': build
-    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/viz tui {{args}}
+# Play scenes in both clients (pass e.g. `test scenes`, `capture scenes OUT`, `preview scenes/working.json --surface tui`)
+stage *args: build
+    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/stage {{args}}
 
-# Run `viz desktop` on a scene (pass e.g. `preview scenes/working.json`, `capture scenes OUT`)
-desktop *args='preview scenes/conversation.json': build
-    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/viz desktop {{args}}
+# Play a scene in the terminal client (pass e.g. `preview scenes/working.json --surface tui`)
+tui *args='test scenes/conversation.json --surface tui': build
+    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/stage {{args}}
+
+# Play a scene in the desktop client (pass e.g. `capture scenes/working.json OUT --surface desktop`)
+desktop *args='preview scenes/conversation.json --surface desktop': build
+    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/stage {{args}}

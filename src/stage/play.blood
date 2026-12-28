@@ -1,0 +1,78 @@
+/// What a scene's world is made of, and how its steps are played in one of the clients.
+namespace viz.stage
+
+/// How a scene is played: in which client, and whether in the light palette. With `out` its pictures are written there. If it
+/// is `live`, it plays on the screen and is then handed over.
+struct Job { surface: viz.scene.Surface, light: bool = false, out: Option<str> = .None, live: bool = false }
+
+bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
+/// What each machine has to itself. The links are those of the machines before it.
+bundle Machine = {
+    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+    viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty,
+}
+
+/// How many other machines a scene may have. Databases can only be provided where a program or test begins, so each of them
+/// is spelled out there.
+priv const MOST_MACHINES: u64 = 2
+
+/// Puts the files of the machine at `index` where they belong, and says who it is. One that the scene doesn't have is there
+/// all the same, but nobody knows of it.
+fn prepare_remote(scene: viz.scene.Scene, index: u64) -> (viz.types.MachineName, viz.config.Config)
+    needs { std.sys.Fs, std.sim.ClockCtrl } fails { viz.scene.Error }
+{
+    let world = scene.file.world
+    let config = configuration(world, false)?
+    if index >= world.machines.len() { return (machine_name("nobody-$index")?, config) }
+    prepare(world.machines[index].repos, scene.file.now_ms)?
+    (machine_name(world.machines[index].name)?, config)
+}
+
+/// The same for the machine that viz is opened on.
+fn prepare_local(scene: viz.scene.Scene) -> viz.config.Config
+    needs { std.sys.Fs, std.sim.ClockCtrl } fails { viz.scene.Error }
+{
+    let world = scene.file.world
+    if world.machines.len() > MOST_MACHINES { fail viz.scene.Error { message: "world.machines: at most $MOST_MACHINES" } }
+    prepare(world.repos, scene.file.now_ms)?
+    configuration(world, true)?
+}
+
+/// Plays `scene` against the daemon there is. Windows, fonts and pictures are the host's.
+fn play(scene: viz.scene.Scene, job: Job) -> RunReport
+    needs {
+        viz.client.Daemon, viz.daemon.Simulation, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random,
+        std.tasks.Tasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets,
+    }
+    fails { viz.scene.Error }
+{
+    seed(scene)?
+    let dir = scene.file.dir
+    let palette = if job.light { viz.theme.Palette.light() } else { viz.theme.Palette.standard() }
+    match (job.surface, job.live) {
+        (.Desktop, true) => {
+            let live = viz.desktop.LiveDesktop.open(dir, palette)?
+            match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None)? } } {
+                .Ok(report) => { live.interact()?; report }
+                .Err(e) => { live.close(); fail e }
+            }
+        }
+        (.Desktop, false) => {
+            if job.out.is_some() { provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out)? } }
+            provide { viz.desktop.CpuSeat(dir, palette) } { run_scene(scene, .None)? }
+        }
+        (.Tui, true) => provide { viz.screen.Tty.Device } {
+            let live = viz.screen.LiveTui.open(dir, palette)?
+            match try { provide { viz.screen.LiveTuiSeat(live) } { run_scene(scene, .None)? } } {
+                .Ok(report) => { provide { viz.herdr.Herdr.None } { live.interact()? }; report }
+                .Err(e) => { live.close(); fail e }
+            }
+        }
+        // What it tells the terminal is for nobody.
+        (.Tui, false) => provide { viz.screen.Tty.Memory("", []) } {
+            if job.out.is_some() { provide { viz.screen.TuiCaptureSeat(dir, palette) } { return run_scene(scene, job.out)? } }
+            provide { viz.screen.TuiSeat(dir, palette) } { run_scene(scene, .None)? }
+        }
+    }
+}

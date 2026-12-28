@@ -49,11 +49,11 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
 {
     let s = begin(dir)?
     if theme_note is .Some(message) { s.toast = .Some(.Bad(message.clone())) }
-    show(move s, palette, true, .None)
+    show(move s, palette)
 }
 
-/// Shows `s` until it is closed, in no more than `most` columns and rows. If it is `live` it hears the daemon's news.
-fn show(move s: Screen, palette: viz.theme.Palette, live: bool, most: Option<(u16, u16)>) -> u8
+/// Shows `s` until it is closed.
+fn show(move s: Screen, palette: viz.theme.Palette) -> u8
     needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random, std.tasks.Tasks, viz.client.Daemon }
 {
     let cfg = tui.RunConfig { title: "viz" }
@@ -73,7 +73,7 @@ fn show(move s: Screen, palette: viz.theme.Palette, live: bool, most: Option<(u1
         let waker = wake.waker()
         let result = 1i32
         scope {
-            let listener = fork { if live { follow(messages, waker) } }
+            let listener = fork { follow(messages, waker) }
             let reporter = fork { viz.herdr.follow(changes) }
             // One may wait for a remote while the other commits.
             let runner = fork { run_errands(errands, messages, waker) }
@@ -82,7 +82,7 @@ fn show(move s: Screen, palette: viz.theme.Palette, live: bool, most: Option<(u1
             loop {
                 let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
                 rt.set_theme(painted(palette, caps.color))
-                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands, most)
+                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands)
                 if !std.mem.replace(mut s.editing, false) { break }
                 write_outside(mut s)
             }
@@ -108,7 +108,7 @@ priv const HOST_TICK_IDLE_NS: u64 = 60_000_000_000
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
-    errands: std.sync.Channel<Errand>, most: Option<(u16, u16)>,
+    errands: std.sync.Channel<Errand>,
 ) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
     let h = tui.open_host(cfg)
     if !h.is_tty() { return terminal.Host.close(move h) }
@@ -131,9 +131,6 @@ priv fn run_screen(
         let (rx_quit, rx_dirty, more_rx) = drain_messages(messages, mut s, changes)
         if rx_dirty { rt.mark_dirty() }
         if rx_quit { break }
-        if most is .Some((w, h)) && (rt.grid.cols > w.to_u64() || rt.grid.rows > h.to_u64()) {
-            rt.resize(std.num.min(rt.grid.cols, w.to_u64()).to_u16(), std.num.min(rt.grid.rows, h.to_u64()).to_u16())
-        }
         s.want_pictures()
         for errand in std.mem.take(mut s.errands) { let _ = errands.send(errand.clone()) }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }

@@ -180,10 +180,15 @@ priv fn question_footer(a: viz.session.client.Asking, mut v: tui.View<Msg>, widt
             v.text("Decline", foreground: ink(v, .Danger))
         }
         v.on_click(.AnswerAct(.Decline))
-        if width >= 54 {
+        // What there is no room for in full is on the buttons too, except for the arrows.
+        let buttons = (if last { "[Submit]" } else { "[Continue]" }).len() + (if multi { 2 * ("‹ Prev".str_width() + 2) } else { 0 }) + "Decline".len() + 2
+        let room = std.u64.saturating_sub(width, buttons + 4)
+        let hints: [str] = if a.typing() { ["enter submit · esc decline"] }
+            else if multi { ["↑↓ pick · tab next · enter ok · esc decline", "↑↓ pick"] }
+            else { ["↑↓ pick · enter ok · esc decline", "↑↓ pick"] }
+        if hints.find_index({ one => one.str_width() <= room }) is .Some(at) {
             v.spacer(.Fill, cells(1))
-            let hint = if a.typing() { "enter submit · esc decline" } else if multi { "↑↓ pick · tab next · enter ok · esc decline" } else { "↑↓ pick · enter ok · esc decline" }
-            v.text(hint, foreground: ink(v, .Faint))
+            v.text(hints[at], foreground: ink(v, .Faint))
         }
     }
 }

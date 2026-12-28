@@ -19,15 +19,17 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
             } else if s.model.current() is .Some(i) {
                 let thread = s.model.threads[i]
                 let muted = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
+                let room = s.tab_room(width)
                 if width >= 600.0 {
                     let repo = std.path.file_name_view(thread.repo) ?? thread.repo
                     let location = if thread.machine is .Some(m) { "$m · $repo" } else { "$repo" }
                     let place = fit_label(mut v, location, font_ui(), 160.0)
                     v.text("repo", place, muted)
                     v.text("slash", "/", muted)
+                    room -= v.measure_text(place, font_ui()) + v.measure_text("/", font_ui()) + 12.0
                 }
                 let title = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_strong) })
-                v.text("title", thread.title, title)
+                v.text("title", fit_label(mut v, thread.title, font_ui_medium(), room), title)
             } else {
                 let title = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
                 v.text("title", "New thread", title)

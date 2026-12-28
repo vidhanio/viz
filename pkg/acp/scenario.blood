@@ -173,7 +173,8 @@ fn Actor.advance(mut a: Actor, resume: Resume = .Tick) -> Vec<Beat> {
                     beats.push(.Child { id: "child-$seq", title: title.clone(), state: "idle" })
                 }
                 .Permission { title } => beats.push(.Permission { title: title.clone() })
-                .Form { message, schema } => beats.push(.Form { message: message.clone(), schema: schema.clone() })
+                // A message is one line, and only the space between tokens can break one.
+                .Form { message, schema } => beats.push(.Form { message: message.clone(), schema: schema.replace("\r", " ").replace("\n", " ") })
                 .Url { message, url } => beats.push(.Url { id: "visit-$seq", message: message.clone(), url: url.clone() })
                 .Usage { used, size, cost } => beats.push(.Usage(Usage { used, size, cost: cost.clone() }))
                 .Compact => { beats.push(.Compaction(.InProgress)); beats.push(.Compaction(.Completed)) }

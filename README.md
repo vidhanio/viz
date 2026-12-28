@@ -547,27 +547,40 @@ would be only problems, and everything about turns. The parts are `viz.daemon`, 
 
 ## Preview and test
 
-A scene is a workspace written down as JSON: its threads, turns, questions, limits and so on, in the words the daemon uses, and
-the time its clock is stopped at. `scenes/` has nine. Both clients show the same file, without a daemon.
+A scene is a small world written down as JSON, and what happens in it. `world` is what is there to begin with: repositories,
+harnesses, other machines, threads, bots, limits, and what the agent does for each prompt. `steps` are what a person does and
+what goes on around them. `scenes/` has eight. `stage` plays the same steps in the real terminal and desktop clients, against a
+real daemon in memory, so it touches no files, network or running viz.
 
 ```sh
-viz desktop preview scenes/working.json                 # try it out
-viz tui preview scenes/working.json
-viz desktop capture scenes/working.json working.png --theme light --size 1440x920
-viz tui capture scenes/git-review.json review.txt       # or .png or .ansi
-viz desktop capture scenes out/desktop                  # every scene in a directory
-viz tui capture scenes out/tui --format png
-jq '.narrow = true' scenes/empty.json | viz tui capture - --format png > empty.png
+just stage test scenes                                          # every scene in both clients
+just stage test scenes/working.json --surface tui --theme light
+just stage capture scenes out                                   # a PNG at every shot, in out/SCENE/CLIENT/
+just stage preview scenes/working.json --surface desktop        # play it in a window, and carry on from there
+just stage preview scenes/working.json --surface tui
 ```
 
-`-` is stdin or stdout, and `capture` writes to stdout unless told where to. A directory of scenes needs a directory to write to. It
-gets `dark/` and `light/`, or only the pictures of one `--theme`, and a `manifest.json` with what is wrong with each layout. `capture`
-fails if anything is.
+After every step `stage` waits until everything rests. The scene fails if the layout has a fault, a control has no name, an error
+shows that `expect_error` didn't announce, or the client knows something else than the daemon does. `-` reads a scene from stdin.
 
-Only `now_ms` and `dir` have to be in a scene. `inspector` opens `session`, `git` or `bot`, `overlay` opens `commands`, `threads`,
-`models` or `machines`, and `images` holds pictures as `base64` or a `path` next to the scene. `src/scene/scene.blood` lists the rest.
-Unless a size is given, a `narrow` scene gets 760×720 points or 80×24 cells and others 1440×920 or 140×34.
-Stories check the layout of every scene at both sizes, in both palettes on the desktop, and in color and monochrome in the terminal.
+```json
+{
+  "world": {
+    "repos": [{ "path": "/projects/atlas", "files": { "README.md": "# Atlas\n" } }],
+    "scenarios": { "Say hello.": { "steps": [{ "step": "chunk", "text": "Hello!" }, { "step": "finish" }] } }
+  },
+  "steps": [
+    { "do": "type", "text": "Say hello." },
+    { "do": "key", "key": "Enter" },
+    { "do": "see", "text": "Hello!" },
+    { "do": "resize", "w": 80, "h": 24, "only": "tui" },
+    { "do": "shot", "name": "hello" }
+  ]
+}
+```
+
+Time stands still but for `wait`, and an agent stops at a `pause` until `resume`. A step with `only` is for one client.
+`src/scene/scene.blood` lists the rest.
 
 For subprocess tests, set a harness command to `["/path/to/target/bin/harness", "--scenario", "showcase"]`.
 Other scenarios are `tools`, `streaming`, `questions`, `background` and `error`. Use `--scenario-file path.json`

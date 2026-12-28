@@ -205,7 +205,7 @@ pub layer TuiCaptureSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
     fn capture(path: str) fails { viz.scene.Error } {
         state.with_mutex { mut t =>
             if path.ends_with(".png") {
-                if !Sheet.of(t.app.rt.grid, t.palette).write(path) { fail viz.scene.Error { message: "could not write $path" } }
+                if !Sheet.of(t.app.rt.grid, t.palette, t.app.rt.theme.depth).write(path) { fail viz.scene.Error { message: "could not write $path" } }
             } else { t.save(path)? }
         }
     }
@@ -252,6 +252,5 @@ pub fn LiveTui.interact(move live: LiveTui)
         (std.mem.replace(mut t.s, Screen { dir: live.dir.clone() }), t.palette)
     }
     close_seat(move live.state)
-    if show(move s, current, true, .None) != 0 { fail viz.scene.Error { message: "terminal preview failed" } }
+    if show(move s, current) != 0 { fail viz.scene.Error { message: "terminal preview failed" } }
 }
-

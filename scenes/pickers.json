@@ -1,182 +1,72 @@
 {
-  "now_ms": 1798459200000,
   "dir": "/projects/atlas",
-  "overlay": "models",
-  "active": 41,
-  "catalogue": {
-    "revision": 1,
-    "preferred": "codex",
-    "offers": [
+  "world": {
+    "repos": [
       {
-        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "GPT-5.4",
-            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
-      },
-      {
-        "harness": { "id": "claude", "name": "Claude Code", "brand": "claude" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "Opus 4.6",
-            "choices": [{"value": "Opus 4.6", "name": "Opus 4.6"}, {"value": "Sonnet 4.6", "name": "Sonnet 4.6"}],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
-      },
-      {
-        "harness": { "id": "opencode", "name": "OpenCode", "brand": "opencode" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "Kimi K2.5",
-            "choices": [{"value": "Kimi K2.5", "name": "Kimi K2.5"}, {"value": "GLM-5", "name": "GLM-5"}],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
-      },
-      {
-        "harness": { "id": "deepseek", "name": "DeepSeek", "brand": "dsh" },
-        "settings": [
-          {
-            "key": "model",
-            "name": "Model",
-            "current": "DeepSeek V3",
-            "choices": [
-              { "value": "DeepSeek V3", "name": "DeepSeek V3" },
-              { "value": "DeepSeek R1", "name": "DeepSeek R1" }
-            ],
-            "id": "model",
-            "control": "select"
-          },
-          {
-            "key": "effort",
-            "name": "Effort",
-            "current": "High",
-            "choices": [
-              { "value": "High", "name": "High" },
-              { "value": "Medium", "name": "Medium" },
-              { "value": "Low", "name": "Low" }
-            ],
-            "id": "effort",
-            "control": "select"
-          },
-          {
-            "key": "mode",
-            "name": "Mode",
-            "current": "Build",
-            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
-            "id": "mode",
-            "control": "select"
-          }
-        ]
+        "path": "/projects/atlas",
+        "branch": "fix/chart-resize",
+        "files": {
+          "README.md": "# Atlas\n\nInteractive charting library.\n",
+          "src/chart.blood": "pub fn redraw(bounds: Rect) {\n    canvas.clear()\n    canvas.paint(bounds)\n}\n"
+        }
       }
     ],
-    "machines": ["studio"]
+    "harnesses": [
+      { "id": "codex", "name": "Codex", "brand": "codex" },
+      { "id": "claude", "name": "Claude Code", "brand": "claude" }
+    ],
+    "machines": [{ "name": "studio", "repos": [{ "path": "/projects/prism", "files": { "README.md": "# Prism\n" } }] }],
+    "threads": [
+      { "dir": "/projects/atlas", "title": "Smooth chart updates", "prompts": ["What happens when the chart gets very narrow?"] },
+      { "dir": "/projects/atlas", "harness": "claude", "title": "Tighten focus rings", "prompts": ["Look at the focus rings."] },
+      { "dir": "/projects/prism", "machine": "studio", "title": "Refresh snapshots", "prompts": ["Refresh the snapshots."] }
+    ]
   },
-  "threads": [
-    {
-      "id": 41,
-      "title": "Smooth chart updates",
-      "repo": "/projects/atlas",
-      "cwd": "/projects/atlas",
-      "branch": "fix/chart-resize",
-      "harness": "codex",
-      "settings": [
-        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
-        { "key": "effort", "value": "High", "name": "High" },
-        { "key": "mode", "value": "Build", "name": "Build" }
-      ],
-      "archived": false,
-      "updated_at": 1798459140000,
-      "status": "completed"
-    }
-  ],
-  "turns": [
-    {
-      "turn": {
-        "id": 2,
-        "prompt": "What happens when the chart gets very narrow?",
-        "started_at": 1798459020000,
-        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
-      },
-      "entries": [
-        {
-          "kind": "text",
-          "text": "Labels wrap at word boundaries. Long identifiers like `monthly_active_subscriptions_by_region` should still fit, including next to Αθήνα and Montréal."
-        }
-      ]
-    }
+  "steps": [
+    { "do": "see", "text": "Tighten focus rings" },
+    { "do": "key", "key": "k", "mods": ["cmd"], "only": "desktop" },
+    { "do": "key", "key": "k", "mods": ["ctrl"], "only": "tui" },
+    { "do": "see", "text": "New thread" },
+    { "do": "shot", "name": "01-commands" },
+    { "do": "type", "text": "the" },
+    { "do": "see", "text": "Copy the last reply" },
+    { "do": "shot", "name": "02-found" },
+    { "do": "key", "key": "Escape" },
+    { "do": "key", "key": "n", "mods": ["cmd"], "only": "desktop" },
+    { "do": "key", "key": "n", "mods": ["ctrl"], "only": "tui" },
+    { "do": "click", "name": "Codex · Small · Low", "only": "desktop" },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "m", "only": "tui" },
+    { "do": "see", "text": "Large" },
+    { "do": "shot", "name": "03-models" },
+    { "do": "type", "text": "claude" },
+    { "do": "shot", "name": "04-claude" },
+    { "do": "key", "key": "Enter" },
+    { "do": "see", "text": "Claude Code", "only": "tui" },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "t", "only": "tui" },
+    { "do": "shot", "name": "05-effort" },
+    { "do": "key", "key": "Escape", "only": "tui" },
+    { "do": "theme", "dark": false },
+    { "do": "shot", "name": "06-light" },
+    { "do": "theme", "dark": true },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "o", "only": "tui" },
+    { "do": "click", "name": "Local", "only": "desktop" },
+    { "do": "see", "text": "studio" },
+    { "do": "shot", "name": "07-machines" },
+    { "do": "key", "key": "Escape" },
+    { "do": "click", "name": "Tighten focus rings", "only": "desktop" },
+    { "do": "key", "key": "k", "mods": ["cmd"], "only": "desktop" },
+    { "do": "type", "text": "switch thread", "only": "desktop" },
+    { "do": "key", "key": "Enter", "only": "desktop" },
+    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "l", "only": "tui" },
+    { "do": "see", "text": "Smooth chart updates" },
+    { "do": "shot", "name": "08-threads" },
+    { "do": "key", "key": "Escape" },
+    { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
+    { "do": "resize", "w": 80, "h": 24, "only": "tui" },
+    { "do": "shot", "name": "09-narrow" }
   ]
 }

@@ -84,3 +84,12 @@ test "split tools must have one start and one completion in order" {
     assert !Scenario { steps: [start.clone(), start.clone(), done.clone(), .Finish] }.valid()
     assert !Scenario { steps: [start, done, .ToolOutput { id: "x", text: "late" }, .Finish] }.valid()
 }
+
+test "a schema over several lines is sent as one" {
+    for version in [ProtocolVersion.V1, ProtocolVersion.V2] {
+        let script = Script.scenario(version, .{}, Scenario { steps: [.Form { message: "Which?", schema: "{\r\n  \"type\": \"object\"\n}" }, .Finish] }) ?? fail std.NotFound {}
+        let _ = script.receive(PROMPT_LINE)
+        let asked = script.take_output().to_str()?.lines().filter({ line => line.contains("elicitation/create") })
+        assert asked.len() == 1 && asked[0].contains(r#""type": "object""#) && asked[0].ends_with("}")
+    }
+}

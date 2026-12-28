@@ -45,7 +45,7 @@ priv fn target(name: str, scope: Option<str>, nth: Option<u64>) -> viz.scene.Spo
     hits[0].clone()
 }
 
-priv fn perform(scene: viz.scene.StageScene, step: viz.scene.Step, shot_dir: Option<str>, mut now: i64)
+priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<str>, mut now: i64)
     needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Fs } fails { viz.scene.Error }
 {
     match step {
@@ -89,7 +89,7 @@ priv fn perform(scene: viz.scene.StageScene, step: viz.scene.Step, shot_dir: Opt
     }
 }
 
-fn run_scene(scene: viz.scene.StageScene, shot_dir: Option<str>) -> RunReport
+fn run_scene(scene: viz.scene.Scene, shot_dir: Option<str>) -> RunReport
     needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
 {
     let now = scene.file.now_ms

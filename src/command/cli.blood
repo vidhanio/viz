@@ -342,9 +342,12 @@ pub enum Cli {
     @cli.Command(help: "Print every change as it happens, as JSON. Its shape is the daemon's own, and may change")
     Watch
     @cli.Command(help: "Open the terminal workspace")
-    Tui { action: TuiAction }
+    Tui
     @cli.Command(help: "Open the native desktop workspace")
-    Desktop { action: DesktopAction }
+    Desktop {
+        @cli.Command(value_name: "ID", complete: "@thread", help: "Open this thread initially")
+        thread: Option<viz.types.ThreadId>
+    }
     @cli.Command(help: "Serve clients until told to stop. VIZ_STATE holds the database, socket and worktrees; VIZ_CONFIG names config.toml")
     Serve
     @cli.Command(help: "Print shell completion setup for bash, zsh, fish or nushell")
@@ -488,69 +491,6 @@ pub fn Setup.wish(s: Setup, here: Here, title: str) -> viz.protocol.Wish fails {
     }
 }
 
-/// What to do with the terminal workspace.
-@derive(cli.Command)
-pub enum TuiAction {
-    @cli.Command(root: true, help: "Open the terminal workspace")
-    Open
-    @cli.Command(help: "Try out a scene in this terminal, without a daemon")
-    Preview { scene: SceneArgs }
-    @cli.Command(help: "Take a picture of a scene, or of every scene in a directory")
-    Capture {
-        shot: CaptureArgs
-        @cli.Command(value_name: "FORMAT", help: "png, txt or ansi. Otherwise OUT's extension says, or it is txt")
-        format: Option<Format>
-    }
-}
-
-/// What to do with the desktop workspace.
-@derive(cli.Command)
-pub enum DesktopAction {
-    @cli.Command(root: true, help: "Open the native desktop workspace")
-    Open {
-        @cli.Command(value_name: "ID", complete: "@thread", help: "Open this thread initially")
-        thread: Option<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Try out a scene in a window, without a daemon")
-    Preview { scene: SceneArgs }
-    @cli.Command(help: "Take a PNG of a scene, or of every scene in a directory")
-    Capture { shot: CaptureArgs }
-}
-
-/// A scene to try out.
-@derive(cli.Command)
-pub struct SceneArgs {
-    @cli.Command(positional: true, value_name: "SCENE", complete: "files", help: "A scene's JSON file, or - for stdin")
-    pub scene: str
-    pub look: Look
-}
-
-/// Scenes to take pictures of, and where to put those.
-@derive(cli.Command)
-pub struct CaptureArgs {
-    @cli.Command(positional: true, value_name: "SCENE", complete: "files", help: "A scene's JSON file, a directory of them, or - for stdin")
-    pub scene: str
-    @cli.Command(positional: true, value_name: "OUT", complete: "files", help: "Where to write it, or - for stdout, which is the default. For a directory of scenes, another directory")
-    pub out: Option<str>
-    pub look: Look
-}
-
-/// How a scene is shown.
-@derive(cli.Command)
-pub struct Look {
-    @cli.Command(value_name: "THEME", help: "dark or light. Otherwise dark, or both for a directory")
-    pub theme: Option<Shade>
-    @cli.Command(value_name: "WxH", complete: "none", help: "In points for the desktop, in columns and rows for the terminal")
-    pub size: Option<str>
-}
-
-@derive(Copy, Eq, Show, cli.Value)
-pub enum Shade { Dark, Light }
-
-/// What a picture of the terminal is written as.
-@derive(Copy, Eq, Show, cli.Value)
-pub enum Format { Png, Txt, Ansi }
-
 /// A shell that viz can print a completion script for.
 @derive(Copy, Eq, Show, cli.Value)
 pub enum Shell { Bash, Zsh, Fish, Nushell }
@@ -686,7 +626,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Bots => .Bots
         .Bot { action: .Show { name } } => .Bot { name: name.clone() }
         .Bot { action: .Delete { name, delete_thread } } => .DeleteBot { name: name.clone(), delete_thread }
-        .Bot { .. } | .Tui { .. } | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
+        .Bot { .. } | .Tui | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
     })
 }
 

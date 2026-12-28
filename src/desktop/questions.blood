@@ -17,6 +17,10 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
     let dock = v.style(appearing(SPRING_POPOVER, 6.0))
     v.col("question_wrap", ui.Box { style: dock, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 14.0 } }) { mut v =>
         v.col("question_card", ui.Box { w: .Fill, h: .Hug, max_w: DOCK_WIDTH, gap: 10.0, style: card }) { mut v =>
+            // What it is all about, unless the only title there is says so.
+            if !a.title.is_empty() && (a.form.at >= a.form.fields.len() || !a.form.fields[a.form.at].title.is_empty() && a.form.fields[a.form.at].title != a.title) {
+                v.text_box("about", a.title, .Fill, .Hug, v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) }))
+            }
             if a.form.at >= a.form.fields.len() {
                 v.row("confirm", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                     let st = v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) })

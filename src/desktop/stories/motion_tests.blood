@@ -11,11 +11,8 @@ struct Stage {
     now: u64 = 0
 }
 
-/// A window on one of the scenes, at rest.
-fn Stage.of(name: str) -> Stage needs { std.sys.Fs, std.sys.Stdio } fails { viz.scene.Error } {
-    let app = scene_app(viz.scene.load("scenes/$name.json")?, viz.theme.Palette.standard(), 1440.0, 920.0)
-    Stage { app, scene: ui.Scene.open<Msg>(4096u64, 1440.0, 920.0) }
-}
+/// A window on `app`, before its first frame.
+fn Stage.of(move app: App) -> Stage { Stage { app, scene: ui.Scene.open<Msg>(4096u64, 1440.0, 920.0) } }
 
 fn Stage.frame(mut s: Stage) {
     s.now += FRAME_NS
@@ -82,148 +79,134 @@ fn in_root(name: str) -> ui.Id { ui.key("root").child(name) }
 fn in_workspace(name: str) -> ui.Id { in_root("workspace").child(name) }
 
 test "a window at rest asks for no frames, and one with an agent at work keeps turning its spinner" {
-    provide { std.sys.Host } {
-        let still = Stage.of("conversation")?
-        assert still.settle() < LONG
-        for _ in 0..10 {
-            still.frame()
-            assert !still.scene.wants_frame() && !still.scene.wants_frame_now()
-        }
-        let busy = Stage.of("working")?
-        for _ in 0..LONG { busy.frame() }
-        assert busy.scene.wants_frame_now()
-        // The turn, and everything else that ran, is over.
-        busy.app.model = still.app.model.clone()
-        busy.send(.Noop)
-        assert busy.settle() < LONG && !busy.scene.wants_frame_now()
+    let still = Stage.of(talking_app())
+    assert still.settle() < LONG
+    for _ in 0..10 {
+        still.frame()
+        assert !still.scene.wants_frame() && !still.scene.wants_frame_now()
     }
+    let busy = Stage.of(working_app())
+    for _ in 0..LONG { busy.frame() }
+    assert busy.scene.wants_frame_now()
+    // The turn, and everything else that ran, is over.
+    busy.app.model = still.app.model.clone()
+    busy.send(.Noop)
+    assert busy.settle() < LONG && !busy.scene.wants_frame_now()
 }
 
 test "the sidebar and the inspector slide open and closed, with the conversation taking the room they leave" {
-    provide { std.sys.Host } {
-        let s = Stage.of("conversation")?
-        let _ = s.settle()
-        s.send(.ToggleSidebar)
-        assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 264.0, 8.0)
-        assert s.scene.rect_of(in_workspace("sidebar")) is .None
-        s.send(.ToggleSidebar)
-        assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 8.0, 264.0)
-        let wide = s.rect(in_workspace("center")).w
-        s.send(.SetInspector(.Session))
-        let narrow = s.app.center_width()
-        assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), wide, narrow)
-        assert s.rect(in_workspace("inspector")).w == s.app.panes().inspector
-        // Closing, it shows what it had until it is gone.
-        s.send(.SetInspector(.Closed))
-        s.frame()
-        assert s.scene.rect_of(in_workspace("inspector").child("sess_root")) is .Some
-        assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), narrow, wide)
-        assert s.scene.rect_of(in_workspace("inspector")) is .None
-    }
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.ToggleSidebar)
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 264.0, 8.0)
+    assert s.scene.rect_of(in_workspace("sidebar")) is .None
+    s.send(.ToggleSidebar)
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 8.0, 264.0)
+    let wide = s.rect(in_workspace("center")).w
+    s.send(.SetInspector(.Session))
+    let narrow = s.app.center_width()
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), wide, narrow)
+    assert s.rect(in_workspace("inspector")).w == s.app.panes().inspector
+    // Closing, it shows what it had until it is gone.
+    s.send(.SetInspector(.Closed))
+    s.frame()
+    assert s.scene.rect_of(in_workspace("inspector").child("sess_root")) is .Some
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), narrow, wide)
+    assert s.scene.rect_of(in_workspace("inspector")) is .None
 }
 
 test "one line glides between the sources of the review, and one pill between the threads" {
-    provide { std.sys.Host } {
-        let review = Stage.of("git-review")?
-        let _ = review.settle()
-        let from = review.tab_line()
-        assert from.w > 0.0
-        let source = viz.session.client.REVIEW_SOURCES[if review.app.review.source == .Some(viz.session.client.REVIEW_SOURCES[0]) { 2 } else { 0 }]
-        review.send(.PickReviewSource(source))
-        let seen = review.watch({ s => s.tab_line().x })
-        assert glides(seen, from.x, review.tab_line().x)
+    let review = Stage.of(reviewing_app())
+    let _ = review.settle()
+    let from = review.tab_line()
+    assert from.w > 0.0
+    let source = viz.session.client.REVIEW_SOURCES[if review.app.review.source == .Some(viz.session.client.REVIEW_SOURCES[0]) { 2 } else { 0 }]
+    review.send(.PickReviewSource(source))
+    let seen = review.watch({ s => s.tab_line().x })
+    assert glides(seen, from.x, review.tab_line().x)
 
-        let s = Stage.of("limits-and-bots")?
-        let _ = s.settle()
-        let rows = in_workspace("sidebar").child("sb_list")
-        s.send(.SelectThread(s.app.model.threads[0].id))
-        let _ = s.settle()
-        let from = s.rect(rows.child("thr-41").child("pill"))
-        let to = s.rect(rows.child("thr-44"))
-        assert from.h > 0.0 && to.h > 0.0
-        s.send(.SelectThread(s.app.model.threads[1].id))
-        assert glides(s.watch({ s => s.rect(in_workspace("sidebar").child("sb_list").child("thr-44").child("pill")).y }), from.y, to.y)
-        assert s.scene.rect_of(rows.child("thr-41").child("pill")) is .None
-    }
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    let rows = in_workspace("sidebar").child("sb_list")
+    s.send(.SelectThread(s.app.model.threads[0].id))
+    let _ = s.settle()
+    let from = s.rect(rows.child("thr-41").child("pill"))
+    let to = s.rect(rows.child("thr-44"))
+    assert from.h > 0.0 && to.h > 0.0
+    s.send(.SelectThread(s.app.model.threads[1].id))
+    assert glides(s.watch({ s => s.rect(in_workspace("sidebar").child("sb_list").child("thr-44").child("pill")).y }), from.y, to.y)
+    assert s.scene.rect_of(rows.child("thr-41").child("pill")) is .None
 }
 
 test "popovers, pickers, dialogs, toasts and the dock fade in from just below, and out again" {
-    provide { std.sys.Host } {
-        let s = Stage.of("conversation")?
-        let _ = s.settle()
-        let cases: Vec<(str, f32, Msg, Msg)> = [
-            ("popup", 4.0, .Popup(.Actions), .Popup(.Closed)),
-            ("picker_backdrop", 4.0, .OpenMenu(.Models), .DismissPicker),
-            ("picker_backdrop", 8.0, .OpenPalette, .DismissPicker),
-            ("bot_dialog", 8.0, .BotAction(.New), .BotAction(.Close)),
-        ]
-        for (name, dy, open, close) in cases {
-            let id = in_root(name)
-            s.send(open.clone())
-            s.frame()
-            assert s.alpha(id) < 0.6 && s.rect(id).y > dy * 0.4 && s.rect(id).y <= dy
-            assert glides(s.watch({ s => s.alpha(in_root(name)) }), 0.0, 1.0)
-            assert s.rect(id).y == 0.0
-            s.send(close.clone())
-            assert glides(s.watch({ s => s.alpha(in_root(name)) }), 1.0, 0.0)
-            assert s.scene.rect_of(id) is .None
-        }
-        s.app.say(.Good("Copied"))
-        s.send(.Noop)
-        assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 0.0, 1.0)
-        s.send(.DismissToast(s.app.toasts.queue.items()[0].id))
-        assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 1.0, 0.0)
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    let cases: Vec<(str, f32, Msg, Msg)> = [
+        ("popup", 4.0, .Popup(.Actions), .Popup(.Closed)),
+        ("picker_backdrop", 4.0, .OpenMenu(.Models), .DismissPicker),
+        ("picker_backdrop", 8.0, .OpenPalette, .DismissPicker),
+        ("bot_dialog", 8.0, .BotAction(.New), .BotAction(.Close)),
+    ]
+    for (name, dy, open, close) in cases {
+        let id = in_root(name)
+        s.send(open.clone())
+        s.frame()
+        assert s.alpha(id) < 0.6 && s.rect(id).y > dy * 0.4 && s.rect(id).y <= dy
+        assert glides(s.watch({ s => s.alpha(in_root(name)) }), 0.0, 1.0)
+        assert s.rect(id).y == 0.0
+        s.send(close.clone())
+        assert glides(s.watch({ s => s.alpha(in_root(name)) }), 1.0, 0.0)
+        assert s.scene.rect_of(id) is .None
     }
+    s.app.say(.Good("Copied"))
+    s.send(.Noop)
+    assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 0.0, 1.0)
+    s.send(.DismissToast(s.app.toasts.queue.items()[0].id))
+    assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 1.0, 0.0)
 }
 
 test "Escape closes a dialog on its very first frame" {
-    provide { std.sys.Host } {
-        let s = Stage.of("conversation")?
-        let _ = s.settle()
-        s.send(.OpenPalette)
-        s.frame()
-        s.scene.input_with(mut s.app, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_motion)
-        assert s.app.picker is .None
-        assert s.settle() < LONG
-    }
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.OpenPalette)
+    s.frame()
+    s.scene.input_with(mut s.app, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_motion)
+    assert s.app.picker is .None
+    assert s.settle() < LONG
 }
 
 test "folding a tool lets what is below it glide up while its output fades, and streaming moves nothing late" {
-    provide { std.sys.Host } {
-        let s = Stage.of("conversation")?
-        let _ = s.settle()
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
+    let next = turn.child("t2-e3")
+    let before = s.rect(next).y - s.rect(turn).y
+    s.send(.ToggleExpand("t2-e2"))
+    let places = s.watch({ s =>
         let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
-        let next = turn.child("t2-e5")
-        let before = s.rect(next).y - s.rect(turn).y
-        s.send(.ToggleExpand("t2-e4"))
-        let places = s.watch({ s =>
-            let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
-            s.rect(turn.child("t2-e5")).y - s.rect(turn).y
-        })
-        let after = s.rect(next).y - s.rect(turn).y
-        assert after < before - 20.0 && glides(places, before, after)
+        s.rect(turn.child("t2-e3")).y - s.rect(turn).y
+    })
+    let after = s.rect(next).y - s.rect(turn).y
+    assert after < before - 20.0 && glides(places, before, after)
 
-        // Once unfolding is over, a taller entry pushes the rest down at once.
-        s.app.unfolding = false
-        let _ = s.settle()
-        s.app.expanded.push("t2-e4")
-        s.send(.Noop)
-        s.frame()
-        assert std.f32.abs(s.rect(next).y - s.rect(turn).y - before) < 0.01
-    }
+    // Once unfolding is over, a taller entry pushes the rest down at once.
+    s.app.unfolding = false
+    let _ = s.settle()
+    s.app.expanded.push("t2-e2")
+    s.send(.Noop)
+    s.frame()
+    assert std.f32.abs(s.rect(next).y - s.rect(turn).y - before) < 0.01
 }
 
 test "a button takes on its hover wash over a few frames" {
-    provide { std.sys.Host } {
-        let s = Stage.of("conversation")?
-        let _ = s.settle()
-        let row = s.rect(in_workspace("sidebar").child("sb_list").child("thr-41"))
-        let search = s.rect(in_workspace("center").child("header"))
-        assert row.h > 0.0 && search.h > 0.0
-        let button = s.rect(in_workspace("sidebar").child("sb_head"))
-        s.scene.input_with(mut s.app, .Move { x: button.x + button.w - 21.0, y: button.y + button.h * 0.5 }, draw, on_motion)
-        let frames = s.settle()
-        assert frames >= 3 && frames < LONG
-        assert !s.scene.wants_frame()
-    }
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    let row = s.rect(in_workspace("sidebar").child("sb_list").child("thr-41"))
+    let search = s.rect(in_workspace("center").child("header"))
+    assert row.h > 0.0 && search.h > 0.0
+    let button = s.rect(in_workspace("sidebar").child("sb_head"))
+    s.scene.input_with(mut s.app, .Move { x: button.x + button.w - 21.0, y: button.y + button.h * 0.5 }, draw, on_motion)
+    let frames = s.settle()
+    assert frames >= 3 && frames < LONG
+    assert !s.scene.wants_frame()
 }

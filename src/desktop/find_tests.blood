@@ -8,8 +8,7 @@ test "words are found whatever their case, and never within one another" {
 }
 
 test "the find bar starts at the latest message and goes around" {
-    let app = App.new("/code", viz.theme.Palette.standard())
-    provide { std.sys.Host } { app.model = viz.scene.load("scenes/conversation.json")?.model.clone() }
+    let app = talking_app()
     app.find = .Some(Find {})
     app.find_words("the")
     let count = app.find_hits().len()

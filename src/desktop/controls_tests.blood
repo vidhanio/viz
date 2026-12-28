@@ -91,14 +91,12 @@ priv fn assert_named(app: App, expected: [str]) needs { std.test.Asserts, std.sy
     assert unnamed_controls(scene).is_empty()
 }
 
-test "every control in the scenes has a name, whatever is open" {
-    provide { std.sys.Host } {
-        for path in viz.scene.list("scenes")? {
-            let snap = viz.scene.load(path)?
+test "every control has a name, whatever is open" {
+    provide { std.sys.SystemStdio } {
+        let all = [talking_app(), crowded_app()]
+        for app in mut all {
             for (w, h) in [(1440.0f32, 920.0f32), (760.0, 720.0)] {
-                let app = scene_app(snap, viz.theme.Palette.standard(), w, h)
-                assert_named(app, [])
-                app.picker = .None
+                app.viewport = ui.Size { w, h }
                 for tab in [InspectorTab.Closed, .Session, .Git, .Terminal] {
                     app.inspector = tab
                     for popup in [Popup.Closed, .Context, .Actions, .Git, .Compose, .History] {
@@ -113,13 +111,12 @@ test "every control in the scenes has a name, whatever is open" {
 }
 
 test "the prompt, the terminal, the splitters and the drawers say what they are" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemStdio } {
         let app = App.new("/repo", viz.theme.Palette.standard())
         app.inspector = .Terminal
         assert_named(app, ["Prompt", "Terminal", "Resize sidebar", "Resize inspector"])
 
-        let seen = viz.scene.load("scenes/git-review.json")?
-        let review = scene_app(seen, viz.theme.Palette.standard(), 1440.0, 920.0)
+        let review = reviewing_app()
         let .Some(checkout) = review.review.checkout else { fail std.NotFound {} }
         review.commit_drawer = .Some(CommitDrawer { seen: checkout.seen.clone() })
         assert_named(review, ["Close commit"])
@@ -130,7 +127,7 @@ test "the prompt, the terminal, the splitters and the drawers say what they are"
 }
 
 test "a dialog can be closed from beside it, and its card is no control but keeps clicks to itself" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemStdio } {
         let app = App.new("/repo", viz.theme.Palette.standard())
         app.bot_modal = true
         app.bot_form = .Some(BotForm { schedules: [viz.session.client.ScheduleFields { name: "daily" }, viz.session.client.ScheduleFields {}] })
