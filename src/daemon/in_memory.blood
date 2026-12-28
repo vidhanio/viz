@@ -186,28 +186,28 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Sim
 
 /// Another machine's whole viz in memory, for an `InMemory` to be linked with. Provide it over a database and files of its own.
 /// Each time someone listens, a moment passes there. Listening ends as `Unheard` once nothing is left to happen.
-layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, seed: u64): Links
+pub layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, seed: u64): Links
     needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
     defer close_world(move world)
 
     fn ask(asked: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } {
-        if asked != machine { fail unknown(asked) }
+        if asked != machine { return Links.ask(asked, request)? }
         try { world.with_mutex { mut w => w.attend(request)? } } catch {
             viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => fail viz.away.Silence.Lost
             e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
         }
     }
     fn put_blob(asked: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } {
-        if asked != machine { fail unknown(asked) }
+        if asked != machine { return Links.put_blob(asked, blob)? }
         try { keep(blob)? } catch {
             std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost }
             e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
         }
     }
     fn get_blob(asked: viz.types.MachineName, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } {
-        if asked != machine { fail unknown(asked) }
+        if asked != machine { return Links.get_blob(asked, digest)? }
         try {
             let .Some(meta) = viz.store.blob(digest)? else { return .None }
             viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
@@ -217,7 +217,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
         }
     }
     fn listen(asked: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
-        if asked != machine { fail unknown(asked) }
+        if asked != machine { return Links.listen(asked, on)? }
         // Whoever is subscribed to something over there is asked about over there.
         let heard = provide { viz.usage.Usage.None } {
             try { world.with_mutex { mut w => w.step(.None)? } } catch { e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost } }

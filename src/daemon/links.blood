@@ -2,7 +2,7 @@ namespace viz.daemon
 
 /// The viz of each other machine in the config.
 @derive(viz.fault.Faulty)
-service Links {
+pub service Links {
     fn ask(machine: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence }
     /// Gives it something that a prompt for it attaches.
     fn put_blob(machine: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence }
