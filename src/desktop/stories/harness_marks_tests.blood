@@ -36,7 +36,7 @@ test "harness marks show in the selector, picker, Session pane and sidebar, and 
     let row = scene.rect_of(list.child("thr-1").child("top").child("hmark")) ?? fail std.NotFound {}
     let other = scene.rect_of(list.child("thr-2").child("top").child("hmark")) ?? fail std.NotFound {}
     assert row.w == 12.0 && other.w == 12.0
-    let pane = root.child("workspace").child("inspector").child("sess_root").child("sess_body").child("state").child("hr").child("mark")
+    let pane = root.child("workspace").child("inspector").child("sess_root").child("overview").child("state").child("hr").child("mark")
     let pane_rect = scene.rect_of(pane) ?? fail std.NotFound {}
     assert pane_rect.w == 14.0
 

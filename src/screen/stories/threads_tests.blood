@@ -72,7 +72,7 @@ test "screen starts a thread on another machine, and says where it is" {
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
                     act(mut s, terminal.KEY_ESCAPE)
                     assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
-                    assert_shows(mut s, ["○ before", "viz · main · laptop", "Offline · laptop"])
+                    assert_shows(mut s, ["○ before", "viz · main · laptop", "○ Offline", "Runs on", "⎇ main"])
                     // Back here there is only what is here.
                     say(mut s, "/machine")
                     act(mut s, terminal.KEY_ENTER)
@@ -463,7 +463,7 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
             for _ in 0..40 { let _ = wheel(mut s, 130, 5, true, 140, 16) }
             assert s.info_pane.top > 0 && s.tree_pane.top == 14 && s.reel.is_following_tail()
             // The end of the session is in sight.
-            assert std.text.lines(frame(mut s, 140, 16))[15].contains("/repo")
+            assert std.text.lines(frame(mut s, 140, 16))[15].contains("Tools")
             let chat = wheel(mut s, 60, 5, false, 140, 16)
             assert !s.reel.is_following_tail() && s.tree_pane.top == 14 && !chat.is_empty()
 

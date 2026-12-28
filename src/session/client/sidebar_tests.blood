@@ -109,11 +109,33 @@ test "Session shows the question, unfinished plans and context, keeping totals u
     ] }]
     let facts = session_facts(model, "/")
     assert facts.state == "Needs you" && facts.sign is .Waiting && facts.agents[0].sign is .Waiting
-    assert facts.path == "/repo · main" && facts.tokens == .Some("500 / 1k") && facts.percent == 50
+    assert facts.title == "job 1" && facts.dir == "/repo" && facts.branch == model.threads[0].branch && facts.machine is .None
+    assert facts.harness == .Some(model.threads[0].harness.clone())
+    assert facts.tokens == .Some("500 / 1k") && facts.percent == 50
     assert facts.plans.len() == 1 && facts.plans[0] is .Items(steps) && steps[0].content == "Verify"
     assert facts.more.is_empty()
     assert session_facts(model, "/", more: true).more == [("Thread", "#1"), ("Turns", "1"), ("Tools", "0")]
     assert session_facts(model, "/", offline: true).sign is .Offline
     let chat = session_facts(model, "/", chat: true, more: true)
     assert chat.agents.is_empty() && chat.plans.is_empty() && chat.more.len() == 2
+}
+
+test "Session of a new thread tells where it will work, with the branch some thread there has" {
+    let laptop = viz.types.MachineName.new("laptop")
+    let model = viz.session.Model { threads: [listed_at(1, 0, .None)] }
+    model.threads[0].branch = .Some(viz.types.BranchName.new("main"))
+    let facts = session_facts(model, "/repo", harness: .Some(model.threads[0].harness.clone()))
+    assert facts.title == "New thread" && facts.state == "Ready" && facts.dir == "/repo" && facts.harness is .Some
+    assert facts.branch == model.threads[0].branch
+    assert session_facts(model, "/elsewhere").branch is .None
+    // The same path on another machine is another place.
+    let there = session_facts(model, "/repo", machine: .Some(laptop.clone()))
+    assert there.branch is .None && there.machine == .Some(laptop.clone())
+    assert session_facts(model, "/repo", offline: true).state == "Offline"
+
+    model.threads[0].machine = .Some(laptop.clone())
+    model.active = .Some(at(1))
+    model.silent = [laptop.clone()]
+    let away = session_facts(model, "/")
+    assert away.sign is .Offline && away.state == "Offline" && away.machine == .Some(laptop)
 }

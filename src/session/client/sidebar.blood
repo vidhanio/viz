@@ -157,9 +157,15 @@ pub fn subagents_label(agents: [Subagent]) -> Option<str> {
 
 /// What both Session panes show. A plan without checkboxes stays until its author drops it.
 pub struct SessionFacts {
+    pub title: str = "New thread"
     pub sign: viz.session.ThreadSign = .Idle
-    pub state: str = "New thread"
-    pub path: str
+    pub state: str = "Ready"
+    pub harness: Option<viz.types.HarnessName> = .None
+    /// The machine `dir` is on, if not this one.
+    pub machine: Option<viz.types.MachineName> = .None
+    pub dir: str
+    pub branch: Option<viz.types.BranchName> = .None
+    pub pr: Option<viz.forge.PullRequest> = .None
     pub tokens: Option<str> = .None
     pub percent: u64 = 0
     pub cost: Option<str> = .None
@@ -170,22 +176,37 @@ pub struct SessionFacts {
     pub more: Vec<(str, str)> = []
 }
 
-@derive(Copy)
 pub struct SessionView {
+    /// What a new thread will run with, and where.
+    pub harness: Option<viz.types.HarnessName> = .None
+    pub machine: Option<viz.types.MachineName> = .None
     pub chat: bool = false
     pub more: bool = false
     pub offline: bool = false
     pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
 }
 
+/// The branch in a directory, as far as some thread that works there tells.
+priv fn known_branch(model: viz.session.Model, dir: str, machine: Option<viz.types.MachineName>) -> Option<viz.types.BranchName> {
+    for thread in model.threads { if thread.cwd == dir && thread.machine == machine && thread.branch is .Some(branch) { return .Some(branch.clone()) } }
+    .None
+}
+
+/// `dir` is where a new thread will work, which matters only while none is open.
 pub fn session_facts(model: viz.session.Model, dir: str, view: SessionView = SessionView {}) -> SessionFacts {
-    let .Some(i) = model.current() else { return SessionFacts { path: dir.clone() } }
+    let .Some(i) = model.current() else {
+        return SessionFacts {
+            sign: if view.offline { .Offline } else { .Idle }, state: if view.offline { "Offline" } else { "Ready" },
+            harness: view.harness.clone(), machine: view.machine.clone(), dir: dir.clone(), branch: known_branch(model, dir, view.machine),
+        }
+    }
     let thread = model.threads[i]
     let sign = if view.offline { viz.session.ThreadSign.Offline } else { viz.session.thread_sign(model, thread) }
-    let state = if sign is .Offline && thread.machine is .Some(machine) { "Offline · $machine" }
-        else if model.is_stopping() && sign is .Running { "Stopping" } else { state_of(sign, thread.status) }
-    let path = if thread.branch is .Some(branch) { "${thread.cwd} · $branch" } else { thread.cwd.clone() }
-    let facts = SessionFacts { sign, state, path }
+    let state = if model.is_stopping() && sign is .Running { "Stopping" } else { state_of(sign, thread.status) }
+    let facts = SessionFacts {
+        title: thread.title.clone(), sign, state, harness: .Some(thread.harness.clone()), machine: thread.machine.clone(),
+        dir: thread.cwd.clone(), branch: thread.branch.clone(), pr: thread.pr.clone(),
+    }
     let summary = model.summary()
     if summary.usage is .Some(u) && context_percent(u) is .Some(percent) {
         facts.percent = std.num.min(100u64, percent)
@@ -215,7 +236,6 @@ pub fn session_facts(model: viz.session.Model, dir: str, view: SessionView = Ses
         if !view.chat { facts.more.push(("Tools", "${model.tool_count()}")) }
         if !thread.costs.tree.is_empty() { facts.more.push(("Tree cost", viz.session.tree_cost(thread.costs))) }
         if summary.cached is .Some(percent) { facts.more.push(("Cached", "$percent%")) }
-        if thread.pr is .Some(pr) { facts.more.push(("Pull request", pr.badge())) }
     }
     facts
 }

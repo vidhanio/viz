@@ -19,7 +19,16 @@ test "screen looks at changes from every side in the Git panel, and sends the li
                 say(mut s, prompt)
                 watch(mut s)
             }
-            assert_shows(mut s, ["Session", "/repo · fix-login"])
+            assert_shows(mut s, ["Session", "Mock Code", "/repo", "⎇ fix-login"])
+            // They are at the top of the pane, under the title, and nothing is left at its foot.
+            let rows = std.text.lines(frame(mut s, 140, 40))
+            assert rows[2].contains("hello") && rows[3].contains("Mock Code") && rows[4].contains("/repo") && rows[5].contains("⎇ fix-login")
+            assert !rows[39].contains("/repo")
+            let at = s.model.current() ?? fail std.NotFound {}
+            s.model.threads[at].pr = .Some(viz.forge.PullRequest { number: 42, title: "Make it", url: "https://example.org/42", state: .Open, checks: .Passing })
+            let badged = std.text.lines(frame(mut s, 140, 40))
+            assert badged[5].contains("⎇ fix-login") && badged[5].contains("#42 ✓")
+            s.model.threads[at].pr = .None
 
             // Others may work in this folder too, so it begins with what this thread saw change.
             lead(mut s, 'g')

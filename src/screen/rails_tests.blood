@@ -1,6 +1,6 @@
 namespace viz.screen
 
-test "the foot of Session keeps the last folders and the branch" {
+test "a folder that is cut keeps its last parts, and the branch after it" {
     assert folder_line("/repo · main", 20, .Unicode) == "/repo · main"
     assert folder_line("/tmp/long-folder/viz · main", 16, .Unicode) == "…/viz · main"
     assert folder_line("/tmp/viz-demo.98V48I/code/viz · main", 24, .Unicode) == "…/code/viz · main"

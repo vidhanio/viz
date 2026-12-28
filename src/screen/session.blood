@@ -26,18 +26,40 @@ priv fn plan(plan: viz.transcript.Plan, width: u64, live: bool) -> Vec<Fact> {
     rows
 }
 
-/// What the pane says of the open thread, one section under the other.
-priv fn Screen.session_parts(s: Screen, facts: viz.session.client.SessionFacts, room: u64) -> Vec<Part> {
+/// How many rows a title may take before it is cut.
+priv const TITLE_ROWS: u64 = 2
+
+/// The main facts: what the thread is about, how it stands and with what, and where it works.
+priv fn Screen.overview(s: Screen, facts: viz.session.client.SessionFacts, room: u64) -> Part {
+    let rows: Vec<Fact> = [.Blank]
+    let lines = [line.text.clone() for line in flow(Line { text: terminal.sanitize(facts.title).replace("\n", " ") }, room)]
+    for i in 0..std.num.min(lines.len(), TITLE_ROWS) {
+        // The last row has all that is left, so that it ends in an ellipsis.
+        let text = if i + 1 == TITLE_ROWS { std.text.join(lines.slice(i, lines.len()), " ") } else { lines[i].clone() }
+        rows.push(.Heading { text })
+    }
     let (mark, meaning) = sign_of(facts.sign)
-    let parts: Vec<Part> = []
-    let rows: Vec<Fact> = [.Blank, if mark == QUIET { .Note { text: facts.state.clone(), ink: .Text } } else { .Title { mark, meaning, text: facts.state.clone(), ink: .Text } }]
-    let .Some(at) = s.model.current() else { return [Part { rows }] }
+    let harness = if facts.harness is .Some(id) { s.model.name_of(id) } else { "" }
+    rows.push(if mark == QUIET { .Note { text: facts.state.clone(), ink: .Quiet, tail: harness } }
+        else { .Title { mark, meaning, text: facts.state.clone(), ink: .Text, tail: harness } })
+    if facts.machine is .Some(machine) { rows.push(.Stat { key: "Runs on", value: "$machine" }) }
+    rows.push(.Note { text: folder_line(facts.dir, room, s.width_method), ink: .Quiet })
+    if facts.branch is .Some(branch) {
+        let (badge, tone): (str, ui.tokens.Ink) = if facts.pr is .Some(pr) {
+            (pr.badge(), match pr.checks { .Passing => .Ok, .Failing => .Danger, .Pending => .Warn, .NoChecks => .Link })
+        } else { ("", .Faint) }
+        rows.push(.Note { text: "⎇ $branch", ink: .Quiet, tail: badge, tone })
+    }
+    Part { rows }
+}
+
+/// What the pane says of the open thread under its overview, one section under the other.
+priv fn Screen.session_parts(s: Screen, facts: viz.session.client.SessionFacts, room: u64) -> Vec<Part> {
+    let .Some(at) = s.model.current() else { return [] }
     let thread = s.model.threads[at]
-    if thread.machine is .Some(machine) && !(facts.sign is .Offline) { rows.push(.Stat { key: "Runs on", value: "$machine" }) }
-    parts.push(Part { rows })
+    let parts: Vec<Part> = []
     if s.model.bot() is .Some(name) { parts.append_move(s.bot_page_parts(name, room)) }
-    rows = [.Blank]
-    rows.push(.Head { text: "Context" })
+    let rows: Vec<Fact> = [.Blank, .Head { text: "Context" }]
     if facts.tokens is .Some(tokens) {
         rows.push(.Bar { permille: facts.percent * 10 })
         rows.push(.Stat { key: tokens.clone(), value: "${facts.percent}%" })
@@ -85,26 +107,30 @@ fn Screen.toggle_more(mut s: Screen) -> Effect {
     .Draw
 }
 
-/// `x` is the column it starts in. The directory stays put as the rest scrolls.
+/// The least height at which the overview stays put as the rest scrolls. In a lower pane it scrolls along.
+priv const PIN_ROWS: u64 = 20
+
+/// `x` is the column it starts in.
 fn session(mut s: Screen, mut v: tui.View<Msg>, x: u64, width: u64, height: u64) {
     let pad = 2u64
     let inner = width - 2 * pad
-    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), chat: s.chatting(), more: s.more, offline: s.offline, now: s.now)
-    let parts = s.session_parts(facts, inner)
+    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), harness: s.preferred.clone(), machine: s.machine.clone(), chat: s.chatting(), more: s.more, offline: s.offline, now: s.now)
+    let overview: Vec<Part> = [s.overview(facts, inner)]
+    let pinned = if height >= PIN_ROWS { rows_of(overview) } else { 0u64 }
+    let parts: Vec<Part> = if pinned == 0 { overview.clone() } else { [] }
+    parts.append_move(s.session_parts(facts, inner))
     let count = rows_of(parts)
-    let room = height - 2
+    let room = height - 1 - pinned
     let end = std.u64.saturating_sub(count, room)
     let top = if std.mem.replace(mut s.reveal_more, false) { end } else { std.num.min(s.info_pane.top, end) }
-    s.info_pane = Pane { x, y: 1, width, height: room, top }
+    s.info_pane = Pane { x, y: 1 + pinned, width, height: room, top }
     v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
             label(mut v, if s.model.bot() is .Some { "Bot" } else { "Session" }, .Text, true)
             v.text(more(top, count, room), foreground: ink(v, .Faint))
         }
+        if pinned > 0 { rail("overview", mut s.motion, overview, mut v, 0, pinned, pad) }
         rail("session", mut s.motion, parts, mut v, top, room, pad)
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
-            label(mut v, folder_line(facts.path, inner, v.width_method), .Faint)
-        }
     }
 }
 

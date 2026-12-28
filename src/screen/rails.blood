@@ -18,6 +18,8 @@ enum Fact {
     Blank
     /// The name of a section, with a rule to the edge.
     Head { text: str, ink: ui.tokens.Ink = .Quiet, tail: str = "" }
+    /// The name of what the pane is about.
+    Heading { text: str }
     Title { mark: str, meaning: ui.tokens.Ink, text: str, ink: ui.tokens.Ink = .Quiet, bold: bool = false, tail: str = "" }
     /// One background item: what it is, how long it has run, and a stop action on `×` only.
     Work { mark: str, text: str, elapsed: str, stop: Option<Goal> }
@@ -25,7 +27,7 @@ enum Fact {
     Schedule { due: str, text: str, cancel: Option<Goal> }
     /// One subscription window: its name, used percent, and reset countdown when known. The bar gets `room` cells.
     Meter { window: str, used: viz.usage.Percent, reset: str, room: u64 }
-    Note { text: str, ink: ui.tokens.Ink = .Faint }
+    Note { text: str, ink: ui.tokens.Ink = .Faint, tail: str = "", tone: ui.tokens.Ink = .Faint }
     Stat { key: str, value: str }
     Bar { permille: u64 }
     Text(Line)
@@ -99,6 +101,7 @@ priv fn paint_row(mut motion: Motion, mut v: tui.View<Msg>, row: Fact) {
             v.divider(foreground: v.theme.selected)
             if !tail.is_empty() { v.text(tail, foreground: ink(v, .Accent), bold: true) }
         }
+        .Heading { text } => label(mut v, text, .Text, true)
         .Title { mark, meaning, text, ink: colour, bold, tail } => v.row(width: .Fill, height: cells(1)) { v =>
             motion.mark(mut v, mark, meaning)
             label(mut v, text, colour, bold)
@@ -134,7 +137,10 @@ priv fn paint_row(mut motion: Motion, mut v: tui.View<Msg>, row: Fact) {
             v.text("${used}%", width: cells(5), align: .End, foreground: ink(v, tone))
             v.text(if reset.is_empty() { "" } else { "↻$reset" }, width: cells(RESET), align: .End, foreground: ink(v, .Faint))
         }
-        .Note { text, ink } => label(mut v, text, ink)
+        .Note { text, ink: colour, tail, tone } => v.row(width: .Fill, height: cells(1)) { v =>
+            label(mut v, text, colour)
+            if !tail.is_empty() { v.text(" $tail", foreground: ink(v, tone)) }
+        }
         .Stat { key, value } => v.row(width: .Fill, height: cells(1)) { v =>
             v.text("$key ", foreground: ink(v, .Faint))
             v.text_untrusted(value, width: .Fill, align: .End, foreground: ink(v, .Text))

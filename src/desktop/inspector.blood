@@ -65,7 +65,7 @@ priv fn draw_insp_tab(mut v: ui.View<Msg>, key: str, label: str, here: bool, t: 
 fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let open = s.expanded.contains("session-more")
-    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), chat: s.chatting(), more: open, offline: s.offline, now: s.now)
+    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), harness: s.preferred.clone(), machine: s.machine.clone(), chat: s.chatting(), more: open, offline: s.offline, now: s.now)
     let width = s.inspector_width() - 28.0
     v.col("sess_root", ui.Box { w: .Fixed { pt: s.inspector_width() }, h: .Fill }) { mut v =>
         if s.model.current() is .Some {
@@ -73,20 +73,9 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
         }
         draw_inspector_tabs(mut v, s, .Session)
         hairline_h(mut v, "sh_sep", t)
+        draw_overview(mut v, s, facts, width)
+        hairline_h(mut v, "ov_sep", t)
         v.scroll("sess_body", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(14.0) }) { mut v =>
-            v.row("state", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                thread_mark(mut v, facts.sign, t)
-                let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
-                v.text("label", facts.state, st)
-                v.spacer("gap", .Fill, .Hug)
-                if viz.session.client.thread_harness(s.model, s.preferred) is .Some(harness) {
-                    v.row("hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        harness_mark(mut v, "mark", s, harness, SIZE_INSPECTOR)
-                        let name = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
-                        v.text("name", s.model.name_of(harness), name)
-                    }
-                }
-            }
             if s.model.current() is .Some {
                 v.col("ctx", ui.Box { gap: 6.0 }) { mut v =>
                     section_label(mut v, "lbl", "Context", t)
@@ -140,16 +129,67 @@ fn draw_session_inspector(mut v: ui.View<Msg>, s: App) {
                 }
             }
         }
-        v.col("dir", ui.Box { pad: ui.Insets.all(14.0) }) { mut v =>
-            let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
-            let cell = std.num.max(1.0f32, v.measure_text("0", font_mono_small()))
-            let short = ui.tokens.fit(facts.path, (std.num.max(0.0f32, width) / cell).to_u64(), .Left)
-            let shown = if short != facts.path && (try std.text.find(short, "/")) is .Ok(at) && !short[..at].contains(" · ") {
-                "…${short[at..]}"
-            } else { short }
-            v.text("p", shown, st)
+    }
+}
+
+/// The main facts, which stay put as the rest scrolls: what the thread is about, how it stands and with what, and where it works.
+priv fn draw_overview(mut v: ui.View<Msg>, s: App, facts: viz.session.client.SessionFacts, width: f32) {
+    let t = s.theme
+    let label = width - OVERVIEW_ICON - OVERVIEW_GAP
+    let meta = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+    v.col("overview", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        // About two lines of it, as words don't fill the first one.
+        let title = fit_label(mut v, facts.title, font_title(), width * 1.7)
+        v.text_box("title", title, .Fill, .Hug, v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) }))
+        v.row("state", ui.Box { w: .Fill, align: .Center, gap: OVERVIEW_GAP }) { mut v =>
+            if !(facts.sign is .Idle) { thread_mark(mut v, facts.sign, t) }
+            v.text("label", facts.state, v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) }))
+            v.spacer("gap", .Fill, .Hug)
+            if facts.harness is .Some(harness) {
+                v.row("hr", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    harness_mark(mut v, "mark", s, harness, SIZE_INSPECTOR)
+                    v.text("name", s.model.name_of(harness), meta)
+                }
+            }
+        }
+        if facts.machine is .Some(machine) {
+            overview_row(mut v, "machine", .Server, t) { mut v => v.text("name", fit_label(mut v, "$machine", font_meta(), label), meta) }
+        }
+        overview_row(mut v, "dir", .Folder, t) { mut v => v.text("name", fit_dir(mut v, facts.dir, label), meta) }
+        if facts.branch is .Some(branch) {
+            let badge_text = if facts.pr is .Some(pr) { pr.badge() } else { "" }
+            // The badge has seven points at either side of its text.
+            let taken = if badge_text.is_empty() { 0.0f32 } else { v.measure_text(badge_text, font_meta_medium()) + 14.0 + OVERVIEW_GAP }
+            overview_row(mut v, "branch", .GitBranch, t) { mut v =>
+                v.text("name", fit_label(mut v, "$branch", font_meta(), label - taken), meta)
+                if facts.pr is .Some(pr) {
+                    v.spacer("gap", .Fill, .Hug)
+                    let color = match pr.checks { .Passing => t.ok, .Failing => t.danger, .Pending | .NoChecks => t.text_muted }
+                    badge(mut v, "pr", badge_text, color, t.surface_raised)
+                }
+            }
         }
     }
+}
+
+priv const OVERVIEW_ICON: f32 = 14.0
+priv const OVERVIEW_GAP: f32 = 8.0
+
+priv fn overview_row(mut v: ui.View<Msg>, key: str, icon: Lucide, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: OVERVIEW_GAP }) { mut v =>
+        lucide_icon(mut v, "ic", icon, .Muted, t)
+        body(mut v)
+    }
+}
+
+/// As many of the last folders of `dir` as fit `width`, and the end of the last one if not even that does.
+fn fit_dir(mut v: ui.View<Msg>, dir: str, width: f32) -> str {
+    if v.measure_text(dir, font_meta()) <= width { return dir.clone() }
+    for i in 1..dir.len() {
+        if dir.byte(i) == '/' && v.measure_text("…${dir[i..]}", font_meta()) <= width { return "…${dir[i..]}" }
+    }
+    let last = if std.path.file_name_view(dir) is .Some(name) { name.to_owned() } else { dir.clone() }
+    fit_label(mut v, last, font_meta(), width)
 }
 
 priv fn background_row(mut v: ui.View<Msg>, key: str, one: viz.session.client.BackgroundRow, width: f32, t: Theme) {
