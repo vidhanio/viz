@@ -4,20 +4,21 @@ namespace viz.desktop
 /// Renders the scrollable conversation canvas for the active or new thread.
 fn draw_conversation(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
-    if s.model.active is .None {
+    if s.model.active is .None || (s.model.turns.is_empty() && s.model.undone == 0 && s.model.current() is .Some(i) && s.model.threads[i].status.is_none()) {
         draw_empty_workspace(mut v, s)
         return
     }
-    let pad = ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 24.0 }
+    let pad = ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 92.0 }
     let scroll_key = if s.model.active is .Some(tid) { "conv-$tid" } else { "conv-new" }
     // A scroll container puts what it holds on the left, so a column inside it does the centering.
     v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { w: .Fill, h: .Hug, align: .Center, pad }) { mut v =>
-            v.col("conv_col", ui.Box { w: .Fill, h: .Hug, max_w: REPLY_WIDTH, gap: 24.0 }) { mut v =>
+            v.col("conv_col", ui.Box { w: .Fill, h: .Hug, max_w: REPLY_WIDTH, gap: if s.chatting() { 4.0 } else { 20.0 } }) { mut v =>
                 if s.model.has_more {
                     v.row("older_row", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
-                        let lbl = if s.model.loading_older { "Loading earlier turns…" } else { "Load earlier turns" }
-                        btn_secondary(mut v, "older_btn", lbl, t, .LoadOlder)
+                        let busy = s.model.loading_older
+                        let lbl = if busy { "Loading earlier turns…" } else { "Load earlier turns" }
+                        lucide_secondary_btn(mut v, "older_btn", if busy { .LoaderCircle } else { .ArrowUp }, lbl, t, .LoadOlder)
                     }
                 }
                 if s.chatting() {
@@ -28,31 +29,35 @@ fn draw_conversation(mut v: ui.View<Msg>, s: App) {
             }
         }
     }
+    draw_latest(mut v, s)
     agent_dock(mut v, s)
     if s.model.followup is .Some(waiting) {
-        v.col("queue", ui.Box { align: .Center, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+        let style = v.style(appearing(SPRING_POPOVER, 6.0))
+        v.col("queue", ui.Box { align: .Center, pad: ui.Insets.xy(12.0, 4.0), style }) { mut v =>
             draw_followup_banner(mut v, waiting, t)
         }
     }
 }
 
 /// Room for a reply between the sides of the conversation.
-priv fn reply_width(s: App) -> f32 { std.num.min(REPLY_WIDTH, s.center_width() - 48.0) }
+fn reply_width(s: App) -> f32 { std.num.min(REPLY_WIDTH, s.center_width() - 50.0) }
 
 /// Restrained, prose-free empty canvas for starting a new thread.
-priv fn draw_empty_workspace(mut v: ui.View<Msg>, s: App) { draw_draft_brand(mut v, s.theme) }
+priv fn draw_empty_workspace(mut v: ui.View<Msg>, s: App) { draw_draft_brand(mut v, s) }
 
 /// Renders all loaded agent turns with user bubbles, activity rows, Markdown, and turn footers.
 priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let turns = s.model.turns
+    let found = s.found()
     for ti in 0..turns.len() {
         let past = turns[ti]
         let turn_id = past.turn.id
-        v.col("turn-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        let over = v.hover_within(v.scope_id().child("turn-$turn_id"))
+        v.col("turn-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: gliding(mut v, s.unfolding) }) { mut v =>
             // User prompt bubble (right-aligned) or external source pill.
             match past.turn.source {
-                .None => draw_user_bubble(mut v, "user", past.turn.asked(), s.images, t, reply_width(s))
+                .None => draw_prompt(mut v, s, past.turn, found)
                 .Some(.Harness) if past.turn.prompt.is_empty() => draw_divider_pill(mut v, "src", "Background", t)
                 .Some(src) => draw_source_banner(mut v, "src", src, past.turn.prompt, t)
             }
@@ -67,21 +72,24 @@ priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
                         let key = "$ek-tools"
                         let open = s.expanded.contains(key)
                         if !s.details {
-                            lucide_ghost_btn(mut v, key, if open { .ChevronDown } else { .ChevronRight }, "$count completed tools", false, t, .ToggleExpand(key.clone()))
+                            draw_tool_group(mut v, key, past.entries[ei..ei + count], open, s)
                             if !open { folded_until = ei + count; continue }
                         }
                     }
                 }
                 match entry {
-                    .Text { text } => if !entry.is_blank() { draw_markdown(mut v, ek, text, s.images, t, reply_width(s)) }
+                    .Text { text } => if !entry.is_blank() { draw_markdown(mut v, ek, text, s.images, t, reply_width(s), s.unfolding, s.lit(ek, found), s.expanded) }
                     .Thought { text } => draw_thinking(mut v, ek, s, text)
                     .Tool { act, status, output, changes, .. } => draw_tool(mut v, ek, s, act, status, output, changes)
                     .Subagent { title, status, messages, .. } => draw_subagent(mut v, ek, s, title, status, messages)
                     .Changed { change } => draw_changed_card(mut v, ek, change, t)
-                    .Plan { plan, .. } => draw_plan_card(mut v, ek, plan, s.images, t, reply_width(s), past.turn.ending is .None && !s.offline)
+                    .Plan { plan, .. } => draw_plan_card(mut v, ek, plan, s.images, t, reply_width(s), past.turn.ending is .None && !s.offline, gliding(mut v, s.unfolding))
                     .Compacted { .. } | .System { .. } => if viz.session.client.system_row(s.model, ti, ei) is .Some(row) { draw_system_row(mut v, ek, row, t) }
-                    .Said { text } => draw_markdown(mut v, ek, text, s.images, t, reply_width(s))
-                    .Told { bot, text } => draw_external_action(mut v, ek, "→ $bot", text, true, t)
+                    .Said { text } => draw_markdown(mut v, ek, text, s.images, t, reply_width(s), s.unfolding, s.lit(ek, found), s.expanded)
+                    .Question { .. } => if viz.session.client.answered_question(entry) is .Some(q) {
+                        draw_quiet_row(mut v, ek, .Some(if q.answer is .Some { .Check } else { .X }), viz.session.client.question_summary(q), .Faint, t)
+                    }
+                    .Told { bot, text } => draw_external_action(mut v, ek, .Bot, "$bot", text, true, t)
                     .Discord { action, outcome, .. } => {
                         let summary = match action {
                             .Read { .. } => "Read Discord channel"
@@ -91,38 +99,98 @@ priv fn draw_turns(mut v: ui.View<Msg>, s: App) {
                         }
                         let ok = !(outcome is .Some(done) && !done.ok)
                         let detail = if outcome is .Some(done) && !done.ok { "$summary (failed: ${done.text})" } else { summary }
-                        draw_external_action(mut v, ek, "Discord", detail, ok, t)
+                        draw_external_action(mut v, ek, .ExternalLink, "Discord", detail, ok, t)
                     }
                     .Usage { .. } | .Took { .. } => {}
                 }
             }
             if past.turn.ending is .None {
                 let elapsed = viz.session.elapsed_text(s.now.ms - past.turn.started_at.ms)
-                let label = if s.model.is_stopping() { "Stopping…" } else { "Working · $elapsed" }
-                v.row("working", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    working_spinner(mut v, "sp", t.warn, 12.0)
-                    let st = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text_muted) })
+                let asked = !s.model.questions.is_empty()
+                let label = if s.model.is_stopping() { "Stopping…" } else if asked { "Waiting for you · $elapsed" } else { "Working · $elapsed" }
+                v.row("working", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.row("slot", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
+                        if asked { status_dot(mut v, "dot", t.accent, 7.0) } else { working_spinner(mut v, "sp", t.warn, 12.0) }
+                    }
+                    let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
                     v.text("lbl", label, st)
                 }
             }
-            if viz.session.client.ending_row(past.turn) is .Some(row) { draw_system_row(mut v, "ending", row, t) }
+            if past.turn.ending is .Some { draw_closing(mut v, s, past, over) }
             let moves = viz.session.client.moved_rows(past)
             for mi in 0..moves.len() { draw_system_row(mut v, "moved-$mi", moves[mi], t) }
         }
+        hoverable(mut v)
     }
     if viz.session.client.undone_row(s.model) is .Some(row) { draw_system_row(mut v, "undone", row, t) }
+}
+
+/// Lets a part of the conversation know that the pointer is over it, and leaves all input to what is in it.
+priv fn hoverable(mut v: ui.View<Msg>) { v.on_input(|move _ev| -> ui.Reply<Msg> { .Pass }) }
+
+/// How a turn ended, with what to do with the reply at the end of the row, which keeps its room.
+priv fn draw_closing(mut v: ui.View<Msg>, s: App, past: viz.protocol.PastTurn, over: bool) {
+    v.row("closing", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: 4.0, align: .Center }) { mut v =>
+        if viz.session.client.ending_row(past.turn) is .Some(row) { draw_system_row(mut v, "ending", row, s.theme) } else { v.spacer("gap", .Fill, .Hug) }
+        if past.reply_text() is .Some(text) { draw_copy(mut v, s, "t${past.turn.id}-reply", text, "Copy reply", over) }
+    }
+}
+
+/// Copies `text`, and says so with a check for as long as it is news.
+priv fn draw_copy(mut v: ui.View<Msg>, s: App, key: str, text: str, label: str, over: bool) {
+    let done = s.copied is .Some(one) && one == key
+    if !over && !done { return }
+    lucide_btn(mut v, "copy", if done { .Check } else { .Copy }, false, s.theme, .CopyOutput { key: key.clone(), text: text.clone() })
+    v.describe_click_label(if done { "Copied" } else { label.clone() })
+}
+
+/// The most of a prompt to show before it is asked for.
+priv const PROMPT_LINES: u64 = 8
+priv const PROMPT_BYTES: u64 = 1_200
+
+/// The start of a prompt that is too long to show at once.
+fn folded_prompt(text: str) -> Option<str> {
+    let lines = std.text.lines(std.text.trim(text))
+    let some = std.text.join(lines[..std.num.min(lines.len(), PROMPT_LINES)].to_vec(), "\n")
+    if some.len() > PROMPT_BYTES { return .Some("${some[..some.floor_char_boundary(PROMPT_BYTES)]}…") }
+    if lines.len() > PROMPT_LINES { .Some(some) } else { .None }
+}
+
+/// What the user asked, and what to do with it.
+priv fn draw_prompt(mut v: ui.View<Msg>, s: App, turn: viz.protocol.Turn, found: Option<str>) {
+    let t = s.theme
+    let key = prompt_key(turn.id)
+    let said = turn.asked()
+    let short = folded_prompt(said.text)
+    let open = s.expanded.contains(key)
+    let shown = if short is .Some(text) && !open { viz.protocol.Written { text: text.clone(), ..said.clone() } } else { said.clone() }
+    let over = v.hover_within(v.scope_id().child("user"))
+    // Beside the bubble there is always room, so nothing moves when the pointer comes.
+    v.row("user", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .End, justify: .End }) { mut v =>
+        if over && turn.ending is .Some && s.model.running_since() is .None && !s.offline {
+            lucide_btn(mut v, "rewind", .Undo2, false, t, .Rewind(turn.id))
+            v.describe_click_label("Rewind to before this prompt")
+        }
+        draw_copy(mut v, s, key, said.copy_text(), "Copy prompt", over)
+        v.col("words", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .End }) { mut v =>
+            draw_user_bubble(mut v, "said", shown, s.images, t, reply_width(s), false, false, s.lit(key, found))
+            if short is .Some { btn_ghost(mut v, "fold", if open { "Show less" } else { "Show more" }, false, t, .ToggleExpand(key.clone())) }
+        }
+    }
+    hoverable(mut v)
 }
 
 /// Renders a bot thread in clean chat mode using `viz.session.Model.chat()`.
 priv fn draw_bot_chat(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let remarks = s.model.chat()
+    let found = s.found()
     for i in 0..remarks.len() {
         match remarks[i] {
-            .Asked { said } => draw_user_bubble(mut v, "chat-$i", said, s.images, t, reply_width(s))
-            .Said { text } => draw_markdown(mut v, "chat-$i", text, s.images, t, reply_width(s))
-            .Elsewhere { text } => draw_quiet_row(mut v, "chat-$i", .None, text, t.text_faint, t)
-            .Trouble { text } => draw_quiet_row(mut v, "chat-$i", .Some(.AlertTriangle), text, t.danger, t)
+            .Asked { said } => v.row("chat-$i", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v => draw_user_bubble(mut v, "said", said, s.images, t, reply_width(s), i > 0 && remarks[i - 1] is .Asked { .. }, i + 1 < remarks.len() && remarks[i + 1] is .Asked { .. }, s.lit("chat-$i", found)) }
+            .Said { text } => draw_markdown(mut v, "chat-$i", text, s.images, t, reply_width(s), false, s.lit("chat-$i", found), s.expanded)
+            .Elsewhere { text } => draw_quiet_row(mut v, "chat-$i", .None, text, .Faint, t)
+            .Trouble { text } => draw_quiet_row(mut v, "chat-$i", .Some(.TriangleAlert), text, .Danger, t)
             .Typing => v.row("chat-$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 working_spinner(mut v, "sp", t.accent, 11.0)
                 let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
@@ -132,32 +200,46 @@ priv fn draw_bot_chat(mut v: ui.View<Msg>, s: App) {
     }
 }
 
-/// Right-aligned squircle user message bubble with attachment pills and image thumbnails.
-priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Written, images: ImageStore, t: Theme, width: f32) {
+/// Measure short prompts at their natural width, then lay out rich blocks inside the same right edge.
+priv fn draw_user_bubble(mut v: ui.View<Msg>, key: str, said: viz.protocol.Written, images: ImageStore, t: Theme, width: f32, before: bool = false, after: bool = false, lit: Lit = Lit {}) {
+    let most = std.num.min(width * 0.82, width - 62.0)
+    let stamp = std.Hash.hash((std.Hash.hash(said.text), images.stamp(), (most.to_u64(), before, after), (std.Hash.hash(std.json.encode(said.anchors)), std.Hash.hash(lit.query), lit.here)))
+    let .Some(memo) = v.begin_memo(key, stamp) else { return }
     let bubble = v.style(ui.Style {
-        bg: .Some(t.user_bubble)
-        corners: .Squircle
-        radius: 12.0
-        pad: ui.Insets.xy(14.0, 10.0)
+        bg: .Some(if lit.here { ui.Color.mix_srgb(t.user_bubble, t.warn, 0.14) } else { t.user_bubble }), border: .Some(t.border), border_w: 1.0,
+        radii: .Some(ui.CornerRadii.new(10.0, if before { 4.0 } else { 10.0 }, if after { 4.0 } else { 10.0 }, 10.0)),
+        pad: ui.Insets.xy(12.0, 8.0)
     })
-    let most = std.num.min(width, 570.0)
-    v.row(key, ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
-        v.col("b", ui.Box { w: .Hug, h: .Hug, max_w: most, gap: 6.0, style: bubble }) { mut v =>
-            if !said.anchors.is_empty() {
-                v.row("att", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
-                    for ai in 0..said.anchors.len() {
-                        badge(mut v, "a-$ai", said.anchors[ai].target.label(), t.link, t.surface_raised)
-                    }
-                }
-                draw_user_image_thumbs(mut v, said.anchors, images, t)
+    let start = 0u64
+    for a in said.anchors {
+        if a.start == start && a.end <= said.text.len() && a.target is .Blob { .. } { start = a.end }
+    }
+    let blocks = viz.session.content.parse_markdown(std.text.trim_start(said.text[start..]))
+    let advances = measure_advances(mut v)
+    let natural = if said.anchors.is_empty() { 48.0f32 } else { 240.0f32 }
+    for block in blocks {
+        if block is .Paragraph { runs } {
+            let w = 28.0f32
+            for run in runs { w += advances.along(run, run.text) + if run.code { 6.0 } else { 0.0 } }
+            natural = std.num.max(natural, w)
+        } else if block is .Quote { lines } {
+            for line in lines { natural = std.num.max(natural, v.measure_text(plain_runs(line), font_body()) + 68.0) }
+        } else { natural = most }
+    }
+    let size = std.num.min(most, natural)
+    v.row(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.col("b", ui.Box { w: .Fixed { pt: size }, gap: 6.0, style: bubble }) { mut v =>
+            for ai in 0..said.anchors.len() {
+                // A picture in sight speaks for itself.
+                if said.anchors[ai].target is .Blob { digest, .. } && images.find_ready(digest) is .Some { continue }
+                let label = fit_label(mut v, said.anchors[ai].target.label(), font_meta_medium(), size - 42.0)
+                badge(mut v, "a-$ai", label, t.link, t.accent_soft)
             }
-            if v.begin_memo("t", std.Hash.hash((said.text.clone(), most.to_u64()))) is .Some(memo) {
-                // What the owner wrote is shown as it is.
-                draw_prose(mut v, "t", [viz.session.content.Run { text: said.text.clone() }], measure_advances(mut v), most - 28.0, t.text_strong, t, true)
-                v.end_memo(move memo)
-            }
+            draw_user_image_thumbs(mut v, said.anchors, images, t, size - 26.0)
+            for i in 0..blocks.len() { draw_block(mut v, i, blocks[i], images, t, advances, size - 26.0, true, lit) }
         }
     }
+    v.end_memo(move memo)
 }
 
 priv fn draw_source_banner(mut v: ui.View<Msg>, key: str, source: viz.connector.Source, prompt: str, t: Theme) {
@@ -172,7 +254,7 @@ priv fn draw_source_banner(mut v: ui.View<Msg>, key: str, source: viz.connector.
         bg: .Some(t.surface)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 10.0
         pad: ui.Insets.xy(12.0, 8.0)
     })
@@ -188,7 +270,7 @@ priv fn draw_changed_card(mut v: ui.View<Msg>, key: str, change: viz.change.Chan
         bg: .Some(t.surface)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 8.0
         pad: ui.Insets.xy(10.0, 6.0)
     })
@@ -209,10 +291,10 @@ priv fn draw_system_row(mut v: ui.View<Msg>, key: str, row: viz.session.client.S
         .Compaction => .Minimize2
         .Undone => .Undo2
         .Stopped => .Square
-        .Failed => .AlertTriangle
+        .Failed => .TriangleAlert
         .Done => .Check
     }
-    let ink = match row.tone { .Quiet => t.text_faint, .Busy => t.warn, .Bad => t.danger }
+    let ink: Ink = match row.tone { .Quiet => .Faint, .Busy => .Warn, .Bad => .Danger }
     draw_quiet_row(mut v, key, .Some(icon), row.text, ink, t, row.command)
 }
 
@@ -225,26 +307,26 @@ priv fn draw_divider_pill(mut v: ui.View<Msg>, key: str, label: str, t: Theme) {
 }
 
 /// One row of words with an icon, or room for one. With a `command` it can be clicked.
-priv fn draw_quiet_row(mut v: ui.View<Msg>, key: str, icon: Option<Lucide>, text: str, ink: ui.Color, t: Theme, command: Option<viz.session.client.Command> = .None) {
+priv fn draw_quiet_row(mut v: ui.View<Msg>, key: str, icon: Option<Lucide>, text: str, ink: Ink, t: Theme, command: Option<viz.session.client.Command> = .None) {
     let clickable = command is .Some
     let style = v.style(ui.Style {
         hover_bg: if clickable { .Some(t.hover) } else { .None }
         pressed_bg: if clickable { .Some(t.selected) } else { .None }
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(6.0, 5.0)
     })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start, style }) { mut v =>
         v.row("slot", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v =>
-            if icon is .Some(one) { lucide_icon(mut v, "ic", one, 14.0, ink) }
+            if icon is .Some(one) { lucide_icon(mut v, "ic", one, ink, t) }
         }
-        let st = v.style(ui.Style { font: font_ui(), color: .Some(if ink == t.danger { ink } else { t.text_muted }) })
+        let st = v.style(ui.Style { font: font_ui(), color: .Some(if ink is .Danger { t.danger } else { t.text_muted }) })
         v.text_box("lbl", text, .Fill, .Hug, st)
     }
     if command is .Some(one) { v.on_click(.RunCommand(one)) }
 }
 
-priv fn draw_external_action(mut v: ui.View<Msg>, key: str, tag: str, text: str, ok: bool, t: Theme) {
+priv fn draw_external_action(mut v: ui.View<Msg>, key: str, icon: Lucide, tag: str, text: str, ok: bool, t: Theme) {
     let accent = if ok { t.link } else { t.danger }
     let bg = if ok { t.surface } else { ui.Color.mix_srgb(t.surface, t.danger, 0.12) }
     let border = if ok { t.border } else { ui.Color.mix_srgb(t.border, t.danger, 0.45) }
@@ -252,11 +334,12 @@ priv fn draw_external_action(mut v: ui.View<Msg>, key: str, tag: str, text: str,
         bg: .Some(bg)
         border_w: 1.0
         border: .Some(border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 8.0
         pad: ui.Insets.xy(10.0, 6.0)
     })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: card }) { mut v =>
+        lucide_icon(mut v, "ic", icon, if ok { .Link } else { .Danger }, t)
         badge(mut v, "tag", tag, accent, t.surface_raised)
         let st = v.style(ui.Style { font: font_ui(), color: .Some(if ok { t.text } else { t.danger }) })
         v.text_box("txt", text, .Fill, .Hug, st)
@@ -266,7 +349,7 @@ priv fn draw_external_action(mut v: ui.View<Msg>, key: str, tag: str, text: str,
 priv fn draw_followup_banner(mut v: ui.View<Msg>, waiting: viz.protocol.Written, t: Theme) {
     let card = v.style(ui.Style {
         bg: .Some(t.surface_raised)
-        corners: .Squircle
+        corners: .Rounded
         radius: 9.0
         pad: ui.Insets.xy(12.0, 8.0)
     })
@@ -276,7 +359,7 @@ priv fn draw_followup_banner(mut v: ui.View<Msg>, waiting: viz.protocol.Written,
         let first = std.text.lines(waiting.text)
         let preview = if first.is_empty() { "Attachment" } else { first[0].clone() }
         v.text_box("txt", viz.session.client.truncate_utf8(preview, 64), .Fill, .Hug, txt)
-        btn_secondary(mut v, "now", "Send now", t, .HurryFollowup)
-        btn_ghost(mut v, "edit", "Edit", false, t, .UnsendFollowup)
+        lucide_secondary_btn(mut v, "now", .ArrowUp, "Send now", t, .HurryFollowup)
+        lucide_ghost_btn(mut v, "edit", .Pencil, "Edit", false, t, .UnsendFollowup)
     }
 }

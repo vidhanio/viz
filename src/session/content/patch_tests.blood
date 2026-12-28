@@ -130,3 +130,103 @@ test "a quote makes one block per run of the same file" {
     ])
     assert said == "a:1-2\n>   one\n> + two\n\nb:7 (removed)\n> - old\n\na:9\n>   back"
 }
+
+test "the language of a file follows from its extension" {
+    assert diff_language("src/stream.ts") == .Some("ts")
+    assert diff_language("src/App.TSX") == .Some("tsx")
+    assert diff_language("src/main.rs") == .Some("rs")
+    assert diff_language("ci/deploy.yml") == .Some("yml")
+    assert diff_language("src/stream.blood") == .Some("blood")
+    for plain in ["README.md", "Makefile", ".gitignore", "notes.", "dir.rs/LICENSE", ""] { assert diff_language(plain) is .None }
+}
+
+priv fn row(kind: DiffKind, line: u64, text: str) -> DiffRow {
+    DiffRow { kind, place: .Some(Place { path: "src/stream.ts", line, gone: kind is .Delete }), text: text.clone() }
+}
+
+priv fn gap() -> DiffRow { DiffRow { kind: .Gap, place: .None, text: "" } }
+
+priv fn context(from: u64, to: u64) -> Vec<DiffRow> { [row(.Context, line, "line $line") for line in from..to] }
+
+priv fn has_tone(spans: [CodeSpan], tone: syntax.Tone) -> bool { spans.any({ one => one.tone == tone }) }
+
+test "old and new lines are read as code apart from each other" {
+    let rows = [
+        row(.Context, 1, "const top = 0"), row(.Context, 2, "/* open"), row(.Delete, 3, "*/ old end"),
+        row(.Add, 3, "const added = 1"), row(.Context, 4, "const tail = 2"), gap(),
+    ]
+    let spans = highlight_diff_rows(diff_language("a.ts"), rows, 10)
+    assert spans.len() == 6 && spans[5].is_empty()
+    assert has_tone(spans[0], .Keyword) && has_tone(spans[1], .Comment)
+    // Only the old text closes the comment, so what is there now is all comment.
+    assert has_tone(spans[3], .Comment) && !has_tone(spans[3], .Keyword)
+    assert has_tone(spans[4], .Comment) && !has_tone(spans[4], .Keyword)
+    assert std.text.join([one.text.clone() for one in spans[4]], "") == "const tail = 2"
+    assert highlight_diff_rows(.Some("ts"), rows, 2).len() == 2
+    assert highlight_diff_rows(.None, rows, 10).is_empty()
+}
+
+test "a comment that opens in a fold goes on after it" {
+    let rows: Vec<DiffRow> = [row(.Add, 1, "let a = 1")]
+    rows.append_cloned(context(2, 5))
+    rows.push(row(.Context, 5, "/* open"))
+    rows.append_cloned(context(6, 12))
+    rows.push(row(.Add, 12, "const b = 2"))
+    let shown = collapse_context(rows, 3, [])
+    assert shown.len() == 9 && shown[4].kind is .Fold { hidden: 4, .. }
+    let spans = highlight_folded(.Some("ts"), rows, shown, shown.len())
+    assert spans.len() == 9 && spans[4].is_empty()
+    assert has_tone(spans[0], .Keyword) && has_tone(spans[8], .Comment) && !has_tone(spans[8], .Keyword)
+    assert std.text.join([one.text.clone() for one in spans[8]], "") == "const b = 2"
+    assert highlight_folded(.Some("ts"), rows, shown, 5).len() == 5 && highlight_folded(.None, rows, shown, 9).is_empty()
+}
+
+test "unchanged lines fold except beside edits, and open again" {
+    let rows = context(1, 11)
+    rows.push(row(.Add, 11, "new"))
+    rows.append_cloned(context(12, 22))
+    rows.push(row(.Delete, 22, "old"))
+    rows.append_cloned(context(22, 30))
+    let shown = collapse_context(rows, 3, [])
+    let folds = [(id, hidden) for one in shown if one.kind is .Fold { id, hidden }]
+    // Nothing is kept at either end of the file, and three lines on every side of an edit.
+    assert [one.1 for one in folds] == [7, 4, 5]
+    assert shown[0].kind is .Fold { .. } && shown[1].text == "line 8" && shown[4].kind == .Add
+    let (first, middle) = (folds[0].0, folds[1].0)
+    assert first != middle
+    let opened = collapse_context(rows, 3, [middle])
+    assert [hidden for one in opened if one.kind is .Fold { hidden, .. }] == [7, 5] && opened.len() == shown.len() + 3
+    assert collapse_context(rows, 3, [one.0 for one in folds]) == rows
+}
+
+/// How many rows are shown of two edits with `n` lines between them that aren't beside either.
+priv fn around(n: u64) -> u64 {
+    let rows: Vec<DiffRow> = [row(.Add, 1, "a")]
+    rows.append_cloned(context(2, 8 + n))
+    rows.push(row(.Add, 8 + n, "b"))
+    collapse_context(rows, 3, []).len()
+}
+
+test "a fold never stands for so few lines that it saves nothing" {
+    for n in 0u64..4 { assert around(n) == 8 + n }
+    assert around(4) == 9 && around(40) == 9
+    // A gap is no edit, so nothing is kept for it.
+    let rows = context(1, 5)
+    rows.push(gap())
+    assert collapse_context(rows, 3, []).len() == 2
+    assert collapse_context([], 3, []).is_empty()
+}
+
+test "lines that went stand beside those that came for them" {
+    let rows = [
+        row(.Context, 1, "keep"), row(.Delete, 2, "a"), row(.Delete, 3, "b"), row(.Add, 2, "A"), gap(),
+        row(.Add, 9, "x"), row(.Add, 10, "y"), row(.Delete, 11, "z"),
+    ]
+    let sides = [("${if one.left is .Some(l) { l.text } else { "-" }}", "${if one.right is .Some(r) { r.text } else { "-" }}") for one in pair_split_rows(rows)]
+    assert sides == [("keep", "keep"), ("a", "A"), ("b", "-"), ("", ""), ("-", "x"), ("-", "y"), ("z", "-")]
+    let pairs = pair_split_rows(rows)
+    assert (pairs[1].left_at, pairs[1].right_at) == (1, 3) && pairs[5].right_at == 6
+    assert pairs[3].left is .Some(l) && l.kind == .Gap && pairs[3].right == pairs[3].left
+    let folded = pair_split_rows(collapse_context(context(1, 9), 3, []))
+    assert folded.len() == 1 && folded[0].left is .Some(l) && l.kind is .Fold { hidden: 8, .. } && folded[0].right == folded[0].left
+}

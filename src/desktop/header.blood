@@ -4,7 +4,7 @@ namespace viz.desktop
 fn draw_header(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let width = s.center_width()
-    let bar = ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }
+    let bar = ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0), style: bar_style(mut v) }
     v.row("header", bar) { mut v =>
         lucide_btn(mut v, "sb_tog", .PanelLeft, false, t, .ToggleSidebar)
         v.describe_click_label("Toggle sidebar")
@@ -14,7 +14,7 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
         }
         let clip = v.style(ui.Style { clip_children: true })
         v.row("navigation", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: clip }) { mut v =>
-            if !s.sidebar_open && !s.model.tabs.is_empty() && s.model.active is .Some {
+            if s.shows_tabs() {
                 draw_tabs(mut v, s, width)
             } else if s.model.current() is .Some(i) {
                 let thread = s.model.threads[i]
@@ -33,26 +33,21 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
                 v.text("title", "New thread", title)
             }
         }
-        if s.sidebar_open && s.model.active is .Some {
+        if !s.shows_tabs() && s.model.active is .Some {
             v.on_click(.OpenMenu(.Threads))
             v.describe_click_label("Switch thread")
         }
-        if !s.sidebar_open {
-            if s.model.active is .Some {
-                lucide_btn(mut v, "close_tab", .X, false, t, .CloseTab)
-                v.describe_click_label("Close tab")
-            }
-            lucide_btn(mut v, "new_tab", .Plus, false, t, .NewThread)
-            v.describe_click_label("New thread")
-        }
         if s.model.current() is .Some(i) {
             let thr = s.model.threads[i]
-            if width >= 810.0 && thr.costs.own is .Some(cost) {
-                let ink = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
-                v.text("cost", viz.session.cost_text(cost), ink)
+            draw_context_ring(mut v, s)
+            if width >= 560.0 {
+                lucide_btn(mut v, "details", .SlidersHorizontal, s.details, t, .ToggleDetails)
+                v.describe_click_label("Toggle activity details")
             }
-            lucide_btn(mut v, "details", .SlidersHorizontal, s.details, t, .ToggleDetails)
-            v.describe_click_label("Toggle activity details")
+            if thr.bot is .Some(name) {
+                lucide_btn(mut v, "bot", .Bot, s.inspector is .Bot, t, if s.inspector is .Bot { .SetInspector(.Closed) } else { .BotAction(.Open(name.clone())) })
+                v.describe_click_label("Bot workspace")
+            }
             let git = s.inspector is .Git
             let toggle: Msg = .SetInspector(if git { .Closed } else { .Git })
             if width >= 720.0 && thr.branch is .Some(branch) {
@@ -66,35 +61,83 @@ fn draw_header(mut v: ui.View<Msg>, s: App) {
         let session = s.inspector is .Session
         lucide_btn(mut v, "sess", .Info, session, t, .SetInspector(if session { .Closed } else { .Session }))
         v.describe_click_label("Toggle session details")
-        lucide_btn(mut v, "cmd", .Command, false, t, .OpenPalette)
-        v.describe_click_label("Command palette")
+        let term = s.inspector is .Terminal
+        lucide_btn(mut v, "term", .Terminal, term, t, .ToggleTerminal)
+        v.describe_click_label("Toggle terminal")
+        lucide_btn(mut v, "cmd", .Ellipsis, s.popup is .Actions, t, .Popup(.Actions))
+        v.describe_click_label("Thread actions")
     }
+}
+
+/// With the sidebar in sight, one tab says no more than the title does.
+fn App.shows_tabs(s: App) -> bool { s.model.tabs.len() > if s.sidebar_open { 1 } else { 0 } }
+
+/// Which of `count` tabs to show so that the one at `active` is among them, and how wide each is.
+fn tabs_in_sight(count: u64, active: Option<u64>, room: f32) -> (u64, u64, f32) {
+    let most = std.num.clamp((room / (TAB_LEAST + TAB_GAP)).to_u64(), 1u64, std.num.max(count, 1))
+    let first = std.u64.saturating_sub(std.num.max(active ?? 0u64, most - 1) + 1, most)
+    (first, std.num.min(count, first + most), std.num.clamp(room / most.to_f32() - TAB_GAP, 40.0f32, TAB_MOST))
+}
+
+priv const TAB_LEAST: f32 = 104.0
+priv const TAB_MOST: f32 = 200.0
+priv const TAB_GAP: f32 = 4.0
+
+/// The room between the buttons at either end of a header `width` points wide.
+priv fn App.tab_room(s: App, width: f32) -> f32 {
+    let around = 24.0f32 + 32.0 + 96.0 + 34.0
+    let around = if s.model.current() is .Some(i) {
+        let thread = s.model.threads[i]
+        around + 64.0 + (if width >= 560.0 { 32.0 } else { 0.0 }) + (if thread.bot is .Some { 32.0 } else { 0.0 }) + (if thread.parent is .Some { 32.0 } else { 0.0 })
+            + (if width >= 720.0 && thread.branch is .Some { 116.0 } else { 0.0 })
+    } else { around }
+    width - around
 }
 
 priv fn draw_tabs(mut v: ui.View<Msg>, s: App, width: f32) {
     let t = s.theme
-    let capacity = if width >= 1060.0 { 5u64 } else if width >= 760.0 { 3u64 } else { 1u64 }
-    let end = std.num.max(s.model.tab_index() ?? 0u64, capacity - 1) + 1
-    for ti in end - capacity..std.num.min(end, s.model.tabs.len()) {
-        let tid = s.model.tabs[ti]
-        let active = s.model.active == .Some(tid)
-        let title = if s.model.index(tid) is .Some(i) { s.model.threads[i].title.clone() } else { "#$tid" }
-        let st = v.style(ui.Style {
-            font: font_ui_medium()
-            bg: .Some(if active { t.selected } else { ui.Color.clear() })
-            hover_bg: .Some(t.hover)
-            color: .Some(if active { t.text_strong } else { t.text_muted })
-            radius: 6.0
-            pad: ui.Insets.xy(8.0, 0.0)
-        })
-        let name = fit_label(mut v, title, font_ui_medium(), 108.0)
-        v.button_box("tab-$tid", name, .Hug, .Fixed { pt: 28.0 }, st, .SelectThread(tid))
+    let tabs = s.model.tab_items()
+    let (first, end, wide) = tabs_in_sight(tabs.len(), tabs.find_index({ tab => tab.active }), s.tab_room(width))
+    v.row("tabs", ui.Box { w: .Hug, gap: TAB_GAP, align: .Center }) { mut v =>
+        for i in first..end {
+            let tab = tabs[i]
+            if tab.id is .Some(id) { draw_tab(mut v, "tab-$id", tab.title, tab.sign, tab.active, wide, .SelectThread(id), .Some(.CloseTab(id)), t) }
+            else { draw_tab(mut v, "tab-new", tab.title, .None, true, wide, .Noop, .None, t) }
+        }
     }
+    if s.model.active is .Some {
+        lucide_btn(mut v, "new_tab", .Plus, false, t, .NewThread)
+        v.describe_click_label("New thread")
+    }
+}
+
+priv fn draw_tab(mut v: ui.View<Msg>, key: str, title: str, sign: Option<viz.session.ThreadSign>, active: bool, width: f32,
+                 pick: Msg, close: Option<Msg>, t: Theme) {
+    let wash = pressable(mut v, key, if active { t.selected } else { ui.Color.clear() }, if active { t.selected } else { t.hover })
+    let style = v.style(ui.Style { corners: .Rounded, radius: 6.0, pad: ui.Insets { left: 8.0, right: 2.0 }, clip_children: true, ..wash })
+    let words = v.style(ui.Style { font: font_ui_medium(), color: .Some(if active { t.text_strong } else { t.text_muted }) })
+    v.row(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style }) { mut v =>
+        if sign is .Some(one) {
+            if one is .Idle {
+                v.row("mark", ui.Box { w: .Fixed { pt: SIGN_W }, h: .Fixed { pt: SIGN_W }, align: .Center, justify: .Center }) { mut v => status_dot(mut v, "dot", t.text_faint, 5.0) }
+            } else { thread_mark(mut v, one, t) }
+        }
+        let room = width - 10.0 - (if sign is .Some { 22.0 } else { 0.0 }) - (if close is .Some { 28.0 } else { 0.0 })
+        v.text("lbl", fit_label(mut v, title, font_ui_medium(), room), words)
+        v.spacer("gap", .Fill, .Hug)
+        if close is .Some(msg) {
+            lucide_btn(mut v, "close", .X, false, t, msg.clone())
+            v.describe_click_label("Close $title")
+        }
+    }
+    v.on_click(pick.clone())
+    v.describe_click_label(title)
 }
 
 /// Bound the number of probes even for unusually long titles.
 fn fit_label(mut v: ui.View<Msg>, label: str, font: ui.Font, width: f32) -> str {
     if v.measure_text(label, font) <= width { return label.clone() }
+    if width < v.measure_text("…", font) { return "" }
     let lo = 0u64
     let hi = label.len()
     let room = width - v.measure_text("…", font)

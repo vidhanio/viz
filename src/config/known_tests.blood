@@ -101,14 +101,12 @@ test "config entries win over detection, a sole detected harness can be the defa
         let off = known_load(dir, both, "detect_harnesses = false\n")?
         assert off.harnesses.is_empty() && off.default_harness is .None
         assert known_refusal(dir, both, "detect_harnesses = false\ndefault_harness = \"claude\"\n") == "default_harness: undefined harness \"claude\""
-        assert known_refusal(dir, both, "detect_harnesses = false\n[bots.k]\nharness = \"claude\"\n") == "bots.k.harness: undefined harness \"claude\""
-        assert known_refusal(dir, both, "detect_harnesses = false\n[bots.k]\ninstructions = \"hi\"\nharness = \"mock\"\n") == "bots.k.harness: undefined harness \"mock\""
     }
 }
 
 test "parse accepts known ids without a config entry for them" {
-    let file = parse("default_harness = \"claude\"\n[bots.k]\nharness = \"codex\"\n")?
-    assert file.default_harness == .Some("claude") && file.bots.get_str("k")?.harness == "codex"
+    let file = parse("default_harness = \"claude\"\n")?
+    assert file.default_harness == .Some("claude")
     assert known_parse_refusal("default_harness = \"nobody\"\n") == "default_harness: undefined harness \"nobody\""
 }
 

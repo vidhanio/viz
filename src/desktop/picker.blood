@@ -5,23 +5,34 @@ namespace viz.desktop
 priv const PICKER_ROOM: f32 = 374.0
 priv const PICKER_ROW: f32 = 34.0
 priv const PICKER_HEADING: f32 = 26.0
+priv const MODELS_WIDTH: f32 = 406.0
 
 /// Renders the active modal picker over the workspace with backdrop dismissal.
 fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
     let t = s.theme
     let confirmed = menu_is_confirmation(p.menu)
     let is_arg = p.menu is .Argument(_)
+    let modal = confirmed || p.menu is .Commands
+    let wide = p.menu is .Models | .Threads | .Results { .. } | .Repos(_)
+    let width = if modal { if confirmed { 460.0f32 } else { 560.0 } } else if wide { MODELS_WIDTH } else { 316.0 }
+    let anchor = picker_anchor(s, p.menu)
+    let up = !modal && anchor.y > s.viewport.h * 0.50
+    let left = std.num.clamp(anchor.x, 12.0f32, std.num.max(12.0f32, s.viewport.w - width - 12.0))
+    let pad = if modal { ui.Insets { top: 76.0, left: 24.0, right: 24.0 } }
+        else if up { ui.Insets { left, bottom: s.viewport.h - anchor.y + 6.0 } }
+        else { ui.Insets { left, top: anchor.y + anchor.h + 6.0 } }
+    if modal { scrim(mut v, "picker_scrim", if t.dark { 0.40 } else { 0.20 }, .DismissPicker) }
     let backdrop = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000u32, if t.dark { 0.52 } else { 0.24 }))
         overlay: true
         blocks_input: true
-        pad: ui.Insets { top: 76.0, left: 24.0, right: 24.0, bottom: 24.0 }
+        pad
+        ..if modal { appearing(SPRING_MODAL, 8.0) } else { appearing(SPRING_POPOVER, 4.0) }
     })
     let card = v.style(ui.Style {
-        bg: .Some(t.surface)
+        bg: .Some(t.floating)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 12.0
         pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 0.0 }
         shadow_blur: 32.0
@@ -30,12 +41,14 @@ fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
         clip_children: true
     })
     let items = s.picker_items()
-    v.col("picker_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, style: backdrop }) { mut v =>
+    v.col("picker_backdrop", ui.Box { w: .Fill, h: .Fill, align: if modal { .Center } else { .Start }, justify: if up { .End } else { .Start }, style: backdrop }) { mut v =>
+        v.on_click(.DismissPicker)
         v.key(.Escape, ui.Mods {}, .DismissPicker)
         v.key(.Enter, ui.Mods {}, .PickerSubmit)
         v.key(.Up, ui.Mods {}, .PickerMove(true))
         v.key(.Down, ui.Mods {}, .PickerMove(false))
-        v.col("picker_card", ui.Box { w: .Fill, h: .Hug, max_w: if confirmed { 460.0 } else { 560.0 }, max_h: 520.0, style: card }) { mut v =>
+        v.col("picker_card", ui.Box { w: .Fill, h: .Hug, max_w: width, max_h: 520.0, style: card }) { mut v =>
+            v.on_click(.Noop)
             if confirmed {
                 draw_confirmation(mut v, s, p, items)
             } else if is_arg {
@@ -57,6 +70,15 @@ priv fn draw_search_picker(
     let t = s.theme
     draw_search_header(mut v, s, p)
     draw_rule(mut v, "p_rule", t, 6.0, 2.0)
+    draw_search_rows(mut v, s, p, items)
+    if p.menu is .Models && s.efforts().len() > 1 {
+        hairline_h(mut v, "effort_rule", t)
+        draw_effort(mut v, s, p, MODELS_WIDTH - 14.0)
+    }
+}
+
+priv fn draw_search_rows(mut v: ui.View<Msg>, s: App, p: PickerState, items: Vec<viz.session.client.Item>) {
+    let t = s.theme
     if items.is_empty() {
         let empty_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint) })
         v.row("p_empty", ui.Box { w: .Fill, h: .Fixed { pt: 96.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -75,7 +97,7 @@ priv fn draw_search_picker(
         }
         if !all {
             let count = items.len().to_f32()
-            let ink = v.style(ui.Style { bg: .Some(t.border_focus.with_alpha(0.5)), corners: .Capsule })
+            let ink = v.style(ui.Style { bg: .Some(t.text_faint.with_alpha(0.45)), corners: .Capsule })
             v.col("track", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, align: .End, pad: ui.Insets { top: PICKER_ROOM * p.top.to_f32() / count } }) { mut v =>
                 v.rect("thumb", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: PICKER_ROOM * (end - p.top).to_f32() / count }, style: ink })
             }
@@ -129,22 +151,21 @@ priv fn draw_search_header(mut v: ui.View<Msg>, s: App, p: PickerState) {
         bg: .Some(t.surface)
         border_w: 1.0
         border: .Some(t.border_focus.with_alpha(if t.dark { 0.58 } else { 0.55 }))
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 0.0 }
     })
-    let f_st = v.style(ui.Style {
-        font: font_ui()
-        bg: .Some(ui.Color.clear())
-        color: .Some(if p.query.is_empty() { t.text_faint } else { t.text_strong })
-        caret_ink: .Some(t.accent)
-        corners: .Squircle
-        radius: 4.0
-        pad: ui.Insets.all(0.0)
-    })
     v.row("pq_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: q_st }) { mut v =>
-        lucide_icon(mut v, "lead", picker_leading_icon(p.menu), 16.0, t.text_muted)
-        v.field("pq", picker_placeholder(p.menu), p.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: f_st }, |move q| Msg.PickerQuery(move q))
+        lucide_icon(mut v, "lead", picker_leading_icon(p.menu), .Muted, t)
+        v.field("pq", picker_placeholder(p.menu), p.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: bare_field(mut v, p.query, t) }, |move q| Msg.PickerQuery(move q))
+        if p.menu is .Models {
+            v.on_key(.Tab, ui.Mods { shift: true }, .RunCommand(.Harder))
+            for (key, harder) in [(ui.KeyIn.Left, false), (.Right, true)] {
+                v.on_key(key, ui.Mods { opt: true }, .StepEffort { harder })
+                // Without words there is nothing for the caret to pass over.
+                if p.query.is_empty() { v.on_key(key, ui.Mods {}, .StepEffort { harder }) }
+            }
+        }
         keycap_button(mut v, "esc", "Esc", false, t, .DismissPicker)
     }
 }
@@ -232,21 +253,20 @@ priv fn draw_picker_row(
         .Model { harness, .. } => .Some(harness.clone())
         _ => .None
     }
+    let wash = pressable(mut v, "pi-$i", if here { t.floating_selected } else { ui.Color.clear() }, if here { t.floating_selected } else { t.hover })
     let row_st = v.style(ui.Style {
-        bg: .Some(if here { t.selected } else { ui.Color.clear() })
-        hover_bg: .Some(if here { t.selected } else { t.hover })
-        pressed_bg: .Some(if here { t.selected } else { t.hover })
-        corners: .Squircle
+        pressed_bg: .Some(if here { t.floating_selected } else { t.hover })
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets { left: 8.0, right: 6.0 }
+        ..wash
     })
     v.row("pi-$i", ui.Box { w: .Fill, h: .Fixed { pt: PICKER_ROW }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
         v.row("lead", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             if harness is .Some(h) { harness_mark(mut v, "mark", s, h.clone(), SIZE_PICKER) }
             let (title, hint) = picker_words(item)
             let title_ink = if choice_is_destructive(item.choice) { t.danger } else if item.choice is .Note(_) { t.text_muted } else if here { t.text_strong } else { t.text }
-            let title_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(title_ink) })
-            v.text("t", title, title_st)
+            fuzzy_text(mut v, "t", title, p.query, font_ui_medium(), title_ink, t)
             if !hint.is_empty() {
                 let hint_st = v.style(ui.Style { font: font_meta(), color: .Some(if here { t.text_muted } else { t.text_faint }) })
                 v.text("h", hint, hint_st)
@@ -275,14 +295,14 @@ priv fn draw_rule(mut v: ui.View<Msg>, key: str, t: Theme, top: f32, bottom: f32
 priv fn keycap(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: Theme) {
     let single = label.len() <= 1u64
     let bg = if selected {
-        ui.Color.mix_srgb(t.selected, t.text_strong, if t.dark { 0.16 } else { 0.10 })
+        ui.Color.mix_srgb(t.floating_selected, t.text_strong, if t.dark { 0.16 } else { 0.10 })
     } else {
         t.surface_raised
     }
     let ink = if selected { t.text_strong } else { t.text_muted }
     let st = v.style(ui.Style {
         bg: .Some(bg)
-        corners: .Squircle
+        corners: .Rounded
         radius: 4.0
         pad: if single { ui.Insets.all(0.0) } else { ui.Insets.xy(5.0, 0.0) }
     })
@@ -294,7 +314,7 @@ priv fn keycap(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: The
 }
 
 /// A left-to-right chord of keycaps (`Ctrl` `N`).
-priv fn keycap_chord(mut v: ui.View<Msg>, key: str, caps: Vec<str>, selected: bool, t: Theme) {
+fn keycap_chord(mut v: ui.View<Msg>, key: str, caps: Vec<str>, selected: bool, t: Theme) {
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
         for i in 0..caps.len() {
             keycap(mut v, "k-$i", caps[i], selected, t)

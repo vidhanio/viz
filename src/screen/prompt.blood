@@ -1,0 +1,104 @@
+/// What someone asked, as Markdown. What was attached stands in it by name, and lines quoted from files stay as they were.
+namespace viz.screen
+
+/// The rows of a prompt.
+fn prompt_rows(said: viz.protocol.Written, width: u64, links: LinkView) -> Vec<Line> {
+    let text = ""
+    let from = 0u64
+    for a in said.anchors {
+        text.push(said.text[from..a.start])
+        text.push(escaped(said.text[a.start..a.end]))
+        from = a.end
+    }
+    text.push(said.text[from..])
+    let rows = markdown(fence_quotes(terminal.sanitize(text)), width, links)
+    if !mark_pills(mut rows, [terminal.sanitize(said.text[a.start..a.end].clone()) for a in said.anchors]) { rows = plain_prompt(said, width) }
+    for row in mut rows { row.ink = .Prompt }
+    rows
+}
+
+/// The same without Markdown, where a name wouldn't come through it whole.
+priv fn plain_prompt(said: viz.protocol.Written, width: u64) -> Vec<Line> {
+    let line = Line {}
+    let from = 0u64
+    for a in said.anchors {
+        line.add(terminal.sanitize(said.text[from..a.start].clone()))
+        line.add(terminal.sanitize(said.text[a.start..a.end].clone()), Face { pill: true })
+        from = a.end
+    }
+    line.add(terminal.sanitize(said.text[from..].clone()))
+    flow(line, width)
+}
+
+/// A name that Markdown leaves alone.
+priv fn escaped(name: str) -> str {
+    let out = ""
+    let from = 0u64
+    for i in 0..name.len() {
+        if !"\\`*_[]<>~&!|#".contains(name[i..std.text.cluster_bounded(name, i, name.len()).end]) || name.byte(i) >= 0x80 { continue }
+        out.push(name[from..i])
+        out.push("\\")
+        from = i
+    }
+    out.push(name[from..])
+    out
+}
+
+/// Finds each of `names` after the one before it, however it was wrapped. False when one is missing.
+priv fn mark_pills(mut rows: Vec<Line>, names: Vec<str>) -> bool {
+    if names.is_empty() { return true }
+    let all = ""
+    let starts: Vec<u64> = []
+    for row in rows {
+        if !starts.is_empty() { all.push(row.gap ?? "\n") }
+        starts.push(all.len())
+        all.push(row.text[row.lead..])
+    }
+    let from = 0u64
+    for name in names {
+        let .Ok(at) = try std.text.find_from(all, name, from) else { return false }
+        from = at + name.len()
+        for i in 0..rows.len() {
+            let lead = rows[i].lead
+            let first = std.num.max(at, starts[i])
+            let last = std.num.min(from, starts[i] + rows[i].text.len() - lead)
+            if first < last { rows[i].pill(first - starts[i] + lead, last - starts[i] + lead) }
+        }
+    }
+    true
+}
+
+/// Shows `from..to` as something attached.
+priv fn Line.pill(mut l: Line, from: u64, to: u64) {
+    let spans: Vec<Span> = []
+    for s in l.spans { if s.start < from { spans.push(Span { end: std.num.min(s.end, from), ..s }) } }
+    spans.push(Span { start: from, end: to, face: Face { pill: true } })
+    for s in l.spans { if s.end > to { spans.push(Span { start: std.num.max(s.start, to), ..s }) } }
+    l.spans = spans
+}
+
+/// Puts lines that `format_quote` made between fences. Their signs would be bullets otherwise.
+priv fn fence_quotes(text: str) -> str {
+    let out: Vec<str> = []
+    let quoting = false
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let quoted = line.starts_with("> + ") || line.starts_with("> - ") || line.starts_with(">   ")
+        if quoting && !quoted { out.push(FENCE.clone()); quoting = false }
+        if !quoting && quoted && i > 0 && names_lines(lines[i - 1]) { out.push("${FENCE}diff"); quoting = true }
+        out.push(if quoting { line[2..].clone() } else { line.clone() })
+    }
+    if quoting { out.push(FENCE.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// Longer than anything a file is likely to have.
+priv const FENCE: str = "~~~~~~~~~~~~"
+
+/// Whether a line is where a quote is from, such as `src/main.blood:4-9`.
+priv fn names_lines(line: str) -> bool {
+    let .Ok(parts) = try std.text.rsplit_once(line.strip_suffix(" (removed)") ?? line.clone(), ":") else { return false }
+    let number: Option<u64> = try std.text.parse_u64(parts.after.replace("-", ""))
+    !parts.before.is_empty() && number is .Some(_)
+}

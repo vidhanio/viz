@@ -4,15 +4,6 @@ namespace viz.screen
 @derive(Copy, Eq, Show)
 enum Way { Up, Down }
 
-/// Both ends of a selection, the first one first.
-fn ends(s: ui.doc.Selection) -> (u64, u64) { viz.session.edit.ends(s) }
-
-fn after_letter(text: str, at: u64) -> u64 { viz.session.edit.after_letter(text, at) }
-
-fn word_at(text: str, at: u64) -> (u64, u64) { viz.session.edit.word_at(text, at) }
-
-fn line_at(text: str, at: u64) -> (u64, u64) { viz.session.edit.line_at(text, at) }
-
 /// Pastes text from anywhere, stripping terminal escape sequences.
 fn paste_editor(mut e: viz.session.edit.Editor, raw: str) -> bool {
     e.insert(terminal.sanitize(raw))
@@ -36,8 +27,8 @@ fn press_editor(mut e: viz.session.edit.Editor, code: u32, mods: u8) -> bool {
     let word = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0
     let text = e.text()
     let caret = e.caret()
-    let (from, to) = ends(e.picked)
-    let (start, end) = line_at(text, caret)
+    let (from, to) = viz.session.edit.ends(e.picked)
+    let (start, end) = viz.session.edit.line_at(text, caret)
     // Without Shift an arrow leaves the selection at the end it points to.
     let leaving = from < to && !shift && !word
     if code == terminal.KEY_LEFT {
@@ -49,7 +40,7 @@ fn press_editor(mut e: viz.session.edit.Editor, code: u32, mods: u8) -> bool {
     if code == terminal.KEY_RIGHT {
         if leaving { e.go(to, false) }
         else if word { let _ = e.move_word_right(shift) }
-        else { e.go(after_letter(text, caret), shift) }
+        else { e.go(viz.session.edit.after_letter(text, caret), shift) }
         return false
     }
     if code == terminal.KEY_HOME {

@@ -1,29 +1,22 @@
 /// Loads the config file, reading secrets and instruction files.
 namespace viz.config
 
-/// Reads `path` (a missing file is an empty config), resolves secrets and `~/` against `home`,
-/// and reads instruction files. A bot whose secret or instructions fail keeps its problem as text.
+/// Reads `path` (a missing file is an empty config) and resolves secrets and `~/` against `home`.
 pub fn load(path: str, home: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let text = if (try std.sys.Fs.exists(path)) == .Ok(false) { "" } else { read(path)? }
-    let File { worktree_setup, worktree_setup_timeout, default_harness, idle_timeout, usage, detect_harnesses, machines, harnesses, presets, bots } = parse(text)?
+    let File { worktree_setup, worktree_setup_timeout, default_harness, idle_timeout, usage, detect_harnesses, machines, harnesses, presets, theme } = parse(text)?
     let named: Map<viz.types.PresetName, Preset> = Map.new()
     for (name, preset) in move presets.into_entries() { named.insert(viz.types.PresetName.new(name), preset) }
     let configured = resolve_harnesses(move harnesses, idle_timeout, home)?
     let (harnesses, default_harness) = merge_detected(mut configured, move default_harness, detect_harnesses, idle_timeout)?
-    for (name, spec) in bots.entries() {
-        let named = spec.harness
-        if !harnesses.contains(viz.types.HarnessName.new(named)) {
-            fail Error { message: "bots.$name.harness: undefined harness \"$named\"" }
-        }
-    }
     Config {
         worktree_setup: worktree_setup.map { move command => viz.git.Setup { command, limit: worktree_setup_timeout } },
         presets: named,
         default_harness: default_harness.map { move name => viz.types.HarnessName.new(name) },
         machines: [viz.types.MachineName.new(name) for name in machines],
         harnesses,
-        bots: resolve_bots(move bots, home),
         usage,
+        theme,
     }
 }
 
@@ -94,36 +87,8 @@ priv fn resolve_harnesses(
     out
 }
 
-priv fn resolve_bots(move specs: Map<str, BotSpec>, home: str) -> Vec<Bot> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<Bot> = []
-    for (name, spec) in move specs.into_entries() {
-        let BotSpec { harness, instructions, discord: on_discord, schedule } = move spec
-        let problems: Vec<str> = []
-        let told: Option<str> = match instructions {
-            .None => .None
-            .Some(.Text(text)) => .Some(text.clone())
-            .Some(.File(file)) => try { .Some(read(expand_home(file, home))?) } catch {
-                Error { message } => { problems.push("bots.$name.instructions: $message"); .None }
-            }
-        }
-        let service: Option<viz.connector.discord.Config> = match on_discord {
-            .None => .None
-            .Some(DiscordSpec { token, users, channels, gateway, api }) => try {
-                .Some(viz.connector.discord.Config {
-                    token: resolve_secret(token, home, "bots.$name.discord.token")?, users: users.clone(), channels: channels.clone(),
-                    gateway: gateway ?? discord.GATEWAY, api: api ?? discord.API,
-                })
-            } catch {
-                Error { message } => { problems.push(message); .None }
-            }
-        }
-        let problem: Option<str> = if problems.is_empty() { .None } else { .Some(std.text.join(problems, "; ")) }
-        out.push(Bot { name: viz.types.BotName.new(name), harness: viz.types.HarnessName.new(harness), instructions: told, discord: service, schedule, problem })
-    }
-    out
-}
-
-priv fn resolve_secret(secret: Secret, home: str, location: str) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+/// Resolves a secret from a file path or environment variable, stripping a single trailing newline.
+pub fn resolve_secret(secret: Secret, home: str, location: str) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let raw = match secret {
         .File(path) => read(expand_home(path, home)) catch { Error { message } => fail Error { message: "$location: $message" } }
         .Env(name) => {
@@ -139,7 +104,7 @@ priv fn resolve_secret(secret: Secret, home: str, location: str) -> std.Redacted
     std.Redacted.new<str>(value)
 }
 
-priv fn expand_home(path: str, home: str) -> str {
+pub fn expand_home(path: str, home: str) -> str {
     let rest = path.strip_prefix("~/") ?? return path.clone()
     std.path.join(home, rest)
 }

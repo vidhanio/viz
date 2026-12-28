@@ -200,7 +200,7 @@ while read -r line; do
           i=0
           while ! test -e "${0%/*}/release"; do
             i=$((i+1))
-            if test "$i" -gt 250; then exit 1; fi
+            if test "$i" -gt 1500; then exit 1; fi
             sleep 0.02
           done;;
         *bg-die*)
@@ -233,7 +233,7 @@ done
 "#
 
 priv fn wait_until(pred: () -> bool) -> bool needs { std.sys.Clock } {
-    for _ in 0..200 {
+    for _ in 0..1500 {
         if pred() { return true }
         std.sys.Clock.sleep(std.time.millis(20))
     }

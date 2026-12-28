@@ -4,6 +4,7 @@ namespace viz.screen
 /// What can be typed after a slash: viz's own commands, then those of the open thread's harness.
 fn Screen.callable(s: Screen) -> Vec<viz.session.client.Item> {
     let all = viz.session.client.palette()
+    all.append_move(s.bot_items())
     for c in s.model.commands {
         let description = std.text.join(std.text.split_whitespace(c.description), " ")
         let hint = if description.is_empty() { "(agent)" } else { "$description   (agent)" }
@@ -37,7 +38,7 @@ priv struct Hint { key: str, does: str }
 /// Every key that does something here: those of the panel that has them, those that follow Ctrl+X, then those that work without it.
 priv fn Screen.hints(s: Screen) -> Vec<Hint> {
     let panel: Vec<(str, str)> = if s.in_panel() {
-        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("tab", "Quote the line"), ("space", "Tick for the commit"), ("g", "Do the next step"), ("c", "Commit what is ticked"), ("d", "Have the message written"), ("p", "Push or pull"), ("m", "Merge into base"), ("M", "Merge keeping commits"), ("x", "Remove worktree"), ("r", "Open pull request"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
+        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("/", "Filter files"), ("s", "Unified / Split diff"), ("a", "Show all diff rows"), ("tab", "Quote the line"), ("space", "Tick for the commit"), ("g", "Do the next step"), ("c", "Commit what is ticked"), ("d", "Have the message written"), ("p", "Push or pull"), ("m", "Merge into base"), ("M", "Merge keeping commits"), ("x", "Remove worktree"), ("r", "Open pull request"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
     } else { [] }
     let all = [Hint { key: key.clone(), does: does.clone() } for (key, does) in panel]
     for b in viz.session.client.Command.binds() { if b.after != 0 { all.push(Hint { key: viz.session.client.letter(b.after), does: b.hint.clone() }) } }
@@ -47,7 +48,7 @@ priv fn Screen.hints(s: Screen) -> Vec<Hint> {
         [("enter", "Send"), ("enter enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
     }
     for (key, does) in direct { all.push(Hint { key: key.clone(), does: does.clone() }) }
-    all.push(Hint { key: "ctrl+p", does: "Commands" })
+    all.push(Hint { key: "ctrl+p / k", does: "Commands" })
     all.push(Hint { key: "pgup", does: "Scroll back" })
     all
 }

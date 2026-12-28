@@ -1,0 +1,37 @@
+namespace viz.session.client
+
+priv const SCHEMA: str = r#"{"type":"object","properties":{"color":{"type":"string","title":"Color","enum":["t","r"],"enumNames":["Teal","Red"]},"tags":{"type":"array","title":"Tags","items":{"enum":["a","b"],"enumNames":["Alpha","Beta"]}},"size":{"type":"integer","title":"Size"},"loud":{"type":"boolean","title":"Loud"}}}"#
+
+test "an answer is told in the words of the question" {
+    let choice = viz.protocol.QuestionKind.Choice { choices: [acp.Choice { id: acp.ChoiceId.new("once"), name: "Allow once" }] }
+    assert answer_label(choice, .Some("once")) == .Some("Allow once")
+    assert answer_label(choice, .Some("other")) == .Some("other")
+    assert answer_label(choice, .None) is .None
+    let form = viz.protocol.QuestionKind.Form { schema: SCHEMA }
+    assert answer_label(form, .Some(r#"{"color":"t","tags":["a","b"],"size":3,"loud":true}"#)) == .Some("Color: Teal, Tags: Alpha, Beta, Size: 3, Loud: Yes")
+    assert answer_label(form, .Some("{}")) == .Some("Nothing filled in")
+    assert answer_label(form, .None) is .None
+    // The only field needs no title, and one the schema doesn't have goes by its key.
+    let one = viz.protocol.QuestionKind.Form { schema: r#"{"type":"object","properties":{"name":{"type":"string","title":"Name"}}}"# }
+    assert answer_label(one, .Some(r#"{"name":"Nova"}"#)) == .Some("Nova")
+    assert answer_label(one, .Some(r#"{"else":"x"}"#)) == .Some("else: x")
+    let url = viz.protocol.QuestionKind.Url { url: "https://example.com", elicitation_id: acp.ElicitationId.new("e") }
+    assert answer_label(url, .Some("done")) == .Some("Done") && answer_label(url, .None) is .None
+}
+
+test "a question that is over takes one line" {
+    let entry = viz.transcript.Entry.Question { question: "Which\n  color?", answer: .Some("Teal\nor so") }
+    let .Some(q) = answered_question(entry) else { assert false; return }
+    assert question_summary(q) == "Answered · Which color? → Teal or so"
+    assert question_summary(AnsweredQuestion { question: "Go on?", answer: .None }) == "Declined · Go on?"
+    assert answered_question(.Text { text: "hi" }) is .None
+}
+
+test "a question keeps its title apart from its fields" {
+    let model = viz.session.Model { active: .Some(viz.types.ThreadId.new(1)) }
+    model.questions = [viz.protocol.Question {
+        id: viz.types.QuestionId.new(3), text: "Run\n this?", kind: .Choice { choices: [acp.Choice { id: acp.ChoiceId.new("y"), name: "Yes" }] }
+    }]
+    let .Some(asking) = sync_asking(.None, model) else { assert false; return }
+    assert asking.title == "Run this?" && asking.form.fields[0].title.is_empty()
+}

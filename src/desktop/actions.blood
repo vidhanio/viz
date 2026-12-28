@@ -21,17 +21,26 @@ fn App.new_chat(mut s: App) {
     if s.preferred is .None && s.model.catalogue(s.machine) is .Some(cat) { s.preferred = cat.preferred.clone() }
 }
 
+fn App.close_tab(mut s: App) {
+    if s.model.close_tab() is .Some(id) { s.pick_thread(id) } else { s.new_chat() }
+}
+
 fn App.set_inspector(mut s: App, tab: InspectorTab) {
     if tab is .Git && s.model.active is .None {
-        s.toast = .Some(.Bad("Open a thread first"))
+        s.say(.Bad("Open a thread first"))
         return
     }
     let was_git = s.inspector is .Git
+    s.closing = if tab is .Closed && !s.inspector_alone() { s.inspector } else { .Closed }
     s.inspector = tab
-    if !(tab is .Git) { s.inspector_full = false }
+    if !(tab is .Git | .Terminal) { s.inspector_full = false }
+    if !(tab is .Terminal) { s.terminal.focused = false }
     if tab is .Git && !was_git {
         s.review.fetched = false
         s.look_again()
+    }
+    if tab is .Terminal {
+        s.ensure_terminal_started()
     }
 }
 
@@ -39,6 +48,7 @@ fn App.load_older(mut s: App) {
     let .Some(thread) = s.model.active else { return }
     if !s.model.has_more || s.model.loading_older || s.model.turns.is_empty() { return }
     s.model.loading_older = true
+    s.unfolding = false
     s.enqueue(.To { thread, ask: .Show { before: .Some(s.model.turns[0].turn.id) } })
 }
 
@@ -74,8 +84,12 @@ fn App.want_option(mut s: App, key: str, stepping: bool) {
     }
     match viz.session.client.settle(.Some(wanted), s.active_settings()) {
         .Nothing => {}
-        .Missing { key: missing } => { s.toast = .Some(.Bad(viz.session.client.option_missing_message(s.model, machine, harness, missing))) }
-        .Choose(pick) => s.choose_setting(pick)
+        .Missing { key: missing } => { s.say(.Bad(viz.session.client.option_missing_message(s.model, machine, harness, missing))) }
+        .Choose(pick) => if key == viz.settings.EFFORT { s.cycle_effort() } else { s.choose_setting(pick) }
+        .Open { key: opened, .. } if opened == viz.settings.EFFORT => {
+            s.open_models()
+            if s.picker.take() is .Some(p) { p.on_effort = true; s.picker = .Some(p) }
+        }
         .Open { key: opened, current } => {
             s.open_menu(.Values { key: opened.clone() })
             let items = s.picker_items()
@@ -111,7 +125,7 @@ fn App.choose_model(mut s: App, harness: viz.types.HarnessName, value: Option<st
     }
     match viz.session.client.pick_draft_model(s.model, s.machine, s.dir, s.repo, s.preferred, s.fresh, harness, value) {
         .Ok((next_h, next_fresh)) => { s.preferred = next_h; s.fresh = next_fresh }
-        .Err(why) => s.toast = .Some(.Bad(why.message()))
+        .Err(why) => s.say(.Bad(why.message()))
     }
 }
 
@@ -134,25 +148,30 @@ fn App.run_command(mut s: App, cmd: viz.session.client.Command, argument: str, m
         .Copy => {
             if viz.session.client.last_reply(s.model, s.model.bot() is .Some) is .Some(text) {
                 s.clipboard_write = .Some(text)
-                s.toast = .Some(.Good("Copied"))
+                s.say(.Good("Copied"))
             } else {
-                s.toast = .Some(.Bad("Nothing to copy yet"))
+                s.say(.Bad("Nothing to copy yet"))
             }
         }
         .Previous => if s.model.neighbor(true) is .Some(id) { s.pick_thread(id) }
-        .Close => if s.model.close_tab() is .Some(id) { s.pick_thread(id) } else { s.new_chat() }
+        .Close => s.close_tab()
         .New => s.new_chat()
         .NextQuestion => {
-            let .Some(next) = viz.session.client.next_waiting(s.model) else { s.toast = .Some(.Bad("No pending questions")); return }
+            let .Some(next) = viz.session.client.next_waiting(s.model) else { s.say(.Bad("No pending questions")); return }
             s.pick_thread(next)
         }
         .Switch => { s.open_menu(.Threads); cmds.focus(picker_field_id()) }
         .Model => { s.open_models(); if s.picker is .Some { cmds.focus(picker_field_id()) } }
-        .Move | .Machine if s.machines.is_empty() => { s.toast = .Some(.Bad("No other machines configured")) }
+        .Move | .Machine if s.machines.is_empty() => { s.say(.Bad("No other machines configured")) }
         .Repo => s.enqueue(.Repos { on: s.machine.clone() })
-        .Move => if s.model.active is .Some(thread) { s.open_menu(.Move(thread)); cmds.focus(picker_field_id()) } else { s.toast = .Some(.Bad("Open a thread first")) }
+        .Move => if s.model.active is .Some(thread) { s.open_menu(.Move(thread)); cmds.focus(picker_field_id()) } else { s.say(.Bad("Open a thread first")) }
         .Machine => { s.open_menu(.Machines); cmds.focus(picker_field_id()) }
         .Worktree => { s.switch_to(.None); s.open_menu(.Worktrees); cmds.focus(picker_field_id()) }
+        .Effort if !argument.is_empty() => {
+            let all = s.active_settings()
+            if viz.settings.find(all, viz.settings.EFFORT) is .Some(i) && all[i].resolve(argument) is .Some(value) { s.set_effort(value) }
+            else { s.say(.Bad("No effort is called \"$argument\"")) }
+        }
         .Effort => { s.want_option(viz.settings.EFFORT.clone(), false); if s.picker is .Some { cmds.focus(picker_field_id()) } }
         .Mode => { s.want_option(viz.settings.MODE.clone(), false); if s.picker is .Some { cmds.focus(picker_field_id()) } }
         .Harder => s.want_option(viz.settings.EFFORT.clone(), true)
@@ -163,7 +182,7 @@ fn App.run_command(mut s: App, cmd: viz.session.client.Command, argument: str, m
         .Details => { s.details = !s.details }
         .Now if argument.is_empty() => s.submit_prompt(true, mut cmds)
         .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo => {
-            let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return }
+            let .Some(thread) = s.model.active else { s.say(.Bad("Open a thread first")); return }
             if cmd == .Delete {
                 if s.model.last_in_linked_worktree(thread) {
                     s.open_menu(.DeleteWorktree { thread })
@@ -173,7 +192,7 @@ fn App.run_command(mut s: App, cmd: viz.session.client.Command, argument: str, m
                 }
                 return
             }
-            let .Some(ask) = viz.session.client.command_ask(s.model, cmd, argument) else { s.toast = .Some(.Bad("No pending question")); return }
+            let .Some(ask) = viz.session.client.command_ask(s.model, cmd, argument) else { s.say(.Bad("No pending question")); return }
             s.enqueue(.To { thread, ask }, if cmd == .Now { .ClearComposer } else { .Nothing })
         }
     }
@@ -188,6 +207,7 @@ fn App.submit_picker(mut s: App, mut cmds: ui.Cmds<Msg>) {
         s.run_command(cmd, arg, mut cmds)
         return
     }
+    if p.on_effort && p.query.is_empty() { s.picker = .None; return }
     s.choose_picker_row(p.cursor, mut cmds)
 }
 
@@ -218,7 +238,7 @@ priv fn App.apply_choice(mut s: App, choice: viz.session.client.Choice, mut cmds
         .File(path) => s.attach_target(.File { path: path.clone() })
         .Open(thread) => s.pick_thread(thread)
         .Model { harness, value } => s.choose_model(harness, value)
-        .Note(why) => { s.toast = .Some(.Bad(why.clone())) }
+        .Note(why) => { s.say(.Bad(why.clone())) }
         .NewWorktree => s.enqueue(.Branches { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone() })
         .Base(base) => s.open_menu(.Edits(base.clone()))
         .Worktree(new) => { s.worktree = new.clone() }
@@ -235,22 +255,59 @@ priv fn App.apply_choice(mut s: App, choice: viz.session.client.Choice, mut cmds
 
 // --- Composer & editing ---
 
-fn App.on_composer_input(mut s: App, ev: ui.InputEvent, mut cmds: ui.Cmds<Msg>) {
+/// Writes `text` as if it was typed.
+fn App.type_text(mut s: App, text: str) {
+    s.ime_preedit = ""
+    if s.editor.insert(text) { s.on_editor_changed() }
+    s.wake_caret()
+}
+
+/// The prompt changed by something other than typing.
+fn App.type_done(mut s: App) {
+    s.on_editor_changed()
+    s.prompt_free = false
+    s.wake_caret()
+}
+
+/// The caret stays lit while something is done.
+fn App.wake_caret(mut s: App) {
+    s.caret_lit = true
+    s.caret_beats = 0
+}
+
+fn App.on_composer_input(mut s: App, ev: ui.InputEvent, spot: Spot, mut cmds: ui.Cmds<Msg>) {
+    s.prompt_top = spot.top
+    if ev.kind is .Wheel { dy, .. } {
+        s.prompt_free = true
+        let lines = std.f32.max(1.0, std.f32.round(std.f32.abs(dy) / PROSE_LINE)).to_u64()
+        s.prompt_top = if dy < 0.0 { std.u64.saturating_sub(spot.top, lines) } else { std.num.min(spot.top + lines, spot.last_top) }
+        return
+    }
+    s.prompt_free = false
+    s.wake_caret()
+    let goal = std.mem.take(mut s.prompt_goal)
+    match ev.kind {
+        .Key { key: .Up | .Down, .. } => { s.prompt_goal = .Some(goal ?? spot.goal) }
+        _ => {}
+    }
     match ev.kind {
         .Focus => { s.composer_focused = true }
         .Blur => { s.composer_focused = false; s.ime_preedit = "" }
-        .Down { .. } => { s.composer_focused = true }
-        .Composing { text, .. } => { s.ime_preedit = text.clone() }
-        .Text { text } => {
-            s.ime_preedit = ""
-            if s.editor.insert(text) { s.on_editor_changed() }
+        .Down { clicks, .. } => {
+            s.composer_focused = true
+            s.press_prompt(spot.at, clicks, ev.mods.shift)
+            s.sync_mentions()
         }
-        .Key { key, .. } => s.on_composer_key(key, ev.mods, mut cmds)
+        .Move => { s.drag_prompt(spot.at); s.sync_mentions() }
+        .Up { .. } | .Cancel => { s.pressing = .None }
+        .Composing { text, .. } => { s.ime_preedit = text.clone() }
+        .Text { text } => s.type_text(text)
+        .Key { key, .. } => s.on_composer_key(key, ev.mods, spot, mut cmds)
         _ => {}
     }
 }
 
-priv fn App.on_composer_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+priv fn App.on_composer_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, spot: Spot, mut cmds: ui.Cmds<Msg>) {
     let accel = mods.ctrl || mods.cmd
     let word = mods.ctrl || mods.opt
     match key {
@@ -296,7 +353,15 @@ priv fn App.on_composer_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: 
             let inline = s.inline_suggestions()
             if !inline.is_empty() {
                 s.ac_cursor = (s.ac_cursor + inline.len() - 1) % inline.len()
-            } else if s.editor.is_empty() || s.recalled is .Some {
+            } else if mods.shift && spot.above is .None && s.editor.selected().is_empty() {
+                s.popup = .History
+                s.lookup = Lookup {}
+                cmds.focus(history_field_id())
+            } else if spot.above is .Some(at) {
+                s.editor.go(at, mods.shift)
+            } else if mods.shift {
+                s.editor.go(0, true)
+            } else {
                 s.recall(true)
             }
         }
@@ -304,13 +369,19 @@ priv fn App.on_composer_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: 
             let inline = s.inline_suggestions()
             if !inline.is_empty() {
                 s.ac_cursor = (s.ac_cursor + 1) % inline.len()
-            } else if s.recalled is .Some {
+            } else if spot.below is .Some(at) {
+                s.editor.go(at, mods.shift)
+            } else if s.recalled is .Some && !mods.shift {
                 s.recall(false)
+            } else {
+                s.editor.go(s.editor.text().len(), mods.shift)
             }
         }
         .Escape => {
             if s.finding is .Some(open) {
                 s.finding = .Some(viz.session.client.Finding { declined: true, ..open.clone() })
+            } else if s.find is .Some {
+                s.find = .None
             } else if s.model.running_since() is .Some && s.model.active is .Some(thread) {
                 s.enqueue(.To { thread, ask: .Stop {} })
             }
@@ -322,6 +393,13 @@ priv fn App.on_composer_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, mut cmds: 
             99u32 | 67u32 => {
                 let sel = s.editor.selected()
                 if !sel.is_empty() { s.clipboard_write = .Some(sel) }
+            }
+            120u32 | 88u32 => {
+                let sel = s.editor.selected()
+                if !sel.is_empty() {
+                    s.clipboard_write = .Some(sel)
+                    if s.editor.insert("") { s.on_editor_changed() }
+                }
             }
             118u32 | 86u32 => { s.want_paste = true }
             _ => {}
@@ -368,12 +446,6 @@ fn App.paste_into_active(mut s: App, text: str) {
     if s.editor.insert(text) { s.on_editor_changed() }
 }
 
-fn App.recall(mut s: App, older: bool) {
-    let .Some((text, recalled)) = viz.session.client.recall(s.model, s.recalled, s.editor.written(), older) else { return }
-    s.recalled = recalled
-    s.editor.load(text)
-}
-
 fn App.bring_back(mut s: App, prompt: viz.protocol.Written) {
     s.editor.load(viz.session.client.brought_back(prompt, s.editor.written()))
     s.recalled = .None
@@ -406,7 +478,7 @@ fn App.submit_prompt(mut s: App, hurry: bool, mut cmds: ui.Cmds<Msg>) {
             return
         }
         .Agent => { s.send_editor(now); return }
-        .Unknown { name } => { s.toast = .Some(.Bad("Unknown command: /$name")); return }
+        .Unknown { name } => { s.say(.Bad("Unknown command: /$name")); return }
     }
     if s.model.active is .Some(thread) {
         if !s.model.questions.is_empty() && s.asking is .None {
@@ -421,6 +493,7 @@ fn App.submit_prompt(mut s: App, hurry: bool, mut cmds: ui.Cmds<Msg>) {
     let first = std.text.lines(std.text.trim(prompt))[0]
     let title = viz.session.client.truncate_utf8(first, 64)
     s.creating_draft = .Some(s.editor.written())
+    s.remember(s.editor.written())
     s.enqueue(.Create {
         wish: viz.protocol.Wish {
             title
@@ -438,6 +511,7 @@ fn App.submit_prompt(mut s: App, hurry: bool, mut cmds: ui.Cmds<Msg>) {
 fn App.send_editor(mut s: App, hurry: bool) {
     let .Some(thread) = s.model.active else { return }
     let written = s.editor.written()
+    s.remember(written)
     s.enqueue(.To { thread, ask: .Send { prompt: written.text, anchors: written.anchors, hurry } }, .ClearComposer)
 }
 
@@ -446,7 +520,7 @@ fn App.send_editor(mut s: App, hurry: bool) {
 fn App.answer_pick(mut s: App, at: u64) {
     let .Some(a) = s.asking.take() else { return }
     let req: Option<viz.protocol.Request> = a.pick(at) catch {
-        missing => { s.toast = .Some(.Bad(missing.message())); .None }
+        missing => { s.say(.Bad(missing.message())); .None }
     }
     s.asking = .Some(a)
     if req is .Some(r) { s.enqueue(r) }
@@ -455,7 +529,7 @@ fn App.answer_pick(mut s: App, at: u64) {
 fn App.answer_submit(mut s: App) {
     let .Some(a) = s.asking.take() else { return }
     let req: Option<viz.protocol.Request> = a.accept() catch {
-        missing => { s.toast = .Some(.Bad(missing.message())); .None }
+        missing => { s.say(.Bad(missing.message())); .None }
     }
     s.asking = .Some(a)
     if req is .Some(r) { s.enqueue(r) }
@@ -494,7 +568,7 @@ fn App.pick_review_source(mut s: App, src: viz.session.client.ReviewSource) {
 
 fn App.set_out(mut s: App, ask: viz.protocol.Ask, after: viz.session.client.After = .Nothing) {
     let .Some(thread) = s.model.active else { return }
-    if s.doing is .Some(req) { s.toast = .Some(.Bad("Wait. ${viz.session.client.doing_label(req)}")); return }
+    if s.doing is .Some(req) { s.say(.Bad("Wait. ${viz.session.client.doing_label(req)}")); return }
     let request = viz.protocol.Request.To { thread, ask: ask.clone() }
     s.review.trouble = ""
     s.review.conflicts = .None
@@ -505,16 +579,16 @@ fn App.set_out(mut s: App, ask: viz.protocol.Ask, after: viz.session.client.Afte
 fn App.move_away(mut s: App, to: viz.types.MachineName) {
     let free = s.doing is .None
     s.set_out(.Move { to: to.clone() })
-    if free && s.doing is .Some(req) { s.toast = .Some(.Good(viz.session.client.doing_label(req))) }
+    if free && s.doing is .Some(req) { s.say(.Good(viz.session.client.doing_label(req))) }
 }
 
 fn App.open_commit_drawer(mut s: App) {
     if s.commit_drawer is .Some { return }
     let .Some(thread) = s.model.active else { return }
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
-    if checkout.commit() is .Err(why) { s.toast = .Some(.Bad(why.message())); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
+    if checkout.commit() is .Err(why) { s.say(.Bad(why.message())); return }
     let paths = s.review.chosen()
-    if paths.is_empty() { s.toast = .Some(.Bad("Select at least one file to commit")); return }
+    if paths.is_empty() { s.say(.Bad("Select at least one file to commit")); return }
     if s.review.source != .Some(.Uncommitted) || s.review.commit is .Some {
         s.review.source = .Some(.Uncommitted)
         s.review.commit = .None
@@ -528,7 +602,7 @@ fn App.draft_commit_message(mut s: App) {
     if s.commit_drawer is .None { s.open_commit_drawer() }
     if s.commit_drawer is .Some(d) {
         let paths = s.review.chosen()
-        if paths.is_empty() { s.toast = .Some(.Bad("Select at least one file to commit")); return }
+        if paths.is_empty() { s.say(.Bad("Select at least one file to commit")); return }
         if s.doing is .None { s.drafted_over = d.message.clone() }
         s.set_out(.DraftMessage { seen: d.seen.clone(), paths })
     }
@@ -537,14 +611,14 @@ fn App.draft_commit_message(mut s: App) {
 fn App.submit_commit(mut s: App) {
     let .Some(d) = s.commit_drawer.clone() else { return }
     let paths = s.review.chosen()
-    if paths.is_empty() { s.toast = .Some(.Bad("Select at least one file to commit")); return }
+    if paths.is_empty() { s.say(.Bad("Select at least one file to commit")); return }
     let message = std.text.trim(d.message)
-    if message.is_empty() { s.toast = .Some(.Bad("Enter a commit message or click AI Draft")); return }
+    if message.is_empty() { s.say(.Bad("Enter a commit message or click AI Draft")); return }
     s.set_out(.Commit { seen: d.seen.clone(), paths, message })
 }
 
 fn App.git_push_or_pull(mut s: App) {
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
     s.set_out_if(viz.session.client.sync_ask(checkout))
 }
 
@@ -552,27 +626,27 @@ fn App.git_push_or_pull(mut s: App) {
 priv fn App.set_out_if(mut s: App, able: std.Result<viz.protocol.Ask, viz.git.Reason>) {
     match able {
         .Ok(ask) => s.set_out(ask)
-        .Err(why) => { s.toast = .Some(.Bad(why.message())) }
+        .Err(why) => { s.say(.Bad(why.message())) }
     }
 }
 
 fn App.git_land(mut s: App, mode: viz.git.LandMode) {
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
     s.set_out_if(viz.session.client.land_ask(checkout, mode))
 }
 
 fn App.git_clear(mut s: App, force: bool) {
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
-    if !checkout.linked { s.toast = .Some(.Bad(viz.git.Reason.NotLinked.message())); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
+    if !checkout.linked { s.say(.Bad(viz.git.Reason.NotLinked.message())); return }
     if force && s.model.active is .Some(thread) { s.open_menu(.ConfirmClear { thread, checkout }); return }
     s.set_out(.Clear { seen: .Some(checkout.seen), force: false })
 }
 
 fn App.open_pr_drawer(mut s: App, draft: bool) {
     let .Some(thread) = s.model.active else { return }
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
-    if viz.session.client.no_pr(checkout) is .Some(why) { s.toast = .Some(.Bad(why.message())); return }
-    if checkout.base is .Some(base) && base.drift.ahead == 0 { s.toast = .Some(.Bad("No commits to open a pull request for")); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
+    if viz.session.client.no_pr(checkout) is .Some(why) { s.say(.Bad(why.message())); return }
+    if checkout.base is .Some(base) && base.drift.ahead == 0 { s.say(.Bad("No commits to open a pull request for")); return }
     let kept = s.pr_drafts.get(thread) ?? ""
     let lines = std.text.lines(kept)
     let title = if lines.is_empty() { "" } else { lines[0].clone() }
@@ -595,7 +669,7 @@ fn App.draft_pr_message(mut s: App) {
 fn App.submit_pr(mut s: App) {
     let .Some(d) = s.pr_drawer.clone() else { return }
     let title = std.text.trim(d.title)
-    if title.is_empty() { s.toast = .Some(.Bad("Write a PR title or click AI Draft")); return }
+    if title.is_empty() { s.say(.Bad("Write a PR title or click AI Draft")); return }
     let body = std.text.trim(d.body)
     s.set_out(.Propose { seen: .Some(d.seen.clone()), title, body, draft: d.draft })
 }
@@ -605,7 +679,7 @@ fn App.git_next_step(mut s: App) {
         s.enqueue(.To { thread, ask: .Send { prompt: c.prompt() } })
         return
     }
-    let .Some(checkout) = s.review.checkout.clone() else { s.toast = .Some(.Bad("Git panel still loading")); return }
+    let .Some(checkout) = s.review.checkout.clone() else { s.say(.Bad("Git panel still loading")); return }
     if s.review.offer_clear && viz.session.client.is_spent(checkout) {
         s.git_clear(false)
         return
@@ -614,7 +688,7 @@ fn App.git_next_step(mut s: App) {
         .Ok(.Commit { .. }) => s.open_commit_drawer()
         .Ok(.Push { .. } | .Publish | .Pull { .. }) => s.git_push_or_pull()
         .Ok(.Merge { .. }) => s.git_land(.Squash)
-        .Err(why) => { s.toast = .Some(.Bad(why.message())) }
+        .Err(why) => { s.say(.Bad(why.message())) }
     }
 }
 
@@ -632,7 +706,7 @@ fn App.on_deed(mut s: App, thread: viz.types.ThreadId, ask: viz.protocol.Ask, re
         (.DraftMessage { .. }, .Drafted { message }) => {
             if here && s.commit_drawer.take() is .Some(d) {
                 if d.message != s.drafted_over {
-                    s.toast = .Some(.Bad("Kept your edited commit message"))
+                    s.say(.Bad("Kept your edited commit message"))
                 } else {
                     d.message = message.clone()
                 }
@@ -640,27 +714,27 @@ fn App.on_deed(mut s: App, thread: viz.types.ThreadId, ask: viz.protocol.Ask, re
             } else {
                 let saved = s.messages.get(thread) ?? ""
                 if saved != s.drafted_over {
-                    s.toast = .Some(.Bad("Kept your saved commit message"))
+                    s.say(.Bad("Kept your saved commit message"))
                 } else {
                     s.messages.insert(thread, message.clone())
-                    s.toast = .Some(.Good("Commit message drafted"))
+                    s.say(.Good("Commit message drafted"))
                 }
             }
         }
         (.DraftPr { .. }, .DraftedPr { title, body }) => {
             if here && s.pr_drawer.take() is .Some(d) {
                 if viz.session.client.pr_text(d.title, d.body) != s.pr_drafted_over {
-                    s.toast = .Some(.Bad("Kept your edited pull request draft"))
+                    s.say(.Bad("Kept your edited pull request draft"))
                 } else {
                     d.title = title.clone()
                     d.body = body.clone()
                 }
                 s.pr_drawer = .Some(d)
             } else if (s.pr_drafts.get(thread) ?? "") != s.pr_drafted_over {
-                s.toast = .Some(.Bad("Kept your saved pull request draft"))
+                s.say(.Bad("Kept your saved pull request draft"))
             } else {
                 s.pr_drafts.insert(thread, viz.session.client.pr_text(title, body))
-                s.toast = .Some(.Good("Pull request drafted"))
+                s.say(.Good("Pull request drafted"))
             }
         }
         (.Land { .. }, .Landed { outcome: .Landed { .. } }) => {
@@ -684,11 +758,11 @@ fn App.on_deed(mut s: App, thread: viz.types.ThreadId, ask: viz.protocol.Ask, re
             let _ = s.pr_drafts.remove(thread)
         }
         (.Move { to, .. }, .Done) => {
-            s.toast = .Some(.Good("Moved to $to"))
+            s.say(.Good("Moved to $to"))
             s.enqueue(.Threads)
         }
         _ => {}
     }
-    if viz.session.client.deed_toast(ask, reply) is .Some(toast) { s.toast = .Some(toast) }
+    if viz.session.client.deed_toast(ask, reply) is .Some(toast) { s.say(toast) }
     if here && s.inspector is .Git { s.look_again() }
 }

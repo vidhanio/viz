@@ -1,0 +1,62 @@
+{
+  "now_ms": 1798459200000,
+  "dir": "/projects/atlas",
+  "active": 41,
+  "catalogue": {
+    "revision": 1,
+    "preferred": "codex",
+    "offers": [
+      {
+        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "GPT-5.4",
+            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      }
+    ],
+    "machines": ["studio"]
+  },
+  "threads": [
+    {
+      "id": 41,
+      "title": "New thread",
+      "repo": "/projects/atlas",
+      "cwd": "/projects/atlas",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [
+        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
+        { "key": "effort", "value": "High", "name": "High" },
+        { "key": "mode", "value": "Build", "name": "Build" }
+      ],
+      "archived": false,
+      "updated_at": 1798459140000
+    }
+  ]
+}

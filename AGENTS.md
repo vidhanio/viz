@@ -17,13 +17,18 @@ Blood, with no accounts and no central hub.
 
 1. New to Blood? `blood guide list`, then `language`, `style` and `traps`.
 2. Look for a library before writing a helper: `blood map --sig 'std.*word*'`, `blood guide packages`.
-3. `blood check`, then `blood test -k TEXT` for the tests nearby. **Test a promise at the lowest place that can break it. If the promise
+3. `blood check`, then `blood test path/to/foo_tests.blood -k TEXT` for the tests nearby (targeting the file is ~2× faster than `blood test viz -k TEXT`). **Test a promise at the lowest place that can break it. If the promise
    is about parts working together, tell a story.** Every feature needs a story. `foo_tests.blood` sits beside `foo.blood` and needs no
    more of viz than it does; whole-viz stories are in `src/daemon/stories/`, `src/screen/stories/`, and `src/desktop/stories/`.
-4. `just tui` opens a private TUI demo (`just tui --capture 140 34 C-p` prints a frame), and `just desktop` opens a private desktop demo (`just desktop --headless-daemon --headless-render out.png` renders a PNG).
+4. `just tui` prints an offline frame and `just desktop` opens an offline preview, both of a scene in `scenes/`. To look at your work: `just desktop capture scenes/working.json out.png`,
+   or `just tui capture scenes out --format png` for all of them. Write a new scene as JSON; `src/scene/scene.blood` says what it may hold.
 5. `just gate` before every commit: every line must say `ok`. Use `just gate-deep` for changes to tasks, processes or storage.
 
-Never touch `~/.local/state/viz` or a running viz.
+## Principles
+
+- **No legacy hatches.** This project is pre-1.0: make clean breaks, delete obsolete code/config/schemas outright, and never keep backwards-compatibility shims, deprecated fallbacks, or parallel old/new paths.
+- **Shift left.** Fix architectural root causes instead of patching symptoms, and use Blood's built-in `std` and `pkg/` libraries instead of hand-rolling helpers or bash scripts.
+- Never touch `~/.local/state/viz` or a running viz.
 
 ## Read when you need it
 

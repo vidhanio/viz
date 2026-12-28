@@ -23,17 +23,17 @@ PidFile $PWD/sshd.pid
 StrictModes no
 UsePAM no
 SetEnv PATH=$PWD/bin:$PATH
-AcceptEnv VIZ_DIR
+AcceptEnv VIZ_STATE VIZ_CONFIG
 C
 cat >ssh.conf <<C
 Host nobody
   Port 1
 Host near
   IdentityFile $PWD/back
-  SetEnv VIZ_DIR=$PWD/near
+  SetEnv VIZ_STATE=$PWD/near VIZ_CONFIG=$PWD/near/config.toml
 Host far nobody
   IdentityFile $PWD/key
-  SetEnv VIZ_DIR=$PWD/far
+  SetEnv VIZ_STATE=$PWD/far VIZ_CONFIG=$PWD/far/config.toml
 Host *
   HostName 127.0.0.1
   Port $port
@@ -73,8 +73,8 @@ priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run(r#"grep 
 /// Starts the viz in `side`, and waits until it answers.
 fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
     let _ = s.run(r#"
-unset VIZ_THREAD VIZ_CONFIG
-PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/$1 XDG_RUNTIME_DIR=$PWD/run bin/viz serve >>"$1.log" 2>&1 </dev/null &
+unset VIZ_THREAD VIZ_STATE VIZ_CONFIG
+PATH=$PWD/bin:$PATH VIZ_STATE=$PWD/$1 VIZ_CONFIG=$PWD/$1/config.toml XDG_RUNTIME_DIR=$PWD/run bin/viz serve >>"$1.log" 2>&1 </dev/null &
 echo $! >"$1.pid""#, [side.clone()])
     provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { arrive() }
 }

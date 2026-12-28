@@ -1,7 +1,7 @@
-/// The colours every viz client paints with: a Base16 scheme, read from theme.toml. A client maps the sixteen slots onto
-/// its own widgets, so nothing here knows about terminals or windows.
+/// The colours every viz client paints with: a Base16 scheme, read from the `[theme]` table in config.toml. A client maps
+/// the sixteen slots onto its own widgets, so nothing here knows about terminals or windows.
 ///
-/// The theme has its own file because the daemon restarts when config.toml changes, and a new colour shouldn't stop a turn.
+/// Changing the theme doesn't stop a turn: the daemon ignores it when config.toml reloads.
 namespace viz.theme
 
 /// An sRGB colour, `0xRRGGBB`.
@@ -38,15 +38,24 @@ pub type Slot = u64 where self < 16
 @derive(Copy, Eq, Show)
 pub struct Palette { priv slots: [Color; 16] }
 
-/// What viz looks like without a theme.toml.
+/// What viz looks like without a `[theme]` table.
 const DEFAULT: [u32; 16] = [
     0x111112, 0x1b1b1d, 0x303034, 0x919195, 0xb3b1b3, 0xe9e7e3, 0xf3f1ee, 0xfbfaf8,
     0xf39088, 0xf2b584, 0xe8cf8a, 0x94cfab, 0x8fd0cf, 0x92bafa, 0xcba6f0, 0xc99a7c,
 ]
 
-pub fn Palette.standard() -> Palette {
+/// The light one that scenes are shown in.
+priv const LIGHT: [u32; 16] = [
+    0xfafafa, 0xf0f0f1, 0xe5e5e6, 0xa0a1a7, 0x696c77, 0x383a42, 0x202227, 0x090a0b,
+    0xe45649, 0xc18401, 0x986801, 0x50a14f, 0x0184bc, 0x4078f2, 0xa626a4, 0xca1243,
+]
+
+pub fn Palette.standard() -> Palette { of(DEFAULT) }
+pub fn Palette.light() -> Palette { of(LIGHT) }
+
+priv fn of(colours: [u32; 16]) -> Palette {
     let slots = [Color { rgb: 0 }; 16]
-    for i in 0u64..16 { slots[i] = Color { rgb: DEFAULT[i] } }
+    for i in 0u64..16 { slots[i] = Color { rgb: colours[i] } }
     Palette { slots }
 }
 
@@ -55,7 +64,7 @@ pub fn Palette.base(p: Palette, slot: Slot) -> Color { let at: u64 = slot; p.slo
 /// Whether it puts light text on a dark background.
 pub fn Palette.is_dark(p: Palette) -> bool { p.base(0x00).lightness() < p.base(0x05).lightness() }
 
-/// What is wrong with a theme.toml, as a single line.
+/// What is wrong with a theme, as a single line.
 @derive(Eq)
 pub struct Error { pub message: str }
 
@@ -74,19 +83,16 @@ priv fn is_key(name: str) -> bool {
     false
 }
 
-/// Reads `base00 = "#111112"` to `base0F`. A scheme is all sixteen, and nothing else.
-pub fn parse(text: str) -> Palette fails { Error } {
-    let doc = toml.parse(text) catch {
-        toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
-    }
-    let toml.Value.Table { entries } = doc else { fail Error { message: "expected a table" } }
+/// Reads the sixteen slots from a table: `base00 = "#111112"` through `base0F`. A scheme is all sixteen, and nothing else.
+pub fn parse_table(table: toml.Value) -> Palette fails { Error } {
+    let toml.Value.Table { entries } = table else { fail Error { message: "must be a table of base00..base0F" } }
     for entry in entries {
         if !is_key(entry.key) { fail Error { message: "${entry.key}: unknown colour" } }
     }
     let palette = Palette.standard()
     for i in 0u64..16 {
         let name = key(Slot(i))
-        let .Some(value) = doc.get_str(name) else { fail Error { message: "$name: expected a colour such as \"#92bafa\"" } }
+        let .Some(value) = table.get_str(name) else { fail Error { message: "$name: expected a colour such as \"#92bafa\"" } }
         palette.slots[i] = Color.parse(value) catch {
             BadColor {} => fail Error { message: "$name: \"$value\" isn't a colour such as \"#92bafa\"" }
         }
@@ -94,12 +100,49 @@ pub fn parse(text: str) -> Palette fails { Error } {
     palette
 }
 
-/// Reads the theme at `path`. Without a file it is the standard one.
-pub fn load(path: str) -> Palette needs { std.sys.Fs } fails { Error } {
+/// Reads the `[theme]` table from `config.toml` at `path`. Without the file or the table it is the standard one.
+pub fn load_from_config(path: str) -> Palette needs { std.sys.Fs } fails { Error } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return Palette.standard()
         std.sys.IoError { kind, .. } => fail Error { message: kind.message() }
         std.Malformed { .. } => fail Error { message: "not valid UTF-8" }
     }
-    parse(text)?
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
+    }
+    let .Some(table) = doc.get("theme") else { return Palette.standard() }
+    if !(table is .Table { .. }) { fail Error { message: "theme: must be a table of base00..base0F" } }
+    parse_table(table) catch {
+        Error { message } => fail Error { message: "theme.$message" }
+    }
+}
+
+impl std.Json for Palette {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let map: Map<str, str> = Map.new()
+        for i in 0u64..16 { map.insert(key(Slot(i)), "${x.slots[i]}") }
+        map.to_json(mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Palette.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let map: Map<str, str> = std.Json.from_json_at(bytes, mut at, depth)?
+        let palette = Palette.standard()
+        for i in 0u64..16 {
+            let name = key(Slot(i))
+            let .Some(value) = map.lookup(name) else {
+                fail std.json.Bad { at: start, field: .Some(name.clone()), expected: "a colour such as \"#92bafa\"", found: .Missing }
+            }
+            palette.slots[i] = Color.parse(value) catch {
+                BadColor {} => fail std.json.Bad { at: start, field: .Some(name.clone()), expected: "a colour such as \"#92bafa\"", found: .Str }
+            }
+        }
+        palette
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a table of colours", found: .Missing }
+    }
 }

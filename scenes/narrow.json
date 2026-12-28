@@ -1,0 +1,80 @@
+{
+  "now_ms": 1798459200000,
+  "dir": "/projects/atlas",
+  "narrow": true,
+  "active": 41,
+  "catalogue": {
+    "revision": 1,
+    "preferred": "codex",
+    "offers": [
+      {
+        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "GPT-5.4",
+            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      }
+    ],
+    "machines": ["studio"]
+  },
+  "threads": [
+    {
+      "id": 41,
+      "title": "Smooth chart updates",
+      "repo": "/projects/atlas",
+      "cwd": "/projects/atlas",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [
+        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
+        { "key": "effort", "value": "High", "name": "High" },
+        { "key": "mode", "value": "Build", "name": "Build" }
+      ],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    }
+  ],
+  "turns": [
+    {
+      "turn": {
+        "id": 2,
+        "prompt": "What happens when the chart gets very narrow?",
+        "started_at": 1798459020000,
+        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
+      },
+      "entries": [
+        {
+          "kind": "text",
+          "text": "Labels wrap at word boundaries. Long identifiers like `monthly_active_subscriptions_by_region` should still fit, including next to Αθήνα and Montréal."
+        }
+      ]
+    }
+  ]
+}

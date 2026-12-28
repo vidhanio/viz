@@ -27,7 +27,11 @@ priv fn Screen.choices(s: Screen, menu: viz.session.client.Menu) -> Vec<viz.sess
             all
         }
         .DeleteWorktree { thread } => viz.session.client.delete_worktree_items(thread)
-        .Commands => viz.session.client.palette()
+        .Commands => {
+            let all = viz.session.client.palette()
+            all.append_move(s.bot_items())
+            all
+        }
         .Threads => viz.session.client.thread_items(s.model)
         .Models => {
             let machine = viz.session.client.thread_machine(s.model, s.machine)
@@ -137,6 +141,7 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         if item.choice is .File(path) { s.attach(.File { path: path.clone() }); return .Draw }
         if s.popup is .None { s.editor.clear() }
         s.dismiss()
+        if item.choice is .Call(c) && s.bot_choice(c) is .Some(deed) { return s.do_bot(deed) }
         if item.choice is .Call(c) {
             s.editor.set_text(viz.session.client.command_text(c))
             return if c.hint is .None { s.send(hurry) } else { .Draw }
@@ -207,7 +212,7 @@ fn Screen.busy(s: Screen) -> bool {
 
 /// Attaches `target` where the caret is, or in place of what named it.
 fn Screen.attach(mut s: Screen, target: viz.protocol.Target) {
-    let (from, to) = ends(s.editor.picked)
+    let (from, to) = viz.session.edit.ends(s.editor.picked)
     if s.finding.take() is .Some(open) && target is .File { .. } { from = open.at }
     s.editor.attach(from, to, target)
     s.cursor = 0
@@ -258,14 +263,15 @@ fn Screen.key(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64 = 0) -> E
 /// What an event does, but for finding the file it may name.
 priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -> Effect {
     if ev is .Mouse { kind, button, col, row, mods, .. } {
+        if s.has_dialog() { return .Ignore }
         return s.mouse(kind, button, Cell { col: col.to_u64(), row: row.to_u64() }, mods, now_ns)
     }
     if ev is .Paste { span } {
         // The panel's keys are no place for text, and the prompt isn't being written.
-        if s.info_only() || s.in_panel() { return .Ignore }
+        if !s.has_dialog() && (s.info_only() || s.in_panel()) { return .Ignore }
         let off = span.off.to_u64()
         let text = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
-        s.paste(text)
+        if s.has_dialog() { s.dialog_paste(text) } else { s.paste(text) }
         return .Draw
     }
     let .Key { code, mods, kind, .. } = ev else { return .Ignore }
@@ -277,6 +283,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
     if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.unmark() }
     let armed = s.armed.take()
     if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
+    if s.has_dialog() { return s.dialog_key(code, mods, kind) }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
     if ctrl && letter_of(code) == 'c' {
         if !marked.is_empty() { return .Copy(marked) }
@@ -290,7 +297,10 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
             s.side = .Closed
             return .Draw
         }
-        return s.info_key(code)
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+            return s.info_key(code)
+        }
+        // Global shortcuts (palette, commands, new, git, tree) stay reachable even on narrow screens.
     }
     if armed is .Some(.Lead) { return s.lead(ev) }
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) {
@@ -302,10 +312,14 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
     }
     if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return if s.in_panel() { .Ignore } else { .Paste } }
     if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
-    if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) { return s.menu(.Commands) }
+    if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('k', terminal.MOD_CTRL), ev) {
+        if s.info_only() { s.side = .Closed }
+        return s.menu(.Commands)
+    }
     for bind in viz.session.client.Command.binds() {
         if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
     }
+    if s.info_only() { return .Ignore }
     let writing = s.popup is .Some(Popup { menu: .Message { .. }, .. })
     let drafting_pr = s.popup is .Some(Popup { menu: .PullRequest { .. }, .. })
     if writing && tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev) { return s.draft_message() }
@@ -321,7 +335,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         else if s.popup is .Some { s.dismiss() }
         else if s.finding is .Some(open) && !open.declined && !open.paths.is_empty() { s.finding = .Some(viz.session.client.Finding { declined: true, ..open.clone() }) }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
-        else if s.scroll > 0 { s.scroll = 0 }
+        else if !s.reel.is_following_tail() { let _ = s.latest() }
         else if s.busy() {
             if armed is .Some(.Stop) { return s.run_command(.Stop, "") }
             s.armed = .Some(.Stop)
@@ -329,9 +343,19 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         return .Draw
     }
     if code == terminal.KEY_PAGE_UP { return s.scroll_up(s.page) }
-    if code == terminal.KEY_PAGE_DOWN { s.scroll = std.u64.saturating_sub(s.scroll, s.page); return .Draw }
+    if code == terminal.KEY_PAGE_DOWN { return s.scroll_down(s.page) }
     if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 {
         return s.submit(false)
+    }
+    if s.popup is .Some(Popup { menu: .Models, .. })
+        && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT)
+        && (s.editor.text().is_empty() || (mods & terminal.MOD_ALT) != 0)
+    {
+        return s.step_effort(code == terminal.KEY_RIGHT)
+    }
+    if code == terminal.KEY_TAB && ctrl {
+        let back = (mods & terminal.MOD_SHIFT) != 0
+        return if s.model.neighbor(back) is .Some(id) { s.pick(id) } else { .Draw }
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
         let n = s.items().len()

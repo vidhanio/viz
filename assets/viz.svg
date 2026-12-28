@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Clean squircle plate -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="#181A22"/>
+
+  <!-- Simple cat head silhouette -->
+  <path d="M56 122
+           C54 100 51 77 52 67
+           C52.6 58.5 62 53.2 69.5 58
+           L100 77.5
+           C108.8 75 118.2 73.6 128 73.6
+           C137.8 73.6 147.2 75 156 77.5
+           L186.5 58
+           C194 53.2 203.4 58.5 204 67
+           C205 77 202 100 200 122
+           C204.8 131.5 207 141.5 207 152
+           C207 187 173.5 206 128 206
+           C82.5 206 49 187 49 152
+           C49 141.5 51.2 131.5 56 122 Z"
+        fill="#F4F6FB"/>
+
+  <!-- Closed happy eyes -->
+  <path d="M80 144 C84 132 102 132 106 144"
+        stroke="#181A22" stroke-width="9" stroke-linecap="round"/>
+  <path d="M150 144 C154 132 172 132 176 144"
+        stroke="#181A22" stroke-width="9" stroke-linecap="round"/>
+
+  <!-- Simple cat smile -->
+  <path d="M113 163 C116.5 170.5 124.5 170.5 128 163 C131.5 170.5 139.5 170.5 143 163"
+        stroke="#181A22" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

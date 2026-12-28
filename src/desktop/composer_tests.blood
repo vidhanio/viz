@@ -1,37 +1,23 @@
 namespace viz.desktop
 
-/// The prompt with `|` for the caret and brackets around what is picked, a line each.
-priv fn prompt_lines(app: App, width: f32) -> Vec<str> {
-    let (runs, parts) = editor_runs(app)
-    let lines = flow_runs(runs, Advances { size: 10.0, plain: Vec.filled<f32>(128, 10.0), bold: [], code: [] }, width)
-    let out: Vec<str> = []
-    let (first, end) = lines_in_sight(lines, parts, 3)
-    for i in first..end {
-        let line = ""
-        for piece in lines[i] {
-            line.push(match parts[piece.run] { .Caret => "|", .Picked => "[${piece.text}]", .Composing => "<${piece.text}>", .Written => piece.text.clone() })
-        }
-        out.push(line)
-    }
+struct Asked { model: str, effort: str, room: f32 }
+
+/// What `model_and_effort` makes of it, where each letter is as wide as it is in the tests' font.
+priv fn pill(model: str, effort: str, room: f32) -> (str, str) {
+    let out = ("", "")
+    let scene = ui.Scene.open<Msg>(16u64, 800.0, 100.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(Asked { model: model.clone(), effort: effort.clone(), room }, mut sh, ui.OutlineText {}, |a: Asked, mut v: ui.View<Msg>| {
+        out = model_and_effort(mut v, a.model, a.effort, a.room)
+        v.text("t", "x", v.style(ui.Style {}))
+    })
     out
 }
 
-test "the prompt shows its caret, what is picked, and the lines around them" {
-    let app = App.new("/code", viz.theme.Palette.standard())
-    app.editor.set_text("one two")
-    assert prompt_lines(app, 200.0) == ["one two|"]
-    app.editor.picked = ui.doc.Selection { anchor: 0, caret: 3 }
-    assert prompt_lines(app, 200.0) == ["[one]| two"]
-    app.editor.picked = ui.doc.Selection { anchor: 7, caret: 4 }
-    assert prompt_lines(app, 200.0) == ["one |[two]"]
-    app.editor.picked = ui.doc.Selection { anchor: 0, caret: 0 }
-    app.ime_preedit = "zh"
-    assert prompt_lines(app, 200.0) == ["<zh>|one two"]
-    app.ime_preedit = ""
-
-    // The last line is in sight even when it is empty, however long the prompt is.
-    app.editor.set_text("a\nb\nc\nd\n")
-    assert prompt_lines(app, 200.0) == ["c", "d", "|"]
-    app.composer_focused = false
-    assert prompt_lines(app, 200.0) == ["a", "b", "c"]
+test "the pill names the model and the effort, and the model gives way first" {
+    assert pill("Claude Opus 5.6", "High", 600.0) == ("Claude Opus 5.6", " · High")
+    assert pill("Claude Opus 5.6", "", 600.0) == ("Claude Opus 5.6", "")
+    let (model, effort) = pill("Claude Opus 5.6", "High", 110.0)
+    assert effort == " · High" && model.contains("…") && model.starts_with("C")
+    assert pill("Claude Opus 5.6", "High", 60.0).1 == ""
 }

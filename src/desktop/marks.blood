@@ -2,11 +2,11 @@
 namespace viz.desktop
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Brand { Claude, Codex, OpenCode, Pi, Omp, Dsh, Agy }
+pub enum Brand { Viz, Claude, Codex, OpenCode, Pi, Omp, Dsh, Agy }
 
 pub fn Brand.parse(text: str) -> Option<Brand> {
     match text {
-        "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.OpenCode), "pi" => .Some(.Pi),
+        "viz" => .Some(.Viz), "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.OpenCode), "pi" => .Some(.Pi),
         "omp" => .Some(.Omp), "dsh" => .Some(.Dsh), "agy" => .Some(.Agy), _ => .None,
     }
 }
@@ -85,6 +85,11 @@ pub fn wanted_marks(s: App) -> Vec<MarkKey> {
     }
     for thread in s.model.threads { if !names.contains(thread.harness) { names.push(thread.harness.clone()) } }
     let out: Vec<MarkKey> = []
+    out.push(MarkKey { brand: .Viz, px: mark_px(26.0, s.scale), dark: s.theme.dark })
+    for brand in [Brand.Claude, .Codex, .OpenCode, .Agy] {
+        out.push(MarkKey { brand, px: mark_px(14.0, s.scale), dark: s.theme.dark })
+    }
+    if s.model.turns.is_empty() { out.push(welcome_mark(s)) }
     for name in names {
         let .Some(text) = s.model.brand_of(name) else { continue }
         let .Some(brand) = Brand.parse(text) else { continue }
@@ -118,13 +123,7 @@ pub fn letter_of(name: str) -> str {
 pub fn harness_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, harness: viz.types.HarnessName, size: f32) {
     let brand: Option<Brand> = match s.model.brand_of(harness) { .Some(text) => Brand.parse(text), .None => .None }
     if brand is .Some(b) {
-        let wanted = MarkKey { brand: b, px: mark_px(size, s.scale), dark: s.theme.dark }
-        if s.marks.find(wanted) is .Some(id) {
-            v.image_styled(key, ui.Size { w: size, h: size }, id, ui.StyleId.none())
-            return
-        }
-        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-        v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: clear })
+        brand_mark(mut v, key, s, b, size)
         return
     }
     draw_letter_tile(mut v, key, s.model.name_of(harness), size, s.theme)
@@ -132,7 +131,7 @@ pub fn harness_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, harness: viz.typ
 
 priv fn draw_letter_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, t: Theme) {
     let side = size * MARK_FILL
-    let tile = v.style(ui.Style { bg: .Some(t.accent_soft), corners: .Squircle, radius: side * 0.24 })
+    let tile = v.style(ui.Style { bg: .Some(t.accent_soft), corners: .Rounded, radius: side * 0.24 })
     let text_st = v.style(ui.Style {
         font: ui.Font { size_pt: std.num.max(7.0, side * 0.6), face: ui.FACE_SEMIBOLD, explicit_face: true }
         color: .Some(t.text_muted)
@@ -144,71 +143,34 @@ priv fn draw_letter_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f3
     }
 }
 
-/// The official 256 px artwork for a mark, decoded straight from its embedded PNG.
-pub fn brand_source(brand: Brand, dark: bool) -> Option<DecodedImage> {
-    let encoded = brand_png(brand, dark) ?? return .None
-    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) catch { std.Malformed { .. } => return .None }
-    let img = decode_image_bytes(bytes) catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None
-    }
-    .Some(img)
-}
-
-/// The mark at exactly `px` by `px` device pixels.
-pub fn render_brand(brand: Brand, px: u32, dark: bool) -> Option<DecodedImage> {
-    let source = brand_source(brand, dark) ?? return .None
-    .Some(average_down(source, px))
-}
-
-/// Averages `source` down to `px` square, in premultiplied alpha so transparent edges don't darken the mark.
-fn average_down(source: DecodedImage, px: u32) -> DecodedImage {
-    let side = std.num.min(px, source.w)
-    let w = side.to_u64()
-    let sw = source.w.to_u64()
-    let sh = source.h.to_u64()
-    let n = w * w
-    let pixels: Vec<u8> = Vec.filled(n * 4u64, 0u8)
-    let scale_x = sw.to_f32() / w.to_f32()
-    let scale_y = sh.to_f32() / w.to_f32()
-    for y in 0..w {
-        let y0 = y.to_f32() * scale_y
-        let y1 = (y + 1u64).to_f32() * scale_y
-        let sy_start = std.f32.floor(y0).to_u64()
-        let sy_end = std.num.min(sh, std.f32.ceil(y1).to_u64())
-        for x in 0..w {
-            let x0 = x.to_f32() * scale_x
-            let x1 = (x + 1u64).to_f32() * scale_x
-            let sx_start = std.f32.floor(x0).to_u64()
-            let sx_end = std.num.min(sw, std.f32.ceil(x1).to_u64())
-            let sum_w = 0.0f32
-            let sum_a = 0.0f32
-            let sum_r = 0.0f32
-            let sum_g = 0.0f32
-            let sum_b = 0.0f32
-            for sy in sy_start..sy_end {
-                let wy = std.f32.min(y1, (sy + 1u64).to_f32()) - std.f32.max(y0, sy.to_f32())
-                if !(wy > 0.0) { continue }
-                for sx in sx_start..sx_end {
-                    let wx = std.f32.min(x1, (sx + 1u64).to_f32()) - std.f32.max(x0, sx.to_f32())
-                    if !(wx > 0.0) { continue }
-                    let weight = wx * wy
-                    let at = (sy * sw + sx) * 4u64
-                    let a = source.pixels[at + 3u64].to_f32() / 255.0
-                    sum_w += weight
-                    sum_a += a * weight
-                    sum_r += source.pixels[at].to_f32() * a * weight
-                    sum_g += source.pixels[at + 1u64].to_f32() * a * weight
-                    sum_b += source.pixels[at + 2u64].to_f32() * a * weight
-                }
+/// Renders `brand` at exactly `px` by `px` device pixels directly from its embedded SVG (via `pkg/svg`)
+/// or PNG (resized via `pkg/image`).
+pub fn render_brand(brand: Brand, px: u32, dark: bool) -> Option<DecodedImage> needs { BrandAssets } {
+    let side = std.num.max(1u32, px)
+    let (fmt, bytes) = brand_asset(brand, dark) ?? return .None
+    match fmt {
+        .Svg => {
+            let surf = (try svg.render(bytes, side.to_u64(), side.to_u64())).ok() ?? return .None
+            .Some(DecodedImage { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels })
+        }
+        .Png => {
+            let decoded = (try image.decode(bytes, image.Caps {})).ok() ?? return .None
+            let final_img = if decoded.w == side && decoded.h == side {
+                decoded
+            } else {
+                (try image.resize(decoded, side, side)).ok() ?? return .None
             }
-            if sum_a > 0.0 && sum_w > 0.0 {
-                let out = (y * w + x) * 4u64
-                pixels[out] = std.num.clamp(std.f32.round(sum_r / sum_a), 0.0, 255.0).to_u8()
-                pixels[out + 1u64] = std.num.clamp(std.f32.round(sum_g / sum_a), 0.0, 255.0).to_u8()
-                pixels[out + 2u64] = std.num.clamp(std.f32.round(sum_b / sum_a), 0.0, 255.0).to_u8()
-                pixels[out + 3u64] = std.num.clamp(std.f32.round(sum_a / sum_w * 255.0), 0.0, 255.0).to_u8()
-            }
+            .Some(DecodedImage { w: final_img.w, h: final_img.h, pixels: move final_img.pixels })
         }
     }
-    DecodedImage { w: side, h: side, pixels }
+}
+
+fn brand_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, b: Brand, size: f32) {
+        let wanted = MarkKey { brand: b, px: mark_px(size, s.scale), dark: s.theme.dark }
+        if s.marks.find(wanted) is .Some(id) {
+            v.image_styled(key, ui.Size { w: size, h: size }, id, ui.StyleId.none())
+            return
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: clear })
 }

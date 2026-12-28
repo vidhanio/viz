@@ -195,10 +195,14 @@ pub fn Checkout.advice(c: Checkout) -> str { match next(c) { .Ok(act) => act.mes
 /// What there is to push and pull, or for a branch that was never pushed, how far it is from its base.
 pub fn Checkout.drift(c: Checkout) -> Drift { if c.upstream is .Some(drift) { drift } else if c.base is .Some(base) { base.drift } else { Drift {} } }
 
+/// The branch that is checked out, or the commit without one.
+pub fn Checkout.here(c: Checkout) -> str {
+    if c.seen.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
+}
+
 /// `fix-login → main`.
 pub fn Checkout.route(c: Checkout) -> str {
-    let from = if c.seen.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
-    if c.base is .Some(base) { "$from → ${base.name}" } else { from }
+    if c.base is .Some(base) { "${c.here()} → ${base.name}" } else { c.here() }
 }
 
 /// `↑3 ↓1`, or nothing when neither is ahead.

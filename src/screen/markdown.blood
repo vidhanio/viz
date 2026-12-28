@@ -57,7 +57,12 @@ priv fn Page.batch(mut p: Page, batch: md.Batch, mut inlines: md.Inlines) {
                 p.put_images(images)
             }
             .Rule => { p.space(); let rule = Line {}; rule.add("─".repeat(std.num.min(p.room(), RULE)), Face { dim: true }); p.put(rule) }
-            .Code { text, .. } | .Raw { text } => { p.space(); p.code(std.text.from_utf8_lossy(text.slice(batch.text))) }
+            .Code { info, text } => {
+                p.space()
+                let words = std.text.split_whitespace(std.text.from_utf8_lossy(info.slice(batch.text)))
+                p.code(if words.is_empty() { "" } else { words[0].clone() }, std.text.from_utf8_lossy(text.slice(batch.text)))
+            }
+            .Raw { text } => { p.space(); p.code("", std.text.from_utf8_lossy(text.slice(batch.text))) }
             .Table { text, layout } => {
                 p.space()
                 p.table(read_table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, p.links))
@@ -109,11 +114,18 @@ fn Page.put(mut p: Page, line: Line, indent: str = "") {
     }
 }
 
-priv fn Page.code(mut p: Page, text: str) {
-    let body = text.strip_suffix("\n") ?? text.clone()
-    let line = Line {}
-    line.add(terminal.sanitize(body.replace("\t", "    ")), Face { dim: true })
-    p.put(line, "  ")
+priv fn Page.code(mut p: Page, lang: str, text: str) {
+    let raw = text.strip_suffix("\n") ?? text.clone()
+    let body = terminal.sanitize(raw.replace("\t", "    "))
+    let label = viz.session.client.code_block_label(lang)
+    let head = Line { ink: .Aside, copy: .Some(raw) }
+    head.add("  $label", Face { dim: true, tone: .Some(.Quiet) })
+    head.add("  copy", Face { dim: true, tone: .Some(.Faint) })
+    head.lead = head.text.len()
+    p.lines.push(head)
+    let lines = viz.session.content.highlight_code(lang, body)
+    if lines.is_empty() { p.put(Line {}, "  ") }
+    for line in lines { p.put(coloured(line), "  ") }
 }
 
 /// Emits inline Kitty graphics rows for any loaded `viz-blob://` images referenced in the preceding block.

@@ -1,0 +1,176 @@
+namespace viz.desktop
+
+@derive(Copy, Eq)
+enum Popup { Closed, Context, Actions, Git, Compose, History }
+
+fn header_id() -> ui.Id { ui.key("root").child("workspace").child("center").child("header") }
+
+fn anchor_ids() -> Vec<ui.Id> {
+    let wrap = ui.key("root").child("workspace").child("center").child("comp_wrap")
+    let bar = wrap.child("comp_card").child("bar").child("left")
+    let location = wrap.child("location")
+    [bar.child("model"), bar.child("mode"), location.child("project"), location.child("mach"), location.child("wt"),
+     header_id().child("navigation"), header_id().child("context"), bar.child("plus"), wrap.child("comp_card")]
+}
+
+fn picker_anchor(s: App, menu: viz.session.client.Menu) -> ui.Rect {
+    let ix = match menu {
+        .Models => 0u64
+        .Values { .. } => 1
+        .Repos(_) => 2
+        .Machines => 3
+        .Worktrees | .Bases(_) | .Edits(_) => 4
+        _ => 5
+    }
+    s.anchor(ix)
+}
+
+/// Where the control `ix` of `anchor_ids` was in the last frame, or about where it will be.
+fn App.anchor(s: App, ix: u64) -> ui.Rect {
+    let id = anchor_ids()[ix]
+    for (node, rect) in s.anchors { if id == node { return rect } }
+    let pane = s.panes()
+    let x = pane.sidebar + GUTTER + std.num.max(16.0f32, (pane.center - DOCK_WIDTH) * 0.5)
+    ui.Rect.new(x + 8.0, if ix < 5 || ix > 6 { s.viewport.h - 62.0 } else { 18.0 }, 28.0, 28.0)
+}
+
+fn draw_context_ring(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    let usage = s.model.summary().usage
+    let pct = if usage is .Some(u) { viz.session.client.context_percent(u) ?? 0 } else { 0u64 }
+    let color = if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.accent }
+    let track = ui.Color.mix_srgb(t.border, t.text_muted, 0.4)
+    let end = -1.570796f32 + 6.283185 * std.num.min(100u64, pct).to_f32() / 100.0
+    let st = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+    v.row("context", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.canvas_static("ring", ui.Size { w: 16.0, h: 16.0 }) { mut ctx =>
+            let center = ui.canvas.Pt.new(8.0, 8.0)
+            ctx.arc(center, 6.5, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 1.5, ink: track })
+            if pct > 0 { ctx.arc(center, 6.5, -1.570796, end, ui.canvas.StrokeStyle { width: 1.5, ink: color, caps: ui.CAP_ROUND }) }
+        }
+        if s.center_width() >= 810.0 && usage is .Some(u) {
+            let label = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+            v.text("used", viz.session.count(u.used), label)
+        }
+    }
+    v.on_click(.Popup(.Context))
+    v.describe_click_label("Context and costs")
+}
+
+fn draw_context(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    section_label(mut v, "heading", "Context and costs", t)
+    if s.model.summary().usage is .Some(u) {
+        let pct = viz.session.client.context_percent(u) ?? 0
+        meter(mut v, "meter", pct.to_f32(), if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.accent }, t)
+        stat_row(mut v, "context", "Tokens", "${u.used} / ${u.size}", t)
+    } else { section_label(mut v, "none", "Context not reported", t) }
+    if !s.model.turns.is_empty() {
+        let past = s.model.turns[s.model.turns.len() - 1]
+        let latest: Option<acp.Tokens> = .None
+        for e in past.entries { if e is .Took { tokens } { latest = .Some(tokens.clone()) } }
+        if latest is .Some(u) {
+            for (label, value) in [("Input", u.input_tokens), ("Output", u.output_tokens), ("Reasoning", u.thought_tokens),
+                                   ("Cache read", u.cached_read_tokens), ("Cache write", u.cached_write_tokens)] {
+                if value is .Some(n) { stat_row(mut v, label, label, "$n", t) }
+            }
+        }
+    }
+    if s.model.current() is .Some(i) {
+        let costs = s.model.threads[i].costs
+        if costs.own is .Some(c) { stat_row(mut v, "own", "Session cost", viz.session.cost_text(c), t) }
+        if !costs.tree.is_empty() { stat_row(mut v, "tree", "Tree cost", viz.session.tree_cost(costs), t) }
+    }
+}
+
+fn draw_popup(mut v: ui.View<Msg>, s: App) {
+    if s.picker is .Some || s.bot_modal || s.lightbox is .Some { return }
+    let hover = s.popup is .Closed && v.hover_within(header_id().child("context"))
+    if s.popup is .Closed && !hover { return }
+    let t = s.theme
+    let git = s.popup is .Git
+    let context = hover || s.popup is .Context
+    let pane = s.panes()
+    let end = pane.sidebar + GUTTER + pane.center
+    let right = if git { 18.0f32 } else { s.viewport.w - end + 10.0 }
+    if context {
+        for (id, r) in s.anchors { if id == header_id().child("context") { right = s.viewport.w - r.x - r.w } }
+    }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: !hover, ..appearing(SPRING_POPOVER, 4.0) })
+    v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        if !hover {
+            v.rect("outside", ui.Box.fill())
+            v.on_click(.Popup(.Closed))
+            v.key(.Escape, ui.Mods {}, .Popup(.Closed))
+        }
+        let prompt = s.popup is .Compose | .History
+        let by = s.anchor(if s.popup is .History { 8 } else { 7 })
+        let pad = if prompt { ui.Insets { left: by.x, bottom: s.viewport.h - by.y + 6.0 } } else { ui.Insets { top: 48.0, right, bottom: 54.0 } }
+        v.col("position", ui.Box { h: .Fill, pad, align: if prompt { .Start } else { .End }, justify: if git || prompt { .End } else { .Start } }) { mut v =>
+            if s.popup is .History {
+                draw_history(mut v, s, std.num.min(DOCK_WIDTH, s.center_width() - 32.0))
+            } else if context {
+                ui.kit.popover(mut v, "details", true, t.window_theme(), ui.kit.PopoverConfig { side: .Top, align: .End, dismiss_on_outside: false }, Msg.Popup(.Closed)) { mut v =>
+                    draw_context(mut v, s)
+                }
+            } else {
+                v.col("menu", ui.Box { w: .Fixed { pt: 222.0 } }) { mut v =>
+                    if git {
+                        let acts = if s.review.checkout is .Some(c) { s.review.actions(c) } else { [] }
+                        let rows = [git_row(one.act) for one in acts]
+                        draw_menu(mut v, "git", rows, t)
+                    } else if s.popup is .Compose {
+                        let rows: Vec<MenuRow> = [
+                            MenuRow { icon: .Paperclip, label: "Attach files", msg: .BrowseFiles },
+                            MenuRow { icon: .File, label: "Mention file", keys: ["@"], msg: .BrowseFiles },
+                            MenuRow { icon: .Terminal, label: "Slash commands", keys: ["/"], msg: .StartCommand },
+                            MenuRow { icon: .Clock, label: "Prompt history", keys: ["Shift", "↑"], msg: .Popup(.History) },
+                        ]
+                        if !s.editor.is_empty() { rows.push(MenuRow { icon: .Trash2, label: "Clear draft", danger: true, msg: .ClearDraft }) }
+                        draw_menu(mut v, "prompt", rows, t)
+                    } else {
+                        let rows: Vec<MenuRow> = [MenuRow { icon: .Search, label: "Command palette", keys: ["Ctrl", "K"], msg: .OpenPalette }]
+                        if s.model.active is .Some {
+                            rows.push(MenuRow { icon: .Pencil, label: "Rename…", msg: .RunCommand(.Rename) })
+                            rows.push(MenuRow { icon: .SlidersHorizontal, label: "Activity details", msg: .ToggleDetails })
+                            rows.push(MenuRow { icon: .Archive, label: "Archive", msg: .RunCommand(.Archive) })
+                            rows.push(MenuRow { icon: .Trash2, label: "Delete…", danger: true, msg: .RunCommand(.Delete) })
+                        }
+                        draw_menu(mut v, "thread", rows, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What asks for more before it does anything ends in an ellipsis. One that can't be done says why once it is picked.
+priv fn git_row(act: viz.session.client.GitAct) -> MenuRow {
+    match act {
+        .Commit => MenuRow { icon: .GitCommitHorizontal, label: "${act.label()}…", msg: .GitCommitOpen }
+        .Push | .Pull => MenuRow { icon: .ArrowRightLeft, label: act.label(), msg: .GitPushPull }
+        .Land => MenuRow { icon: .GitBranch, label: act.label(), msg: .GitLand(.Squash) }
+        .PullRequest => MenuRow { icon: .GitPullRequest, label: "Open ${act.label()}…", msg: .GitPrOpen(false) }
+        .Clear => MenuRow { icon: .Trash2, label: "${act.label()}…", msg: .GitClear(false) }
+    }
+}
+
+priv struct MenuRow { icon: Lucide, label: str, keys: Vec<str> = [], danger: bool = false, msg: Msg }
+
+priv fn draw_menu(mut v: ui.View<Msg>, key: str, rows: [MenuRow], t: Theme) {
+    v.col(key, ui.Box { h: .Hug, gap: 2.0, style: floating_card(mut v, t) }) { mut v =>
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let wash = pressable(mut v, "row-$i", ui.Color.clear(), t.floating_selected)
+            let style = v.style(ui.Style { pressed_bg: .Some(t.selected), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0), ..wash })
+            let text = v.style(ui.Style { font: font_ui(), color: .Some(if row.danger { t.danger } else { t.text }) })
+            v.row("row-$i", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style }) { mut v =>
+                lucide_icon(mut v, "ic", row.icon, if row.danger { .Danger } else { .Muted }, t)
+                v.text_box("label", row.label, .Fill, .Hug, text)
+                if !row.keys.is_empty() { keycap_chord(mut v, "keys", row.keys, false, t) }
+            }
+            v.on_click(row.msg.clone())
+            v.describe_click_label(row.label)
+        }
+    }
+}

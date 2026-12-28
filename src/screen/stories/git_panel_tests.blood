@@ -2,7 +2,7 @@ namespace viz.screen
 
 /// The files the Git panel lists, as `M old`, then its commits.
 priv fn listed_in(s: Screen) -> Vec<str> {
-    [match one { .File(file) => "${file.fate.letter()} ${file.path}", .Commit(commit) => "* ${commit.summary}" } for one in s.panel.list()]
+    [match one { .File(file) => "${file.fate.letter()} ${file.path}", .Commit(commit) => "* ${commit.summary}" } for one in s.panel.review.list()]
 }
 
 test "screen looks at changes from every side in the Git panel, and sends the lines it quotes" (seed: u64) {
@@ -42,15 +42,15 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             act(mut s, terminal.KEY_TAB)
             assert s.editor.text() == "made:1\n> + a\n\nold:1\n>   one\n\nold:2 (removed)\n> - two\n"
             act(mut s, terminal.KEY_ENTER)
-            assert !s.panel.inside && s.panel.cursor == 1
+            assert !s.panel.inside && s.panel.review.cursor == 1
 
             // The last turn, the branch, and what isn't committed.
             act(mut s, terminal.KEY_RIGHT)
-            assert s.panel.source == .Some(.Turn) && listed_in(s) == ["M old"]
+            assert s.panel.review.source == .Some(.Turn) && listed_in(s) == ["M old"]
             act(mut s, terminal.KEY_RIGHT)
-            assert s.panel.source == .Some(.Branch) && listed_in(s) == ["A made", "M old", "* Make it"]
+            assert s.panel.review.source == .Some(.Branch) && listed_in(s) == ["A made", "M old", "* Make it"]
             act(mut s, terminal.KEY_RIGHT)
-            assert s.panel.source == .Some(.Uncommitted) && listed_in(s) == ["M old"]
+            assert s.panel.review.source == .Some(.Uncommitted) && listed_in(s) == ["M old"]
             act(mut s, terminal.KEY_LEFT)
             for _ in 0..5 { act(mut s, terminal.KEY_DOWN) }
             assert_shows(mut s, ["Make it", "Branch"])
@@ -59,7 +59,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             assert_shows(mut s, ["+ a"])
             assert_hides(mut s, ["Uncommitted"])
             act(mut s, terminal.KEY_LEFT)
-            assert s.panel.source == .Some(.Branch) && listed_in(s).len() == 3
+            assert s.panel.review.source == .Some(.Branch) && listed_in(s).len() == 3
 
             // Its keys are listed only while it has them.
             act(mut s, 'x', terminal.MOD_CTRL)
@@ -74,7 +74,7 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             say(mut s, "why?")
             assert s.editor.is_empty()
             watch(mut s)
-            assert_shows(mut s, ["why?", "> - two", "fix-login → main"])
+            assert_shows(mut s, ["why?", "- two", "fix-login → main"])
 
             // Whatever a turn leaves behind shows by itself, commits too.
             say(mut s, "run git commit Shorten it")
@@ -128,7 +128,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
             assert_shows(mut s, ["  A made", "✓ M old", "Commit 1 file"])
             act(mut s, terminal.KEY_DOWN)
             act(mut s, ' ')
-            assert_shows(mut s, ["Tick a file with space to commit it"])
+            assert_shows(mut s, ["Tick a file to commit it"])
             act(mut s, 'c')
             assert s.toast == .Some(.Bad("Tick a file with space first")) && s.popup is .None
             act(mut s, ' ')
@@ -137,7 +137,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
             act(mut s, 'c')
             assert_shows(mut s, ["What does the commit do?", "Enter commits 1 file"])
             // Whatever the panel showed, now it is every file that could go along.
-            assert s.panel.source == .Some(.Uncommitted)
+            assert s.panel.review.source == .Some(.Uncommitted)
             write(mut s, "Shorten")
             // Opening the list of threads leaves it too.
             let _ = dispatch(mut s, s.receive(.Everyone))
@@ -220,7 +220,7 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
             std.sys.write_text("/repo/old", "behind\n")?
             act(mut s, 'c')
             assert s.toast == .Some(.Bad("Nothing to commit"))
-            s.now = viz.types.Moment { ms: s.panel.looked_at.ms + 6000 }
+            s.now = viz.types.Moment { ms: s.panel.review.looked_at.ms + 6000 }
             act(mut s, terminal.KEY_DOWN)
             let _ = catch_up(mut s)
             assert_shows(mut s, ["Commit 1 file"])
@@ -268,7 +268,7 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
             watch(mut s)
             lead(mut s, 'g')
             assert_shows(mut s, ["echo: Fix login retry", "fix-login-retry → main"])
-            assert s.panel.source == .Some(.Branch) && listed_in(s) == ["A loose", "M old"]
+            assert s.panel.review.source == .Some(.Branch) && listed_in(s) == ["A loose", "M old"]
             act(mut s, terminal.KEY_ESCAPE)
             say(mut s, "run rm loose")
             watch(mut s)
@@ -300,7 +300,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             watch(mut s)
             assert s.model.active == .Some(thread)
             lead(mut s, 'g')
-            assert s.panel.source == .Some(.Branch)
+            assert s.panel.review.source == .Some(.Branch)
             let wide = frame(mut s, 100, 30)
             assert wide.contains("echo: just talk") && wide.contains("fix/apart → main") && s.panel.area.width == 44
             let _ = frame(mut s, 300, 30)
@@ -327,7 +327,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             assert_shows(mut s, ["echo: just talk", "+ hello there", "Agents"])
 
             // Dragging over a line copies it, and Tab quotes what a drag marked.
-            let (row, col) = (s.panel.pane.y.to_u32(), s.panel.pane.x.to_u32() + GUTTER.to_u32())
+            let (row, col) = (s.panel.pane.y.to_u32(), s.panel.pane.x.to_u32() + s.panel.timeline.lines[0].lead.to_u32())
             for (kind, to) in [(terminal.MOUSE_PRESS, col), (terminal.MOUSE_DRAG, col + 4), (terminal.MOUSE_RELEASE, col + 4)] {
                 let action = s.key(.Mouse { kind, button: 0, col: to, row, mods: 0 }, [])
                 let _ = dispatch(mut s, action)
@@ -342,7 +342,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             let _ = dispatch(mut s, s.receive(.Look(.Uncommitted)))
             assert s.panel.focused && listed_in(s) == ["A made"]
             let _ = dispatch(mut s, s.receive(.List(0)))
-            assert s.panel.cursor == 0
+            assert s.panel.review.cursor == 0
 
             // Another thread is looked at from its own side, and one outside Git says so.
             act(mut s, 'n', terminal.MOD_CTRL)
@@ -402,13 +402,13 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             let branch1 = viz.types.BranchName.new("fix/login")
             viz.forge.set_checks("/repo", branch1, .Passing)?
             pass_minutes(1)
-            s.panel.stale = true
+            s.panel.review.stale = true
             let _ = catch_up(mut s)
             watch(mut s)
             assert_shows(mut s, ["#1 · open · ✓", "#1 ✓"])
             viz.forge.set_checks("/repo", branch1, .Failing)?
             pass_minutes(1)
-            s.panel.stale = true
+            s.panel.review.stale = true
             let _ = catch_up(mut s)
             watch(mut s)
             assert_shows(mut s, ["#1 · open · ×", "#1 ×"])
@@ -466,7 +466,7 @@ test "screen lands via m, handles conflicts by prompting the agent, clears workt
             watch(mut s)
             assert_shows(mut s, ["Force remove worktree", "fix/conflict", "unmerged", "Ignored files", "Threads moving"])
             act(mut s, terminal.KEY_ESCAPE)
-            assert s.panel.checkout is .Some(c) && std.sys.Fs.exists(c.root)?
+            assert s.panel.review.checkout is .Some(c) && std.sys.Fs.exists(c.root)?
             act(mut s, 'X')
             act(mut s, terminal.KEY_UP)
             act(mut s, terminal.KEY_ENTER)

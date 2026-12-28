@@ -105,7 +105,7 @@ test "a new line only adds a line, or empties the one it is on" (seed: u64) {
         let line = viz.session.edit.newline_continuation(text, caret)
         if !is_range(text, line.from, line.to) { return false }
         if line.text.is_empty() {
-            let (start, end) = line_at(text, caret)
+            let (start, end) = viz.session.edit.line_at(text, caret)
             return start <= line.from && line.to == end
         }
         line.from == caret && line.to == caret && line.text.starts_with("\n") && !line.text[1..].contains("\n")

@@ -15,7 +15,7 @@ pub fn Section.label(s: Section) -> str {
 pub struct Row {
     pub index: u64
     pub depth: u64 = 0
-    pub sign: ThreadSign
+    pub sign: viz.session.ThreadSign
     /// Where it works, unless its title tells enough.
     pub place: Option<str> = .None
 }
@@ -40,7 +40,7 @@ pub fn sidebar(model: viz.session.Model, dir: str, query: str = "") -> Sidebar {
         let hints = [model.about(thread) for thread in model.threads]
         for i in fuzzy_order(titles, hints, wanted) { fits.insert(i) }
     }
-    let signs = [thread_sign(model, thread) for thread in model.threads]
+    let signs = [viz.session.thread_sign(model, thread) for thread in model.threads]
     let sections: Vec<Option<Section>> = []
     for i in 0..model.threads.len() {
         let section: Section = match signs[i] { .Waiting => .NeedsYou, .Running => .Working, .Offline | .Failed | .Idle => .Recent }
@@ -78,7 +78,7 @@ priv fn is_elsewhere(t: viz.protocol.Thread, dir: str) -> bool {
 /// Somebody who works for the open thread.
 pub struct Subagent {
     pub title: str
-    pub sign: ThreadSign
+    pub sign: viz.session.ThreadSign
     /// `sign` in words.
     pub state: str
     /// The thread it is. A session that a harness runs by itself has none, and lives in its parent's transcript.
@@ -95,7 +95,7 @@ pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
     for node in viz.session.outline(model.threads) {
         let thread = model.threads[node.index]
         if thread.parent != .Some(parent) { continue }
-        let sign = thread_sign(model, thread)
+        let sign = viz.session.thread_sign(model, thread)
         let one = Subagent {
             title: thread.title.clone(), sign, state: state_of(sign, thread.status),
             thread: .Some(thread.id),
@@ -109,7 +109,7 @@ pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
         for entry in latest.entries {
             let .Subagent { id, title, status, .. } = entry else { continue }
             seen_subagents.push(id.as_str())
-            let (sign, state): (ThreadSign, str) = match status {
+            let (sign, state): (viz.session.ThreadSign, str) = match status {
                 .Completed => (.Idle, "Done")
                 .Failed => (.Failed, "Failed")
                 .Cancelled => (.Idle, "Stopped")
@@ -129,7 +129,7 @@ pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
     asking
 }
 
-priv fn state_of(sign: ThreadSign, status: Option<viz.protocol.Status>) -> str {
+priv fn state_of(sign: viz.session.ThreadSign, status: Option<viz.protocol.Status>) -> str {
     match sign {
         .Offline => "Offline"
         .Waiting => "Needs you"
@@ -157,7 +157,7 @@ pub fn subagents_label(agents: [Subagent]) -> Option<str> {
 
 /// What both Session panes show. A plan without checkboxes stays until its author drops it.
 pub struct SessionFacts {
-    pub sign: ThreadSign = .Idle
+    pub sign: viz.session.ThreadSign = .Idle
     pub state: str = "New thread"
     pub path: str
     pub tokens: Option<str> = .None
@@ -181,7 +181,7 @@ pub struct SessionView {
 pub fn session_facts(model: viz.session.Model, dir: str, view: SessionView = SessionView {}) -> SessionFacts {
     let .Some(i) = model.current() else { return SessionFacts { path: dir.clone() } }
     let thread = model.threads[i]
-    let sign = if view.offline { ThreadSign.Offline } else { thread_sign(model, thread) }
+    let sign = if view.offline { viz.session.ThreadSign.Offline } else { viz.session.thread_sign(model, thread) }
     let state = if sign is .Offline && thread.machine is .Some(machine) { "Offline · $machine" }
         else if model.is_stopping() && sign is .Running { "Stopping" } else { state_of(sign, thread.status) }
     let path = if thread.branch is .Some(branch) { "${thread.cwd} · $branch" } else { thread.cwd.clone() }

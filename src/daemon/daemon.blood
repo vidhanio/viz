@@ -27,18 +27,17 @@ enum Duty {
     AnswerClients
     RemindMachines
     StayInTouch { machine: viz.types.MachineName }
-    /// Be the config's bot at this place on whatever it is connected to.
-    Connect { bot: u64 }
+    /// Supervises live Discord connectors for bots stored in daemon state.
+    SuperviseBots
 }
 
 priv fn duties(config: viz.config.Config) -> Vec<Duty> {
-    let all: Vec<Duty> = [.Supervise, .Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchUsage]
+    let all: Vec<Duty> = [.Supervise, .Tend, .TakeRequests, .RemindMachines, .CheckPr, .WatchUsage, .SuperviseBots]
     for _ in 0..viz.workspace.MAX_PROBES { all.push(.Discover) }
     all.push(.Listen)
     for _ in 0..RUNNERS { all.push(.RunTurns) }
     for _ in 0..CLERKS { all.push(.AnswerClients) }
     for machine in config.machines { all.push(.StayInTouch { machine: machine.clone() }) }
-    for bot in 0..config.bots.len() { all.push(.Connect { bot }) }
     all
 }
 
@@ -60,7 +59,7 @@ pub struct Places {
 @derive(Copy, Eq, Show)
 pub struct AlreadyServing {}
 
-/// Exclusive `flock` on `$VIZ_DIR/viz.lock`, held for the lifetime of a running daemon in both
+/// Exclusive `flock` on `$VIZ_STATE/viz.lock`, held for the lifetime of a running daemon in both
 /// manual and socket-activated modes so two daemons can never open the same `viz.db`.
 pub linear struct Lock {
     priv fd: std.os.Fd
@@ -110,13 +109,11 @@ pub fn serve(
     let cut_off = viz.store.interrupt_turns(now())?
     if cut_off > 0 { viz.journal.write(.Warn, .Daemon, "turns were cut off when viz last ended", [log.OwnedField.int("turns", cut_off)]) }
     let zone = local_zone()
-    settle_bots(places.program, places.data, config, zone)?
     // A task can't be handed what it is for, so each takes the next duty from here.
     let open = std.sync.Channel.unbounded<Duty>()
     defer std.sync.Channel.release(move open)
-    let mail: Vec<std.sync.Channel<viz.connector.Outgoing>> = []
-    defer mail.drain_with { move queue => std.sync.Channel.release(move queue) }
-    for _ in config.bots { mail.push(std.sync.Channel.unbounded<viz.connector.Outgoing>()) }
+    let bot_hub = std.sync.Channel.unbounded<BotHubCmd>()
+    defer std.sync.Channel.release(move bot_hub)
     let closing = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move closing)
     // Hears when another machine may have missed something.
@@ -148,7 +145,7 @@ pub fn serve(
             .None => http.BoundServer.bind_unix(places.socket, move server_cfg)?
         }
         defer handle.release()
-        provide { OpenDesk(config, places.data, mail, checks, notes, wake_probe, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
+        provide { OpenDesk(config, places.program, places.data, bot_hub, checks, notes, wake_probe, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
@@ -160,7 +157,7 @@ pub fn serve(
                     wake_probe.close()
                     owing.close()
                     workers.close()
-                    for i in 0..mail.len() { mail[i].close() }
+                    bot_hub.close()
                     tasks.drain_with { move task => std.tasks.Task.cancel(move task) }
                 }
                 for duty in move duties(config) {
@@ -181,7 +178,7 @@ pub fn serve(
                             .Ok(.AnswerClients) => answer_clients(jobs, owing)
                             .Ok(.RemindMachines) => keep_reminding(owing)
                             .Ok(.StayInTouch { machine }) => stay_in_touch(machine, owing, closing)
-                            .Ok(.Connect { bot }) => connect_bot(config.bots[bot], mail[bot], notes, crew)
+                            .Ok(.SuperviseBots) => run_bot_hub(bot_hub, notes, crew)
                             .Err(_) => {}
                         }
                     })
@@ -429,6 +426,3 @@ fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db
         .TimersChanged => {}
     }
 }
-
-/// The bots people can reach outside viz.
-fn connected(config: viz.config.Config) -> Vec<viz.types.BotName> { [bot.name.clone() for bot in config.bots if bot.discord is .Some] }

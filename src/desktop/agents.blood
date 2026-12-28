@@ -28,7 +28,7 @@ priv fn agent_row(mut v: ui.View<Msg>, key: str, s: App, one: viz.session.client
     let t = s.theme
     let color = match one.sign { .Waiting => t.accent, .Failed => t.danger, .Running => t.text_muted, .Offline | .Idle => t.text_faint }
     let opens = one.thread is .Some
-    let style = v.style(ui.Style { hover_bg: .Some(if opens { t.hover } else { ui.Color.clear() }), corners: .Squircle, radius: 6.0 })
+    let style = v.style(ui.Style { hover_bg: .Some(if opens { t.hover } else { ui.Color.clear() }), corners: .Rounded, radius: 6.0 })
     let label = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
     let meta = v.style(ui.Style { font: font_meta(), color: .Some(color) })
     let room = width - 40.0 - v.measure_text(one.state, font_meta())

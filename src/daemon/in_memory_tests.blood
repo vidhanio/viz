@@ -57,9 +57,9 @@ priv struct World {
 /// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
 /// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH`, `git switch BRANCH`,
 /// `git commit SUMMARY`, `git push` and use viz.
-/// Bots are on `discord.Town`, by the token in their config. Other machines are `Links.InMemory`, or there are none.
+/// Bots are stored in daemon state and logged into `discord.Town` dynamically. Other machines are `Links.InMemory`, or there are none.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -129,7 +129,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
 /// Another machine's whole viz in memory, for an `InMemory` to be linked with. Provide it over a database and files of its own.
 /// Each time someone listens, a moment passes there. Listening ends as `Unheard` once nothing is left to happen.
 layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, seed: u64): Links
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
 
@@ -178,7 +178,7 @@ priv fn keep(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta needs { sql.Db, viz.blo
 
 /// `attend`, for a world.
 priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
-    needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
 {
     w.still = 0
     if request is .To { thread, ask: .Send { .. } } { w.listen_idle(.Some(thread))? }
@@ -200,8 +200,41 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
     for check in w.workspace.take_checks() {
         w.workspace.saw_pr(check, try viz.forge.Forge.current(check.dir, check.branch))?
     }
+    if w.workspace.take_bots_dirty() { w.reconcile_bots() }
+    if reply is .Bot { bot, .. } {
+        let refreshed = match viz.store.bot(bot.name)? {
+            .Some(stored) => w.workspace.bot_view(stored)?
+            .None => bot.clone()
+        }
+        let (identity, memory) = read_bot_files(refreshed.workspace)
+        reply = .Bot { bot: refreshed, identity, memory }
+    }
     w.forget_sessions()
     w.deliver_stop_orders() ?? reply
+}
+
+/// Syncs bot workspaces on MemFs and updates in-memory Discord connectors for `discord.Town`.
+priv fn World.reconcile_bots(mut w: World) needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let writes = w.workspace.take_bot_writes()
+    let specs = sync_bots("viz", "/", time.TimeZone.utc(), writes, mut w.workspace) catch {
+        std.sys.IoError { kind, path } => { std.Log.error("$path: ${kind.message()}"); [] }
+        e => { std.Log.error("bot sync failed: $e"); [] }
+    }
+    let next: Vec<Member> = []
+    for spec in specs {
+        let .Some(id) = discord.Town.log_in(spec.config.token) else {
+            std.Log.error("Discord doesn't know the bot ${spec.name}")
+            continue
+        }
+        w.crew.join(spec.name, id)
+        next.push(Member {
+            bot: spec.name.clone(),
+            id,
+            ear: viz.connector.discord.Ear.new(spec.name, spec.config),
+            hand: viz.connector.discord.Hand.new(spec.config),
+        })
+    }
+    w.members = next
 }
 
 /// Ends the sessions of threads that remember what is no longer so.
@@ -308,39 +341,29 @@ priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs 
 }
 
 priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
-    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git }
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.git.Git }
 {
     let zone = time.TimeZone.utc()
     try {
         viz.store.migrate()?
         let _ = viz.store.interrupt_turns(now())?
         viz.workspace.settle_threads(config.machines)?
-        settle_bots("viz", "/state", config, zone)?
+        discover_bot_folders("/state", config)?
     } catch {
-        std.sys.IoError { kind, path } => std.Log.error("$path: ${kind.message()}")
         e => std.Log.error("the world has no database: $e")
     }
-    let workspace = viz.workspace.Workspace.new(config, zone, connected(config))
-    std.sync.Shared.new_mutex(World {
-        workspace, idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(), members: members_of(config), rng: std.rand.seeded(seed),
+    let workspace = viz.workspace.Workspace.new(config, zone, [], "/state")
+    let world = World {
+        workspace, idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(), members: [], rng: std.rand.seeded(seed),
         usage: viz.usage.Poller.new(config),
-    })
-}
-
-/// Logs in every bot that is on Discord.
-priv fn members_of(config: viz.config.Config) -> Vec<Member> needs { discord.Town, std.Log } {
-    let out: Vec<Member> = []
-    for bot in config.bots {
-        let .Some(on) = bot.discord else { continue }
-        let .Some(id) = discord.Town.log_in(on.token) else { std.Log.error("Discord doesn't know the bot ${bot.name}"); continue }
-        out.push(Member { bot: bot.name.clone(), id, ear: viz.connector.discord.Ear.new(bot.name, on), hand: viz.connector.discord.Hand.new(on) })
     }
-    out
+    world.reconcile_bots()
+    std.sync.Shared.new_mutex(world)
 }
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
 priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage } fails { sql.Error }
 {
     std.sys.Clock.sleep(std.time.nanos(STEP_NS))
     if std.sys.Clock.now() >= w.usage_due {
@@ -434,7 +457,7 @@ priv fn World.is_stuck(w: World) -> bool {
 
 /// Moves one turn along. True once it is over.
 priv fn World.play(mut w: World, mut p: Playing) -> bool
-    needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
 {
     let id = p.turn
     let at = std.sys.Clock.now()
@@ -462,7 +485,7 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
 
 /// Does what an agent asks of viz. What it asks of Discord takes a while.
 priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
-    needs { Links, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
 {
     let here = viz.command.Here { dir: p.with.place.cwd.clone(), thread: p.with.place.thread }
     let printed = try {

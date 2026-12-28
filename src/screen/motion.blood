@@ -13,7 +13,7 @@ struct ClockRow { at: Cell, width: u64, elapsed: i64, since: u64 }
 
 fn Motion.mark(mut m: Motion, mut v: tui.View<Msg>, mark: str, meaning: ui.tokens.Ink) {
     v.text("$mark ", foreground: ink(v, meaning))
-    if mark == viz.session.client.SPINNER[0] { m.nodes.push((v.last_node, 0)) }
+    if viz.session.client.is_spinner(mark) { m.nodes.push((v.last_node, 0)) }
 }
 
 /// Keep only marks left in sight after layout, including the start of a tool, plan step or working line.

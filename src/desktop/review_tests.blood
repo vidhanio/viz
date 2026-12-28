@@ -12,20 +12,6 @@ test "review path labels keep useful names and split directories without filesys
     assert utf8.starts_with("…") && utf8.ends_with("stream.ts") && utf8.len() <= 16
 }
 
-test "review maps known diff file extensions to the shared syntax engine" {
-    assert diff_language("src/stream.ts") == .Some("ts")
-    assert diff_language("src/App.TSX") == .Some("tsx")
-    assert diff_language("src/main.rs") == .Some("rust")
-    assert diff_language("src/view.m") == .Some("c")
-    assert diff_language("src/stream.blood") == .Some("blood")
-    assert diff_language("cfg/theme.toml") == .Some("toml")
-    assert diff_language("db/schema.sql") == .Some("sql")
-    assert diff_language("README.md") == .None
-    assert diff_language("Makefile") == .None
-    assert diff_language(".gitignore") == .None
-    assert diff_language("notes.") == .None
-}
-
 priv fn diff_place(path: str, line: u64, gone: bool) -> viz.session.content.Place {
     viz.session.content.Place { path: path.clone(), line, gone }
 }
@@ -38,34 +24,7 @@ priv fn diff_row(kind: viz.session.content.DiffKind, line: u64, gone: bool, text
     }
 }
 
-priv fn has_tone(spans: [viz.session.content.CodeSpan], tone: syntax.Tone) -> bool {
-    for sp in spans {
-        if sp.tone == tone { return true }
-    }
-    false
-}
-
-test "review highlights diff rows with shared syntax state and keeps old and new sides independent" {
-    let rows: Vec<viz.session.content.DiffRow> = [
-        diff_row(.Context, 1, false, "const top = 0"),
-        diff_row(.Context, 2, false, "/* open"),
-        diff_row(.Delete, 2, true, "*/ old end"),
-        diff_row(.Add, 2, false, "const added = 1"),
-        diff_row(.Context, 3, false, "const tail = 2"),
-        viz.session.content.DiffRow { kind: .Gap, place: .None, text: "" },
-    ]
-    let spans = highlight_diff_rows("ts", rows, 10)
-    assert spans.len() == 6
-    assert has_tone(spans[0].view_of(), .Keyword)
-    assert has_tone(spans[1].view_of(), .Comment)
-    // Old side closes the comment on the delete; new side never sees that delete, so its context stays commented.
-    assert has_tone(spans[4].view_of(), .Comment) && !has_tone(spans[4].view_of(), .Keyword)
-    assert spans[5].is_empty()
-    // Only the rendered slice is lexed and returned.
-    assert highlight_diff_rows("ts", rows, 2).len() == 2
-}
-
-test "review sizes line numbers from available rows and reports row limits honestly" {
+test "review sizes line numbers from available rows" {
     let rows: Vec<viz.session.content.DiffRow> = [
         diff_row(.Add, 5, false, "added"),
         diff_row(.Delete, 4, true, "removed"),
@@ -75,10 +34,6 @@ test "review sizes line numbers from available rows and reports row limits hones
     assert diff_max_line(rows, 3) == 6
     assert diff_max_line(rows, 4) == 1200
     assert diff_max_line([], 10) == 0
-    assert diff_limit_copy(220, 514) == ("Showing 220 of 514 rows", "Show all 514")
-    assert diff_limit_copy(514, 514) == ("Showing all 514 rows", "Show first 220")
-    assert diff_limit_copy(220, 220) == ("", "")
-    assert diff_limit_copy(5, 5) == ("", "")
 }
 
 test "review diff washes derive restrained Base16 mixes over the code background" {

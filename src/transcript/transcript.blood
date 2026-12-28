@@ -46,6 +46,8 @@ pub enum Entry {
     Said { text: str }
     /// A message to another bot.
     Told { bot: viz.types.BotName, text: str }
+    /// Something the agent asked, and what the owner answered in words. Without an answer they declined.
+    Question { question: str, @std.Json(omit_empty) answer: Option<str> = .None }
     /// Something that viz knows and no agent said.
     System { event: SystemEvent }
 }
@@ -146,8 +148,21 @@ pub fn Entry.words(entry: Entry) -> str {
         .Plan { plan: .Items(steps), .. } => std.text.join([step.content.clone() for step in steps], "\n")
         .Plan { plan: .Markdown { content, .. }, .. } => content.clone()
         .Discord { action: .Send { text, .. }, .. } | .Discord { action: .Reply { text, .. }, .. } | .Told { text, .. } => text.clone()
+        .Question { question, answer } => if answer is .Some(said) { "$question\n$said" } else { question.clone() }
         .Discord { .. } | .Usage { .. } | .Compacted { .. } | .Took { .. } | .Changed { .. } | .System { .. } => ""
     }
+}
+
+/// What copying it takes, as it was written. `None` for what isn't words of anyone.
+pub fn Entry.copy_text(entry: Entry) -> Option<str> {
+    let text = match entry {
+        .Text { .. } | .Thought { .. } | .Said { .. } | .Told { .. } | .Question { .. } | .Discord { .. } | .Subagent { .. } | .Plan { .. } => entry.words()
+        .Tool { output, .. } => output.clone() ?? entry.words()
+        .Changed { change } => change.patch.clone()
+        .Usage { .. } | .Compacted { .. } | .Took { .. } | .System { .. } => return .None
+    }
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 /// Drops what tools put out, the patches they made and what child sessions said if it takes more bytes on the wire than there are `left`,
@@ -210,15 +225,6 @@ pub fn Transcript.place_of(t: Transcript, news: News) -> Option<u64> {
         .Rewritten { id, .. } => t.parts.find({ part => part.message == id }).map({ move part => part.place })
         .Text { id: .Some(id), .. } | .Thought { id: .Some(id), .. } => if !t.entries.is_empty() && t.message_at(t.entries.len() - 1) == .Some(id.clone()) { .Some(t.entries.len() - 1) } else { .None }
         _ => .None
-    }
-}
-
-/// Whether more is to be expected of it: a tool, a child session or a compaction that isn't over.
-pub fn Entry.is_open(entry: Entry) -> bool {
-    match entry {
-        .Tool { status, .. } | .Subagent { status, .. } => !status.is_over()
-        .Compacted { state, .. } => state is .Running
-        _ => false
     }
 }
 

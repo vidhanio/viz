@@ -1,0 +1,247 @@
+/// The form that creates and edits a bot, and the question before one is deleted. Both lie over the workspace and take every key.
+namespace viz.screen
+
+@derive(Copy, Eq, Show)
+enum BotField { Name, Harness, Status, Workspace, Token, Users, Channels, Schedules, Identity, Memory }
+
+priv fn BotField.label(f: BotField) -> str {
+    match f {
+        .Name => "Name", .Harness => "Harness", .Status => "Status", .Workspace => "Workspace", .Token => "Discord token", .Users => "Discord users"
+        .Channels => "Channels", .Schedules => "Schedules", .Identity => "IDENTITY.md", .Memory => "MEMORY.md"
+    }
+}
+
+/// What it takes, shown while it is empty.
+priv fn BotField.hint(f: BotField, kept: bool) -> str {
+    match f {
+        .Name => "Letters, digits, - and _"
+        .Workspace => "Default folder"
+        .Token => if kept { "Stored. Type to replace it" } else { "env:NAME, file:/path or the token" }
+        .Users => "IDs of those it answers, with commas"
+        .Channels => "IDs of channels it reads, with commas"
+        .Schedules => "daily = 0 9 * * * = What to do"
+        .Identity => "Who it is and how it works"
+        .Memory => "What it should remember"
+        .Harness | .Status => ""
+    }
+}
+
+/// Whether it has rows of its own. The others are one row, and are picked from or typed.
+priv fn BotField.is_long(f: BotField) -> bool { f is .Schedules | .Identity | .Memory }
+
+struct BotEntry { field: BotField, input: tui.TextInputState, was: str }
+
+struct BotForm {
+    original: Option<viz.protocol.Bot> = .None
+    entries: Vec<BotEntry>
+    /// The one that has the keys.
+    at: u64 = 0
+    harnesses: Vec<viz.types.HarnessName> = []
+    harness: u64 = 0
+    enabled: bool = true
+    /// Why it wasn't saved, until something is changed.
+    trouble: str = ""
+    /// Esc was pressed with something unsaved. Another one leaves it.
+    leaving: bool = false
+}
+
+priv fn entry(field: BotField, text: str = "") -> BotEntry {
+    let input = if field.is_long() { tui.TextInputState.multiline() } else { tui.TextInputState.single_line() }
+    BotEntry { field, input: input.with_text(text.clone()), was: text.clone() }
+}
+
+/// A form for a bot that isn't there yet.
+fn BotForm.blank(harnesses: Vec<viz.types.HarnessName>, harness: u64) -> BotForm {
+    let fields: [BotField; 10] = [.Name, .Harness, .Status, .Workspace, .Token, .Users, .Channels, .Schedules, .Identity, .Memory]
+    BotForm { entries: [entry(field) for field in fields], harnesses: harnesses.clone(), harness }
+}
+
+/// A form for `bot` as it is now. A bot keeps its name.
+fn BotForm.of(bot: viz.protocol.Bot, identity: str, memory: str, harnesses: Vec<viz.types.HarnessName>) -> BotForm {
+    let all = harnesses.clone()
+    if !all.contains(bot.harness) { all.push(bot.harness.clone()) }
+    BotForm {
+        original: .Some(bot.clone()), harness: all.find_index({ one => one == bot.harness }) ?? 0, harnesses: all, enabled: bot.enabled
+        entries: [
+            entry(.Harness), entry(.Status), entry(.Workspace, bot.workspace), entry(.Token, viz.session.client.token_text(bot)),
+            entry(.Users, viz.session.client.users_text(bot)), entry(.Channels, viz.session.client.channels_text(bot)),
+            entry(.Schedules, std.text.join([schedule_line(one) for one in bot.schedules], "\n")), entry(.Identity, identity), entry(.Memory, memory),
+        ]
+    }
+}
+
+/// A schedule on one line: its name, when, and what to say. A line break in that is written `\n`.
+priv fn schedule_line(one: viz.protocol.BotSchedule) -> str { "${one.name} = ${one.cron} = ${one.prompt.replace("\\", "\\\\").replace("\n", "\\n")}" }
+
+priv fn unescaped(text: str) -> str { std.text.join([part.replace("\\n", "\n") for part in std.text.split(text, "\\\\")], "\\") }
+
+fn BotForm.text(f: BotForm, field: BotField) -> str {
+    if f.entries.find_index({ one => one.field == field }) is .Some(i) { f.entries[i].input.text() } else { "" }
+}
+
+/// Whether that field isn't what it was.
+priv fn BotForm.changed(f: BotForm, field: BotField) -> bool { f.entries.any({ one => one.field == field && one.input.text() != one.was }) }
+
+priv fn BotForm.is_changed(f: BotForm) -> bool {
+    f.entries.any({ one => one.input.text() != one.was }) || f.original is .Some(bot) && (f.enabled != bot.enabled || f.harnesses[f.harness] != bot.harness)
+}
+
+fn BotForm.go_to(mut f: BotForm, i: u64) { if i < f.entries.len() { f.at = i } }
+
+/// What to send, or what is wrong with it.
+fn BotForm.spec(f: BotForm) -> std.Result<viz.protocol.BotSpec, str> {
+    let schedules: Vec<viz.session.client.ScheduleFields> = []
+    for line in std.text.lines(f.text(.Schedules)) {
+        if std.text.trim(line).is_empty() { continue }
+        let parts = std.text.splitn(line, "=", 3)
+        if parts.len() != 3 { return .Err("Write a schedule as name = cron = what to do") }
+        schedules.push(viz.session.client.ScheduleFields { name: parts[0].clone(), cron: parts[1].clone(), prompt: unescaped(std.text.trim(parts[2])) })
+    }
+    viz.session.client.bot_spec_from_form(viz.session.client.BotFields {
+        original: f.original.clone(), name: f.text(.Name), harness: if f.harness < f.harnesses.len() { "${f.harnesses[f.harness]}" } else { "" }
+        workspace: f.text(.Workspace), enabled: f.enabled, token: f.text(.Token), users: f.text(.Users), channels: f.text(.Channels), schedules
+        identity: if f.changed(.Identity) { .Some(f.text(.Identity)) } else { .None }
+        memory: if f.changed(.Memory) { .Some(f.text(.Memory)) } else { .None }
+    })
+}
+
+/// A key for whatever lies over the workspace.
+fn Screen.dialog_key(mut s: Screen, code: u32, mods: u8, kind: u8) -> Effect {
+    if s.bots.doomed is .Some {
+        return if code == 'y' || code == 'Y' { s.do_bot(.Confirm) } else if code == 'n' || code == terminal.KEY_ESCAPE { s.do_bot(.Cancel) } else { .Ignore }
+    }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && letter_of(code) == 's' { return s.do_bot(.Save) }
+    let .Some(form) = s.bots.form.take() else { return .Ignore }
+    let leaves = code == terminal.KEY_ESCAPE || ctrl && letter_of(code) == 'c'
+    if leaves && (form.leaving || !form.is_changed()) { return .Draw }
+    form.leaving = leaves
+    if !leaves { form.press(code, mods, kind) }
+    s.bots.form = .Some(form)
+    .Draw
+}
+
+/// Text that was pasted while the form is open.
+fn Screen.dialog_paste(mut s: Screen, text: str) {
+    let .Some(form) = s.bots.form.take() else { return }
+    if !(form.entries[form.at].field is .Harness | .Status) { let _ = form.entries[form.at].input.paste(text); form.trouble = "" }
+    s.bots.form = .Some(form)
+}
+
+priv fn BotForm.press(mut f: BotForm, code: u32, mods: u8, kind: u8) {
+    let count = f.entries.len()
+    let field = f.entries[f.at].field
+    let next = (f.at + 1) % count
+    let last = (f.at + count - 1) % count
+    if code == terminal.KEY_TAB { f.at = if (mods & terminal.MOD_SHIFT) != 0 { last } else { next }; return }
+    if field is .Harness | .Status {
+        let back = code == terminal.KEY_LEFT
+        if code == ' ' || code == terminal.KEY_RIGHT || back {
+            if field is .Status { f.enabled = !f.enabled }
+            else if !f.harnesses.is_empty() { f.harness = (f.harness + if back { f.harnesses.len() - 1 } else { 1 }) % f.harnesses.len() }
+            f.trouble = ""
+            return
+        }
+    }
+    if field.is_long() {
+        if code == terminal.KEY_ENTER { let _ = f.entries[f.at].input.insert("\n"); f.trouble = ""; return }
+        let (_, row) = f.entries[f.at].input.cursor_coords()
+        let at_edge = if code == terminal.KEY_UP { row == 0 } else { row + 1 >= f.entries[f.at].input.line_count() }
+        if code == terminal.KEY_UP && at_edge { f.at = last; return }
+        if code == terminal.KEY_DOWN && at_edge { f.at = next; return }
+    } else {
+        if code == terminal.KEY_UP { f.at = last; return }
+        if code == terminal.KEY_DOWN || code == terminal.KEY_ENTER { f.at = next; return }
+        if field is .Harness | .Status { return }
+    }
+    if f.entries[f.at].input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed { f.trouble = "" }
+}
+
+/// Columns for what a field is called.
+priv const FIELD: u64 = 15
+
+/// Draws what lies over the workspace, if anything does.
+fn bot_dialogs(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
+    if s.bots.doomed is .Some(name) {
+        tui.kit.confirm_dialog(mut v, "bot-delete", "Delete $name?", "It stops, and its schedules go. Its thread is archived, and its files stay where they are.",
+            .Bot(.Confirm), .Bot(.Cancel), tui.kit.ConfirmOptions { ok_label: "Delete", width: .Fixed(std.num.min(width - 2, 48).to_u16()) })
+        return
+    }
+    let .Some(form) = s.bots.form.take() else { return }
+    draw_form(mut form, mut v, width, height)
+    s.bots.form = .Some(form)
+}
+
+priv fn draw_form(mut f: BotForm, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let wide = std.num.min(std.u64.saturating_sub(width, 2), 84)
+    let tall = std.num.min(std.u64.saturating_sub(height, 2), 28)
+    let inner = wide - 4
+    // Its border, the title with a rule, what is wrong and the keys take the other rows.
+    let room = std.num.max(std.u64.saturating_sub(tall, 6), 1)
+    let count = f.entries.len()
+    let long = f.entries[f.at].field.is_long()
+    let shown = std.num.min(count, if long { std.num.max(std.u64.saturating_sub(room, 5), 1) } else { room })
+    let start = window(f.at, count, shown)
+    let grown = std.u64.saturating_sub(room, shown)
+    let title = if f.original is .Some(bot) { "Edit ${bot.name}" } else { "New bot" }
+    tui.kit.modal(mut v, "bot-form", title, tui.Overlay { width: cells(wide), height: cells(tall) }) { v =>
+        v.col(width: .Fill, height: cells(room), clip: true) { v =>
+            for i in start..start + shown { f.draw_field(mut v, i, inner, grown) }
+        }
+        let (said, meaning): (str, ui.tokens.Ink) = if f.leaving { ("Not saved. Esc again leaves it", .Warn) } else { (f.trouble.clone(), .Danger) }
+        label(mut v, said, meaning)
+        v.row(width: .Fill, height: cells(1), gap: 1) { v =>
+            v.row_keyed("save", height: cells(1), padding: tui.Insets.x(1), background: v.theme.selected) { v => v.text("Save", foreground: ink(v, .Accent), bold: true) }
+            v.on_click(.Bot(.Save))
+            v.row_keyed("cancel", height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v => v.text("Cancel", foreground: ink(v, .Quiet)) }
+            v.on_click(.Bot(.Cancel))
+            if inner >= 52 {
+                tui.kit.key_hints(mut v, "keys", [
+                    tui.kit.KeyHint { key: "ctrl+s", label: "save" }, tui.kit.KeyHint { key: "tab", label: "next" }, tui.kit.KeyHint { key: "esc", label: "cancel" },
+                ])
+            }
+        }
+    }
+}
+
+/// One field. The one that is written has `grown` rows under it if it is long, and any other says how much there is.
+priv fn BotForm.draw_field(mut f: BotForm, mut v: tui.View<Msg>, i: u64, inner: u64, grown: u64) {
+    let here = i == f.at
+    let field = f.entries[i].field
+    let kept = viz.session.client.keeps_token(f.original, f.text(.Token))
+    let text = f.entries[i].input.text()
+    let room = std.u64.saturating_sub(inner, FIELD + 2)
+    let ground = if here { v.theme.selected } else { v.theme.overlay }
+    v.row_keyed("field-$i", width: .Fill, height: cells(1), background: ground, hover_background: v.theme.selected) { v =>
+        v.text(if here { "› " } else { "  " }, foreground: ink(v, .Accent), background: ground)
+        v.text(field.label(), width: cells(FIELD), foreground: ink(v, if here { .Accent } else { .Quiet }), bold: here)
+        match field {
+            .Harness => label(mut v, if f.harness < f.harnesses.len() { "${if here { "‹ " } else { "" }}${f.harnesses[f.harness]}${if here { " ›" } else { "" }}" } else { "Default" }, .Text)
+            .Status => label(mut v, if f.enabled { "[✓] Enabled" } else { "[ ] Paused" }, if f.enabled { .Ok } else { .Quiet })
+            _ => if field.is_long() || !here {
+                let lines = std.text.lines(text)
+                let first = if lines.is_empty() { field.hint(kept) } else if is_secret(field, text) { "•".repeat(8) } else { terminal.sanitize(lines[0]) }
+                let after = if lines.len() > 1 { "  ${lines.len()} lines" } else { "" }
+                label(mut v, "${ui.tokens.fit_with(first, std.u64.saturating_sub(room, after.len()), .Right, v.width_method)}$after", if lines.is_empty() { .Faint } else { .Text })
+            } else if is_secret(field, text) {
+                // Nobody looking on should read it.
+                let dots = tui.TextInputState.single_line().with_text("•".repeat(std.text.char_count(text)))
+                field_input(mut v, mut dots, "", room, 1, ground)
+            } else { field_input(mut v, mut f.entries[i].input, field.hint(kept), room, 1, ground) }
+        }
+    }
+    v.on_click(.Bot(.Field(i)))
+    if here && field.is_long() && grown > 0 {
+        v.row(width: .Fill, height: cells(grown), padding: tui.Insets { left: 2 }) { v =>
+            field_input(mut v, mut f.entries[i].input, field.hint(kept), inner - 2, grown, v.theme.base)
+        }
+    }
+}
+
+/// A token itself, and not where to find one.
+priv fn is_secret(field: BotField, text: str) -> bool { field is .Token && !text.is_empty() && !"env:".starts_with(text) && !"file:".starts_with(text) && !text.starts_with("env:") && !text.starts_with("file:") }
+
+priv fn field_input(mut v: tui.View<Msg>, mut input: tui.TextInputState, hint: str, width: u64, height: u64, ground: tui.Color) {
+    input.sync_scroll_with(width.to_u16(), height.to_u16(), v.width_method)
+    tui.text_input_themed(mut v, "input", mut input, hint, tui.TextInputOptions { width: cells(width), height: cells(height), background: ground })
+}

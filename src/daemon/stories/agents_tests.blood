@@ -103,22 +103,22 @@ test "a script reads the same as objects" (seed: u64) {
         let config = settings(seed)?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
             let (code, new, aside) = typed("--json new first")?
-            assert code == 0 && aside == "" && new.starts_with(r#"{"thread":3,"title":"first","dir":"/repo","branch":"#) && new.ends_with(r#","machine":null}"#)
+            assert code == 0 && aside == "" && new.starts_with(r#"{"thread":1,"title":"first","dir":"/repo","branch":"#) && new.ends_with(r#","machine":null}"#)
             let (code, run, aside) = typed("run --json --detach ask")?
-            assert code == 0 && aside == "" && run.starts_with(r#"{"thread":4,"title":"ask","dir":"/repo","#)
-            assert typed("send 3 preview --json")? == (0u8, r#"{"thread":3}"#, "")
-            let (code, said, aside) = typed("wait 3 4 --json")?
+            assert code == 0 && aside == "" && run.starts_with(r#"{"thread":2,"title":"ask","dir":"/repo","#)
+            assert typed("send 1 preview --json")? == (0u8, r#"{"thread":1}"#, "")
+            let (code, said, aside) = typed("wait 1 2 --json")?
             assert code == 3 && aside == ""
             let each = std.text.lines(said)
             assert each.len() == 2
-            assert each.any({ line => line.starts_with(r#"{"thread":3,"title":"first","turn":"#) && line.contains(r#""status":"completed","reply":"The client now reconnects"#) && line.contains(r#""tools":1,"#) })
-            assert each.any({ line => line.starts_with(r#"{"thread":4,"#) && line.contains(r#""status":"asking""#) && line.contains(r#""kind":"form","schema":{"#) })
-            let (_, brief, _) = typed("show 4 --brief --json")?
+            assert each.any({ line => line.starts_with(r#"{"thread":1,"title":"first","turn":"#) && line.contains(r#""status":"completed","reply":"The client now reconnects"#) && line.contains(r#""tools":1,"#) })
+            assert each.any({ line => line.starts_with(r#"{"thread":2,"#) && line.contains(r#""status":"asking""#) && line.contains(r#""kind":"form","schema":{"#) })
+            let (_, brief, _) = typed("show 2 --brief --json")?
             assert brief.contains(r#""status":"asking""#)
             let (_, list, _) = typed("threads --json")?
-            assert list.contains(r#"{"thread":4,"title":"ask","status":"asking","harness":"mock","parent":null"#)
-            assert typed("diff 3 --json")?.1 == r#"{"thread":3,"files":[],"patch":""}"#
-            assert typed("stop 4 --json")?.1 == r#"{"thread":4}"#
+            assert list.contains(r#"{"thread":2,"title":"ask","status":"asking","harness":"mock","parent":null"#)
+            assert typed("diff 1 --json")?.1 == r#"{"thread":1,"files":[],"patch":""}"#
+            assert typed("stop 2 --json")?.1 == r#"{"thread":2}"#
         }
     }
 }

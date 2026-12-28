@@ -43,6 +43,7 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
     } {
         let config = settings()?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
             // It reads about viz there, so it isn't told twice.
@@ -75,6 +76,8 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
         let config = settings(seed)?
         let ids: Vec<str> = []
         provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
+            let _ = sh("bot new relay --harness mock")?
             for _ in 0..12 { ids.push(sh("new t")?) }
             ids.push(bot("relay")?)
             for id in ids { let _ = sh("send $id wait-cancel")? }
@@ -150,11 +153,11 @@ test "usage are what the providers of configured harnesses said, and nobody else
                 assert sh("usage")? == silence
                 settle()
                 let said = std.text.lines(sh("usage")?)
-                assert said.len() == 9 && said[0].starts_with("claude · as of ")
+                assert said.len() == 9 && said[0].starts_with("Claude · as of ")
                 assert said[1].starts_with("  5h  █") && said[1].contains("42% · resets ") && said[2].contains("18%")
-                assert said[3].starts_with("codex ·") && said[4].contains("88%")
-                assert said[5].starts_with("agy Gemini ·") && said[6].contains("100%")
-                assert said[7].starts_with("agy Claude/GPT ·") && said[8].contains("0%")
+                assert said[3].starts_with("Codex ·") && said[4].contains("88%")
+                assert said[5].starts_with("Antigravity · Gemini ·") && said[6].contains("100%")
+                assert said[7].starts_with("Antigravity · Claude/GPT ·") && said[8].contains("0%")
             }
             for text in [CONFIG.clone(), "usage = false\n$subscribed"] {
                 let config = settings_from(text)?

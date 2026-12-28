@@ -1,0 +1,20 @@
+namespace viz.session.client
+
+priv fn spoken(id: i64, entries: Vec<viz.transcript.Entry>) -> viz.protocol.PastTurn {
+    let turn = viz.protocol.Turn { id: viz.types.TurnId.new(id), prompt: "go", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: .None }
+    viz.protocol.PastTurn { turn, entries: entries.clone() }
+}
+
+test "copying a reply takes all that was written in the turn, and nothing else" {
+    let turn = spoken(1, [.Thought { text: "hm" }, .Text { text: "# Done\n" }, .Text { text: "  " }, .Question { question: "Go?" }, .Said { text: "Bye" }])
+    assert turn.reply_text() == .Some("# Done\n\nBye") && turn.reply_text(true) == .Some("Bye")
+    assert spoken(2, [.Thought { text: "hm" }]).reply_text() is .None
+    let model = viz.session.Model { turns: [turn, spoken(2, [.Text { text: "Notes" }]), spoken(3, [])] }
+    assert last_reply(model, false) == .Some("Notes") && last_reply(model, true) == .Some("Bye")
+    assert last_reply(viz.session.Model {}, false) is .None
+    assert viz.protocol.Written.plain(" hi\n").copy_text() == "hi"
+}
+
+test "a block of code is called by its language, or just code" {
+    assert code_block_label("rust") == "rust" && code_block_label("") == "code"
+}

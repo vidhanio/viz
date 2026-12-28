@@ -24,6 +24,7 @@ Package {
         Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood"] },
         Batch { name: "driver", include: ["src/session/driver"], exclude: ["src/*_tests.blood"] },
         Batch { name: "workspace", include: ["src/workspace"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "scene", include: ["src/scene"], exclude: ["src/*_tests.blood"] },
         Batch { name: "frontends", include: ["src/command", "src/screen", "src/desktop"], exclude: ["src/*_tests.blood"] },
         Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood"] },
         Batch { name: "main", marks: [.Leaf], include: ["src/main.blood"] },
@@ -47,13 +48,24 @@ Package {
         Dep { name: "ui.tokens" },
         Dep { name: "md" },
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] },
-        Dep { name: "image", source: .Blood },
+        Dep { name: "image" },
         Dep { name: "fuzzy" },
         Dep { name: "ui", allow_ffi: true },
         Dep { name: "ui.app", allow_ffi: true },
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true },
+        Dep { name: "pty", allow_ffi: true },
+        Dep { name: "vt" },
+        Dep { name: "mermaid" },
         Dep { name: "motion" },
+        Dep { name: "svg" },
         Dep { name: "syntax", source: .Blood },
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["viz_brand_len", "viz_brand_copy", "viz_icon_len", "viz_icon_copy"]
+        common: Link {
+            c_sources: ["src/desktop/brands_embed.c", "src/desktop/icons_embed.c"]
+            c_flags: ["-std=c23"]
+        }
+    }
     test_deps: [Dep { name: "verify" }]
 }

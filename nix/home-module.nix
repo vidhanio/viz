@@ -9,11 +9,13 @@
 let
   cfg = config.programs.viz;
   format = pkgs.formats.toml { };
+  # Only settings trigger a daemon restart; a theme change is picked up by clients.
   generated = format.generate "viz-config.toml" cfg.settings;
+  settings = cfg.settings // lib.optionalAttrs (cfg.theme != null) { inherit (cfg) theme; };
   slots = map (digit: "base0${digit}") (lib.stringToCharacters "0123456789ABCDEF");
   stylix = options ? stylix && config.stylix.enable && config.stylix.autoEnable;
   env = {
-    VIZ_DIR = cfg.stateDirectory;
+    VIZ_STATE = cfg.stateDirectory;
     VIZ_CONFIG = "${config.xdg.configHome}/viz/config.toml";
   };
 in
@@ -28,8 +30,8 @@ in
     };
     stateDirectory = lib.mkOption {
       type = lib.types.str;
-      default = "${config.xdg.stateHome}/viz/workspace";
-      defaultText = lib.literalExpression "config.xdg.stateHome + \"/viz/workspace\"";
+      default = "${config.xdg.stateHome}/viz";
+      defaultText = lib.literalExpression "config.xdg.stateHome + \"/viz\"";
       description = "Absolute path for the database, socket, worktrees and bot homes.";
     };
     settings = lib.mkOption {
@@ -64,7 +66,7 @@ in
       default = if stylix then lib.getAttrs slots config.lib.stylix.colors.withHashtag else null;
       defaultText = lib.literalMD "the Stylix scheme when Stylix is on, otherwise viz's own colours";
       description = ''
-        A Base16 scheme for every viz client. It has its own file, so changing it doesn't restart the daemon.
+        A Base16 scheme for every viz client. It is written into config.toml as [theme], and changing it doesn't restart the daemon.
       '';
     };
     environmentFile = lib.mkOption {
@@ -85,10 +87,7 @@ in
     home.activation.vizWorkspace = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       run ${pkgs.coreutils}/bin/mkdir -m 700 -p -- ${lib.escapeShellArg cfg.stateDirectory}
     '';
-    xdg.configFile."viz/config.toml".source = generated;
-    xdg.configFile."viz/theme.toml" = lib.mkIf (cfg.theme != null) {
-      source = format.generate "viz-theme.toml" cfg.theme;
-    };
+    xdg.configFile."viz/config.toml".source = format.generate "viz-config.toml" settings;
     systemd.user.sockets.viz = lib.mkIf cfg.server.enable {
       Unit.Description = "viz workspace socket";
       Socket = {

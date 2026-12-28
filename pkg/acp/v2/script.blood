@@ -15,7 +15,11 @@ pub struct Script {
     priv taken: Map<str, str>
 }
 
-pub fn Script.new(skills: acp.Skills = .{}) -> Script { Script { actor: acp.Actor.new(skills), taken: Map.new() } }
+pub fn Script.new(skills: acp.Skills = .{}, scenario: Option<acp.Scenario> = .None) -> Script {
+    let actor = acp.Actor.new(skills)
+    if scenario is .Some(plan) { actor.playback = .Some(acp.Playback { scenario: plan.clone() }) }
+    Script { actor, taken: Map.new() }
+}
 
 /// Everything to send, one message to a line.
 pub fn Script.take_output(mut s: Script) -> std.bytes.Bytes { s.actor.take_output() }
@@ -27,14 +31,17 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> acp.Effect {
     match message {
         .Request(request) => return s.asked(request)
         .Notification(note) => if note.method == "session/cancel" && !s.actor.deaf {
-            if s.asking { s.actor.line(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"q"}}"#); s.asking = false }
+            s.actor.stop_playback()
+            if s.asking { s.actor.line("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":${std.json.encode(s.actor.question)}}}"); s.asking = false }
             s.end(.Cancelled)
         }
-        .Response(response) => if s.asking {
+        .Response(response) => if s.actor.accepts(response.id) && s.asking {
             s.asking = false
             s.state("running")
             s.say(acp.answered(response))
-            s.end(.EndTurn)
+            if s.actor.playback.is_some() {
+                for beat in s.actor.advance(.Answer) { s.play(beat) }
+            } else { s.end(.EndTurn) }
         }
     }
     .Nothing
@@ -132,14 +139,14 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
         "auth/status" => s.actor.reply(request.id, r#"{"state":"not_required"}"#)
         "session/prompt" => {
             if !wanted.idempotency_key.is_empty() && s.taken.get_view(wanted.idempotency_key) is .Some(message) {
-                s.actor.reply(request.id, "{\"messageId\":\"$message\"}")
+                s.actor.reply(request.id, "{\"messageId\":${std.json.encode(message)}}")
                 return .Nothing
             }
             let words = told.words()
             let message = s.next_message()
             if !wanted.idempotency_key.is_empty() { s.taken.insert(wanted.idempotency_key.clone(), message.clone()) }
-            s.actor.reply(request.id, "{\"messageId\":\"$message\"}")
-            s.actor.update("{\"sessionUpdate\":\"user_message\",\"messageId\":\"$message\",\"content\":[${acp.text_block(words)}]}")
+            s.actor.reply(request.id, "{\"messageId\":${std.json.encode(message)}}")
+            s.actor.update("{\"sessionUpdate\":\"user_message\",\"messageId\":${std.json.encode(message)},\"content\":[${acp.text_block(words)}]}")
             s.busy = true
             s.state("running")
             let (beats, effect) = s.actor.act(words)
@@ -168,59 +175,60 @@ priv fn Script.state(mut s: Script, name: str) { s.actor.update("{\"sessionUpdat
 
 priv fn Script.say(mut s: Script, text: str) {
     let message = s.next_message()
-    s.actor.update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$message\",\"content\":${acp.text_block(text)}}")
+    s.actor.update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":${std.json.encode(message)},\"content\":${acp.text_block(text)}}")
 }
 
 priv fn Script.play(mut s: Script, beat: acp.Beat) {
     match beat {
         .Say(text) => s.say(text)
+        .Thought { message, text } => s.actor.update("{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":${std.json.encode(message)},\"content\":${acp.text_block(text)}}")
         .Plan(plan) => s.actor.update("{\"sessionUpdate\":\"plan_update\",\"plan\":${std.json.encode(plan)}}")
         .PlanRemoved(id) => s.actor.update("{\"sessionUpdate\":\"plan_removed\",\"planId\":${std.json.encode(id)}}")
         .Commands => s.actor.update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":${s.commands()}}")
         .Tool { id, title, kind, status } =>
-            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\",\"capabilities\":{\"cancel\":{}}}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"title\":${std.json.encode(title)},\"kind\":\"${kind.as_str()}\",\"status\":\"${status.as_str()}\",\"capabilities\":{\"cancel\":{}}}")
         .Terminal { id, title, returned } => {
-            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"command\":\"$title\",\"capabilities\":{\"cancel\":{}}}")
-            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"$title\",\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":\"$title\"},\"content\":[{\"type\":\"terminal\",\"terminalId\":\"$id\"}]}")
-            s.actor.update("{\"sessionUpdate\":\"terminal_output_chunk\",\"terminalId\":\"$id\",\"data\":\"bm8K\"}")
-            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"exitStatus\":{\"exitCode\":$returned},\"capabilities\":null}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":${std.json.encode(id)},\"command\":${std.json.encode(title)},\"capabilities\":{\"cancel\":{}}}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"title\":${std.json.encode(title)},\"kind\":\"execute\",\"status\":\"in_progress\",\"rawInput\":{\"command\":${std.json.encode(title)}},\"content\":[{\"type\":\"terminal\",\"terminalId\":${std.json.encode(id)}}]}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_output_chunk\",\"terminalId\":${std.json.encode(id)},\"data\":\"bm8K\"}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":${std.json.encode(id)},\"exitStatus\":{\"exitCode\":$returned},\"capabilities\":null}")
             s.play(.ToolDone { id: id.clone() })
         }
         .Left { id, title } => {
             let command = std.json.encode(title)
-            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"command\":$command,\"capabilities\":{\"cancel\":{}}}")
-            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":$command,\"kind\":\"execute\",\"status\":\"completed\",\"rawInput\":{\"command\":$command},\"content\":[{\"type\":\"terminal\",\"terminalId\":\"$id\"}]}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":${std.json.encode(id)},\"command\":$command,\"capabilities\":{\"cancel\":{}}}")
+            s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"title\":$command,\"kind\":\"execute\",\"status\":\"completed\",\"rawInput\":{\"command\":$command},\"content\":[{\"type\":\"terminal\",\"terminalId\":${std.json.encode(id)}}]}")
         }
         .Over { id, returned } => {
             let how = if returned is .Some(code) { "\"exitCode\":$code" } else { "\"signal\":\"SIGTERM\"" }
-            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":\"$id\",\"exitStatus\":{$how},\"capabilities\":null}")
+            s.actor.update("{\"sessionUpdate\":\"terminal_update\",\"terminalId\":${std.json.encode(id)},\"exitStatus\":{$how},\"capabilities\":null}")
         }
-        .Printed { id, more, .. } => s.actor.update("{\"sessionUpdate\":\"tool_call_content_chunk\",\"toolCallId\":\"$id\",\"content\":{\"type\":\"content\",\"content\":${acp.text_block(more)}}}")
+        .Printed { id, more, .. } => s.actor.update("{\"sessionUpdate\":\"tool_call_content_chunk\",\"toolCallId\":${std.json.encode(id)},\"content\":{\"type\":\"content\",\"content\":${acp.text_block(more)}}}")
         .Child { id, title, state } => s.actor.introduce(id, title, state)
-        .ChildSays { id, message, text, whole: false } => s.actor.update_in(id, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"$message\",\"content\":${acp.text_block(text)}}")
-        .ChildSays { id, message, text, whole: true } => s.actor.update_in(id, "{\"sessionUpdate\":\"agent_message\",\"messageId\":\"$message\",\"content\":[${acp.text_block(text)}]}")
-        .ToolDone { id } => s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\"}")
+        .ChildSays { id, message, text, whole: false } => s.actor.update_in(id, "{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":${std.json.encode(message)},\"content\":${acp.text_block(text)}}")
+        .ChildSays { id, message, text, whole: true } => s.actor.update_in(id, "{\"sessionUpdate\":\"agent_message\",\"messageId\":${std.json.encode(message)},\"content\":[${acp.text_block(text)}]}")
+        .ToolDone { id } => s.actor.update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"status\":\"completed\"}")
         .Usage(usage) => s.actor.update("{\"sessionUpdate\":\"usage_update\",${acp.members(usage)}}")
         .Compaction(status) => s.actor.update("{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"c1\",\"status\":\"${status.as_str()}\"}")
         .Options => s.actor.update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${s.actor.options("configId")}}")
-        .Notice { severity, title } => s.actor.update("{\"sessionUpdate\":\"notice\",\"severity\":\"${severity.as_str()}\",\"title\":\"$title\"}")
-        .Title(title) => s.actor.update("{\"sessionUpdate\":\"session_info_update\",\"title\":\"$title\"}")
+        .Notice { severity, title } => s.actor.update("{\"sessionUpdate\":\"notice\",\"severity\":\"${severity.as_str()}\",\"title\":${std.json.encode(title)}}")
+        .Title(title) => s.actor.update("{\"sessionUpdate\":\"session_info_update\",\"title\":${std.json.encode(title)}}")
         .Form { message, schema } => {
             s.ask()
-            s.actor.request("elicitation/create", "\"mode\":\"form\",\"message\":\"$message\",\"requestedSchema\":$schema")
+            s.actor.request("elicitation/create", "\"mode\":\"form\",\"message\":${std.json.encode(message)},\"requestedSchema\":$schema")
         }
         .Url { id, message, url } => {
             s.ask()
-            s.actor.request("elicitation/create", "\"mode\":\"url\",\"message\":\"$message\",\"elicitationId\":\"$id\",\"url\":\"$url\"")
+            s.actor.request("elicitation/create", "\"mode\":\"url\",\"message\":${std.json.encode(message)},\"elicitationId\":${std.json.encode(id)},\"url\":${std.json.encode(url)}")
         }
         .Visited { id } => s.actor.visited(id)
         .Permission { title } => {
             s.ask()
-            s.actor.request("session/request_permission", "\"title\":\"$title\",\"subject\":{\"type\":\"tool_call\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"$title\"}},\"options\":${acp.YES_OR_NO}")
+            s.actor.request("session/request_permission", "\"title\":${std.json.encode(title)},\"subject\":{\"type\":\"tool_call\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":${std.json.encode(title)}}},\"options\":${acp.YES_OR_NO}")
         }
         .Fail { why } => {
             s.busy = false
-            s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"error\",\"error\":{\"code\":-32603,\"message\":\"$why\"}}")
+            s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"error\",\"error\":{\"code\":-32603,\"message\":${std.json.encode(why)}}}")
         }
         .End { took } => {
             if took is .Some(tokens) { s.actor.update("{\"sessionUpdate\":\"token_usage\",\"usage\":${std.json.encode(tokens)}}") }
@@ -240,3 +248,6 @@ priv fn Script.end(mut s: Script, reason: acp.StopReason) {
     s.busy = false
     s.actor.update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"${reason.as_str()}\"${s.actor.background()}}")
 }
+
+
+fn Script.advance(mut s: Script) { for beat in s.actor.advance() { s.play(beat) } }

@@ -1,0 +1,264 @@
+/// The text of the prompt: its runs, the lines they flow into, and where in it the pointer is.
+namespace viz.desktop
+
+/// The most lines of a prompt in sight.
+const EDITOR_LINES: u64 = 9
+priv const EDITOR_LEFT: f32 = 8.0
+priv const EDITOR_TOP: f32 = 6.0
+/// How often the caret goes out or comes back, and after how many of those it stays, since nobody seems to be writing.
+const CARET_BEAT_MS: i64 = 530
+const CARET_BEATS: u64 = 24
+
+/// What a run of the prompt is.
+@derive(Copy, Eq, Show)
+enum Part { Written, Mention, Command, Picked, Composing, Caret }
+
+/// A run of the prompt, and where in its text that begins.
+@derive(Copy, Eq, Show)
+struct Bit { part: Part, at: u64 }
+
+/// What someone does to the prompt depends on how it is laid out, which only `draw` knows.
+@derive(Copy, Eq, Show)
+struct Spot {
+    /// The first line in sight, and the furthest one that can be.
+    top: u64 = 0
+    last_top: u64 = 0
+    /// The letter boundary nearest to the pointer.
+    at: u64 = 0
+    /// Where the caret gets to a line up or down, `goal` points into it. `None` if there is no such line.
+    above: Option<u64> = .None
+    below: Option<u64> = .None
+    goal: f32 = 0.0
+}
+
+/// A press that selects as long as it lasts, by letters, words or lines, starting from what it was on.
+@derive(Copy, Eq, Show)
+struct Press { from: u64, to: u64, clicks: u32 }
+
+priv fn grain(text: str, at: u64, clicks: u32) -> (u64, u64) {
+    if clicks >= 3u32 { viz.session.edit.line_at(text, at) } else if clicks == 2u32 { viz.session.edit.word_at(text, at) } else { (at, at) }
+}
+
+fn App.press_prompt(mut s: App, at: u64, clicks: u32, extend: bool) {
+    if extend { s.editor.go(at, true); s.pressing = .Some(Press { from: s.editor.picked.anchor, to: s.editor.picked.anchor, clicks: 1u32 }); return }
+    let (from, to) = grain(s.editor.text(), at, clicks)
+    s.pressing = .Some(Press { from, to, clicks })
+    s.editor.select(ui.doc.Selection { anchor: from, caret: to })
+}
+
+fn App.drag_prompt(mut s: App, at: u64) {
+    let .Some(p) = s.pressing else { return }
+    let (from, to) = grain(s.editor.text(), at, p.clicks)
+    s.editor.select(if from < p.from { ui.doc.Selection { anchor: p.to, caret: from } } else { ui.doc.Selection { anchor: p.from, caret: std.num.max(p.to, to) } })
+}
+
+/// The command a prompt starts with, and the files it names, whether attached or only typed.
+fn tokens(text: str, pills: [viz.protocol.Anchor]) -> Vec<(u64, u64, Part)> {
+    let out: Vec<(u64, u64, Part)> = [(p.start, p.end, Part.Mention) for p in pills]
+    let at = 0u64
+    while at < text.len() {
+        let end = at
+        while end < text.len() && !(text.byte(end) == ' ' || text.byte(end) == '\n' || text.byte(end) == '\t') { end += 1 }
+        let word: view str = text[at..end]
+        if !pills.any({ p => p.start < end && p.end > at }) {
+            if word.len() > 1 && word.starts_with("@") { out.push((at, end, .Mention)) }
+            else if at == 0 && word.len() > 1 && word.starts_with("/") && !word[1..].contains("/") { out.push((at, end, .Command)) }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// The prompt in runs, with one that takes no room where the caret is.
+fn editor_runs(s: App) -> (Vec<viz.session.content.Run>, Vec<Bit>) {
+    let text = s.editor.text()
+    let (from, to) = viz.session.edit.ends(s.editor.picked)
+    let caret = s.editor.caret()
+    let marks = tokens(text, s.editor.pills)
+    let cuts: Vec<u64> = [0, from, to, caret, text.len()]
+    for (start, end, _) in marks { cuts.push(start); cuts.push(end) }
+    cuts.sort()
+    let runs: Vec<viz.session.content.Run> = []
+    let bits: Vec<Bit> = []
+    for i in 0..cuts.len() {
+        let at = cuts[i]
+        if i > 0 && cuts[i - 1] == at { continue }
+        if at == caret {
+            if !s.ime_preedit.is_empty() { runs.push(viz.session.content.Run { text: s.ime_preedit.clone() }); bits.push(Bit { part: .Composing, at }) }
+            if s.composer_focused { runs.push(viz.session.content.Run { text: "\r" }); bits.push(Bit { part: .Caret, at }) }
+        }
+        let end = at
+        for j in i..cuts.len() { if cuts[j] > at { end = cuts[j]; break } }
+        if end == at { continue }
+        let part: Part = if at >= from && at < to { .Picked } else if marks.find({ m => m.0 <= at && at < m.1 }) is .Some(m) { m.2 } else { .Written }
+        runs.push(viz.session.content.Run { text: text[at..end].clone() })
+        bits.push(Bit { part, at })
+    }
+    (runs, bits)
+}
+
+/// The prompt on its lines.
+struct Prompt {
+    runs: Vec<viz.session.content.Run>
+    bits: Vec<Bit>
+    lines: Vec<Vec<Piece>>
+    /// Where each line starts and ends in the text, without the newline or the space it was broken at.
+    spans: Vec<(u64, u64)>
+}
+
+fn Prompt.of(s: App, advances: Advances, width: f32) -> Prompt {
+    let (runs, bits) = editor_runs(s)
+    let lines = flow_runs(runs, advances, width)
+    let spans: Vec<(u64, u64)> = []
+    for line in lines {
+        let start: Option<u64> = .None
+        let end = 0u64
+        for piece in line {
+            let bit = bits[piece.run]
+            let from = if bit.part is .Caret | .Composing { bit.at } else { bit.at + piece.start }
+            if start is .None { start = .Some(from) }
+            end = if bit.part is .Caret | .Composing { from } else { from + piece.text.len() }
+        }
+        // A line without anything on it is what a newline after the last one began.
+        let first = start ?? (if spans.is_empty() { 0 } else { spans[spans.len() - 1].1 + 1 })
+        spans.push((first, std.num.max(first, end)))
+    }
+    Prompt { runs, bits, lines, spans }
+}
+
+/// Which line has the caret, and how far along.
+priv fn Prompt.caret(p: Prompt, advances: Advances) -> Option<(u64, f32)> {
+    for i in 0..p.lines.len() {
+        let x = 0.0f32
+        for piece in p.lines[i] {
+            if p.bits[piece.run].part is .Caret { return .Some((i, x)) }
+            x += advances.along(p.runs[piece.run], piece.text)
+        }
+    }
+    .None
+}
+
+/// The letter boundary of the text nearest to `x` on line `row`.
+fn Prompt.at(p: Prompt, row: u64, x: f32, advances: Advances) -> u64 {
+    if p.lines.is_empty() { return 0 }
+    let line = std.num.min(row, p.lines.len() - 1)
+    let pos = 0.0f32
+    for piece in p.lines[line] {
+        let bit = p.bits[piece.run]
+        if bit.part is .Caret { continue }
+        if bit.part is .Composing { pos += advances.along(p.runs[piece.run], piece.text); continue }
+        let at = 0u64
+        while at < piece.text.len() {
+            let end = std.text.next_grapheme(piece.text, at)
+            let wide = advances.of(p.runs[piece.run], piece.text[at..end])
+            if x < pos + wide * 0.5 { return bit.at + piece.start + at }
+            pos += wide
+            at = end
+        }
+    }
+    p.spans[line].1
+}
+
+/// The first line to show of `most`: the one it was, unless the caret would be out of sight.
+fn Prompt.top(p: Prompt, s: App, most: u64, advances: Advances) -> u64 {
+    let top = std.num.min(s.prompt_top, std.u64.saturating_sub(p.lines.len(), most))
+    if s.prompt_free { return top }
+    let .Some((line, _)) = p.caret(advances) else { return top }
+    if line < top { line } else if line >= top + most { line + 1 - most } else { top }
+}
+
+/// What is at `x` and `y` of the editor, of which `most` lines show from `top` on.
+fn Prompt.spot(p: Prompt, s: App, x: f32, y: f32, top: u64, most: u64, advances: Advances) -> Spot {
+    let row = std.f32.floor((y - EDITOR_TOP) / PROSE_LINE)
+    // Dragging past an edge goes on a line at a time.
+    let line = if row < 0.0 { std.u64.saturating_sub(top, 1) } else { top + std.num.min(row.to_u64(), most) }
+    let (here, along) = p.caret(advances) ?? (0, 0.0)
+    let goal = s.prompt_goal ?? along
+    Spot {
+        top, last_top: std.u64.saturating_sub(p.lines.len(), most), at: p.at(line, x - EDITOR_LEFT, advances), goal,
+        above: if here > 0 { .Some(p.at(here - 1, goal, advances)) } else { .None }
+        below: if here + 1 < p.lines.len() { .Some(p.at(here + 1, goal, advances)) } else { .None }
+    }
+}
+
+priv fn draw_editor_line(mut v: ui.View<Msg>, ix: u64, line: [Piece], bits: [Bit], s: App) {
+    let t = s.theme
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
+        for i in 0..line.len() {
+            let (ink, ground) = match bits[line[i].run].part {
+                .Caret => { draw_caret(mut v, "caret", s); continue }
+                .Written => (t.text_strong, ui.Color.clear())
+                .Mention => (t.accent, t.accent_soft)
+                .Command => (t.thought, ui.Color.mix_srgb(t.surface_raised, t.thought, 0.16))
+                .Picked => (t.text_strong, ui.Color.mix_srgb(t.surface_raised, t.accent, 0.36))
+                .Composing => (t.accent, ui.Color.clear())
+            }
+            // A text paints no ground of its own.
+            let under = v.style(ui.Style { bg: .Some(ground), corners: .Rounded, radius: 3.0 })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, style: under }) { mut v =>
+                v.text("t", line[i].text, v.style(ui.Style { font: font_body(), color: .Some(ink) }))
+            }
+        }
+    }
+}
+
+priv fn draw_caret(mut v: ui.View<Msg>, key: str, s: App) {
+    let lit = v.spring("caret_lit", if s.caret_lit { 1.0 } else { 0.0 }, motion.Token { enter: SPRING_FAST, exit: SPRING_FAST })
+    let ink = v.style(ui.Style { bg: .Some(s.theme.text.with_alpha(lit)), corners: .Sharp })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: ink })
+}
+
+/// The prompt, scrolled so that the caret shows.
+fn draw_editor_surface(mut v: ui.View<Msg>, s: App, menu_below: bool, width: f32) {
+    let t = s.theme
+    let advances = measure_advances(mut v)
+    let p = Prompt.of(s, advances, width - 2.0 * EDITOR_LEFT)
+    let most = if menu_below && v.height() < 820.0 { 3u64 } else { EDITOR_LINES }
+    let top = p.top(s, most, advances)
+    let end = std.num.min(p.lines.len(), top + most)
+    v.row("editor_box", ui.Box { min_h: 45.0, pad: ui.Insets { left: EDITOR_LEFT, top: EDITOR_TOP, right: 2.0 } }) { mut v =>
+        v.col("text", ui.Box {}) { mut v =>
+            if s.editor.is_empty() && s.ime_preedit.is_empty() {
+                let hint = if s.model.active is .None || s.model.turns.is_empty() { "Ask anything, / for commands, @ for files…" } else { "Follow up, / for commands, @ for files…" }
+                let st = v.style(ui.Style { font: font_body(), color: .Some(t.text_faint) })
+                v.row("empty", ui.Box { h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
+                    if s.composer_focused { draw_caret(mut v, "caret", s) }
+                    v.text("hint", hint, st)
+                }
+            } else {
+                for i in top..end { draw_editor_line(mut v, i, p.lines[i], p.bits, s) }
+            }
+        }
+        if p.lines.len() > most {
+            let room = PROSE_LINE * most.to_f32()
+            let all = p.lines.len().to_f32()
+            let ink = v.style(ui.Style { bg: .Some(t.text_faint.with_alpha(0.45)), corners: .Capsule })
+            v.col("track", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: room }, align: .End, pad: ui.Insets { top: room * top.to_f32() / all } }) { mut v =>
+                v.rect("thumb", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: room * most.to_f32() / all }, style: ink })
+            }
+        }
+    }
+    v.on_input(|move ev| -> ui.Reply<Msg> {
+        let wanted = match ev.kind {
+            .Down { button, .. } => button is .Left
+            .Text { .. } | .Composing { .. } | .Focus | .Blur => true
+            .Move | .Up { .. } | .Cancel => s.pressing is .Some
+            .Wheel { .. } => p.lines.len() > most
+            .Key { key, .. } => !is_global(key, ev.mods)
+            _ => false
+        }
+        if !wanted { return .Pass }
+        let spot = p.spot(s, ev.x, ev.y, top, most, advances)
+        .Send(.ComposerInput { ev: move ev, spot })
+    })
+}
+
+/// Whether the window has a use for this key whoever has the keyboard.
+priv fn is_global(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let accel = mods.ctrl || mods.cmd
+    match key {
+        .Tab => accel || mods.shift
+        .Char { ch } if accel => ch >= '1' && ch <= '9' || ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q' || ch == 'f'
+        _ => false
+    }
+}

@@ -97,7 +97,7 @@ fn text_box(mut v: tui.View<Msg>, key: str, editor: viz.session.edit.Editor, wra
         multiline: true, is_placeholder: text.is_empty(), disabled: idle,
     })
     paint_spans(mut v, wrapped, marks)
-    let (from, to) = ends(editor.picked)
+    let (from, to) = viz.session.edit.ends(editor.picked)
     let start = 0u64
     for r in wrapped.rows {
         for pill in editor.pills {

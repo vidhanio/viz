@@ -1,0 +1,19 @@
+namespace viz.session
+
+test "tabs say which thread is open, how each is doing, and which nobody knows yet" {
+    let (one, two) = (viz.types.ThreadId.new(1), viz.types.ThreadId.new(2))
+    let thread = viz.protocol.Thread {
+        id: one, title: "Fix it", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("codex"), settings: viz.protocol.Tuned { all: [] },
+        parent: .None, bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
+    }
+    let model = Model { threads: [thread] }
+    model.created(one)
+    model.created(two)
+    assert model.tab_items() == [
+        TabItem { id: .Some(one), title: "Fix it", sign: .Some(.Running) },
+        TabItem { id: .Some(two), title: "#2", active: true, missing: true },
+    ]
+    let _ = model.select(.None, viz.protocol.Written.plain(""))
+    let items = model.tab_items()
+    assert items.len() == 3 && !items[1].active && items[2] == TabItem { title: "New thread", active: true, draft: true }
+}

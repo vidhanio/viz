@@ -1,0 +1,232 @@
+/// The bots: who there is and how each is doing, who the open one is, and what can be done about them. `bot_form.blood` has the
+/// form that writes one.
+namespace viz.screen
+
+/// Something done to a bot, from a click, a key or the palette.
+@derive(Eq, Show)
+enum BotDeed {
+    New
+    Edit(viz.types.BotName)
+    /// Pauses it, or has it go on.
+    Toggle(viz.types.BotName)
+    Delete(viz.types.BotName)
+    /// Clicks in what lies over the workspace: on a field, and on what ends it.
+    Field(u64)
+    Save
+    Cancel
+    /// Deletes the one that was asked about.
+    Confirm
+}
+
+/// A bot as it was last read, with what it has on disk.
+struct BotPage { bot: viz.protocol.Bot, identity: str, memory: str }
+
+struct Bots {
+    all: Vec<viz.protocol.Bot> = []
+    /// The one whose thread is open.
+    page: Option<BotPage> = .None
+    /// To be edited once it is read.
+    wanted: Option<viz.types.BotName> = .None
+    form: Option<BotForm> = .None
+    /// Asked whether it should go.
+    doomed: Option<viz.types.BotName> = .None
+}
+
+/// How a bot is doing: its mark, what that means, and one word.
+struct BotRow { name: viz.types.BotName, mark: str, meaning: ui.tokens.Ink, state: str, thread: Option<viz.types.ThreadId> = .None }
+
+/// Whether something lies over the workspace and has the keys.
+fn Screen.has_dialog(s: Screen) -> bool { s.bots.form is .Some || s.bots.doomed is .Some }
+
+priv fn Screen.bot_row(s: Screen, bot: viz.protocol.Bot) -> BotRow {
+    let state = viz.session.client.bot_state(s.model, bot, s.offline)
+    let (mark, meaning) = bot_sign(state)
+    BotRow { name: bot.name.clone(), mark, meaning, state: viz.session.client.bot_status_label(state), thread: bot.thread }
+}
+
+priv fn bot_sign(state: viz.session.client.BotState) -> (str, ui.tokens.Ink) {
+    match state {
+        .Offline => ("○", .Faint)
+        .NeedsYou => ("?", .Accent)
+        .Working => (viz.session.client.spinner(), .Warn)
+        .Problem => ("!", .Danger)
+        .Paused => ("‖", .Faint)
+        .Connected => ("●", .Ok)
+        .Connecting => ("○", .Warn)
+        .Ready => (QUIET, .Faint)
+    }
+}
+
+/// The bots of this machine, then those of others, which are only known by their threads.
+fn Screen.bot_rows(s: Screen) -> Vec<BotRow> {
+    let out = [s.bot_row(bot) for bot in s.bots.all]
+    for thread in s.model.threads {
+        let .Some(name) = thread.bot else { continue }
+        if out.any({ row => row.thread == .Some(thread.id) }) { continue }
+        let (mark, meaning) = sign_of(if s.offline { .Offline } else { viz.session.thread_sign(s.model, thread) })
+        out.push(BotRow { name: name.clone(), mark, meaning, state: if thread.machine is .Some(machine) { "$machine" } else { "" }, thread: .Some(thread.id) })
+    }
+    out
+}
+
+/// Reads the open bot again, unless that was asked for already. Another machine's bot is only there.
+fn Screen.read_bot(mut s: Screen) {
+    let .Some(name) = s.local_bot() else { return }
+    let request = viz.protocol.Request.Bot { name }
+    if !s.errands.any({ one => one is .Ask { request: asked, .. } && asked == request }) { s.errands.push(.Ask { request }) }
+}
+
+/// The bot whose thread is open, if it is one of this machine's.
+fn Screen.local_bot(s: Screen) -> Option<viz.types.BotName> {
+    let thread = s.model.threads[s.model.current()?]
+    if thread.machine is .Some(_) { .None } else { thread.bot.clone() }
+}
+
+/// The rows of the palette that are about bots. The last three are for the open one.
+fn Screen.bot_items(s: Screen) -> Vec<viz.session.client.Item> {
+    let out = [bot_item("new-bot", "Create a persistent bot")]
+    if s.local_bot() is .Some(name) {
+        out.push(bot_item("edit-bot", "Edit $name: identity, memory, schedules, Discord"))
+        out.push(bot_item("pause-bot", "Pause $name, or have it go on"))
+        out.push(bot_item("delete-bot", "Delete $name"))
+    }
+    out
+}
+
+priv fn bot_item(name: str, hint: str) -> viz.session.client.Item {
+    viz.session.client.Item { title: "/$name", hint: hint.clone(), choice: .Call(acp.AvailableCommand { name: name.clone(), description: hint.clone(), hint: .None }) }
+}
+
+/// What picking `c` does if it is one of those rows, and not a command of the harness.
+fn Screen.bot_choice(s: Screen, c: acp.AvailableCommand) -> Option<BotDeed> {
+    if !s.bot_items().any({ item => item.choice is .Call(own) && own == c }) { return .None }
+    if c.name == "new-bot" { return .Some(.New) }
+    let name = s.local_bot()?
+    .Some(match c.name { "edit-bot" => .Edit(name), "pause-bot" => .Toggle(name), _ => .Delete(name) })
+}
+
+fn Screen.do_bot(mut s: Screen, deed: BotDeed) -> Effect {
+    match deed {
+        .New => {
+            let harnesses = s.bot_harnesses()
+            let at = if s.model.catalogue(.None) is .Some(all) && all.preferred is .Some(name) { harnesses.find_index({ one => one == name }) ?? 0 } else { 0 }
+            s.bots.form = .Some(BotForm.blank(harnesses, at))
+        }
+        // It may have changed on disk since it was last shown.
+        .Edit(name) => { s.bots.wanted = .Some(name.clone()); return .Ask(.Bot { name: name.clone() }) }
+        .Toggle(name) => {
+            let .Some(bot) = s.bots.all.find({ one => one.name == name }) else { return .Ask(.Bots) }
+            return .Ask(.UpdateBot { spec: spec_of(viz.protocol.Bot { enabled: !bot.enabled, ..bot.clone() }) })
+        }
+        .Delete(name) => s.bots.doomed = .Some(name.clone())
+        .Field(i) => if s.bots.form.take() is .Some(form) { form.go_to(i); s.bots.form = .Some(form) }
+        .Cancel => { s.bots.form = .None; s.bots.doomed = .None }
+        .Confirm => if s.bots.doomed.take() is .Some(name) { return .Ask(.DeleteBot { name }) }
+        .Save => {
+            let .Some(form) = s.bots.form.take() else { return .Ignore }
+            let written = form.spec()
+            if written is .Err(why) { form.trouble = why.clone() }
+            let editing = form.original is .Some
+            s.bots.form = .Some(form)
+            if written is .Ok(spec) { return .Ask(if editing { .UpdateBot { spec: spec.clone() } } else { .CreateBot { spec: spec.clone() } }) }
+        }
+    }
+    .Draw
+}
+
+/// A bot as it is, to be written with something changed. Its files and its token stay.
+fn spec_of(bot: viz.protocol.Bot) -> viz.protocol.BotSpec {
+    viz.protocol.BotSpec {
+        name: bot.name.clone(), harness: .Some(bot.harness.clone()), workspace: .Some(bot.workspace.clone()), enabled: bot.enabled,
+        discord: bot.discord.clone(), keep_token: bot.discord is .Some(d) && d.token is .Inline { .. }, schedules: bot.schedules.clone(),
+    }
+}
+
+/// The harnesses a bot can run on here.
+fn Screen.bot_harnesses(s: Screen) -> Vec<viz.types.HarnessName> {
+    if s.model.catalogue(.None) is .Some(all) { [offer.harness.id.clone() for offer in all.offers] } else { [] }
+}
+
+/// What came of reading or writing a bot.
+fn Screen.saw_bot(mut s: Screen, request: viz.protocol.Request, bot: viz.protocol.Bot, identity: str, memory: str) -> Effect {
+    if request is .CreateBot { .. } | .UpdateBot { .. } {
+        s.bots.form = .None
+        s.errands.push(.Ask { request: .Bots })
+        s.read_bot()
+        // A new one is opened, to be told what to do.
+        let next = if request is .CreateBot { .. } && bot.thread is .Some(thread) { s.pick(thread) } else { Effect.Draw }
+        s.toast = .Some(.Good(if request is .CreateBot { .. } { "Created ${bot.name}" } else { "Saved ${bot.name}" }))
+        return next
+    }
+    if s.bots.wanted == .Some(bot.name.clone()) {
+        s.bots.wanted = .None
+        s.bots.form = .Some(BotForm.of(bot, identity, memory, s.bot_harnesses()))
+    }
+    if s.model.bot() == .Some(bot.name.clone()) { s.bots.page = .Some(BotPage { bot: bot.clone(), identity: identity.clone(), memory: memory.clone() }) }
+    .Draw
+}
+
+/// It couldn't, because of `why`. The form has room to say so, and stays.
+fn Screen.refused_bot(mut s: Screen, request: viz.protocol.Request, why: str) {
+    let asked = request is .Bot { name } && s.bots.wanted == .Some(name.clone())
+    if asked { s.bots.wanted = .None }
+    if request is .CreateBot { .. } | .UpdateBot { .. } && s.bots.form.take() is .Some(form) { form.trouble = why.clone(); s.bots.form = .Some(form) }
+    else if asked || !(request is .Bot { .. } | .Bots) { s.toast = .Some(.Bad(why.clone())) }
+}
+
+/// Rows of `IDENTITY.md` or `MEMORY.md` shown beside the conversation. The form has the rest.
+priv const FILE_ROWS: u64 = 12
+
+/// What the open bot keeps on disk: who it is, and what it remembers.
+fn Screen.bot_file_parts(s: Screen, name: viz.types.BotName, width: u64) -> Vec<Part> {
+    let .Some(page) = s.bots.page else { return [] }
+    if page.bot.name != name { return [] }
+    let more: Vec<Fact> = []
+    for (title, text) in [("IDENTITY.md", page.identity.clone()), ("MEMORY.md", page.memory.clone())] {
+        more.push(.Blank)
+        more.push(.Head { text: title.clone() })
+        if std.text.trim(text).is_empty() { more.push(.Note { text: "Empty" }); continue }
+        let lines = markdown(terminal.sanitize(text), width, .Osc8)
+        for line in lines[..std.num.min(lines.len(), FILE_ROWS)] { more.push(.Text(line.clone())) }
+        if lines.len() > FILE_ROWS { more.push(.Note { text: "… ${lines.len() - FILE_ROWS} more lines" }) }
+    }
+    [Part { rows: more }]
+}
+
+/// A row that does something about the bot.
+priv fn act_row(deed: BotDeed, text: str, ink: ui.tokens.Ink) -> Part { Part { goal: .Some(.Bot(deed.clone())), rows: [.Note { text: text.clone(), ink }] } }
+
+/// Who the open bot is, for the pane at the right.
+fn Screen.bot_page_parts(s: Screen, name: viz.types.BotName, width: u64) -> Vec<Part> {
+    let .Some(page) = s.bots.page else { return [] }
+    let bot = page.bot
+    if bot.name != name { return [] }
+    let live = s.bot_row(bot)
+    let discord = if bot.discord is .None { "Not set up" } else if bot.discord_connected { "Connected" } else if !bot.enabled { "Paused" } else { "Not connected" }
+    let rows: Vec<Fact> = [
+        .Blank, .Head { text: "$name" },
+        .Stat { key: "Status", value: if bot.enabled { "Enabled" } else { "Paused" } },
+        .Stat { key: "Harness", value: s.harness_title(bot.harness) },
+        .Stat { key: "Discord", value: discord },
+        .Stat { key: "Files", value: folder_line(bot.workspace, std.u64.saturating_sub(width, 6), s.width_method) },
+    ]
+    if bot.problem is .Some(why) { for line in flow(Line { text: terminal.sanitize("! $why") }, width) { rows.push(.Note { text: line.text.clone(), ink: live.meaning }) } }
+    let parts: Vec<Part> = [
+        Part { rows }
+        act_row(.Edit(name.clone()), "› Edit", .Accent)
+        act_row(.Toggle(name.clone()), if bot.enabled { "‖ Pause" } else { "› Resume" }, .Quiet)
+        act_row(.Delete(name.clone()), "› Delete", .Danger)
+    ]
+    let more: Vec<Fact> = []
+    if !bot.schedules.is_empty() { more.push(.Blank); more.push(.Head { text: "Schedules", tail: "${bot.schedules.len()}" }) }
+    for one in bot.schedules {
+        more.push(.Stat { key: one.name.clone(), value: "${one.cron}" })
+        more.push(.Note { text: one.prompt.replace("\n", " ") })
+    }
+    parts.push(Part { rows: more })
+    parts
+}
+
+priv fn Screen.harness_title(s: Screen, id: viz.types.HarnessName) -> str {
+    if s.model.catalogue(.None) is .Some(all) && all.offers.find({ offer => offer.harness.id == id }) is .Some(offer) { offer.harness.name.clone() } else { "$id" }
+}

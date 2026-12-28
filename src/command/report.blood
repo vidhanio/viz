@@ -421,8 +421,16 @@ fn report(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>) -> str n
         .Usage { quotas } => std.json.encode(Quotas { quotas: [Quota {
             provider: q.provider.as_str().clone(), group: q.group.clone(), five_hour: window(q.five_hour), weekly: window(q.weekly), monthly: window(q.monthly), updated_ms: q.updated_at.ms,
         } for q in quotas] })
+        .Bots { bots } => std.json.encode(BotsReport { bots: bots.clone() })
+        .Bot { bot, identity, memory } => std.json.encode(BotReport { bot: bot.clone(), identity: identity.clone(), memory: memory.clone() })
         .Refused { why } => fail no(why)
         // No command gets these: one machine asks another, and `discord` waits for how it went.
         .Found { .. } | .Calling { .. } => std.json.encode(Nothing {})
     }
 }
+
+@derive(std.Json)
+priv struct BotsReport { bots: Vec<viz.protocol.Bot> }
+
+@derive(std.Json)
+priv struct BotReport { bot: viz.protocol.Bot, identity: str, memory: str }

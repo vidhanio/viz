@@ -1,0 +1,153 @@
+/// A prompt-independent turn. Each advance releases one batch, stopping at a pause or a question.
+namespace acp
+
+@derive(std.Json, Eq, Show)
+pub struct Scenario { pub steps: Vec<Step> }
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "step", rename_all: "snake_case")
+pub enum Step {
+    Chunk { text: str }
+    Thought { text: str }
+    Pause
+    Plan { entries: Vec<PlanStep> }
+    Tool { id: str, title: str, kind: ToolKind, output: str = "" }
+    Terminal { command: str }
+    Child { title: str, text: str }
+    Permission { title: str }
+    Form { message: str, @std.Json(raw) schema: str }
+    Url { message: str, url: str }
+    Usage { used: u64, size: u64, cost: Option<Cost> = .None }
+    Compact
+    Options
+    Notice { title: str }
+    Fail { why: str }
+    Finish
+}
+
+pub fn Scenario.named(name: str) -> Option<Scenario> {
+    let steps: Vec<Step> = match name {
+        "showcase" => [
+            .Thought { text: "Trace the reconnect path before changing the retry policy." },
+            .Plan { entries: [PlanStep { content: "Trace reconnect", status: .Completed }, PlanStep { content: "Verify retries", status: .InProgress }] },
+            .Tool { id: "read", title: "Read src/client.blood", kind: .Read },
+            .Pause, .Tool { id: "test", title: "blood test", kind: .Execute, output: "12 passed" },
+            .Chunk { text: "## Reconnect\n\n- Bounded retries\n- **12 tests passed**\n" },
+            .Usage { used: 18400, size: 128000, cost: .Some(Cost { currency: "USD", amount: 0.21 }) }, .Finish,
+        ]
+        "tools" => [
+            .Tool { id: "search", title: "Search for reconnect", kind: .Search, output: "src/client.blood:48" },
+            .Tool { id: "read", title: "Read src/client.blood", kind: .Read },
+            .Tool { id: "edit", title: "Edit src/client.blood", kind: .Edit, output: "@@ -48 +48 @@\n-retry(0)\n+retry(3)" },
+            .Tool { id: "run", title: "blood test", kind: .Execute, output: "12 passed" },
+            .Tool { id: "fetch", title: "Fetch https://example.org", kind: .Fetch }, .Finish,
+        ]
+        "streaming" => [
+            .Thought { text: "Check the retry limit." }, .Pause, .Chunk { text: "Try this:\n```" }, .Pause,
+            .Chunk { text: "blood\nretry(3)" }, .Pause, .Chunk { text: "\n```\nRésumé ✓" }, .Finish,
+        ]
+        "questions" => [
+            .Permission { title: "Publish preview?" },
+            .Form { message: "Which colour?", schema: r#"{"type":"object","properties":{"colour":{"type":"string"}},"required":["colour"]}"# },
+            .Url { message: "Sign in to the forge", url: "https://example.org/login" }, .Finish,
+        ]
+        "background" => [.Child { title: "Audit retries", text: "Found three paths." }, .Terminal { command: "just preview" }, .Chunk { text: "Preview is running." }, .Finish]
+        "error" => [.Notice { title: "Retry budget exhausted" }, .Fail { why: "Preview unavailable" }]
+        _ => return .None
+    }
+    .Some(Scenario { steps })
+}
+
+/// Exactly one final result. No duplicate tool or terminal starts.
+pub fn Scenario.valid(s: Scenario) -> bool {
+    let ids = Set.new<str>()
+    let terminal = false
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        if (step is .Finish | .Fail { .. }) != (i + 1 == s.steps.len()) { return false }
+        match step {
+            .Tool { id, kind, .. } => if id.is_empty() || !ids.insert(id.clone()) || kind is .Other(_) { return false }
+            .Terminal { command } => { if terminal || command.is_empty() { return false }; terminal = true }
+            .Form { schema, .. } => if !schema.trim().starts_with("{") { return false }
+            .Usage { used, size, .. } => if size == 0 || used > size { return false }
+            _ => {}
+        }
+    }
+    !s.steps.is_empty()
+}
+
+struct Playback {
+    scenario: Scenario
+    cursor: u64 = 0
+    active: bool = false
+    waiting: bool = false
+    sequence: u64 = 0
+}
+
+fn Actor.stop_playback(mut a: Actor) {
+    if a.playback.take() is .Some(p) {
+        p.active = false
+        p.waiting = false
+        a.playback = .Some(p)
+    }
+}
+
+fn Actor.accepts(a: Actor, id: jsonrpc.Id) -> bool {
+    if a.playback is .Some(p) && !p.waiting { return false }
+    id == jsonrpc.Id.str(a.question.clone())
+}
+
+@derive(Copy)
+enum Resume { Start, Tick, Answer }
+
+fn Actor.advance(mut a: Actor, resume: Resume = .Tick) -> Vec<Beat> {
+    let .Some(p) = a.playback.take() else { return [] }
+    if resume is .Start { p.active = true; p.cursor = 0; p.waiting = false; p.sequence += 1 }
+    let beats: Vec<Beat> = []
+    if p.active && p.waiting == (resume is .Answer) {
+        p.waiting = false
+        while p.cursor < p.scenario.steps.len() {
+            let step = p.scenario.steps[p.cursor]
+            p.cursor += 1
+            let seq = p.sequence
+            match step {
+                .Chunk { text } => beats.push(.ChildSays { id: a.session.clone(), message: "answer-$seq", text: text.clone() })
+                .Thought { text } => beats.push(.Thought { message: "thought-$seq", text: text.clone() })
+                .Pause => break
+                .Plan { entries } => beats.push(.Plan(.Items { plan_id: PlanId.new("plan"), entries: [Open.Known(e.clone()) for e in entries] }))
+                .Tool { id, title, kind, output } => {
+                    let key = "$seq-$id"
+                    beats.push(.Tool { id: key.clone(), title: title.clone(), kind: kind.clone(), status: .InProgress })
+                    if !output.is_empty() { beats.push(.Printed { id: key.clone(), before: "", more: output.clone() }) }
+                    beats.push(.ToolDone { id: key })
+                }
+                .Terminal { command } => if a.left.is_none() {
+                    a.times += 1
+                    a.left = .Some(Left { id: "terminal-$seq", is_child: false })
+                    beats.push(.Left { id: "terminal-$seq", title: command.clone() })
+                }
+                .Child { title, text } => {
+                    beats.push(.Child { id: "child-$seq", title: title.clone(), state: "running" })
+                    beats.push(.ChildSays { id: "child-$seq", message: "report", text: text.clone() })
+                    beats.push(.Child { id: "child-$seq", title: title.clone(), state: "idle" })
+                }
+                .Permission { title } => beats.push(.Permission { title: title.clone() })
+                .Form { message, schema } => beats.push(.Form { message: message.clone(), schema: schema.clone() })
+                .Url { message, url } => beats.push(.Url { id: "visit-$seq", message: message.clone(), url: url.clone() })
+                .Usage { used, size, cost } => beats.push(.Usage(Usage { used, size, cost: cost.clone() }))
+                .Compact => { beats.push(.Compaction(.InProgress)); beats.push(.Compaction(.Completed)) }
+                .Options => beats.push(.Options)
+                .Notice { title } => beats.push(.Notice { severity: .Warning, title: title.clone() })
+                .Fail { why } => { beats.push(.Fail { why: why.clone() }); p.active = false }
+                .Finish => { beats.push(.End { took: .None }); p.active = false }
+            }
+            if step is .Permission { .. } | .Form { .. } | .Url { .. } {
+                p.waiting = true
+                a.question = "q-$seq-${p.cursor}"
+                break
+            }
+        }
+    }
+    a.playback = .Some(p)
+    beats
+}

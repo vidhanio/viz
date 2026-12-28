@@ -7,7 +7,7 @@ fn Screen.lost(mut s: Screen, request: viz.protocol.Request, after: viz.session.
     match viz.session.client.look_after(request, after, s.model) {
         .Harmless => return .Draw
         // The message is still there.
-        .Folder => { s.panel.stale = true; return .Draw }
+        .Folder => { s.panel.review.stale = true; return .Draw }
         .Threads { unsure } => if unsure is .Some { s.unsure = unsure.clone() }
     }
     .Ask(.Threads)

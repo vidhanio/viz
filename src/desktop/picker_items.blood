@@ -144,7 +144,7 @@ fn picker_keycaps(item: viz.session.client.Item) -> Vec<str> {
 priv fn command_keycaps(cmd: viz.session.client.Command) -> Vec<str> {
     match cmd {
         .New => ["Ctrl", "N"]
-        .Previous => ["Ctrl", "Tab"]
+        .Previous => ["Ctrl", "Shift", "Tab"]
         .Close => ["Ctrl", "W"]
         .Harder => ["Shift", "Tab"]
         .Details => ["Ctrl", "T"]

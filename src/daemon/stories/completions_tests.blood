@@ -16,8 +16,6 @@ command = ["spare", "--v1"]
 harness = "mock"
 model = "small"
 effort = "low"
-[bots.keeper]
-harness = "mock"
 "#
 
 priv layer DownDaemon(): viz.client.Daemon {
@@ -51,6 +49,7 @@ test "live completion reads daemon state without starting a harness and degrades
         let _ = repo
 
         provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
+            let _ = sh("bot new keeper --harness mock")?
             let idle = sh("new 'Finished task'")?
             let _ = sh("send $idle hello")?
             settle()

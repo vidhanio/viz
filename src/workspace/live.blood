@@ -158,11 +158,20 @@ fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind
     w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
 }
 
+/// Keeps a question and its answer with what the turn said.
+priv fn Workspace.keep_answer(mut w: Workspace, i: u64, question: viz.protocol.Question, answer: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let place = w.live[i].transcript.note(.Question { question: question.text.clone(), answer: viz.session.client.answer_label(question.kind, answer) })
+    w.note(i, place)?
+}
+
 /// The owner is done at a page. The harness still waits to hear so, if they never said it here.
-fn Workspace.visited(mut w: Workspace, i: u64, page: acp.ElicitationId) {
+fn Workspace.visited(mut w: Workspace, i: u64, page: acp.ElicitationId) needs { sql.Db } fails { sql.Error } {
     let left: Vec<Asked> = []
     for asked in w.live[i].questions.clone() {
-        if asked.question.kind is .Url { elicitation_id, .. } && elicitation_id == page { w.live[i].commands.push(.Submit { id: asked.rpc.clone(), answer: .Accept(.None) }) }
+        if asked.question.kind is .Url { elicitation_id, .. } && elicitation_id == page {
+            w.keep_answer(i, asked.question, .Some("done"))?
+            w.live[i].commands.push(.Submit { id: asked.rpc.clone(), answer: .Accept(.None) })
+        }
         else { left.push(asked.clone()) }
     }
     if left.len() == w.live[i].questions.len() { return }
@@ -179,7 +188,9 @@ fn Workspace.withdraw(mut w: Workspace, i: u64, rpc: jsonrpc.Id) {
     w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: w.live[i].open_questions() } })
 }
 
-fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str>) -> viz.protocol.Reply {
+fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.types.QuestionId, answer: Option<str>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
     let .Some(i) = w.find(thread) else { return refused("the thread has no open questions") }
     for n in 0..w.live[i].questions.len() {
         if w.live[i].questions[n].question.id != question { continue }
@@ -197,7 +208,8 @@ fn Workspace.answer(mut w: Workspace, thread: viz.types.ThreadId, question: viz.
             }
             .Url { .. } => .Submit { id: w.live[i].questions[n].rpc.clone(), answer: if answer is .Some(_) { .Accept(.None) } else { .Decline } }
         }
-        let _ = w.live[i].questions.remove(n) ?? { return .Done }
+        let asked = w.live[i].questions.remove(n) ?? { return .Done }
+        w.keep_answer(i, asked.question, answer)?
         w.live[i].commands.push(command)
         w.updates.push(.In { thread, event: .Questions { questions: w.live[i].open_questions() } })
         return .Done

@@ -6,19 +6,12 @@ detect_harnesses = false
 default_harness = "mock"
 [harnesses.mock]
 command = ["mock"]
-[bots.ava]
-harness = "mock"
-[bots.ava.discord]
-token = { file = "/ava.token" }
-users = ["1"]
-channels = ["10"]
-[bots.ben]
-harness = "mock"
-[bots.ben.discord]
-token = { file = "/ben.token" }
-users = ["1"]
-channels = ["10"]
 "#
+
+priv fn seed_discord_bots() needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed } {
+    let _ = sh("bot new ava --harness mock --discord-token-file /ava.token --discord-user 1 --discord-channel 10")?
+    let _ = sh("bot new ben --harness mock --discord-token-file /ben.token --discord-user 1 --discord-channel 10")?
+}
 
 priv const VEE: u64 = 1
 priv const STRANGER: u64 = 2
@@ -86,6 +79,7 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            seed_discord_bots()?
             let hello = say(VEE, DIRECT, "hello ava")?
             settle()
             assert shows("ava", "hello ava")? && shows("ava", "$hello")? && !shows("ben", "hello")?
@@ -121,6 +115,7 @@ test "bots on Discord talk to each other, and join in only where they just spoke
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            seed_discord_bots()?
             settle()
             let asked = say(VEE, GENERAL, "<@$AVA> run viz discord send $GENERAL 'morning @ben'")?
             settle()
@@ -149,6 +144,7 @@ test "a bot whose Discord connection keeps breaking hears everything once, in or
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            seed_discord_bots()?
             settle()
             let rng = std.rand.seeded(seed)
             let expected: Vec<str> = []
@@ -186,6 +182,7 @@ test "a bot harness crash keeps stderr diagnostics out of Discord while viz show
     } {
         let config = settings_from(BOTS)?
         provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            seed_discord_bots()?
             let asked = say(VEE, DIRECT, "crash \u{1b}[31mSECRET_API_KEY=sk-test-99999\u{1b}[0m")?
             settle()
             let posted = deeds()

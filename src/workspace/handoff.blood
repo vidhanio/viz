@@ -81,6 +81,7 @@ priv fn said_in(past: viz.protocol.PastTurn) -> str {
             .Text { text } if !entry.is_blank() => said.push("Agent: $text\n")
             .Said { text } => said.push("Agent, to its owner: $text\n")
             .Told { bot, text } => said.push("Agent, to the bot $bot: $text\n")
+            .Question { question, answer } => said.push("Agent asked: $question\nUser ${if answer is .Some(words) { "answered: $words" } else { "declined to answer" }}\n")
             .Discord { .. } if !entry.words().is_empty() => said.push("Agent, on Discord: ${entry.words()}\n")
             _ => {}
         }

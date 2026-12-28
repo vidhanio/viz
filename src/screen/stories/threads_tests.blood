@@ -74,7 +74,7 @@ test "screen starts a thread on another machine, and says where it is" {
                     assert_shows(mut s, ["Their Code on laptop · Large · Low · Build"])
                     say(mut s, "run echo hi > made")
                     watch(mut s)
-                    assert_shows(mut s, ["made", "+1 −0", "+ hi", "Their Code on laptop"])
+                    assert_shows(mut s, ["made", "+1 -0", "+ hi", "Their Code on laptop"])
                     assert !std.sys.Fs.exists("/repo/made")?
                     say(mut s, "/search echo")
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
@@ -136,7 +136,7 @@ test "screen picks one of another machine's repositories, and moves a thread the
                     watch(mut s)
                     let .Some(far) = s.model.current() else { assert false; return }
                     assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
-                    assert_shows(mut s, ["made", "+1 −0"])
+                    assert_shows(mut s, ["made", "+1 -0"])
 
                     // Another machine has other repositories.
                     say(mut s, "/machine")
@@ -323,7 +323,7 @@ test "screen shows how much of each subscription is used at the foot of the agen
             for title in ["one", "two", "three", "four"] { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: title.clone() } })? }
             let s = begin("/repo")?
             // The screen opens without them.
-            assert_hides(mut s, ["Usage"])
+            assert_hides(mut s, ["Limits"])
             let heard = false
             let _ = try viz.client.Daemon.listen() { news =>
                 if news is .Changed(.Usage { .. }) { heard = true }
@@ -333,9 +333,9 @@ test "screen shows how much of each subscription is used at the foot of the agen
             assert heard
             s.now = at
             assert_shows(mut s, [
-                "Usage", "claude", "5h", "42%", "↻2h 5m", "7d", "18%", "mo", "7%",
-                "codex", "90%", "↻due", "Go", "76%", "↻20m", "51%", "↻3d 4h",
-                "agy Gemini", "100%", "agy Claude/GPT", "25%",
+                "Limits", "Claude", "5h", "42%", "↻2h 5m", "7d", "18%", "mo", "7%",
+                "Codex", "90%", "↻due", "OpenCode Go", "76%", "↻20m", "51%", "↻3d 4h",
+                "Antigravity · Gemini", "100%", "Antigravity · Claude/GPT", "25%",
             ])
             assert_hides(mut s, [" 0%"])
             let shown = frame(mut s, 140, 40)
@@ -345,21 +345,21 @@ test "screen shows how much of each subscription is used at the foot of the agen
             let _ = dispatch(mut late, late.receive(.Refresh))
             run_out(mut late)
             late.now = at
-            assert_shows(mut late, ["Go", "76%", "↻20m"])
+            assert_shows(mut late, ["OpenCode Go", "76%", "↻20m"])
 
             // A short pane scrolls the list to every provider without moving the conversation.
             let seen: Vec<str> = []
             for _ in 0..24 {
                 let _ = wheel(mut s, 5, 5, true, 140, 10)
                 let shown = frame(mut s, 140, 10)
-                assert s.scroll == 0
-                for name in ["claude", "codex", "Go", "agy Gemini", "agy Claude/GPT"] {
+                assert s.reel.is_following_tail()
+                for name in ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"] {
                     if shown.contains(name) && !seen.contains(name) { seen.push(name.clone()) }
                 }
             }
-            for name in ["claude", "codex", "Go", "agy Gemini", "agy Claude/GPT"] { assert seen.contains(name) }
+            for name in ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"] { assert seen.contains(name) }
             let short = frame(mut s, 140, 10)
-            assert short.contains("agy Claude/GPT") && short.contains("25%")
+            assert short.contains("Antigravity · Claude/GPT") && short.contains("25%")
         }
     }
 }
@@ -372,7 +372,7 @@ priv fn wheel(mut s: Screen, col: u16, row: u16, down: bool, width: u16, height:
 }
 
 /// Clicks on the first row that has `text`, from column `from` on.
-priv fn click_on(mut s: Screen, text: str, from: u64, width: u16, height: u16) needs { Tty, viz.client.Daemon, std.test.Asserts } {
+fn click_on(mut s: Screen, text: str, from: u64, width: u16, height: u16) needs { Tty, viz.client.Daemon, std.test.Asserts } {
     let app = tui.TestApp.new<Msg>(width, height)
     let _ = app.draw() { v => draw(mut s, mut v) }
     let at: Option<(u16, u16)> = .None
@@ -415,7 +415,7 @@ test "screen lists threads by what they need, leaves idle children to the sessio
             let _ = viz.client.Daemon.ask(.To { thread: ids[2], ask: .Send { prompt: "delegate sleep 30" } })?
             watch(mut s)
             let list = list_of(frame(mut s))
-            let places = [std.text.find(list, text)? for text in ["Needs you", "? Asking kid", "Working", "⠋ Busy kid", "Recent", "• boss", "1 more   ctrl+x l"]]
+            let places = [std.text.find(list, text)? for text in ["Needs you", "? Asking kid", "Working", "⠋ Busy kid", "Recent", "boss", "1 more   ctrl+x l"]]
             for i in 1..places.len() { assert places[i - 1] < places[i] }
             assert !list.contains("Idle kid")
             let narrow = std.text.lines(frame(mut s, 80, 24))
@@ -476,14 +476,14 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
             }
             let open = s.model.active ?? fail std.NotFound {}
             let _ = frame(mut s, 140, 16)
-            assert s.tree_pane.top == 0 && s.scroll == 0
+            assert s.tree_pane.top == 0 && s.reel.is_following_tail()
             let hidden = [t.title.clone() for t in s.model.threads if !list_of(frame(mut s, 140, 16)).contains(t.title)]
             assert !hidden.is_empty()
 
             // The wheel moves only what is under it, and stops at both ends.
             for _ in 0..40 { let _ = wheel(mut s, 5, 5, true, 140, 16) }
             // A gap, a section title and 30 threads, 15 rows of which are in sight.
-            assert s.tree_pane.top == 17 && s.scroll == 0 && s.info_pane.top == 0
+            assert s.tree_pane.top == 17 && s.reel.is_following_tail() && s.info_pane.top == 0
             // News of a thread doesn't move it.
             let _ = viz.client.Daemon.ask(.To { thread: open, ask: .Rename { title: "Renamed" } })?
             watch(mut s)
@@ -495,11 +495,11 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
             act(mut s, 'o', terminal.MOD_CTRL)
             assert frame(mut s, 140, 16).contains("Tools")
             for _ in 0..40 { let _ = wheel(mut s, 130, 5, true, 140, 16) }
-            assert s.info_pane.top > 0 && s.tree_pane.top == 14 && s.scroll == 0
+            assert s.info_pane.top > 0 && s.tree_pane.top == 14 && s.reel.is_following_tail()
             // The end of the session is in sight.
             assert std.text.lines(frame(mut s, 140, 16))[15].contains("/repo")
             let chat = wheel(mut s, 60, 5, false, 140, 16)
-            assert s.scroll > 0 && s.tree_pane.top == 14 && !chat.is_empty()
+            assert !s.reel.is_following_tail() && s.tree_pane.top == 14 && !chat.is_empty()
 
             // Switching brings either end into sight, and starts at the top of the session.
             let last = s.tree_pane
@@ -530,7 +530,8 @@ test "screen shows background terminals in the session pane, lets the owner stop
             s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
             assert_shows(mut s, ["Background", "sleep 60", "×"])
             // Click the background row in the right-hand Session pane to stop it.
-            click_on(mut s, "sleep 60", 100, 140, 40)
+            // Clicking the title of a background job is safe; only the `×` stops it.
+            click_on(mut s, "×", 100, 140, 40)
             watch(mut s)
             assert_hides(mut s, ["Background"])
 
@@ -567,15 +568,18 @@ default_harness = "mock"
 [harnesses.mock]
 name = "Mock Code"
 command = ["mock"]
-[bots.keeper]
-harness = "mock"
-[[bots.keeper.schedule]]
-name = "tidy"
-cron = "0 3 * * *"
-prompt = "Tidy up"
 "#)?
         let config = viz.config.load("/config.toml", "/")?
         provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+            let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
+                name: viz.types.BotName.new("keeper"),
+                harness: .Some(viz.types.HarnessName.new("mock")),
+                schedules: [viz.protocol.BotSchedule {
+                    name: "tidy",
+                    cron: viz.timer.Cron.parse("0 3 * * *") catch { _ => fail std.NotFound {} },
+                    prompt: "Tidy up",
+                }],
+            } })?
             let s = begin("/repo")?
             watch(mut s)
             s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
@@ -592,7 +596,8 @@ prompt = "Tidy up"
             watch(mut s)
             s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
             assert_shows(mut s, ["Scheduled", "in 1h 30m", "Check logs", "×"])
-            click_on(mut s, "Check logs", 100, 140, 40)
+            // Clicking the title of a scheduled timer is safe; only the `×` cancels it.
+            click_on(mut s, "×", 100, 140, 40)
             watch(mut s)
             assert_hides(mut s, ["Scheduled", "Check logs"])
 

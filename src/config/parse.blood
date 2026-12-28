@@ -6,13 +6,21 @@ pub fn parse(text: str) -> File fails { Error } {
     let doc = toml.parse(text) catch {
         toml.Error { line, col, msg, .. } => fail Error { message: "line ${line}, column ${col}: $msg" }
     }
+    match doc.get("theme") {
+        .None => {}
+        .Some(value) => {
+            if !(value is .Table { .. }) { fail Error { message: "theme: must be a table of base00..base0F" } }
+            let _: viz.theme.Palette = viz.theme.parse_table(value) catch {
+                viz.theme.Error { message } => fail Error { message: "theme.$message" }
+            }
+        }
+    }
     // Decoding all of it at once would only name the last key of what is wrong, so each table goes first, by its path.
     for entry in entries(doc.get("harnesses"), "harnesses")? { check_harness(entry.key, entry.value)? }
     for entry in entries(doc.get("presets"), "presets")? {
         check_name("presets", entry.key)?
         let _: Preset = decode(entry.value, "presets.${entry.key}")?
     }
-    for entry in entries(doc.get("bots"), "bots")? { check_bot(entry.key, entry.value)? }
     let file: File = decode(doc, "")?
     if file.worktree_setup is .Some(command) && (command.is_empty() || command[0].is_empty()) {
         fail Error { message: "worktree_setup: expected a command and its arguments" }
@@ -23,11 +31,6 @@ pub fn parse(text: str) -> File fails { Error } {
         if (file.machines[..i].any { earlier => earlier == machine }) { fail Error { message: "machines: $machine is there twice" } }
     }
     file.default_harness = resolve_default(file.default_harness, file.harnesses)?
-    for name in file.bots.keys() {
-        let spec = file.bots.get_str(name) ?? { continue }
-        spec.harness = harness_of(name, spec.harness, file)?
-        file.bots.insert(name.clone(), spec)
-    }
     file
 }
 
@@ -43,46 +46,10 @@ priv fn check_harness(name: str, value: toml.Value) fails { Error } {
     spec.check(path)?
 }
 
-priv fn check_bot(name: str, value: toml.Value) fails { Error } {
-    check_name("bots", name)?
-    let path = "bots.$name"
-    if value.get("instructions") is .Some(text) { let _: Instructions = decode(text, "$path.instructions")? }
-    if value.get("discord") is .Some(table) { check_discord(table, "$path.discord")? }
-    if value.get("schedule") is .Some(list) {
-        let .Array { items } = list else { fail Error { message: "$path.schedule: must be an array of tables" } }
-        for i in 0..items.len() { let _: Schedule = decode(items[i], "$path.schedule[$i]")? }
-    }
-    let spec: BotSpec = decode(value, path)?
-    spec.check(path)?
-}
-
-priv fn check_discord(table: toml.Value, path: str) fails { Error } {
-    if table.get("token") is .Some(token) { let _: Secret = decode(token, "$path.token")? }
-    // Says which id is bad, without showing the token.
-    for key in ["users", "channels"] {
-        let .Some(.Array { items }) = table.get(key) else { continue }
-        for item in items {
-            let .Str { v: text } = item else { continue }
-            let valid = if key == "users" { (try discord.UserId.from_str(text)) is .Ok } else { (try discord.ChannelId.from_str(text)) is .Ok }
-            if !valid { fail Error { message: "$path.$key: \"$text\" is not a Discord id" } }
-        }
-    }
-    let _: DiscordSpec = decode(table, path)?
-}
-
 priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> Option<str> fails { Error } {
     let .Some(name) = raw else {
         return if harnesses.len() == 1 { .Some(harnesses.keys_view()[0].clone()) } else { .None }
     }
     if !harnesses.contains_str(name) && !viz.config.is_known_id(name) { fail Error { message: "default_harness: undefined harness \"${name}\"" } }
     .Some(name.clone())
-}
-
-/// The harness a bot runs on, which is the default one if it names none.
-priv fn harness_of(bot: str, named: str, file: File) -> str fails { Error } {
-    if named.is_empty() {
-        return file.default_harness.clone() ?? fail Error { message: "bots.$bot.harness: must be set when there is no default harness" }
-    }
-    if !file.harnesses.contains_str(named) && !viz.config.is_known_id(named) { fail Error { message: "bots.$bot.harness: undefined harness \"$named\"" } }
-    named.clone()
 }

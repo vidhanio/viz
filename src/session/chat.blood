@@ -60,6 +60,10 @@ priv fn place(post: viz.connector.discord.Post) -> str {
 priv fn remark(entry: viz.transcript.Entry, source: Option<viz.connector.Source>) -> Option<Remark> {
     match entry {
         .Said { text } => .Some(.Said { text: text.clone() })
+        .Question { question, answer } => {
+            let line = if answer is .Some(a) { "Answered · $question → $a" } else { "Declined · $question" }
+            .Some(.Elsewhere { text: line })
+        }
         .Told { bot, text } => .Some(.Elsewhere { text: "→ $bot: $text" })
         .Discord { action, outcome, .. } => {
             let what = match action {

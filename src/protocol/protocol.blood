@@ -44,6 +44,16 @@ pub enum Request {
     ReceiveMove { parcel: Parcel }
     /// What one machine's viz asks of another's for `Search`.
     SearchHere { query: str }
+    /// Persistent bots stored in daemon state.
+    Bots
+    /// One bot's operational state plus its live `IDENTITY.md` and `MEMORY.md` from disk.
+    Bot { name: viz.types.BotName }
+    /// Creates a persistent bot, its workspace, thread, schedules, and connector immediately.
+    CreateBot { spec: BotSpec }
+    /// Updates a persistent bot's settings, workspace files, schedules, and connector live.
+    UpdateBot { spec: BotSpec }
+    /// Deletes a bot from state and stops its connector. Optionally deletes its thread too.
+    DeleteBot { name: viz.types.BotName, delete_thread: bool = false }
 }
 
 /// What can be asked of a thread.
@@ -218,6 +228,10 @@ pub enum Reply {
     Calling { call: viz.types.CallId }
     /// Empty until a provider has answered.
     Usage { quotas: Vec<viz.usage.Quota> }
+    /// Every bot stored on this daemon.
+    Bots { bots: Vec<Bot> }
+    /// One bot's runtime state along with its current `IDENTITY.md` and `MEMORY.md`.
+    Bot { bot: Bot, identity: str, memory: str }
     Refused { why: str }
 }
 
@@ -291,6 +305,15 @@ pub fn dialect() -> str {
 @derive(Eq, Show, std.Json)
 pub struct PastTurn { pub turn: Turn, pub entries: Vec<viz.transcript.Entry> }
 
+/// All its agent wrote in the turn, as it wrote it, or only what a bot `said` to its owner. `None` if that is nothing.
+pub fn PastTurn.reply_text(past: PastTurn, said: bool = false) -> Option<str> {
+    let parts: Vec<str> = []
+    for entry in past.entries {
+        if (entry is .Said { .. } || !said && entry is .Text { .. }) && entry.copy_text() is .Some(text) { parts.push(text) }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n\n")) }
+}
+
 /// Something a harness asked its owner. `id` is unique within the thread's running turn.
 @derive(Eq, Show, std.Json)
 pub struct Question { pub id: viz.types.QuestionId, pub text: str, pub kind: QuestionKind }
@@ -321,6 +344,8 @@ pub enum Update {
     Usage { quotas: Vec<viz.usage.Quota> }
     /// What is planned changed: a timer was set, fired, moved or forgotten. Ask for them again.
     TimersChanged
+    /// Bots were created, edited, paused, or deleted. Ask for them again.
+    Bots
 }
 
 /// What happened in a thread.

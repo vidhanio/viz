@@ -14,6 +14,9 @@ pub struct Theme {
     pub surface: ui.Color
     /// Floating composer and raised controls.
     pub surface_raised: ui.Color
+    pub floating: ui.Color
+    /// The chosen row of what floats.
+    pub floating_selected: ui.Color
     /// Pointer hover wash.
     pub hover: ui.Color
     /// Active selection / pressed surface (`base02`).
@@ -56,6 +59,8 @@ pub struct Theme {
     pub code_bg: ui.Color
     /// User message bubble fill.
     pub user_bubble: ui.Color
+    /// The icons in these inks, once a window has them.
+    icons: IconSet = IconSet {}
 }
 
 /// Builds a cohesive desktop theme from any dark or light Base16 `Palette`.
@@ -76,17 +81,20 @@ pub fn Theme.from_palette(p: viz.theme.Palette) -> Theme {
     let b0D = slot(p, 0x0D)
     let b0E = slot(p, 0x0E)
     let b0F = slot(p, 0x0F)
-    let frame = if dark { b00 } else { b01 }
-    let pane = if dark { b01 } else { b00 }
+    let frame = if dark { b00 } else { ui.Color.mix_srgb(b01, b02, 0.26) }
+    let pane = if dark { b01 } else { ui.Color.mix_srgb(b00, b01, 0.42) }
+    let raised = if dark { ui.Color.mix_srgb(pane, b02, 0.6) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
     Theme {
         dark,
         canvas: frame,
         sidebar: frame,
         surface: pane,
-        surface_raised: if dark { ui.Color.mix_srgb(b01, b02, 0.5) } else { b00 },
+        surface_raised: raised,
+        floating: if dark { ui.Color.mix_srgb(raised, b03, 0.13) } else { raised },
+        floating_selected: if dark { ui.Color.mix_srgb(raised, b04, 0.26) } else { ui.Color.mix_srgb(b02, b0D, 0.11) },
         hover: ui.Color.mix_srgb(pane, b02, 0.68),
-        selected: b02,
-        border: ui.Color.mix_srgb(pane, b03, if dark { 0.18 } else { 0.28 }),
+        selected: ui.Color.mix_srgb(b02, b0D, if dark { 0.08 } else { 0.11 }),
+        border: ui.Color.mix_srgb(pane, b03, if dark { 0.26 } else { 0.38 }),
         border_focus: b0D,
         text: b05,
         text_strong: b06,
@@ -94,9 +102,9 @@ pub fn Theme.from_palette(p: viz.theme.Palette) -> Theme {
         text_faint: if dark { b03 } else { ui.Color.mix_srgb(b03, b04, 0.8) },
         accent: b0D,
         accent_soft: ui.Color.mix_srgb(b01, b0D, if dark { 0.18 } else { 0.14 }),
-        ok: b0B,
+        ok: if dark { b0B } else { ui.Color.mix_srgb(b0B, b06, 0.30) },
         warn: b0A,
-        danger: b08,
+        danger: if dark { b08 } else { ui.Color.mix_srgb(b08, b06, 0.18) },
         link: b0C,
         thought: b0E,
         number: b09,
@@ -104,7 +112,7 @@ pub fn Theme.from_palette(p: viz.theme.Palette) -> Theme {
         added_bg: ui.Color.mix_srgb(b00, b0B, if dark { 0.14 } else { 0.16 }),
         removed_bg: ui.Color.mix_srgb(b00, b08, if dark { 0.14 } else { 0.16 }),
         code_bg: ui.Color.mix_srgb(b00, b01, 0.62),
-        user_bubble: ui.Color.mix_srgb(b01, b02, 0.35),
+        user_bubble: raised,
     }
 }
 
@@ -135,19 +143,24 @@ priv fn slot(p: viz.theme.Palette, s: viz.theme.Slot) -> ui.Color { ui.Color.fro
 const REPLY_WIDTH: f32 = 696.0
 const DOCK_WIDTH: f32 = REPLY_WIDTH + 24.0
 
-// Without a `line_height` the layout agrees with how far apart the Linux host paints wrapped lines. Prose is broken into lines
-// of its own height by `draw_prose`.
-pub fn font_body() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_REGULAR, explicit_face: true } }
-pub fn font_body_bold() -> ui.Font { ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD, explicit_face: true } }
-pub fn font_ui() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR, explicit_face: true } }
-pub fn font_ui_medium() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM, explicit_face: true } }
-pub fn font_ui_semibold() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true } }
-pub fn font_meta() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_REGULAR, explicit_face: true } }
-pub fn font_meta_medium() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true } }
-pub fn font_title() -> ui.Font { ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD, explicit_face: true } }
+priv fn typeface(size: f32, pitch: f32, face: u8, numbers: bool = false) -> ui.Font {
+    ui.Font {
+        size_pt: size, line_height: pitch, trim_line_height: false, face, explicit_face: true,
+        letter_spacing: if face == ui.FACE_MONO { 0.0 } else { -0.04 }, tabular_digits: numbers
+    }
+}
+
+pub fn font_body() -> ui.Font { typeface(14.0, PROSE_LINE, ui.FACE_REGULAR) }
+pub fn font_body_bold() -> ui.Font { typeface(14.0, PROSE_LINE, ui.FACE_SEMIBOLD) }
+pub fn font_ui() -> ui.Font { typeface(13.0, 16.0, ui.FACE_REGULAR) }
+pub fn font_ui_medium() -> ui.Font { typeface(13.0, 16.0, ui.FACE_MEDIUM) }
+pub fn font_ui_semibold() -> ui.Font { typeface(13.0, 16.0, ui.FACE_SEMIBOLD) }
+pub fn font_meta() -> ui.Font { typeface(12.0, 16.0, ui.FACE_REGULAR, true) }
+pub fn font_meta_medium() -> ui.Font { typeface(12.0, 16.0, ui.FACE_MEDIUM, true) }
+pub fn font_title() -> ui.Font { typeface(15.0, 20.0, ui.FACE_SEMIBOLD) }
 pub fn font_heading(level: u8) -> ui.Font {
     let size = if level <= 1 { 17.0 } else if level == 2 { 15.0 } else { 14.0 }
-    ui.Font { size_pt: size, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    typeface(size, 1.5 * size, ui.FACE_SEMIBOLD)
 }
-pub fn font_mono() -> ui.Font { ui.Font { size_pt: 13.0, face: ui.FACE_MONO, explicit_face: true } }
-pub fn font_mono_small() -> ui.Font { ui.Font { size_pt: 12.0, face: ui.FACE_MONO, explicit_face: true } }
+pub fn font_mono() -> ui.Font { typeface(13.0, 20.0, ui.FACE_MONO, true) }
+pub fn font_mono_small() -> ui.Font { typeface(12.0, 16.0, ui.FACE_MONO, true) }

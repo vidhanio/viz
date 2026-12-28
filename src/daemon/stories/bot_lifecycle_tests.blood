@@ -1,0 +1,84 @@
+/// End-to-end stories for persistent bots stored in runtime state with malleable plaintext workspaces.
+namespace viz.daemon
+
+test "bots are created, evolved on disk, paused, edited and deleted live without touching config.toml" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        let config = settings()?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            // 1. Create a bot live via CLI with initial identity and schedule.
+            let created = sh("bot new nova --harness mock --identity '# Nova\nCurious researcher.' --schedule 'daily=0 9 * * *=check inbox'")?
+            assert created.contains("bot\tnova") && created.contains("Curious researcher.")
+            assert sh("bots")?.contains("nova\tactive\tmock\t/state/bots/nova")
+            assert std.sys.Fs.exists("/state/bots/nova/IDENTITY.md")?
+            assert std.sys.Fs.exists("/state/bots/nova/MEMORY.md")?
+            assert std.sys.Fs.exists("/state/bots/nova/notes")?
+            assert std.sys.Fs.exists("/state/bots/nova/work")?
+            assert std.sys.Fs.read_text("/state/bots/nova/AGENTS.md")?.contains("IDENTITY.md")
+            assert sh("timers")?.contains("check inbox")
+
+            // 2. Bot or owner edits IDENTITY.md and MEMORY.md directly on disk.
+            std.sys.write_text("/state/bots/nova/IDENTITY.md", "# Nova\nSelf-evolved identity.")?
+            std.sys.write_text("/state/bots/nova/MEMORY.md", "# Memory\n- Owner loves crisp Blood code.")?
+            let shown = sh("bot show nova")?
+            assert shown.contains("Self-evolved identity.") && shown.contains("Owner loves crisp Blood code.")
+
+            // 3. Editing operational settings (pause/resume/harness) NEVER clobbers IDENTITY.md or MEMORY.md.
+            let paused = sh("bot edit nova --disabled")?
+            assert paused.contains("state\tpaused") && paused.contains("Self-evolved identity.")
+            assert !sh("timers")?.contains("check inbox")
+            let resumed = sh("bot edit nova --enabled --harness spare")?
+            assert resumed.contains("state\tactive") && resumed.contains("harness\tspare")
+            assert std.sys.Fs.read_text("/state/bots/nova/IDENTITY.md")?.contains("Self-evolved identity.")
+            assert std.sys.Fs.read_text("/state/bots/nova/MEMORY.md")?.contains("Owner loves crisp Blood code.")
+            assert sh("timers")?.contains("check inbox")
+        }
+
+        // 4. Restarting the daemon preserves SQLite bot state AND never clobbers disk identity/memory.
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            let after_restart = sh("bot show nova")?
+            assert after_restart.contains("harness\tspare") && after_restart.contains("Self-evolved identity.") && after_restart.contains("Owner loves crisp Blood code.")
+
+            // 5. Deleting a bot detaches/archives its thread by default so history stays readable and name is reusable.
+            assert sh("bot delete nova")? == ""
+            assert sh("bots")? == ""
+            assert !sh("timers")?.contains("check inbox")
+            // Re-creating a bot with the same name succeeds cleanly.
+            let recreated = sh("bot new nova --harness mock")?
+            assert recreated.contains("bot\tnova") && recreated.contains("Self-evolved identity.")
+            assert sh("bot delete --delete-thread nova")? == ""
+            assert sh("bots")? == ""
+        }
+    }
+}
+
+test "copying a bot folder into a fresh viz instance auto-discovers it and preserves its markdown identity and memory" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
+    } {
+        // Simulate pasting a bot's folder into a brand-new viz instance before the daemon even starts.
+        std.sys.Fs.make_dir_all("/state/bots/echo/notes")?
+        std.sys.write_text("/state/bots/echo/IDENTITY.md", "# Echo\nPortable specialist copied from another machine.")?
+        std.sys.write_text("/state/bots/echo/MEMORY.md", "# Memory\n- Prefers terse updates.")?
+        std.sys.write_text("/state/bots/echo/notes/context.md", "Project notes stay intact.")?
+
+        let config = settings()?
+        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            assert sh("bots")?.contains("echo\tactive\tmock\t/state/bots/echo")
+            let shown = sh("bot show echo")?
+            assert shown.contains("Portable specialist copied from another machine.")
+            assert shown.contains("Prefers terse updates.")
+            assert std.sys.Fs.read_text("/state/bots/echo/notes/context.md")? == "Project notes stay intact."
+            assert std.sys.Fs.read_text("/state/bots/echo/AGENTS.md")?.contains("IDENTITY.md")
+            let tid = bot("echo")?
+            let _ = sh("send $tid hello")?
+            settle()
+            assert sh("show $tid")?.contains("echo: hello")
+        }
+    }
+}

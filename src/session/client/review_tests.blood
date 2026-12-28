@@ -96,3 +96,82 @@ test "what came of a deed is one line" {
     assert pr_text("t", "") == "t" && pr_text("t", "b") == "t\n\nb"
     assert Conflicts.of(.None, ["a"]).base == viz.types.BranchName.new("main")
 }
+
+priv fn changed(paths: [str]) -> Review {
+    Review { source: .Some(.Uncommitted), shown: .Change(viz.change.Change { files: [viz.change.File { path: path.clone(), added: 2, removed: 1 } for path in paths], patch: "" }) }
+}
+
+/// The tree as text: directories with what changed in them, `>` before a closed one, and files with where they are in the list.
+priv fn drawn(r: Review) -> Vec<str> {
+    ["${" ".repeat(row.depth * 2)}${if row.collapsed { ">" } else { "" }}${row.name}${if row.file_index is .Some(i) { " #$i" } else { "/ +${row.added} -${row.deleted}" }}" for row in r.tree_rows()]
+}
+
+test "changed files are a tree, with directories that hold nothing else on one row" {
+    let r = changed(["src/desktop/review.blood", "README.md", "src/desktop/stories/diff_tests.blood", "docs/guide/a/one.md", "src/desktop/bots.blood", "docs/guide/a/two.md"])
+    assert drawn(r) == [
+        "docs/guide/a/ +4 -2", "  one.md #3", "  two.md #5",
+        "src/desktop/ +6 -3", "  stories/ +2 -1", "    diff_tests.blood #2", "  bots.blood #4", "  review.blood #0",
+        "README.md #1",
+    ]
+    let rows = r.tree_rows()
+    assert rows[0].path == "docs/guide/a" && rows[4].path == "src/desktop/stories" && rows[5].path == "src/desktop/stories/diff_tests.blood"
+    // Two directories side by side each have a row under the one they share.
+    assert drawn(changed(["a/b/x", "a/c/y"])) == ["a/ +4 -2", "  b/ +2 -1", "    x #0", "  c/ +2 -1", "    y #1"]
+    assert Review {}.tree_rows().is_empty()
+}
+
+test "a directory closes and opens, and keeps the counts of what is in it" {
+    let r = changed(["src/a/one", "src/a/two", "src/three"])
+    r.toggle_dir("src/a")
+    assert drawn(r) == ["src/ +6 -3", "  >a/ +4 -2", "  three #2"]
+    r.toggle_dir("src")
+    assert drawn(r) == [">src/ +6 -3"]
+    r.toggle_dir("src")
+    r.toggle_dir("src/a")
+    assert drawn(r).len() == 5
+}
+
+test "a filter finds files by their path, even in a closed directory" {
+    let r = changed(["src/desktop/review.blood", "src/screen/panel.blood", "README.md"])
+    assert r.filtered_files() == [0, 1, 2]
+    r.toggle_dir("src")
+    r.filter = "review"
+    assert r.filtered_files() == [0] && drawn(r) == ["src/desktop/ +2 -1", "  review.blood #0"]
+    r.filter = "srcpanel"
+    assert r.filtered_files() == [1]
+    r.filter = "nothing like it"
+    assert r.filtered_files().is_empty() && r.tree_rows().is_empty()
+    // What is selected has nothing to do with what is listed.
+    assert r.current() is .Some(.File(file)) && file.path == "src/desktop/review.blood"
+}
+
+test "a fold opens and closes" {
+    let r = Review {}
+    r.toggle_fold(7)
+    r.toggle_fold(9)
+    r.toggle_fold(7)
+    assert r.expanded_folds == [9]
+}
+
+test "a long diff says how much of it is shown" {
+    assert diff_limit_copy(220, 514) == ("Showing 220 of 514 rows", "Show all 514")
+    assert diff_limit_copy(514, 514) == ("Showing all 514 rows", "Show first 220")
+    assert diff_limit_copy(220, 220) == ("", "") && diff_limit_copy(5, 5) == ("", "")
+}
+
+priv fn able(r: Review, checkout: viz.git.Checkout) -> Vec<str> { ["${one.act.label()}${if one.enabled { "" } else { "?" }}" for one in r.actions(checkout)] }
+
+test "what can be done about a folder depends on how it stands" {
+    let r = Review {}
+    let dirty = sample_checkout(true, ["a"], false)?
+    assert able(r, dirty) == ["Commit", "Push?", "Land?", "PR?", "Clear worktree?"]
+    // With every file left out there is nothing to commit.
+    r.unticked = ["a"]
+    assert able(r, dirty)[0] == "Commit?"
+    let shared = sample_checkout(false, [], true)?
+    shared.seen.head = .Some(viz.types.CommitId.new("deadbeef"))
+    shared.base = .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1, behind: 0 }, local: true, merged: false, noop: false })
+    assert able(r, shared) == ["Commit?", "Push", "Land", "PR"]
+    shared.upstream = .Some(viz.git.Drift { ahead: 0, behind: 2 })
+    assert able(r, shared)[1] == "Pull"
+}

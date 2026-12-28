@@ -14,6 +14,8 @@ struct Face {
     code: bool = false
     /// It stands for something attached.
     pill: bool = false
+    /// What it means, where that isn't what the row means.
+    tone: Option<ui.tokens.Ink> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -45,7 +47,17 @@ struct Line {
     place: Option<viz.session.content.Place> = .None
     /// What this shows of a picture, in place of text.
     art: Option<Art> = .None
+    /// What a click on this row opens or closes.
+    fold: Option<Fold> = .None
+    /// Text copied when clicking a code-block header row.
+    copy: Option<str> = .None
+    /// Diff context fold id toggled when clicking a collapsed context stub.
+    diff_fold: Option<u64> = .None
 }
+
+/// A tool, or the first of several in a row, by where it is in its turn.
+@derive(Copy, Eq, Show)
+struct Fold { turn: viz.types.TurnId, place: u64, group: bool = false }
 
 /// One row of cells of a picture.
 @derive(Eq, Show)

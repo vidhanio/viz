@@ -1,0 +1,66 @@
+namespace viz.theme
+
+const SLOTS: str = "base00 = \"#101112\"\nbase01 = \"#111213\"\nbase02 = \"#121314\"\nbase03 = \"#131415\"\nbase04 = \"#141516\"\nbase05 = \"#151617\"\nbase06 = \"#161718\"\nbase07 = \"#171819\"\nbase08 = \"#18191a\"\nbase09 = \"#191a1b\"\nbase0A = \"#1a1b1c\"\nbase0B = \"#1b1c1d\"\nbase0C = \"#1c1d1e\"\nbase0D = \"#1d1e1f\"\nbase0E = \"#1e1f20\"\nbase0F = \"#1f2021\"\n"
+
+priv fn read(slots: str) -> Palette fails { Error } {
+    let doc = toml.parse(slots) catch { toml.Error { msg, .. } => fail Error { message: msg } }
+    parse_table(doc)?
+}
+
+priv fn refusal(slots: str) -> str {
+    try { let _ = read(slots)?; "" } catch { Error { message } => message }
+}
+
+priv fn config_refusal(path: str) -> str needs { std.sys.Fs } {
+    try { let _ = load_from_config(path)?; "" } catch { Error { message } => message }
+}
+
+test "a Base16 theme reads all sixteen slots and refuses anything else" {
+    let palette = read(SLOTS)?
+    assert palette.base(Slot(0)).rgb() == 0x101112
+    assert palette.base(Slot(5)).rgb() == 0x151617
+    assert palette.base(Slot(0x0D)).rgb() == 0x1d1e1f
+    assert palette.base(Slot(0x0F)).rgb() == 0x1f2021
+    assert palette.is_dark()
+    assert refusal("base00 = \"#101112\"\n") == "base01: expected a colour such as \"#92bafa\""
+    assert refusal("$SLOTS extra = \"#ffffff\"\n") == "extra: unknown colour"
+    assert refusal(SLOTS.replace("\"#101112\"", "\"blue\"")) == "base00: \"blue\" isn't a colour such as \"#92bafa\""
+}
+
+test "parse_table reads a parsed TOML theme table" {
+    let doc = toml.parse("[theme]\n$SLOTS") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let .Some(table) = doc.get("theme") else { assert false; return }
+    let palette = parse_table(table)?
+    assert palette.base(Slot(0)).rgb() == 0x101112
+    let bad = toml.Value.Str { v: "blue" }
+    let refused = try { let _ = parse_table(bad)?; "" } catch { Error { message } => message }
+    assert refused == "must be a table of base00..base0F"
+}
+
+test "load_from_config reads [theme] from config.toml and defaults cleanly" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-theme")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        let path = "$dir/config.toml"
+        let missing = load_from_config(path)?
+        assert missing == Palette.standard()
+        std.sys.write_text(path, "usage = false\n")?
+        let plain = load_from_config(path)?
+        assert plain == Palette.standard()
+        std.sys.write_text(path, "usage = false\n[theme]\n$SLOTS")?
+        let configured = load_from_config(path)?
+        assert configured.base(Slot(0)).rgb() == 0x101112
+        std.sys.write_text(path, "usage = false\n[theme]\nbase00 = \"blue\"\n")?
+        assert config_refusal(path) == "theme.base00: \"blue\" isn't a colour such as \"#92bafa\""
+        std.sys.write_text(path, "usage = false\n[theme]\n$SLOTS extra = \"#ffffff\"\n")?
+        assert config_refusal(path) == "theme.extra: unknown colour"
+        std.sys.write_text(path, "usage = false\ntheme = 1\n")?
+        assert config_refusal(path) == "theme: must be a table of base00..base0F"
+    }
+}

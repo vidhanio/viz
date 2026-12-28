@@ -6,7 +6,7 @@ priv const CTRL: u8 = terminal.MOD_CTRL
 /// Whether the caret and what is selected are between letters and outside what is attached, and that stands on words of its own.
 priv fn is_whole(e: viz.session.edit.Editor) -> bool {
     let text = e.text()
-    let (from, to) = ends(e.picked)
+    let (from, to) = viz.session.edit.ends(e.picked)
     for at in [from, to] {
         // An accent typed after a pill is a letter with the last of it to `ui.doc`, but the pill ends where it ends.
         if at > text.len() || ui.doc.boundary(text, at, .Before) != at && !e.pills.any({ p => p.end == at }) { return false }
@@ -30,7 +30,7 @@ priv fn does_something(mut e: viz.session.edit.Editor, mut t: std.Tape) -> bool 
     let before = e.text()
     match t.pick(8) {
         0 => {
-            let (from, to) = ends(e.picked)
+            let (from, to) = viz.session.edit.ends(e.picked)
             let target: viz.protocol.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
             e.attach(from, to, target)
             true

@@ -5,7 +5,17 @@ namespace viz.desktop
 
 /// Top-level message reducer invoked by `ui.app.Runner`.
 pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(msg is .Popup(_) | .Tick | .ToastBeat | .CaretBeat | .TerminalTick | .TerminalOutput(_) | .TerminalExited(_) | .HistoryQuery(_) | .HistoryMove(_) | .WindowChanged(_) | .Stream(_) | .Answered { .. } | .ImagesUploaded | .ImageDecoded { .. } | .Noop) && !(msg is .ComposerInput { ev, .. } && ev.kind is .Focus | .Blur) {
+        s.popup = .Closed
+    }
     match move msg {
+        .Popup(which) => {
+            let from_prompt = s.popup is .Compose | .History
+            s.popup = if s.popup == which { .Closed } else { which }
+            if s.popup is .History { s.lookup = Lookup {}; cmds.focus(history_field_id()) }
+            else if s.popup is .Closed && from_prompt { cmds.focus(composer_id()) }
+        }
+        .BotAction(action) => s.bot_action(move action, mut cmds)
         .Tick => {
             if s.review.stale && s.inspector is .Git && !s.git_in_flight { s.look_again() }
         }
@@ -14,8 +24,13 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.viewport = ui.Size { w: info.w, h: info.h }
             }
             if info.scale > 0.0 { s.scale = info.scale }
+            s.window_focused = info.focused
+            s.wake_caret()
         }
-        .DismissToast => { s.toast = .None }
+        .DismissToast(id) => s.toasts.dismiss(id)
+        .UndoToast(id) => { s.undo_toast(id); cmds.focus(composer_id()) }
+        .ToastBeat => s.toasts.pass(TOAST_BEAT_MS)
+        .CaretBeat => { s.caret_beats += 1; s.caret_lit = s.caret_beats == 1 || !s.caret_lit || s.caret_beats >= CARET_BEATS }
         .Stream(ev) => s.on_stream(ev)
         .Answered { request, after, seq, reply } => s.on_answered(request, reply, after, seq)
         .ImageDecoded { digest, outcome } => s.images.receive(digest, move outcome)
@@ -27,6 +42,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
 
         // --- Navigation & layout ---
+        .ThreadInfo(id) => { s.pick_thread(id); s.set_inspector(.Session) }
         .SelectThread(id) => {
             // Whoever opens a thread from a pane that covers the conversation wants to see it.
             if s.inspector_alone() { s.inspector = .Closed; s.inspector_full = false }
@@ -34,31 +50,62 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(composer_id())
         }
         .NewThread => { s.new_chat(); cmds.focus(composer_id()) }
-        .CloseTab => {
-            if s.model.close_tab() is .Some(id) { s.pick_thread(id) } else { s.new_chat() }
-        }
-        .PrevTab => {
-            if s.model.neighbor(true) is .Some(id) { s.pick_thread(id) }
+        .CloseTab(id) if s.model.active != .Some(id) => s.model.tabs.retain { tab => tab != id }
+        .CloseTab(_) | .CloseActiveTab => { s.close_tab(); cmds.focus(composer_id()) }
+        .NextTab { back } => if s.model.neighbor(back) is .Some(id) { s.pick_thread(id); cmds.focus(composer_id()) }
+        .PickTab(n) => {
+            let count = s.model.tabs.len()
+            let at = if n == 9 { std.u64.saturating_sub(count, 1) } else { n - 1 }
+            if at < count { s.pick_thread(s.model.tabs[at]); cmds.focus(composer_id()) }
         }
         .ToggleSidebar => { s.sidebar_open = !s.sidebar_open }
-        .SetInspector(tab) => s.set_inspector(tab)
+        .SetInspector(tab) => {
+            s.set_inspector(tab)
+            if tab is .Terminal { cmds.focus(terminal_pane_id()) }
+        }
         .ToggleInspectorFull => { s.inspector_full = !s.inspector_full }
         .ResizePane { pane, to } => s.resize_pane(pane, to)
         .ResetPane(pane) => s.reset_pane(pane)
-        .ToggleDetails => { s.details = !s.details }
+        .ToggleDetails => { s.details = !s.details; s.unfolding = true }
         .SidebarFilter(q) => { s.sidebar_filter = q }
         .LoadOlder => s.load_older()
+        .JumpToLatest => s.tail.following = true
         .ToggleExpand(key) => {
+            // What was opened stays in sight.
+            s.tail.following = false
+            s.unfolding = true
             if s.expanded.contains(key) { s.expanded.retain { k => k != key } } else { s.expanded.push(key) }
         }
+        .CopyOutput { key, text } => {
+            s.clipboard_write = .Some(text)
+            s.copied = .Some(key)
+            s.copy_generation += 1
+            cmds.after(std.time.millis(2000), .ClearCopy(s.copy_generation))
+        }
+        .Rewind(turn) => if s.model.active is .Some(thread) { s.enqueue(.To { thread, ask: .Undo { from: .Some(turn) } }) }
+        .FindOpen => {
+            if s.model.active is .Some && s.center_width() > 0.0 {
+                if s.find is .None { s.find = .Some(Find {}) }
+                cmds.focus(find_field_id())
+            }
+        }
+        .FindQuery(query) => s.find_words(query)
+        .FindNext(back) => s.find_next(back)
+        .FindClose => { s.find = .None; cmds.focus(composer_id()) }
+        .ClearCopy(generation) => if generation == s.copy_generation { s.copied = .None }
         .CopyText(text) => {
             s.clipboard_write = .Some(text)
-            s.toast = .Some(.Good("Copied"))
+            s.say(.Good("Copied"))
         }
 
         // --- Composer & editing ---
-        .ComposerInput(ev) => s.on_composer_input(ev, mut cmds)
-        .Send { hurry } => s.submit_prompt(hurry, mut cmds)
+        .ComposerInput { ev, spot } => s.on_composer_input(ev, spot, mut cmds)
+        .TypeAhead(ch) => {
+            s.composer_focused = true
+            cmds.focus(composer_id())
+            s.type_text(std.text.from_scalar(ch))
+        }
+        .Send { hurry } => { s.tail.following = true; s.submit_prompt(hurry, mut cmds) }
         .StopTurn => {
             if s.model.active is .Some(thread) { s.enqueue(.To { thread, ask: .Stop {} }) }
         }
@@ -74,15 +121,31 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RemoveAttachment(idx) => {
             if idx < s.editor.pills.len() {
-                let p = s.editor.pills[idx]
-                let _ = s.editor.replace(p.start, p.end, "")
+                let p = s.editor.pills[idx].clone()
+                if s.editor.replace(p.start, p.end, "") { s.say(.Good("Removed ${p.target.label()}"), .Some(.Prompt { rev: s.editor.doc.rev(), gone: .Some(p.target) })) }
+                s.type_done()
             }
+            // An undo from the keyboard brings it back, too.
+            cmds.focus(composer_id())
         }
-        .AttachFile(path) => s.attach_target(.File { path })
+        .BrowseFiles => {
+            let _ = s.editor.insert(if s.editor.caret() == 0 { "@" } else { " @" })
+            s.sync_mentions()
+            cmds.focus(composer_id())
+        }
+        .StartCommand => if s.editor.is_empty() { s.type_text("/"); cmds.focus(composer_id()) } else { s.open_menu(.Commands); cmds.focus(picker_field_id()) }
+        .ClearDraft => {
+            if !s.editor.is_empty() && s.editor.replace(0, s.editor.text().len(), "") {
+                s.type_done()
+                s.say(.Good("Draft cleared"), .Some(.Prompt { rev: s.editor.doc.rev(), gone: .None }))
+            }
+            cmds.focus(composer_id())
+        }
+        .HistoryQuery(query) => { s.lookup = Lookup { query } }
+        .HistoryMove(up) => s.move_lookup(up)
+        .HistoryChoose(at) => { s.choose_history(at); cmds.focus(composer_id()) }
         .InlineChoose(idx) => s.choose_inline_row(idx, mut cmds)
         .PasteText(text) => s.paste_into_active(text)
-        .RequestPaste => { s.want_paste = true }
-        .RecallPrompt(older) => s.recall(older)
         .FocusComposer => { s.composer_focused = true; cmds.focus(composer_id()) }
 
         // --- Questions / permissions ---
@@ -131,6 +194,8 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.picker.take() is .Some(p) { p.turn(items, dy); s.picker = .Some(p) }
         }
         .PickerSubmit => { s.submit_picker(mut cmds); if s.picker is .None { cmds.focus(composer_id()) } }
+        .SetEffort(value) => s.set_effort(value)
+        .StepEffort { harder } => s.step_effort(harder)
         .DismissPicker => { s.picker = .None; cmds.focus(composer_id()) }
 
         // --- Git review & deeds ---
@@ -139,6 +204,10 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.review.cursor != row { s.diff_full = false }
             s.review.cursor = row
         }
+        .ReviewFilter(text) => { s.review.filter = text }
+        .ToggleReviewDir(dir) => s.review.toggle_dir(dir)
+        .ToggleFold(id) => s.review.toggle_fold(id)
+        .ToggleSplitDiff => { s.review.split_diff = !s.review.split_diff }
         .OpenCommit(info) => {
             s.review.commit = .Some(info)
             s.review.shown = .Nothing
@@ -152,12 +221,12 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.look_diff()
         }
         .ToggleTick(path) => {
-            if !s.review.toggle_tick(path) { s.toast = .Some(.Bad("Nothing to commit in $path")) }
+            if !s.review.toggle_tick(path) { s.say(.Bad("Nothing to commit in $path")) }
         }
         .QuoteLine(ql) => {
             let text = viz.session.content.format_quote([ql])
             s.append_quote(text)
-            s.toast = .Some(.Good("Quoted into composer"))
+            s.say(.Good("Quoted into composer"))
         }
         .GitNextStep => s.git_next_step()
         .GitCommitOpen => s.open_commit_drawer()
@@ -199,6 +268,31 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.look_again()
         }
         .ToggleDiffFull => { s.diff_full = !s.diff_full }
+
+        // --- Embedded terminal ---
+        .ToggleTerminal => {
+            let next: InspectorTab = if s.inspector is .Terminal { .Closed } else { .Terminal }
+            s.set_inspector(next)
+            if next is .Terminal { cmds.focus(terminal_pane_id()) } else { cmds.focus(composer_id()) }
+        }
+        .TerminalInput(ev) => s.on_terminal_input(ev)
+        .TerminalOutput(bytes) => s.on_terminal_output(bytes)
+        .TerminalExited(code) => {
+            s.terminal.running = false
+            s.terminal.exited = .Some(code)
+        }
+        .TerminalPaste(text) => {
+            let actions: Vec<ui.terminal.PaneAction> = []
+            let now_ns = (std.num.max(0i64, s.now.ms)).to_u64() * 1_000_000u64
+            s.terminal.pane.handle_input(.Paste(text), now_ns, mut actions)
+            if s.terminal.pane.has_pending_snapshot() { s.terminal.pane.flush_snapshot() }
+            s.apply_terminal_actions(actions)
+        }
+        .TerminalRestart => {
+            s.restart_terminal()
+            cmds.focus(terminal_pane_id())
+        }
+        .TerminalTick => s.on_terminal_tick()
     }
 }
 
@@ -215,6 +309,7 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
             s.offline = false
             s.images.broken.clear()
             s.sync_wanted_images()
+            s.enqueue(.Bots)
             s.enqueue(.Usage)
             s.enqueue(.Timers)
             s.enqueue(.Catalogue {})
@@ -227,13 +322,14 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
             s.offline = false
             if update is .In { thread, event: .Notice { severity, title, description } } {
                 if s.model.active != .Some(thread) { return }
-                s.toast = .Some(viz.session.client.notice_toast(severity, title, description))
+                s.say(viz.session.client.notice_toast(severity, title, description))
                 return
             }
             if update is .CatalogueChanged { on, revision } {
                 if s.model.catalogue_stale(on, revision) { s.enqueue(.Catalogue { on: on.clone() }) }
                 return
             }
+            if update is .Bots { s.enqueue(.Bots); return }
             if update is .TimersChanged {
                 s.enqueue(.Timers)
                 return
@@ -249,7 +345,7 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
                         s.review.stale = true
                         if s.inspector is .Git && !s.git_in_flight { s.look_again() }
                     }
-                    s.asking = viz.session.client.sync_asking(s.asking, s.model, true)
+                    s.asking = viz.session.client.sync_asking(s.asking, s.model)
                     s.reconcile_lost_prompt()
                     s.sync_wanted_images()
                 }
@@ -261,6 +357,9 @@ priv fn App.on_stream(mut s: App, ev: viz.session.driver.StreamEvent) {
 }
 
 priv fn App.on_answered(mut s: App, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: viz.session.client.After, seq: u64) {
+    if request is .CreateBot { .. } | .UpdateBot { .. } | .DeleteBot { .. } { s.bot_busy = false }
+    if request is .Bot { .. } && seq != s.bot_seq { return }
+    s.settle_effort(request)
     if s.doing == .Some(request.clone()) { s.doing = .None }
     if request is .To { ask: .Checkout { .. }, .. } && seq == s.checkout_seq { s.git_in_flight = false }
     if request is .To { thread, ask: .Show { before: .Some(_) } } && s.model.active == .Some(thread) {
@@ -304,11 +403,40 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
                     s.review.shown = .Trouble(why.clone())
                 }
             }
-            .Create { .. } => { s.creating_draft = .None; s.toast = .Some(.Bad(why.clone())) }
+            .Create { .. } => { s.creating_draft = .None; s.say(.Bad(why.clone())) }
             _ => {
                 if s.wanted is .Some((_, asked)) && asked == request { s.wanted = .None }
-                s.toast = .Some(.Bad(why.clone()))
+                s.say(.Bad(why.clone()))
             }
+        }
+        .Bots { bots } => {
+            s.bots = bots.clone()
+            if s.bot_name is .Some(name) && !s.bot_modal && s.inspector is .Bot {
+                if !bots.any({ b => b.name == name }) { s.inspector = .Closed; s.bot_name = .None; s.bot_form = .None }
+                else { s.reload_bot(name.clone()) }
+            }
+        }
+        .Bot { bot, identity, memory } => {
+            if request is .Bot { .. } {
+                if s.bot_name == .Some(bot.name.clone()) && !s.bot_modal {
+                    s.bot_form = .Some(BotForm.from_bot(bot, identity, memory))
+                }
+            } else {
+                s.bot_modal = false
+                s.bot_form = .None
+                s.enqueue(.Threads)
+                s.enqueue(.Bots)
+                s.open_bot(bot)
+            }
+        }
+        .Done if request is .DeleteBot { .. } => {
+            s.bot_modal = false
+            s.bot_deleting = false
+            s.bot_form = .None
+            s.bot_name = .None
+            s.inspector = .Closed
+            s.enqueue(.Bots)
+            s.enqueue(.Threads)
         }
         .Threads { threads, silent } => {
             s.model.replace_threads(threads, silent)
@@ -340,7 +468,7 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
             if seq != 0 && seq != s.show_seq { return }
             s.model.opened(reply)
             s.recalled = .None
-            s.asking = viz.session.client.sync_asking(s.asking, s.model, true)
+            s.asking = viz.session.client.sync_asking(s.asking, s.model)
             s.reconcile_lost_prompt()
             s.reconcile_lost_followup()
             s.sync_wanted_images()
@@ -366,20 +494,23 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
         .Hits { hits, silent } => {
             let missed = if silent.is_empty() { "" } else { "${std.text.join(["$m" for m in silent], ", ")} offline" }
             if hits.is_empty() {
-                s.toast = .Some(.Bad(if missed.is_empty() { "No matches" } else { "No matches ($missed)" }))
+                s.say(.Bad(if missed.is_empty() { "No matches" } else { "No matches ($missed)" }))
                 return
             }
             s.open_menu(.Results { hits: hits.clone() })
-            if !missed.is_empty() { s.toast = .Some(.Bad(missed)) }
+            if !missed.is_empty() { s.say(.Bad(missed)) }
         }
         .Unsent { prompt } => {
             if request is .To { thread, .. } && s.model.active == .Some(thread) { s.bring_back(prompt) }
         }
         .Done => {
-            s.toast = if request is .To { thread, ask: .Set { .. } } && s.model.active == .Some(thread) && s.model.running_since() is .Some {
-                .Some(.Good("Applies on next turn"))
-            } else { .None }
-            if request is .To { ask: .Archive { archived: true } | .Delete, .. } { s.enqueue(.Threads); return }
+            if request is .To { thread, ask: .Set { .. } } && s.model.active == .Some(thread) && s.model.running_since() is .Some { s.say(.Good("Applies on next turn")) }
+            if request is .To { thread, ask: .Archive { archived } } {
+                if archived { s.say(.Good("Thread archived"), .Some(.Archived(thread))) }
+                s.enqueue(.Threads)
+                return
+            }
+            if request is .To { ask: .Delete, .. } { s.enqueue(.Threads); return }
             if after == .ClearComposer && request is .To { thread, ask: .Send { prompt, .. } } {
                 if s.model.active == .Some(thread) && s.editor.text() == prompt {
                     s.editor.clear()
@@ -403,11 +534,11 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
         }
         .Undone { prompt, restored } => {
             if request is .To { thread, .. } && s.model.active == .Some(thread) && s.editor.is_empty() { s.editor.load(prompt) }
-            s.toast = .Some(.Good("Undone: ${restored.summary()}"))
+            s.say(.Good("Undone: ${restored.summary()}"))
         }
         .Redone { prompt, restored } => {
             if request is .To { thread, .. } && s.model.active == .Some(thread) && s.editor.text() == prompt.text { s.editor.clear() }
-            s.toast = .Some(.Good("Redone: ${restored.summary()}"))
+            s.say(.Good("Redone: ${restored.summary()}"))
         }
         .Catalogue { catalogue } => if request is .Catalogue { on } {
             s.see_catalogue(on, catalogue)
@@ -444,12 +575,15 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
         }
         .Usage { quotas } => { s.model.quotas = quotas.clone() }
         .Timers { timers, .. } => s.model.see_timers(timers.clone())
-        .Settings { .. } | .Harnesses { .. } | .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Calling { .. } | .Found { .. } => {}
+        .Settings { .. } | .Harnesses { .. } | .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Calling { .. } | .Found { .. } | .Bots { .. } | .Bot { .. } => {}
     }
 }
 
+/// Said when nobody knows what became of a request, until that is known.
+priv const IN_DOUBT: str = "viz didn't answer. That may have worked"
+
 priv fn App.on_lost(mut s: App, request: viz.protocol.Request, after: viz.session.client.After) {
-    s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
+    s.say(.Bad(IN_DOUBT))
     match viz.session.client.look_after(request, after, s.model) {
         .Harmless => return
         .Folder => { s.review.stale = true; return }
@@ -463,7 +597,7 @@ priv fn App.reconcile_lost_prompt(mut s: App) {
     if viz.session.client.resolve_lost_prompt(u, s.model) is .Some(text) {
         if s.editor.text() == text { s.editor.clear() }
         s.unsure = .None
-        s.toast = .None
+        s.toasts.unsay(IN_DOUBT)
     }
 }
 
@@ -472,6 +606,6 @@ priv fn App.reconcile_lost_followup(mut s: App) {
     if !(u is .Followup { .. }) { return }
     let restored = viz.session.client.resolve_lost_followup(u, s.model)
     s.unsure = .None
-    s.toast = .None
+    s.toasts.unsay(IN_DOUBT)
     if restored is .Some(prompt) { s.bring_back(prompt) }
 }

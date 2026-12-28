@@ -1,10 +1,12 @@
 /// What bots do beyond their own thread: writing to their owner, to each other and to people on Discord.
 namespace viz.workspace
 
-/// Gives a bot a message from outside viz. One that is no longer set up hears nothing.
+/// Gives a bot a message from outside viz. One that is disabled or removed hears nothing.
 pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: str, source: viz.connector.Source, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
+    let .Some(stored) = viz.store.bot(bot)? else { return }
+    if !stored.enabled { return }
     if viz.store.bot_thread(bot)? is .Some(thread) { w.deliver(thread.id, prompt, .Some(source.clone()), now)? }
 }
 
@@ -88,4 +90,236 @@ fn Workspace.tell_person(mut w: Workspace, from: Option<viz.types.BotName>, sour
         let action = viz.connector.discord.Action.Reply { channel: post.channel, message: post.message, text: text.clone() }
         w.posts.push(Post { bot: bot.clone(), message: .Do(viz.connector.Call { id: .None, action }) })
     }
+}
+
+/// Converts a stored bot into its client-facing representation (masking any inline Discord token).
+pub fn Workspace.bot_view(w: Workspace, stored: viz.store.StoredBot) -> viz.protocol.Bot needs { sql.Db } fails { sql.Error } {
+    let thread: Option<viz.types.ThreadId> = viz.store.bot_thread(stored.name)?.map({ move t => t.id })
+    viz.protocol.Bot {
+        name: stored.name.clone(),
+        harness: stored.harness.clone(),
+        workspace: stored.workspace.clone(),
+        enabled: stored.enabled,
+        discord: stored.discord.clone().map({ move d => d.masked() }),
+        schedules: stored.schedules.clone(),
+        thread,
+        discord_connected: stored.enabled && w.on_discord.contains(stored.name),
+        problem: w.bot_problems.get_cloned(stored.name),
+    }
+}
+
+/// Lists every bot stored on this daemon.
+fn Workspace.list_bots(w: Workspace) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let out: Vec<viz.protocol.Bot> = []
+    for stored in viz.store.bots()? { out.push(w.bot_view(stored)?) }
+    .Bots { bots: out }
+}
+
+/// Looks up one bot by name; the daemon populates `identity` and `memory` from its workspace on disk.
+fn Workspace.get_bot(w: Workspace, name: viz.types.BotName) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(stored) = viz.store.bot(name)? else { return refused("no bot is called $name") }
+    .Bot { bot: w.bot_view(stored)?, identity: "", memory: "" }
+}
+
+priv fn Workspace.pick_bot_harness(w: Workspace, named: Option<viz.types.HarnessName>) -> std.Result<viz.types.HarnessName, str> {
+    let chosen: viz.types.HarnessName = match named {
+        .Some(h) => h.clone()
+        .None => match w.default_harness {
+            .Some(d) => d.clone()
+            .None => if w.harnesses.len() == 1 {
+                w.harnesses.keys_view()[0].clone()
+            } else {
+                return .Err("choose a harness (no default harness is configured)")
+            }
+        }
+    }
+    if !w.harnesses.contains(chosen) { return .Err("undefined harness \"$chosen\"") }
+    .Ok(chosen)
+}
+
+priv fn validate_schedules(schedules: [viz.protocol.BotSchedule]) -> Option<str> {
+    let seen: Vec<str> = []
+    for s in schedules {
+        if std.text.trim(s.name).is_empty() { return .Some("schedule name must not be empty") }
+        if std.text.trim(s.prompt).is_empty() { return .Some("schedule \"${s.name}\": prompt must not be empty") }
+        if seen.contains(s.name) { return .Some("duplicate schedule name \"${s.name}\"") }
+        seen.push(s.name.clone())
+    }
+    .None
+}
+
+priv fn validate_bot_discord(discord: Option<viz.protocol.BotDiscord>) -> Option<str> {
+    let .Some(d) = discord else { return .None }
+    if d.users.is_empty() { return .Some("discord.users must include at least one allowed user id") }
+    match d.token {
+        .Env { name } => if std.text.trim(name).is_empty() { return .Some("discord token env name must not be empty") }
+        .File { path } => if std.text.trim(path).is_empty() { return .Some("discord token file path must not be empty") }
+        .Inline { value } => if std.text.trim(value).is_empty() { return .Some("discord token must not be empty") }
+    }
+    .None
+}
+
+/// Synchronizes a bot thread's repeating timers with its configured schedules.
+pub fn reconcile_bot_schedules(
+    thread: viz.types.ThreadId, enabled: bool, schedules: [viz.protocol.BotSchedule], zone: time.TimeZone, now: viz.types.Moment,
+) needs { sql.Db } fails { sql.Error } {
+    if !enabled {
+        viz.store.delete_repeating_timers(thread)?
+        return
+    }
+    for timer in viz.store.timers()? {
+        if timer.thread != thread { continue }
+        let .Some(repeat) = timer.repeat else { continue }
+        let kept = schedules.any({ s => s.name == repeat.name && s.cron == repeat.cron })
+        if !kept { let _ = viz.store.delete_timer(timer.id)? }
+    }
+    for s in schedules {
+        let .Some(due_at) = s.cron.next(zone, now) else { continue }
+        viz.store.set_schedule(thread, s.name, s.cron, due_at, s.prompt)?
+    }
+}
+
+/// Creates a persistent bot in state, along with its thread and schedules.
+fn Workspace.create_bot(mut w: Workspace, spec: viz.protocol.BotSpec, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let raw_name = "${spec.name}"
+    if !viz.types.is_name(raw_name) {
+        return refused("bot name \"$raw_name\" must be 1-64 characters from a-z, A-Z, 0-9, '-', '_', and not begin with '-'")
+    }
+    if viz.store.bot(spec.name)? is .Some { return refused("a bot called ${spec.name} already exists") }
+    let harness = match w.pick_bot_harness(spec.harness) {
+        .Ok(h) => h
+        .Err(why) => return refused(why)
+    }
+    if validate_schedules(spec.schedules) is .Some(why) { return refused(why) }
+    if validate_bot_discord(spec.discord) is .Some(why) { return refused(why) }
+    let workspace = match spec.workspace {
+        .Some(path) if !std.text.trim(path).is_empty() => path.clone()
+        _ => "${w.home}/bots/${spec.name}"
+    }
+    let stored = viz.store.StoredBot {
+        name: spec.name.clone(),
+        harness: harness.clone(),
+        workspace: workspace.clone(),
+        enabled: spec.enabled,
+        discord: spec.discord.clone(),
+        schedules: spec.schedules.clone(),
+        created_at: now,
+        updated_at: now,
+    }
+    viz.store.create_bot(stored)?
+    let thread = match viz.store.bot_thread(spec.name)? {
+        .Some(found) => {
+            if found.harness != harness { viz.store.change_harness(found.id, harness)? }
+            if found.cwd != workspace { viz.store.update_bot_workspace(found.id, workspace)? }
+            found.id
+        }
+        .None => viz.store.create_thread(viz.store.NewThread {
+            title: "${spec.name}",
+            repo: workspace.clone(),
+            cwd: workspace.clone(),
+            harness: harness.clone(),
+            bot: .Some(spec.name.clone()),
+        }, now)?
+    }
+    reconcile_bot_schedules(thread, stored.enabled, stored.schedules, w.zone, now)?
+    if spec.identity is .Some || spec.memory is .Some {
+        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), identity: spec.identity.clone(), memory: spec.memory.clone() })
+    }
+    w.bots_dirty = true
+    w.thread_changed(thread)?
+    w.timers_changed()
+    w.updates.push(.Bots)
+    .Bot { bot: w.bot_view(stored)?, identity: "", memory: "" }
+}
+
+/// Updates an existing bot's operational state, workspace files, schedules, and thread.
+fn Workspace.update_bot(mut w: Workspace, spec: viz.protocol.BotSpec, now: viz.types.Moment) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(existing) = viz.store.bot(spec.name)? else { return refused("no bot is called ${spec.name}") }
+    let harness = match w.pick_bot_harness(if spec.harness is .Some { spec.harness.clone() } else { .Some(existing.harness.clone()) }) {
+        .Ok(h) => h
+        .Err(why) => return refused(why)
+    }
+    if validate_schedules(spec.schedules) is .Some(why) { return refused(why) }
+    let discord: Option<viz.protocol.BotDiscord> = match spec.discord {
+        .None => .None
+        .Some(d) => {
+            let token: viz.protocol.BotToken = match d.token {
+                .Inline { value } if spec.keep_token && std.text.trim(value).is_empty() => match existing.discord {
+                    .Some(old) => old.token.clone()
+                    .None => d.token.clone()
+                }
+                other => other.clone()
+            }
+            .Some(viz.protocol.BotDiscord { token, ..d.clone() })
+        }
+    }
+    if validate_bot_discord(discord) is .Some(why) { return refused(why) }
+    let workspace = match spec.workspace {
+        .Some(path) if !std.text.trim(path).is_empty() => path.clone()
+        _ => existing.workspace.clone()
+    }
+    let updated = viz.store.StoredBot {
+        name: existing.name.clone(),
+        harness: harness.clone(),
+        workspace: workspace.clone(),
+        enabled: spec.enabled,
+        discord,
+        schedules: spec.schedules.clone(),
+        created_at: existing.created_at,
+        updated_at: now,
+    }
+    let _ = viz.store.update_bot(updated)?
+    let thread = match viz.store.bot_thread(spec.name)? {
+        .Some(found) => {
+            if found.harness != harness { viz.store.change_harness(found.id, harness)? }
+            if found.cwd != workspace {
+                viz.store.update_bot_workspace(found.id, workspace)?
+                w.forgetful.push(found.id)
+            }
+            found.id
+        }
+        .None => viz.store.create_thread(viz.store.NewThread {
+            title: "${spec.name}",
+            repo: workspace.clone(),
+            cwd: workspace.clone(),
+            harness: harness.clone(),
+            bot: .Some(spec.name.clone()),
+        }, now)?
+    }
+    reconcile_bot_schedules(thread, updated.enabled, updated.schedules, w.zone, now)?
+    if spec.identity is .Some || spec.memory is .Some {
+        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), identity: spec.identity.clone(), memory: spec.memory.clone() })
+    }
+    w.bots_dirty = true
+    w.thread_changed(thread)?
+    w.timers_changed()
+    w.updates.push(.Bots)
+    .Bot { bot: w.bot_view(updated)?, identity: "", memory: "" }
+}
+
+/// Deletes a bot from state, cancels its schedules, and detaches or deletes its thread.
+fn Workspace.delete_bot(mut w: Workspace, name: viz.types.BotName, delete_thread: bool) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(_) = viz.store.bot(name)? else { return refused("no bot is called $name") }
+    let _ = viz.store.delete_bot(name)?
+    if viz.store.bot_thread(name)? is .Some(found) {
+        viz.store.delete_repeating_timers(found.id)?
+        if delete_thread {
+            let _ = viz.store.delete_thread(found.id)?
+            w.updates.push(.Deleted { thread: found.id })
+        } else {
+            viz.store.detach_bot_thread(found.id)?
+            w.thread_changed(found.id)?
+        }
+        w.forgetful.push(found.id)
+    }
+    w.bots_dirty = true
+    w.timers_changed()
+    w.updates.push(.Bots)
+    .Done
 }

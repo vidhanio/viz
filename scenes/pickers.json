@@ -1,0 +1,182 @@
+{
+  "now_ms": 1798459200000,
+  "dir": "/projects/atlas",
+  "overlay": "models",
+  "active": 41,
+  "catalogue": {
+    "revision": 1,
+    "preferred": "codex",
+    "offers": [
+      {
+        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "GPT-5.4",
+            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      },
+      {
+        "harness": { "id": "claude", "name": "Claude Code", "brand": "claude" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "Opus 4.6",
+            "choices": [{"value": "Opus 4.6", "name": "Opus 4.6"}, {"value": "Sonnet 4.6", "name": "Sonnet 4.6"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      },
+      {
+        "harness": { "id": "opencode", "name": "OpenCode", "brand": "opencode" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "Kimi K2.5",
+            "choices": [{"value": "Kimi K2.5", "name": "Kimi K2.5"}, {"value": "GLM-5", "name": "GLM-5"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      },
+      {
+        "harness": { "id": "deepseek", "name": "DeepSeek", "brand": "dsh" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "DeepSeek V3",
+            "choices": [
+              { "value": "DeepSeek V3", "name": "DeepSeek V3" },
+              { "value": "DeepSeek R1", "name": "DeepSeek R1" }
+            ],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      }
+    ],
+    "machines": ["studio"]
+  },
+  "threads": [
+    {
+      "id": 41,
+      "title": "Smooth chart updates",
+      "repo": "/projects/atlas",
+      "cwd": "/projects/atlas",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [
+        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
+        { "key": "effort", "value": "High", "name": "High" },
+        { "key": "mode", "value": "Build", "name": "Build" }
+      ],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    }
+  ],
+  "turns": [
+    {
+      "turn": {
+        "id": 2,
+        "prompt": "What happens when the chart gets very narrow?",
+        "started_at": 1798459020000,
+        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
+      },
+      "entries": [
+        {
+          "kind": "text",
+          "text": "Labels wrap at word boundaries. Long identifiers like `monthly_active_subscriptions_by_region` should still fit, including next to Αθήνα and Montréal."
+        }
+      ]
+    }
+  ]
+}

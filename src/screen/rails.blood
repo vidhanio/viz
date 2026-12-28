@@ -1,26 +1,30 @@
 namespace viz.screen
 
-fn sign_of(sign: viz.session.client.ThreadSign) -> (str, ui.tokens.Ink) {
+fn sign_of(sign: viz.session.ThreadSign) -> (str, ui.tokens.Ink) {
     match sign {
         .Offline => ("○", .Faint)
         .Waiting => ("?", .Accent)
-        .Running => (viz.session.client.SPINNER[0].clone(), .Warn)
+        .Running => (viz.session.client.spinner(), .Warn)
         .Failed => ("×", .Danger)
-        .Idle => ("•", .Faint)
+        .Idle => (QUIET, .Faint)
     }
 }
+
+/// The mark of a thread that wants nothing. It keeps titles in line with those that have one.
+const QUIET: str = " "
 
 /// One row of a pane beside the conversation.
 enum Fact {
     Blank
-    Head { text: str, ink: ui.tokens.Ink = .Text }
+    /// The name of a section, with a rule to the edge.
+    Head { text: str, ink: ui.tokens.Ink = .Quiet, tail: str = "" }
     Title { mark: str, meaning: ui.tokens.Ink, text: str, ink: ui.tokens.Ink = .Quiet, bold: bool = false, tail: str = "" }
-    /// One background item: what it is, how long it has run, and a stop mark when the harness allows it.
-    Work { mark: str, text: str, elapsed: str, can_stop: bool }
-    /// One planned timer: when it is due, what it says, and a cancel mark when it can be cancelled here.
-    Schedule { due: str, text: str, can_cancel: bool }
-    /// One subscription window: its name, used percent, and reset countdown when known.
-    Meter { window: str, used: viz.usage.Percent, reset: str }
+    /// One background item: what it is, how long it has run, and a stop action on `×` only.
+    Work { mark: str, text: str, elapsed: str, stop: Option<Goal> }
+    /// One planned timer: when it is due, what it says, and a cancel action on `×` only.
+    Schedule { due: str, text: str, cancel: Option<Goal> }
+    /// One subscription window: its name, used percent, and reset countdown when known. The bar gets `room` cells.
+    Meter { window: str, used: viz.usage.Percent, reset: str, room: u64 }
     Note { text: str, ink: ui.tokens.Ink = .Faint }
     Stat { key: str, value: str }
     Bar { permille: u64 }
@@ -35,6 +39,7 @@ enum Goal {
     More
     StopWork { kind: viz.tool.WorkKind, id: str }
     CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
+    Bot(BotDeed)
 }
 
 /// Rows that belong together, and are clicked as one.
@@ -43,19 +48,19 @@ struct Part { rows: Vec<Fact>, goal: Option<Goal> = .None, picked: bool = false,
 /// Moves a pane by hand. Drawing keeps it from going past the end.
 fn Pane.scroll(mut p: Pane, way: Way, rows: u64) { p.top = if way == .Up { std.u64.saturating_sub(p.top, rows) } else { p.top + rows } }
 
-priv fn rows_of(parts: [Part]) -> u64 {
+fn rows_of(parts: [Part]) -> u64 {
     let n = 0u64
     for part in parts { n += part.rows.len() }
     n
 }
 
 /// Which ways there is more to see than `height` rows of `count`.
-priv fn more(top: u64, count: u64, height: u64) -> str {
+fn more(top: u64, count: u64, height: u64) -> str {
     match (top > 0, top + height < count) { (true, true) => "↕", (true, false) => "↑", (false, true) => "↓", (false, false) => "" }
 }
 
 /// Draws the `height` rows of `parts` that follow the first `top`.
-priv fn rail(mut motion: Motion, parts: [Part], mut v: tui.View<Msg>, top: u64, height: u64, pad: u64) {
+fn rail(pane: str, mut motion: Motion, parts: [Part], mut v: tui.View<Msg>, top: u64, height: u64, pad: u64) {
     let at = 0u64
     v.col(width: .Fill, height: cells(height), clip: true) { v =>
         for i in 0..parts.len() {
@@ -66,8 +71,10 @@ priv fn rail(mut motion: Motion, parts: [Part], mut v: tui.View<Msg>, top: u64, 
             let to = std.num.min(at, top + height)
             if from >= to { continue }
             let ground = if part.picked { v.theme.selected } else { v.theme.raised }
-            v.col_keyed("part-$i", width: .Fill, height: cells(to - from), padding: tui.Insets { left: (pad + part.indent).to_u8(), right: pad.to_u8() },
-                background: ground, hover_background: if part.goal is .Some { v.theme.selected } else { ground }) { v =>
+            // The open one has a bar at its side, which shows without colours too.
+            let left = pad + part.indent - if part.picked { 1 } else { 0 }
+            v.col_keyed("$pane-part-$i", width: .Fill, height: cells(to - from), padding: tui.Insets { left: left.to_u8(), right: pad.to_u8() },
+                border: if part.picked { .LeftThick } else { .None }, border_color: ink(v, .Accent), background: ground, hover_background: if part.goal is .Some { v.theme.selected } else { ground }) { v =>
                 for row in part.rows[from - start..to - start] { paint_row(mut motion, mut v, row) }
             }
             if part.goal is .Some(goal) {
@@ -77,6 +84,7 @@ priv fn rail(mut motion: Motion, parts: [Part], mut v: tui.View<Msg>, top: u64, 
                     .More => .More
                     .StopWork { kind, id } => .StopWork { kind, id: id.clone() }
                     .CancelTimer { timer, machine } => .CancelTimer { timer, machine: machine.clone() }
+                    .Bot(deed) => .Bot(deed.clone())
                 })
             }
         }
@@ -86,45 +94,52 @@ priv fn rail(mut motion: Motion, parts: [Part], mut v: tui.View<Msg>, top: u64, 
 priv fn paint_row(mut motion: Motion, mut v: tui.View<Msg>, row: Fact) {
     match row {
         .Blank => blank(mut v)
-        .Head { text, ink } => label(mut v, text, ink, true)
+        .Head { text, ink: meaning, tail } => v.row(width: .Fill, height: cells(1), gap: 1) { v =>
+            v.text(text, foreground: ink(v, meaning), bold: true)
+            v.divider(foreground: v.theme.selected)
+            if !tail.is_empty() { v.text(tail, foreground: ink(v, .Accent), bold: true) }
+        }
         .Title { mark, meaning, text, ink: colour, bold, tail } => v.row(width: .Fill, height: cells(1)) { v =>
             motion.mark(mut v, mark, meaning)
             label(mut v, text, colour, bold)
             if !tail.is_empty() { v.text(" $tail", foreground: ink(v, .Faint)) }
         }
-        .Work { mark, text, elapsed, can_stop } => v.row(width: .Fill, height: cells(1)) { v =>
+        .Work { mark, text, elapsed, stop } => v.row(width: .Fill, height: cells(1)) { v =>
             v.text("$mark ", foreground: ink(v, .Warn))
             label(mut v, text, .Text)
             v.text(" $elapsed", foreground: ink(v, .Faint))
-            if can_stop { v.text(" ×", foreground: ink(v, .Danger)) }
+            if stop is .Some(.StopWork { kind, id }) {
+                v.row_keyed("stop-$id", height: cells(1), hover_background: v.theme.selected) { v =>
+                    v.text(" ×", foreground: ink(v, .Danger))
+                }
+                v.on_click(.StopWork { kind, id: id.clone() })
+            }
         }
-        .Schedule { due, text, can_cancel } => v.row(width: .Fill, height: cells(1)) { v =>
+        .Schedule { due, text, cancel } => v.row(width: .Fill, height: cells(1)) { v =>
             v.text("• ", foreground: ink(v, .Accent))
             v.text("$due ", foreground: ink(v, .Faint))
             label(mut v, text, .Text)
-            if can_cancel { v.text(" ×", foreground: ink(v, .Danger)) }
-        }
-        .Meter { window, used, reset } => v.row(width: .Fill, height: cells(1)) { v =>
-            v.text("$window ", foreground: ink(v, .Faint))
-            let tone = limit_ink(used)
-            v.progress(
-                width: cells(5),
-                foreground: ink(v, if tone is .Quiet { .Accent } else { tone }),
-                track_color: v.theme.selected,
-                permille: used.to_u16() * 10,
-            )
-            v.text(" ${used}%", foreground: ink(v, tone))
-            if !reset.is_empty() {
-                v.spacer(.Fill, cells(1))
-                v.text("↻$reset", foreground: ink(v, .Faint))
+            if cancel is .Some(.CancelTimer { timer, machine }) {
+                v.row_keyed("cancel-$timer", height: cells(1), hover_background: v.theme.selected) { v =>
+                    v.text(" ×", foreground: ink(v, .Danger))
+                }
+                v.on_click(.CancelTimer { timer, machine: machine.clone() })
             }
+        }
+        .Meter { window, used, reset, room } => v.row(width: .Fill, height: cells(1)) { v =>
+            // Every column has the room its longest text needs, so the numbers line up and nothing runs into the next.
+            let tone = limit_ink(used)
+            v.text(window, width: cells(3), foreground: ink(v, .Faint))
+            v.progress(width: cells(room), foreground: ink(v, if tone is .Quiet { .Accent } else { tone }), track_color: v.theme.selected, permille: used.to_u16() * 10)
+            v.text("${used}%", width: cells(5), align: .End, foreground: ink(v, tone))
+            v.text(if reset.is_empty() { "" } else { "↻$reset" }, width: cells(RESET), align: .End, foreground: ink(v, .Faint))
         }
         .Note { text, ink } => label(mut v, text, ink)
         .Stat { key, value } => v.row(width: .Fill, height: cells(1)) { v =>
             v.text("$key ", foreground: ink(v, .Faint))
             v.text_untrusted(value, width: .Fill, align: .End, foreground: ink(v, .Text))
         }
-        .Bar { permille } => v.progress(foreground: ink(v, if permille >= viz.session.client.NEARLY_FULL_PERCENT * 10 { .Danger } else { .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
+        .Bar { permille } => v.progress(width: .Fill, foreground: ink(v, match viz.session.client.limit_tone(viz.usage.Percent.check(permille / 10) ?? 100) { .Danger => .Danger, .Warn => .Warn, .Normal => .Accent }), track_color: v.theme.selected, permille: permille.to_u16())
         .Text(line) => paint_line(mut v, line, Pictures {}, 0, 0, 0, v.theme.raised)
     }
 }
@@ -135,9 +150,13 @@ priv fn Screen.agent_parts(s: Screen) -> Vec<Part> {
     let list = viz.session.client.sidebar(s.model, s.dir)
     for group in list.groups {
         let head: Vec<Fact> = [.Blank]
-        head.push(.Head { text: group.section.label(), ink: if group.section is .NeedsYou { .Accent } else { .Faint } })
+        // Bots have a section of their own.
+        let own = [row.index for row in group.rows if s.model.threads[row.index].bot is .None]
+        if own.is_empty() { continue }
+        head.push(.Head { text: group.section.label(), ink: if group.section is .NeedsYou { .Accent } else { .Quiet } })
         parts.push(Part { rows: head })
         for row in group.rows {
+            if !own.contains(row.index) { continue }
             let thread = s.model.threads[row.index]
             let picked = s.model.active == .Some(thread.id)
             let (mark, meaning) = sign_of(if s.offline { .Offline } else { row.sign })
@@ -173,42 +192,79 @@ priv fn Screen.reveal(mut s: Screen, parts: [Part], height: u64) {
     }
 }
 
-/// Whether every tab already has a row in this list.
+/// The fewest rows the threads keep before what is under them scrolls along.
+priv const THREAD_ROWS: u64 = 8
+
+/// Draws the list, with the bots and the limits under it. Returns whether every tab already has a row in it.
 fn agents(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) -> bool {
-    let parts = s.agent_parts()
-    parts.append_move(usage_parts(s.model.quotas, s.now))
-    let count = rows_of(parts)
-    let list_height = std.u64.saturating_sub(height, 1)
-    s.tree_pane = Pane { width, height: list_height, top: s.tree_pane.top }
-    s.reveal(parts, list_height)
+    let threads = s.agent_parts()
+    let bots = s.bot_parts(height)
+    let limits = limit_parts(s.model.quotas, s.now, width - 2 * RAIL_PAD)
+    let room = height - 1
+    // They stay at the foot while there is room for both.
+    let fixed = rows_of(bots) + rows_of(limits)
+    let foot: Vec<Part> = []
+    let list = threads.clone()
+    if fixed > 0 && room >= fixed + std.num.min(THREAD_ROWS, rows_of(threads)) { foot.append_move(bots); foot.append_move(limits) }
+    else { list.append_move(bots); list.append_move(limits) }
+    let count = rows_of(list)
+    let list_height = room - rows_of(foot)
+    s.tree_pane = Pane { x: 0, y: 1, width, height: list_height, top: s.tree_pane.top }
+    s.reveal(list, list_height)
     s.tree_pane.top = std.num.min(s.tree_pane.top, std.u64.saturating_sub(count, list_height))
     let top = s.tree_pane.top
     v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
-        v.row_keyed("new", width: .Fill, height: cells(1), padding: tui.Insets.x(2), hover_background: v.theme.selected) { v =>
-            label(mut v, "Agents", .Quiet, true)
+        v.row_keyed("new", width: .Fill, height: cells(1), padding: tui.Insets.x(RAIL_PAD.to_u8()), hover_background: v.theme.selected) { v =>
+            label(mut v, "Agents", .Text, true)
             v.text("${more(top, count, list_height)}  ", foreground: ink(v, .Faint))
             v.text("+", foreground: ink(v, .Accent), bold: true)
         }
         v.on_click(.New)
-        rail(mut s.motion, parts, mut v, top, list_height, 2)
+        rail("threads", mut s.motion, list, mut v, top, list_height, RAIL_PAD)
+        if !foot.is_empty() { rail("foot", mut s.motion, foot, mut v, 0, rows_of(foot), RAIL_PAD) }
     }
     if s.model.active is .None && !s.model.tabs.is_empty() { return false }
+    let shown = list
+    shown.append_move(foot)
     for id in s.model.tabs {
-        if !parts.any({ part => part.goal == .Some(.Thread(id)) }) { return false }
+        if !shown.any({ part => part.goal == .Some(.Thread(id)) }) { return false }
     }
     true
 }
 
-/// The usage section at the foot of the list: one compact bar for every reported window.
-priv fn usage_parts(quotas: [viz.usage.Quota], now: viz.types.Moment) -> Vec<Part> {
+priv const RAIL_PAD: u64 = 2
+
+/// The bots, and a way to make one.
+priv fn Screen.bot_parts(s: Screen, height: u64) -> Vec<Part> {
+    let rows = s.bot_rows()
+    // The first one can wait for a taller terminal.
+    if rows.is_empty() && height < 20 { return [] }
+    let parts = [Part { rows: [.Blank] }, Part { goal: .Some(.Bot(.New)), rows: [.Head { text: "Bots", tail: "+ New" }] }]
+    for one in rows {
+        let picked = one.thread is .Some && s.model.active == one.thread
+        let goal: Goal = if one.thread is .Some(id) { .Thread(id) } else { .Bot(.Edit(one.name.clone())) }
+        parts.push(Part { goal: .Some(goal), picked, rows: [
+            .Title { mark: one.mark.clone(), meaning: one.meaning, text: "${one.name}", ink: if picked { .Text } else { .Quiet }, bold: picked, tail: one.state.clone() },
+        ] })
+    }
+    parts
+}
+
+/// The longest countdown, `↻23h 59m`, and a cell before it.
+priv const RESET: u64 = 9
+
+/// How much of each subscription is used: its name, and one bar for every window it reports.
+priv fn limit_parts(quotas: [viz.usage.Quota], now: viz.types.Moment, width: u64) -> Vec<Part> {
     let rows: Vec<Fact> = []
+    // The window's name has three cells and the percentage five.
+    let room = std.num.max(3u64, std.u64.saturating_sub(width, 3 + 5 + RESET))
     for q in quotas {
         let meters = q.meters()
         if meters.is_empty() { continue }
-        if rows.is_empty() { rows.push(.Blank); rows.push(.Head { text: "Usage", ink: .Faint }) }
-        rows.push(.Note { text: q.label(), ink: .Quiet })
+        if rows.is_empty() { rows.push(.Blank); rows.push(.Head { text: "Limits" }) }
+        rows.push(.Note { text: q.label(), ink: .Text })
         for (name, window) in meters {
-            rows.push(.Meter { window: name.clone(), used: window.used_percent, reset: window.reset_text(now) })
+            rows.push(.Meter { window: name.clone(), used: window.used_percent, reset: window.reset_text(now), room })
         }
     }
     if rows.is_empty() { [] } else { [Part { rows }] }
@@ -222,98 +278,6 @@ priv fn limit_ink(used: viz.usage.Percent) -> ui.tokens.Ink {
     }
 }
 
-/// How far a step of a plan is, as one sign.
-fn step_sign(status: acp.PlanStatus, live: bool = false) -> (str, ui.tokens.Ink) {
-    match viz.session.client.step_sign(status) {
-        .Completed => ("✓", .Ok)
-        .InProgress => (if live { viz.session.client.SPINNER[0].clone() } else { "•" }, .Warn)
-        .Cancelled => ("–", .Faint)
-        .Pending => ("○", .Faint)
-    }
-}
-
-priv fn plan(plan: viz.transcript.Plan, width: u64, live: bool) -> Vec<Fact> {
-    let rows: Vec<Fact> = [.Blank, .Head { text: "Plan" }]
-    if plan is .Markdown { path: .Some(file), .. } { rows.push(.Note { text: file.clone() }) }
-    match plan {
-        .Items(steps) => for step in steps {
-            let (mark, meaning) = step_sign(step.status, live)
-            let lines = flow(Line { text: terminal.sanitize(step.content) }, std.u64.saturating_sub(width, 2))
-            for i in 0..lines.len() { rows.push(if i == 0 { .Title { mark: mark.clone(), meaning, text: lines[i].text.clone() } } else { .Note { text: "  ${lines[i].text}", ink: .Quiet } }) }
-        }
-        .Markdown { content, .. } => for line in markdown(terminal.sanitize(content), width) { rows.push(.Text(line.clone())) }
-    }
-    rows
-}
-
-priv fn session_parts(facts: viz.session.client.SessionFacts, room: u64, open: bool, existing: bool) -> Vec<Part> {
-    let (mark, meaning) = sign_of(facts.sign)
-    let rows: Vec<Fact> = [.Blank, .Title { mark, meaning, text: facts.state.clone(), ink: .Text }]
-    if !existing { return [Part { rows }] }
-    rows.push(.Blank)
-    rows.push(.Head { text: "Context" })
-    if facts.tokens is .Some(tokens) {
-        rows.push(.Bar { permille: facts.percent * 10 })
-        rows.push(.Stat { key: tokens.clone(), value: "${facts.percent}%" })
-    } else { rows.push(.Note { text: "Not reported" }) }
-    if facts.cost is .Some(cost) { rows.push(.Stat { key: "Cost", value: cost.clone() }) }
-    let live = facts.sign is .Running
-    for one in facts.plans { rows.append_move(plan(one, room, live)) }
-    if !facts.agents.is_empty() { rows.push(.Blank); rows.push(.Head { text: "Subagents" }) }
-    let parts = [Part { rows }]
-    for one in facts.agents {
-        let (mark, meaning) = sign_of(one.sign)
-        parts.push(Part { goal: one.thread.map({ move id => Goal.Thread(id) }), rows: [
-            .Title { mark, meaning, text: one.title.clone(), tail: one.state.clone() },
-        ] })
-    }
-    if !facts.background.is_empty() { parts.push(Part { rows: [.Blank, .Head { text: "Background" }] }) }
-    for one in facts.background {
-        let mark = if one.kind is .Terminal { "$" } else { "●" }
-        let goal: Option<Goal> = if one.can_stop { .Some(.StopWork { kind: one.kind, id: one.id.clone() }) } else { .None }
-        parts.push(Part { goal, rows: [.Work { mark, text: one.title.clone(), elapsed: one.elapsed.clone(), can_stop: one.can_stop }] })
-    }
-    if !facts.scheduled.is_empty() { parts.push(Part { rows: [.Blank, .Head { text: "Scheduled" }] }) }
-    for one in facts.scheduled {
-        let goal: Option<Goal> = if one.can_cancel { .Some(.CancelTimer { timer: one.timer, machine: one.machine.clone() }) } else { .None }
-        parts.push(Part { goal, rows: [.Schedule { due: one.due.clone(), text: one.prompt.clone(), can_cancel: one.can_cancel }] })
-    }
-    parts.push(Part { rows: [.Blank] })
-    parts.push(Part { goal: .Some(.More), rows: [.Note { text: if open { "⌄ More   ctrl+o" } else { "› More   ctrl+o" }, ink: .Quiet }] })
-    for (key, value) in facts.more { parts.push(Part { rows: [.Stat { key: key.clone(), value: value.clone() }] }) }
-    parts
-}
-
-fn Screen.toggle_more(mut s: Screen) -> Effect {
-    if s.model.current() is .None { return .Ignore }
-    s.more = !s.more
-    s.reveal_more = s.more
-    .Draw
-}
-
-/// `x` is the column it starts in. The directory stays put as the rest scrolls.
-fn session(mut s: Screen, mut v: tui.View<Msg>, x: u64, width: u64, height: u64) {
-    let pad = 2u64
-    let inner = width - 2 * pad
-    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), chat: s.chatting(), more: s.more, offline: s.offline, now: s.now)
-    let parts = session_parts(facts, inner, s.more, s.model.current() is .Some)
-    let count = rows_of(parts)
-    let room = height - 2
-    let end = std.u64.saturating_sub(count, room)
-    let top = if std.mem.replace(mut s.reveal_more, false) { end } else { std.num.min(s.info_pane.top, end) }
-    s.info_pane = Pane { x, width, height, top }
-    v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
-            label(mut v, "Session", .Quiet, true)
-            v.text(more(top, count, room), foreground: ink(v, .Faint))
-        }
-        rail(mut s.motion, parts, mut v, top, room, pad)
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
-            label(mut v, folder_line(facts.path, inner, v.width_method), .Faint)
-        }
-    }
-}
-
 /// When part of a folder name would be lost, start at the next slash.
 fn folder_line(path: str, width: u64, method: ui.tokens.WidthMethod) -> str {
     let clean = terminal.sanitize(path)
@@ -322,15 +286,4 @@ fn folder_line(path: str, width: u64, method: ui.tokens.WidthMethod) -> str {
         return "…${short[at..]}"
     }
     short
-}
-
-/// A key while the session pane is all there is.
-fn Screen.info_key(mut s: Screen, code: u32) -> Effect {
-    let page = std.num.max(std.u64.saturating_sub(s.info_pane.height, 2), 1)
-    if code == terminal.KEY_UP { s.info_pane.scroll(.Up, 1) }
-    else if code == terminal.KEY_DOWN { s.info_pane.scroll(.Down, 1) }
-    else if code == terminal.KEY_PAGE_UP { s.info_pane.scroll(.Up, page) }
-    else if code == terminal.KEY_PAGE_DOWN { s.info_pane.scroll(.Down, page) }
-    else { return .Ignore }
-    .Draw
 }

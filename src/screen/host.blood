@@ -6,26 +6,41 @@ enum Msg {
     Refresh
     Offline
     Pick(viz.types.ThreadId)
+    CloseTab(viz.types.ThreadId)
     New
     /// Lists every thread.
     Everyone
     More
+    /// Back to the end of the conversation.
+    Latest
     Select(u64)
-    /// Clicks in the Git panel: on a source, and on a row of its list.
+    /// Sets effort directly from the unified Model + Effort picker.
+    SetEffort(str)
+    /// Clicks in the Git panel: on a source, directory, row, split toggle, or diff fold.
     Look(viz.session.client.ReviewSource)
+    ToggleDir(str)
     List(u64)
-    /// And on what to do next.
+    ToggleSplitDiff
+    ToggleDiffFull
+    /// And on what to do next, or on something else its keys do.
     Next
+    Git(u32)
     /// What came of errands.
     Answered { request: viz.protocol.Request, after: viz.session.client.After, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
     Pictured { digest: viz.blobs.Digest, picture: Option<Picture> }
-    /// A click on something to pick in a question.
+    /// A click on something to pick or submit/decline in a question.
     Choose(u64)
+    AnswerAct(AnswerButton)
     /// A click to stop one background item in the Session pane.
     StopWork { kind: viz.tool.WorkKind, id: str }
+    /// A click on something about a bot.
+    Bot(BotDeed)
     /// A click to cancel a scheduled timer.
     CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
 }
+
+@derive(Copy, Eq, Show)
+enum AnswerButton { Prev, Next, Submit, Decline }
 
 /// Opens the terminal workspace with `palette`. The screen never touches the filesystem.
 pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> u8
@@ -34,6 +49,13 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
 {
     let s = begin(dir)?
     if theme_note is .Some(message) { s.toast = .Some(.Bad(message.clone())) }
+    show(move s, palette, true, .None)
+}
+
+/// Shows `s` until it is closed, in no more than `most` columns and rows. If it is `live` it hears the daemon's news.
+fn show(move s: Screen, palette: viz.theme.Palette, live: bool, most: Option<(u16, u16)>) -> u8
+    needs { viz.herdr.Herdr, Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random, std.tasks.Tasks, viz.client.Daemon }
+{
     let cfg = tui.RunConfig { title: "viz" }
     let caps = terminal.caps_from_env()
     s.osc8 = caps.osc8
@@ -51,7 +73,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
         let waker = wake.waker()
         let result = 1i32
         scope {
-            let listener = fork { follow(messages, waker) }
+            let listener = fork { if live { follow(messages, waker) } }
             let reporter = fork { viz.herdr.follow(changes) }
             // One may wait for a remote while the other commits.
             let runner = fork { run_errands(errands, messages, waker) }
@@ -60,7 +82,7 @@ pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .Non
             loop {
                 let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
                 rt.set_theme(painted(palette, caps.color))
-                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands)
+                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands, most)
                 if !std.mem.replace(mut s.editing, false) { break }
                 write_outside(mut s)
             }
@@ -86,7 +108,7 @@ priv const HOST_TICK_IDLE_NS: u64 = 60_000_000_000
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
-    errands: std.sync.Channel<Errand>,
+    errands: std.sync.Channel<Errand>, most: Option<(u16, u16)>,
 ) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
     let h = tui.open_host(cfg)
     if !h.is_tty() { return terminal.Host.close(move h) }
@@ -109,6 +131,9 @@ priv fn run_screen(
         let (rx_quit, rx_dirty, more_rx) = drain_messages(messages, mut s, changes)
         if rx_dirty { rt.mark_dirty() }
         if rx_quit { break }
+        if most is .Some((w, h)) && (rt.grid.cols > w.to_u64() || rt.grid.rows > h.to_u64()) {
+            rt.resize(std.num.min(rt.grid.cols, w.to_u64()).to_u16(), std.num.min(rt.grid.rows, h.to_u64()).to_u16())
+        }
         s.want_pictures()
         for errand in std.mem.take(mut s.errands) { let _ = errands.send(errand.clone()) }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
@@ -218,7 +243,7 @@ priv fn drain_messages(
 
 /// Looks at Git again if something happened there, once for everything that came in together.
 fn catch_up(mut s: Screen) -> tui.Action needs { Tty, viz.client.Daemon } {
-    if s.panel.stale { dispatch(mut s, s.look_again()) } else { .None }
+    if s.panel.review.stale { dispatch(mut s, s.look_again()) } else { .None }
 }
 
 priv fn apply_msg(mut s: Screen, move msg: Msg, changes: std.sync.Channel<viz.session.Attention>) -> tui.Action

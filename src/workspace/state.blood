@@ -24,6 +24,12 @@ pub struct Workspace {
     posts: Vec<Post>
     /// The bots that can use Discord.
     on_discord: Vec<viz.types.BotName>
+    /// Per-bot setup/token problems reported by the daemon.
+    bot_problems: Map<viz.types.BotName, str> = Map.new()
+    /// Whether bots changed in state and need workspace/connector reconciliation.
+    bots_dirty: bool = false
+    /// Explicit `IDENTITY.md` / `MEMORY.md` file writes requested via `CreateBot` / `UpdateBot`.
+    bot_writes: Vec<BotFileWrite> = []
     /// Other machines that threads can work on.
     machines: Vec<viz.types.MachineName>
     /// Those of them that can't be heard now.
@@ -41,6 +47,14 @@ pub struct Workspace {
 /// Something for a bot's connector to deliver.
 @derive(Eq, Show)
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
+
+/// Plaintext files to write into a bot's workspace after a create or update.
+@derive(Eq, Show)
+pub struct BotFileWrite {
+    pub workspace: str
+    pub identity: Option<str> = .None
+    pub memory: Option<str> = .None
+}
 
 /// A turn for a turn runner. `spec` is `None` when the harness began it on its own.
 pub struct Start {
@@ -82,7 +96,6 @@ pub fn Workspace.reload(mut w: Workspace, prev: viz.config.Config, next: viz.con
     w.reset_catalogue(next, changed)
     let restart: Vec<str> = []
     if next.machines != prev.machines { restart.push("machines") }
-    if !bots_same(prev.bots, next.bots) { restart.push("bots") }
     if next.worktree_setup != prev.worktree_setup { restart.push("worktree_setup") }
     if next.usage != prev.usage { restart.push("usage") }
     w.presets = next.presets.clone()
@@ -100,23 +113,14 @@ priv fn harness_same(a: viz.config.Harness, b: viz.config.Harness) -> bool {
     true
 }
 
-priv fn bots_same(a: [viz.config.Bot], b: [viz.config.Bot]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i].name != b[i].name || a[i].harness != b[i].harness || a[i].instructions != b[i].instructions || a[i].schedule != b[i].schedule || a[i].problem != b[i].problem {
-            return false
-        }
-        match (a[i].discord, b[i].discord) {
-            (.None, .None) => {}
-            (.Some(dx), .Some(dy)) => {
-                if dx.token.expose() != dy.token.expose() || dx.users != dy.users || dx.channels != dy.channels || dx.gateway != dy.gateway || dx.api != dy.api {
-                    return false
-                }
-            }
-            _ => return false
-        }
-    }
-    true
+pub fn Workspace.take_bots_dirty(mut w: Workspace) -> bool { std.mem.replace(mut w.bots_dirty, false) }
+
+pub fn Workspace.take_bot_writes(mut w: Workspace) -> Vec<BotFileWrite> { std.mem.take(mut w.bot_writes) }
+
+/// Updates live Discord connection state and per-bot problems after the daemon reconciles bots.
+pub fn Workspace.set_bot_runtime(mut w: Workspace, on_discord: Vec<viz.types.BotName>, problems: Map<viz.types.BotName, str>) {
+    w.on_discord = on_discord.clone()
+    w.bot_problems = problems.clone()
 }
 
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
@@ -230,7 +234,7 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.trans
         }
         .Form { id, message, schema } => w.ask(i, id, message, .Form { schema: schema.clone() })
         .Url { id, elicitation_id, message, url } => w.ask(i, id, message, .Url { url: url.clone(), elicitation_id: elicitation_id.clone() })
-        .ElicitationComplete(page) => w.visited(i, page)
+        .ElicitationComplete(page) => w.visited(i, page)?
         .Withdrawn(id) => w.withdraw(i, id)
         .Title(title) => {
             if viz.store.auto_rename_thread(thread, title)? { w.thread_changed(thread)? }

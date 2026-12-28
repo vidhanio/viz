@@ -2,9 +2,6 @@
 /// `md` says which blocks are headings or code; the rest is scanned over the draft's own bytes.
 namespace viz.screen
 
-/// CommonMark §5.2 caps ordered list markers at 9 digits.
-priv const MAX_ORDERED_DIGITS: u64 = 9
-
 /// A semantic look for a run of the prompt, resolved by the composer against the theme.
 @derive(Copy, Eq, Show)
 struct Look {
@@ -20,25 +17,6 @@ struct Look {
 /// A styled half-open byte range of the draft.
 @derive(Copy, Eq, Show)
 struct Mark { start: u64, end: u64, look: Look }
-
-@derive(Copy, Eq, Show)
-enum Marker {
-    Plain
-    Bullet(u8)
-    Ordered { n: u64, delim: u8 }
-}
-
-/// What a line starts with: indentation, a quote prefix and maybe a list marker.
-@derive(Eq, Show)
-struct Prefix {
-    indent_end: u64
-    quote_start: u64
-    quote_end: u64
-    marker_start: u64
-    marker_end: u64
-    content_start: u64
-    marker: Marker
-}
 
 /// The prompt's Markdown spans, in source byte offsets.
 fn draft(text: str) -> Vec<Mark> {
@@ -64,7 +42,7 @@ fn draft(text: str) -> Vec<Mark> {
             add(mut marks, pos, end, Look { ink: .Some(.Link), ground: .Some(.Sunken) })
             if fence_line(bytes, pos, end) { add(mut marks, pos, end, Look { ink: .Some(.Faint) }) }
         } else {
-            let p = prefix_of(bytes, pos, end)
+            let p = viz.session.edit.prefix_of(bytes, pos, end)
             if p.quote_end > p.quote_start {
                 add(mut marks, p.quote_start, p.quote_end, Look { ink: .Some(.Faint) })
                 add(mut marks, p.quote_end, end, Look { ink: .Some(.Quiet) })
@@ -83,7 +61,7 @@ fn draft(text: str) -> Vec<Mark> {
     while pos < text.len {
         let end = line_end(text, pos)
         if !in_code(code, pos, end) {
-            let p = prefix_of(bytes, pos, end)
+            let p = viz.session.edit.prefix_of(bytes, pos, end)
             scan_inline(text, p.content_start, end, mut marks)
         }
         pos = if end < text.len { end + 1 } else { end }
@@ -102,44 +80,6 @@ priv fn in_code(code: [md.Span], start: u64, end: u64) -> bool {
         if start < block.end && (start >= block.start || end > block.start) { return true }
     }
     false
-}
-
-priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
-    let pos = start
-    while pos < limit && (bytes[pos] == ' ' || bytes[pos] == '\t') { pos += 1 }
-    let indent_end = pos
-    let quote_start = pos
-    while pos < limit && bytes[pos] == '>' {
-        pos += 1
-        if pos < limit && (bytes[pos] == ' ' || bytes[pos] == '\t') { pos += 1 }
-    }
-    let quote_end = pos
-    let marker_start = pos
-    let marker = Marker.Plain
-    let marker_end = pos
-    if pos < limit && (bytes[pos] == '-' || bytes[pos] == '*' || bytes[pos] == '+')
-        && pos + 1 < limit && (bytes[pos + 1] == ' ' || bytes[pos + 1] == '\t') {
-        marker = .Bullet(bytes[pos])
-        marker_end = pos + 2
-    } else if pos < limit && bytes[pos] >= '0' && bytes[pos] <= '9' {
-        let at = pos
-        let n = 0u64
-        while at < limit && at - pos < MAX_ORDERED_DIGITS && bytes[at] >= '0' && bytes[at] <= '9' {
-            n = n * 10 + (bytes[at] - 48u8).to_u64()
-            at += 1
-        }
-        if at < limit && (bytes[at] == '.' || bytes[at] == ')')
-            && at + 1 < limit && (bytes[at + 1] == ' ' || bytes[at + 1] == '\t') {
-            marker = .Ordered { n, delim: bytes[at] }
-            marker_end = at + 2
-        }
-    }
-    let content_start = marker_end
-    Prefix {
-        indent_end, quote_start, quote_end,
-        marker_start: if marker is .Plain { marker_end } else { marker_start },
-        marker_end, content_start, marker,
-    }
 }
 
 priv fn run_len(bytes: [u8], from: u64, to: u64, ch: u8) -> u64 {
@@ -231,27 +171,6 @@ priv fn find_emphasis(bytes: [u8], from: u64, to: u64, ch: u8, width: u64) -> Op
 }
 
 priv fn fence_line(bytes: [u8], start: u64, end: u64) -> bool {
-    let (ch, run, _) = fence_run(bytes, start, end)
+    let (ch, run, _) = viz.session.edit.fence_run(bytes, start, end)
     run >= 3 && (ch == '`' || ch == '~')
-}
-
-priv fn fence_run(bytes: [u8], start: u64, end: u64) -> (u8, u64, u64) {
-    let at = start
-    let spaces = 0u64
-    while at < end && spaces < 3 && bytes[at] == ' ' { at += 1; spaces += 1 }
-    if at >= end { return (0u8, 0u64, at) }
-    let ch = bytes[at]
-    if ch != '`' && ch != '~' { return (0u8, 0u64, at) }
-    let q = at
-    while q < end && bytes[q] == ch { q += 1 }
-    (ch, q - at, q)
-}
-
-priv fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
-    let i = from
-    while i < to {
-        if bytes[i] != ' ' && bytes[i] != '\t' { return false }
-        i += 1
-    }
-    true
 }

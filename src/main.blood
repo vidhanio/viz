@@ -8,9 +8,9 @@ priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal
 priv const EXIT_NOT_CONFIGURED: u8 = 6
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, pty.PtySys, ui.terminal.KittyTransferSys } {
         let raw = std.os.args()
-        let (typed, json): (viz.command.Cli, bool) = if raw.is_empty() { (.Tui, false) } else {
+        let (typed, json): (viz.command.Cli, bool) = if raw.is_empty() { (.Tui { action: .Open }, false) } else {
             let given = cli.parse_versioned<viz.command.Typed>("viz", viz.types.VERSION, raw) catch { usage => return misused(usage, raw) }
             (given.command.clone(), given.json)
         }
@@ -24,9 +24,11 @@ pub fn main() -> u8 {
             if typed is .Complete { cursor, words } {
                 return complete_cli(words, cursor)
             }
-            let .Some(data) = std.sys.Env.var_non_empty("VIZ_DIR") else {
-                return report("config", "set VIZ_DIR to the directory viz keeps its data in", json, EXIT_NOT_CONFIGURED, journald)
-            }
+            if typed is .Tui { action: .Preview { scene } } { return preview(false, scene)? }
+            if typed is .Desktop { action: .Preview { scene } } { return preview(true, scene)? }
+            if typed is .Tui { action: .Capture { shot, format } } { return capture(false, shot, format)? }
+            if typed is .Desktop { action: .Capture { shot } } { return capture(true, shot, .Some(.Png))? }
+            let data = state_dir()
             if typed is .Logs { last, thread } {
                 let found = viz.journal.read(data, thread, last ?? 50)?
                 if json { std.sys.Stdio.write_out("${viz.command.logged(found)}\n")? }
@@ -52,8 +54,8 @@ pub fn main() -> u8 {
             }
             let dir = std.path.resolve(".")?
             provide { viz.client.Daemon.Socket(socket) } {
-                if typed is .Tui { return tui(dir, data)? }
-                if typed is .Desktop { headless_render, view, thread, .. } { return desktop(dir, data, headless_render, view, thread)? }
+                if typed is .Tui { .. } { return tui(dir)? }
+                if typed is .Desktop { action: .Open { thread } } { return desktop(dir, thread)? }
                 viz.command.run(typed, viz.command.Here { dir, thread: own_thread() }, json)?
             }
         } catch {
@@ -64,6 +66,7 @@ pub fn main() -> u8 {
             viz.client.Error.Unreachable { why } => report("unreachable", "couldn't get to $why", json, 1, journald)
             viz.client.Error.Foreign => report("foreign", "the daemon speaks another protocol; update viz here or there, and restart it", json, 1, journald)
             viz.client.Error.Refused { why } | viz.command.Refused { why } => report("refused", why, json, 1, journald)
+            viz.scene.Error { message } => report("scene", message, json, 1, journald)
             viz.config.Error { message } => report("config", "config: $message", json, EXIT_NOT_CONFIGURED, journald)
             systemd.BadActivation { message } => report("config", "socket activation: $message", json, EXIT_NOT_CONFIGURED, journald)
             viz.daemon.AlreadyServing {} => report("refused", "another viz is serving this directory", json, 1, journald)
@@ -85,25 +88,25 @@ priv fn misused(move usage: cli.Usage, raw: [str]) -> u8 needs { std.sys.Stdio }
     code
 }
 
-/// Loads the owner's Base16 palette from `theme.toml` beside `config.toml`, falling back to standard.
-priv fn load_theme(data: str) -> (viz.theme.Palette, Option<str>) needs { std.sys.Env, std.sys.Fs } {
-    let theme = std.path.join(std.path.parent(config_path(data)) ?? data, "theme.toml")
+/// Loads the owner's Base16 palette from the `[theme]` table in config.toml, falling back to standard.
+priv fn load_theme() -> (viz.theme.Palette, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let cfg = config_path()
     let theme_note: Option<str> = .None
-    let palette = viz.theme.load(theme) catch {
-        viz.theme.Error { message } => { theme_note = .Some("$theme: $message"); viz.theme.Palette.standard() }
+    let palette = viz.theme.load_from_config(cfg) catch {
+        viz.theme.Error { message } => { theme_note = .Some("$cfg: $message"); viz.theme.Palette.standard() }
     }
     (palette, theme_note)
 }
 
-/// Opens the terminal workspace, for threads in `dir`. The owner's theme is in `data`.
-priv fn tui(dir: str, data: str) -> u8
+/// Opens the terminal workspace, for threads in `dir`.
+priv fn tui(dir: str) -> u8
     needs {
         viz.client.Daemon, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks,
         terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
     }
     fails { viz.client.Error }
 {
-    let (palette, theme_note) = load_theme(data)
+    let (palette, theme_note) = load_theme()
     provide { viz.screen.Tty.Device } {
         if viz.herdr.pane() is .Some(pane) { provide { viz.herdr.Herdr.Pane(pane) } { return viz.screen.open(dir, palette, theme_note)? } }
         provide { viz.herdr.Herdr.None } { viz.screen.open(dir, palette, theme_note)? }
@@ -111,20 +114,19 @@ priv fn tui(dir: str, data: str) -> u8
 }
 
 /// Opens the native Blood desktop app, for threads in `dir`, sharing the owner's Base16 theme.
-priv fn desktop(dir: str, data: str, headless_render: Option<str>, view: Option<str>, initial_thread: Option<viz.types.ThreadId>) -> u8
-    needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+priv fn desktop(dir: str, initial_thread: Option<viz.types.ThreadId>) -> u8
+    needs { viz.client.Daemon, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     fails { viz.client.Error }
 {
-    let (palette, theme_note) = load_theme(data)
-    viz.desktop.open(dir, palette, theme_note, headless_render, view, initial_thread)?
+    let (palette, theme_note) = load_theme()
+    viz.desktop.open(dir, palette, theme_note, initial_thread)?
 }
 
-/// Tells a viz elsewhere where this one is. `ssh` runs commands without the owner's settings, so without VIZ_DIR it is
-/// where the Home Manager module puts it.
+/// Tells a viz elsewhere where this one is. `ssh` runs commands without the owner's settings, so without VIZ_STATE it is
+/// where the XDG state directory puts it.
 priv fn greet() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
     let home = std.sys.home_dir() ?? "/"
-    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
-    let socket = socket_in(std.sys.Env.var_non_empty("VIZ_DIR") ?? "$state/viz/workspace")
+    let socket = socket_in(state_dir())
     let fd = std.sys.Unix.connect(socket) catch { _ => return report("down", "nothing is serving $socket; start it with viz serve") }
     std.sys.Net.close_quiet(move fd)
     std.sys.Stdio.write_out(std.json.encode(viz.client.Welcome { socket, home }))?
@@ -136,8 +138,8 @@ priv fn complete_cli(words: [str], cursor: Option<u64>) -> u8
     needs { http.Tls, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix }
 {
     let dir = (try std.path.resolve(".")).ok() ?? "."
-    let data = std.sys.Env.var_non_empty("VIZ_DIR")
-    let cfg = std.sys.Env.var_non_empty("VIZ_CONFIG")
+    let data: Option<str> = .Some(state_dir())
+    let cfg: Option<str> = .Some(config_path())
     let out = viz.command.complete_live(words, cursor, dir, data, cfg)
     std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 0 }
     0
@@ -152,8 +154,19 @@ priv fn room(data: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys
     room
 }
 
-/// The config file. theme.toml sits beside it.
-priv fn config_path(dir: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$dir/config.toml" }
+/// The directory viz keeps its database, socket, worktrees and bot homes in.
+priv fn state_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? "/"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+    std.sys.Env.var_non_empty("VIZ_STATE") ?? "$state/viz"
+}
+
+/// The config file.
+priv fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? "/"
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$config/viz/config.toml"
+}
 
 /// Where this program is, for bots to run it by.
 fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -185,7 +198,7 @@ priv fn serve(program: str, dir: str, socket: str, move activated: Option<std.os
     defer viz.daemon.Lock.release(move dir_lock)
     if pending is .None { viz.daemon.claim(socket)? }
     let wanted = viz.journal.wanted()
-    let cfg_path = config_path(dir)
+    let cfg_path = config_path()
     provide { log.File(viz.journal.file(dir)), log.Filter.By(move wanted) } {
         viz.journal.write(.Info, .Daemon, "starting", [
             log.OwnedField.str("version", viz.types.VERSION),
@@ -215,4 +228,126 @@ priv fn report(kind: str, message: str, json: bool = false, code: u8 = 1, journa
     let prefix = if journald { systemd.syslog_prefix(.Error) } else { "" }
     std.sys.Stdio.eprintln(if json { viz.command.failure(kind, message) } else { "${prefix}viz: ${terminal.sanitize(message)}" })
     code
+}
+
+/// One picture in the manifest of a directory of them.
+@derive(std.Json)
+priv struct Frame {
+    scene: str
+    theme: str
+    width: u64
+    height: u64
+    file: str
+    audit: Vec<str>
+}
+
+/// How large to show a scene. `None` if `size` isn't one.
+priv fn dimensions(size: Option<str>, desktop: bool, narrow: bool) -> Option<(u64, u64)> {
+    let .Some(raw) = size else {
+        return .Some(match (desktop, narrow) { (true, false) => (1440, 920), (true, true) => (760, 720), (false, false) => (140, 34), (false, true) => (80, 24) })
+    }
+    let pair = raw.split("x")
+    if pair.len() != 2 { return .None }
+    let w = std.num.parse_u64(pair[0]) ?? 0
+    let h = std.num.parse_u64(pair[1]) ?? 0
+    let fits = if desktop { w >= 320 && h >= 240 && w <= 8192 && h <= 8192 } else { w >= 28 && h >= 8 && w <= 1000 && h <= 500 }
+    if fits { .Some((w, h)) } else { .None }
+}
+
+priv fn bad_size(size: Option<str>, desktop: bool) -> u8 needs { std.sys.Stdio } {
+    report("usage", "--size ${size ?? ""}: expected WxH, ${if desktop { "from 320x240 to 8192x8192 points" } else { "from 28x8 to 1000x500 cells" }}", false, 2)
+}
+
+priv fn palette_of(shade: viz.command.Shade) -> viz.theme.Palette { match shade { .Dark => viz.theme.Palette.standard(), .Light => viz.theme.Palette.light() } }
+
+/// Shows a scene until it is closed.
+priv fn preview(on_desktop: bool, args: viz.command.SceneArgs) -> u8
+    needs {
+        ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { viz.scene.Error }
+{
+    let snap = viz.scene.load(args.scene)?
+    let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
+    let palette = palette_of(args.look.theme ?? .Dark)
+    if on_desktop {
+        if !viz.desktop.preview(snap, palette, w, h) { return report("io", "couldn't open a window") }
+        return 0
+    }
+    // Without a size it fills the terminal.
+    let most: Option<(u16, u16)> = if args.look.size is .Some { .Some((w.to_u16(), h.to_u16())) } else { .None }
+    provide { viz.screen.Tty.Device } { viz.screen.preview(snap, palette, most) }
+}
+
+/// Takes a picture of a scene, or of every one in a directory. Says what their layouts do wrong, and fails if anything.
+priv fn capture(on_desktop: bool, args: viz.command.CaptureArgs, format: Option<viz.command.Format>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets } fails { std.sys.IoError, viz.scene.Error }
+{
+    let bulk = args.scene != "-" && (std.sys.Fs.stat(args.scene) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "${args.scene}: ${kind.message()}" } }).kind is .Dir
+    let out = args.out ?? "-"
+    if bulk && out == "-" { return report("usage", "say which directory to write the pictures of ${args.scene} to", false, 2) }
+    let kind: viz.command.Format = format ?? if bulk || out == "-" { .Txt } else if out.ends_with(".png") { .Png } else if out.ends_with(".ansi") { .Ansi } else { .Txt }
+    if out == "-" && kind is .Png && std.sys.Stdio.is_tty(1) { return report("usage", "a PNG can't be shown here; say where to write it, or pipe it on", false, 2) }
+    if !bulk {
+        let snap = viz.scene.load(args.scene)?
+        let shade = args.look.theme ?? .Dark
+        let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
+        let .Some(audit) = shoot(on_desktop, snap, shade, w, h, kind, out)? else { return report("io", "couldn't render ${args.scene}") }
+        for issue in audit { std.sys.Stdio.eprintln("viz: ${args.scene}: $issue") }
+        return if audit.is_empty() { 0 } else { 1 }
+    }
+    let shades: Vec<viz.command.Shade> = if args.look.theme is .Some(one) { [one] } else { [.Dark, .Light] }
+    let extension = match kind { .Png => "png", .Txt => "txt", .Ansi => "ansi" }
+    let frames: Vec<Frame> = []
+    for path in viz.scene.list(args.scene)? {
+        let snap = viz.scene.load(path)?
+        let .Some((w, h)) = dimensions(args.look.size, on_desktop, snap.narrow) else { return bad_size(args.look.size, on_desktop) }
+        for shade in shades {
+            let theme = match shade { .Dark => "dark", .Light => "light" }
+            let file = if shades.len() > 1 { "$theme/${snap.name}.$extension" } else { "${snap.name}.$extension" }
+            let to = std.path.join(out, file)
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? out)?
+            let .Some(audit) = shoot(on_desktop, snap, shade, w, h, kind, to)? else { return report("io", "couldn't render $path ($theme)") }
+            for issue in audit { std.sys.Stdio.eprintln("viz: $path ($theme): $issue") }
+            frames.push(Frame { scene: snap.name.clone(), theme, width: w, height: h, file, audit })
+        }
+    }
+    std.sys.write_text(std.path.join(out, "manifest.json"), std.json.encode(frames))?
+    if frames.any({ one => !one.audit.is_empty() }) { 1 } else { 0 }
+}
+
+/// Writes one picture to `out`, and says what its layout does wrong. `None` if there is no picture.
+priv fn shoot(on_desktop: bool, snap: viz.scene.Snapshot, shade: viz.command.Shade, w: u64, h: u64, kind: viz.command.Format, out: str) -> Option<Vec<str>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets } fails { std.sys.IoError }
+{
+    let palette = palette_of(shade)
+    if on_desktop {
+        if !write_png(out, { path => viz.desktop.capture(snap, palette, w, h, path) })? { return .None }
+        return .Some(viz.desktop.audit(snap, palette, w, h))
+    }
+    let shot = viz.screen.capture(snap, palette, w.to_u16(), h.to_u16())
+    if kind is .Png {
+        if !write_png(out, { path => shot.png(path) })? { return .None }
+    } else {
+        let text = if kind is .Ansi { shot.ansi() } else { shot.text() }
+        if out == "-" { std.sys.Stdio.write_out(text)? } else { std.sys.write_text(out, text)? }
+    }
+    .Some(shot.issues.clone())
+}
+
+/// Windows only write pictures to files, so one for stdout goes by way of a private directory.
+priv fn write_png(out: str, draw: |str| -> bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if out != "-" { return draw(out) }
+    let name = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return false }
+    let dir = std.path.join(std.sys.temp_dir(), "viz-${std.enc.hex_str(name)}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let path = std.path.join(dir, "scene.png")
+    // Gone before anything is written: whoever reads stdout may stop, which ends this program.
+    let png: std.Result<Vec<u8>, std.sys.IoError> = if draw(path) { try std.sys.Fs.read(path) } else { .Ok([]) }
+    std.sys.Fs.remove_tree(dir)?
+    let bytes = png?
+    if bytes.is_empty() { return false }
+    std.sys.Stdio.write_out(bytes)?
+    true
 }

@@ -1,5 +1,5 @@
-/// A scripted agent as a process: of ACP v2, or with `--v1` of v1. With `--blind` it takes no images. `pkg/acp/script.blood` lists what a
-/// prompt can ask for. It repeats anything else.
+/// ACP v2 by default, with optional v1 and image-blind modes. A named or JSON scenario
+/// controls every prompt. Without one, integration tests drive the prompt script.
 namespace fake_agent
 
 pub fn main() -> u8 {
@@ -18,8 +18,31 @@ priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
 /// How long it waits for its client before it looks after what it left running.
 priv const LOOK_EVERY_NS: u64 = 50_000_000
 
-priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let script = acp.Script.new(if std.os.args().contains("--v1") { .V1 } else { .V2 }, .{ images: !std.os.args().contains("--blind") })
+priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let version: acp.ProtocolVersion = if args.contains("--v1") { .V1 } else { .V2 }
+    let skills = acp.Skills { images: !args.contains("--blind") }
+    let script = acp.Script.new(version, skills)
+    let selected = false
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--v1" || flag == "--blind" { continue }
+        if selected || i == args.len() { return report("expected --scenario NAME or --scenario-file PATH") }
+        let value = args[i]
+        i += 1
+        let scenario = match flag {
+            "--scenario" => acp.Scenario.named(value) ?? return report("unknown scenario $value")
+            "--scenario-file" => {
+                let raw = std.sys.Fs.read_text(value) catch { std.Malformed {} => return report("expected UTF-8 in $value"), _ => ? }
+                std.json.decode<acp.Scenario>(raw) catch { std.json.Bad { .. } => return report("invalid scenario JSON in $value") }
+            }
+            _ => return report("unknown option $flag")
+        }
+        script = acp.Script.scenario(version, skills, scenario) ?? return report("invalid scenario steps in $value")
+        selected = true
+    }
     let input = std.bytes.Bytes.new()
     // What the script left running, which is one thing at most.
     let left: Vec<std.sys.IoChild> = []
@@ -28,6 +51,7 @@ priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.o
         let got = try std.sys.read_fd_within(0, "stdin", mut input, LOOK_EVERY_NS, false)
         if got is .Ok(0) { return 0 }
         if got is .Err(e) && !(e.kind is .TimedOut) { fail e.clone() }
+        if selected && got is .Err(_) { script.advance() }
         let from: u64 = 0
         loop {
             let end = std.bytes.find_byte(input.view_of(), from, input.len(), '\n')

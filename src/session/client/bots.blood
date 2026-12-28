@@ -1,0 +1,120 @@
+/// Bots as every client shows and edits them: how one is doing, and what a filled in form asks of the daemon.
+namespace viz.session.client
+
+/// How a bot is doing.
+@derive(Copy, Eq, Show)
+pub enum BotState { Offline, NeedsYou, Working, Problem, Paused, Connected, Connecting, Ready }
+
+/// How `bot` is doing in `model`. What its thread does now comes first.
+pub fn bot_state(model: viz.session.Model, bot: viz.protocol.Bot, offline: bool) -> BotState {
+    if offline { return .Offline }
+    if bot.thread is .Some(id) && model.index(id) is .Some(i) {
+        match viz.session.thread_sign(model, model.threads[i]) {
+            .Waiting => return .NeedsYou
+            .Running => return .Working
+            _ => {}
+        }
+    }
+    if bot.problem is .Some { .Problem }
+    else if !bot.enabled { .Paused }
+    else if bot.discord_connected { .Connected }
+    else if bot.discord is .Some { .Connecting }
+    else { .Ready }
+}
+
+/// `state` in a word or two.
+pub fn bot_status_label(state: BotState) -> str {
+    match state {
+        .Offline => "Offline"
+        .NeedsYou => "Needs you"
+        .Working => "Working"
+        .Problem => "Problem"
+        .Paused => "Paused"
+        .Connected => "Discord"
+        .Connecting => "Connecting"
+        .Ready => "Ready"
+    }
+}
+
+/// A schedule as it was typed.
+@derive(Eq, Show)
+pub struct ScheduleFields { pub name: str = "", pub cron: str = "", pub prompt: str = "" }
+
+/// What was typed into the form of a bot.
+pub struct BotFields {
+    /// The bot that is edited, which keeps its name.
+    pub original: Option<viz.protocol.Bot> = .None
+    pub name: str = ""
+    /// Empty for the daemon's default.
+    pub harness: str = ""
+    /// Empty for the default folder.
+    pub workspace: str = ""
+    pub enabled: bool = true
+    /// `env:NAME`, `file:/path` or the token itself.
+    pub token: str = ""
+    /// IDs, with commas or spaces between them.
+    pub users: str = ""
+    pub channels: str = ""
+    pub schedules: Vec<ScheduleFields> = []
+    /// `None` leaves the file alone, as the bot may be writing it.
+    pub identity: Option<str> = .None
+    pub memory: Option<str> = .None
+}
+
+/// What stands for the token of `bot` in its form. Nothing for one that is stored, as it is never shown.
+pub fn token_text(bot: viz.protocol.Bot) -> str {
+    let .Some(d) = bot.discord else { return "" }
+    match d.token { .Env { name } => "env:$name", .File { path } => "file:$path", .Inline { .. } => "" }
+}
+
+pub fn users_text(bot: viz.protocol.Bot) -> str { if bot.discord is .Some(d) { std.text.join(["$id" for id in d.users], ", ") } else { "" } }
+
+pub fn channels_text(bot: viz.protocol.Bot) -> str { if bot.discord is .Some(d) { std.text.join(["$id" for id in d.channels], ", ") } else { "" } }
+
+/// Whether the stored token goes on, as nobody typed another.
+pub fn keeps_token(original: Option<viz.protocol.Bot>, token: str) -> bool {
+    original is .Some(bot) && bot.discord is .Some(d) && d.token is .Inline { .. } && std.text.trim(token).is_empty()
+}
+
+/// What to send, or what is wrong with it.
+pub fn bot_spec_from_form(f: BotFields) -> std.Result<viz.protocol.BotSpec, str> {
+    let name = if f.original is .Some(bot) { bot.name.clone() } else {
+        let .Ok(name) = try viz.types.BotName.parse(std.text.trim(f.name)) else { return .Err("Give it a name of letters, digits, - and _") }
+        name
+    }
+    let spec = viz.protocol.BotSpec { name, enabled: f.enabled, identity: f.identity.clone(), memory: f.memory.clone() }
+    let harness = std.text.trim(f.harness)
+    if !harness.is_empty() {
+        let .Ok(known) = try viz.types.HarnessName.parse(harness) else { return .Err("$harness is no harness ID") }
+        spec.harness = .Some(known)
+    }
+    let folder = std.text.trim(f.workspace)
+    if !folder.is_empty() { spec.workspace = .Some(folder) }
+    for one in f.schedules {
+        let (title, when) = (std.text.trim(one.name), std.text.trim(one.cron))
+        if title.is_empty() { return .Err("Give every schedule a name") }
+        let .Ok(cron) = try viz.timer.Cron.parse(when) else { return .Err("Check when $title runs: $when") }
+        spec.schedules.push(viz.protocol.BotSchedule { name: title, cron, prompt: std.text.trim(one.prompt) })
+    }
+    let users: Vec<discord.UserId> = []
+    for id in ids_in(f.users) { if (try discord.UserId.from_str(id)) is .Ok(user) { users.push(user) } else { return .Err("$id is no Discord user ID") } }
+    let channels: Vec<discord.ChannelId> = []
+    for id in ids_in(f.channels) { if (try discord.ChannelId.from_str(id)) is .Ok(channel) { channels.push(channel) } else { return .Err("$id is no Discord channel ID") } }
+    let token = std.text.trim(f.token)
+    // Without a token, users or channels there is no Discord. That is also how it is taken away.
+    if token.is_empty() && users.is_empty() && channels.is_empty() { return .Ok(spec) }
+    if token.is_empty() && !keeps_token(f.original, token) { return .Err("Discord needs a token") }
+    if users.is_empty() { return .Err("Discord needs the ID of someone the bot answers") }
+    spec.keep_token = token.is_empty()
+    let (gateway, api): (Option<str>, Option<str>) = if f.original is .Some(bot) && bot.discord is .Some(d) { (d.gateway.clone(), d.api.clone()) } else { (.None, .None) }
+    spec.discord = .Some(viz.protocol.BotDiscord { token: token_from(token), users, channels, gateway, api })
+    .Ok(spec)
+}
+
+priv fn token_from(token: str) -> viz.protocol.BotToken {
+    if (try token.strip_prefix("env:")) is .Ok(name) { .Env { name: name.clone() } }
+    else if (try token.strip_prefix("file:")) is .Ok(path) { .File { path: path.clone() } }
+    else { .Inline { value: token.clone() } }
+}
+
+priv fn ids_in(text: str) -> Vec<str> { std.text.split_whitespace(text.replace(",", " ")) }

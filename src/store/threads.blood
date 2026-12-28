@@ -164,6 +164,16 @@ pub fn archive_thread(id: viz.types.ThreadId, archived: bool) -> bool needs { sq
     sql"UPDATE threads SET archived = $archived WHERE id = $id".exec()? > 0
 }
 
+/// Detaches a bot's name from its thread and archives it so history stays readable and the bot name can be reused.
+pub fn detach_bot_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET bot = NULL, archived = 1 WHERE id = $id".exec()?
+}
+
+/// Updates a bot thread's working directory (repo and cwd) when its workspace changes.
+pub fn update_bot_workspace(id: viz.types.ThreadId, workspace: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET repo = $workspace, cwd = $workspace WHERE id = $id".exec()?
+}
+
 /// Deletes a thread and everything said in it. Its children stay, without a parent.
 pub fn delete_thread(id: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>

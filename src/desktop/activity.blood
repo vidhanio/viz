@@ -6,7 +6,6 @@ namespace viz.desktop
 
 priv const ACTIVITY_ROW: f32 = 28.0
 priv const ACTIVITY_TILE: f32 = 22.0
-priv const ACTIVITY_GLYPH: f32 = 14.0
 priv const ACTIVITY_TITLE: u64 = 86
 priv const ACTIVITY_THOUGHT_PREVIEW: u64 = 72
 priv const ACTIVITY_DIFF_ROWS: u64 = 36
@@ -45,16 +44,21 @@ priv fn activity_summary(text: str, max_bytes: u64) -> (str, bool) {
 }
 
 /// Borderless hover/press wash with 6pt horizontal inset around a 28pt row.
-priv fn activity_row_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+priv fn activity_row_style<Msg>(mut v: ui.View<Msg>, t: Theme, glide: bool = false) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.selected)
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(6.0, 0.0)
+        ..glide_motion(glide)
     })
 }
+
+/// What a row opens fades in as what is below it glides away. With every row open there is nothing to close,
+/// and one thread's output shouldn't fade over the next thread.
+priv fn unfolded_style<Msg>(mut v: ui.View<Msg>, s: App) -> ui.StyleId { v.style(ui.Style { fade_exit: !s.details, ..appearing(SPRING_MODAL) }) }
 
 priv fn activity_row_box(style: ui.StyleId) -> ui.Box {
     ui.Box { w: .Fill, h: .Fixed { pt: ACTIVITY_ROW }, gap: 8.0, align: .Center, style }
@@ -66,13 +70,13 @@ priv fn activity_tile<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     icon: Lucide,
-    ink: ui.Color,
+    ink: Ink,
     t: Theme,
     status: Option<acp.ToolStatus>,
 ) {
     let face = v.style(ui.Style {
         bg: .Some(t.surface_raised)
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.5
     })
     v.stack(key, ui.Box { w: .Fixed { pt: ACTIVITY_TILE }, h: .Fixed { pt: ACTIVITY_TILE } }) { mut v =>
@@ -83,7 +87,7 @@ priv fn activity_tile<Msg>(
             justify: .Center
             style: face
         }) { mut v =>
-            lucide_icon(mut v, "ic", icon, ACTIVITY_GLYPH, ink)
+            lucide_icon(mut v, "ic", icon, ink, t)
         }
         if status is .Some(st) {
             let (color, spinning) = activity_status(st, t)
@@ -102,7 +106,51 @@ priv fn activity_tile<Msg>(
 
 /// Always-visible disclosure glyph for an expandable row; keeps its 14pt slot in every state.
 priv fn activity_disclosure<Msg>(mut v: ui.View<Msg>, key: str, open: bool, t: Theme) {
-    lucide_icon(mut v, key, if open { .ChevronDown } else { .ChevronRight }, ACTIVITY_GLYPH, t.text_faint)
+    lucide_icon(mut v, key, if open { .ChevronDown } else { .ChevronRight }, .Faint, t)
+}
+
+priv fn counted(verb: str, noun: str, count: u64) -> str {
+    if count > 1 { "$verb $count ${noun}s" } else if noun == "time" { "$verb once" } else { "$verb 1 $noun" }
+}
+
+/// What a run of tools came to: `Explored 4 files · Ran 2 commands`, in the order they began.
+fn group_label(tools: [viz.transcript.Entry]) -> str {
+    let kinds: Vec<(str, str, Vec<str>)> = []
+    for i in 0..tools.len() {
+        let .Tool { act, .. } = tools[i] else { continue }
+        // The same file read twice is one file. Commands and searches count each time.
+        let each = "#$i"
+        let (verb, noun, things): (str, str, Vec<str>) = match act {
+            .Read { path } => ("Explored", "file", [path.clone()])
+            .List { place } => ("Listed", "folder", [place.clone()])
+            .Write { path } => ("Edited", "file", [path.clone()])
+            .Edit { paths } => ("Edited", "file", paths.clone())
+            .Run { .. } => ("Ran", "command", [each])
+            .Search { .. } | .Find { .. } => ("Searched", "time", [each])
+            .Fetch { .. } | .LookUp { .. } => ("Browsed", "page", [each])
+            .Other { .. } => ("Used", "tool", [each])
+        }
+        let at = kinds.find_index({ k => k.0 == verb }) ?? kinds.len()
+        if at == kinds.len() { kinds.push((verb, noun, [])) }
+        for one in things { if !kinds[at].2.contains(one) { kinds[at].2.push(one.clone()) } }
+    }
+    std.text.join([counted(verb, noun, all.len()) for (verb, noun, all) in kinds], " · ")
+}
+
+/// Routine tools folded into one row, on the same grid as the tools themselves.
+fn draw_tool_group(mut v: ui.View<Msg>, key: str, tools: [viz.transcript.Entry], open: bool, s: App) {
+    let t = s.theme
+    let label = group_label(tools)
+    let row_st = activity_row_style(mut v, t, s.unfolding)
+    v.row(key, activity_row_box(row_st)) { mut v =>
+        v.row("slot", ui.Box { w: .Fixed { pt: ACTIVITY_TILE }, h: .Fixed { pt: ACTIVITY_TILE }, align: .Center, justify: .Center }) { mut v =>
+            activity_disclosure(mut v, "arr", open, t)
+        }
+        let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_muted) })
+        v.text("lbl", fit_label(mut v, label, font_ui_medium(), reply_width(s) - 48.0), st)
+    }
+    v.on_click(.ToggleExpand(key.clone()))
+    v.describe_click_label(if open { "Collapse: $label" } else { "Expand: $label" })
 }
 
 /// Quiet neutral meta text next to a row title.
@@ -123,23 +171,42 @@ fn draw_tool(
 ) {
     let t = s.theme
     let open = s.is_expanded(key)
-    let title = act.title()
-    let (summary, title_clipped) = activity_summary(title, ACTIVITY_TITLE)
-    let shown = if summary.is_empty() { "Tool" } else { summary }
-    let out_trimmed = match output {
-        .Some(out) => std.text.trim_end(out).clone()
-        .None => ""
+    let tool = viz.session.client.tool_summary(act)
+    let counts = viz.session.client.diff_counts(changes)
+    let icon: Lucide = match tool.icon {
+        .Terminal => .Terminal
+        .Tool => .SlidersHorizontal
+        .Folder => .Folder
+        .FileRead => .File
+        .FileWrite => .Plus
+        .FileEdit => .Pencil
+        .Search => .Search
+        .Find => .ListChecks
+        .Globe => .Globe
     }
-    let has_body = !out_trimmed.is_empty() || !changes.is_empty() || (title_clipped && !title.is_empty())
+    let title = tool.full
+    let room = reply_width(s) - 112.0 - (if counts.is_empty() { 0.0 } else { 94.0 }) - (if status is .Completed { 0.0 } else { 76.0 })
+    let shown = fit_label(mut v, tool.target, font_mono(), room - v.measure_text(tool.verb, font_ui()))
+    let title_clipped = tool.clipped || shown != tool.target
+    let has_output = output is .Some(out) && !out.is_empty()
+    let has_body = has_output || !changes.is_empty() || title_clipped
     let row_st = activity_row_style(mut v, t)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: gliding(mut v, s.unfolding) }) { mut v =>
         v.row("head", activity_row_box(row_st)) { mut v =>
-            activity_tile(mut v, "tile", .Terminal, t.text_faint, t, .Some(status.clone()))
+            activity_tile(mut v, "tile", icon, .Faint, t, .Some(status.clone()))
+            if !tool.verb.is_empty() { activity_meta(mut v, "verb", tool.verb, t.text_muted) }
             let sum_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text) })
             v.text_box("sum", shown, .Fill, .Hug, sum_st)
-            if !changes.is_empty() {
-                let chg_st = v.style(ui.Style { font: font_meta(), color: .Some(t.ok) })
-                v.text("chg", viz.change.describe(changes[0].files), chg_st)
+            if !counts.is_empty() {
+                let add = v.style(ui.Style { font: font_meta(), color: .Some(t.ok) })
+                let del = v.style(ui.Style { font: font_meta(), color: .Some(t.danger) })
+                v.text("added", "+${counts.added}", add)
+                v.text("removed", "−${counts.removed}", del)
+            }
+            if open && output is .Some(text) && has_output {
+                let done = s.copied is .Some(id) && id == key
+                lucide_btn(mut v, "copy", if done { .Check } else { .Copy }, false, t, .CopyOutput { key: key.clone(), text: text.clone() })
+                v.describe_click_label(if done { "Copied" } else { "Copy output" })
             }
             if !(status is .Completed) {
                 let (color, _) = activity_status(status, t)
@@ -155,7 +222,7 @@ fn draw_tool(
         if open && has_body {
             let panel_st = v.style(ui.Style {
                 bg: .Some(t.code_bg)
-                corners: .Squircle
+                corners: .Rounded
                 radius: 8.0
                 pad: ui.Insets.xy(10.0, 8.0)
             })
@@ -163,6 +230,7 @@ fn draw_tool(
                 w: .Fill
                 h: .Hug
                 pad: ui.Insets { left: 36.0, top: 4.0, right: 6.0, bottom: 6.0 }
+                style: unfolded_style(mut v, s)
             }) { mut v =>
                 v.col("panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel_st }) { mut v =>
                     if title_clipped && !title.is_empty() {
@@ -170,11 +238,11 @@ fn draw_tool(
                         v.text_box("full", title, .Fill, .Hug, full_st)
                     }
                     for ci in 0..changes.len() {
-                        draw_inline_diff(mut v, "diff-$ci", changes[ci], t, ACTIVITY_DIFF_ROWS)
+                        draw_inline_diff(mut v, "diff-$ci", changes[ci], t, ACTIVITY_DIFF_ROWS, reply_width(s) - 62.0)
                     }
-                    if !out_trimmed.is_empty() {
+                    if output is .Some(out) && has_output {
                         let out_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
-                        v.text_box("out", out_trimmed, .Fill, .Hug, out_st)
+                        v.text_box("out", std.text.trim_end(out), .Fill, .Hug, out_st)
                     }
                 }
             }
@@ -191,9 +259,9 @@ fn draw_subagent(mut v: ui.View<Msg>, key: str, s: App, title: Option<str>, stat
     let shown = if summary.is_empty() { "Subagent" } else { summary }
     let has_body = !messages.is_empty() || (title_clipped && !raw.is_empty())
     let row_st = activity_row_style(mut v, t)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: gliding(mut v, s.unfolding) }) { mut v =>
         v.row("head", activity_row_box(row_st)) { mut v =>
-            activity_tile(mut v, "tile", .Cpu, t.text_faint, t, .Some(status.clone()))
+            activity_tile(mut v, "tile", .Bot, .Faint, t, .Some(status.clone()))
             let st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
             v.text_box("lbl", shown, .Fill, .Hug, st)
             let (color, _) = activity_status(status, t)
@@ -211,6 +279,7 @@ fn draw_subagent(mut v: ui.View<Msg>, key: str, s: App, title: Option<str>, stat
                 h: .Hug
                 gap: 6.0
                 pad: ui.Insets { left: 36.0, top: 4.0, right: 6.0, bottom: 6.0 }
+                style: unfolded_style(mut v, s)
             }) { mut v =>
                 if title_clipped && !raw.is_empty() {
                     let full_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
@@ -234,9 +303,9 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
     let open = s.is_expanded(key)
     let (preview, _) = activity_summary(trimmed, ACTIVITY_THOUGHT_PREVIEW)
     let row_st = activity_row_style(mut v, t)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: gliding(mut v, s.unfolding) }) { mut v =>
         v.row("head", activity_row_box(row_st)) { mut v =>
-            activity_tile(mut v, "tile", .Sparkles, t.thought, t, .None)
+            activity_tile(mut v, "tile", .Sparkles, .Thought, t, .None)
             let lbl = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_muted) })
             v.text("lbl", "Thinking", lbl)
             if !open {
@@ -258,6 +327,7 @@ fn draw_thinking(mut v: ui.View<Msg>, key: str, s: App, text: str) {
                 h: .Hug
                 gap: 6.0
                 pad: ui.Insets { left: 28.0, top: 4.0, right: 6.0, bottom: 6.0 }
+                style: unfolded_style(mut v, s)
             }) { mut v =>
                 v.col("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar }) { mut v => v.decorative() }
                 v.text_box("txt", trimmed, .Fill, .Hug, body_st)
@@ -279,11 +349,11 @@ priv fn activity_step(status: acp.PlanStatus, t: Theme) -> (ui.Color, viz.sessio
 
 /// Renders an agent plan as a quiet 28pt header row plus borderless inline steps or Markdown.
 /// The step in hand turns only while `live`: a turn that is over leaves it as it was.
-fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, images: ImageStore, t: Theme, width: f32, live: bool) {
+fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, images: ImageStore, t: Theme, width: f32, live: bool, style: ui.StyleId = ui.StyleId.none()) {
     let row_st = activity_row_style(mut v, t)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style }) { mut v =>
         v.row("head", activity_row_box(row_st)) { mut v =>
-            activity_tile(mut v, "tile", .ListChecks, t.text_faint, t, .None)
+            activity_tile(mut v, "tile", .ListChecks, .Faint, t, .None)
             let lbl = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
             v.text("lbl", "Plan", lbl)
             match plan {
@@ -321,10 +391,13 @@ fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, imag
                                 align: .Center
                             }) { mut v =>
                                 match kind {
-                                    .Completed => lucide_icon(mut v, "s", .Check, 13.0, color)
-                                    .InProgress if live => working_spinner(mut v, "s", color, 11.0)
-                                    .Cancelled => lucide_icon(mut v, "s", .X, 12.0, color)
-                                    .InProgress | .Pending => lucide_icon(mut v, "s", .Circle, 12.0, color)
+                                    .Completed => lucide_icon(mut v, "s", .Check, .Ok, t)
+                                    .InProgress if live => v.row("s", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: .Center }) { mut v =>
+                                        working_spinner(mut v, "sp", color, 11.0)
+                                    }
+                                    .Cancelled => lucide_icon(mut v, "s", .X, .Faint, t)
+                                    .InProgress => lucide_icon(mut v, "s", .Circle, .Accent, t)
+                                    .Pending => lucide_icon(mut v, "s", .Circle, .Faint, t)
                                 }
                                 let c_st = v.style(ui.Style {
                                     font: font_ui()
@@ -351,47 +424,30 @@ fn draw_plan_card(mut v: ui.View<Msg>, key: str, plan: viz.transcript.Plan, imag
 
 /// Renders a compact Base16 diff snippet inside an expanded tool row. The row cap is
 /// always disclosed with an explicit remaining-line summary rather than silently dropped.
-priv fn draw_inline_diff(mut v: ui.View<Msg>, key: str, change: viz.change.Change, t: Theme, max_rows: u64) {
+priv fn draw_inline_diff(mut v: ui.View<Msg>, key: str, change: viz.change.Change, t: Theme, max_rows: u64, width: f32) {
+    let .Some(memo) = v.begin_memo(key, diff_stamp(change, width, max_rows, t)) else { return }
     let files = viz.session.content.parse_change(change)
     let total = 0u64
     for df in files { total += df.rows.len() }
     let shown = 0u64
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
         for fi in 0..files.len() {
             if shown >= max_rows { break }
             let df = files[fi]
-            let hdr = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) })
-            v.text("f-$fi", viz.change.describe([df.file.clone()]), hdr)
-            for ri in 0..df.rows.len() {
-                if shown >= max_rows { break }
-                let row = df.rows[ri]
-                shown += 1
-                let (bg, fg, sign): (ui.Color, ui.Color, str) = match row.kind {
-                    .Add => (t.added_bg, t.ok, "+")
-                    .Delete => (t.removed_bg, t.danger, "-")
-                    .Context => (ui.Color.clear(), t.text_muted, " ")
-                    .Gap => (ui.Color.clear(), t.text_faint, "⋮")
-                }
-                let st = v.style(ui.Style {
-                    bg: .Some(bg)
-                    pad: ui.Insets.xy(6.0, 1.0)
-                    corners: .Sharp
-                })
-                let num = if row.place is .Some(p) { "${p.line}" } else { "" }
-                v.row("d-$fi-$ri", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
-                    let n_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
-                    v.text_box("n", num, .Fixed { pt: 34.0 }, .Hug, n_st)
-                    let s_st = v.style(ui.Style { font: font_mono_small(), color: .Some(fg) })
-                    v.text("s", sign, s_st)
-                    let t_st = v.style(ui.Style { font: font_mono_small(), color: .Some(if row.kind is .Context { t.text } else { fg }) })
-                    v.text_box("t", row.text, .Fill, .Hug, t_st)
-                }
-            }
+            let limit = std.num.min(df.rows.len(), max_rows - shown)
+            let hdr = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted), pad: ui.Insets { bottom: 4.0 } })
+            v.text("f-$fi", fit_label(mut v, df.file.path, font_mono_small(), width), hdr)
+            diff_lines(mut v, df.file.path, df.rows, limit, width, "d-$fi", t)
+            shown += limit
         }
         if total > shown {
             let more = total - shown
             let st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
-            v.text("more", "… $more more diff lines", st)
+            v.row("more", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                lucide_icon(mut v, "ic", .Ellipsis, .Faint, t, .Small)
+                v.text("lbl", "$more more diff lines", st)
+            }
         }
     }
+    v.end_memo(move memo)
 }

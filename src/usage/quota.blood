@@ -29,6 +29,16 @@ pub fn Provider.as_str(p: Provider) -> str {
     }
 }
 
+/// Human-facing name of the subscription shown in UI and CLI.
+pub fn Provider.display_name(p: Provider) -> str {
+    match p {
+        .Claude => "Claude"
+        .Codex => "Codex"
+        .Opencode => "OpenCode Go"
+        .Agy => "Antigravity"
+    }
+}
+
 /// What one provider last said of the owner's subscription, or of one group of models in it if each has limits of its own.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 pub struct Quota {
@@ -49,9 +59,10 @@ pub struct Quota {
 /// The most bytes of a group's name in a label.
 priv const GROUP_MAX: u64 = 20
 
-/// What to call it where there is little room: `claude`, or `agy Gemini` and `agy Claude/GPT` for groups.
+/// Human-facing subscription label: `Claude`, `Codex`, `OpenCode Go`, `Antigravity · Gemini`, `Antigravity · Claude/GPT`.
 pub fn Quota.label(q: Quota) -> str {
-    if q.provider is .Opencode { return "Go" }
+    let base = q.provider.display_name()
+    if q.provider is .Opencode { return base }
     let short = ""
     let gap = ""
     for word in std.text.split_whitespace(q.group ?? "") {
@@ -61,9 +72,9 @@ pub fn Quota.label(q: Quota) -> str {
             _ => { short.push("$gap$word"); gap = " " }
         }
     }
-    if short.is_empty() { return q.provider.as_str() }
+    if short.is_empty() { return base }
     if short.len() > GROUP_MAX { short = "${short[..short.floor_char_boundary(GROUP_MAX - 3)]}…" }
-    "${q.provider.as_str()} $short"
+    "$base · $short"
 }
 
 /// Only windows the provider reported, in display order.

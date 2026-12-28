@@ -8,11 +8,6 @@ default_harness = "mock"
 command = ["mock"]
 [harnesses.spare]
 command = ["spare", "--v1"]
-[bots.keeper]
-harness = "mock"
-schedule = [{ name = "tidy", cron = "0 3 * * *", prompt = "tidy up" }]
-[bots.relay]
-harness = "mock"
 "#
 
 /// With an odd `seed` the usual harness speaks ACP v1, so whoever tries many tries both. The spare one always does.

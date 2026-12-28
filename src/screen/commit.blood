@@ -2,41 +2,13 @@
 /// so these are errands: the screen goes on, and hears the answer when there is one.
 namespace viz.screen
 
-/// Whether `file` goes into the next commit. `None` if there is nothing in it to commit.
-fn Panel.ticked(p: Panel, path: str) -> Option<bool> {
-    let .Some(checkout) = p.checkout else { return .None }
-    if checkout.uncommitted.contains(path) { .Some(!p.unticked.contains(path)) } else { .None }
-}
-
-/// The files that go into the next commit. All of them do, unless the owner said otherwise.
-fn Panel.chosen(p: Panel) -> Vec<str> {
-    if p.checkout is .Some(checkout) { [path.clone() for path in checkout.uncommitted if !p.unticked.contains(path)] } else { [] }
-}
-
-/// The bottom line: what is being done, the next step, or why there is none.
-fn Screen.next_line(s: Screen) -> str {
-    if s.doing is .Some(request) { return viz.session.client.doing_label(request) }
-    if s.popup is .Some(Popup { menu: .Message { paths, .. }, .. }) { return "Enter commits ${viz.session.client.counted_files(paths.len())}" }
-    if s.popup is .Some(Popup { menu: .PullRequest { draft, .. }, .. }) { return if draft { "Enter opens draft pull request" } else { "Enter opens pull request" } }
-    if s.panel.conflicts is .Some(_) { return "Ask agent to resolve conflicts" }
-    let .Some(checkout) = s.panel.checkout else { return "" }
-    if s.panel.offer_clear && viz.session.client.is_spent(checkout) {
-        return "Remove worktree and branch"
-    }
-    if viz.git.next(checkout) is .Ok(.Commit { .. }) {
-        let files = s.panel.chosen().len()
-        return if files == 0 { "Tick a file with space to commit it" } else { viz.git.Act.message(.Commit { files }) }
-    }
-    checkout.advice()
-}
-
 /// Has the thread's folder changed by `ask`, and says so until that is over. One at a time.
 fn Screen.set_out(mut s: Screen, ask: viz.protocol.Ask, after: viz.session.client.After = .Nothing) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
     if s.doing is .Some(request) { s.toast = .Some(.Bad("Wait. ${viz.session.client.doing_label(request)}")); return .Draw }
     let request = viz.protocol.Request.To { thread, ask: ask.clone() }
-    s.panel.trouble = ""
-    s.panel.conflicts = .None
+    s.panel.review.trouble = ""
+    s.panel.review.conflicts = .None
     s.doing = .Some(request.clone())
     s.errands.push(.Ask { request, after })
     .Draw
@@ -51,12 +23,8 @@ fn Screen.move_away(mut s: Screen, to: viz.types.MachineName) -> Effect {
 }
 
 fn Screen.toggle_tick(mut s: Screen) -> Effect {
-    let .Some(.File(file)) = s.panel.current() else { return .Draw }
-    match s.panel.ticked(file.path) {
-        .Some(true) => s.panel.unticked.push(file.path.clone())
-        .Some(false) => s.panel.unticked.retain { path => path != file.path }
-        .None => s.toast = .Some(.Bad("Nothing to commit in ${file.path}"))
-    }
+    let .Some(.File(file)) = s.panel.review.current() else { return .Draw }
+    if !s.panel.review.toggle_tick(file.path) { s.toast = .Some(.Bad("Nothing to commit in ${file.path}")) }
     .Draw
 }
 
@@ -70,11 +38,11 @@ priv fn Screen.not_seen(mut s: Screen) -> Effect {
 /// another view may leave out files that go along.
 fn Screen.write_message(mut s: Screen) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
     if checkout.commit() is .Err(why) { s.toast = .Some(.Bad(why.message())); return .Draw }
-    let paths = s.panel.chosen()
+    let paths = s.panel.review.chosen()
     if paths.is_empty() { s.toast = .Some(.Bad("Tick a file with space first")); return .Draw }
-    let all_there = s.panel.source == .Some(.Uncommitted) && s.panel.commit is .None
+    let all_there = s.panel.review.source == .Some(.Uncommitted) && s.panel.review.commit is .None
     let turned = if all_there { Effect.Draw } else { s.show_uncommitted() }
     let _ = s.menu(.Message { seen: checkout.seen.clone(), paths })
     s.editor = viz.session.edit.Editor.new(s.messages.get(thread) ?? "")
@@ -101,7 +69,7 @@ fn Screen.commit(mut s: Screen, seen: viz.git.Seen, paths: Vec<str>) -> Effect {
 
 /// Pushes, or pulls if others were first.
 fn Screen.push_or_pull(mut s: Screen) -> Effect {
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
     s.set_out_if(viz.session.client.sync_ask(checkout))
 }
 
@@ -115,21 +83,21 @@ priv fn Screen.set_out_if(mut s: Screen, able: std.Result<viz.protocol.Ask, viz.
 
 /// Merges the branch into its base.
 fn Screen.land(mut s: Screen, mode: viz.git.LandMode) -> Effect {
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
     s.set_out_if(viz.session.client.land_ask(checkout, mode))
 }
 
 /// Asks the open thread's agent to merge the base branch and resolve conflicts.
 fn Screen.ask_resolve_conflicts(mut s: Screen, c: viz.session.client.Conflicts) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
-    s.panel.conflicts = .None
+    s.panel.review.conflicts = .None
     s.panel.focused = false
     .Ask(.To { thread, ask: .Send { prompt: c.prompt() } })
 }
 
 /// Removes a linked worktree and its merged branch.
 fn Screen.clear_worktree(mut s: Screen, force: bool) -> Effect {
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
     if !checkout.linked { s.toast = .Some(.Bad(viz.git.Reason.NotLinked.message())); return .Draw }
     if force && s.model.active is .Some(thread) { return s.menu(.ConfirmClear { thread, checkout }) }
     s.set_out(.Clear { seen: .Some(checkout.seen), force: false })
@@ -138,7 +106,7 @@ fn Screen.clear_worktree(mut s: Screen, force: bool) -> Effect {
 /// Opens the prompt box to draft and create a GitHub pull request.
 fn Screen.open_pr(mut s: Screen, draft: bool) -> Effect {
     let .Some(thread) = s.model.active else { return .Draw }
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
     if viz.session.client.no_pr(checkout) is .Some(why) { s.toast = .Some(.Bad(why.message())); return .Draw }
     if checkout.base is .Some(base) && base.drift.ahead == 0 { s.toast = .Some(.Bad("There are no commits to open a pull request for")); return .Draw }
     let shown = s.menu(.PullRequest { seen: checkout.seen.clone(), draft })
@@ -172,9 +140,9 @@ fn Screen.keep_pr_draft(mut s: Screen, text: str) { if s.model.active is .Some(t
 
 /// Does what the bottom line says.
 fn Screen.next_step(mut s: Screen) -> Effect {
-    if s.panel.conflicts.clone() is .Some(c) { return s.ask_resolve_conflicts(c) }
-    let .Some(checkout) = s.panel.checkout.clone() else { return s.not_seen() }
-    if s.panel.offer_clear && viz.session.client.is_spent(checkout) {
+    if s.panel.review.conflicts.clone() is .Some(c) { return s.ask_resolve_conflicts(c) }
+    let .Some(checkout) = s.panel.review.checkout.clone() else { return s.not_seen() }
+    if s.panel.review.offer_clear && viz.session.client.is_spent(checkout) {
         return s.clear_worktree(false)
     }
     match viz.git.next(checkout) {
@@ -192,11 +160,11 @@ fn Screen.keep_message(mut s: Screen, text: str) { if s.model.active is .Some(th
 /// The errand is over: `reply` is what came of it.
 fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, reply: viz.protocol.Reply, after: viz.session.client.After) -> Effect {
     let here = s.model.active == .Some(thread)
-    if here { s.panel.stale = true }
+    if here { s.panel.review.stale = true }
     match (ask, reply) {
         (_, .Refused { why }) => {
             // A hook may have a lot to say. The panel has room for it.
-            if here && !(ask is .Move { .. }) { s.panel.trouble = why.clone() }
+            if here && !(ask is .Move { .. }) { s.panel.review.trouble = why.clone() }
         }
         (.Commit { message, .. }, .Committed { .. }) => {
             // A message that was begun since is another one.
@@ -232,18 +200,18 @@ fn Screen.did(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, 
         }
         (.Land { .. }, .Landed { outcome: .Landed { .. } }) => {
             if here {
-                s.panel.conflicts = .None
-                if s.panel.checkout is .Some(c) && c.linked { s.panel.offer_clear = true }
+                s.panel.review.conflicts = .None
+                if s.panel.review.checkout is .Some(c) && c.linked { s.panel.review.offer_clear = true }
             }
         }
         (.Land { .. }, .Landed { outcome: .Conflicts { files } }) => {
             if here {
-                s.panel.conflicts = .Some(viz.session.client.Conflicts.of(s.panel.checkout, files))
+                s.panel.review.conflicts = .Some(viz.session.client.Conflicts.of(s.panel.review.checkout, files))
                 s.panel.top = 0
             }
         }
         (.Clear { .. }, .Cleared { removed_worktree, .. }) => {
-            if here { s.panel.offer_clear = false }
+            if here { s.panel.review.offer_clear = false }
             if after == .DeleteThread && removed_worktree {
                 return .Ask(.To { thread, ask: .Delete })
             }

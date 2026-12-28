@@ -1,417 +1,218 @@
-/// Lucide 24×24 vector icon set rendered natively on the GPU via `ui.canvas.Ctx`.
-/// All geometry follows upstream Lucide SVG coordinates scaled uniformly to `size` points
-/// with crisp rounded stroke caps so icons stay razor-sharp at every DPI without icon fonts.
+/// The official Lucide icons: embedded upstream SVGs, drawn by `pkg/svg` at the exact device pixels a
+/// window shows, tinted in the theme's inks and kept as textures.
 namespace viz.desktop
 
-/// Supported Lucide icons used across `viz.desktop`.
+/// Raw SVG bytes linked by C23 `#embed` in `icons_embed.c`.
+pub extern service IconAssets {
+    fn len(id: u32) -> u64 = "viz_icon_len"
+    fn copy(id: u32, mut out: [u8]) -> u64 = "viz_icon_copy"
+}
+
+/// Every icon viz uses, in the order `icons_embed.c` has them.
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+enum Lucide {
+    PanelLeft, Plus, X, RefreshCw, Maximize2, Minimize2, ChevronDown, ChevronRight, ArrowUp, ArrowDown, ArrowLeft,
+    ArrowRightLeft, Square, Check, Circle, GitBranch, GitPullRequest, GitCommitHorizontal, Search, Ellipsis, Globe,
+    File, Folder, Paperclip, Copy, Sparkles, Terminal, Undo2, Redo2, Pencil, Pause, Archive, Trash2, Server, Cpu, Bot,
+    Info, SlidersHorizontal, Image, ListChecks, TriangleAlert, ExternalLink, Clock, LoaderCircle
+}
+
+/// The colour of an icon, by what it is for. A texture has its colour baked in, so there are only these.
 @derive(Copy, Eq, Show)
-pub enum Lucide {
-    PanelLeft
-    Plus
-    X
-    RefreshCw
-    Maximize2
-    Minimize2
-    ChevronDown
-    ChevronRight
-    ArrowUp
-    ArrowLeft
-    Square
-    Check
-    Circle
-    GitBranch
-    GitPullRequest
-    GitCommitHorizontal
-    Search
-    Command
-    Copy
-    Sparkles
-    Terminal
-    Undo2
-    Redo2
-    Pencil
-    Archive
-    Trash2
-    Folder
-    Server
-    Cpu
-    Info
-    SlidersHorizontal
-    Image
-    ListChecks
-    AlertTriangle
-    ArrowRightLeft
+enum Ink { Muted, Strong, Faint, Accent, Ok, Warn, Danger, Link, Thought, Inverse }
+
+/// Points an icon is wide and high.
+@derive(Copy, Eq, Show)
+enum IconSize { Small, Regular, Large }
+
+fn IconSize.points(size: IconSize) -> f32 {
+    match size { .Small => 12.0, .Regular => 14.0, .Large => 16.0 }
 }
 
-/// Renders a Lucide vector icon at `size` points using `v.canvas_static`.
-fn lucide_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, size: f32, ink: ui.Color, stroke_24: f32 = 1.9) {
-    v.canvas_static(key, ui.Size { w: size, h: size }) { mut ctx =>
-        paint_lucide(mut ctx, icon, size, ink, stroke_24)
+fn Theme.ink(t: Theme, ink: Ink) -> ui.Color {
+    match ink {
+        .Muted => t.text_muted
+        .Strong => t.text_strong
+        .Faint => t.text_faint
+        .Accent => t.accent
+        .Ok => t.ok
+        .Warn => t.warn
+        .Danger => t.danger
+        .Link => t.link
+        .Thought => t.thought
+        .Inverse => t.canvas
     }
 }
 
-/// Draws `icon` into `ctx` in a `size × size` box from its canonical Lucide 24×24 coordinates.
-fn paint_lucide(mut ctx: ui.canvas.Ctx, icon: Lucide, size: f32, ink: ui.Color, stroke_24: f32 = 1.9) {
-    let scale = size / 24.0
-    let st = ui.canvas.StrokeStyle {
-        width: std.num.max(1.1f32, stroke_24 * scale)
-        ink
-        caps: ui.CAP_ROUND
-    }
-    let p = Pen { scale, st }
-    match icon {
-        .PanelLeft => {
-            p.rrect(mut ctx, 3.0, 3.0, 18.0, 18.0, 2.0)
-            p.line(mut ctx, 9.0, 3.0, 9.0, 21.0)
-        }
-        .Plus => {
-            p.line(mut ctx, 5.0, 12.0, 19.0, 12.0)
-            p.line(mut ctx, 12.0, 5.0, 12.0, 19.0)
-        }
-        .X => {
-            p.line(mut ctx, 18.0, 6.0, 6.0, 18.0)
-            p.line(mut ctx, 6.0, 6.0, 18.0, 18.0)
-        }
-        .RefreshCw => {
-            // Upper-right arc + arrowhead
-            p.arc(mut ctx, 12.0, 12.0, 9.0, 3.32, 5.76)
-            p.line(mut ctx, 21.0, 3.0, 21.0, 8.0)
-            p.line(mut ctx, 21.0, 8.0, 16.0, 8.0)
-            // Lower-left arc + arrowhead
-            p.arc(mut ctx, 12.0, 12.0, 9.0, 0.18, 2.62)
-            p.line(mut ctx, 3.0, 21.0, 3.0, 16.0)
-            p.line(mut ctx, 3.0, 16.0, 8.0, 16.0)
-        }
-        .Maximize2 => {
-            p.line(mut ctx, 15.0, 3.0, 21.0, 3.0)
-            p.line(mut ctx, 21.0, 3.0, 21.0, 9.0)
-            p.line(mut ctx, 21.0, 3.0, 14.0, 10.0)
-            p.line(mut ctx, 9.0, 21.0, 3.0, 21.0)
-            p.line(mut ctx, 3.0, 21.0, 3.0, 15.0)
-            p.line(mut ctx, 3.0, 21.0, 10.0, 14.0)
-        }
-        .Minimize2 => {
-            p.line(mut ctx, 4.0, 14.0, 10.0, 14.0)
-            p.line(mut ctx, 10.0, 14.0, 10.0, 20.0)
-            p.line(mut ctx, 3.0, 21.0, 10.0, 14.0)
-            p.line(mut ctx, 20.0, 10.0, 14.0, 10.0)
-            p.line(mut ctx, 14.0, 10.0, 14.0, 4.0)
-            p.line(mut ctx, 21.0, 3.0, 14.0, 10.0)
-        }
-        .ChevronDown => {
-            p.line(mut ctx, 6.0, 9.0, 12.0, 15.0)
-            p.line(mut ctx, 12.0, 15.0, 18.0, 9.0)
-        }
-        .ChevronRight => {
-            p.line(mut ctx, 9.0, 18.0, 15.0, 12.0)
-            p.line(mut ctx, 15.0, 12.0, 9.0, 6.0)
-        }
-        .ArrowUp => {
-            p.line(mut ctx, 12.0, 19.0, 12.0, 5.0)
-            p.line(mut ctx, 5.0, 12.0, 12.0, 5.0)
-            p.line(mut ctx, 12.0, 5.0, 19.0, 12.0)
-        }
-        .ArrowLeft => {
-            p.line(mut ctx, 19.0, 12.0, 5.0, 12.0)
-            p.line(mut ctx, 12.0, 19.0, 5.0, 12.0)
-            p.line(mut ctx, 5.0, 12.0, 12.0, 5.0)
-        }
-        .Square => p.rrect(mut ctx, 5.0, 5.0, 14.0, 14.0, 2.5)
-        .Check => {
-            p.line(mut ctx, 20.0, 6.0, 9.0, 17.0)
-            p.line(mut ctx, 9.0, 17.0, 4.0, 12.0)
-        }
-        .Circle => p.circle(mut ctx, 12.0, 12.0, 9.0)
-        .GitBranch => {
-            p.line(mut ctx, 6.0, 3.0, 6.0, 15.0)
-            p.circle(mut ctx, 18.0, 6.0, 3.0)
-            p.circle(mut ctx, 6.0, 18.0, 3.0)
-            p.arc(mut ctx, 9.0, 9.0, 9.0, 0.0, 1.570796)
-        }
-        .GitPullRequest => {
-            p.circle(mut ctx, 18.0, 18.0, 3.0)
-            p.circle(mut ctx, 6.0, 6.0, 3.0)
-            p.line(mut ctx, 6.0, 9.0, 6.0, 21.0)
-            p.line(mut ctx, 13.0, 6.0, 16.0, 6.0)
-            p.arc(mut ctx, 16.0, 8.0, 2.0, 4.712389, 6.283185)
-            p.line(mut ctx, 18.0, 8.0, 18.0, 15.0)
-        }
-        .GitCommitHorizontal => {
-            p.circle(mut ctx, 12.0, 12.0, 3.0)
-            p.line(mut ctx, 3.0, 12.0, 9.0, 12.0)
-            p.line(mut ctx, 15.0, 12.0, 21.0, 12.0)
-        }
-        .Search => {
-            p.circle(mut ctx, 11.0, 11.0, 7.5)
-            p.line(mut ctx, 21.0, 21.0, 16.65, 16.65)
-        }
-        .Command => {
-            p.line(mut ctx, 9.0, 9.0, 15.0, 9.0)
-            p.line(mut ctx, 15.0, 9.0, 15.0, 15.0)
-            p.line(mut ctx, 15.0, 15.0, 9.0, 15.0)
-            p.line(mut ctx, 9.0, 15.0, 9.0, 9.0)
-            p.arc(mut ctx, 6.0, 6.0, 3.0, 1.570796, 6.283185)
-            p.arc(mut ctx, 18.0, 6.0, 3.0, 3.141593, 7.853982)
-            p.arc(mut ctx, 18.0, 18.0, 3.0, 4.712389, 9.424778)
-            p.arc(mut ctx, 6.0, 18.0, 3.0, 0.0, 4.712389)
-        }
-        .Copy => {
-            p.rrect(mut ctx, 8.0, 8.0, 14.0, 14.0, 2.0)
-            p.line(mut ctx, 4.0, 16.0, 2.0, 14.0)
-            p.line(mut ctx, 2.0, 14.0, 2.0, 4.0)
-            p.arc(mut ctx, 4.0, 4.0, 2.0, 3.141593, 4.712389)
-            p.line(mut ctx, 4.0, 2.0, 14.0, 2.0)
-            p.line(mut ctx, 14.0, 2.0, 16.0, 4.0)
-        }
-        .Sparkles => {
-            // 4-point central star using smooth quadratic curves
-            p.quad(mut ctx, 12.0, 3.0, 12.0, 12.0, 21.0, 12.0)
-            p.quad(mut ctx, 21.0, 12.0, 12.0, 12.0, 12.0, 21.0)
-            p.quad(mut ctx, 12.0, 21.0, 12.0, 12.0, 3.0, 12.0)
-            p.quad(mut ctx, 3.0, 12.0, 12.0, 12.0, 12.0, 3.0)
-            // Small top-right accent sparkle
-            p.line(mut ctx, 19.0, 3.0, 19.0, 7.0)
-            p.line(mut ctx, 17.0, 5.0, 21.0, 5.0)
-        }
-        .Terminal => {
-            p.line(mut ctx, 4.0, 17.0, 10.0, 11.0)
-            p.line(mut ctx, 10.0, 11.0, 4.0, 5.0)
-            p.line(mut ctx, 12.0, 19.0, 20.0, 19.0)
-        }
-        .Undo2 => {
-            p.line(mut ctx, 9.0, 14.0, 4.0, 9.0)
-            p.line(mut ctx, 4.0, 9.0, 9.0, 4.0)
-            p.line(mut ctx, 4.0, 9.0, 14.5, 9.0)
-            p.arc(mut ctx, 14.5, 14.5, 5.5, 4.712389, 7.853982)
-            p.line(mut ctx, 14.5, 20.0, 11.0, 20.0)
-        }
-        .Redo2 => {
-            p.line(mut ctx, 15.0, 14.0, 20.0, 9.0)
-            p.line(mut ctx, 20.0, 9.0, 15.0, 4.0)
-            p.line(mut ctx, 20.0, 9.0, 9.5, 9.0)
-            p.arc(mut ctx, 9.5, 14.5, 5.5, 1.570796, 4.712389)
-            p.line(mut ctx, 9.5, 20.0, 13.0, 20.0)
-        }
-        .Pencil => {
-            p.line(mut ctx, 17.0, 3.0, 21.0, 7.0)
-            p.line(mut ctx, 21.0, 7.0, 8.0, 20.0)
-            p.line(mut ctx, 8.0, 20.0, 3.0, 21.0)
-            p.line(mut ctx, 3.0, 21.0, 4.0, 16.0)
-            p.line(mut ctx, 4.0, 16.0, 17.0, 3.0)
-            p.line(mut ctx, 14.0, 6.0, 18.0, 10.0)
-        }
-        .Archive => {
-            p.rrect(mut ctx, 2.0, 3.0, 20.0, 5.0, 1.0)
-            p.line(mut ctx, 4.0, 8.0, 4.0, 19.0)
-            p.arc(mut ctx, 6.0, 19.0, 2.0, 1.570796, 3.141593)
-            p.line(mut ctx, 6.0, 21.0, 18.0, 21.0)
-            p.arc(mut ctx, 18.0, 19.0, 2.0, 0.0, 1.570796)
-            p.line(mut ctx, 20.0, 19.0, 20.0, 8.0)
-            p.line(mut ctx, 10.0, 12.0, 14.0, 12.0)
-        }
-        .Trash2 => {
-            p.line(mut ctx, 3.0, 6.0, 21.0, 6.0)
-            p.line(mut ctx, 8.0, 6.0, 8.0, 4.0)
-            p.line(mut ctx, 8.0, 4.0, 16.0, 4.0)
-            p.line(mut ctx, 16.0, 4.0, 16.0, 6.0)
-            p.line(mut ctx, 5.0, 6.0, 6.0, 20.0)
-            p.line(mut ctx, 6.0, 20.0, 18.0, 20.0)
-            p.line(mut ctx, 18.0, 20.0, 19.0, 6.0)
-            p.line(mut ctx, 10.0, 11.0, 10.0, 16.0)
-            p.line(mut ctx, 14.0, 11.0, 14.0, 16.0)
-        }
-        .Folder => {
-            p.line(mut ctx, 2.0, 6.0, 2.0, 18.0)
-            p.arc(mut ctx, 4.0, 18.0, 2.0, 1.570796, 3.141593)
-            p.line(mut ctx, 4.0, 20.0, 20.0, 20.0)
-            p.arc(mut ctx, 20.0, 18.0, 2.0, 0.0, 1.570796)
-            p.line(mut ctx, 22.0, 18.0, 22.0, 10.0)
-            p.arc(mut ctx, 20.0, 10.0, 2.0, 4.712389, 6.283185)
-            p.line(mut ctx, 20.0, 8.0, 12.0, 8.0)
-            p.line(mut ctx, 12.0, 8.0, 10.0, 5.0)
-            p.line(mut ctx, 10.0, 5.0, 4.0, 5.0)
-            p.arc(mut ctx, 4.0, 7.0, 2.0, 3.141593, 4.712389)
-        }
-        .Server => {
-            p.rrect(mut ctx, 2.0, 2.0, 20.0, 8.0, 2.0)
-            p.rrect(mut ctx, 2.0, 14.0, 20.0, 8.0, 2.0)
-            p.line(mut ctx, 6.0, 6.0, 6.5, 6.0)
-            p.line(mut ctx, 6.0, 18.0, 6.5, 18.0)
-        }
-        .Cpu => {
-            p.rrect(mut ctx, 5.0, 5.0, 14.0, 14.0, 2.0)
-            p.rrect(mut ctx, 9.0, 9.0, 6.0, 6.0, 1.0)
-            p.line(mut ctx, 9.0, 2.0, 9.0, 5.0)
-            p.line(mut ctx, 15.0, 2.0, 15.0, 5.0)
-            p.line(mut ctx, 9.0, 19.0, 9.0, 22.0)
-            p.line(mut ctx, 15.0, 19.0, 15.0, 22.0)
-            p.line(mut ctx, 2.0, 9.0, 5.0, 9.0)
-            p.line(mut ctx, 2.0, 15.0, 5.0, 15.0)
-            p.line(mut ctx, 19.0, 9.0, 22.0, 9.0)
-            p.line(mut ctx, 19.0, 15.0, 22.0, 15.0)
-        }
-        .Info => {
-            p.circle(mut ctx, 12.0, 12.0, 9.5)
-            p.line(mut ctx, 12.0, 16.0, 12.0, 12.0)
-            p.line(mut ctx, 12.0, 8.0, 12.05, 8.0)
-        }
-        .SlidersHorizontal => {
-            p.line(mut ctx, 21.0, 4.0, 14.0, 4.0)
-            p.line(mut ctx, 10.0, 4.0, 3.0, 4.0)
-            p.line(mut ctx, 14.0, 2.0, 14.0, 6.0)
-            p.line(mut ctx, 21.0, 12.0, 12.0, 12.0)
-            p.line(mut ctx, 8.0, 12.0, 3.0, 12.0)
-            p.line(mut ctx, 8.0, 10.0, 8.0, 14.0)
-            p.line(mut ctx, 21.0, 20.0, 16.0, 20.0)
-            p.line(mut ctx, 12.0, 20.0, 3.0, 20.0)
-            p.line(mut ctx, 16.0, 18.0, 16.0, 22.0)
-        }
-        .Image => {
-            p.rrect(mut ctx, 3.0, 3.0, 18.0, 18.0, 2.0)
-            p.circle(mut ctx, 9.0, 9.0, 2.0)
-            p.line(mut ctx, 21.0, 15.0, 16.0, 10.0)
-            p.line(mut ctx, 16.0, 10.0, 5.0, 21.0)
-        }
-        .ListChecks => {
-            p.line(mut ctx, 3.0, 17.0, 5.0, 19.0)
-            p.line(mut ctx, 5.0, 19.0, 9.0, 15.0)
-            p.line(mut ctx, 3.0, 7.0, 5.0, 9.0)
-            p.line(mut ctx, 5.0, 9.0, 9.0, 5.0)
-            p.line(mut ctx, 13.0, 6.0, 21.0, 6.0)
-            p.line(mut ctx, 13.0, 12.0, 21.0, 12.0)
-            p.line(mut ctx, 13.0, 18.0, 21.0, 18.0)
-        }
-        .AlertTriangle => {
-            p.line(mut ctx, 12.0, 3.0, 21.0, 19.0)
-            p.line(mut ctx, 21.0, 19.0, 3.0, 19.0)
-            p.line(mut ctx, 3.0, 19.0, 12.0, 3.0)
-            p.line(mut ctx, 12.0, 9.0, 12.0, 13.0)
-            p.line(mut ctx, 12.0, 16.5, 12.05, 16.5)
-        }
-        .ArrowRightLeft => {
-            p.line(mut ctx, 16.0, 3.0, 20.0, 7.0)
-            p.line(mut ctx, 20.0, 7.0, 16.0, 11.0)
-            p.line(mut ctx, 20.0, 7.0, 4.0, 7.0)
-            p.line(mut ctx, 8.0, 21.0, 4.0, 17.0)
-            p.line(mut ctx, 4.0, 17.0, 8.0, 13.0)
-            p.line(mut ctx, 4.0, 17.0, 20.0, 17.0)
-        }
+/// One texture: an icon in one ink and size.
+@derive(Copy, Eq, Show)
+struct IconKey { icon: Lucide, ink: Ink, size: IconSize = .Regular }
+
+/// The icons of one theme on one window. A window holds 256 textures in all, so what it may show is listed
+/// in `icon_keys` rather than uploaded in every ink.
+pub struct IconSet {
+    /// Device pixels per point the textures were drawn for, or 0 without any.
+    scale: f32 = 0.0
+    ready: Vec<(IconKey, ui.ImageId)> = []
+    /// Those the window refused.
+    broken: Vec<IconKey> = []
+}
+
+fn IconSet.find(set: IconSet, key: IconKey) -> Option<ui.ImageId> {
+    for (one, id) in set.ready { if one == key { return .Some(id) } }
+    .None
+}
+
+/// Another number whenever a drawing with icons in it may come out different.
+fn IconSet.stamp(set: IconSet) -> u64 { std.Hash.hash((set.scale.to_bits(), set.ready.len())) }
+
+/// Every texture the window can ask for, those of one icon and size together.
+fn icon_keys() -> Vec<IconKey> {
+    let out: Vec<IconKey> = []
+    for (icon, inks) in regular_inks() { for ink in inks { out.push(IconKey { icon, ink }) } }
+    for (icon, ink) in [(Lucide.X, Ink.Muted), (.Check, .Ok), (.Ellipsis, .Faint), (.ChevronDown, .Faint), (.ChevronRight, .Faint)] { out.push(IconKey { icon, ink, size: .Small }) }
+    for icon in [Lucide.ArrowUp, .Square] { out.push(IconKey { icon, ink: .Inverse, size: .Large }) }
+    out
+}
+
+priv fn regular_inks() -> Vec<(Lucide, Vec<Ink>)> {
+    [
+        (.PanelLeft, [.Muted]), (.Plus, [.Muted, .Strong, .Faint]), (.X, [.Muted, .Faint, .Danger]), (.RefreshCw, [.Muted, .Faint]),
+        (.Maximize2, [.Muted]), (.Minimize2, [.Strong, .Faint, .Warn, .Danger]), (.ChevronDown, [.Muted, .Faint]),
+        (.ChevronRight, [.Muted, .Faint]), (.ArrowUp, [.Muted]), (.ArrowDown, [.Muted]), (.ArrowLeft, [.Muted]),
+        (.ArrowRightLeft, [.Muted, .Faint]), (.Square, [.Muted, .Faint]), (.Check, [.Muted, .Faint, .Accent, .Ok]),
+        (.Circle, [.Faint, .Accent]), (.GitBranch, [.Muted, .Strong, .Accent]), (.GitPullRequest, [.Muted]),
+        (.GitCommitHorizontal, [.Muted, .Faint, .Accent]), (.Search, [.Muted, .Faint]), (.Ellipsis, [.Muted, .Strong]),
+        (.Globe, [.Faint]), (.File, [.Muted, .Faint]), (.Folder, [.Muted, .Faint]), (.Paperclip, [.Muted]), (.Copy, [.Muted]),
+        (.Sparkles, [.Muted, .Thought]), (.Terminal, [.Muted, .Strong, .Faint, .Warn]), (.Undo2, [.Muted, .Faint]), (.Redo2, [.Muted]),
+        (.Pencil, [.Muted, .Faint]), (.Pause, [.Faint]), (.Archive, [.Muted]), (.Trash2, [.Muted, .Danger]),
+        (.Server, [.Muted, .Faint]), (.Cpu, [.Warn]), (.Bot, [.Muted, .Strong, .Faint, .Warn, .Link]), (.Info, [.Muted, .Strong]),
+        (.SlidersHorizontal, [.Muted, .Strong, .Faint]), (.Image, [.Link]), (.ListChecks, [.Faint]),
+        (.TriangleAlert, [.Warn, .Danger]), (.ExternalLink, [.Link, .Danger]), (.Clock, [.Muted, .Faint]), (.LoaderCircle, [.Muted]),
+    ]
+}
+
+/// The upstream SVG of `icon`.
+fn icon_svg(icon: Lucide) -> Vec<u8> needs { IconAssets } {
+    let id = icon.tag().to_u32()
+    let bytes: Vec<u8> = Vec.filled(IconAssets.len(id), 0u8)
+    let _ = IconAssets.copy(id, mut bytes)
+    bytes
+}
+
+/// `icon` at exactly `px` by `px` device pixels, its strokes in `color`.
+fn render_lucide(icon: Lucide, px: u32, color: ui.Color) -> Option<DecodedImage> needs { IconAssets } {
+    let surf = (try svg.render(icon_svg(icon), px.to_u64(), px.to_u64())).ok() ?? return .None
+    let img = DecodedImage { w: surf.width.to_u32(), h: surf.height.to_u32(), pixels: move surf.pixels }
+    img.tint(color)
+    .Some(img)
+}
+
+/// Gives every pixel `color`, keeping how much of it the strokes cover.
+priv fn DecodedImage.tint(mut img: DecodedImage, color: ui.Color) {
+    let (r, g, b) = (ui.linear_to_srgb_u8(color.r), ui.linear_to_srgb_u8(color.g), ui.linear_to_srgb_u8(color.b))
+    for i in 0..img.pixels.len() / 4 {
+        img.pixels[i * 4] = r
+        img.pixels[i * 4 + 1] = g
+        img.pixels[i * 4 + 2] = b
     }
 }
 
-/// 26×26 icon-only toolbar button powered by `Lucide`.
+/// Uploads the icons for a window of `scale` once, and again when it moves to another scale.
+/// Returns whether anything changed.
+fn Theme.sync_icons(mut t: Theme, scale: f32, mut win: ui.Window) -> bool needs { ui.WindowHost, IconAssets } {
+    if t.icons.scale == scale { return false }
+    t.icons.release(mut win)
+    t.icons.scale = scale
+    for key in icon_keys() {
+        let id = match render_lucide(key.icon, mark_px(key.size.points(), scale), t.ink(key.ink)) {
+            .Some(img) => win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            .None => ui.ImageId.none()
+        }
+        if id.is_none() { t.icons.broken.push(key) } else { t.icons.ready.push((key, id)) }
+    }
+    true
+}
+
+fn IconSet.release(mut set: IconSet, mut win: ui.Window) needs { ui.WindowHost } {
+    for (_, id) in set.ready { win.release_image(id) }
+    set.ready.clear()
+    set.broken.clear()
+    set.scale = 0.0
+}
+
+/// Shows an icon. Its box is the same without a texture, which there is none of before the first upload.
+fn lucide_icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, ink: Ink, t: Theme, size: IconSize = .Regular, style: ui.StyleId = ui.StyleId.none()) {
+    let side = size.points()
+    v.image_styled(key, ui.Size { w: side, h: side }, t.icons.find(IconKey { icon, ink, size }) ?? ui.ImageId.none(), style)
+}
+
+/// An icon that fades in when it takes the place of another, as the tick does after copying.
+priv fn button_icon<Msg>(mut v: ui.View<Msg>, icon: Lucide, ink: Ink, t: Theme) {
+    let style = v.style(ui.Style { fade_enter: true, transition: .Curve(SPRING_FAST) })
+    lucide_icon(mut v, "$icon", icon, ink, t, .Regular, style)
+}
+
+/// 26×26 icon-only toolbar button.
 fn lucide_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, active: bool, t: Theme, move msg: Msg) {
-    let bg = if active { t.surface_raised } else { ui.Color.clear() }
-    let ink = if active { t.text_strong } else { t.text_muted }
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(t.hover)
-        pressed_bg: .Some(t.selected)
-        corners: .Squircle
-        radius: 6.0
-    })
+    let rest = if active { t.surface_raised } else { ui.Color.clear() }
+    let wash = pressable(mut v, key, rest, t.hover)
+    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: 6.0, ..wash })
     v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
-        lucide_icon(mut v, "ic", icon, 14.0, ink)
+        button_icon(mut v, icon, if active { .Strong } else { .Muted }, t)
     }
     v.on_click(move msg)
 }
 
-/// Ghost button with a leading Lucide icon and label.
-fn lucide_ghost_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, active: bool, t: Theme, move msg: Msg) {
-    let bg = if active { t.surface_raised } else { ui.Color.clear() }
-    let fg = if active { t.text_strong } else { t.text_muted }
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(t.hover)
-        pressed_bg: .Some(t.selected)
-        corners: .Squircle
-        radius: 6.0
-        pad: ui.Insets.xy(8.0, 0.0)
-    })
-    let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(fg) })
+/// Quiet button with an icon before its label.
+fn lucide_ghost_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, active: bool, t: Theme, move msg: Msg, hover: Hover = .Fades) {
+    let rest = if active { t.surface_raised } else { ui.Color.clear() }
+    let wash = wash_of(mut v, key, rest, t.hover, hover)
+    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..wash })
+    let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(if active { t.text_strong } else { t.text_muted }) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        lucide_icon(mut v, "ic", icon, 13.0, fg)
+        button_icon(mut v, icon, if active { .Strong } else { .Muted }, t)
         v.text("lbl", label, txt_st)
     }
     v.on_click(move msg)
 }
 
-/// Secondary bordered button with a leading Lucide icon and label.
+/// Bordered button with an icon before its label.
 fn lucide_secondary_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, t: Theme, move msg: Msg) {
+    let wash = pressable(mut v, key, t.surface_raised, t.hover)
     let st = v.style(ui.Style {
-        bg: .Some(t.surface_raised)
-        hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.selected)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 7.0
         pad: ui.Insets.xy(9.0, 0.0)
+        ..wash
     })
     let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        lucide_icon(mut v, "ic", icon, 13.0, t.text_muted)
+        button_icon(mut v, icon, .Muted, t)
         v.text("lbl", label, txt_st)
     }
     v.on_click(move msg)
 }
 
-/// Destructive danger button with a leading Lucide icon and label.
+/// Destructive button with an icon before its label.
 fn lucide_danger_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, t: Theme, move msg: Msg) {
-    let bg = ui.Color.mix_srgb(t.surface, t.danger, 0.16)
-    let hover = ui.Color.mix_srgb(t.surface, t.danger, 0.25)
-    let border = ui.Color.mix_srgb(t.border, t.danger, 0.45)
+    let wash = pressable(mut v, key, ui.Color.mix_srgb(t.surface, t.danger, 0.16), ui.Color.mix_srgb(t.surface, t.danger, 0.25))
     let st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(hover)
         pressed_bg: .Some(ui.Color.mix_srgb(t.surface, t.danger, 0.34))
         border_w: 1.0
-        border: .Some(border)
-        corners: .Squircle
+        border: .Some(ui.Color.mix_srgb(t.border, t.danger, 0.45))
+        corners: .Rounded
         radius: 7.0
         pad: ui.Insets.xy(9.0, 0.0)
+        ..wash
     })
     let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.danger) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        lucide_icon(mut v, "ic", icon, 12.5, t.danger)
+        button_icon(mut v, icon, .Danger, t)
         v.text("lbl", label, txt_st)
     }
     v.on_click(move msg)
-}
-
-/// Scaled 24×24 coordinate pen for crisp Lucide stroke emission.
-priv struct Pen {
-    scale: f32
-    st: ui.canvas.StrokeStyle
-}
-
-priv fn Pen.pt(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * p.scale, y * p.scale) }
-
-priv fn Pen.line(p: Pen, mut ctx: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32) {
-    ctx.line(p.pt(x1, y1), p.pt(x2, y2), p.st)
-}
-
-priv fn Pen.quad(p: Pen, mut ctx: ui.canvas.Ctx, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
-    ctx.quad_bezier(p.pt(x0, y0), p.pt(cx, cy), p.pt(x1, y1), p.st)
-}
-
-priv fn Pen.arc(p: Pen, mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
-    ctx.arc(p.pt(cx, cy), r * p.scale, a0, a1, p.st)
-}
-
-priv fn Pen.circle(p: Pen, mut ctx: ui.canvas.Ctx, cx: f32, cy: f32, r: f32) {
-    ctx.arc(p.pt(cx, cy), r * p.scale, 0.0, 6.283185, p.st)
-}
-
-priv fn Pen.rrect(p: Pen, mut ctx: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
-    let x2 = x + w
-    let y2 = y + h
-    p.line(mut ctx, x + r, y, x2 - r, y)
-    p.arc(mut ctx, x2 - r, y + r, r, 4.712389, 6.283185)
-    p.line(mut ctx, x2, y + r, x2, y2 - r)
-    p.arc(mut ctx, x2 - r, y2 - r, r, 0.0, 1.570796)
-    p.line(mut ctx, x2 - r, y2, x + r, y2)
-    p.arc(mut ctx, x + r, y2 - r, r, 1.570796, 3.141593)
-    p.line(mut ctx, x, y2 - r, x, y + r)
-    p.arc(mut ctx, x + r, y + r, r, 3.141593, 4.712389)
 }

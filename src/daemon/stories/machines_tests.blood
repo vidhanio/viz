@@ -223,8 +223,6 @@ default_harness = "mock"
 machines = ["laptop"]
 [harnesses.mock]
 command = ["mock"]
-[bots.ava]
-harness = "mock"
 "#
 
 test "what runs on another machine is listed here too, with its children and bots, and can be taken part in" (seed: u64) {
@@ -236,6 +234,7 @@ test "what runs on another machine is listed here too, with its children and bot
         // It lists threads of a third machine, which are for it to tell us about and not ours to list.
         let there = furnish(DESKTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
+            let _ = Links.ask(laptop(), viz.protocol.Request.CreateBot { spec: viz.protocol.BotSpec { name: viz.types.BotName.new("ava") } })?
             let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { wish: viz.protocol.Wish { from: "/repo", title: "theirs" } })? else { assert false; return }
             let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz new helper" } })?
             provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {

@@ -1,0 +1,108 @@
+/// Earlier prompts: those of the open thread, and what was sent elsewhere since the window opened.
+namespace viz.desktop
+
+/// The most prompts to remember beyond those of the open thread.
+priv const REMEMBERED: u64 = 100
+priv const HISTORY_ROWS: u64 = 8
+
+/// What is looked for among them, and the row that is chosen.
+struct Lookup { query: str = "", cursor: u64 = 0 }
+
+fn App.remember(mut s: App, said: viz.protocol.Written) {
+    if std.text.trim(said.text).is_empty() { return }
+    s.prompts.retain { one => one.text != said.text }
+    s.prompts.push(said.clone())
+    if s.prompts.len() > REMEMBERED { s.prompts.drop_front(1) }
+}
+
+/// Earlier prompts, the latest last. Those of the open thread are the latest.
+fn App.history(s: App) -> Vec<viz.protocol.Written> {
+    let here = [past.turn.asked() for past in s.model.turns if past.turn.source is .None]
+    let out = [one.clone() for one in s.prompts if !here.any({ said => said.text == one.text })]
+    out.append_move(move here)
+    out
+}
+
+/// Goes one prompt back or forth, keeping the draft that was there.
+fn App.recall(mut s: App, older: bool) {
+    let prompts = s.history()
+    let at = if s.recalled is .Some(one) { std.num.min(one.at, prompts.len()) } else { prompts.len() }
+    if older && at == 0 || !older && at >= prompts.len() { return }
+    let draft = if s.recalled is .Some(one) { one.draft.clone() } else { s.editor.written() }
+    let next = if older { at - 1 } else { at + 1 }
+    if next == prompts.len() {
+        s.recalled = .None
+        s.editor.load(draft)
+    } else {
+        s.recalled = .Some(viz.session.client.Recalled { at: next, draft })
+        s.editor.load(prompts[next])
+    }
+    s.finding = .None
+}
+
+priv fn one_line(said: viz.protocol.Written) -> str { std.text.join(std.text.split_whitespace(said.text), " ") }
+
+/// Those that fit what is looked for, the latest or the best first, each only once.
+fn App.history_hits(s: App) -> Vec<viz.protocol.Written> {
+    let all: Vec<viz.protocol.Written> = []
+    let prompts = s.history()
+    let i = prompts.len()
+    while i > 0 {
+        i -= 1
+        if !all.any({ one => one.text == prompts[i].text }) { all.push(prompts[i].clone()) }
+    }
+    if s.lookup.query.is_empty() { return all }
+    let m = fuzzy.Matcher.new(.Smart)
+    [all[hit.index].clone() for hit in m.rank_lines(s.lookup.query, [one_line(one) for one in all], 0, .Fuzzy)]
+}
+
+fn App.move_lookup(mut s: App, up: bool) {
+    let count = s.history_hits().len()
+    if count > 0 { s.lookup.cursor = (s.lookup.cursor + if up { count - 1 } else { 1 }) % count }
+}
+
+/// Puts row `at` in the prompt. What was there becomes an earlier prompt itself.
+fn App.choose_history(mut s: App, at: u64) {
+    let hits = s.history_hits()
+    if at >= hits.len() { return }
+    s.recalled = .None
+    s.finding = .None
+    if !s.editor.is_empty() { s.remember(s.editor.written()) }
+    s.editor.load(hits[at])
+}
+
+fn history_field_id() -> ui.Id { ui.key("root").child("popup").child("position").child("history").child("search").child("q") }
+
+fn draw_history(mut v: ui.View<Msg>, s: App, width: f32) {
+    let t = s.theme
+    let hits = s.history_hits()
+    let shown = std.num.min(hits.len(), HISTORY_ROWS)
+    let cursor = std.num.min(s.lookup.cursor, std.u64.saturating_sub(hits.len(), 1))
+    let start = std.u64.saturating_sub(cursor + 1, shown)
+    v.col("history", ui.Box { w: .Fixed { pt: width }, gap: 2.0, style: floating_card(mut v, t) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            lucide_icon(mut v, "ic", .Search, .Muted, t)
+            v.field("q", "Search earlier prompts…", s.lookup.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: bare_field(mut v, s.lookup.query, t) }, |move q| Msg.HistoryQuery(move q))
+            v.on_key(.Up, ui.Mods {}, .HistoryMove(true))
+            v.on_key(.Down, ui.Mods {}, .HistoryMove(false))
+            v.on_key(.Enter, ui.Mods {}, .HistoryChoose(cursor))
+        }
+        hairline_h(mut v, "line", t)
+        if hits.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("lbl", if s.lookup.query.is_empty() { "No earlier prompts" } else { "No matches" }, v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint) }))
+            }
+        }
+        for i in start..start + shown {
+            let rest = if i == cursor { t.floating_selected } else { ui.Color.clear() }
+            let wash = pressable(mut v, "h-$i", rest, t.floating_selected)
+            let style = v.style(ui.Style { corners: .Rounded, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..wash })
+            let words = one_line(hits[i])
+            v.row("h-$i", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, style }) { mut v =>
+                fuzzy_text(mut v, "t", fit_label(mut v, words, font_ui(), width - 40.0), s.lookup.query, font_ui(), if i == cursor { t.text_strong } else { t.text }, t)
+            }
+            v.on_click(.HistoryChoose(i))
+            v.describe_click_label("Use prompt: ${viz.session.client.truncate_utf8(words, 80)}")
+        }
+    }
+}

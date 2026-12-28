@@ -1,0 +1,150 @@
+/// Looks for words in the open conversation and goes from one message that has them to the next.
+namespace viz.desktop
+
+/// The find bar. `jump` holds until the conversation was scrolled to the message it is at.
+struct Find { query: str = "", at: u64 = 0, jump: bool = false }
+
+/// What to light up in a message, and whether it is the one the find bar is at.
+@derive(Eq)
+struct Lit { query: str = "", here: bool = false }
+
+/// A message with what is looked for: its key, where it is drawn, and the fold it may be in.
+@derive(Eq)
+struct Hit { key: str, id: ui.Id, fold: Option<str> = .None }
+
+priv fn fold_case(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+/// Where `query` is in `text`, whatever the case of its ASCII letters, none within another.
+fn places(text: str, query: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if query.is_empty() { return out }
+    let at = 0u64
+    while at + query.len() <= text.len() {
+        let same = 0u64
+        while same < query.len() && fold_case(text.byte(at + same)) == fold_case(query.byte(same)) { same += 1 }
+        if same == query.len() { out.push((at, at + same)); at += same } else { at += 1 }
+    }
+    out
+}
+
+/// The messages with what is looked for, from the top.
+fn App.find_hits(s: App) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(f) = s.find else { return out }
+    if f.query.is_empty() { return out }
+    let page = conversation_id(s).child("page").child("conv_col")
+    if s.chatting() {
+        let remarks = s.model.chat()
+        for i in 0..remarks.len() {
+            let found = match remarks[i] {
+                .Asked { said } => !places(said.text, f.query).is_empty()
+                .Said { text } => !places(text, f.query).is_empty()
+                _ => false
+            }
+            if found { out.push(Hit { key: "chat-$i", id: page.child("chat-$i") }) }
+        }
+        return out
+    }
+    for past in s.model.turns {
+        let turn = page.child("turn-${past.turn.id}")
+        if !places(past.turn.prompt, f.query).is_empty() {
+            out.push(Hit { key: prompt_key(past.turn.id), id: turn.child("user"), fold: .Some(prompt_key(past.turn.id)) })
+        }
+        for i in 0..past.entries.len() {
+            let found = if past.entries[i] is .Text { text } | .Said { text } { !places(text, f.query).is_empty() } else { false }
+            let key = "t${past.turn.id}-e$i"
+            if found { out.push(Hit { key: key.clone(), id: turn.child(key) }) }
+        }
+    }
+    out
+}
+
+fn prompt_key(turn: viz.types.TurnId) -> str { "t$turn-prompt" }
+
+/// What to light up in the message `key`, with `here` the one the find bar is at.
+fn App.lit(s: App, key: str, here: Option<str>) -> Lit {
+    let .Some(f) = s.find else { return Lit {} }
+    Lit { query: f.query.clone(), here: here is .Some(one) && one == key }
+}
+
+/// The key of the message the find bar is at.
+fn App.found(s: App) -> Option<str> {
+    let .Some(f) = s.find else { return .None }
+    let hits = s.find_hits()
+    if hits.is_empty() { .None } else { .Some(hits[std.num.min(f.at, hits.len() - 1)].key.clone()) }
+}
+
+fn App.find_words(mut s: App, query: str) {
+    s.find = .Some(Find { query: query.clone() })
+    let count = s.find_hits().len()
+    // The latest message is the likeliest.
+    if count > 0 { s.find_at(count - 1) }
+}
+
+fn App.find_next(mut s: App, back: bool) {
+    let .Some(f) = s.find else { return }
+    let count = s.find_hits().len()
+    if count > 0 { s.find_at((std.num.min(f.at, count - 1) + if back { count - 1 } else { 1 }) % count) }
+}
+
+priv fn App.find_at(mut s: App, at: u64) {
+    let .Some(f) = s.find.take() else { return }
+    s.find = .Some(Find { at, jump: true, ..f })
+    let fold = s.find_hits()[at].fold.clone()
+    if fold is .Some(key) && !s.expanded.contains(key) { s.expanded.push(key.clone()) }
+    s.tail.following = false
+}
+
+/// Scrolls to the message the find bar went to. Returns whether another frame is due.
+fn follow_find(mut app: App, mut scene: ui.Scene<Msg>) -> bool {
+    let .Some(f) = app.find.clone() else { return false }
+    if !f.jump { return false }
+    let at = f.at
+    let hits = app.find_hits()
+    app.find = .Some(Find { jump: false, ..f })
+    if at >= hits.len() { return false }
+    let (.Some(port), .Some(rect)) = (scene.rect_of(conversation_id(app)), scene.rect_of(hits[at].id)) else { return false }
+    let dy = rect.y - port.y - 64.0
+    if std.f32.abs(dy) < 1.0 { return false }
+    scene.input_with(mut app, .Wheel { x: port.x + 4.0, y: port.y + port.h / 2.0, dy }, draw) { mut a, move msg, move cmds =>
+        update(mut a, move msg, mut cmds)
+        move cmds
+    }
+    true
+}
+
+fn find_field_id() -> ui.Id { ui.key("root").child("find_layer").child("bar").child("q") }
+
+/// The bar at the top right of the conversation.
+fn draw_find(mut v: ui.View<Msg>, s: App) {
+    let .Some(f) = s.find else { return }
+    let t = s.theme
+    let pane = s.panes()
+    if pane.center <= 0.0 { return }
+    let count = s.find_hits().len()
+    let layer = v.style(appearing(SPRING_POPOVER, -4.0))
+    let right = s.viewport.w - pane.sidebar - GUTTER - pane.center + 12.0
+    let bar = v.style(ui.Style {
+        bg: .Some(t.floating), border_w: 1.0, border: .Some(t.border), corners: .Rounded, radius: 8.0, pad: ui.Insets { left: 10.0, right: 4.0 },
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if t.dark { 0.36 } else { 0.14 },
+    })
+    v.col("find_layer", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { top: GUTTER + 52.0, right }, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .FindClose)
+        v.row("bar", ui.Box { w: .Fixed { pt: std.num.min(320.0f32, pane.center - 24.0) }, h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, style: bar }) { mut v =>
+            lucide_icon(mut v, "ic", .Search, .Muted, t)
+            v.field("q", "Find in thread…", f.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: bare_field(mut v, f.query, t) }, |move q| Msg.FindQuery(move q))
+            v.on_key(.Enter, ui.Mods {}, .FindNext(false))
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindNext(true))
+            if !f.query.is_empty() {
+                let label = if count == 0 { "0" } else { "${std.num.min(f.at, count - 1) + 1} / $count" }
+                v.text("count", label, v.style(ui.Style { font: font_meta(), color: .Some(if count == 0 { t.danger } else { t.text_muted }) }))
+            }
+            lucide_btn(mut v, "up", .ArrowUp, false, t, .FindNext(true))
+            v.describe_click_label("Previous match")
+            lucide_btn(mut v, "down", .ArrowDown, false, t, .FindNext(false))
+            v.describe_click_label("Next match")
+            lucide_btn(mut v, "close", .X, false, t, .FindClose)
+            v.describe_click_label("Close find")
+        }
+    }
+}

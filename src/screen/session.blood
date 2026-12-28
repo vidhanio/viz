@@ -1,0 +1,120 @@
+/// The pane at the right: how the open thread stands, and what it has going. For a bot, who it is comes first.
+namespace viz.screen
+
+/// How far a step of a plan is, as one sign.
+fn step_sign(status: acp.PlanStatus, live: bool = false) -> (str, ui.tokens.Ink) {
+    match viz.session.client.step_sign(status) {
+        .Completed => ("✓", .Ok)
+        .InProgress => (if live { viz.session.client.spinner() } else { "•" }, .Warn)
+        .Cancelled => ("–", .Faint)
+        .Pending => ("○", .Faint)
+    }
+}
+
+priv fn plan(plan: viz.transcript.Plan, width: u64, live: bool) -> Vec<Fact> {
+    let progress = if plan is .Items(steps) { let (done, all) = viz.transcript.progress(steps); "$done/$all" } else { "" }
+    let rows: Vec<Fact> = [.Blank, .Head { text: "Plan", tail: progress }]
+    if plan is .Markdown { path: .Some(file), .. } { rows.push(.Note { text: file.clone() }) }
+    match plan {
+        .Items(steps) => for step in steps {
+            let (mark, meaning) = step_sign(step.status, live)
+            let lines = flow(Line { text: terminal.sanitize(step.content) }, std.u64.saturating_sub(width, 2))
+            for i in 0..lines.len() { rows.push(if i == 0 { .Title { mark: mark.clone(), meaning, text: lines[i].text.clone() } } else { .Note { text: "  ${lines[i].text}", ink: .Quiet } }) }
+        }
+        .Markdown { content, .. } => for line in markdown(terminal.sanitize(content), width) { rows.push(.Text(line.clone())) }
+    }
+    rows
+}
+
+/// What the pane says of the open thread, one section under the other.
+priv fn Screen.session_parts(s: Screen, facts: viz.session.client.SessionFacts, room: u64) -> Vec<Part> {
+    let (mark, meaning) = sign_of(facts.sign)
+    let parts: Vec<Part> = []
+    let rows: Vec<Fact> = [.Blank, if mark == QUIET { .Note { text: facts.state.clone(), ink: .Text } } else { .Title { mark, meaning, text: facts.state.clone(), ink: .Text } }]
+    let .Some(at) = s.model.current() else { return [Part { rows }] }
+    let thread = s.model.threads[at]
+    if thread.machine is .Some(machine) && !(facts.sign is .Offline) { rows.push(.Stat { key: "Runs on", value: "$machine" }) }
+    parts.push(Part { rows })
+    if s.model.bot() is .Some(name) { parts.append_move(s.bot_page_parts(name, room)) }
+    rows = [.Blank]
+    rows.push(.Head { text: "Context" })
+    if facts.tokens is .Some(tokens) {
+        rows.push(.Bar { permille: facts.percent * 10 })
+        rows.push(.Stat { key: tokens.clone(), value: "${facts.percent}%" })
+    } else { rows.push(.Note { text: "Not reported" }) }
+    // What its children cost counts once it has some.
+    let tree: Option<str> = if !thread.costs.tree.is_empty() && s.model.threads.any({ t => t.parent == .Some(thread.id) }) { .Some(viz.session.tree_cost(thread.costs)) } else { .None }
+    if facts.cost is .Some || tree is .Some {
+        rows.push(.Blank)
+        rows.push(.Head { text: "Cost" })
+        if facts.cost is .Some(cost) { rows.push(.Stat { key: "Session", value: cost.clone() }) }
+        if tree is .Some(cost) { rows.push(.Stat { key: "Tree cost", value: cost.clone() }) }
+    }
+    let live = facts.sign is .Running
+    for one in facts.plans { rows.append_move(plan(one, room, live)) }
+    if !facts.agents.is_empty() { rows.push(.Blank); rows.push(.Head { text: "Subagents", tail: "${facts.agents.len()}" }) }
+    parts.push(Part { rows })
+    for one in facts.agents {
+        let (mark, meaning) = sign_of(one.sign)
+        parts.push(Part { goal: one.thread.map({ move id => Goal.Thread(id) }), rows: [
+            .Title { mark, meaning, text: one.title.clone(), tail: one.state.clone() },
+        ] })
+    }
+    if !facts.background.is_empty() { parts.push(Part { rows: [.Blank, .Head { text: "Background", tail: "${facts.background.len()}" }] }) }
+    for one in facts.background {
+        let mark = if one.kind is .Terminal { "$" } else { "●" }
+        let stop: Option<Goal> = if one.can_stop { .Some(.StopWork { kind: one.kind, id: one.id.clone() }) } else { .None }
+        parts.push(Part { rows: [.Work { mark, text: one.title.clone(), elapsed: one.elapsed.clone(), stop }] })
+    }
+    if !facts.scheduled.is_empty() { parts.push(Part { rows: [.Blank, .Head { text: "Scheduled", tail: "${facts.scheduled.len()}" }] }) }
+    for one in facts.scheduled {
+        let cancel: Option<Goal> = if one.can_cancel { .Some(.CancelTimer { timer: one.timer, machine: one.machine.clone() }) } else { .None }
+        parts.push(Part { rows: [.Schedule { due: one.due.clone(), text: one.prompt.clone(), cancel }] })
+    }
+    if s.model.bot() is .Some(name) { parts.append_move(s.bot_file_parts(name, room)) }
+    parts.push(Part { rows: [.Blank] })
+    parts.push(Part { goal: .Some(.More), rows: [.Note { text: if s.more { "⌄ More   ctrl+o" } else { "› More   ctrl+o" }, ink: .Quiet }] })
+    for (key, value) in facts.more { if !(key == "Tree cost" && tree is .Some) { parts.push(Part { rows: [.Stat { key: key.clone(), value: value.clone() }] }) } }
+    parts
+}
+
+fn Screen.toggle_more(mut s: Screen) -> Effect {
+    if s.model.current() is .None { return .Ignore }
+    s.more = !s.more
+    s.reveal_more = s.more
+    .Draw
+}
+
+/// `x` is the column it starts in. The directory stays put as the rest scrolls.
+fn session(mut s: Screen, mut v: tui.View<Msg>, x: u64, width: u64, height: u64) {
+    let pad = 2u64
+    let inner = width - 2 * pad
+    let facts = viz.session.client.session_facts(s.model, s.repo.clone() ?? s.dir.clone(), chat: s.chatting(), more: s.more, offline: s.offline, now: s.now)
+    let parts = s.session_parts(facts, inner)
+    let count = rows_of(parts)
+    let room = height - 2
+    let end = std.u64.saturating_sub(count, room)
+    let top = if std.mem.replace(mut s.reveal_more, false) { end } else { std.num.min(s.info_pane.top, end) }
+    s.info_pane = Pane { x, y: 1, width, height: room, top }
+    v.col(width: cells(width), height: .Fill, background: v.theme.raised, clip: true) { v =>
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
+            label(mut v, if s.model.bot() is .Some { "Bot" } else { "Session" }, .Text, true)
+            v.text(more(top, count, room), foreground: ink(v, .Faint))
+        }
+        rail("session", mut s.motion, parts, mut v, top, room, pad)
+        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(pad.to_u8())) { v =>
+            label(mut v, folder_line(facts.path, inner, v.width_method), .Faint)
+        }
+    }
+}
+
+/// A key while the session pane is all there is.
+fn Screen.info_key(mut s: Screen, code: u32) -> Effect {
+    let page = std.num.max(std.u64.saturating_sub(s.info_pane.height, 2), 1)
+    if code == terminal.KEY_UP { s.info_pane.scroll(.Up, 1) }
+    else if code == terminal.KEY_DOWN { s.info_pane.scroll(.Down, 1) }
+    else if code == terminal.KEY_PAGE_UP { s.info_pane.scroll(.Up, page) }
+    else if code == terminal.KEY_PAGE_DOWN { s.info_pane.scroll(.Down, page) }
+    else { return .Ignore }
+    .Draw
+}

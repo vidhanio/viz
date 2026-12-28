@@ -335,24 +335,17 @@ pub enum Cli {
     }
     @cli.Command(help: "For bots: read, post and react on Discord")
     Discord { action: viz.connector.discord.Action }
+    @cli.Command(help: "List persistent bots: name, state, harness, workspace, Discord status, schedules and thread id")
+    Bots
+    @cli.Command(help: "Create, inspect, edit or delete persistent bots (their IDENTITY.md, MEMORY.md and working files live in their workspace)")
+    Bot { action: BotAction }
     @cli.Command(help: "Print every change as it happens, as JSON. Its shape is the daemon's own, and may change")
     Watch
     @cli.Command(help: "Open the terminal workspace")
-    Tui
+    Tui { action: TuiAction }
     @cli.Command(help: "Open the native desktop workspace")
-    Desktop {
-        @cli.Command(long: "headless-render", value_name: "PATH", complete: "files", help: "Render offscreen to a PNG file and exit")
-        headless_render: Option<str>
-        @cli.Command(long: "headless-daemon", help: "Run headless without synthetic smoke input events")
-        headless_daemon: bool
-        @cli.Command(value_name: "N", complete: "none", help: "Number of frames to render in headless mode")
-        frames: Option<u64>
-        @cli.Command(value_name: "VIEW", complete: "new session git palette model", help: "Initial view: new, session, git, palette, or model")
-        view: Option<str>
-        @cli.Command(value_name: "ID", complete: "@thread", help: "Open this thread initially")
-        thread: Option<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Serve clients until told to stop. VIZ_DIR holds the database, socket, worktrees and config.toml; VIZ_CONFIG names another config")
+    Desktop { action: DesktopAction }
+    @cli.Command(help: "Serve clients until told to stop. VIZ_STATE holds the database, socket and worktrees; VIZ_CONFIG names config.toml")
     Serve
     @cli.Command(help: "Print shell completion setup for bash, zsh, fish or nushell")
     Completions {
@@ -368,6 +361,91 @@ pub enum Cli {
     }
     @cli.Command(hidden: true, help: "Say where this computer's viz is, to one that came by ssh")
     Greet
+}
+
+/// Subcommands of `viz bot`.
+@derive(cli.Command)
+pub enum BotAction {
+    @cli.Command(help: "Create a persistent bot with its workspace (IDENTITY.md, MEMORY.md, notes/, work/), thread and optional schedules/Discord")
+    New {
+        @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness to run the bot on (defaults to default_harness)")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "DIR", complete: "@dir", help: "Persistent workspace directory (defaults to VIZ_STATE/bots/<name>)")
+        workspace: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Initial IDENTITY.md contents")
+        identity: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Initial MEMORY.md contents")
+        memory: Option<str>
+        @cli.Command(help: "Create the bot paused (no Discord connection or scheduled timers yet)")
+        disabled: bool
+        @cli.Command(long: "discord-token-env", value_name: "VAR", complete: "none", help: "Environment variable holding the Discord bot token")
+        discord_token_env: Option<str>
+        @cli.Command(long: "discord-token-file", value_name: "PATH", complete: "files", help: "File holding the Discord bot token")
+        discord_token_file: Option<str>
+        @cli.Command(long: "discord-token", value_name: "TOKEN", complete: "none", help: "Inline Discord bot token stored in daemon state")
+        discord_token: Option<str>
+        @cli.Command(long: "discord-user", value_name: "ID", complete: "none", help: "Allowed Discord user id (repeat for multiple)")
+        discord_user: Vec<str>
+        @cli.Command(long: "discord-channel", value_name: "ID", complete: "none", help: "Allowed Discord channel id (repeat for multiple)")
+        discord_channel: Vec<str>
+        @cli.Command(long: "discord-gateway", value_name: "URL", complete: "none", help: "Override Discord gateway URL")
+        discord_gateway: Option<str>
+        @cli.Command(long: "discord-api", value_name: "URL", complete: "none", help: "Override Discord REST API URL")
+        discord_api: Option<str>
+        @cli.Command(value_name: "NAME=CRON=PROMPT", complete: "none", help: "Add a repeating schedule (repeat for multiple)")
+        schedule: Vec<str>
+        @cli.Command(positional: true, complete: "none", help: "The bot's name")
+        name: viz.types.BotName
+    }
+    @cli.Command(help: "Show a bot's configuration and its live IDENTITY.md and MEMORY.md")
+    Show {
+        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
+        name: viz.types.BotName
+    }
+    @cli.Command(help: "Edit a persistent bot live without restarting the daemon")
+    Edit {
+        @cli.Command(value_name: "NAME", complete: "@harness", help: "Change the bot's harness")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "DIR", complete: "@dir", help: "Change the bot's workspace directory")
+        workspace: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace IDENTITY.md contents")
+        identity: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace MEMORY.md contents")
+        memory: Option<str>
+        @cli.Command(help: "Enable the bot")
+        enabled: bool
+        @cli.Command(help: "Pause the bot (stops Discord connector and schedules)")
+        disabled: bool
+        @cli.Command(long: "discord-token-env", value_name: "VAR", complete: "none", help: "Environment variable holding the Discord bot token")
+        discord_token_env: Option<str>
+        @cli.Command(long: "discord-token-file", value_name: "PATH", complete: "files", help: "File holding the Discord bot token")
+        discord_token_file: Option<str>
+        @cli.Command(long: "discord-token", value_name: "TOKEN", complete: "none", help: "Inline Discord bot token stored in daemon state")
+        discord_token: Option<str>
+        @cli.Command(long: "discord-user", value_name: "ID", complete: "none", help: "Replace allowed Discord user ids")
+        discord_user: Vec<str>
+        @cli.Command(long: "discord-channel", value_name: "ID", complete: "none", help: "Replace allowed Discord channel ids")
+        discord_channel: Vec<str>
+        @cli.Command(long: "discord-gateway", value_name: "URL", complete: "none", help: "Override Discord gateway URL")
+        discord_gateway: Option<str>
+        @cli.Command(long: "discord-api", value_name: "URL", complete: "none", help: "Override Discord REST API URL")
+        discord_api: Option<str>
+        @cli.Command(long: "clear-discord", help: "Disconnect and remove Discord settings")
+        clear_discord: bool
+        @cli.Command(value_name: "NAME=CRON=PROMPT", complete: "none", help: "Replace repeating schedules (repeat for multiple)")
+        schedule: Vec<str>
+        @cli.Command(long: "clear-schedules", help: "Remove all repeating schedules")
+        clear_schedules: bool
+        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
+        name: viz.types.BotName
+    }
+    @cli.Command(help: "Delete a bot from state (keeps its thread archived unless --delete-thread is passed)")
+    Delete {
+        @cli.Command(long: "delete-thread", help: "Also delete the bot's conversation thread")
+        delete_thread: bool
+        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
+        name: viz.types.BotName
+    }
 }
 
 /// What a new thread is made with, beside its title.
@@ -409,6 +487,69 @@ pub fn Setup.wish(s: Setup, here: Here, title: str) -> viz.protocol.Wish fails {
         parent: here.thread, preset: s.preset.clone(), picks: viz.settings.picks(s.model, s.effort, s.mode),
     }
 }
+
+/// What to do with the terminal workspace.
+@derive(cli.Command)
+pub enum TuiAction {
+    @cli.Command(root: true, help: "Open the terminal workspace")
+    Open
+    @cli.Command(help: "Try out a scene in this terminal, without a daemon")
+    Preview { scene: SceneArgs }
+    @cli.Command(help: "Take a picture of a scene, or of every scene in a directory")
+    Capture {
+        shot: CaptureArgs
+        @cli.Command(value_name: "FORMAT", help: "png, txt or ansi. Otherwise OUT's extension says, or it is txt")
+        format: Option<Format>
+    }
+}
+
+/// What to do with the desktop workspace.
+@derive(cli.Command)
+pub enum DesktopAction {
+    @cli.Command(root: true, help: "Open the native desktop workspace")
+    Open {
+        @cli.Command(value_name: "ID", complete: "@thread", help: "Open this thread initially")
+        thread: Option<viz.types.ThreadId>
+    }
+    @cli.Command(help: "Try out a scene in a window, without a daemon")
+    Preview { scene: SceneArgs }
+    @cli.Command(help: "Take a PNG of a scene, or of every scene in a directory")
+    Capture { shot: CaptureArgs }
+}
+
+/// A scene to try out.
+@derive(cli.Command)
+pub struct SceneArgs {
+    @cli.Command(positional: true, value_name: "SCENE", complete: "files", help: "A scene's JSON file, or - for stdin")
+    pub scene: str
+    pub look: Look
+}
+
+/// Scenes to take pictures of, and where to put those.
+@derive(cli.Command)
+pub struct CaptureArgs {
+    @cli.Command(positional: true, value_name: "SCENE", complete: "files", help: "A scene's JSON file, a directory of them, or - for stdin")
+    pub scene: str
+    @cli.Command(positional: true, value_name: "OUT", complete: "files", help: "Where to write it, or - for stdout, which is the default. For a directory of scenes, another directory")
+    pub out: Option<str>
+    pub look: Look
+}
+
+/// How a scene is shown.
+@derive(cli.Command)
+pub struct Look {
+    @cli.Command(value_name: "THEME", help: "dark or light. Otherwise dark, or both for a directory")
+    pub theme: Option<Shade>
+    @cli.Command(value_name: "WxH", complete: "none", help: "In points for the desktop, in columns and rows for the terminal")
+    pub size: Option<str>
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Shade { Dark, Light }
+
+/// What a picture of the terminal is written as.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Format { Png, Txt, Ansi }
 
 /// A shell that viz can print a completion script for.
 @derive(Copy, Eq, Show, cli.Value)
@@ -542,7 +683,10 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Say { text } => .To { thread: here.bot()?, ask: .Say { text: text.clone() } }
         .Message { bot, text } => .To { thread: here.bot()?, ask: .Message { bot: bot.clone(), text: text.clone() } }
         .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
-        .Tui | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
+        .Bots => .Bots
+        .Bot { action: .Show { name } } => .Bot { name: name.clone() }
+        .Bot { action: .Delete { name, delete_thread } } => .DeleteBot { name: name.clone(), delete_thread }
+        .Bot { .. } | .Tui { .. } | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
     })
 }
 

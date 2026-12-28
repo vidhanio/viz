@@ -1,0 +1,51 @@
+namespace viz.desktop
+
+test "terminal input adapter translates keys, text, mouse, wheel, and focus" {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = vt.GridSize.new(24, 80)
+
+    let enter = ui.InputEvent {
+        kind: .Key { key: .Enter, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods {}, time_ns: 0
+    }
+    assert translate_terminal_input(enter, metrics, size) is .Some(.Key(vt.KeyEvent { key: .Enter, .. }))
+
+    let ctrl_c = ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'c' }, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods { ctrl: true }, time_ns: 0
+    }
+    assert translate_terminal_input(ctrl_c, metrics, size) is .Some(.Key(vt.KeyEvent { key: .Char(99u32), mods: vt.KeyMods { ctrl: true, .. }, .. }))
+
+    let copy = ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'c' }, repeat: false }
+        x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods { ctrl: true, shift: true }, time_ns: 0
+    }
+    assert translate_terminal_input(copy, metrics, size) is .Some(.Copy)
+
+    let text = ui.InputEvent {
+        kind: .Text { text: "ls -la" }
+        x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods {}, time_ns: 0
+    }
+    assert translate_terminal_input(text, metrics, size) is .Some(.Commit { text: "ls -la", .. })
+
+    let focus = ui.InputEvent {
+        kind: .Focus
+        x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods {}, time_ns: 0
+    }
+    assert translate_terminal_input(focus, metrics, size) is .Some(.Focus(true))
+}
+
+test "terminal state renders ANSI output inside a desktop frame cleanly" {
+    let palette = viz.theme.Palette.standard()
+    let app = App.new("/tmp/demo", palette)
+    app.offline = true
+    app.inspector = .Terminal
+    app.on_terminal_output(std.bytes.of_str("\x1b[32m$\x1b[0m blood test\r\n42 passed\r\n"))
+
+    let scene = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let issues = ui.lint_layout(scene, ui.LayoutLintConfig {})
+    assert issues.is_empty()
+}

@@ -1,17 +1,122 @@
 namespace viz.desktop
 
-test "every Lucide icon emits crisp bounded strokes with zero drops" {
-    let all: Vec<Lucide> = [
-        .PanelLeft, .Plus, .X, .RefreshCw, .Maximize2, .Minimize2, .ChevronDown, .ChevronRight,
-        .ArrowUp, .ArrowLeft, .Square, .Check, .Circle, .GitBranch, .GitPullRequest,
-        .GitCommitHorizontal, .Search, .Command, .Copy, .Sparkles, .Terminal, .Undo2, .Redo2,
-        .Pencil, .Archive, .Trash2, .Folder, .Server, .Cpu, .Info, .SlidersHorizontal, .Image,
-        .ListChecks, .AlertTriangle, .ArrowRightLeft,
-    ]
-    let ink = ui.Color.from_rgb(0xffffffu32, 1.0)
-    for icon in all {
-        let ctx = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 16.0, h: 16.0 }, 0u64)
-        paint_lucide(mut ctx, icon, 16.0, ink)
-        assert ctx.len() > 0 && ctx.dropped() == 0
+/// What upstream calls the file of an icon.
+priv fn upstream_name(icon: Lucide) -> str {
+    let out = ""
+    for ch in "$icon"["Lucide.".len()..].chars() {
+        if !out.is_empty() && (ch < 'a' || ch > 'z') { out.push("-") }
+        out.push_char(ch)
+    }
+    "${std.text.lower(out)}.svg"
+}
+
+test "every icon is the upstream file, and nothing else is in the folder" {
+    provide { std.sys.Host, IconAssets } {
+        let expected: Vec<str> = ["LICENSE"]
+        for icon in Lucide.values() {
+            let name = upstream_name(icon)
+            assert std.text.from_utf8(icon_svg(icon))? == std.sys.Fs.read_text("assets/icons/$name")?
+            expected.push(name)
+        }
+        let found = [one.name.clone() for one in std.sys.Fs.list("assets/icons")?]
+        found.sort()
+        expected.sort()
+        assert found == expected
+    }
+}
+
+test "every icon draws sharp at the exact device pixels, in its ink alone" {
+    provide { IconAssets } {
+        let ink = ui.Color.from_rgb(0x3366ccu32, 1.0)
+        for icon in Lucide.values() {
+            for px in [12u32, 14, 16, 21, 28] {
+                let img = render_lucide(icon, px, ink) ?? fail std.NotFound {}
+                assert img.w == px && img.h == px && img.pixels.len() == (px * px * 4u32).to_u64()
+                let strongest = 0u8
+                let lit = 0u64
+                for i in 0..img.pixels.len() / 4 {
+                    assert (img.pixels[i * 4], img.pixels[i * 4 + 1], img.pixels[i * 4 + 2]) == (0x33u8, 0x66u8, 0xccu8)
+                    let a = img.pixels[i * 4 + 3]
+                    strongest = std.num.max(strongest, a)
+                    if a > 0u8 { lit += 1 }
+                }
+                assert strongest >= 128u8 && lit >= 6 && lit < img.pixels.len() / 4
+            }
+        }
+    }
+}
+
+test "the textures of a window are listed once each and leave room for marks and pictures" {
+    let keys = icon_keys()
+    for i in 0..keys.len() { for j in 0..i { assert keys[i] != keys[j] } }
+    for icon in Lucide.values() { assert keys.any({ k => k.icon == icon }) }
+    assert keys.len() <= 128
+}
+
+test "an icon keeps its box without a texture" {
+    let t = Theme.from_palette(viz.theme.Palette.standard())
+    let w = ui.Scene.open<Msg>(16u64, 100.0, 100.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(t, mut sh, ui.OutlineText {}, |t: Theme, mut v: ui.View<Msg>| {
+        v.col("root", ui.Box {}) { mut v => lucide_icon(mut v, "ic", .Bot, .Muted, t, .Large) }
+    })
+    let r = w.rect_of(ui.key("root").child("ic")) ?? fail std.NotFound {}
+    assert r.w == 16.0 && r.h == 16.0
+}
+
+/// Everything `app` shows an icon for has a texture. Marks draw nothing here without theirs, and pictures aren't loaded.
+priv fn missing_icons(app: App) -> u64 {
+    let w = ui.Scene.open<Msg>(4096u64, app.viewport.w, app.viewport.h)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let count = 0u64
+    for one in w.slab.v.decl.images { if one.image.is_none() { count += 1 } }
+    count
+}
+
+test "no view asks for an icon that isn't among the textures" {
+    provide { std.sys.Host } {
+        for path in viz.scene.list("scenes")? {
+            let app = scene_app(viz.scene.load(path)?, viz.theme.Palette.standard(), 1440.0, 920.0)
+            let keys = icon_keys()
+            for i in 0..keys.len() { app.theme.icons.ready.push((keys[i], ui.ImageId { raw: i.to_u32() + 1u32 })) }
+            app.theme.icons.scale = 1.0
+            assert missing_icons(app) == 0
+            app.say(.Bad("no"))
+            app.copied = .Some("t1-e0")
+            app.composer_focused = true
+            app.editor.set_text("x")
+            app.find = .Some(Find { query: "the" })
+            app.model.tabs = [one.id for one in app.model.threads]
+            for popup in [Popup.Context, .Actions, .Git, .Compose, .History] {
+                app.popup = popup
+                assert missing_icons(app) == 0
+            }
+            app.popup = .Closed
+            app.bot_modal = true
+            for tab in [InspectorTab.Session, .Git, .Bot] {
+                for full in [false, true] {
+                    for details in [false, true] {
+                        app.inspector = tab
+                        app.inspector_full = full
+                        app.details = details
+                        assert missing_icons(app) == 0
+                    }
+                }
+            }
+            if app.review.checkout is .Some(c) {
+                app.inspector = .Git
+                app.commit_drawer = .Some(CommitDrawer { seen: c.seen.clone() })
+                assert missing_icons(app) == 0
+                app.commit_drawer = .None
+                app.pr_drawer = .Some(PrDrawer { seen: c.seen.clone() })
+                assert missing_icons(app) == 0
+            }
+            for menu in [viz.session.client.Menu.Commands, .Threads, .Models, .Machines] {
+                app.picker = .Some(PickerState { menu: menu.clone() })
+                assert missing_icons(app) == 0
+            }
+        }
     }
 }

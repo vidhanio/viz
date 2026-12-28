@@ -1,0 +1,29 @@
+namespace viz.desktop
+
+test "a message from a worker wakes the window once, and a flood of them never blocks" {
+    provide { std.os.Libc } {
+        let inbox = std.sync.Channel.unbounded<Msg>()
+        defer std.sync.Channel.release(move inbox)
+        let (woken, waker) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move woken)
+        defer std.os.close_quiet(move waker)
+        let waker_fd = waker.borrow().raw_fd()
+        let byte: [u8; 1] = [0u8; 1]
+
+        assert (try woken.read(mut byte)) is .Err(_)
+        assert publish(inbox, waker_fd, .Tick)
+        assert (try woken.read(mut byte)) is .Ok(1)
+        assert inbox.try_recv() is .Ok(.Tick)
+
+        // More than the socket holds: refused wakes lose no message, and one drain quiets them all.
+        for _ in 0..5000u64 { assert publish(inbox, waker_fd, .Tick) }
+        drain_wakes(woken)
+        assert (try woken.read(mut byte)) is .Err(_)
+        let got = 0u64
+        while inbox.try_recv() is .Ok(_) { got += 1 }
+        assert got == 5000
+
+        inbox.close()
+        assert !publish(inbox, waker_fd, .Tick)
+    }
+}

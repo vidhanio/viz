@@ -55,6 +55,7 @@ pub enum Effect {
 /// One thing a scripted agent does.
 enum Beat {
     Say(str)
+    Thought { message: str, text: str }
     Plan(Plan)
     PlanRemoved(PlanId)
     /// Its commands, which have changed.
@@ -112,6 +113,8 @@ pub struct Skills {
 
 /// Who plays the agent.
 struct Actor {
+    playback: Option<Playback> = .None
+    question: str = "q"
     out: std.bytes.Bytes
     session: str = "scripted"
     model: str = "small"
@@ -185,6 +188,7 @@ fn Told.of(request: jsonrpc.Request) -> Told { try { std.json.decode<Told>(reque
 fn Told.words(t: Told) -> str { std.text.join([b.words() for b in t.prompt], "\n") }
 
 fn Actor.reset(mut a: Actor) {
+    a.stop_playback()
     a.model = "small"
     a.effort = "low"
     a.mode = "build"
@@ -211,6 +215,7 @@ fn Actor.instruct(mut a: Actor, request: jsonrpc.Request) -> Option<str> {
 
 /// What it does for `text`.
 fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
+    if a.playback.is_some() { return (a.advance(.Start), .Nothing) }
     let lines = std.text.split(text, "\n")
     let order: str = std.text.trim(lines[lines.len() - 1])
     if order.starts_with("@") {
@@ -417,12 +422,12 @@ fn Actor.update_in(mut a: Actor, session: str, body: str) {
 
 /// Tells of a child session, in the same way in both versions.
 fn Actor.introduce(mut a: Actor, id: str, title: str, state: str) {
-    a.update("{\"sessionUpdate\":\"subagent_update\",\"sessionId\":\"$id\",\"title\":\"$title\",\"state\":{\"state\":\"$state\"}}")
+    a.update("{\"sessionUpdate\":\"subagent_update\",\"sessionId\":\"$id\",\"title\":${std.json.encode(title)},\"state\":{\"state\":\"$state\"}}")
 }
 
 /// Asks the client something, always as `q`.
 fn Actor.request(mut a: Actor, method: str, params: str) {
-    a.line("{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(a.session)},$params}}")
+    a.line("{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(a.question)},\"method\":\"$method\",\"params\":{\"sessionId\":${std.json.encode(a.session)},$params}}")
 }
 
 fn Actor.visited(mut a: Actor, id: str) { a.line("{\"jsonrpc\":\"2.0\",\"method\":\"elicitation/complete\",\"params\":{\"elicitationId\":\"$id\"}}") }
@@ -482,4 +487,15 @@ priv fn Script.on<R>(mut s: Script, v2: |mut acp.v2.Script| -> R, v1: |mut acp.v
         .V2(one) => { let done = v2(mut one); s = .V2(one); done }
         .V1(one) => { let done = v1(mut one); s = .V1(one); done }
     }
+}
+
+/// Resumes a paced scenario at the next pause. Questions block until their reply.
+pub fn Script.advance(mut s: Script) { s.on({ mut one => one.advance() }, { mut one => one.advance() }) }
+
+pub fn Script.scenario(version: ProtocolVersion, skills: Skills, scenario: Scenario) -> Option<Script> {
+    if !scenario.valid() { return .None }
+    .Some(match version {
+        .V1 => .V1(acp.v1.Script.new(skills, .Some(scenario.clone())))
+        .V2 => .V2(acp.v2.Script.new(skills, .Some(scenario.clone())))
+    })
 }

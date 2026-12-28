@@ -49,7 +49,7 @@ test "desktop lists threads by what they need, and an idle child only in the pan
         list.child("head-Recent"), list.child("thr-$root"), list.child("more_wrap")]
     let rects = [scene.rect_of(id) ?? fail std.NotFound {} for id in order]
     for i in 1..rects.len() { assert rects[i].y >= rects[i - 1].y + rects[i - 1].h }
-    assert rects[3].h == 28.0 && rects[4].h == 44.0
+    assert rects[3].h == 28.0 && rects[4].h == 28.0
     let parent = scene.rect_of(order[3].child("top").child("title")) ?? fail std.NotFound {}
     let child = scene.rect_of(order[4].child("top").child("title")) ?? fail std.NotFound {}
     assert child.x - parent.x == 16.0
@@ -161,15 +161,18 @@ default_harness = "mock"
 [harnesses.mock]
 name = "Mock Code"
 command = ["mock"]
-[bots.keeper]
-harness = "mock"
-[[bots.keeper.schedule]]
-name = "tidy"
-cron = "0 3 * * *"
-prompt = "Tidy up"
 "#)?
         let config = viz.config.load("/config.toml", "/")?
         provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+            let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
+                name: viz.types.BotName.new("keeper"),
+                harness: .Some(viz.types.HarnessName.new("mock")),
+                schedules: [viz.protocol.BotSchedule {
+                    name: "tidy",
+                    cron: viz.timer.Cron.parse("0 3 * * *") catch { _ => fail std.NotFound {} },
+                    prompt: "Tidy up",
+                }],
+            } })?
             let app = start_app("/repo")?
             watch(mut app)
             app.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }

@@ -1,0 +1,29 @@
+namespace viz.transcript
+
+test "a question and its answer are stored, found and read back" {
+    for answer in [Option.Some("Teal"), .None] {
+        let entry = Entry.Question { question: "Which color?", answer: answer.clone() }
+        assert std.json.decode<Entry>(std.json.encode(entry))? == entry
+    }
+    assert std.json.encode(Entry.Question { question: "Go?" }) == r#"{"kind":"question","question":"Go?"}"#
+    let entry = Entry.Question { question: "Which color?", answer: .Some("Teal") }
+    assert entry.words() == "Which color?\nTeal" && !entry.is_blank()
+}
+
+test "what is said after a question is an entry of its own" {
+    let t = Transcript {}
+    let _ = t.apply(.Text { text: "Let me ask." })
+    assert t.note(.Question { question: "Go?", answer: .Some("Yes") }) == 1
+    assert t.apply(.Text { text: "Going." }) == [2]
+}
+
+test "copying an entry takes its words, and nothing where nobody said any" {
+    assert Entry.copy_text(.Text { text: "# Done\n" }) == .Some("# Done")
+    assert Entry.copy_text(.Text { text: "  " }) is .None
+    assert Entry.copy_text(.Question { question: "Go?", answer: .Some("Yes") }) == .Some("Go?\nYes")
+    let run = Entry.Tool { id: acp.ToolCallId.new("a"), act: .Run { command: "ls" }, status: .Completed, output: .Some("a.txt\n") }
+    assert run.copy_text() == .Some("a.txt")
+    assert Entry.copy_text(.Tool { id: acp.ToolCallId.new("a"), act: .Run { command: "ls" }, status: .InProgress }) == .Some(viz.tool.Act.title(.Run { command: "ls" }))
+    assert Entry.copy_text(.Changed { change: viz.change.Change { files: [], patch: "+a\n" } }) == .Some("+a")
+    assert Entry.copy_text(.System { event: .SessionLost }) is .None
+}

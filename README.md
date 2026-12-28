@@ -12,8 +12,9 @@ On Linux, `nix build` produces `result/bin/viz`, with the compiler from
 ```sh
 nix build
 export PATH="$PWD/result/bin:$PATH"
-unset VIZ_CONFIG VIZ_THREAD
-export VIZ_DIR="$(mktemp -d "$HOME/viz-try.XXXXXX")"
+unset VIZ_STATE VIZ_CONFIG VIZ_THREAD
+export VIZ_STATE="$(mktemp -d "$HOME/viz-try.XXXXXX")"
+export VIZ_CONFIG="$VIZ_STATE/config.toml"
 viz serve &
 daemon=$!
 ```
@@ -36,8 +37,10 @@ viz watch                         # Ctrl-C stops watching
 kill "$daemon"                    # when finished
 ```
 
-`VIZ_DIR` holds the database, socket, worktrees and bot homes. Use a private directory separate from Rust viz.
-`VIZ_CONFIG` overrides the path to config.toml. With `dsh` on `PATH`, viz finds it on its own. Write a
+`VIZ_STATE` holds the database, socket, worktrees and bot homes, defaulting to `$XDG_STATE_HOME/viz` (or
+`$HOME/.local/state/viz`). Use a private directory separate from Rust viz. `VIZ_CONFIG` overrides the path to config.toml,
+which defaults to `$XDG_CONFIG_HOME/viz/config.toml` (or `$HOME/.config/viz/config.toml`). With `dsh` on `PATH`, viz finds
+it on its own. Write a
 `[harnesses.<id>]` entry to pin its command or add a harness; choose one with `viz new --harness dsh "Title"` or
 `viz new --model dsh/flash "Title"`, or set `default_harness` at the top of your config if there is more than one.
 
@@ -282,6 +285,7 @@ repository's files, or to files Git ignores, isn't undone.
 The line under the prompt shows how the agent is doing, what the next turn runs with, and how much of its context is used:
 `● Claude Code · Opus 5.6 · High · Build` and `42% / 200k`. A choice is kept for the thread, takes effect with its next
 turn, and is where new threads start. In the desktop app, harness and model are one selector; in the terminal `/model` picks both.
+The desktop selector also has the effort: a slider under the models sets how hard the chosen one thinks.
 Switching model keeps the effort when the new model offers it, and otherwise uses its default. A choice the target does not
 offer is refused.
 
@@ -428,17 +432,18 @@ on the `PATH` with its daemon running. Both must be builds that speak the same p
 
 ## Theme
 
-viz paints with a [Base16](https://github.com/tinted-theming/home) scheme, read from `theme.toml` beside the config file when
-the TUI starts:
+viz paints with a [Base16](https://github.com/tinted-theming/home) scheme, read from the `[theme]` table in `config.toml` when
+a client starts:
 
 ```toml
+[theme]
 base00 = "#111112"  # background
 base01 = "#1b1b1d"  # sidebars, tabs, the prompt
 # ... all sixteen, to base0F
 ```
 
-Without the file it uses its own colours. Changing it never restarts the daemon. With Stylix and the Home Manager
-module there is nothing to do: the file follows your scheme. `programs.viz.theme` sets another one, or `null` for viz's own.
+Without the table it uses its own colours. Changing it never restarts the daemon. With Stylix and the Home Manager
+module there is nothing to do: the table follows your scheme. `programs.viz.theme` sets another one, or `null` for viz's own.
 
 ## Herdr
 
@@ -447,20 +452,16 @@ its tabs and their children, and lets go of the pane when it closes. There is no
 
 ## Bots
 
-A bot is a named thread with a home and one conversation across viz and Discord. Add this to the example config
-and restart the daemon. Omit the Discord table to use the bot entirely inside viz.
+A bot is a named thread with a home and one conversation across viz and Discord. Make one with `viz bot new`, or with "New bot" in
+either workspace. It is ready at once, without a restart. Leave out the Discord options to use it only inside viz.
 
-```toml
-[bots.ava]
-harness = "dsh"
-instructions = "You are Ava. You look after the build."
-schedule = [{ name = "morning", cron = "0 9 * * *", prompt = "What broke overnight?" }]
-
-[bots.ava.discord]
-token = { file = "/run/secrets/ava" }
-users = ["198273645091827364"]
-channels = ["1319482207996870718"]
+```sh
+viz bot new ava --harness dsh --identity "You are Ava. You look after the build." \
+  --schedule "morning=0 9 * * *=What broke overnight?" \
+  --discord-token-file /run/secrets/ava --discord-user 198273645091827364 --discord-channel 1319482207996870718
 ```
+
+`viz bot show`, `edit` and `delete` do the rest.
 
 Each connected bot uses its own Discord app with Message Content Intent enabled. Server messages need both
 an allowed user and an allowed channel. DMs require an allowed user. Tags and replies wake the bot even with
@@ -526,9 +527,9 @@ programs.viz = {
 };
 ```
 
-This installs the CLI, sets `VIZ_DIR` and `VIZ_CONFIG`, and runs `viz.service` at login.
+This installs the CLI, sets `VIZ_STATE` and `VIZ_CONFIG`, and runs `viz.service` at login.
 Set `programs.viz.server.enable = false` to start the daemon yourself. The defaults use
-`$XDG_STATE_HOME/viz/workspace` and `$XDG_CONFIG_HOME/viz/config.toml`. On systems with ephemeral homes,
+`$XDG_STATE_HOME/viz` and `$XDG_CONFIG_HOME/viz/config.toml`. On systems with ephemeral homes,
 persist the new state directory. Reference secrets by file or environment variable.
 
 Use top-level `settings.harnesses` with an argument list for each command. Start with a fresh database.
@@ -539,18 +540,46 @@ Use top-level `settings.harnesses` with an argument list for each command. Start
 turns started and ended, each time it was asked to stop, and what its harness did about it. It works while the daemon is down.
 Prompts and answers are not logged, but errors are, in the words of whatever failed.
 
-The lines are JSON in `$VIZ_DIR/logs/daemon.jsonl`, kept to about 32 MB in all. Those of `info` and above also go to stderr, so
+The lines are JSON in `$VIZ_STATE/logs/daemon.jsonl`, kept to about 32 MB in all. Those of `info` and above also go to stderr, so
 `journalctl --user -u viz` has them. `VIZ_LOG` picks what is logged: `info,viz=debug` is the default, and `warn,viz.turn=trace`
 would be only problems, and everything about turns. The parts are `viz.daemon`, `viz.turn`, `viz.harness`, `viz.git`,
 `viz.machine` and `viz.bot`.
 
 ## Preview and test
 
-`just tui` opens a private workspace with a scripted agent and sample conversations.
-It builds viz and the agent if they changed, and starts with fresh data.
-`just tui --capture 140 34` prints a frame. Add keys such as `C-p` after the dimensions,
-or set `ANSI=1` for colour. `src/daemon/stories/terminal_tests.blood` tests what only a real terminal shows.
+A scene is a workspace written down as JSON: its threads, turns, questions, limits and so on, in the words the daemon uses, and
+the time its clock is stopped at. `scenes/` has nine. Both clients show the same file, without a daemon.
 
+```sh
+viz desktop preview scenes/working.json                 # try it out
+viz tui preview scenes/working.json
+viz desktop capture scenes/working.json working.png --theme light --size 1440x920
+viz tui capture scenes/git-review.json review.txt       # or .png or .ansi
+viz desktop capture scenes out/desktop                  # every scene in a directory
+viz tui capture scenes out/tui --format png
+jq '.narrow = true' scenes/empty.json | viz tui capture - --format png > empty.png
+```
+
+`-` is stdin or stdout, and `capture` writes to stdout unless told where to. A directory of scenes needs a directory to write to. It
+gets `dark/` and `light/`, or only the pictures of one `--theme`, and a `manifest.json` with what is wrong with each layout. `capture`
+fails if anything is.
+
+Only `now_ms` and `dir` have to be in a scene. `inspector` opens `session`, `git` or `bot`, `overlay` opens `commands`, `threads`,
+`models` or `machines`, and `images` holds pictures as `base64` or a `path` next to the scene. `src/scene/scene.blood` lists the rest.
+Unless a size is given, a `narrow` scene gets 760×720 points or 80×24 cells and others 1440×920 or 140×34.
+Stories check the layout of every scene at both sizes, in both palettes on the desktop, and in color and monochrome in the terminal.
+
+For subprocess tests, set a harness command to `["/path/to/target/bin/harness", "--scenario", "showcase"]`.
+Other scenarios are `tools`, `streaming`, `questions`, `background` and `error`. Use `--scenario-file path.json`
+for a custom turn. For example, this file streams two chunks. See `pkg/acp/scenario.blood` for all steps.
+
+```json
+{"steps":[{"step":"chunk","text":"First "},{"step":"pause"},{"step":"chunk","text":"second."},{"step":"finish"}]}
+```
+
+A question waits for its matching response. Every script ends with exactly one `finish` or `fail`.
+Scenario mode simulates commands. The integration harness without a scenario can execute shell commands from prompts,
+so use it only in isolated tests.
 
 Run `just gate` in the dev shell, or `just gate-deep` for sanitizers and more seeds.
 It needs no credentials. `just gate-deep` also asks the real Discord if the main checkout has a `.discord-test/`, which Git ignores,

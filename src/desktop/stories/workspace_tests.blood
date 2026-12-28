@@ -112,6 +112,13 @@ test "desktop follows a conversation through file edits, undo, redo, questions a
                 step(mut app, .Send { hurry: false })
             }
             assert app.model.questions.is_empty()
+            // What was asked stays in the turn, with the answer.
+            let asked = app.model.turns[app.model.turns.len() - 1]
+            let .Some(at) = asked.entries.find_index({ entry => entry is .Question { answer: .Some("teal"), .. } }) else { assert false; return }
+            let scene = ui.Scene.open<Msg>(512u64, 1440.0, 920.0)
+            scene.prefer(.Instant)
+            let _ = scene.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+            assert scene.rect_of(conversation_id(app).child("page").child("conv_col").child("turn-${asked.turn.id}").child("t${asked.turn.id}-e$at")) is .Some
 
             // Command palette fuzzy search opens the Git inspector.
             step(mut app, .OpenPalette)
@@ -144,7 +151,7 @@ test "desktop inspects diffs across sources, quotes lines into the composer and 
 
             // Open Git before any thread exists -> clean bad toast.
             step(mut app, .SetInspector(.Git))
-            assert app.toast == .Some(.Bad("Open a thread first"))
+            assert app.toasts.latest() == .Some(.Bad("Open a thread first"))
 
             // Create a thread and make edits.
             for prompt in ["hello", "run echo a > made", "run echo one > old"] {
@@ -177,7 +184,7 @@ test "desktop inspects diffs across sources, quotes lines into the composer and 
             step(mut app, .GitCommitText("Add made and update old"))
             step(mut app, .GitCommitSubmit)
             assert app.commit_drawer is .None
-            assert app.toast is .Some(.Good(_))
+            assert app.toasts.latest() is .Some(.Good(_))
             assert app.review.checkout is .Some(c) && c.uncommitted.is_empty()
             render_frame(mut app)
         }
@@ -223,10 +230,7 @@ test "desktop isolates drafts across tabs, filters sidebar and renders dark and 
             render_frame(mut app)
 
             // Switch to a Light Base16 palette and verify clean headless render.
-            let light_toml = "base00 = \"#fafafa\"\nbase01 = \"#f0f0f1\"\nbase02 = \"#e5e5e6\"\nbase03 = \"#a0a1a7\"\nbase04 = \"#696c77\"\nbase05 = \"#383a42\"\nbase06 = \"#202227\"\nbase07 = \"#090a0b\"\nbase08 = \"#e45649\"\nbase09 = \"#c18401\"\nbase0A = \"#986801\"\nbase0B = \"#50a14f\"\nbase0C = \"#0184bc\"\nbase0D = \"#4078f2\"\nbase0E = \"#a626a4\"\nbase0F = \"#ca1243\"\n"
-            std.sys.write_text("/light.toml", light_toml)?
-            let light = viz.theme.load("/light.toml")?
-            app.theme = Theme.from_palette(light)
+            app.theme = Theme.from_palette(viz.theme.Palette.light())
             assert !app.theme.dark
             render_frame(mut app)
         }
@@ -397,7 +401,7 @@ test "desktop shows compact usage bars, reset countdowns and Go, scrollable in a
             let _ = app.editor.insert("hello")
             step(mut app, .Send { hurry: false })
             app.now = now
-            assert [q.label() for q in app.model.quotas] == ["claude", "codex", "Go", "agy Gemini", "agy Claude/GPT"]
+            assert [q.label() for q in app.model.quotas] == ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"]
 
             // Countdowns come from the shared quota API and include due windows.
             let go = app.model.quotas[2]
@@ -414,38 +418,59 @@ test "desktop shows compact usage bars, reset countdowns and Go, scrollable in a
             let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
             let sidebar = ui.key("root").child("workspace").child("sidebar")
             let list = sidebar.child("sb_list")
-            let usage = list.child("usage")
-            assert scene.rect_of(usage.child("head").child("hdr")) is .Some
-            assert scene.rect_of(usage.child("head").child("resets")) is .Some
+            let usage = list.child("limits")
+            assert scene.rect_of(usage.child("hdr")) is .Some
+            assert scene.rect_of(usage.child("resets")) is .None
 
             // Go has all three windows, each with its own labeled bar and countdown cell.
-            let gow = scene.rect_of(usage.child("q-2").child("p")) ?? fail std.NotFound {}
+            let gow = scene.rect_of(usage.child("q-OpenCode Go").child("name").child("p")) ?? fail std.NotFound {}
             assert gow.w > 0.0
-            for j in 0u64..3 {
-                let meter = usage.child("q-2").child("m-$j")
+            for j in ["5h", "7d", "mo"] {
+                let meter = usage.child("q-OpenCode Go").child("m-$j")
                 assert scene.rect_of(meter.child("w")) is .Some
                 assert scene.rect_of(meter.child("bar")) is .Some
                 assert scene.rect_of(meter.child("pct")) is .Some
                 assert scene.rect_of(meter.child("reset")) is .Some
             }
             // Bars follow each percentage: 62% < 88% < 100%.
-            let five = scene.rect_of(usage.child("q-2").child("m-0").child("bar")) ?? fail std.NotFound {}
-            let week = scene.rect_of(usage.child("q-2").child("m-1").child("bar")) ?? fail std.NotFound {}
-            let month = scene.rect_of(usage.child("q-2").child("m-2").child("bar")) ?? fail std.NotFound {}
-            let f5 = scene.rect_of(usage.child("q-2").child("m-0").child("bar").child("fill")) ?? fail std.NotFound {}
-            let fw = scene.rect_of(usage.child("q-2").child("m-1").child("bar").child("fill")) ?? fail std.NotFound {}
-            let fm = scene.rect_of(usage.child("q-2").child("m-2").child("bar").child("fill")) ?? fail std.NotFound {}
+            let five = scene.rect_of(usage.child("q-OpenCode Go").child("m-5h").child("bar")) ?? fail std.NotFound {}
+            let week = scene.rect_of(usage.child("q-OpenCode Go").child("m-7d").child("bar")) ?? fail std.NotFound {}
+            let month = scene.rect_of(usage.child("q-OpenCode Go").child("m-mo").child("bar")) ?? fail std.NotFound {}
+            let f5 = scene.rect_of(usage.child("q-OpenCode Go").child("m-5h").child("bar").child("fill")) ?? fail std.NotFound {}
+            let fw = scene.rect_of(usage.child("q-OpenCode Go").child("m-7d").child("bar").child("fill")) ?? fail std.NotFound {}
+            let fm = scene.rect_of(usage.child("q-OpenCode Go").child("m-mo").child("bar").child("fill")) ?? fail std.NotFound {}
             assert five.w > 0.0 && five.w == week.w && week.w == month.w
             assert f5.w > 0.0 && f5.w < fw.w && fw.w < fm.w && (fm.w - month.w).abs() < 0.01
 
             // In a short viewport the usage footer scrolls with the thread list, making every provider reachable.
             let list_r = scene.rect_of(list) ?? fail std.NotFound {}
-            let last = usage.child("q-4")
+            let last = usage.child("q-Antigravity · Claude/GPT")
             usage_story_input(mut scene, mut app, .Wheel { x: list_r.x + 20.0, y: list_r.y + 20.0, dy: 800.0 })
             let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
             assert scene.scroll_of(list) > 0.0
             let last_r = scene.rect_of(last) ?? fail std.NotFound {}
             assert last_r.y >= list_r.y - 0.5 && last_r.y + last_r.h <= list_r.y + list_r.h + 0.5
+        }
+    }
+}
+
+/// Synchronously runs queued errands for up to 4 rounds (used by desktop stories).
+fn flush_sync(mut app: App) needs { viz.client.Daemon } {
+    let sink = ui.Cmds.new<Msg>()
+    for _ in 0..4u64 {
+        let batch = std.mem.take(mut app.errands)
+        if batch.is_empty() { break }
+        for errand in batch {
+            match errand {
+                .Ask { request, after, seq } => {
+                    let reply = try viz.client.Daemon.ask(request)
+                    update(mut app, .Answered { request: request.clone(), after, seq, reply }, mut sink)
+                }
+                .FetchImage { digest } => {
+                    let outcome = fetch_and_decode_image(digest)
+                    update(mut app, .ImageDecoded { digest: digest.clone(), outcome }, mut sink)
+                }
+            }
         }
     }
 }

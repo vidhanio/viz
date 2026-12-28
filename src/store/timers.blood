@@ -52,3 +52,8 @@ pub fn move_timer(id: viz.types.TimerId, due_at: viz.types.Moment) needs { sql.D
 pub fn delete_timer(id: viz.types.TimerId) -> bool needs { sql.Db } fails { sql.Error } {
     sql"DELETE FROM timers WHERE id = $id AND thread NOT IN (SELECT m.thread FROM moves m)".exec()? > 0
 }
+
+/// Deletes every repeating schedule timer belonging to `thread` (leaving one-shot reminders intact).
+pub fn delete_repeating_timers(thread: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM timers WHERE thread = $thread AND name IS NOT NULL".exec()?
+}

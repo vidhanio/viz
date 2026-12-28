@@ -2,10 +2,13 @@ namespace viz.usage
 
 test "a group is told from the others in few words" {
     let at = viz.types.Moment { ms: 1000 }
-    assert Quota { provider: .Claude, updated_at: at }.label() == "claude"
+    assert Quota { provider: .Claude, updated_at: at }.label() == "Claude"
+    assert Quota { provider: .Codex, updated_at: at }.label() == "Codex"
+    assert Quota { provider: .Opencode, updated_at: at }.label() == "OpenCode Go"
     for (group, want) in [
-        ("Gemini Models", "agy Gemini"), ("Claude and GPT models", "agy Claude/GPT"), ("Gemini Pro", "agy Gemini Pro"), (" Gemini\n\tFlash ", "agy Gemini Flash"),
-        ("Models", "agy"), ("and", "agy"), ("", "agy"), ("ééééééééééééé", "agy éééééééé…"),
+        ("Gemini Models", "Antigravity · Gemini"), ("Claude and GPT models", "Antigravity · Claude/GPT"),
+        ("Gemini Pro", "Antigravity · Gemini Pro"), (" Gemini\n\tFlash ", "Antigravity · Gemini Flash"),
+        ("Models", "Antigravity"), ("and", "Antigravity"), ("", "Antigravity"), ("ééééééééééééé", "Antigravity · éééééééé…"),
     ] {
         assert "$group: ${Quota { provider: .Agy, group: .Some(group.clone()), updated_at: at }.label()}" == "$group: $want"
     }

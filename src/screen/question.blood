@@ -2,7 +2,7 @@
 namespace viz.screen
 
 /// Opens the first question, unless it is open already. One no form can show is left to the prompt.
-fn Screen.sync_question(mut s: Screen) { s.asking = viz.session.client.sync_asking(s.asking, s.model, false) }
+fn Screen.sync_question(mut s: Screen) { s.asking = viz.session.client.sync_asking(s.asking, s.model) }
 
 /// Sends the answer once there is one.
 priv fn answered_by(request: Option<viz.protocol.Request>) -> Effect { if request is .Some(ask) { .Ask(ask.clone()) } else { .Draw } }
@@ -28,12 +28,24 @@ priv fn press_question(mut a: viz.session.client.Asking, code: u32, mods: u8) ->
 
 /// What a person did to the open question.
 @derive(Copy, Eq, Show)
-enum Answering { Press { code: u32, mods: u8 }, Pick(u64) }
+enum Answering { Press { code: u32, mods: u8 }, Pick(u64), Button(AnswerButton) }
 
 priv fn take_answer(mut a: viz.session.client.Asking, did: Answering) -> Effect fails { viz.session.Missing } {
     match did {
         .Press { code, mods } => press_question(mut a, code, mods)?
         .Pick(at) => answered_by(a.pick(at)?)
+        .Button(.Submit) => answered_by(a.accept()?)
+        .Button(.Decline) => .Ask(a.decline())
+        .Button(.Prev) => {
+            let count = a.form.fields.len()
+            if count > 0 { a.go((a.form.at + count - 1) % count) }
+            .Draw
+        }
+        .Button(.Next) => {
+            let count = a.form.fields.len()
+            if count > 0 { a.go((a.form.at + 1) % count) }
+            .Draw
+        }
     }
 }
 
@@ -45,12 +57,32 @@ fn Screen.answer(mut s: Screen, did: Answering) -> Effect {
     effect
 }
 
+/// What the banner says after the question: how many more there are, or how to leave it.
+priv fn banner_tail(s: Screen) -> str {
+    let more = s.model.questions.len() - 1
+    if more > 0 { "+$more more" } else if s.asking is .Some { "esc declines" } else { "" }
+}
+
+/// Columns of a row `width` wide that the question itself has in the banner.
+fn banner_room(s: Screen, width: u64) -> u64 { std.u64.saturating_sub(width, 2 * s.gutter + banner_tail(s).str_width() + 4) }
+
+/// The question that waits, right over the box that answers it. It stays there while the conversation scrolls.
+fn banner(s: Screen, mut v: tui.View<Msg>, width: u64) {
+    if s.model.questions.is_empty() { return }
+    v.row_keyed("banner", width: .Fill, height: cells(1), padding: tui.Insets.x(s.gutter.to_u8()), background: v.theme.selected) { v =>
+        v.text("? ", foreground: ink(v, .Accent), bold: true)
+        let text = std.text.join(std.text.split_whitespace(terminal.sanitize(s.model.questions[0].text)), " ")
+        label(mut v, ui.tokens.fit_with(text, banner_room(s, width), .Right, v.width_method), .Text, true)
+        v.text("  ${banner_tail(s)}", foreground: ink(v, .Quiet))
+    }
+}
+
 /// How many rows the question wants above its footer.
 fn question_height(a: viz.session.client.Asking, width: u64) -> u64 {
-    if a.form.at >= a.form.fields.len() { return 1 }
+    if a.form.at >= a.form.fields.len() { return 2 }
     let field = a.form.fields[a.form.at]
     let body = if a.typing() { wrap(field.text, 0, width).rows.len() } else { field.picks.len() + hint_rows(field, width) }
-    question_head(a) + body
+    question_head(a) + body + 1
 }
 
 /// The page this question sends its owner to. It is on the row under the title.
@@ -72,11 +104,19 @@ priv fn hint_rows(field: viz.session.Field, width: u64) -> u64 {
 
 priv fn hint_width(width: u64) -> u64 { std.u64.saturating_sub(width, 5) }
 
-/// Draws the current field over `height` rows of `width` cells.
-fn question(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64) {
-    if a.form.at >= a.form.fields.len() { label(mut v, "Go ahead?"); return }
+/// Draws the current field over `height` rows of `width` cells, with clickable action buttons on the bottom row.
+fn question(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64, height: u64, mut top: u64, show_title: bool = false) {
+    if a.form.at >= a.form.fields.len() {
+        label(mut v, "Go ahead?")
+        question_footer(a, mut v, width)
+        return
+    }
     let head = question_head(a)
     let field = a.form.fields[a.form.at]
+    let extra_title = show_title && field.title.is_empty() && !a.title.is_empty()
+    if extra_title {
+        label(mut v, a.title, .Text, true)
+    }
     if head > 0 {
         if !field.title.is_empty() {
             v.row(width: .Fill, height: cells(1)) { v =>
@@ -88,11 +128,13 @@ fn question(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64, heig
         else if !field.hint.is_empty() { label(mut v, field.hint, .Quiet) }
         blank(mut v)
     }
-    let rows = std.num.max(1u64, std.u64.saturating_sub(height, head))
+    let footer = if height >= head + 2 { 1u64 } else { 0u64 }
+    let rows = std.num.max(1u64, std.u64.saturating_sub(height, head + footer + if extra_title { 1u64 } else { 0u64 }))
     if a.typing() {
         let wrapped = wrap(field.text, a.editor.caret(), width, v.width_method)
         let hint = if field.kind is .Text { "Type an answer" } else { "Type a number" }
         text_box(mut v, "answer", a.editor, wrapped, rows, mut top, if field.required { hint } else { "$hint, or leave it empty" }, [])
+        if footer > 0 { question_footer(a, mut v, width) }
         return
     }
     let extra = std.num.min(hint_rows(field, width), rows - 1)
@@ -111,6 +153,37 @@ fn question(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64, heig
             v.col(width: .Fill, height: .Hug, max_height: extra.to_u16(), padding: tui.Insets { left: 5 }, clip: true) { v =>
                 v.text_untrusted(field.picks[i].hint, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
             }
+        }
+    }
+    if footer > 0 { question_footer(a, mut v, width) }
+}
+
+priv fn question_footer(a: viz.session.client.Asking, mut v: tui.View<Msg>, width: u64) {
+    let multi = a.form.fields.len() > 1
+    let last = a.form.at + 1 >= a.form.fields.len()
+    v.row(width: .Fill, height: cells(1), gap: 2) { v =>
+        v.row_keyed("q-submit", height: cells(1), hover_background: v.theme.selected) { v =>
+            v.text(if last { "[Submit]" } else { "[Continue]" }, foreground: ink(v, .Accent), bold: true)
+        }
+        v.on_click(.AnswerAct(.Submit))
+        if multi {
+            v.row_keyed("q-prev", height: cells(1), hover_background: v.theme.selected) { v =>
+                v.text("‹ Prev", foreground: ink(v, .Quiet))
+            }
+            v.on_click(.AnswerAct(.Prev))
+            v.row_keyed("q-next", height: cells(1), hover_background: v.theme.selected) { v =>
+                v.text("Next ›", foreground: ink(v, .Quiet))
+            }
+            v.on_click(.AnswerAct(.Next))
+        }
+        v.row_keyed("q-decline", height: cells(1), hover_background: v.theme.selected) { v =>
+            v.text("Decline", foreground: ink(v, .Danger))
+        }
+        v.on_click(.AnswerAct(.Decline))
+        if width >= 54 {
+            v.spacer(.Fill, cells(1))
+            let hint = if a.typing() { "enter submit · esc decline" } else if multi { "↑↓ pick · tab next · enter ok · esc decline" } else { "↑↓ pick · enter ok · esc decline" }
+            v.text(hint, foreground: ink(v, .Faint))
         }
     }
 }

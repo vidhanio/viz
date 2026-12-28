@@ -210,11 +210,11 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
             border_w: 1.0
             border: .Some(t.border)
             hover_border: .Some(t.border_focus)
-            corners: .Squircle
+            corners: .Rounded
             radius: 10.0
             clip_children: true
         })
-        let img_st = v.style(ui.Style { corners: .Squircle, radius: 9.0 })
+        let img_st = v.style(ui.Style { corners: .Rounded, radius: 9.0 })
         v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
             v.col("card", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), caption.clone()))))
@@ -236,7 +236,7 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
         bg: .Some(t.surface)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 10.0
         pad: ui.Insets.xy(12.0, 9.0)
     })
@@ -250,13 +250,13 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
     let ink = if images.broken.contains(digest) { t.text_faint } else { t.text_muted }
     let txt_st = v.style(ui.Style { font: font_meta(), color: .Some(ink) })
     v.row_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card }) { mut v =>
-        lucide_icon(mut v, "tag", .Image, 14.0, t.link)
+        lucide_icon(mut v, "tag", .Image, .Link, t)
         v.text("lbl", label, txt_st)
     }
 }
 
 /// Renders compact thumbnails for user-attached images inside a prompt bubble, constrained to never overflow 560pt.
-fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], images: ImageStore, t: Theme) {
+fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], images: ImageStore, t: Theme, width: f32) {
     let thumbs: Vec<(viz.blobs.Digest, str, CachedImage)> = []
     for a in anchors {
         if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) {
@@ -267,7 +267,7 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
     }
     if thumbs.is_empty() { return }
     let count = thumbs.len()
-    let per_w = if count <= 1 { MAX_THUMB_W } else { std.num.min(MAX_THUMB_W, std.num.max(80.0f32, (560.0 - 8.0 * (count - 1).to_f32()) / count.to_f32())) }
+    let per_w = std.num.min(MAX_THUMB_W, std.num.max(1.0f32, (width - 10.0 * (count - 1).to_f32()) / count.to_f32() - 2.0))
     v.row("thumbs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         for ti in 0..count {
             let (digest, label, img) = thumbs[ti]
@@ -277,11 +277,11 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
                 border_w: 1.0
                 border: .Some(t.border)
                 hover_border: .Some(t.border_focus)
-                corners: .Squircle
+                corners: .Rounded
                 radius: 8.0
                 clip_children: true
             })
-            let img_st = v.style(ui.Style { corners: .Squircle, radius: 7.0 })
+            let img_st = v.style(ui.Style { corners: .Rounded, radius: 7.0 })
             v.col("th-$ti", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), label.clone()))))
                 v.image_styled("img", size, img.id, img_st)
@@ -298,15 +298,15 @@ fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption:
     let max_h = std.num.max(200.0f32, s.viewport.h - 170.0)
     let size = fit_image_size(img.w, img.h, max_w, max_h)
     let backdrop = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000u32, if t.dark { 0.72 } else { 0.44 }))
         overlay: true
         blocks_input: true
+        ..appearing(SPRING_MODAL, 8.0)
     })
     let card = v.style(ui.Style {
         bg: .Some(t.surface_raised)
         border_w: 1.0
         border: .Some(t.border)
-        corners: .Squircle
+        corners: .Rounded
         radius: 12.0
         pad: ui.Insets.all(14.0)
         shadow_blur: 32.0
@@ -314,7 +314,8 @@ fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption:
         shadow_alpha: if t.dark { 0.52 } else { 0.22 }
         clip_children: true
     })
-    let img_st = v.style(ui.Style { corners: .Squircle, radius: 8.0 })
+    let img_st = v.style(ui.Style { corners: .Rounded, radius: 8.0 })
+    scrim(mut v, "lightbox_scrim", if t.dark { 0.72 } else { 0.44 }, .OpenLightbox(.None))
     v.col("lightbox_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
         v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
         v.on_click(.OpenLightbox(.None))

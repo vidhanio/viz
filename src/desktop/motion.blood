@@ -1,0 +1,48 @@
+/// How everything in the window moves. All springs are critically damped: nothing overshoots.
+namespace viz.desktop
+
+/// Answers the pointer: washes, selections, ticks.
+const SPRING_FAST: motion.Spring = motion.Spring { duration: 0.12, bounce: 0.0 }
+/// What floats by the control it belongs to, and the small things above the composer.
+const SPRING_POPOVER: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
+/// Dialogs, and what opens inside the conversation.
+const SPRING_MODAL: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
+/// The panes at the sides.
+const SPRING_PANEL: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+
+/// The same for a number `draw` works out itself.
+const PANEL_TOKEN: motion.Token = motion.Token { enter: SPRING_PANEL, exit: SPRING_PANEL }
+
+/// Fades in from `dy` points below, and out where it is. For whatever comes and goes.
+fn appearing(spring: motion.Spring, dy: f32 = 0.0) -> ui.Style {
+    ui.Style { fade_enter: true, fade_exit: true, enter_dy: dy, transition: .Curve(spring) }
+}
+
+/// The wash of control `key`, declared next: `rest`, and `over` under the pointer, one fading into the other.
+/// The renderer swaps `hover_bg` at once, so the pointer has to be asked for here.
+fn pressable<Msg>(mut v: ui.View<Msg>, key: str, rest: ui.Color, over: ui.Color) -> ui.Style {
+    let here = v.hover_within(v.scope_id().child(key))
+    ui.Style { bg: .Some(if here { over } else { rest }), animate: true, transition: .Curve(SPRING_FAST) }
+}
+
+/// How a control takes on its hover wash. Within a memo it swaps `AtOnce`: to fade it the whole memo would be drawn
+/// anew whenever the pointer came or went.
+@derive(Copy, Eq)
+enum Hover { Fades, AtOnce }
+
+/// The wash of control `key`, declared next, as `hover` has it.
+fn wash_of<Msg>(mut v: ui.View<Msg>, key: str, rest: ui.Color, over: ui.Color, hover: Hover) -> ui.Style {
+    match hover {
+        .Fades => pressable(mut v, key, rest, over)
+        .AtOnce => ui.Style { bg: .Some(rest), hover_bg: .Some(over) }
+    }
+}
+
+/// For a bar whose far end follows the edge of its pane: what is on it stays put instead of trailing behind.
+fn bar_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { snap_children: true }) }
+
+/// Glides to its new place, and fades in, in a conversation whose reader has just folded or unfolded something.
+/// While text streams in or older turns load, everything has to be where it belongs at once.
+fn glide_motion(on: bool) -> ui.Style { if on { ui.Style { fade_enter: true, transition: .Curve(SPRING_MODAL) } } else { ui.Style {} } }
+
+fn gliding<Msg>(mut v: ui.View<Msg>, on: bool) -> ui.StyleId { v.style(glide_motion(on)) }

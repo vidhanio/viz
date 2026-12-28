@@ -364,7 +364,7 @@ priv const MAX_ORDERED_DIGITS: u64 = 9
 priv const MAX_ORDERED: u64 = 999_999_999
 
 @derive(Copy, Eq, Show)
-priv enum Marker {
+pub enum Marker {
     Plain
     Bullet(u8)
     Ordered { n: u64, delim: u8 }
@@ -372,14 +372,14 @@ priv enum Marker {
 
 /// What a line starts with: indentation, a quote prefix and maybe a list marker.
 @derive(Eq, Show)
-priv struct Prefix {
-    indent_end: u64
-    quote_start: u64
-    quote_end: u64
-    marker_start: u64
-    marker_end: u64
-    content_start: u64
-    marker: Marker
+pub struct Prefix {
+    pub indent_end: u64
+    pub quote_start: u64
+    pub quote_end: u64
+    pub marker_start: u64
+    pub marker_end: u64
+    pub content_start: u64
+    pub marker: Marker
 }
 
 /// The newline to put at `caret`, continuing a list or quote and clearing an empty one.
@@ -422,7 +422,8 @@ priv fn has_non_blank(bytes: [u8], from: u64, to: u64) -> bool {
     false
 }
 
-priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
+/// What the line from `start` to `limit` starts with.
+pub fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
     let pos = start
     while pos < limit && (bytes[pos] == ' ' || bytes[pos] == '\t') { pos += 1 }
     let indent_end = pos
@@ -460,15 +461,8 @@ priv fn prefix_of(bytes: [u8], start: u64, limit: u64) -> Prefix {
     }
 }
 
-priv fn run_len(bytes: [u8], from: u64, to: u64, ch: u8) -> u64 {
-    let i = from
-    while i < to && bytes[i] == ch { i += 1 }
-    i - from
-}
-
-priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
-
-priv fn fence_run(bytes: [u8], start: u64, end: u64) -> (u8, u64, u64) {
+/// The sign of the code fence that a line starts with, how many there are, and where they end. None of them if there is no fence.
+pub fn fence_run(bytes: [u8], start: u64, end: u64) -> (u8, u64, u64) {
     let at = start
     let spaces = 0u64
     while at < end && spaces < 3 && bytes[at] == ' ' { at += 1; spaces += 1 }
@@ -480,7 +474,8 @@ priv fn fence_run(bytes: [u8], start: u64, end: u64) -> (u8, u64, u64) {
     (ch, q - at, q)
 }
 
-priv fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
+/// Whether only blanks follow a fence, as they must where it closes.
+pub fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
     let i = from
     while i < to {
         if bytes[i] != ' ' && bytes[i] != '\t' { return false }
@@ -489,7 +484,8 @@ priv fn fence_tail_blank(bytes: [u8], from: u64, to: u64) -> bool {
     true
 }
 
-priv fn in_fence(text: str, line_start: u64) -> bool {
+/// Whether the line at `line_start` is in a code fence.
+pub fn in_fence(text: str, line_start: u64) -> bool {
     let bytes: [u8] = text
     let open: u8 = 0
     let want: u64 = 0

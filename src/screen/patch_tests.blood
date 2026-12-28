@@ -1,0 +1,14 @@
+namespace viz.screen
+
+test "line numbers past four digits widen the gutter, and what wraps stays clear of it" {
+    let patch = "diff --git a/src/long.txt b/src/long.txt\n--- a/src/long.txt\n+++ b/src/long.txt\n@@ -9999,2 +9999,3 @@\n same\n-old words\n+new words\n+${"word ".repeat(12)}end\n"
+    let change = viz.change.Change { files: [viz.change.File { path: "src/long.txt", added: 2, removed: 1 }], patch }
+    let t = Timeline { width: 48 }
+    t.change(change, true)
+    let rows = [line.text.clone() for line in t.lines]
+    assert rows[0].contains("M src/long.txt  +2 -1")
+    assert rows.contains("$INDENT 9999   same") && rows.contains("${INDENT}10000 - old words") && rows.contains("${INDENT}10000 + new words")
+    assert rows.any({ row => row.starts_with("${INDENT}10001 + word") }) && rows.any({ row => row.starts_with(" ".repeat(INDENT.len() + 8)) && row.ends_with("end") })
+    // Every row of code starts in the same column, and the numbers aren't copied.
+    for line in t.lines[1..] { assert line.lead == INDENT.len() + 8 }
+}

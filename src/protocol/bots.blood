@@ -1,0 +1,72 @@
+/// Persistent bots as runtime state: operational settings in SQLite, malleable identity & memory on disk.
+namespace viz.protocol
+
+/// One repeating scheduled prompt for a bot.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct BotSchedule {
+    pub name: str
+    pub cron: viz.timer.Cron
+    pub prompt: str
+}
+
+/// Where a bot's Discord token comes from.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum BotToken {
+    Env { name: str }
+    File { path: str }
+    Inline { value: str }
+}
+
+/// Discord connector settings for a bot.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct BotDiscord {
+    pub token: BotToken
+    pub users: Vec<discord.UserId> = []
+    pub channels: Vec<discord.ChannelId> = []
+    pub gateway: Option<str> = .None
+    pub api: Option<str> = .None
+}
+
+/// Masks any inline secret before sending bot state to clients.
+pub fn BotDiscord.masked(d: BotDiscord) -> BotDiscord {
+    let token: BotToken = match d.token {
+        .Inline { .. } => .Inline { value: "" }
+        other => other.clone()
+    }
+    BotDiscord { token, ..d.clone() }
+}
+
+/// Operational runtime state of a persistent bot.
+/// Its malleable personality (`IDENTITY.md`), long-term memory (`MEMORY.md`), and working files live on disk in `workspace`.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct Bot {
+    pub name: viz.types.BotName
+    pub harness: viz.types.HarnessName
+    pub workspace: str
+    pub enabled: bool = true
+    pub discord: Option<BotDiscord> = .None
+    pub schedules: Vec<BotSchedule> = []
+    pub thread: Option<viz.types.ThreadId> = .None
+    pub discord_connected: bool = false
+    pub problem: Option<str> = .None
+}
+
+/// What a client sends to create or update a bot.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+pub struct BotSpec {
+    pub name: viz.types.BotName
+    /// Omit to use the daemon's default harness (or sole configured harness).
+    pub harness: Option<viz.types.HarnessName> = .None
+    /// Custom workspace directory; omit for `$VIZ_STATE/bots/<name>`.
+    pub workspace: Option<str> = .None
+    pub enabled: bool = true
+    /// Optional contents to write to `IDENTITY.md`. When `None`, leaves existing `IDENTITY.md` untouched (or writes a starter on create).
+    pub identity: Option<str> = .None
+    /// Optional contents to write to `MEMORY.md`. When `None`, leaves existing `MEMORY.md` untouched (or writes a starter on create).
+    pub memory: Option<str> = .None
+    pub discord: Option<BotDiscord> = .None
+    /// On update, preserve an existing stored inline token when `discord.token` is empty.
+    pub keep_token: bool = false
+    pub schedules: Vec<BotSchedule> = []
+}

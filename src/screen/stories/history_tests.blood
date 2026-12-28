@@ -99,9 +99,12 @@ test "screen reads a bot's older turns as a chat too" {
         viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
     } {
         std.sys.Fs.make_dir_all("/repo/.git")?
-        std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n[bots.ava]\nharness = \"mock\"\n")?
+        std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
         provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+            let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
+                name: viz.types.BotName.new("ava"), harness: .Some(viz.types.HarnessName.new("mock")),
+            } })?
             let s = begin("/repo")?
             watch(mut s)
             let ava = s.model.active ?? fail std.NotFound {}
@@ -169,8 +172,41 @@ test "screen opens what tools put out and child sessions say, and counts the sec
             watch(mut s)
             assert_shows(mut s, ["✓ 3 tools"])
             assert_hides(mut s, ["Check 1", "Check 3"])
+            // A click opens the group and one of its tools, and another closes them.
+            click_row(mut s, "3 tools")
+            assert_shows(mut s, ["✓ Check 1", "✓ Check 3"])
+            click_row(mut s, "3 tools")
+            assert_hides(mut s, ["Check 1", "Check 3"])
             act(mut s, 't', terminal.MOD_CTRL)
             assert_shows(mut s, ["✓ Check 1", "✓ Check 2", "✓ Check 3"])
+            act(mut s, 't', terminal.MOD_CTRL)
+
+            // Away from the end, one click goes back to it.
+            say(mut s, "flood 1 100")
+            watch(mut s)
+            assert_hides(mut s, [LATEST])
+            click_row(mut s, "Check 1")
+            let _ = frame(mut s)
+            let _ = s.scroll_up(20)
+            assert_shows(mut s, [LATEST])
+            click_on(mut s, LATEST, 0, 140, 40)
+            assert_hides(mut s, [LATEST])
         }
+    }
+}
+
+/// Clicks the last row of the conversation that says `words`.
+priv fn click_row(mut s: Screen, words: str) needs { Tty, viz.client.Daemon, std.test.Asserts } {
+    let _ = frame(mut s)
+    let pane = s.chat_pane
+    let found: Option<u64> = .None
+    for row in pane.top..std.num.min(pane.top + pane.height, s.timeline.lines.len()) { if s.timeline.lines[row].text.contains(words) { found = .Some(row) } }
+    assert found is .Some
+    if found is .Some(row) {
+        let cell = Cell { col: pane.x + 4, row: pane.y + row - pane.top }
+        // Long after any other click, or it would be a double one.
+        s.clicked = .None
+        let _ = dispatch(mut s, s.mouse(terminal.MOUSE_PRESS, 0, cell, 0, 0))
+        let _ = dispatch(mut s, s.mouse(terminal.MOUSE_RELEASE, 0, cell, 0, 0))
     }
 }

@@ -1,0 +1,197 @@
+{
+  "now_ms": 1798459200000,
+  "dir": "/projects/atlas",
+  "inspector": "bot",
+  "details": true,
+  "active": 46,
+  "catalogue": {
+    "revision": 1,
+    "preferred": "codex",
+    "offers": [
+      {
+        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "GPT-5.4",
+            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      }
+    ],
+    "machines": ["studio"]
+  },
+  "threads": [
+    {
+      "id": 41,
+      "title": "Smooth chart updates",
+      "repo": "/projects/atlas",
+      "cwd": "/projects/atlas",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [
+        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
+        { "key": "effort", "value": "High", "name": "High" },
+        { "key": "mode", "value": "Build", "name": "Build" }
+      ],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    },
+    {
+      "id": 44,
+      "title": "Tighten focus rings",
+      "repo": "/projects/prism",
+      "cwd": "/projects/prism",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    },
+    {
+      "id": 45,
+      "title": "Index cold storage",
+      "repo": "/projects/relay",
+      "cwd": "/projects/relay",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    },
+    {
+      "id": 46,
+      "title": "nova",
+      "repo": "/bots/nova/work",
+      "cwd": "/bots/nova/work",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [],
+      "bot": "nova",
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    },
+    {
+      "id": 47,
+      "title": "keeper",
+      "repo": "/bots/keeper/work",
+      "cwd": "/bots/keeper/work",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [],
+      "bot": "keeper",
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    }
+  ],
+  "turns": [
+    {
+      "turn": {
+        "id": 2,
+        "prompt": "Who monitors releases?",
+        "started_at": 1798459020000,
+        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
+      },
+      "entries": [
+        {
+          "kind": "text",
+          "text": "## Release monitors\n\n### nova · Discord connected\n\n`/bots/nova`\n\n- IDENTITY.md · I track releases.\n- MEMORY.md · Atlas ships on Fridays.\n- briefing · `0 9 * * 1-5` · Summarize overnight changes\n\n### keeper · Discord token expired\n\n`/bots/keeper`\n\n- IDENTITY.md · I maintain the archive.\n- MEMORY.md · Retain snapshots for 30 days.\n- briefing · `0 9 * * 1-5` · Summarize overnight changes\n"
+        }
+      ]
+    }
+  ],
+  "quotas": [
+    {
+      "provider": "claude",
+      "five_hour": { "used_percent": 32, "resets_at": 1798466640000 },
+      "weekly": { "used_percent": 61, "resets_at": 1798650000000 },
+      "updated_at": 1798459080000
+    },
+    {
+      "provider": "codex",
+      "five_hour": { "used_percent": 74, "resets_at": 1798466640000 },
+      "weekly": { "used_percent": 46, "resets_at": 1798650000000 },
+      "updated_at": 1798459080000
+    },
+    {
+      "provider": "opencode",
+      "five_hour": { "used_percent": 16, "resets_at": 1798466640000 },
+      "weekly": { "used_percent": 29, "resets_at": 1798650000000 },
+      "monthly": { "used_percent": 64, "resets_at": 1798761600000 },
+      "updated_at": 1798459080000
+    },
+    {
+      "provider": "agy",
+      "group": "Gemini Models",
+      "five_hour": { "used_percent": 83, "resets_at": 1798466640000 },
+      "weekly": { "used_percent": 67, "resets_at": 1798650000000 },
+      "updated_at": 1798459080000
+    },
+    {
+      "provider": "agy",
+      "group": "Claude and GPT Models",
+      "five_hour": { "used_percent": 21, "resets_at": 1798466640000 },
+      "weekly": { "used_percent": 37, "resets_at": 1798650000000 },
+      "updated_at": 1798459080000
+    }
+  ],
+  "bots": [
+    {
+      "bot": {
+        "name": "nova",
+        "harness": "codex",
+        "workspace": "/bots/nova",
+        "enabled": true,
+        "discord": { "token": {"kind": "env", "name": "DISCORD_TOKEN"} },
+        "schedules": [{"name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes"}],
+        "thread": 46,
+        "discord_connected": true
+      },
+      "identity": "# Nova\nI track releases.",
+      "memory": "Atlas ships on Fridays."
+    },
+    {
+      "bot": {
+        "name": "keeper",
+        "harness": "codex",
+        "workspace": "/bots/keeper",
+        "enabled": false,
+        "discord": { "token": {"kind": "env", "name": "DISCORD_TOKEN"} },
+        "schedules": [{"name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes"}],
+        "thread": 47,
+        "discord_connected": false,
+        "problem": "Discord token expired"
+      },
+      "identity": "# Keeper\nI maintain the archive.",
+      "memory": "Retain snapshots for 30 days."
+    }
+  ]
+}

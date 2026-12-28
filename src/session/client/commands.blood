@@ -189,21 +189,16 @@ pub fn palette() -> Vec<Item> {
     [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
 }
 
-/// What the agent last said in `model`, joined into a single copyable string. While `chatting`, that is only what a bot said to its owner.
+/// What the agent last said in `model`. While `chatting`, that is only what a bot said to its owner.
 pub fn last_reply(model: viz.session.Model, chatting: bool) -> Option<str> {
-    let i = model.turns.len()
-    while i > 0 {
-        i -= 1
-        let entries = model.turns[i].entries
-        let said = if chatting {
-            [text.clone() for entry in entries if entry is .Said { text }]
-        } else {
-            [text.clone() for entry in entries if entry is .Text { text } && !entry.is_blank()]
-        }
-        if !said.is_empty() { return .Some(std.text.join(said, "\n\n")) }
+    for n in 0..model.turns.len() {
+        if model.turns[model.turns.len() - 1 - n].reply_text(chatting) is .Some(text) { return .Some(text) }
     }
     .None
 }
+
+/// What a block of code is called over its first line.
+pub fn code_block_label(lang: str) -> str { if lang.is_empty() { "code" } else { lang.clone() } }
 
 /// Latest turn id in `model`, if any turns have been loaded.
 pub fn last_turn(model: viz.session.Model) -> Option<viz.types.TurnId> {

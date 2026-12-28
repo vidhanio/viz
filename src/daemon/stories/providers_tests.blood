@@ -83,21 +83,21 @@ priv fn follows_usage(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.C
     let _ = try viz.client.Daemon.listen() { news =>
         if news is .Behind { let _ = try std.sys.Fs.remove("$dir/hold") }
         if news is .Changed(.Usage { quotas }) { first = shown_usage(quotas) }
-        first != "claude 42/18 codex 61/9" && std.sys.Clock.now() - start < 5_000_000_000
+        first != "Claude 42/18 Codex 61/9" && std.sys.Clock.now() - start < 5_000_000_000
     }
-    if first != "claude 42/18 codex 61/9" { out.push("first: $first") }
+    if first != "Claude 42/18 Codex 61/9" { out.push("first: $first") }
 
     // An answer that is none leaves what is known.
     for (claude, codex) in [("500\n{\"five_hour\":{\"utilization\":1}}", "200\nnot JSON"), ("401\n", "200\n{}"), ("200\n{\"five_hour\":null}", "200\n[1]")] {
         std.sys.write_text("$dir/said/claude", claude)?
         std.sys.write_text("$dir/said/codex", codex)?
         if !ask_again(dir, "claude") || !ask_again(dir, "codex") { out.push("stopped asking") }
-        if known_usage()? != "claude 42/18 codex 61/9" { out.push("after $claude and $codex: ${known_usage()?}") }
+        if known_usage()? != "Claude 42/18 Codex 61/9" { out.push("after $claude and $codex: ${known_usage()?}") }
     }
     // Whoever logs out has no limits any more.
     std.sys.Fs.remove("$dir/home/codex/auth.json")?
-    let left = hear_usage("claude 42/18")
-    if left != "claude 42/18" { out.push("after logging out: $left") }
+    let left = hear_usage("Claude 42/18")
+    if left != "Claude 42/18" { out.push("after logging out: $left") }
     // The daemon closes while a provider keeps it waiting.
     let before = times_asked(dir, "claude")
     std.sys.write_text("$dir/hold", "")?
@@ -113,8 +113,8 @@ priv fn follows_opencode(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sy
     for _ in 0..1000 { if std.text.join(viz.journal.read(dir, .None, 500) ?? [], "\n").contains("provider=opencode") { break }; std.sys.Clock.sleep(std.time.millis(5)) }
     if known_usage()? != "" { out.push("too slow: ${known_usage()?}") }
     let _ = try std.sys.Fs.remove("$dir/hold")
-    let heard = hear_usage("Go 5/77/12")
-    if heard != "Go 5/77/12" { out.push("opencode: $heard") }
+    let heard = hear_usage("OpenCode Go 5/77/12")
+    if heard != "OpenCode Go 5/77/12" { out.push("opencode: $heard") }
     out
 }
 
@@ -122,7 +122,7 @@ priv fn follows_opencode(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sy
 priv fn follows_agy(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { viz.client.Error, std.sys.IoError } {
     let out: Vec<str> = []
     arrive()
-    let known = "agy Gemini -/100 agy Claude/GPT 25/0"
+    let known = "Antigravity · Gemini -/100 Antigravity · Claude/GPT 25/0"
     let heard = hear_usage(known)
     if heard != known { out.push("agy: $heard") }
     for said in ["1\n{}", "0\nnot JSON", "0\n{\"command\":{\"data\":{\"groups\":[]}}}", "hang\n"] {

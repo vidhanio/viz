@@ -1,0 +1,256 @@
+/// Bot files travel through the daemon, including when the desktop runs elsewhere.
+namespace viz.desktop
+
+struct BotForm {
+    original: Option<viz.protocol.Bot> = .None
+    name: str = ""
+    harness: str = ""
+    workspace: str = ""
+    enabled: bool = true
+    token: str = ""
+    users: str = ""
+    channels: str = ""
+    schedules: Vec<viz.session.client.ScheduleFields> = []
+    identity: str = ""
+    memory: str = ""
+    initial_identity: str = ""
+    initial_memory: str = ""
+    error: str = ""
+}
+
+fn BotForm.from_bot(b: viz.protocol.Bot, identity: str, memory: str) -> BotForm {
+    BotForm {
+        original: .Some(b.clone()), name: "${b.name}", harness: "${b.harness}", workspace: b.workspace.clone(),
+        enabled: b.enabled, token: viz.session.client.token_text(b), users: viz.session.client.users_text(b),
+        channels: viz.session.client.channels_text(b), identity: identity.clone(), memory: memory.clone(),
+        initial_identity: identity.clone(), initial_memory: memory.clone(),
+        schedules: [viz.session.client.ScheduleFields { name: j.name.clone(), cron: "${j.cron}", prompt: j.prompt.clone() } for j in b.schedules]
+    }
+}
+
+fn BotForm.spec(f: BotForm) -> std.Result<viz.protocol.BotSpec, str> {
+    viz.session.client.bot_spec_from_form(viz.session.client.BotFields {
+        original: f.original.clone(), name: f.name.clone(), harness: f.harness.clone(), workspace: f.workspace.clone(), enabled: f.enabled
+        token: f.token.clone(), users: f.users.clone(), channels: f.channels.clone(), schedules: f.schedules.clone()
+        identity: if f.identity != f.initial_identity { .Some(f.identity.clone()) } else { .None }
+        memory: if f.memory != f.initial_memory { .Some(f.memory.clone()) } else { .None }
+    })
+}
+
+enum BotAction {
+    Open(viz.types.BotName)
+    New
+    Edit
+    Close
+    Delete
+    Confirm
+    Save
+    Toggle
+    Name(str)
+    Harness(str)
+    Workspace(str)
+    Token(str)
+    Users(str)
+    Channels(str)
+    AddJob
+    RemoveJob(u64)
+    Job { index: u64, field: u64, value: str }
+    Line { memory: bool, index: u64, value: Option<str> }
+    Insert { memory: bool, index: u64 }
+}
+
+fn App.reload_bot(mut s: App, name: viz.types.BotName) {
+    s.bot_seq += 1
+    s.enqueue(.Bot { name: name.clone() }, .Nothing, s.bot_seq)
+}
+
+fn App.open_bot(mut s: App, bot: viz.protocol.Bot) {
+    if bot.thread is .Some(id) && s.model.active != .Some(id) { s.pick_thread(id) }
+    s.set_inspector(.Bot)
+    s.bot_name = .Some(bot.name.clone())
+    s.bot_form = .None
+    s.reload_bot(bot.name)
+}
+
+fn App.bot_action(mut s: App, move action: BotAction, mut cmds: ui.Cmds<Msg>) {
+    if s.bot_busy { return }
+    match action {
+        .Open(name) => {
+            if s.bots.find({ b => b.name == name }) is .Some(b) { s.open_bot(b.clone()) }
+            else { s.bot_name = .Some(name.clone()); s.set_inspector(.Bot); s.reload_bot(name.clone()) }
+        }
+        .New => {
+            s.bot_modal = true
+            s.bot_form = .Some(BotForm { harness: if s.preferred is .Some(h) { "$h" } else { "" } })
+        }
+        .Edit => { s.bot_modal = true }
+        .Close => {
+            s.bot_modal = false
+            s.bot_deleting = false
+            s.bot_form = .None
+            if s.bot_name is .Some(name) && s.inspector is .Bot { s.reload_bot(name.clone()) }
+            else { cmds.focus(composer_id()) }
+        }
+        .Delete => { s.bot_deleting = true; s.bot_modal = true }
+        .Confirm => if s.bot_deleting && s.bot_name is .Some(name) {
+            s.bot_busy = true
+            s.enqueue(.DeleteBot { name: name.clone() })
+        }
+        .Save => if s.bot_form.take() is .Some(f) {
+            match f.spec() {
+                .Err(why) => { f.error = why }
+                .Ok(spec) => {
+                    s.bot_busy = true
+                    if f.original is .Some { s.enqueue(.UpdateBot { spec }) }
+                    else { s.enqueue(.CreateBot { spec }) }
+                }
+            }
+            s.bot_form = .Some(f)
+        }
+        _ => if s.bot_form.take() is .Some(f) {
+            f.error = ""
+            match move action {
+                .Toggle => { f.enabled = !f.enabled }
+                .Name(value) => { f.name = value }
+                .Harness(value) => { f.harness = value }
+                .Workspace(value) => { f.workspace = value }
+                .Token(value) => { f.token = value }
+                .Users(value) => { f.users = value }
+                .Channels(value) => { f.channels = value }
+                .AddJob => f.schedules.push(viz.session.client.ScheduleFields {})
+                .RemoveJob(i) => if (try f.schedules.remove(i)) is .Err(_) { f.error = "That schedule is already gone" }
+                .Job { index, field, value } => {
+                    if field == 0 { f.schedules[index].name = value }
+                    else if field == 1 { f.schedules[index].cron = value }
+                    else { f.schedules[index].prompt = value }
+                }
+                .Line { memory, index, value } => {
+                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
+                    if value is .Some(text) { lines[index] = text.clone() } else if (try lines.remove(index)) is .Err(_) { f.error = "That line is already gone" }
+                    let next = std.text.join(lines, "\n")
+                    if memory { f.memory = next } else { f.identity = next }
+                }
+                .Insert { memory, index } => {
+                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
+                    if (try lines.insert(index + 1, "")) is .Err(_) { f.error = "That line is already gone" }
+                    let next = std.text.join(lines, "\n")
+                    if memory { f.memory = next } else { f.identity = next }
+                }
+                _ => {}
+            }
+            s.bot_form = .Some(f)
+        }
+    }
+}
+
+priv fn App.bot_state(s: App, b: viz.protocol.Bot) -> viz.session.client.BotState { viz.session.client.bot_state(s.model, b, s.offline) }
+
+fn draw_bots(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    v.row("bot_head", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets { top: 12.0, left: 8.0 } }) { mut v =>
+        section_label(mut v, "title", "Bots", t)
+        lucide_ghost_btn(mut v, "new_bot", .Plus, "New bot", false, t, .BotAction(.New))
+    }
+    for b in s.bots {
+        let name = "${b.name}"
+        if !std.text.lower(name).contains(std.text.lower(s.sidebar_filter)) { continue }
+        let active = b.thread is .Some && b.thread == s.model.active
+        let style = sidebar_row_style(mut v, "bot-$name", active, t)
+        v.stack("bot-$name", ui.Box { h: .Fixed { pt: 28.0 }, style }) { mut v =>
+            if active { selection_pill(mut v, t) }
+            let state = s.bot_state(b)
+            let color = match state { .Problem => t.danger, .Connected => t.ok, .NeedsYou => t.accent, .Working | .Connecting => t.warn, .Offline | .Paused | .Ready => t.text_muted }
+            let status = viz.session.client.bot_status_label(state)
+            let room = s.sidebar_width() - 62.0 - v.measure_text(status, font_meta())
+            v.row("top", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+                lucide_icon(mut v, "ic", if b.enabled { .Bot } else { .Pause }, .Faint, t)
+                v.text_box("name", fit_label(mut v, name, font_ui_medium(), room), .Fill, .Hug, v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) }))
+                v.text("status", status, v.style(ui.Style { font: font_meta(), color: .Some(color) }))
+            }
+        }
+        v.on_click(.BotAction(.Open(b.name.clone())))
+    }
+}
+
+fn draw_bot_inspector(mut v: ui.View<Msg>, s: App) {
+    let t = s.theme
+    v.col("bot_root", ui.Box { w: .Fixed { pt: s.inspector_width() }, h: .Fill }) { mut v =>
+        draw_inspector_tabs(mut v, s, .Bot)
+        hairline_h(mut v, "bh_sep", t)
+        v.scroll("bot_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            if !s.bot_modal && s.bot_form is .Some(f) && f.original is .Some(b) {
+                let text = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
+                v.text("name", "${b.name}", v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) }))
+                v.text_box("path", b.workspace, .Fill, .Hug, text)
+                stat_row(mut v, "harness", "Harness", "${b.harness}", t)
+                stat_row(mut v, "discord", "Status", viz.session.client.bot_status_label(s.bot_state(b)), t)
+                if b.problem is .Some(why) { v.text_box("problem", why, .Fill, .Hug, v.style(ui.Style { font: font_meta(), color: .Some(t.danger) })) }
+                for j in b.schedules { v.text_box("job-${j.name}", "${j.name} · ${j.cron}\n${j.prompt}", .Fill, .Hug, text) }
+                for (key, body) in [("IDENTITY.md", f.identity.clone()), ("MEMORY.md", f.memory.clone())] {
+                    section_label(mut v, key, key, t)
+                    draw_markdown(mut v, "doc-$key", body, s.images, t, s.inspector_width() - 26.0, false, Lit {}, s.expanded)
+                }
+                btn_primary(mut v, "edit", "Edit bot", t, .BotAction(.Edit))
+                lucide_ghost_btn(mut v, "reload", .RefreshCw, "Reload files", false, t, .BotAction(.Open(b.name.clone())))
+                lucide_danger_btn(mut v, "delete", .Trash2, "Delete bot", t, .BotAction(.Delete))
+            } else { section_label(mut v, "pending", "Bot workspace", t) }
+        }
+    }
+}
+
+fn draw_bot_modal(mut v: ui.View<Msg>, s: App) {
+    let .Some(f) = s.bot_form else { return }
+    let t = s.theme
+    let title = if s.bot_deleting { "Delete ${f.name}?" } else if f.original is .Some { "Edit ${f.name}" } else { "New bot" }
+    dialog(mut v, "bot_dialog", title, t, .BotAction(.Close)) { mut v =>
+        if s.bot_deleting {
+            section_label(mut v, "note", "The thread and workspace files will be kept.", t)
+        } else {
+            let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text), bg: .Some(t.surface_raised), border: .Some(t.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 4.0) })
+            let spec = ui.FieldSpec { style: st, h: .Fixed { pt: 30.0 } }
+            v.scroll("fields", ui.Box { h: .Fixed { pt: std.num.min(520.0f32, s.viewport.h - 200.0) }, gap: 6.0 }) { mut v =>
+                if f.original is .None { v.field("name", "Bot name", f.name, spec, |move x| Msg.BotAction(.Name(move x))) }
+                section_label(mut v, "h", "Harness ID", t)
+                v.field("harness", "Daemon default", f.harness, spec, |move x| Msg.BotAction(.Harness(move x)))
+                section_label(mut v, "w", "Workspace", t)
+                v.field("path", "$$VIZ_STATE/bots/${f.name}", f.workspace, spec, |move x| Msg.BotAction(.Workspace(move x)))
+                ui.kit.switch_compact(mut v, "enabled", if f.enabled { "Enabled" } else { "Paused" }, f.enabled, Msg.BotAction(.Toggle), t.window_theme())
+                section_label(mut v, "d", "Discord token · env:NAME, file:/path or the token", t)
+                let kept = viz.session.client.keeps_token(f.original, f.token)
+                v.field("token", if kept { "Stored. Type to replace it" } else { "No Discord connection" }, f.token, spec, |move x| Msg.BotAction(.Token(move x)))
+                v.field("users", "IDs of Discord users it answers, with commas", f.users, spec, |move x| Msg.BotAction(.Users(move x)))
+                v.field("channels", "IDs of channels it reads, with commas", f.channels, spec, |move x| Msg.BotAction(.Channels(move x)))
+                for i in 0..f.schedules.len() {
+                    let j = f.schedules[i]
+                    v.row("schedule-$i", ui.Box { gap: 6.0 }) { mut v =>
+                        v.field("name", "Name", j.name, spec, |move x| Msg.BotAction(.Job { index: i, field: 0, value: move x }))
+                        v.field("cron", "Cron", j.cron, spec, |move x| Msg.BotAction(.Job { index: i, field: 1, value: move x }))
+                        lucide_btn(mut v, "remove", .X, false, t, .BotAction(.RemoveJob(i)))
+                    }
+                    v.field("task-$i", "Prompt", j.prompt, spec, |move x| Msg.BotAction(.Job { index: i, field: 2, value: move x }))
+                }
+                lucide_ghost_btn(mut v, "add", .Plus, "Add schedule", false, t, .BotAction(.AddJob))
+                for memory in [false, true] {
+                    let key = if memory { "MEMORY.md" } else { "IDENTITY.md" }
+                    section_label(mut v, key, key, t)
+                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
+                    for i in 0..lines.len() {
+                        v.row("$key-$i", ui.Box { gap: 4.0 }) { mut v =>
+                            v.field("line", "Write Markdown…", lines[i], spec, |move x| Msg.BotAction(.Line { memory, index: i, value: .Some(move x) }))
+                            v.on_key(.Enter, ui.Mods {}, .BotAction(.Insert { memory, index: i }))
+                            lucide_btn(mut v, "add", .Plus, false, t, .BotAction(.Insert { memory, index: i }))
+                            if lines.len() > 1 { lucide_btn(mut v, "remove", .X, false, t, .BotAction(.Line { memory, index: i, value: .None })) }
+                        }
+                    }
+                }
+            }
+        }
+        if !f.error.is_empty() { v.text_box("error", f.error, .Fill, .Hug, v.style(ui.Style { color: .Some(t.danger), font: font_ui() })) }
+        v.row("footer", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            btn_ghost(mut v, "cancel", "Cancel", false, t, .BotAction(.Close))
+            if s.bot_busy { working_spinner(mut v, "saving", t.accent) }
+            else if s.bot_deleting { lucide_danger_btn(mut v, "delete", .Trash2, "Delete bot", t, .BotAction(.Confirm)) }
+            else { btn_primary(mut v, "save", if f.original is .Some { "Save changes" } else { "Create bot" }, t, .BotAction(.Save)) }
+        }
+    }
+}

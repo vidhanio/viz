@@ -16,9 +16,9 @@ struct Advances {
     code: Vec<f32>
 }
 
-/// Part of a run on one line.
+/// Part of a run on one line, and where in the run it starts.
 @derive(Eq, Show)
-struct Piece { run: u64, text: str }
+struct Piece { run: u64, start: u64, text: str }
 
 @derive(Copy)
 priv struct Unit { run: u64, start: u64, end: u64, width: f32, space: bool, newline: bool }
@@ -37,13 +37,25 @@ priv fn advances_of(mut v: ui.View<Msg>, font: ui.Font) -> Vec<f32> {
     out
 }
 
-priv fn Advances.of(a: Advances, run: viz.session.content.Run, grapheme: str) -> f32 {
+fn Advances.of(a: Advances, run: viz.session.content.Run, grapheme: str) -> f32 {
     let bytes: [u8] = grapheme
     if bytes.len() == 1 && bytes[0] < 128 {
         let at = bytes[0].to_u64()
         return if run.code { a.code[at] } else if run.bold { a.bold[at] } else { a.plain[at] }
     }
     a.size * (if grapheme.str_width() > 1 { 1.0 } else { 0.62 })
+}
+
+/// How wide `text` of `run` is laid out, which may be more than it measures as a whole.
+fn Advances.along(a: Advances, run: viz.session.content.Run, text: str) -> f32 {
+    let out = 0.0f32
+    let at = 0u64
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        out += a.of(run, text[at..end])
+        at = end
+    }
+    out
 }
 
 /// `runs` on lines of at most `width` points, broken at spaces, or anywhere in a word that has no line of its own to fit on.
@@ -97,30 +109,30 @@ priv fn pieces_of(runs: [viz.session.content.Run], units: [Unit]) -> Vec<Piece> 
         let end = at + 1
         while end < units.len() && units[end].run == units[at].run { end += 1 }
         let run = units[at].run
-        out.push(Piece { run, text: runs[run].text[units[at].start..units[end - 1].end].clone() })
+        out.push(Piece { run, start: units[at].start, text: runs[run].text[units[at].start..units[end - 1].end].clone() })
         at = end
     }
     out
 }
 
 /// Draws `runs` in a column of at most `width` points, hugging them if `hug`. Clicking a link copies where it goes.
-fn draw_prose(mut v: ui.View<Msg>, key: str, runs: [viz.session.content.Run], advances: Advances, width: f32, ink: ui.Color, t: Theme, hug: bool = false) {
+fn draw_prose(mut v: ui.View<Msg>, key: str, runs: [viz.session.content.Run], advances: Advances, width: f32, ink: ui.Color, t: Theme, bubble: bool = false, lit: Lit = Lit {}) {
     let lines = flow_runs(runs, advances, width)
-    let w: ui.Sizing = if hug { .Hug } else { .Fill }
+    let w: ui.Sizing = .Fill
     v.col(key, ui.Box { w, h: .Hug }) { mut v =>
         for li in 0..lines.len() {
-            v.row_ix(li, ui.Box { w, h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
+            v.row_ix(li, ui.Box { w, h: .Fixed { pt: if bubble { 21.0 } else { PROSE_LINE } }, align: .Center }) { mut v =>
                 for pi in 0..lines[li].len() {
                     let piece = lines[li][pi]
                     let run = runs[piece.run]
                     let link: Option<str> = if run.link is .Some(url) && url.len() <= MAX_LINK && viz.session.content.safe_link(url) { .Some(url.clone()) } else { .None }
                     let color = if link is .Some { t.link } else if run.bold { t.text_strong } else if run.strike { t.text_faint } else { ink }
-                    let font = if run.code { font_mono() } else if run.bold { font_body_bold() } else { font_body() }
+                    let font = prose_font(run, bubble)
                     let id = v.style(ui.Style { font, color: .Some(color) })
                     // A text paints no ground of its own.
-                    let ground = v.style(ui.Style { bg: .Some(if run.code { t.selected } else { ui.Color.clear() }), corners: .Squircle, radius: 4.0 })
-                    let pad = ui.Insets.xy(if run.code { CODE_PAD } else { 0.0 }, if run.code { 1.0 } else { 0.0 })
-                    v.row_ix(pi, ui.Box { w: .Hug, h: .Hug, pad, style: ground }) { mut v => v.text("t", piece.text, id) }
+                    let ground = v.style(ui.Style { bg: .Some(if run.code { t.selected } else { ui.Color.clear() }), corners: .Rounded, radius: 4.0 })
+                    let pad = ui.Insets.xy(if run.code { CODE_PAD } else { 0.0 }, 0.0)
+                    v.row_ix(pi, ui.Box { w: .Hug, h: .Hug, pad, style: ground }) { mut v => lit_text(mut v, piece.text, id, lit, t) }
                     if link is .Some(url) {
                         v.on_click(.CopyText(url.clone()))
                         v.describe_click_label("Copy link ${viz.session.client.truncate_utf8(url, 120)}")
@@ -129,4 +141,24 @@ fn draw_prose(mut v: ui.View<Msg>, key: str, runs: [viz.session.content.Run], ad
             }
         }
     }
+}
+
+/// `text`, with what is looked for lit up.
+priv fn lit_text(mut v: ui.View<Msg>, text: str, style: ui.StyleId, lit: Lit, t: Theme) {
+    let found = places(text, lit.query)
+    if found.is_empty() { v.text("t", text, style); return }
+    let wash = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(t.surface, t.warn, if lit.here { 0.55 } else { 0.28 })), corners: .Rounded, radius: 3.0 })
+    let at = 0u64
+    for (start, end) in found {
+        if start > at { v.text("p-$at", text[at..start], style) }
+        v.row("f-$start", ui.Box { w: .Hug, h: .Hug, style: wash }) { mut v => v.text("t", text[start..end], style) }
+        at = end
+    }
+    if at < text.len() { v.text("p-$at", text[at..], style) }
+}
+
+fn prose_font(run: viz.session.content.Run, bubble: bool) -> ui.Font {
+    if run.code { return font_mono() }
+    let base = if run.bold { font_body_bold() } else { font_body() }
+    ui.Font { line_height: if bubble { 21.0 } else { PROSE_LINE }, ..base }
 }

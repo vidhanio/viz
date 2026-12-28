@@ -63,20 +63,20 @@ test "a thread's sign follows its machine, question and latest turn" {
 
     let running = thread_at(first, .Some(.Running), .Some(laptop.clone()))
     let silent = viz.session.Model { silent: [laptop.clone()], waiting: [first] }
-    assert thread_sign(silent, running) == .Offline
+    assert viz.session.thread_sign(silent, running) == .Offline
 
     let asked = viz.session.Model { waiting: [first] }
-    assert thread_sign(asked, running) == .Waiting
-    assert thread_sign(asked, thread_at(first, .Some(.Failed))) == .Waiting
-    assert thread_sign(asked, thread_at(second, .Some(.Running))) == .Running
+    assert viz.session.thread_sign(asked, running) == .Waiting
+    assert viz.session.thread_sign(asked, thread_at(first, .Some(.Failed))) == .Waiting
+    assert viz.session.thread_sign(asked, thread_at(second, .Some(.Running))) == .Running
 
     let quiet = viz.session.Model {}
-    assert thread_sign(quiet, running) == .Running
-    assert thread_sign(quiet, thread_at(first, .Some(.Failed))) == .Failed
-    assert thread_sign(quiet, thread_at(first, .Some(.Interrupted))) == .Failed
-    assert thread_sign(quiet, thread_at(first, .Some(.Completed))) == .Idle
-    assert thread_sign(quiet, thread_at(first, .Some(.Cancelled))) == .Idle
-    assert thread_sign(quiet, thread_at(first, .None)) == .Idle
+    assert viz.session.thread_sign(quiet, running) == .Running
+    assert viz.session.thread_sign(quiet, thread_at(first, .Some(.Failed))) == .Failed
+    assert viz.session.thread_sign(quiet, thread_at(first, .Some(.Interrupted))) == .Failed
+    assert viz.session.thread_sign(quiet, thread_at(first, .Some(.Completed))) == .Idle
+    assert viz.session.thread_sign(quiet, thread_at(first, .Some(.Cancelled))) == .Idle
+    assert viz.session.thread_sign(quiet, thread_at(first, .None)) == .Idle
 }
 
 test "a plan step's sign names every status" {

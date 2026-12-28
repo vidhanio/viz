@@ -27,3 +27,18 @@ pub fn Model.attention(s: Model) -> Attention {
     }
     all
 }
+
+/// How a thread is doing, as one sign.
+@derive(Copy, Eq, Show)
+pub enum ThreadSign { Offline, Waiting, Running, Failed, Idle }
+
+/// How `thread` is doing in `model`: unseen machines first, then questions, then the latest turn.
+pub fn thread_sign(model: Model, thread: viz.protocol.Thread) -> ThreadSign {
+    if model.lost_sight(thread) { return .Offline }
+    if model.waiting.contains(thread.id) { return .Waiting }
+    match thread.status {
+        .Some(.Running) => .Running
+        .Some(.Failed) | .Some(.Interrupted) => .Failed
+        _ => .Idle
+    }
+}

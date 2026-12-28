@@ -109,6 +109,11 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
             w.timers_changed()
             .Done
         } else { refused("there is no timer $timer") }
+        .Bots => w.list_bots()?
+        .Bot { name } => w.get_bot(name)?
+        .CreateBot { spec } => w.create_bot(spec, now)?
+        .UpdateBot { spec } => w.update_bot(spec, now)?
+        .DeleteBot { name, delete_thread } => w.delete_bot(name, delete_thread)?
     })
 }
 
@@ -149,7 +154,7 @@ priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: vi
         .Stop { tree: true } => return w.stop_tree(thread, now)?,
         .Stop { tree: false } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
         .StopWork { kind, id } => w.stop_work(thread, kind, id)?
-        .Answer { question, answer } => w.answer(thread, question, answer)
+        .Answer { question, answer } => w.answer(thread, question, answer)?
         .Undo { from } => w.undo_turns(thread, from)?
         .Redo => w.redo_turns(thread)?
         .Look { view } => w.look(thread, view)?

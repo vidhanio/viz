@@ -19,3 +19,42 @@ test "menu descriptions shrink and disappear before the shortcut or agent tag" {
     assert menu_hint("/調べる", "Look around for an extremely long description   (agent)", 32, .Unicode) == "Look around…   (agent)"
     assert menu_hint("/調べる", "   (agent)", 32, .Unicode) == "(agent)"
 }
+
+test "effort choices order from low to high for the model picker bar" {
+    let raw = [
+        viz.settings.Choice { value: "high", name: "High" },
+        viz.settings.Choice { value: "medium", name: "Medium" },
+        viz.settings.Choice { value: "low", name: "Low" },
+    ]
+    let ordered = effort_ordered(raw)
+    assert ordered[0].value == "low" && ordered[1].value == "medium" && ordered[2].value == "high"
+}
+
+test "markdown code blocks emit a language header carrying the raw code for copy" {
+    let lines = markdown("```blood\nlet x = 1\n```", 60)
+    assert lines.len() >= 2
+    assert lines[0].text.contains("blood") && lines[0].text.contains("copy")
+    assert lines[0].copy == .Some("let x = 1")
+}
+
+test "ctrl+k opens the command palette and panel / filter, s split, and a full toggle state" {
+    let s = Screen { dir: "/repo" }
+    let _ = s.key(.Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+    assert s.popup is .Some(Popup { menu: .Commands, .. })
+    s.dismiss()
+
+    s.panel.focused = true
+    let _ = s.panel_key('/', 0, .None)
+    assert s.panel.filtering
+    let _ = s.panel_key('c', 0, .None)
+    let _ = s.panel_key('h', 0, .None)
+    assert s.panel.review.filter == "ch"
+    let _ = s.panel_key(terminal.KEY_ENTER, 0, .None)
+    assert !s.panel.filtering && s.panel.review.filter == "ch"
+    let _ = s.panel_key('s', 0, .None)
+    assert s.panel.review.split_diff
+    let _ = s.panel_key('a', 0, .None)
+    assert s.panel.diff_full
+    let _ = s.panel_key(terminal.KEY_ESCAPE, 0, .None)
+    assert s.panel.review.filter.is_empty()
+}

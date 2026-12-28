@@ -116,6 +116,55 @@ fn Screen.choose(mut s: Screen, pick: viz.settings.Pick) -> Effect {
     .Draw
 }
 
+/// Active effort setting and its ordered choices (low -> high) when supported by the current harness.
+fn Screen.effort_setting(s: Screen) -> Option<viz.settings.Setting> {
+    let all = s.active_settings()
+    let i = viz.settings.find(all, viz.settings.EFFORT)?
+    if all[i].choices.len() < 2 { return .None }
+    .Some(all[i].clone())
+}
+
+/// Sets effort directly without dismissing an open Model picker.
+fn Screen.set_effort(mut s: Screen, value: str) -> Effect {
+    s.choose(viz.settings.Pick { key: viz.settings.EFFORT.clone(), value: value.clone() })
+}
+
+/// Steps effort left (lower) or right (higher) inside the unified Model + Effort picker.
+fn Screen.step_effort(mut s: Screen, harder: bool) -> Effect {
+    let .Some(setting) = s.effort_setting() else { return .Draw }
+    let choices = setting.choices
+    let at = choices.find_index({ c => c.value == setting.current }) ?? 0
+    // Ordered low-to-high visually: reverse if choices list High first.
+    let ordered = effort_ordered(choices)
+    let pos = ordered.find_index({ c => c.value == setting.current }) ?? at
+    let next = if harder { std.num.min(ordered.len() - 1, pos + 1) } else { std.u64.saturating_sub(pos, 1) }
+    if next == pos { return .Draw }
+    s.set_effort(ordered[next].value.clone())
+}
+
+/// Orders effort choices from lowest to highest for left-to-right slider display.
+fn effort_ordered(choices: [viz.settings.Choice]) -> Vec<viz.settings.Choice> {
+    let list = choices.to_vec()
+    if list.len() >= 2 && effort_rank(list[0].value) > effort_rank(list[list.len() - 1].value) {
+        let rev: Vec<viz.settings.Choice> = []
+        let i = list.len()
+        while i > 0 { i -= 1; rev.push(list[i].clone()) }
+        return rev
+    }
+    list
+}
+
+priv fn effort_rank(value: str) -> u8 {
+    match std.text.lower(value) {
+        "none" | "off" | "minimal" => 0u8
+        "low" => 1u8
+        "medium" | "med" | "normal" => 2u8
+        "high" => 3u8
+        "xhigh" | "max" | "maximum" => 4u8
+        _ => 2u8
+    }
+}
+
 /// The harness and its settings stay under the prompt.
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     let harness = viz.session.client.harness_label(s.model, s.preferred)

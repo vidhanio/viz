@@ -1,0 +1,37 @@
+namespace viz.desktop
+
+test "the open tab is always in sight, and the tabs share the room" {
+    assert tabs_in_sight(3, .Some(0), 900.0) == (0, 3, 200.0)
+    let (first, end, wide) = tabs_in_sight(9, .Some(8), 330.0)
+    assert (first, end) == (6, 9) && wide == 106.0
+    assert tabs_in_sight(9, .Some(1), 330.0).0 == 0
+    // However narrow it is, there is one.
+    let (first, end, _) = tabs_in_sight(4, .Some(2), 50.0)
+    assert (first, end) == (2, 3)
+}
+
+test "tabs are switched by number and in turn, and closing one that isn't open leaves the open one" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.initial = false
+    let sink = ui.Cmds.new<Msg>()
+    let ids = [viz.types.ThreadId.new(i) for i in 1..=3i64]
+    app.model.replace_threads([agent_thread(i, .None, .Completed) for i in 1..=3i64], [])
+    for id in ids { app.model.created(id) }
+    assert app.model.tabs == ids && app.shows_tabs()
+    update(mut app, .PickTab(1), mut sink)
+    assert app.model.active == .Some(ids[0])
+    update(mut app, .PickTab(9), mut sink)
+    assert app.model.active == .Some(ids[2])
+    update(mut app, .PickTab(7), mut sink)
+    assert app.model.active == .Some(ids[2])
+    update(mut app, .NextTab { back: true }, mut sink)
+    assert app.model.active == .Some(ids[1])
+    update(mut app, .NextTab { back: false }, mut sink)
+    assert app.model.active == .Some(ids[2])
+    update(mut app, .CloseTab(ids[0]), mut sink)
+    assert app.model.tabs == [ids[1], ids[2]] && app.model.active == .Some(ids[2])
+    update(mut app, .CloseActiveTab, mut sink)
+    assert app.model.tabs == [ids[1]] && app.model.active == .Some(ids[1])
+    // The title says as much as one tab would.
+    assert !app.shows_tabs()
+}

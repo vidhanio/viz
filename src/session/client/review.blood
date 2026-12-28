@@ -39,6 +39,14 @@ pub struct Review {
     pub shown: Shown = .Nothing
     /// Selected index into `Review.list()`.
     pub cursor: u64 = 0
+    /// What the path of a file has to fit to be listed in the tree.
+    pub filter: str = ""
+    /// Paths of the directories that are closed in the tree.
+    pub collapsed_dirs: Vec<str> = []
+    /// Folds of unchanged lines that were opened.
+    pub expanded_folds: Vec<u64> = []
+    /// Old and new side by side, where there is room.
+    pub split_diff: bool = false
 }
 
 /// How old checkout data may be before interaction triggers a background refresh.
@@ -68,6 +76,130 @@ pub fn Review.list(r: Review) -> Vec<Listed> {
 pub fn Review.current(r: Review) -> Option<Listed> {
     let items = r.list()
     if r.cursor < items.len() { .Some(items[r.cursor].clone()) } else { .None }
+}
+
+priv fn toggle<T: std.Eq>(mut all: Vec<T>, move one: T) {
+    if all.contains(one) { all.retain { other => other != one } } else { all.push(one) }
+}
+
+/// Closes the directory at `dir` in the tree, or opens it again.
+pub fn Review.toggle_dir(mut r: Review, dir: str) { toggle(mut r.collapsed_dirs, dir.clone()) }
+
+/// Opens the fold `id`, or closes it again.
+pub fn Review.toggle_fold(mut r: Review, id: u64) { toggle(mut r.expanded_folds, id) }
+
+/// Where the files that fit the filter are in `Review.list()`, the best first.
+pub fn Review.filtered_files(r: Review) -> Vec<u64> {
+    let .Change(change) = r.shown else { return [] }
+    fuzzy_order([file.path.clone() for file in change.files], [], r.filter)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TreeKind { Directory, File }
+
+/// One row of the changed files as a tree.
+@derive(Eq, Show)
+pub struct FileTreeRow {
+    pub kind: TreeKind
+    pub depth: u64
+    /// What it is called under the row above it. Directories with nothing else in them share a row: `src/desktop`.
+    pub name: str
+    /// From the root of the repository, without a slash at the end.
+    pub path: str
+    /// It is a directory, and what is in it isn't listed.
+    pub collapsed: bool = false
+    /// Lines that came and went, for a directory in all files under it.
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    /// Where the file is in `Review.list()`. A directory isn't in it.
+    pub file_index: Option<u64> = .None
+}
+
+/// The files that fit the filter as a tree, directories first and everything by name. A filter opens every directory.
+pub fn Review.tree_rows(r: Review) -> Vec<FileTreeRow> {
+    let out: Vec<FileTreeRow> = []
+    if r.shown is .Change(change) { r.grow(change.files, r.filtered_files(), "", 0, mut out) }
+    out
+}
+
+/// Adds the files at `places`, all of them under `parent`, which is empty or ends with a slash.
+priv fn Review.grow(r: Review, files: [viz.change.File], places: [u64], parent: str, depth: u64, mut out: Vec<FileTreeRow>) {
+    let dirs = Map.new<str, Vec<u64>>()
+    let leaves: Vec<u64> = []
+    for i in places {
+        let .Some(dir) = dir_under(files[i].path, parent) else { leaves.push(i); continue }
+        let inside = dirs.remove(dir) ?? []
+        inside.push(i)
+        dirs.insert(dir, inside)
+    }
+    let names = dirs.keys_view().to_vec()
+    names.sort()
+    for first in names {
+        let inside = dirs.lookup(first) ?? []
+        let dir = first.clone()
+        while only_dir(files, inside, dir) is .Some(next) { dir = next }
+        let path = dir[..dir.len() - 1].clone()
+        let collapsed = std.text.trim(r.filter).is_empty() && r.collapsed_dirs.contains(path)
+        out.push(FileTreeRow {
+            kind: .Directory, depth, name: path[parent.len()..].clone(), path, collapsed
+            added: inside.fold(0u64, { n, i => n + files[i].added }), deleted: inside.fold(0u64, { n, i => n + files[i].removed })
+        })
+        if !collapsed { r.grow(files, inside, dir, depth + 1, mut out) }
+    }
+    leaves.sort_by { a, b => files[a].path.cmp(files[b].path) }
+    for i in leaves {
+        let file = files[i]
+        out.push(FileTreeRow { kind: .File, depth, name: file.path[parent.len()..].clone(), path: file.path.clone(), added: file.added, deleted: file.removed, file_index: .Some(i) })
+    }
+}
+
+/// The directory right under `parent` that `path` is in, with a slash at the end.
+priv fn dir_under(path: str, parent: str) -> Option<str> {
+    let slash = (try std.text.find_from(path, "/", parent.len())).ok()?
+    .Some(path[..slash + 1].clone())
+}
+
+/// The one directory that all of `places` are in under `dir`.
+priv fn only_dir(files: [viz.change.File], places: [u64], dir: str) -> Option<str> {
+    let next = dir_under(files[places[0]].path, dir)?
+    if places.all({ i => files[i].path.starts_with(next) }) { .Some(next) } else { .None }
+}
+
+/// Rows of one file that are drawn before the rest is asked for.
+pub const DIFF_ROW_LIMIT: u64 = 220
+
+/// What to say of a long diff with `shown` of its `total` rows drawn, and of the button that changes that. Empty for a short one.
+pub fn diff_limit_copy(shown: u64, total: u64) -> (str, str) {
+    if total <= DIFF_ROW_LIMIT { ("", "") }
+    else if shown < total { ("Showing $shown of $total rows", "Show all $total") }
+    else { ("Showing all $total rows", "Show first $DIFF_ROW_LIMIT") }
+}
+
+/// What can be done about the folder, besides the next step.
+@derive(Copy, Eq, Show)
+pub enum GitAct { Commit, Pull, Push, Land, PullRequest, Clear }
+
+pub fn GitAct.label(a: GitAct) -> str {
+    match a { .Commit => "Commit", .Pull => "Pull", .Push => "Push", .Land => "Land", .PullRequest => "PR", .Clear => "Clear worktree" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GitAction {
+    pub act: GitAct
+    /// Whether there is a reason to.
+    pub enabled: bool
+}
+
+/// Everything that can be done about `checkout`, in the order it is offered. Only a linked worktree can be cleared.
+pub fn Review.actions(r: Review, checkout: viz.git.Checkout) -> Vec<GitAction> {
+    let out = [
+        GitAction { act: .Commit, enabled: checkout.commit() is .Ok(_) && checkout.uncommitted.any({ path => !r.unticked.contains(path) }) },
+        GitAction { act: if checkout.pull() is .Ok(_) { .Pull } else { .Push }, enabled: sync_ask(checkout) is .Ok(_) },
+        GitAction { act: .Land, enabled: land_ask(checkout, .Squash) is .Ok(_) },
+        GitAction { act: .PullRequest, enabled: no_pr(checkout) is .None && checkout.pr is .None },
+    ]
+    if checkout.linked { out.push(GitAction { act: .Clear, enabled: is_spent(checkout) }) }
+    out
 }
 
 /// Keeps selection on the same file or commit after a refresh.

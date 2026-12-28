@@ -18,42 +18,44 @@ pub enum Answers {
 pub struct Asking {
     pub thread: viz.types.ThreadId
     pub question: viz.types.QuestionId
+    /// What is asked, on one line. A field may have a title of its own.
+    pub title: str
     pub form: viz.session.Form
     pub answers: Answers
     pub editor: viz.session.edit.Editor
 }
 
 /// Builds an `Asking` for `q` on `thread`, or `None` if the question has no structured form
-/// (in which case the normal composer prompt answers it). Choices have the question over them if `titled`.
-priv fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question, titled: bool) -> Option<Asking> {
+/// (in which case the normal composer prompt answers it).
+priv fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Option<Asking> {
+    let title = plain_line(q.text)
     let form: Option<viz.session.Form> = match q.kind {
         .Choice { choices } if choices.is_empty() => .None
         .Choice { choices } => .Some(viz.session.Form.choose(
-            if titled { std.text.join(std.text.split_whitespace(q.text), " ") } else { "" },
+            "",
             [viz.session.Pick { json: c.id.as_str(), name: c.name.clone() } for c in choices],
         ))
         .Form { schema } => viz.session.Form.parse(schema)
         .Url { url, .. } => .Some(viz.session.Form.choose(
-            std.text.join(std.text.split_whitespace(q.text), " "),
+            title,
             [viz.session.Pick { json: "done", name: "I went there, go on" }, viz.session.Pick { json: "", name: "Decline" }],
             clean_url(url),
         ))
     }
     let answers: Answers = match q.kind { .Choice { .. } => .Choice, .Form { .. } => .Form, .Url { .. } => .Url }
     match form {
-        .Some(f) => .Some(Asking { thread, question: q.id, answers, editor: editor_for(f), form: f.clone() })
+        .Some(f) => .Some(Asking { thread, question: q.id, title, answers, editor: editor_for(f), form: f.clone() })
         .None => .None
     }
 }
 
-/// Synchronizes `current` with the active thread's pending questions in `model`. A client that shows the question elsewhere
-/// doesn't want its choices `titled`.
-pub fn sync_asking(current: Option<Asking>, model: viz.session.Model, titled: bool) -> Option<Asking> {
+/// Synchronizes `current` with the active thread's pending questions in `model`.
+pub fn sync_asking(current: Option<Asking>, model: viz.session.Model) -> Option<Asking> {
     let .Some(thread) = model.active else { return .None }
     if model.questions.is_empty() { return .None }
     let q = model.questions[0]
     if current is .Some(open) && open.thread == thread && open.question == q.id { return .Some(open.clone()) }
-    Asking.open(thread, q, titled)
+    Asking.open(thread, q)
 }
 
 priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {
@@ -124,4 +126,58 @@ priv fn clean_url(raw: str) -> str {
         if b >= 0x20u8 && b != 0x7Fu8 { out.push_byte(b) }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn plain_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+/// A question that is over, as the conversation keeps it. Without an answer it was declined.
+@derive(Eq, Show)
+pub struct AnsweredQuestion { pub question: str, pub answer: Option<str> }
+
+/// The question that `entry` is, if it is one.
+pub fn answered_question(entry: viz.transcript.Entry) -> Option<AnsweredQuestion> {
+    if entry is .Question { question, answer } { .Some(AnsweredQuestion { question: question.clone(), answer: answer.clone() }) } else { .None }
+}
+
+/// The question and its answer on one line: `Answered · Which color? → Teal`.
+pub fn question_summary(q: AnsweredQuestion) -> str {
+    if q.answer is .Some(answer) { "Answered · ${plain_line(q.question)} → ${plain_line(answer)}" } else { "Declined · ${plain_line(q.question)}" }
+}
+
+/// What `answer` to a question of this `kind` says in words, as harnesses are sent ids and JSON. `None` if it was declined.
+pub fn answer_label(kind: viz.protocol.QuestionKind, answer: Option<str>) -> Option<str> {
+    let .Some(given) = answer else { return .None }
+    .Some(match kind {
+        .Choice { choices } => if choices.find({ c => c.id.as_str() == given }) is .Some(c) { c.name.clone() } else { given.clone() }
+        .Form { schema } => form_label(schema, given)
+        .Url { .. } => "Done"
+    })
+}
+
+/// What was written into each field of a form, under its title if there are more.
+priv fn form_label(schema: str, answer: str) -> str {
+    let doc = std.json.Doc.parse(answer) catch { std.json.Bad { .. } => return answer.clone() }
+    let fields = if viz.session.Form.parse(schema) is .Some(form) { form.fields.clone() } else { [] }
+    let parts: Vec<str> = []
+    let root = doc.root()
+    let each = root.fields()
+    while each.next(root) is .Some(property) {
+        let key = property.key_str()
+        let field = fields.find({ one => one.key == key })
+        let value = value_label(field, property.value)
+        parts.push(if fields.len() == 1 && field is .Some { value } else if field is .Some(one) { "${one.title}: $value" } else { "$key: $value" })
+    }
+    if parts.is_empty() { "Nothing filled in" } else { std.text.join(parts, ", ") }
+}
+
+priv fn value_label(field: Option<viz.session.Field>, value: std.json.DocNode) -> str {
+    if value.is_array() {
+        let names: Vec<str> = []
+        let each = value.elems()
+        while each.next(value) is .Some(item) { names.push(value_label(field, item)) }
+        return if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+    }
+    let json = std.json.encode(value.to_value())
+    if field is .Some(one) && one.picks.find({ pick => pick.json == json }) is .Some(pick) { return pick.name.clone() }
+    value.as_str() ?? json
 }

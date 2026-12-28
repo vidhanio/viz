@@ -1,0 +1,145 @@
+{
+  "now_ms": 1798459200000,
+  "dir": "/projects/atlas",
+  "expanded": [{"turn": 2, "entry": 4}, {"turn": 2, "entry": 5}],
+  "active": 41,
+  "catalogue": {
+    "revision": 1,
+    "preferred": "codex",
+    "offers": [
+      {
+        "harness": { "id": "codex", "name": "Codex", "brand": "codex" },
+        "settings": [
+          {
+            "key": "model",
+            "name": "Model",
+            "current": "GPT-5.4",
+            "choices": [{"value": "GPT-5.4", "name": "GPT-5.4"}, {"value": "GPT-5.4 mini", "name": "GPT-5.4 mini"}],
+            "id": "model",
+            "control": "select"
+          },
+          {
+            "key": "effort",
+            "name": "Effort",
+            "current": "High",
+            "choices": [
+              { "value": "High", "name": "High" },
+              { "value": "Medium", "name": "Medium" },
+              { "value": "Low", "name": "Low" }
+            ],
+            "id": "effort",
+            "control": "select"
+          },
+          {
+            "key": "mode",
+            "name": "Mode",
+            "current": "Build",
+            "choices": [{"value": "Build", "name": "Build"}, {"value": "Plan", "name": "Plan"}],
+            "id": "mode",
+            "control": "select"
+          }
+        ]
+      }
+    ],
+    "machines": ["studio"]
+  },
+  "threads": [
+    {
+      "id": 41,
+      "title": "Smooth chart updates",
+      "repo": "/projects/atlas",
+      "cwd": "/projects/atlas",
+      "branch": "fix/chart-resize",
+      "harness": "codex",
+      "settings": [
+        { "key": "model", "value": "GPT-5.4", "name": "GPT-5.4" },
+        { "key": "effort", "value": "High", "name": "High" },
+        { "key": "mode", "value": "Build", "name": "Build" }
+      ],
+      "archived": false,
+      "updated_at": 1798459140000,
+      "status": "completed"
+    }
+  ],
+  "turns": [
+    {
+      "turn": {
+        "id": 1,
+        "prompt": "chart.png\n> The bars flash on resize.\n\nCan you trace **why**?",
+        "anchors": [
+          {
+            "start": 0,
+            "end": 9,
+            "target": {
+              "is": "blob",
+              "digest": "b31431481e68945826a636a33b19df5f95ab7c93550ed3fe021825bd89c9bc04",
+              "mime": "image/png",
+              "name": "chart.png"
+            }
+          }
+        ],
+        "started_at": 1798458720000,
+        "ending": { "how": {"is": "completed"}, "at": 1798458840000 }
+      },
+      "entries": [{"kind": "text", "text": "The resize handler drops the previous frame. I’ll check the paint path."}]
+    },
+    {
+      "turn": {
+        "id": 2,
+        "prompt": "Keep the last frame and compare the results.",
+        "started_at": 1798459020000,
+        "ending": { "how": {"is": "completed"}, "at": 1798459140000 }
+      },
+      "entries": [
+        { "kind": "tool", "id": "list", "act": {"kind": "list", "place": "src"}, "status": "completed" },
+        {
+          "kind": "tool",
+          "id": "search",
+          "act": { "kind": "search", "words": "canvas.clear", "place": "src" },
+          "status": "completed"
+        },
+        {
+          "kind": "tool",
+          "id": "read",
+          "act": { "kind": "read", "path": "src/chart.blood" },
+          "status": "completed"
+        },
+        {
+          "kind": "tool",
+          "id": "fetch",
+          "act": { "kind": "fetch", "url": "https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver" },
+          "status": "completed"
+        },
+        {
+          "kind": "tool",
+          "id": "edit",
+          "act": { "kind": "edit", "paths": ["src/chart.blood"] },
+          "status": "completed",
+          "changes": [
+            {
+              "files": [{"path": "src/chart.blood", "added": 2, "removed": 1, "binary": false, "fate": "modified"}],
+              "patch": "diff --git a/src/chart.blood b/src/chart.blood\n--- a/src/chart.blood\n+++ b/src/chart.blood\n@@ -10024,2 +10024,3 @@\n-    canvas.clear()\n+    if bounds.empty() { return }\n+    canvas.retain()\n     canvas.paint(bounds)\n"
+            }
+          ]
+        },
+        {
+          "kind": "tool",
+          "id": "run",
+          "act": { "kind": "run", "command": "just test chart" },
+          "status": "completed",
+          "output": "12 passed in 84 ms"
+        },
+        {
+          "kind": "text",
+          "text": "## Resize results\n\n- Retained the last frame.\n- Skipped empty bounds.\n\n| Metric | Before | After |\n| --- | ---: | ---: |\n| Blank frames | 3 | 0 |\n| Paint | 18 ms | 8 ms |\n\n```mermaid\nflowchart LR\n  A[Resize] --> B{Empty?}\n  B -- yes --> C[Skip]\n  B -- no --> D[Retain & Paint]\n```\n\n```blood\ncanvas.paint(bounds)\n```\n\nSee the [profiling guide](https://example.org/atlas/paint)."
+        }
+      ]
+    }
+  ],
+  "images": [
+    {
+      "name": "chart.png",
+      "base64": "iVBORw0KGgoAAAANSUhEUgAAAKgAAABICAIAAADtbSlhAAAAtUlEQVR4Xu3ZQQ2AQBAEwYEghB8GeCECK2jBCiLQhY1btspCZ7KEm9ZtD/3MQXiER3iER3iER3iqWEJl5/3G4hEe4XHjf3Cbn+uIxWPxoy/MjUd4hEd4hEd4hEd4hEd4hEd4Oj7SeOyxeIQXHuHxcecjyOIRHuERHuERHuERHuERHuEp+6/eP3+LR3iEZ6wb76ZaPMIjPMIjPMIjPMIjPMIjPMIjPMIjPMIjPMIjPMIjPMI39QFbPRS+7AXWCgAAAABJRU5ErkJggg=="
+    }
+  ]
+}

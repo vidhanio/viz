@@ -1,0 +1,46 @@
+/// Cute minimal pixel-art cat face with closed happy eyes for the TUI empty state.
+/// Rendered as 18×10 pixels packed into 5 terminal rows of Unicode half-blocks (`▀`, `▄`, `█`)
+/// using the active Base16 theme's foreground and background colors.
+namespace viz.screen
+
+/// Width in terminal columns and height in terminal rows of the rendered pixel cat mark.
+pub const CAT_COLS: u64 = 18
+pub const CAT_ROWS: u64 = 5
+
+/// 18×10 symmetric pixel grid: `F` = cat face silhouette, `.` / `K` = background / facial features.
+priv const CAT_PIXELS: [str; 10] = [
+    "..FF..........FF..",
+    "..FFF........FFF..",
+    "..FFFF.FFFF.FFFF..",
+    ".FFFFFFFFFFFFFFFF.",
+    ".FFFKKFFFFFFKKFFF.",
+    ".FFKFFKFFFFKFFKFF.",
+    ".FFFFFFFFFFFFFFFF.",
+    ".FFFFFKFKKFKFFFFF.",
+    "..FFFFFKFFKFFFFF..",
+    "....FFFFFFFFFF....",
+]
+
+/// Encodes row pair `(2*r, 2*r + 1)` into a single half-block string (`▀`, `▄`, `█`, ` `).
+pub fn cat_row(row: u64) -> str {
+    let top = CAT_PIXELS[row * 2]
+    let bot = CAT_PIXELS[row * 2 + 1]
+    let out = ""
+    for x in 0..CAT_COLS {
+        let t = top.byte(x) == 'F'
+        let b = bot.byte(x) == 'F'
+        if t && b { out.push("█") }
+        else if t { out.push("▀") }
+        else if b { out.push("▄") }
+        else { out.push(" ") }
+    }
+    out
+}
+
+/// Draws the centered pixel cat mark in `v` using `meaning` ink on `v.theme.base`.
+pub fn draw_cat_logo(mut v: tui.View<Msg>, meaning: ui.tokens.Ink = .Quiet) {
+    let fg = ink(v, meaning)
+    for r in 0..CAT_ROWS {
+        v.text(cat_row(r), width: .Fill, height: cells(1), align: .Center, foreground: fg)
+    }
+}

@@ -10,6 +10,8 @@ struct PickerState {
     /// The first row in sight, and how far the wheel has turned towards the next.
     top: u64 = 0
     turned: f32 = 0.0
+    /// It was opened for the effort, so Enter leaves the model as it is.
+    on_effort: bool = false
 }
 
 /// Inline commit composer drawer inside the Git inspector.
@@ -31,11 +33,18 @@ pub struct App {
     pub dir: str
     pub theme: Theme
     pub model: viz.session.Model = viz.session.Model {}
+    bot_name: Option<viz.types.BotName> = .None
+    bot_form: Option<BotForm> = .None
+    bot_modal: bool = false
+    bot_deleting: bool = false
+    bot_busy: bool = false
+    bot_seq: u64 = 0
+    pub bots: Vec<viz.protocol.Bot> = []
     pub editor: viz.session.edit.Editor = viz.session.edit.Editor.empty()
     pub review: viz.session.client.Review = viz.session.client.Review {}
     pub asking: Option<viz.session.client.Asking> = .None
     pub unsure: Option<viz.session.client.Unsure> = .None
-    pub toast: Option<viz.session.client.Toast> = .None
+    toasts: Toasts = Toasts {}
 
     /// Default harness and remote machines discovered from the daemon catalogue.
     pub preferred: Option<viz.types.HarnessName> = .None
@@ -54,10 +63,17 @@ pub struct App {
     pub sidebar_filter: str = ""
     pub widths: WantedWidths = WantedWidths {}
     pub inspector: InspectorTab = .Closed
+    /// The tab the inspector was closed from.
+    closing: InspectorTab = .Closed
+    /// What lies below something in the conversation glides out of its way, since its reader just opened or closed it.
+    unfolding: bool = false
     pub inspector_full: bool = false
     pub diff_full: bool = false
     pub details: bool = false
     pub expanded: Vec<str> = []
+    popup: Popup = .Closed
+    tail: Tail = Tail {}
+    anchors: Vec<(ui.Id, ui.Rect)> = []
     pub picker: Option<PickerState> = .None
     pub lightbox: Option<(viz.blobs.Digest, str)> = .None
     pub images: ImageStore = ImageStore {}
@@ -72,6 +88,23 @@ pub struct App {
     pub recalled: Option<viz.session.client.Recalled> = .None
     pub ime_preedit: str = ""
     pub composer_focused: bool = true
+    /// The first line of the prompt in sight, and whether the wheel took it away from the caret.
+    prompt_top: u64 = 0
+    prompt_free: bool = false
+    /// How far into its lines the caret wants to be while it goes up and down.
+    prompt_goal: Option<f32> = .None
+    pressing: Option<Press> = .None
+    /// The caret shows now, and how many beats went by since anything was done in the prompt.
+    caret_lit: bool = true
+    caret_beats: u64 = 0
+    window_focused: bool = true
+
+    /// Prompts sent since the window opened, the latest last.
+    prompts: Vec<viz.protocol.Written> = []
+    lookup: Lookup = Lookup {}
+    find: Option<Find> = .None
+    /// The effort the daemon was asked for and hasn't confirmed.
+    effort_wish: Option<str> = .None
 
     /// Stale-reply guards & in-flight request tracking.
     pub creating_draft: Option<viz.protocol.Written> = .None
@@ -81,6 +114,8 @@ pub struct App {
     pub git_in_flight: bool = false
     pub doing: Option<viz.protocol.Request> = .None
     pub errands: Vec<Errand> = []
+    copied: Option<str> = .None
+    copy_generation: u64 = 0
     pub clipboard_write: Option<str> = .None
     pub want_paste: bool = false
     pub drafted_over: str = ""
@@ -91,12 +126,15 @@ pub struct App {
     pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
     pub offline: bool = false
     pub initial: bool = true
+    pub terminal: TerminalState
 }
 
 /// Creates initial desktop state from `dir`, `palette`, and optional initial daemon harnesses reply.
 pub fn App.new(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> App {
-    let app = App { dir: dir.clone(), theme: Theme.from_palette(palette) }
-    if theme_note is .Some(msg) { app.toast = .Some(.Bad(msg.clone())) }
+    let theme = Theme.from_palette(palette)
+    let terminal = TerminalState.new(theme, dir)
+    let app = App { dir: dir.clone(), theme, terminal: move terminal }
+    if theme_note is .Some(msg) { app.say(.Bad(msg.clone())) }
     app
 }
 
@@ -164,9 +202,13 @@ fn App.save_git_drawers(mut s: App) {
 
 /// Switches to `next`, saving the current draft in `model` and restoring the target's draft.
 fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
+    s.popup = .Closed
     s.picker = .None
     s.lightbox = .None
     if s.model.active == next { return }
+    if s.inspector is .Bot { s.inspector = .Closed }
+    s.bot_name = .None
+    s.bot_form = .None
     s.save_git_drawers()
     s.commit_drawer = .None
     s.pr_drawer = .None
@@ -179,10 +221,15 @@ fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.asking = .None
     if s.unsure is .Some(.Thread { .. }) { s.creating_draft = .None }
     s.unsure = .None
-    s.toast = .None
+    s.toasts.leave_thread()
+    s.find = .None
+    s.effort_wish = .None
+    s.pressing = .None
+    s.prompt_free = false
     s.diff_full = false
     s.git_in_flight = false
     s.expanded.clear()
+    s.unfolding = false
     s.review = viz.session.client.Review {}
     s.sync_wanted_images()
 }
@@ -211,10 +258,9 @@ fn App.setting_label(s: App, key: str) -> Option<str> {
     .None
 }
 
-/// Combined harness and model label for the single composer selector (`Claude Code · Opus 5.6`).
-fn App.model_selector_label(s: App) -> str {
-    let settings = viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
-    viz.session.client.model_selector_label(s.model, s.preferred, settings)
+/// The model the prompt goes to. Its harness has its mark beside it, so it is only named where there is no model.
+fn App.model_label(s: App) -> str {
+    s.setting_label(viz.settings.MODEL) ?? viz.session.client.harness_label(s.model, s.preferred)
 }
 
 /// Current active harness display name.

@@ -1,0 +1,28 @@
+namespace viz.screen
+
+test "all terminal scenes fit in color and mono" {
+    provide { std.sys.Host } {
+        for path in viz.scene.list("scenes")? {
+            let snap = viz.scene.load(path)?
+            for (w, h) in [(140u16, 34u16), (80u16, 24u16)] {
+                for mono in [false, true] {
+                    let app = if mono { tui.TestApp.new_mono<Msg>(w, h) } else { tui.TestApp.new<Msg>(w, h) }
+                    let shot = shoot(snap, viz.theme.Palette.standard(), move app)
+                    assert !shot.text().trim().is_empty()
+                    assert shot.issues == []
+                }
+            }
+        }
+    }
+}
+
+test "a picture of the terminal has every cell where it was" {
+    let app = tui.TestApp.new<Msg>(12, 2)
+    let _ = app.draw() { mut v => v.text("ab █▀ ─│ ⠋") }
+    let sheet = Sheet.of(app.rt.grid, viz.theme.Palette.standard())
+    assert sheet.size() == (12.0 * CELL_W, 2.0 * CELL_H)
+    // Words in one go, blocks, lines and dots as shapes.
+    assert [one.text.clone() for one in sheet.words] == ["ab"]
+    assert sheet.shapes.any({ one => one.at == ui.Rect { x: 3.0 * CELL_W, y: 0.0, w: CELL_W, h: CELL_H } })
+    assert sheet.shapes.any({ one => one.at.x == 4.0 * CELL_W && one.at.h < CELL_H })
+}

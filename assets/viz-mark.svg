@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <!-- Minimal standalone cat face with closed happy eyes -->
+  <path d="M40 122
+           C38 96 34 67 35 54
+           C35.8 43.4 47.4 36.8 56.6 42.6
+           L93.5 66.2
+           C104.2 63.1 116 61.4 128 61.4
+           C140 61.4 151.8 63.1 162.5 66.2
+           L199.4 42.6
+           C208.6 36.8 220.2 43.4 221 54
+           C222 67 218 96 216 122
+           C221.8 133.4 224.5 145.8 224.5 158.6
+           C224.5 200.6 183.6 224 128 224
+           C72.4 224 31.5 200.6 31.5 158.6
+           C31.5 145.8 34.2 133.4 40 122 Z"
+        fill="#F4F6FB"/>
+
+  <!-- Closed happy eyes -->
+  <path d="M69 147 C74 132 96 132 101 147"
+        stroke="#181A22" stroke-width="11" stroke-linecap="round"/>
+  <path d="M155 147 C160 132 182 132 187 147"
+        stroke="#181A22" stroke-width="11" stroke-linecap="round"/>
+
+  <!-- Simple cat smile -->
+  <path d="M109 170 C113.5 179.5 123.5 179.5 128 170 C132.5 179.5 142.5 179.5 147 170"
+        stroke="#181A22" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

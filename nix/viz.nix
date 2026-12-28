@@ -10,6 +10,9 @@
   procps,
   tzdata,
 }:
+let
+  blood-pkgs = import ./blood-pkgs.nix;
+in
 buildBloodPackage {
   pname = "viz";
   version = "0.2.0";
@@ -25,8 +28,7 @@ buildBloodPackage {
   ];
 
   postUnpack = ''
-    cp -r --no-preserve=mode "${blood-src}"/pkg/{abi,ansi,color,fuzzy,gpu,html,http,md,motion,schedule,terminal,tls,tui,ui,verify} "$sourceRoot/pkg/"
-    rm -f "$sourceRoot/pkg/ui/app/guide_tests.blood"
+    ${blood-pkgs.stageCmd blood-src "$sourceRoot/pkg"}
   '';
 
   src = lib.fileset.toSource {
@@ -35,7 +37,12 @@ buildBloodPackage {
       ../package.blood
       ../package.lock
       ../workspace.blood
+      ../assets/viz.desktop
+      ../assets/viz.svg
+      ../assets/brands
+      ../assets/icons
       (lib.fileset.fileFilter (file: file.hasExt "blood") ../pkg)
+      ../scenes
       ../src
       (lib.fileset.fileFilter (file: file.hasExt "blood") ../tools)
     ];
@@ -73,14 +80,19 @@ buildBloodPackage {
           procps
         ]
       }"
+      install -Dm644 assets/viz.svg "$out/share/icons/hicolor/scalable/apps/viz.svg"
+      install -Dm644 assets/viz.desktop "$out/share/applications/viz.desktop"
+      substituteInPlace "$out/share/applications/viz.desktop" \
+        --replace-fail "Exec=viz desktop" "Exec=$out/bin/viz desktop"
     '';
 
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    export VIZ_DIR="$TMPDIR/try"
-    mkdir -m 700 "$VIZ_DIR"
-    printf 'usage = false\n[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_DIR/config.toml"
+    export VIZ_STATE="$TMPDIR/try"
+    export VIZ_CONFIG="$TMPDIR/try/config.toml"
+    mkdir -m 700 "$VIZ_STATE"
+    printf 'usage = false\n[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_CONFIG"
     viz=$out/bin/viz
     serve() {
       "$viz" serve &

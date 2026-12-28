@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=viz
+GenericName=Coding Agent Workspace
+Comment=Persistent workspace for coding agents
+Exec=viz desktop
+Icon=viz
+Terminal=false
+Categories=Development;IDE;Utility;
+Keywords=agent;coding;ai;workspace;terminal;git;
+StartupWMClass=viz

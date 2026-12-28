@@ -17,7 +17,7 @@ test "desktop prompt keeps its position and keyboard focus while choosing a draf
     let mark = scene.rect_of(center.child("welcome").child("viz")) ?? fail std.NotFound {}
     let card = scene.rect_of(wrap.child("comp_card")) ?? fail std.NotFound {}
     let location = scene.rect_of(wrap.child("location")) ?? fail std.NotFound {}
-    assert card.w == 880.0 && card.y == mark.y + mark.h + 32.0
+    assert card.w == 720.0 && card.y == mark.y + mark.h + 32.0
     assert location.y >= card.y + card.h && location.w == card.w
     assert scene.rect_of(composer_id()) is .Some
 

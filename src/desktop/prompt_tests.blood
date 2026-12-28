@@ -1,0 +1,94 @@
+namespace viz.desktop
+
+priv fn tens() -> Advances { Advances { size: 10.0, plain: Vec.filled<f32>(128, 10.0), bold: [], code: [] } }
+
+/// The prompt with `|` for the caret and brackets around what is picked, a line each, at most three of them.
+priv fn prompt_lines(app: App, width: f32) -> Vec<str> {
+    let p = Prompt.of(app, tens(), width)
+    let top = p.top(app, 3, tens())
+    let out: Vec<str> = []
+    for i in top..std.num.min(top + 3, p.lines.len()) {
+        let line = ""
+        for piece in p.lines[i] {
+            line.push(match p.bits[piece.run].part {
+                .Caret => "|", .Picked => "[${piece.text}]", .Composing => "<${piece.text}>", .Mention => "@(${piece.text})", .Command => "/(${piece.text})"
+                .Written => piece.text.clone()
+            })
+        }
+        out.push(line)
+    }
+    out
+}
+
+test "the prompt shows its caret, what is picked, and the lines around them" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.editor.set_text("one two")
+    assert prompt_lines(app, 200.0) == ["one two|"]
+    app.editor.picked = ui.doc.Selection { anchor: 0, caret: 3 }
+    assert prompt_lines(app, 200.0) == ["[one]| two"]
+    app.editor.picked = ui.doc.Selection { anchor: 7, caret: 4 }
+    assert prompt_lines(app, 200.0) == ["one |[two]"]
+    app.editor.picked = ui.doc.Selection { anchor: 0, caret: 0 }
+    app.ime_preedit = "zh"
+    assert prompt_lines(app, 200.0) == ["<zh>|one two"]
+    app.ime_preedit = ""
+
+    // The last line is in sight even when it is empty, however long the prompt is.
+    app.editor.set_text("a\nb\nc\nd\n")
+    assert prompt_lines(app, 200.0) == ["c", "d", "|"]
+    app.composer_focused = false
+    assert prompt_lines(app, 200.0) == ["a", "b", "c"]
+}
+
+test "files and the command a prompt starts with stand out, and nothing that only looks like them" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.composer_focused = false
+    app.editor.set_text("/fix @a.rs me@x /no")
+    assert prompt_lines(app, 400.0) == ["/(/fix) @(@a.rs) me@x /no"]
+    app.editor.set_text("/usr/bin is a path, @ is not a file")
+    assert prompt_lines(app, 800.0) == ["/usr/bin is a path, @ is not a file"]
+}
+
+test "the pointer finds the letter it is at, on whichever line" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.editor.set_text("one two\n\nαβγ")
+    let p = Prompt.of(app, Advances { size: 10.0, plain: Vec.filled<f32>(128, 10.0), bold: [], code: [] }, 200.0)
+    assert p.at(0, 0.0, tens()) == 0
+    assert p.at(0, 24.0, tens()) == 2 && p.at(0, 26.0, tens()) == 3
+    assert p.at(0, 500.0, tens()) == 7
+    assert p.at(1, 30.0, tens()) == 8
+    assert p.at(2, 0.0, tens()) == 9 && p.at(9, 500.0, tens()) == 15
+}
+
+test "the wheel looks around, and the caret brings its line back" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.editor.set_text("a\nb\nc\nd\ne")
+    let p = Prompt.of(app, tens(), 200.0)
+    assert p.top(app, 3, tens()) == 2
+    app.prompt_top = 1
+    app.prompt_free = true
+    assert p.top(app, 3, tens()) == 1
+    app.prompt_free = false
+    assert p.top(app, 3, tens()) == 2
+    let spot = p.spot(app, 8.0, 6.0, 2, 3, tens())
+    assert spot.last_top == 2 && spot.above == .Some(7) && spot.below is .None && spot.at == 4
+}
+
+test "dragging goes on by what the press took: letters, words or lines" {
+    let app = App.new("/code", viz.theme.Palette.standard())
+    app.editor.set_text("one two three\nfour")
+    app.press_prompt(5, 1u32, false)
+    app.drag_prompt(9)
+    assert app.editor.selected() == "wo t"
+    app.press_prompt(5, 2u32, false)
+    assert app.editor.selected() == "two"
+    app.drag_prompt(9)
+    assert app.editor.selected() == "two three"
+    app.drag_prompt(1)
+    assert app.editor.selected() == "one two"
+    app.press_prompt(5, 3u32, false)
+    assert app.editor.selected() == "one two three"
+    app.press_prompt(0, 1u32, false)
+    app.press_prompt(3, 1u32, true)
+    assert app.editor.selected() == "one"
+}

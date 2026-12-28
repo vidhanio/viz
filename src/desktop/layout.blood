@@ -7,14 +7,18 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { bg: .Some(t.canvas) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         bind_shortcuts(mut v)
+        // Whoever starts to write means the prompt, unless something lies over it.
+        if s.picker is .None && s.lightbox is .None && s.asking is .None && !s.bot_modal && s.popup is .Closed && !s.terminal.focused && s.center_width() > 0.0 { bind_letters(mut v) }
         // Sidebar flush on the window frame, then the raised center and inspector panes with gutters around them.
         let panes = s.panes()
-        let inset = ui.Insets { left: if panes.sidebar > 0.0 { 0.0 } else { GUTTER }, top: GUTTER, right: GUTTER, bottom: GUTTER }
+        let side = v.spring("sidebar", if panes.sidebar > 0.0 { 1.0 } else { 0.0 }, PANEL_TOKEN)
+        let aside = v.spring("inspector", if panes.inspector > 0.0 { 1.0 } else { 0.0 }, PANEL_TOKEN)
+        let inset = ui.Insets { left: GUTTER * (1.0 - side), top: GUTTER, right: GUTTER, bottom: GUTTER }
         v.row("workspace", ui.Box { w: .Fill, h: .Fill, pad: inset }) { mut v =>
             let raised = pane_style(mut v, t)
-            if panes.sidebar > 0.0 {
-                draw_sidebar(mut v, s)
-                splitter(mut v, "sb_split", s, .Sidebar)
+            if side > 0.0 {
+                draw_sidebar(mut v, s, side)
+                splitter(mut v, "sb_split", s, .Sidebar, side)
             }
             if panes.center > 0.0 {
                 v.col("center", ui.Box { w: .Fill, h: .Fill, style: raised }) { mut v =>
@@ -23,30 +27,29 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
                     draw_composer(mut v, s)
                 }
             }
-            if panes.inspector > 0.0 {
-                let beside = panes.center > 0.0
-                if beside { splitter(mut v, "insp_split", s, .Inspector) }
-                let w: ui.Sizing = if beside { .Fixed { pt: panes.inspector } } else { .Fill }
+            let tab = s.inspector_tab()
+            let beside = panes.center > 0.0
+            if !(tab is .Closed) && (aside > 0.0 || !beside) {
+                if beside { splitter(mut v, "insp_split", s, .Inspector, aside) }
+                let w: ui.Sizing = if beside { .Fixed { pt: s.inspector_width() * aside } } else { .Fill }
                 v.col("inspector", ui.Box { w, h: .Fill, style: raised }) { mut v =>
-                    match s.inspector {
+                    match tab {
                         .Git => draw_git_inspector(mut v, s)
                         .Session => draw_session_inspector(mut v, s)
+                        .Bot => draw_bot_inspector(mut v, s)
+                        .Terminal => draw_terminal_inspector(mut v, s)
                         .Closed => {}
                     }
                 }
             }
         }
-        // Floating toast notification at bottom-right.
-        if s.toast is .Some(toast) {
-            let (text, good) = match toast { .Good(m) => (m.clone(), true), .Bad(m) => (m.clone(), false) }
-            v.col("toast_layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(18.0) }) { mut v =>
-                toast_banner(mut v, text, good, t, .DismissToast)
-            }
-        }
-        // Modal command palette / contextual picker overlay.
+        draw_find(mut v, s)
+        draw_toasts(mut v, s)
+        draw_popup(mut v, s)
         if s.picker is .Some(p) {
             draw_picker_overlay(mut v, s, p)
         }
+        if s.bot_modal { draw_bot_modal(mut v, s) }
         // Full-size click-to-zoom image lightbox overlay.
         if s.lightbox is .Some((digest, caption)) {
             draw_lightbox(mut v, s, digest, caption)
@@ -66,10 +69,14 @@ priv fn bind_shortcuts(mut v: ui.View<Msg>) {
     // New thread / close tab / previous tab.
     v.key(.Char { ch: 'n' }, ctrl, .NewThread)
     v.key(.Char { ch: 'n' }, cmd, .NewThread)
-    v.key(.Char { ch: 'w' }, ctrl, .CloseTab)
-    v.key(.Char { ch: 'w' }, cmd, .CloseTab)
-    v.key(.Tab, ctrl, .PrevTab)
-    v.key(.Tab, cmd, .PrevTab)
+    v.key(.Char { ch: 'w' }, ctrl, .CloseActiveTab)
+    v.key(.Char { ch: 'w' }, cmd, .CloseActiveTab)
+    for held in [ctrl, cmd] {
+        v.key(.Tab, held, .NextTab { back: false })
+        v.key(.Tab, ui.Mods { shift: true, ..held }, .NextTab { back: true })
+        for n in 1..=9u32 { v.key(.Char { ch: '0' + n }, held, .PickTab(n.to_u64())) }
+        v.key(.Char { ch: 'f' }, held, .FindOpen)
+    }
     v.key(.Tab, ui.Mods { shift: true }, .RunCommand(.Harder))
     // Layout toggles: Sidebar (Ctrl+B), Git (Ctrl+G), Session (Ctrl+R), Details (Ctrl+T), Quit (Ctrl+Q).
     v.key(.Char { ch: 'b' }, ctrl, .ToggleSidebar)
@@ -78,7 +85,17 @@ priv fn bind_shortcuts(mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'g' }, cmd, .RunCommand(.Git))
     v.key(.Char { ch: 'r' }, ctrl, .RunCommand(.Info))
     v.key(.Char { ch: 'r' }, cmd, .RunCommand(.Info))
+    v.key(.Char { ch: '`' }, ctrl, .ToggleTerminal)
+    v.key(.Char { ch: '`' }, cmd, .ToggleTerminal)
     v.key(.Char { ch: 't' }, ctrl, .ToggleDetails)
     v.key(.Char { ch: 'q' }, ctrl, .RunCommand(.Quit))
     v.key(.Char { ch: 'q' }, cmd, .RunCommand(.Quit))
+}
+
+/// Has every letter that nothing takes go to the prompt. Space is left to the button that has the keyboard.
+priv fn bind_letters(mut v: ui.View<Msg>) {
+    for ch in 33u32..=126u32 {
+        v.key(.Char { ch }, ui.Mods {}, .TypeAhead(ch))
+        v.key(.Char { ch }, ui.Mods { shift: true }, .TypeAhead(ch))
+    }
 }

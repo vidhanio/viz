@@ -1,0 +1,98 @@
+/// Shows a scene in a window that asks nobody anything. What is done in it stays there.
+namespace viz.desktop
+
+fn scene_app(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: f32, height: f32) -> App {
+    let app = App.new(snap.dir, palette)
+    app.initial = false
+    app.now = snap.now
+    app.viewport = ui.Size { w: width, h: height }
+    app.model = snap.model.clone()
+    app.see_catalogue(.None, snap.catalogue)
+    app.bots = [one.bot.clone() for one in snap.bots]
+    if snap.narrow && width < 768.0 { app.sidebar_open = false }
+    app.review = snap.review.clone()
+    app.asking = viz.session.client.sync_asking(.None, app.model)
+    app.inspector = match snap.inspector { .Closed => .Closed, .Session => .Session, .Git => .Git, .Bot => .Bot }
+    app.details = snap.details
+    app.expanded = ["t${one.turn}-e${one.entry}" for one in snap.expanded]
+    if snap.more { app.expanded.push("session-more") }
+    if snap.overlay is .Some(overlay) { app.picker = .Some(PickerState { menu: overlay.menu() }) }
+    if snap.bot() is .Some(one) {
+        app.bot_name = .Some(one.bot.name.clone())
+        app.bot_form = .Some(BotForm.from_bot(one.bot, one.identity, one.memory))
+    }
+    for blob in snap.images {
+        let digest = viz.blobs.Digest.of(blob.bytes)
+        match try decode_image_bytes(blob.bytes) {
+            .Ok(img) => { app.images.wanted.push(digest.clone()); app.images.pending.push((digest, img)) }
+            .Err(_) => app.images.broken.push(digest)
+        }
+    }
+    app
+}
+
+priv fn preview_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>, motion: ui.MotionPref) {
+    sh.window_with(ui.app.MAIN, s.window_title(), ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(s.viewport.w, s.viewport.h), min: .None },
+        theme: s.theme.window_theme(),
+        motion,
+    })
+    sh.on_change(|info| Msg.WindowChanged(info))
+}
+
+/// Opens it in a window until that is closed.
+pub fn preview(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: u64, height: u64) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    run_scene(snap, palette, width, height, .None)
+}
+
+/// Writes a PNG of it to `path`, without a window.
+pub fn capture(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: u64, height: u64, path: str) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    run_scene(snap, palette, width, height, .Some(path.clone()))
+}
+
+/// The most frames a picture may take to settle.
+priv const PATIENCE: u64 = 32
+
+priv fn run_scene(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: u64, height: u64, path: Option<str>) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    let app = scene_app(snap, palette, width.to_f32(), height.to_f32())
+    let runner = if path.is_some() { ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x) } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer runner.close()
+    runner.set_quit_policy(.LastWindowClosed)
+    // Nothing moves in a picture, so there is nothing to wait for between its frames.
+    if path.is_some() { runner.set_idle_wait_ms(0) }
+    let frames = 0u64
+    // A picture is of where everything ends up.
+    let motion: ui.MotionPref = if path.is_some() { .Instant } else { .Full }
+    while runner.next(mut app, { s, sh => preview_shell(s, mut sh, motion) }, draw_window, update) {
+        if runner.open_error_count() > 0 { return false }
+        sync_pointer(mut app, mut runner)
+        app.errands.clear()
+        let moved = sync_tail(mut app, mut runner)
+        if sync_images(mut app, mut runner) {
+            let _ = runner.send(mut app, ui.app.MAIN, .ImagesUploaded, update)
+        } else if path is .Some(file) && !moved && runner.is_open(ui.app.MAIN) {
+            if !app.theme.icons.broken.is_empty() || !app.marks.broken.is_empty() || !app.images.broken.is_empty() { return false }
+            if frames > 1 {
+                let ok = false
+                let _ = runner.with_window(ui.app.MAIN) { mut win => ok = win.screenshot(file) }
+                return ok
+            }
+            runner.invalidate(ui.app.MAIN)
+        }
+        frames += 1
+        if path.is_some() && frames > PATIENCE { return false }
+    }
+    path.is_none() && runner.open_error_count() == 0
+}
+
+/// What the layout does wrong, whatever fonts the host has.
+pub fn audit(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: u64, height: u64) -> Vec<str> {
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let app = scene_app(snap, palette, w, h)
+    let scene = ui.Scene.open<Msg>(4096, w, h)
+    let shell = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    ["${x.rule.slug()} ${x.node} ${x.detail}" for x in ui.lint_layout(scene, ui.LayoutLintConfig {})]
+}

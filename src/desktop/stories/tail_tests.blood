@@ -1,0 +1,45 @@
+namespace viz.desktop
+
+priv fn tail_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+/// Frames until the conversation is where it stays.
+priv fn settle(mut app: App, mut w: ui.Scene<Msg>) -> (f32, bool) {
+    let shell = ui.FakeShell {}
+    for _ in 0u64..8 {
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw)
+        if !follow_tail(mut app, mut w) { break }
+    }
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw)
+    let id = conversation_id(app)
+    let (.Some(port), .Some(page)) = (w.rect_of(id), w.rect_of(id.child("page"))) else { assert false; return (0.0, false) }
+    let pill = ui.key("root").child("workspace").child("center").child("latest_row").child("latest")
+    (page.h - port.h - w.scroll_of(id), w.rect_of(pill) is .Some)
+}
+
+test "a growing conversation stays at its end, and leaves a way back for who scrolled up" {
+    provide { std.sys.Host } {
+        let app = scene_app(viz.scene.load("scenes/conversation.json")?, viz.theme.Palette.standard(), 1000.0, 600.0)
+        let w = ui.Scene.open<Msg>(4096, 1000.0, 600.0)
+        w.prefer(.Instant)
+        let (start, start_pill) = settle(mut app, mut w)
+        assert start.abs() <= 1.0 && !start_pill
+        assert w.scroll_of(conversation_id(app)) > 100.0
+        // The answer goes on.
+        let last = app.model.turns.len() - 1
+        app.model.turns[last].entries.push(.Text { text: std.text.repeat("More to say.\n\n", 20) })
+        w.input_with(mut app, .Resize { width: 1000.0, height: 601.0 }, draw, tail_on)
+        let (grown, grown_pill) = settle(mut app, mut w)
+        assert grown.abs() <= 1.0 && !grown_pill
+        // Reading further up.
+        w.input_with(mut app, .Wheel { x: 500.0, y: 200.0, dy: -300.0 }, draw, tail_on)
+        let (read, read_pill) = settle(mut app, mut w)
+        assert read > 200.0 && read_pill
+        let pill_id = ui.key("root").child("workspace").child("center").child("latest_row").child("latest")
+        w.input_with(mut app, .Activate { id: pill_id }, draw, tail_on)
+        let (back, back_pill) = settle(mut app, mut w)
+        assert back.abs() <= 1.0 && !back_pill
+    }
+}

@@ -146,10 +146,7 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
 
             // Theme switch changes derived Base16 fills/inks and still lays out the palette.
             let dark_theme = app.theme
-            let light_toml = "base00 = \"#fafafa\"\nbase01 = \"#f0f0f1\"\nbase02 = \"#e5e5e6\"\nbase03 = \"#a0a1a7\"\nbase04 = \"#696c77\"\nbase05 = \"#383a42\"\nbase06 = \"#202227\"\nbase07 = \"#090a0b\"\nbase08 = \"#e45649\"\nbase09 = \"#c18401\"\nbase0A = \"#986801\"\nbase0B = \"#50a14f\"\nbase0C = \"#0184bc\"\nbase0D = \"#4078f2\"\nbase0E = \"#a626a4\"\nbase0F = \"#ca1243\"\n"
-            std.sys.write_text("/light.toml", light_toml)?
-            let light = viz.theme.load("/light.toml")?
-            app.theme = Theme.from_palette(light)
+            app.theme = Theme.from_palette(viz.theme.Palette.light())
             assert !app.theme.dark
             let light_scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
             let light_sh = ui.FakeShell {}

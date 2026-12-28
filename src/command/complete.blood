@@ -201,8 +201,11 @@ pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: boo
         }
     }
     fn bots() -> Vec<viz.types.BotName> {
-        if config is .Some(cfg) { return [viz.types.BotName.new(name) for name in cfg.bots.keys_view()] }
-        []
+        if !has_daemon { return [] }
+        match try viz.client.Daemon.ask(.Bots) {
+            .Ok(.Bots { bots }) => [b.name.clone() for b in bots]
+            _ => []
+        }
     }
     fn paths(prefix: str, dirs_only: bool) -> Vec<str> { list_local_paths(dir, prefix, dirs_only) }
 }

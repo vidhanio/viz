@@ -189,7 +189,7 @@ pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, upd
         .CatalogueChanged { on: .Some(_), .. } => {}
         .TimersChanged => w.updates.push(.TimersChanged)
         // These are its own affair.
-        .Machine { .. } | .Did { .. } | .Usage { .. } => {}
+        .Machine { .. } | .Did { .. } | .Usage { .. } | .Bots => {}
     }
 }
 

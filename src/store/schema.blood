@@ -212,6 +212,20 @@ ALTER TABLE turns ADD COLUMN ran TEXT;
 ALTER TABLE seats ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
 "#
 
+/// Persistent bots live in state (with malleable `IDENTITY.md` and `MEMORY.md` in their workspace).
+priv const BOTS: str = r#"
+CREATE TABLE bots (
+    name       TEXT PRIMARY KEY,
+    harness    TEXT NOT NULL,
+    workspace  TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    discord    TEXT,
+    schedules  TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+"#
+
 /// Brings the database up to date.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(migrations())?
@@ -238,5 +252,6 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 17, name: "trees", up: TREES.clone() },
         sql.Migration { version: 18, name: "tools", up: TOOLS.clone() },
         sql.Migration { version: 19, name: "ran", up: RAN.clone() },
+        sql.Migration { version: 20, name: "bots", up: BOTS.clone() },
     ]
 }

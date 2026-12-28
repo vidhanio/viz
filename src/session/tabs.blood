@@ -54,3 +54,33 @@ pub fn Model.replace_threads(mut s: Model, threads: [viz.protocol.Thread], silen
     s.tabs = [id for id in s.tabs if s.index(id) is .Some]
     s.waiting = [t.id for t in s.threads if t.waiting]
 }
+
+/// One tab, as any client draws it.
+@derive(Eq, Show)
+pub struct TabItem {
+    /// Nothing for a thread that isn't there yet.
+    pub id: Option<viz.types.ThreadId> = .None
+    pub title: str
+    pub active: bool = false
+    pub sign: Option<ThreadSign> = .None
+    /// It is for the thread being written.
+    pub draft: bool = false
+    /// Nothing is known of its thread yet.
+    pub missing: bool = false
+}
+
+/// The tabs in order. A thread that isn't there yet has one like the others, after them.
+pub fn Model.tab_items(s: Model) -> Vec<TabItem> {
+    let out: Vec<TabItem> = []
+    for id in s.tabs {
+        let tab = TabItem { id: .Some(id), title: "#$id", active: s.active == .Some(id), missing: true }
+        if s.index(id) is .Some(at) {
+            tab.title = s.threads[at].title.clone()
+            tab.sign = .Some(thread_sign(s, s.threads[at]))
+            tab.missing = false
+        }
+        out.push(tab)
+    }
+    if s.active is .None { out.push(TabItem { title: "New thread", active: true, draft: true }) }
+    out
+}

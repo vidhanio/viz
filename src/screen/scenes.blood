@@ -1,0 +1,62 @@
+/// Shows a scene in a terminal that asks nobody anything, or as a picture of one.
+namespace viz.screen
+
+/// A frame of a scene, and what its layout does wrong.
+pub struct Shot { priv app: tui.TestApp<Msg>, priv palette: viz.theme.Palette, pub issues: Vec<str> }
+
+pub fn Shot.text(s: Shot) -> str { s.app.text() }
+pub fn Shot.ansi(s: Shot) -> str { s.app.ansi_str() }
+
+/// Writes a PNG of it to `path`.
+pub fn Shot.png(s: Shot, path: str) -> bool needs { ui.WindowHost } { Sheet.of(s.app.rt.grid, s.palette).write(path) }
+
+pub fn capture(snap: viz.scene.Snapshot, palette: viz.theme.Palette, width: u16, height: u16) -> Shot {
+    shoot(snap, palette, tui.TestApp.new<Msg>(width, height))
+}
+
+fn shoot(snap: viz.scene.Snapshot, palette: viz.theme.Palette, move app: tui.TestApp<Msg>) -> Shot {
+    let s = scene_screen(snap)
+    app.rt.set_theme(painted(palette, app.rt.caps.color))
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let issues = ["${x.node} ${x.message}" for x in tui.lint_layout(app.rt.view.decl, app.rt.laid)]
+    for x in tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid) { issues.push("${x.rule} ${x.node} ${x.detail}") }
+    for x in tui.audit_focus(app.rt) { issues.push("${x.rule} ${x.node} ${x.detail}") }
+    Shot { app, palette, issues }
+}
+
+priv fn scene_screen(snap: viz.scene.Snapshot) -> Screen {
+    let s = Screen { dir: snap.dir.clone(), now: snap.now, model: snap.model.clone(), initial: false, details: snap.details, more: snap.more }
+    s.see_catalogue(.None, snap.catalogue)
+    s.bots.all = [one.bot.clone() for one in snap.bots]
+    s.opened = [Fold { turn: one.turn, place: one.entry } for one in snap.expanded]
+    s.sync_question()
+    s.side = match snap.inspector { .Closed => .Closed, .Session | .Bot => .Session, .Git => .Git }
+    s.panel = Panel { review: snap.review.clone(), focused: snap.inspector is .Git }
+    if snap.bot() is .Some(one) { s.bots.page = .Some(BotPage { bot: one.bot.clone(), identity: one.identity.clone(), memory: one.memory.clone() }) }
+    if snap.overlay is .Some(overlay) { let _ = s.menu(overlay.menu()) }
+    s
+}
+
+/// Has the pictures of a scene, and refuses all else.
+priv layer Still(images: Vec<viz.blobs.Blob>): viz.client.Daemon {
+    fn ask(_request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } { fail .Refused { why: "This is only a preview" } }
+    fn put_blob(_blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } { fail .Refused { why: "This is only a preview" } }
+    fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } {
+        images.find({ one => viz.blobs.Digest.of(one.bytes) == digest })
+    }
+    fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } {}
+    fn listen_until(_until: u64, _on: |viz.client.News| -> bool) fails { viz.client.Error } {}
+}
+
+/// The time of day never changes, while the rest of the clock goes on.
+priv layer Stopped(at: viz.types.Moment): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at.ms * 1_000_000 } }
+    ..
+}
+
+/// Opens it in this terminal until it is closed, in no more than `most` columns and rows.
+pub fn preview(snap: viz.scene.Snapshot, palette: viz.theme.Palette, most: Option<(u16, u16)>) -> u8
+    needs { Tty, std.sys.Clock, terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random, std.tasks.Tasks }
+{
+    provide { Still(snap.images.clone()), Stopped(snap.now), viz.herdr.Herdr.None } { show(scene_screen(snap), palette, false, most) }
+}

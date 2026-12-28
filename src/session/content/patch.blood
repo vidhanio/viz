@@ -11,9 +11,16 @@ pub struct Place {
 
 /// What a row of a patch is.
 @derive(Copy, Eq, Show)
-pub enum DiffKind { Context, Add, Delete, Gap }
+pub enum DiffKind {
+    Context
+    Add
+    Delete
+    Gap
+    /// Stands for `hidden` lines that didn't change. `id` stays the same while the first of them does.
+    Fold { id: u64, hidden: u64 }
+}
 
-/// One row of a file's patch. A gap stands where a hunk break is, and has no place in a file.
+/// One row of a file's patch. A gap stands where a hunk break is. It has no place in a file, and neither has a fold.
 @derive(Eq, Show)
 pub struct DiffRow {
     pub kind: DiffKind
@@ -133,4 +140,105 @@ priv fn quote_block(lines: [QuotedLine]) -> str {
     let where = if first == last { "$first" } else { "$first-$last" }
     let said = std.text.join(["> ${q.sign} ${q.text}" for q in lines], "\n")
     "${lines[0].place.path}:$where${if kept.is_empty() { " (removed)" } else { "" }}\n$said"
+}
+
+/// What `syntax` calls the language of the file at `path`. `None` if it would read it as plain text.
+pub fn diff_language(path: str) -> Option<str> {
+    let extension = std.path.extension_view(path)?
+    if syntax.lang_from_name(extension) is .Plain { .None } else { .Some(std.text.lower(extension)) }
+}
+
+/// The first `limit` of `rows` as code, or nothing without a language. What was there and what is there now are read apart, as
+/// each is a text of its own.
+pub fn highlight_diff_rows(lang: Option<str>, rows: [DiffRow], limit: u64) -> Vec<Vec<CodeSpan>> {
+    let .Some(name) = lang else { return [] }
+    let old = syntax.start(name)
+    let new = syntax.start(name)
+    let scratch: Vec<syntax.Span> = []
+    let out: Vec<Vec<CodeSpan>> = []
+    for row in rows[..std.num.min(limit, rows.len())] {
+        if row.kind is .Gap | .Fold { .. } { out.push([]); continue }
+        if row.kind is .Delete | .Context { syntax.lex_line(mut old, row.text, mut scratch) }
+        if row.kind is .Add | .Context { syntax.lex_line(mut new, row.text, mut scratch) }
+        out.push([CodeSpan { text: row.text[one.start..one.end].clone(), tone: one.tone } for one in scratch])
+    }
+    out
+}
+
+/// The same for the first `limit` of `shown`, which is `rows` with some folded. Hidden lines are read too: a comment may begin in one.
+pub fn highlight_folded(lang: Option<str>, rows: [DiffRow], shown: [DiffRow], limit: u64) -> Vec<Vec<CodeSpan>> {
+    if lang is .None { return [] }
+    let starts: Vec<u64> = []
+    let at = 0u64
+    for row in shown[..std.num.min(limit, shown.len())] {
+        starts.push(at)
+        at += if row.kind is .Fold { hidden, .. } { hidden } else { 1 }
+    }
+    let all = highlight_diff_rows(lang, rows, at)
+    [if shown[i].kind is .Fold { .. } { [] } else { all[starts[i]].clone() } for i in 0..starts.len()]
+}
+
+/// Fewer unchanged lines than this stay as they are, as a fold takes a row itself.
+priv const LEAST_FOLDED: u64 = 4
+
+/// `rows` with unchanged lines folded, except for `context` of them beside every edit and those whose fold is in `expanded`.
+pub fn collapse_context(rows: [DiffRow], context: u64, expanded: [u64]) -> Vec<DiffRow> {
+    let out: Vec<DiffRow> = []
+    let at = 0u64
+    while at < rows.len() {
+        if !(rows[at].kind is .Context) { out.push(rows[at].clone()); at += 1; continue }
+        let end = at
+        while end < rows.len() && rows[end].kind is .Context { end += 1 }
+        let from = at + if at > 0 && rows[at - 1].kind is .Add | .Delete { context } else { 0 }
+        let to = std.u64.saturating_sub(end, if end < rows.len() && rows[end].kind is .Add | .Delete { context } else { 0 })
+        let hidden = std.u64.saturating_sub(to, from)
+        if hidden < LEAST_FOLDED || expanded.any({ id => id == fold_id(rows[from]) }) {
+            for row in rows[at..end] { out.push(row.clone()) }
+        } else {
+            for row in rows[at..from] { out.push(row.clone()) }
+            out.push(DiffRow { kind: .Fold { id: fold_id(rows[from]), hidden }, place: .None, text: "" })
+            for row in rows[to..end] { out.push(row.clone()) }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn fold_id(first: DiffRow) -> u64 {
+    if first.place is .Some(place) { std.Hash.hash((std.Hash.hash(place.path), place.line)) } else { 0 }
+}
+
+/// One row of a patch side by side: what was there, and what is there now. An unchanged line, a gap and a fold are on both sides.
+@derive(Eq, Show)
+pub struct SplitRow {
+    pub left: Option<DiffRow> = .None
+    pub right: Option<DiffRow> = .None
+    /// Where each side is among the rows that were paired.
+    pub left_at: u64 = 0
+    pub right_at: u64 = 0
+}
+
+/// `rows` side by side. Lines that went stand beside those that came right after them, as far as there are any.
+pub fn pair_split_rows(rows: [DiffRow]) -> Vec<SplitRow> {
+    let out: Vec<SplitRow> = []
+    let at = 0u64
+    while at < rows.len() {
+        if !(rows[at].kind is .Add | .Delete) {
+            out.push(SplitRow { left: .Some(rows[at].clone()), right: .Some(rows[at].clone()), left_at: at, right_at: at })
+            at += 1
+            continue
+        }
+        let came = at
+        while came < rows.len() && rows[came].kind is .Delete { came += 1 }
+        let end = came
+        while end < rows.len() && rows[end].kind is .Add { end += 1 }
+        for i in 0..std.num.max(came - at, end - came) {
+            let pair = SplitRow {}
+            if at + i < came { pair.left = .Some(rows[at + i].clone()); pair.left_at = at + i }
+            if came + i < end { pair.right = .Some(rows[came + i].clone()); pair.right_at = came + i }
+            out.push(pair)
+        }
+        at = end
+    }
+    out
 }

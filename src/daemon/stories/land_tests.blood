@@ -147,7 +147,8 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
             n += 8
         }
     }
-    assert failed > 3
+    // Landing and clearing ask Git about two dozen things, and each seed fails every eighth.
+    assert failed >= 3
 }
 
 priv fn expire_pr() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(16)) }

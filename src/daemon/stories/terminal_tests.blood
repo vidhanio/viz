@@ -8,7 +8,8 @@ set -e
 mkdir -m 700 bin near run work
 cp "$1/viz" "$1/harness" bin
 printf 'detect_harnesses = false\ndefault_harness = "mock"\n[harnesses.mock]\ncommand = ["%s/bin/harness"]\n' "$PWD" >near/config.toml
-for i in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >near/theme.toml
+printf '[theme]\n' >>near/config.toml
+for i in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do echo "base0$i = \"#e8e3d9\""; done | sed '1s/#.*"/#131a17"/' >>near/config.toml
 printf '#!/bin/sh\necho "$@" >>"%s/herdr"\n' "$PWD" >bin/herdr
 printf '#!/bin/sh\nprintf ", edited\\n" >>"$1"\n' >bin/pen
 printf '#!/bin/sh\n[ -e "%s/stuck" ] && exec sleep 30\nprintf "from the clipboard"\n' "$PWD" >bin/wl-paste
@@ -17,8 +18,8 @@ chmod +x bin/herdr bin/pen bin/wl-paste
 
 /// Opens viz in a terminal of its own, inside what it takes for a pane of Herdr's.
 priv const OPEN: str = r#"
-unset VIZ_THREAD VIZ_CONFIG NO_COLOR VISUAL TMUX
-export PATH=$PWD/bin:$PATH VIZ_DIR=$PWD/near XDG_RUNTIME_DIR=$PWD/run EDITOR=$PWD/bin/pen HERDR_ENV=1 HERDR_PANE_ID=w1:p1
+unset VIZ_THREAD VIZ_STATE VIZ_CONFIG NO_COLOR VISUAL TMUX
+export PATH=$PWD/bin:$PATH VIZ_STATE=$PWD/near VIZ_CONFIG=$PWD/near/config.toml XDG_RUNTIME_DIR=$PWD/run EDITOR=$PWD/bin/pen HERDR_ENV=1 HERDR_PANE_ID=w1:p1
 tmux -S mux -f /dev/null new-session -d -x 140 -y 34 -s app 'COLORTERM=truecolor exec viz'
 "#
 
@@ -72,7 +73,7 @@ priv fn Site.sitting(s: Site) -> Vec<str>
     let out: Vec<str> = [s.run(OPEN)]
     out.push(s.sees("All checks passed"))
     let painted = s.mux(["capture-pane", "-ept", "app"]).contains("48;2;19;26;23")
-    out.push(if painted { "" } else { "theme.toml was not painted" })
+    out.push(if painted { "" } else { "the theme in config.toml was not painted" })
     s.drag("All checks passed")
     out.push(s.sees("Copied"))
     s.press(["C-v"])

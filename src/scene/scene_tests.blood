@@ -1,0 +1,45 @@
+namespace viz.scene
+
+priv const CANONICAL: [str; 9] = ["conversation", "empty", "git-review", "limits-and-bots", "narrow", "pickers", "questions", "session", "working"]
+
+priv fn refusal(text: str) -> str needs { std.sys.Fs } {
+    try { let _ = read("test", ".", text)?; "" } catch { Error { message } => message }
+}
+
+test "the scenes in scenes/ load in order and hold what they are named for" {
+    provide { std.sys.Host } {
+        let paths = list("scenes")?
+        assert paths == ["scenes/$name.json" for name in CANONICAL]
+        for path in paths {
+            let a = load(path)?
+            assert path == "scenes/${a.name}.json" && a.model.current() is .Some
+            assert a.model.turns.is_empty() == (a.name == "empty") && a.narrow == (a.name == "narrow")
+            match a.name {
+                "conversation" => { assert a.images.len() == 1 && a.model.turns.len() == 2 && a.expanded.len() == 2 }
+                "questions" => { assert a.model.questions.len() == 3 && !a.model.waiting.is_empty() }
+                "working" | "session" => { assert a.model.running_since() is .Some && a.model.followup is .Some }
+                "git-review" => { assert a.review.list().len() == 8 && a.inspector is .Git }
+                "pickers" => { assert a.overlay is .Some(.Models) && a.catalogue.offers.len() == 4 }
+                "limits-and-bots" => {
+                    assert a.bots.len() == 2 && a.bot() is .Some(one) && !one.identity.is_empty() && !one.bot.schedules.is_empty()
+                    assert [q.label() for q in a.model.quotas] == ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"]
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+test "a scene says what is wrong with it" {
+    provide { std.sys.MemFs } {
+        assert refusal("{\"now_ms\":1,\"dir\":\"/\"}") == ""
+        assert refusal("{\"now_ms\":1,\n\"dri\":\"/\"}").starts_with("line 2: dri: ")
+        assert refusal("{\"now_ms\":1,\"dir\":\"/\",\"active\":4}") == "active: there is no thread 4"
+        assert refusal("{\"now_ms\":1,\"dir\":\"/\",\"inspector\":\"bot\"}") == "inspector: the active thread belongs to no bot"
+        assert refusal("{\"now_ms\":1,\"dir\":\"/\",\"images\":[{\"name\":\"a\"}]}") == "a: an image has either base64 or a path"
+        assert refusal("{\"now_ms\":1,\"dir\":\"/\",\"images\":[{\"name\":\"a\",\"base64\":\"aGk=\"}]}") == "a: not a picture"
+        std.sys.Fs.make_dir_all("/none")?
+        let missing = try { let _ = list("/none")?; "" } catch { Error { message } => message }
+        assert missing == "/none: no scenes there"
+    }
+}

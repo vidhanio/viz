@@ -1,0 +1,8 @@
+namespace viz.desktop
+
+priv fn tool(act: viz.tool.Act) -> viz.transcript.Entry { .Tool { id: acp.ToolCallId.new("x"), act: act.clone(), status: .Completed, output: .None, changes: [] } }
+
+test "a group of tools says what they came to" {
+    assert group_label([tool(.Read { path: "a" }), tool(.Read { path: "b" }), tool(.Run { command: "ls" }), tool(.Read { path: "a" })]) == "Explored 2 files · Ran 1 command"
+    assert group_label([tool(.Edit { paths: ["a", "b"] }), tool(.Write { path: "c" }), tool(.Search { words: "x" })]) == "Edited 3 files · Searched once"
+}

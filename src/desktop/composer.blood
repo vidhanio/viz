@@ -9,22 +9,22 @@ fn draw_composer(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let draft = s.model.active is .None
     let suggestions = s.inline_suggestions()
-    let width = std.num.min(if draft { 880.0f32 } else { DOCK_WIDTH }, s.center_width() - 32.0)
-    let pad = ui.Insets { left: 16.0, right: 16.0, bottom: 16.0 }
+    let width = std.num.min(DOCK_WIDTH, s.center_width() - 32.0)
+    let pad = ui.Insets { left: 16.0, right: 16.0, bottom: 16.0, top: if draft { 0.0 } else { 12.0 } }
     let wrap = ui.Box { h: if draft { .Fill } else { .Hug }, align: .Center, gap: 8.0, pad }
     v.col("comp_wrap", wrap) { mut v =>
         if !draft && !suggestions.is_empty() {
             draw_inline_autocomplete(mut v, suggestions, s.ac_cursor, t, width)
         }
-        let rim = if s.composer_focused { ui.Color.mix_srgb(t.border, t.text_muted, 0.10) } else { t.border }
+        let glow = v.spring("glow", if s.composer_focused { 1.0 } else { 0.0 }, motion.Token { enter: SPRING_POPOVER, exit: SPRING_POPOVER })
         let card = v.style(ui.Style {
             bg: .Some(t.surface_raised)
             border_w: 1.0
-            border: .Some(rim)
-            corners: .Squircle
+            border: .Some(ui.Color.mix_srgb(t.border, t.border_focus, 0.6 * glow))
+            corners: .Rounded
             radius: 10.0
             pad: ui.Insets.all(8.0)
-            shadow_blur: 8.0
+            shadow_blur: 14.0
             shadow_dy: 2.0
             shadow_alpha: if t.dark { 0.14 } else { 0.06 }
         })
@@ -42,134 +42,38 @@ fn draw_composer(mut v: ui.View<Msg>, s: App) {
     }
 }
 
-/// The most lines of a prompt in sight.
-priv const EDITOR_LINES: u64 = 9
-
-/// What a run of the prompt is.
-@derive(Copy, Eq, Show)
-priv enum Part { Written, Picked, Composing, Caret }
-
-/// The prompt in runs, with one that takes no room where the caret is.
-priv fn editor_runs(s: App) -> (Vec<viz.session.content.Run>, Vec<Part>) {
-    let text = s.editor.text()
-    let (from, to) = viz.session.edit.ends(s.editor.picked)
-    let caret = s.editor.caret()
-    let runs: Vec<viz.session.content.Run> = []
-    let parts: Vec<Part> = []
-    let add = [(text[..from].clone(), Part.Written), (text[from..to].clone(), .Picked), (text[to..].clone(), .Written)]
-    let at = 0u64
-    for i in 0..add.len() {
-        // The caret is on either end of what is picked.
-        if at == caret && !parts.contains(.Caret) {
-            if !s.ime_preedit.is_empty() { runs.push(viz.session.content.Run { text: s.ime_preedit.clone() }); parts.push(.Composing) }
-            if s.composer_focused { runs.push(viz.session.content.Run { text: "\r" }); parts.push(.Caret) }
-        }
-        if add[i].0.is_empty() { continue }
-        runs.push(viz.session.content.Run { text: add[i].0.clone() })
-        parts.push(add[i].1)
-        at += add[i].0.len()
-    }
-    (runs, parts)
-}
-
-/// The lines to show when there is no room for all of them: those up to the caret.
-priv fn lines_in_sight(lines: [Vec<Piece>], parts: [Part], most: u64) -> (u64, u64) {
-    let at = lines.find_index({ line => line.any({ piece => parts[piece.run] == .Caret }) }) ?? 0
-    let first = std.u64.saturating_sub(at + 1, most)
-    (first, std.num.min(lines.len(), first + most))
-}
-
-priv fn draw_editor_line(mut v: ui.View<Msg>, ix: u64, line: [Piece], parts: [Part], t: Theme) {
-    let written = v.style(ui.Style { font: font_body(), color: .Some(t.text_strong) })
-    let picked = v.style(ui.Style { font: font_body(), color: .Some(t.text_strong), bg: .Some(t.accent_soft) })
-    let composing = v.style(ui.Style { font: font_body(), color: .Some(t.accent) })
-    v.row_ix(ix, ui.Box { h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
-        for i in 0..line.len() {
-            match parts[line[i].run] {
-                .Caret => draw_caret(mut v, "caret", t)
-                .Written => v.text("p-$i", line[i].text, written)
-                .Picked => v.text("p-$i", line[i].text, picked)
-                .Composing => v.text("p-$i", line[i].text, composing)
-            }
-        }
-    }
-}
-
-priv fn draw_caret(mut v: ui.View<Msg>, key: str, t: Theme) {
-    let ink = v.style(ui.Style { bg: .Some(t.text), corners: .Sharp })
-    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: ink })
-}
-
-priv fn draw_editor_surface(mut v: ui.View<Msg>, s: App, menu_below: bool, width: f32) {
-    let t = s.theme
-    let text = s.editor.text()
-    let empty = text.is_empty() && s.ime_preedit.is_empty()
-    let advances = measure_advances(mut v)
-    v.col("editor_box", ui.Box { min_h: 38.0, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0 } }) { mut v =>
-        if empty {
-            let hint = if s.model.active is .None { "Ask anything, / for commands, @ for files…" } else { "Follow up, / for commands, @ for files…" }
-            let st = v.style(ui.Style { font: font_body(), color: .Some(t.text_faint) })
-            v.row("empty", ui.Box { h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
-                if s.composer_focused { draw_caret(mut v, "caret", t) }
-                v.text("hint", hint, st)
-            }
-        } else {
-            let (runs, parts) = editor_runs(s)
-            let lines = flow_runs(runs, advances, width - 16.0)
-            let most = if menu_below && v.height() < 820.0 { 3u64 } else { EDITOR_LINES }
-            let (first, end) = lines_in_sight(lines, parts, most)
-            for li in first..end { draw_editor_line(mut v, li, lines[li], parts, t) }
-        }
-    }
-    v.on_input(|move ev| -> ui.Reply<Msg> {
-        match ev.kind {
-            .Down { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => .Send(.ComposerInput(move ev))
-            .Key { key, .. } => {
-                // Let window-level Cmd/Ctrl shortcuts (K, P, N, B, G, R, T, W, Q, Tab) and Shift+Tab pass up cleanly.
-                let accel = ev.mods.ctrl || ev.mods.cmd
-                let global = match key {
-                    .Tab => accel || ev.mods.shift
-                    .Char { ch } if accel => ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q'
-                    _ => false
-                }
-                if global { .Pass } else { .Send(.ComposerInput(move ev)) }
-            }
-            _ => .Pass
-        }
-    })
-}
-
 priv fn draw_composer_bar(mut v: ui.View<Msg>, s: App, width: f32) {
     let t = s.theme
     let running = s.model.running_since() is .Some
     let queue = running && !s.editor.is_empty()
-    let usage = s.model.summary().usage
-    let compact = width < 540.0
     let controls = if queue { 136.0f32 } else { 28.0f32 }
-    let meter = if usage is .None { 0.0f32 } else if compact { 48.0f32 } else { 96.0f32 }
-    let effort = s.setting_label(viz.settings.EFFORT)
     let mode = s.setting_label(viz.settings.MODE)
-    let extras = (if effort is .Some { 1.0f32 } else { 0.0f32 }) + (if mode is .Some { 1.0f32 } else { 0.0f32 })
-    let avail = width - controls - meter - 12.0
-    let model_room = if extras > 0.0 { avail * 0.55 } else { avail }
-    let other_room = if extras > 0.0 { (avail - model_room) / extras } else { avail }
-    let harness = viz.session.client.thread_harness(s.model, s.preferred)
+    // Beside the submit button there are the two for what goes in the prompt, and the gaps.
+    let avail = width - controls - 78.0
+    let model_room = if mode is .Some { avail * 0.68 } else { avail }
     v.row("bar", ui.Box { gap: 4.0, align: .Center }) { mut v =>
         v.row("left", ui.Box { gap: 2.0, align: .Center }) { mut v =>
-            prompt_selector(mut v, "model", s.model_selector_label(), .Model, s, model_room, .None, harness)
-            if effort is .Some(e) { prompt_selector(mut v, "effort", e, .Effort, s, other_room) }
-            if mode is .Some(m) { prompt_selector(mut v, "mode", m, .Mode, s, other_room) }
+            lucide_btn(mut v, "plus", .Plus, s.popup is .Compose, t, .Popup(.Compose))
+            v.describe_click_label("Add to the prompt")
+            model_selector(mut v, s, model_room)
+            if mode is .Some(m) { prompt_selector(mut v, "mode", m, "", .Mode, s, avail - model_room) }
         }
         v.row("right", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-            if usage is .Some(ctx) && viz.session.client.context_percent(ctx) is .Some(pct) {
-                let color = if pct >= viz.session.client.NEARLY_FULL_PERCENT { t.danger } else { t.text_muted }
-                let st = v.style(ui.Style { font: font_meta(), color: .Some(color) })
-                v.text("ctx", if compact { "$pct%" } else { "$pct% · ${viz.session.count(ctx.size)}" }, st)
-            }
+            lucide_btn(mut v, "attach", .Paperclip, false, t, .BrowseFiles)
+            v.describe_click_label("Attach a file")
             if queue { lucide_ghost_btn(mut v, "stop", .Square, "Stop", false, t, .StopTurn) }
             draw_submit(mut v, s, running && !queue, queue)
         }
     }
+}
+
+/// Who answers, and how hard it thinks. Both are chosen in one place.
+priv fn model_selector(mut v: ui.View<Msg>, s: App, room: f32) {
+    prompt_selector(mut v, "model", s.model_label(), s.effort_label() ?? "", .Model, s, room, .None, viz.session.client.thread_harness(s.model, s.preferred))
+    // Those who can't see the mark are told the harness by name.
+    let effort = s.effort_label()
+    let who = viz.session.client.model_selector_label(s.model, s.preferred, viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh))
+    v.describe_click_label(if effort is .Some(e) { "$who · $e" } else { who })
 }
 
 /// Fit a single line, keeping whole grapheme clusters even in paths and model names.
@@ -179,53 +83,66 @@ priv fn prompt_label(mut v: ui.View<Msg>, text: str, room: f32, font: ui.Font, c
     ui.tokens.fit(text, cells, cut)
 }
 
-priv fn prompt_selector(mut v: ui.View<Msg>, key: str, label: str, cmd: viz.session.client.Command,
+/// The names of a model and an effort in `room`. The model gives way first, then the effort goes altogether.
+fn model_and_effort(mut v: ui.View<Msg>, model: str, effort: str, room: f32) -> (str, str) {
+    if effort.is_empty() { return (prompt_label(mut v, model, room, font_ui_medium(), .Middle), "") }
+    let tail = " · $effort"
+    let left = room - v.measure_text(tail, font_ui_medium())
+    if left < 48.0 { return (prompt_label(mut v, model, room, font_ui_medium(), .Middle), "") }
+    (prompt_label(mut v, model, left, font_ui_medium(), .Middle), tail)
+}
+
+priv fn prompt_selector(mut v: ui.View<Msg>, key: str, label: str, more: str, cmd: viz.session.client.Command,
                         s: App, room: f32, icon: Option<Lucide> = .None, harness: Option<viz.types.HarnessName> = .None) {
     let t = s.theme
     let chevron = room >= 82.0
     let inset = if chevron { 7.0f32 } else { 4.0f32 }
     let mark = if harness is .Some { SIZE_SELECTOR + 4.0 } else { 0.0 }
-    let chrome = 2.0 * inset + (if chevron { 17.0 } else { 0.0 }) + (if icon is .Some { 18.0 } else { 0.0 }) + mark
-    let shown = prompt_label(mut v, label, room - chrome, font_ui_medium(), .Middle)
+    let chrome = 2.0 * inset + (if chevron { 18.0 } else { 0.0 }) + (if icon is .Some { 18.0 } else { 0.0 }) + mark
+    let wash = pressable(mut v, key, ui.Color.clear(), t.hover)
+    let (shown, tail) = model_and_effort(mut v, label, more, room - chrome)
     let st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.selected)
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(inset, 0.0)
         clip_children: true
+        ..wash
     })
-    let color = if cmd == .Model { t.text_strong } else { t.text_muted }
-    let txt = v.style(ui.Style { font: font_ui_medium(), color: .Some(color), inherit_hover: true, hover_color: .Some(t.text_strong) })
+    let quiet = ui.Style { font: font_ui_medium(), color: .Some(t.text_muted), inherit_hover: true, hover_color: .Some(t.text_strong) }
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center, style: st }) { mut v =>
         if harness is .Some(h) { harness_mark(mut v, "mark", s, h.clone(), SIZE_SELECTOR) }
-        if icon is .Some(ic) { lucide_icon(mut v, "ic", ic, 14.0, t.text_muted) }
-        v.text("lbl", shown, txt)
-        if chevron { lucide_icon(mut v, "car", .ChevronDown, 13.0, t.text_faint) }
+        if icon is .Some(ic) { lucide_icon(mut v, "ic", ic, .Muted, t) }
+        v.row("words", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("lbl", shown, v.style(ui.Style { color: .Some(if cmd == .Model { t.text_strong } else { t.text_muted }), ..quiet }))
+            if !tail.is_empty() { v.text("more", tail, v.style(quiet)) }
+        }
+        if chevron { lucide_icon(mut v, "car", .ChevronDown, .Faint, t) }
     }
     v.on_click(.RunCommand(cmd))
-    v.describe_click_label(label)
+    v.describe_click_label(if more.is_empty() { label.clone() } else { "$label · $more" })
 }
 
 priv fn draw_submit(mut v: ui.View<Msg>, s: App, stop: bool, queue: bool) {
     let t = s.theme
     let idle = !stop && s.editor.is_empty() && s.model.followup is .None
+    let key = if stop { "stop" } else { "send" }
+    let rest = if idle { ui.Color.mix_srgb(t.surface_raised, t.text, 0.42) } else { t.text }
+    let wash = pressable(mut v, key, rest, if stop { t.danger } else { t.text_strong })
     let st = v.style(ui.Style {
-        bg: .Some(if idle { ui.Color.mix_srgb(t.surface_raised, t.text, 0.42) } else { t.text })
-        hover_bg: .Some(if stop { t.danger } else { t.text_strong })
         pressed_bg: .Some(t.text_muted)
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(if queue { 9.0 } else { 0.0 }, 0.0)
+        ..wash
     })
     let w: ui.Sizing = if queue { .Hug } else { .Fixed { pt: 28.0 } }
     let label = if stop { "Stop" } else if queue { "Queue" } else { "Send" }
-    v.row(if stop { "stop" } else { "send" }, ui.Box { w, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         if queue {
             v.text("lbl", label, v.style(ui.Style { font: font_ui_medium(), color: .Some(t.canvas) }))
         } else {
-            lucide_icon(mut v, "ic", if stop { .Square } else { .ArrowUp }, 16.0, t.canvas, 2.2)
+            lucide_icon(mut v, "ic", if stop { .Square } else { .ArrowUp }, .Inverse, t, .Large)
         }
     }
     v.on_click(if stop { .StopTurn } else { .Send { hurry: false } })
@@ -240,7 +157,7 @@ priv fn draw_attachments(mut v: ui.View<Msg>, s: App, width: f32) {
     let card = v.style(ui.Style {
         bg: .Some(t.surface)
         hover_bg: .Some(t.hover)
-        corners: .Squircle
+        corners: .Rounded
         radius: 6.0
         pad: ui.Insets.xy(8.0, 0.0)
         clip_children: true
@@ -273,7 +190,7 @@ priv fn draw_attachment(mut v: ui.View<Msg>, i: u64, target: viz.protocol.Target
                 v.text("hint", ui.tokens.fit(hint, 18, .Left), v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) }))
             }
         }
-        lucide_icon(mut v, "remove", .X, 12.0, t.text_muted)
+        lucide_icon(mut v, "remove", .X, .Muted, t, .Small)
     }
     v.on_click(.RemoveAttachment(i))
     v.describe_click_label("Remove $label")
@@ -285,29 +202,30 @@ priv fn draw_inline_autocomplete(mut v: ui.View<Msg>, items: [viz.session.client
     let start = std.u64.saturating_sub(active + 1, shown)
     let menu = v.style(ui.Style {
         bg: .Some(t.surface_raised)
-        corners: .Squircle
+        corners: .Rounded
         radius: 10.0
         pad: ui.Insets.all(6.0)
         shadow_blur: 12.0
         shadow_dy: 3.0
         shadow_alpha: if t.dark { 0.22 } else { 0.10 }
+        ..appearing(SPRING_POPOVER, 4.0)
     })
     let title = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_strong) })
     let hint = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
     v.col("ac_card", ui.Box { max_w: width, style: menu }) { mut v =>
         for i in start..start + shown {
             let item = items[i]
+            let wash = pressable(mut v, "ac-$i", if i == active { t.selected } else { ui.Color.clear() }, if i == active { t.selected } else { t.hover })
             let row = v.style(ui.Style {
-                bg: .Some(if i == active { t.selected } else { ui.Color.clear() })
-                hover_bg: .Some(if i == active { t.selected } else { t.hover })
-                corners: .Squircle
+                corners: .Rounded
                 radius: 6.0
                 pad: ui.Insets.xy(8.0, 0.0)
                 clip_children: true
+                ..wash
             })
             v.row("ac-$i", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row }) { mut v =>
                 let file = item.choice is .File
-                lucide_icon(mut v, "ic", if file { .Folder } else { .Command }, 14.0, t.text_muted)
+                lucide_icon(mut v, "ic", if file { .File } else { .Terminal }, .Muted, t)
                 let name = prompt_label(mut v, item.title, width - 52.0, font_ui_medium(), .Middle)
                 v.text("t", name, title)
                 let room = width - 60.0 - v.measure_text(name, font_ui_medium())

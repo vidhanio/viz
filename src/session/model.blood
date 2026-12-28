@@ -229,7 +229,7 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
         .CatalogueChanged { .. } => .Unchanged
         .Usage { quotas } => { s.quotas = quotas.clone(); .Threads }
         .Did { .. } => .Unchanged
-        .TimersChanged => .Unchanged
+        .TimersChanged | .Bots => .Unchanged
     }
 }
 

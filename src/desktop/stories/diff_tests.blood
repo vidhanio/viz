@@ -81,7 +81,7 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
             let scene = diff_story_render(mut app)
             let root = ui.key("root").child("workspace").child("inspector").child("git_root")
             let body = root.child("git_body")
-            let files_id = body.child("files")
+            let files_id = body.child("nav").child("files")
             let card_id = body.child("diff_card")
             let header_id = card_id.child("dh")
             let rows_id = card_id.child("diff_rows")
@@ -123,5 +123,48 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
             assert full.rect_of(rows_id.child("dr-279")) is .Some(_)
             assert full.rect_of(limit_id) is .Some(_)
         }
+    }
+}
+
+test "desktop review closes directories, filters files, opens folds and puts old beside new" {
+    provide { std.sys.Host } {
+        let app = scene_app(viz.scene.load("scenes/git-review.json")?, viz.theme.Palette.standard(), 1440.0, 920.0)
+        let same = std.text.join([" line $n" for n in 1u64..31], "\n")
+        app.review.shown = .Change(viz.change.Change {
+            files: [viz.change.File { path: "src/ui/a.ts", added: 1, removed: 1 }, viz.change.File { path: "src/ui/b.ts", added: 1 }, viz.change.File { path: "top.ts", added: 1 }]
+            patch: "diff --git a/src/ui/a.ts b/src/ui/a.ts\n--- a/src/ui/a.ts\n+++ b/src/ui/a.ts\n@@ -1,31 +1,31 @@\n$same\n-const old = 1\n+const now = 1\n"
+        })
+        app.review.cursor = 0
+        let sink = ui.Cmds.new<Msg>()
+        let body = ui.key("root").child("workspace").child("inspector").child("git_root").child("git_body")
+        let files = body.child("nav").child("files")
+        let rows = body.child("diff_card").child("diff_rows")
+
+        let scene = diff_story_render(mut app)
+        assert scene.rect_of(files.child("dir-src/ui")) is .Some && scene.rect_of(files.child("row-1")) is .Some
+        // 27 unchanged lines are one row, before the three beside the edit.
+        assert scene.rect_of(rows.child("dr-5")) is .Some && scene.rect_of(rows.child("dr-6")) is .None
+        let .Some(fold) = scene.rect_of(rows.child("dr-0")) else { assert false; return }
+        diff_story_input(mut scene, mut app, ui.Input.Down { x: fold.x + 60.0, y: fold.y + fold.h * 0.5 })
+        diff_story_input(mut scene, mut app, ui.Input.Up { x: fold.x + 60.0, y: fold.y + fold.h * 0.5 })
+        assert app.review.expanded_folds.len() == 1 && app.editor.is_empty()
+        assert diff_story_render(mut app).rect_of(rows.child("dr-31")) is .Some
+
+        // Side by side needs room, and the edit takes one row then.
+        update(mut app, .ToggleSplitDiff, mut sink)
+        assert diff_story_render(mut app).rect_of(rows.child("dr-31")) is .Some
+        update(mut app, .ToggleInspectorFull, mut sink)
+        let wide = diff_story_render(mut app)
+        let edit = rows.child("ds-30")
+        let (left, right) = (wide.rect_of(edit.child("old-side")), wide.rect_of(edit.child("new-side")))
+        assert left is .Some(l) && right is .Some(r) && l.y == r.y && l.x < r.x && l.w == r.w
+        assert wide.rect_of(rows.child("ds-31")) is .None
+
+        update(mut app, .ToggleReviewDir("src/ui"), mut sink)
+        let closed = diff_story_render(mut app)
+        assert closed.rect_of(files.child("dir-src/ui")) is .Some && closed.rect_of(files.child("row-1")) is .None && closed.rect_of(files.child("row-2")) is .Some
+        update(mut app, .ReviewFilter("b.ts"), mut sink)
+        let found = diff_story_render(mut app)
+        assert found.rect_of(files.child("row-1")) is .Some && found.rect_of(files.child("row-2")) is .None
     }
 }

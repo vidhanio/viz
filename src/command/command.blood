@@ -49,6 +49,49 @@ pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
             if !refused.is_empty() { fail no(std.text.join(refused, "; ")) }
         }
         .Watch => watch()?
+        .Bot { action: .New { name, harness, workspace, identity, memory, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, schedule } } => {
+            let discord = parse_bot_discord(
+                .None, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, false,
+            )?
+            let schedules = parse_bot_schedules(schedule)?
+            let spec = viz.protocol.BotSpec {
+                name: name.clone(),
+                harness: harness.clone(),
+                workspace: workspace.clone(),
+                enabled: !disabled,
+                identity: identity.clone(),
+                memory: memory.clone(),
+                discord,
+                keep_token: false,
+                schedules,
+            }
+            emit(viz.client.Daemon.ask(.CreateBot { spec })?, .None, json)?
+        }
+        .Bot { action: .Edit { name, harness, workspace, identity, memory, enabled, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord, schedule, clear_schedules } } => {
+            if enabled && disabled { fail Refused { why: "choose --enabled or --disabled, not both" } }
+            let existing = match viz.client.Daemon.ask(.Bot { name: name.clone() })? {
+                .Bot { bot, .. } => bot
+                .Refused { why } => fail no(why)
+                _ => fail Refused { why: "could not read bot $name" }
+            }
+            let next_enabled = if enabled { true } else if disabled { false } else { existing.enabled }
+            let next_discord = parse_bot_discord(
+                existing.discord, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord,
+            )?
+            let next_schedules = if clear_schedules { [] } else if !schedule.is_empty() { parse_bot_schedules(schedule)? } else { existing.schedules }
+            let spec = viz.protocol.BotSpec {
+                name: name.clone(),
+                harness: if harness is .Some { harness.clone() } else { .Some(existing.harness) },
+                workspace: if workspace is .Some { workspace.clone() } else { .Some(existing.workspace) },
+                enabled: next_enabled,
+                identity: identity.clone(),
+                memory: memory.clone(),
+                discord: next_discord,
+                keep_token: true,
+                schedules: next_schedules,
+            }
+            emit(viz.client.Daemon.ask(.UpdateBot { spec })?, .None, json)?
+        }
         .Pr { title: .None, body, draft, seen, thread } => {
             let seen: Option<viz.git.Seen> = if seen is .Some(_) { seen.clone() } else {
                 match viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? {
@@ -273,14 +316,119 @@ priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> 
             out
         }
         .Usage { quotas } => if quotas.is_empty() { ["# no provider has said how much is used"] } else { [quota_line(q)? for q in quotas] }
+        .Bots { bots } => [bot_line(b) for b in bots]
+        .Bot { bot, identity, memory } => bot_detail_lines(bot, identity, memory)
         .Refused { why } => fail no(why)
         .Diff { .. } | .Found { .. } | .Done | .Calling { .. } => []
     }
 }
 
+priv fn bot_line(b: viz.protocol.Bot) -> str {
+    let state = if b.enabled { "active" } else { "paused" }
+    let disc = if b.problem is .Some(why) { "error: ${safe(why)}" }
+        else if b.discord_connected { "discord" }
+        else if b.discord is .Some { "discord (paused)" }
+        else { "-" }
+    let sched = if b.schedules.is_empty() { "-" } else { "${b.schedules.len()} schedules" }
+    let thread = if b.thread is .Some(id) { "$id" } else { "-" }
+    "${b.name}\t$state\t${b.harness}\t${safe(b.workspace)}\t$disc\t$sched\t$thread"
+}
+
+priv fn bot_detail_lines(b: viz.protocol.Bot, identity: str, memory: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "bot\t${b.name}",
+        "state\t${if b.enabled { "active" } else { "paused" }}",
+        "harness\t${b.harness}",
+        "workspace\t${safe(b.workspace)}",
+        "thread\t${if b.thread is .Some(id) { "$id" } else { "-" }}",
+    ]
+    if b.discord is .Some(d) {
+        let token_desc = match d.token {
+            .Env { name } => "env:$name"
+            .File { path } => "file:$path"
+            .Inline { .. } => "inline:(stored)"
+        }
+        out.push("discord\t${if b.discord_connected { "connected" } else { "configured" }}\t$token_desc\tusers=${d.users.len()}\tchannels=${d.channels.len()}")
+    }
+    if b.problem is .Some(why) { out.push("problem\t${safe(why)}") }
+    for s in b.schedules { out.push("schedule\t${safe(s.name)}\t${s.cron}\t${safe(s.prompt)}") }
+    if !std.text.trim(identity).is_empty() {
+        out.push("--- IDENTITY.md ---")
+        out.push(safe(std.text.trim_end(identity)))
+    }
+    if !std.text.trim(memory).is_empty() {
+        out.push("--- MEMORY.md ---")
+        out.push(safe(std.text.trim_end(memory)))
+    }
+    out
+}
+
+priv fn parse_bot_schedules(raw: [str]) -> Vec<viz.protocol.BotSchedule> fails { Refused } {
+    let out: Vec<viz.protocol.BotSchedule> = []
+    for item in raw {
+        let parts = std.text.splitn(item, "=", 3)
+        if parts.len() != 3 { fail Refused { why: "write --schedule as NAME=CRON=PROMPT" } }
+        let cron = viz.timer.Cron.parse(parts[1]) catch { e => fail Refused { why: "schedule \"${parts[0]}\": ${e.message()}" } }
+        out.push(viz.protocol.BotSchedule { name: parts[0].clone(), cron, prompt: parts[2].clone() })
+    }
+    out
+}
+
+priv fn parse_bot_discord(
+    existing: Option<viz.protocol.BotDiscord>,
+    token_env: Option<str>,
+    token_file: Option<str>,
+    token_inline: Option<str>,
+    users_raw: [str],
+    channels_raw: [str],
+    gateway: Option<str>,
+    api: Option<str>,
+    clear: bool,
+) -> Option<viz.protocol.BotDiscord> fails { Refused } {
+    if clear { return .None }
+    let token_count: u64 = (if token_env is .Some { 1u64 } else { 0u64 })
+        + (if token_file is .Some { 1u64 } else { 0u64 })
+        + (if token_inline is .Some { 1u64 } else { 0u64 })
+    if token_count > 1u64 {
+        fail Refused { why: "choose only one of --discord-token-env, --discord-token-file, or --discord-token" }
+    }
+    let any_discord = token_count > 0u64 || !users_raw.is_empty() || !channels_raw.is_empty() || gateway is .Some || api is .Some
+    if !any_discord { return existing.clone() }
+    let token: viz.protocol.BotToken = match (token_env, token_file, token_inline) {
+        (.Some(name), _, _) => .Env { name: name.clone() }
+        (_, .Some(path), _) => .File { path: path.clone() }
+        (_, _, .Some(value)) => .Inline { value: value.clone() }
+        _ => match existing {
+            .Some(old) => old.token.clone()
+            .None => fail Refused { why: "provide --discord-token-env, --discord-token-file, or --discord-token" }
+        }
+    }
+    let users: Vec<discord.UserId> = if !users_raw.is_empty() {
+        let parsed: Vec<discord.UserId> = []
+        for u in users_raw {
+            parsed.push(discord.UserId.from_str(u) catch { _ => fail Refused { why: "\"$u\" is not a Discord user id" } })
+        }
+        parsed
+    } else if existing is .Some(old) {
+        old.users.clone()
+    } else { [] }
+    let channels: Vec<discord.ChannelId> = if !channels_raw.is_empty() {
+        let parsed: Vec<discord.ChannelId> = []
+        for c in channels_raw {
+            parsed.push(discord.ChannelId.from_str(c) catch { _ => fail Refused { why: "\"$c\" is not a Discord channel id" } })
+        }
+        parsed
+    } else if existing is .Some(old) {
+        old.channels.clone()
+    } else { [] }
+    let next_gateway: Option<str> = if gateway is .Some { gateway.clone() } else if existing is .Some(old) { old.gateway.clone() } else { .None }
+    let next_api: Option<str> = if api is .Some { api.clone() } else if existing is .Some(old) { old.api.clone() } else { .None }
+    .Some(viz.protocol.BotDiscord { token, users, channels, gateway: next_gateway, api: next_api })
+}
+
 /// How much of a subscription is used, when that starts over, and when the provider said so.
 priv fn quota_line(q: viz.usage.Quota) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let name = if q.provider is .Opencode { "OpenCode Go" } else { q.label() }
+    let name = q.label()
     let rows: Vec<str> = ["$name · as of ${local_time(q.updated_at)?}"]
     for (span, w) in q.meters() {
         let n = (w.used_percent + 2) / 5
@@ -493,6 +641,7 @@ fn turn_text(model: viz.session.Model, n: u64) -> str {
             .Discord { action, outcome, .. } => discord_text(action, outcome)
             .Said { text } => "→ owner: $text"
             .Told { bot, text } => "→ $bot: $text"
+            .Question { .. } => if viz.session.client.answered_question(entry) is .Some(q) { "- ${viz.session.client.question_summary(q)}" } else { continue }
         })
     }
     match past.turn.ending {

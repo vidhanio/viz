@@ -6,21 +6,17 @@ namespace viz.desktop
 /// Default and minimum window sizes in points.
 priv const DEFAULT_W: f32 = 1440.0
 priv const DEFAULT_H: f32 = 920.0
-priv const MIN_W: f32 = 820.0
+priv const MIN_W: f32 = 760.0
 priv const MIN_H: f32 = 560.0
 
 /// Opens the native desktop window connected to `viz.client.Daemon`.
-/// When `headless` is true (via `--headless-render PATH`), synchronizes initial state before
-/// the first frame so the offscreen PNG is fully populated.
 pub fn open(
     dir: str,
     palette: viz.theme.Palette,
     theme_note: Option<str> = .None,
-    screenshot: Option<str> = .None,
-    view: Option<str> = .None,
     initial_thread: Option<viz.types.ThreadId> = .None,
 ) -> u8
-    needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock, std.tasks.Tasks }
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
     fails { viz.client.Error }
 {
     let app = App.new(dir, palette, theme_note)
@@ -40,18 +36,7 @@ pub fn open(
     if (try viz.client.Daemon.ask(.Timers)) is .Ok(timers) {
         update(mut app, .Answered { request: .Timers, after: .Nothing, reply: .Ok(timers) }, mut sink)
     }
-    if view is .Some(v) {
-        if v == "git" { update(mut app, .SetInspector(.Git), mut sink) }
-        else if v == "session" { update(mut app, .SetInspector(.Session), mut sink) }
-        else if v == "new" { update(mut app, .NewThread, mut sink) }
-        else if v == "palette" { update(mut app, .OpenPalette, mut sink) }
-        else if v == "model" { update(mut app, .OpenMenu(.Models), mut sink) }
-    }
-    // Synchronously flush the first thread's `.Show` (and Git diff when requested) before opening.
-    if screenshot is .Some {
-        flush_sync(mut app)
-    }
-
+    app.enqueue(.Bots)
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
     // Separate interactive FIFO lane, slow Git/hook lane, and dedicated image fetch/decode lane
@@ -67,25 +52,31 @@ pub fn open(
     defer runner.close()
     runner.set_quit_policy(.LastWindowClosed)
 
+    // Workers never touch the window host. They write a byte here, and the shell watches the other end.
+    let (woken, waker) = std.os.unix_pair_nonblocking() catch { std.os.Errno { .. } => return 2u8 }
+    defer std.os.close_quiet(move woken)
+    defer std.os.close_quiet(move waker)
+    let woken_fd = woken.borrow().raw_fd()
+    let waker_fd = waker.borrow().raw_fd()
+
     let exit_code: u8 = 0u8
     scope {
-        let listener = fork { run_stream(inbox) }
-        let fast_worker = fork { run_errands(fast_errands, inbox) }
-        let slow_worker = fork { run_errands(slow_errands, inbox) }
-        let image_worker = fork { run_errands(image_errands, inbox) }
+        let listener = fork { run_stream(inbox, waker_fd) }
+        let fast_worker = fork { run_errands(fast_errands, inbox, waker_fd) }
+        let slow_worker = fork { run_errands(slow_errands, inbox, waker_fd) }
+        let image_worker = fork { run_errands(image_errands, inbox, waker_fd) }
 
-        let rendered_after_upload = 0u64
         let focused_initial = false
-        while runner.next(mut app, declare_shell, draw_window, update) {
-            if runner.open_error_count() > 0u64 {
-                exit_code = 2u8
-                break
-            }
-            if !focused_initial && screenshot is .None {
+        let term_sess: Option<ui.terminal.LocalSession> = .None
+        while runner.next(mut app, { s, sh => declare_shell(s, woken_fd, terminal_session_fd(term_sess), mut sh) }, draw_window, update) {
+            if runner.open_error_count() > 0u64 { break }
+            if !focused_initial {
                 focused_initial = true
                 let _ = runner.send(mut app, ui.app.MAIN, .FocusComposer, update)
             }
             app.now = now_moment()
+            // Quiet the wake before reading the inbox, so a message sent in between wakes the next turn.
+            drain_wakes(woken)
             drain_inbox(inbox, mut app, mut runner)
             for errand in std.mem.take(mut app.errands) {
                 match errand {
@@ -94,30 +85,30 @@ pub fn open(
                     _ => { let _ = fast_errands.send(errand.clone()) }
                 }
             }
+            if app.inspector is .Terminal {
+                app.sync_terminal_size(app.inspector_width(), std.num.max(80.0f32, app.viewport.h - 100.0))
+            }
+            term_sess = step_terminal_session(move term_sess, mut app, mut runner)
+            if app.terminal.pane.has_pending_media_sync() {
+                let _ = runner.with_window(ui.app.MAIN) { mut win => app.terminal.pane.sync_gpu_media(mut win) }
+            }
+            sync_pointer(mut app, mut runner)
             sync_clipboard(mut app, mut runner)
             let uploaded = sync_images(mut app, mut runner)
+            let _ = sync_tail(mut app, mut runner)
             if uploaded {
-                rendered_after_upload = 0
                 let _ = runner.send(mut app, ui.app.MAIN, .ImagesUploaded, update)
             }
-            if screenshot is .Some(path) {
-                if !uploaded && app.images.pending.is_empty() && app.images.inflight.is_empty() && app.marks.pending.is_empty() {
-                    rendered_after_upload += 1
-                    if rendered_after_upload >= 2u64 {
-                        let ok = false
-                        let _ = runner.with_window(ui.app.MAIN) { mut win =>
-                            ok = win.screenshot(path)
-                        }
-                        if !ok { exit_code = 1u8 }
-                        runner.request_quit()
-                        break
-                    }
-                }
-            }
         }
+        close_terminal_session(move term_sess)
+        if runner.open_error_count() > 0u64 { exit_code = 2u8 }
         app.images.retire_all()
         app.marks.retire_all()
         let _ = sync_images(mut app, mut runner)
+        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+            app.theme.icons.release(mut win)
+            app.terminal.pane.release_gpu_media(mut win)
+        }
 
         inbox.close()
         fast_errands.close()
@@ -138,28 +129,7 @@ priv fn is_slow_errand(e: Errand) -> bool {
     }
 }
 
-/// Synchronously runs queued errands for up to 4 rounds (used to populate headless screenshots & tests).
-fn flush_sync(mut app: App) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    for _ in 0..4u64 {
-        let batch = std.mem.take(mut app.errands)
-        if batch.is_empty() { break }
-        for errand in batch {
-            match errand {
-                .Ask { request, after, seq } => {
-                    let reply = try viz.client.Daemon.ask(request)
-                    update(mut app, .Answered { request: request.clone(), after, seq, reply }, mut sink)
-                }
-                .FetchImage { digest } => {
-                    let outcome = fetch_and_decode_image(digest)
-                    update(mut app, .ImageDecoded { digest: digest.clone(), outcome }, mut sink)
-                }
-            }
-        }
-    }
-}
-
-priv fn declare_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+priv fn declare_shell(s: App, woken_fd: i32, term_fd: Option<i32>, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(DEFAULT_W, DEFAULT_H)
@@ -169,21 +139,36 @@ priv fn declare_shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     sh.window_with(ui.app.MAIN, s.window_title(), spec)
     sh.on_change(|info| Msg.WindowChanged(info))
-    // Tick faster while work is active, gently while idle.
-    let pace = if s.model.running_since() is .Some || s.doing is .Some || s.git_in_flight || s.creating_draft is .Some {
-        std.time.millis(120)
-    } else {
-        std.time.millis(500)
+    sh.fd(woken_fd, .Noop)
+    if term_fd is .Some(fd) { sh.fd(fd, .Noop) }
+    if s.model.running_since() is .Some || s.inspector is .Session && s.model.background is .Some {
+        sh.every("elapsed", std.time.millis(1000), .Tick)
+    } else if s.sidebar_open && !s.model.quotas.is_empty() || s.inspector is .Session && !s.model.timers.is_empty() {
+        sh.every("countdown", std.time.millis(60_000), .Tick)
     }
-    sh.every("pulse", pace, .Tick)
+    if !s.toasts.is_empty() { sh.every("toasts", std.time.millis(TOAST_BEAT_MS.to_i64()), .ToastBeat) }
+    if s.composer_focused && s.window_focused && s.picker is .None && s.caret_beats < CARET_BEATS {
+        sh.every("caret", std.time.millis(CARET_BEAT_MS), .CaretBeat)
+    }
+    if s.review.stale && s.inspector is .Git && !s.git_in_flight {
+        sh.every("refresh", std.time.millis(250), .Tick)
+    }
+    if s.inspector is .Terminal && s.window_focused {
+        sh.every("terminal", std.time.millis(250), .TerminalTick)
+    }
 }
 
-priv fn draw_window(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) {
+fn draw_window(_id: ui.app.Main, s: App, mut v: ui.View<Msg>) {
     draw(s, mut v)
 }
 
 priv fn now_moment() -> viz.types.Moment needs { std.sys.Clock } {
     viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+}
+
+fn drain_wakes(woken: std.os.Fd) needs { std.os.Libc } {
+    let bytes: [u8; 64] = [0u8; 64]
+    while (try woken.read(mut bytes)) is .Ok(n) && n == 64 {}
 }
 
 priv fn drain_inbox(inbox: std.sync.Channel<Msg>, mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
@@ -197,6 +182,35 @@ priv fn drain_inbox(inbox: std.sync.Channel<Msg>, mut app: App, mut runner: ui.a
             .Err(_) => break
         }
     }
+    if n == 64 { runner.wake_now() }
+}
+
+fn pointer_cursor(scene: ui.Scene<Msg>) -> ui.PointerCursor {
+    let hover = scene.hovered()
+    let drag = scene.drag_id()
+    let workspace = ui.key("root").child("workspace")
+    for name in ["sb_split", "insp_split"] {
+        let id = workspace.child(name)
+        if drag == id || hover == id { return .ResizeEW }
+    }
+    if hover == composer_id() { return .Text }
+    if scene.control(hover) is .Some(hit) {
+        if hit.target.action == ui.engine.Action.Field.to_u32() { return .Text }
+        if hit.target.action == ui.engine.Action.Press.to_u32() { return .Pointer }
+    }
+    .Default
+}
+
+fn sync_pointer(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(slot) = runner.take_slot(ix) else { return }
+    let cursor = pointer_cursor(slot.session.scene)
+    let _ = slot.sh.set_cursor(cursor)
+    app.anchors.clear()
+    for id in anchor_ids() {
+        if slot.session.scene.rect_of(id) is .Some(rect) { app.anchors.push((id, rect)) }
+    }
+    runner.restore_slot(ix, move slot)
 }
 
 priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
@@ -214,11 +228,22 @@ priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>
             let _ = runner.send(mut app, ui.app.MAIN, .PasteText(text), update)
         }
     }
+    if std.mem.replace(mut app.terminal.want_paste, false) {
+        let pasted: Option<str> = .None
+        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+            pasted = win.clipboard_read()
+        }
+        if pasted is .Some(text) {
+            let _ = runner.send(mut app, ui.app.MAIN, .TerminalPaste(text), update)
+        }
+    }
 }
 
-/// Rasterizes wanted harness marks, uploads decoded RGBA bitmaps to the window GPU and releases evicted textures.
+/// Draws the icons and harness marks the window wants, uploads decoded bitmaps to its GPU and releases evicted textures.
 /// Returns true if any new textures were uploaded or failed, indicating a redraw is needed.
-priv fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    let icons = false
+    let _ = runner.with_window(ui.app.MAIN) { mut win => icons = app.theme.sync_icons(app.scale, mut win) }
     let wanted = wanted_marks(app)
     for key in app.marks.sync_wanted(wanted) {
         if render_brand(key.brand, key.px, key.dark) is .Some(img) {
@@ -227,7 +252,7 @@ priv fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -
             app.marks.mark_broken(key)
         }
     }
-    if app.images.retire.is_empty() && app.images.pending.is_empty() && app.marks.retire.is_empty() && app.marks.pending.is_empty() { return false }
+    if app.images.retire.is_empty() && app.images.pending.is_empty() && app.marks.retire.is_empty() && app.marks.pending.is_empty() { return icons }
     let retire = std.mem.take(mut app.images.retire)
     let pending = std.mem.take(mut app.images.pending)
     let mark_retire = std.mem.take(mut app.marks.retire)
@@ -262,9 +287,9 @@ priv fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -
         app.images.pending.append_move(move pending)
         app.marks.retire.append_move(move mark_retire)
         app.marks.pending.append_move(move mark_pending)
-        return false
+        return icons
     }
-    let changed = !uploaded.is_empty() || !failed.is_empty() || !marks_uploaded.is_empty() || !marks_failed.is_empty()
+    let changed = icons || !uploaded.is_empty() || !failed.is_empty() || !marks_uploaded.is_empty() || !marks_failed.is_empty()
     app.images.ready.append_move(move uploaded)
     for d in failed {
         if !app.images.broken.contains(d) { app.images.broken.push(d.clone()) }
@@ -274,21 +299,28 @@ priv fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -
     changed
 }
 
-priv fn run_stream(inbox: std.sync.Channel<Msg>) needs { viz.client.Daemon, std.sys.Clock } {
-    viz.session.driver.follow_with() { ev => inbox.send(.Stream(ev.clone())).is_ok() }
+/// Publishes, then wakes the window. A full wake socket already guarantees a wake, so a refused write is fine.
+fn publish(inbox: std.sync.Channel<Msg>, waker_fd: i32, move msg: Msg) -> bool needs { std.os.Libc } {
+    if inbox.send(move msg).is_err() { return false }
+    let _ = std.os.Libc.write(waker_fd, std.bytes.of_str("!")) catch { std.os.Errno { .. } => 0i64 }
+    true
 }
 
-priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>) needs { viz.client.Daemon } {
+priv fn run_stream(inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.client.Daemon, std.sys.Clock, std.os.Libc } {
+    viz.session.driver.follow_with() { ev => publish(inbox, waker_fd, .Stream(ev.clone())) }
+}
+
+priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.client.Daemon, std.os.Libc } {
     loop {
         let .Ok(errand) = try errands.recv() else { return }
         match errand {
             .Ask { request, after, seq } => {
                 let reply = try viz.client.Daemon.ask(request)
-                if inbox.send(.Answered { request, after, seq, reply }).is_err() { return }
+                if !publish(inbox, waker_fd, .Answered { request, after, seq, reply }) { return }
             }
             .FetchImage { digest } => {
                 let outcome = fetch_and_decode_image(digest)
-                if inbox.send(.ImageDecoded { digest, outcome }).is_err() { return }
+                if !publish(inbox, waker_fd, .ImageDecoded { digest, outcome }) { return }
             }
         }
     }

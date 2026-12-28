@@ -47,7 +47,7 @@ test "OpenCode Go uses its three subscription meters, skips missing percentages 
     let at = viz.types.Moment { ms: 1 }
     let q = go_usage(std.json.Value.parse(r#"{"usage":{"rolling":{"percent":1.7,"resetsAt":"2027-01-15T08:00:00Z"},"weekly":{"percent":75},"monthly":{"percent":100,"limited":true}}}"#)?, at)?
     assert shown(q.five_hour) == "2@1800000000" && shown(q.weekly) == "75" && shown(q.monthly) == "100"
-    assert q.label() == "Go" && q.meters().len() == 3
+    assert q.label() == "OpenCode Go" && q.meters().len() == 3
     let partial = go_usage(std.json.Value.parse(r#"{"usage":{"rolling":null,"weekly":{},"monthly":{"percent":0}}}"#)?, at)?
     assert partial.meters().len() == 1 && shown(partial.monthly) == "0"
     assert (try go_usage(std.json.Value.parse("{}")?, at)) is .Err(_)
