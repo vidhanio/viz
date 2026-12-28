@@ -97,3 +97,31 @@ priv fn says(scene: ui.Scene<Msg>, node: u64, words: str) -> bool {
     text_at(decl.bytes, decl.text_at[node], decl.text_len[node]) == words || click_label(scene, node.to_u32()) == .Some(words.clone())
         || semantic_name(scene, decl.id[node]) == words
 }
+
+/// The most points between two pieces of text that are read as one, as the caret stands between them.
+priv const CARET_GAP: f32 = 1.5
+
+/// All there is to read in the latest frame, line by line, and then what a screen reader and `find_controls` call things.
+priv fn text_in(scene: ui.Scene<Msg>) -> str {
+    let decl = scene.slab.v.decl
+    let out = ""
+    let before = ui.Rect.zero()
+    for node in 0..decl.id.len() {
+        let drawn = text_at(decl.bytes, decl.text_at[node], decl.text_len[node])
+        if drawn.is_empty() { continue }
+        let rect = scene.rect_of(decl.id[node]) ?? ui.Rect.zero()
+        // The words of a line may be drawn one by one.
+        let goes_on = rect.y == before.y && std.f32.abs(rect.x - before.x - before.w) <= CARET_GAP
+        if !out.is_empty() && !goes_on { out.push("\n") }
+        out.push(drawn)
+        before = rect
+    }
+    for id in decl.id {
+        let name = semantic_name(scene, id)
+        if !name.is_empty() { out.push("\n$name") }
+    }
+    for mark in decl.marks {
+        if mark.extra == ui.engine.MARK_CLICK_LABEL { out.push("\n${text_at(decl.bytes, mark.value_at, mark.value_len)}") }
+    }
+    out
+}

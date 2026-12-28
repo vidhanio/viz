@@ -1,0 +1,466 @@
+/// The desktop app in the seat that Stage drives: drawn on the CPU alone, in a headless window, or in one that a person can
+/// take over. All of them take what a person does as the events a window host reports, and bring it through the real
+/// `draw`, `update` and errands. Nothing goes off by itself, so what a run shows depends only on its steps.
+namespace viz.desktop
+
+/// Fast, and without a window. Pictures count as uploaded, but there are no pixels.
+pub layer CpuSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
+    needs { viz.client.Daemon, std.sys.Clock }
+    fails { viz.scene.Error }
+{
+    let desk: std.sync.Shared<std.sync.Mutex<CpuDesk>> = open_cpu(dir, palette)?
+
+    fn surface() -> viz.scene.Surface { .Desktop }
+    fn feed(input: viz.scene.Input) fails { viz.scene.Error } { desk.with_mutex { mut d => d.feed(input)? } }
+    fn hear(news: [viz.client.News]) { desk.with_mutex { mut d => for one in news { d.send(.Stream(.News(one.clone()))) } } }
+    fn drain_errands() -> bool {
+        desk.with_mutex { mut d =>
+            let done = answers(mut d.app)
+            for msg in done { d.send(msg.clone()) }
+            !done.is_empty()
+        }
+    }
+    fn frame(now_ms: i64, dt_ns: u64) -> bool { desk.with_mutex { mut d => d.frame(now_ms, dt_ns) } }
+    fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
+        desk.with_mutex { mut d => spots(find_controls(d.scene, name, scope, nth)) }
+    }
+    fn offers() -> Vec<viz.scene.Spot> { desk.with_mutex { mut d => spots(controls(d.scene)) } }
+    fn faults() -> Vec<str> { desk.with_mutex { mut d => faults_in(d.app, d.scene) } }
+    fn told(latest: u64) -> viz.session.Told { desk.with_mutex { mut d => d.app.model.told(latest) } }
+    fn error_toast() -> Option<str> { desk.with_mutex { mut d => d.app.last_error() } }
+    fn resize(w: u32, h: u32) { desk.with_mutex { mut d => d.resize(w, h) } }
+    fn set_theme(dark: bool, _mono: bool) {
+        desk.with_mutex { mut d => d.app.wear(palette_for(palette, dark)); d.send(.Noop) }
+    }
+    fn text() -> str { desk.with_mutex { mut d => text_in(d.scene) } }
+    fn capture(_path: str) fails { viz.scene.Error } {
+        fail viz.scene.Error { message: "CpuSeat does not render GPU pixels; use HeadlessSeat for capture" }
+    }
+    fn interact() fails { viz.scene.Error } { fail viz.scene.Error { message: "CpuSeat is headless; use LiveSeat for preview" } }
+}
+
+/// A headless window with a GPU behind it, for pictures.
+pub layer HeadlessSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, std.sys.Clock }
+    fails { viz.scene.Error }
+{
+    let desk: std.sync.Shared<std.sync.Mutex<WindowDesk>> = open_headless(dir, palette)?
+    defer close_desk(move desk)
+
+    fn surface() -> viz.scene.Surface { .Desktop }
+    fn feed(input: viz.scene.Input) fails { viz.scene.Error } { desk.with_mutex { mut d => d.feed(input)? } }
+    fn hear(news: [viz.client.News]) { desk.with_mutex { mut d => d.hear(news) } }
+    fn drain_errands() -> bool { desk.with_mutex { mut d => d.drain_errands() } }
+    fn frame(now_ms: i64, _dt_ns: u64) -> bool { desk.with_mutex { mut d => d.frame(now_ms) } }
+    fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
+        desk.with_mutex { mut d => d.find(name, scope, nth) }
+    }
+    fn offers() -> Vec<viz.scene.Spot> { desk.with_mutex { mut d => d.offers() } }
+    fn faults() -> Vec<str> { desk.with_mutex { mut d => d.faults() } }
+    fn told(latest: u64) -> viz.session.Told { desk.with_mutex { mut d => d.app.model.told(latest) } }
+    fn error_toast() -> Option<str> { desk.with_mutex { mut d => d.app.last_error() } }
+    fn resize(w: u32, h: u32) { desk.with_mutex { mut d => d.resize(w, h) } }
+    fn set_theme(dark: bool, _mono: bool) { desk.with_mutex { mut d => d.wear(palette_for(palette, dark)) } }
+    fn text() -> str { desk.with_mutex { mut d => d.text() } }
+    fn capture(path: str) fails { viz.scene.Error } { desk.with_mutex { mut d => d.capture(path)? } }
+    fn interact() fails { viz.scene.Error } { fail viz.scene.Error { message: "HeadlessSeat has no window to use; use LiveSeat for preview" } }
+}
+
+/// A window on the screen. After its steps, `interact` hands it over as it is.
+pub layer LiveSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+    fails { viz.scene.Error }
+{
+    let desk: std.sync.Shared<std.sync.Mutex<WindowDesk>> = open_live(dir, palette)?
+    defer close_desk(move desk)
+
+    fn surface() -> viz.scene.Surface { .Desktop }
+    fn feed(input: viz.scene.Input) fails { viz.scene.Error } { desk.with_mutex { mut d => d.feed(input)? } }
+    fn hear(news: [viz.client.News]) { desk.with_mutex { mut d => d.hear(news) } }
+    fn drain_errands() -> bool { desk.with_mutex { mut d => d.drain_errands() } }
+    fn frame(now_ms: i64, _dt_ns: u64) -> bool { desk.with_mutex { mut d => d.frame(now_ms) } }
+    fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
+        desk.with_mutex { mut d => d.find(name, scope, nth) }
+    }
+    fn offers() -> Vec<viz.scene.Spot> { desk.with_mutex { mut d => d.offers() } }
+    fn faults() -> Vec<str> { desk.with_mutex { mut d => d.faults() } }
+    fn told(latest: u64) -> viz.session.Told { desk.with_mutex { mut d => d.app.model.told(latest) } }
+    fn error_toast() -> Option<str> { desk.with_mutex { mut d => d.app.last_error() } }
+    fn resize(w: u32, h: u32) { desk.with_mutex { mut d => d.resize(w, h) } }
+    fn set_theme(dark: bool, _mono: bool) { desk.with_mutex { mut d => d.wear(palette_for(palette, dark)) } }
+    fn text() -> str { desk.with_mutex { mut d => d.text() } }
+    fn capture(path: str) fails { viz.scene.Error } { desk.with_mutex { mut d => d.capture(path)? } }
+    fn interact() fails { viz.scene.Error } {
+        desk.with_mutex { mut d =>
+            d.runner.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
+            if run_live_loop(mut d.app, mut d.runner) != 0 { fail viz.scene.Error { message: "the window couldn't be kept open" } }
+        }
+    }
+}
+
+// --- What a person does ---
+
+/// How far a device point is divided on the wire.
+priv const SUBPOINTS: f32 = 16.0
+
+/// What an input comes to: events of the window host, or a message where the host has no event for it.
+priv enum Given {
+    Events(Vec<ui.engine.HostEvent>)
+    Message(Msg)
+}
+
+fn App.given(mut s: App, input: viz.scene.Input) -> Given needs { viz.client.Daemon } fails { viz.scene.Error } {
+    match input {
+        .Paste { text } => .Message(.PasteText(text.clone()))
+        .PasteImage { blob } => {
+            let meta = viz.client.Daemon.put_blob(blob) catch { e => fail viz.scene.Error { message: "the picture couldn't be pasted: $e" } }
+            s.attach_target(.Blob { digest: meta.digest, mime: meta.mime, name: meta.name })
+            .Message(.Noop)
+        }
+        .Click { x, y } => .Events([pointed(ui.engine.EV_MOVE, x, y), pointed(ui.engine.EV_DOWN, x, y), pointed(ui.engine.EV_UP, x, y)])
+        .Move { x, y } => .Events([pointed(ui.engine.EV_MOVE, x, y)])
+        .Drag { from_x, from_y, to_x, to_y } => .Events([
+            pointed(ui.engine.EV_MOVE, from_x, from_y), pointed(ui.engine.EV_DOWN, from_x, from_y),
+            pointed(ui.engine.EV_MOVE, (from_x + to_x) * 0.5, (from_y + to_y) * 0.5), pointed(ui.engine.EV_MOVE, to_x, to_y),
+            pointed(ui.engine.EV_UP, to_x, to_y),
+        ])
+        // The wheel turns what is under the pointer, and the host counts the way the content moves.
+        .Wheel { x, y, dy } => .Events([pointed(ui.engine.EV_MOVE, x, y), host_event(ui.engine.EV_SCROLL, 0, 0, subpoints(0.0 - dy))])
+        .Key { key, mods } => .Events([pressed(key, mods)?])
+        .Text { text } => .Events([typed(ch) for ch in text.chars()])
+    }
+}
+
+priv fn host_event(kind: u32, mods: u32, a: i32, b: i32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
+
+priv fn subpoints(at: f32) -> i32 { std.f32.round(at * SUBPOINTS).to_i32() }
+
+priv fn pointed(kind: u32, x: f32, y: f32) -> ui.engine.HostEvent { host_event(kind, 0, subpoints(x), subpoints(y)) }
+
+/// A letter of a text. Its lines are broken as in the prompt, where Enter alone would send it.
+priv fn typed(ch: u32) -> ui.engine.HostEvent {
+    if ch == '\n' { return host_event(ui.engine.EV_KEY, ui.engine.mac_mod_bits(ui.Mods { shift: true }), ui.engine.HOST_KEY_ENTER, 0) }
+    host_event(ui.engine.EV_TEXT, 0, 0, ch.to_i32())
+}
+
+priv fn pressed(key: str, mods: Vec<viz.scene.Mod>) -> ui.engine.HostEvent fails { viz.scene.Error } {
+    let held = ui.Mods { cmd: mods.contains(.Cmd), shift: mods.contains(.Shift), opt: mods.contains(.Opt), ctrl: mods.contains(.Ctrl) }
+    let (code, bits) = (key_code(key, held)?, ui.engine.mac_mod_bits(held))
+    // A character comes as text, unless it is part of a shortcut.
+    if key.len() == 1 && !held.cmd && !held.ctrl { host_event(ui.engine.EV_TEXT, bits, 0, code) } else { host_event(ui.engine.EV_KEY, bits, code, 0) }
+}
+
+/// What the host calls `key`: one that has a name, or a character as its cap says.
+priv fn key_code(key: str, held: ui.Mods) -> i32 fails { viz.scene.Error } {
+    match key {
+        "Enter" => ui.engine.HOST_KEY_ENTER, "Escape" => ui.engine.HOST_KEY_ESCAPE, "Tab" => ui.engine.HOST_KEY_TAB,
+        "Space" => ui.engine.HOST_KEY_SPACE, "Backspace" => ui.engine.HOST_KEY_BACKSPACE, "Delete" => ui.engine.HOST_KEY_DELETE,
+        "Up" => ui.engine.HOST_KEY_UP, "Down" => ui.engine.HOST_KEY_DOWN, "Left" => ui.engine.HOST_KEY_LEFT, "Right" => ui.engine.HOST_KEY_RIGHT,
+        "Home" => ui.engine.HOST_KEY_HOME, "End" => ui.engine.HOST_KEY_END,
+        "PageUp" => ui.engine.HOST_KEY_PAGE_UP, "PageDown" => ui.engine.HOST_KEY_PAGE_DOWN,
+        _ => {
+            if key.len() != 1 || key.byte(0) <= ' ' || key.byte(0) > '~' { fail viz.scene.Error { message: "unknown key: \"$key\"" } }
+            let ch = key.byte(0)
+            // A host reports the letter that Shift makes, but shortcuts by their small letter.
+            let shortcut = held.cmd || held.ctrl
+            if shortcut && ch >= 'A' && ch <= 'Z' { ch += 32 }
+            if !shortcut && held.shift && ch >= 'a' && ch <= 'z' { ch -= 32 }
+            ch.to_i32()
+        }
+    }
+}
+
+// --- What any of them does with the app ---
+
+priv fn open_app(dir: str, palette: viz.theme.Palette) -> App needs { viz.client.Daemon, std.sys.Clock } fails { viz.scene.Error } {
+    boot(dir, palette) catch { e => fail viz.scene.Error { message: "the desktop app couldn't start: $e" } }
+}
+
+/// Does the errands there are. What they lead to may queue more.
+priv fn answers(mut app: App) -> Vec<Msg> needs { viz.client.Daemon } { [run_errand(one) for one in std.mem.take(mut app.errands)] }
+
+/// The palette the seat was given if that is as `dark`, or else the usual one that is.
+priv fn palette_for(given: viz.theme.Palette, dark: bool) -> viz.theme.Palette {
+    if given.is_dark() == dark { given } else if dark { viz.theme.Palette.standard() } else { viz.theme.Palette.light() }
+}
+
+fn App.wear(mut s: App, palette: viz.theme.Palette) {
+    s.theme = Theme.from_palette(palette)
+    s.terminal.pane.set_custom_theme(terminal_theme(s.theme), if s.theme.dark { .Dark } else { .Light })
+}
+
+priv fn App.last_error(s: App) -> Option<str> {
+    let found: Option<str> = .None
+    for one in s.toasts.queue.items() { if one.tone is .Error { found = .Some(one.title.clone()) } }
+    found
+}
+
+/// The size a window takes when it is asked for this one.
+priv fn window_size(w: u32, h: u32) -> ui.Size { ui.Size { w: std.f32.max(w.to_f32(), MIN_W), h: std.f32.max(h.to_f32(), MIN_H) } }
+
+priv fn spots(found: [Control]) -> Vec<viz.scene.Spot> {
+    [viz.scene.Spot {
+        name: c.name.clone(), x: c.rect.x, y: c.rect.y, w: c.rect.w, h: c.rect.h, clickable: c.clickable,
+        kind: match c.kind { .Press => .Press, .Field => .Field },
+    } for c in found]
+}
+
+/// Whether the next frame would come out different. The spinner of an agent at work goes round for as long as that takes, and
+/// a timer may be long in coming, so neither is waited for.
+priv fn is_changing(scene: ui.Scene<Msg>) -> bool {
+    if !scene.slab.v.decl.drifting() { return scene.wants_frame_now() }
+    // What drifts is painted again on every tick, and nothing else.
+    !(scene.pending is .Idle | .Paint) || ui.springing(scene) || scene.motion.busy(scene.shown_ns)
+}
+
+/// What is wrong with the latest frame, a line for each.
+priv fn faults_in(app: App, scene: ui.Scene<Msg>) -> Vec<str> {
+    let out = ["layout: ${x.rule.slug()} ${x.detail}, ${whereabouts(scene, x.node.to_u64())}" for x in ui.lint_layout(scene, ui.LayoutLintConfig {})]
+    for c in unnamed_controls(scene) { out.push("no name: a control ${place_of(c.rect)}") }
+    for digest in app.images.broken { out.push("broken image: $digest") }
+    for key in app.marks.broken { out.push("broken mark: ${key.brand} at ${key.px} px") }
+    for key in app.theme.icons.broken { out.push("broken icon: ${key.icon}") }
+    out
+}
+
+priv fn place_of(r: ui.Rect) -> str { "of ${r.w}×${r.h} at ${r.x}, ${r.y}" }
+
+/// Where a node of the latest frame is, and the first words in it.
+priv fn whereabouts(scene: ui.Scene<Msg>, node: u64) -> str {
+    let decl = scene.slab.v.decl
+    if node >= decl.id.len() { return "nowhere" }
+    let place = place_of(scene.rect_of(decl.id[node]) ?? ui.Rect.zero())
+    for n in node..decl.end[node].to_u64() {
+        if decl.text_len[n] > 0 { return "$place with \"${text_at(decl.bytes, decl.text_at[n], decl.text_len[n])}\"" }
+    }
+    place
+}
+
+// --- Without a window ---
+
+struct CpuDesk {
+    app: App
+    scene: ui.Scene<Msg>
+    now_ns: u64 = 0
+    /// What was copied last.
+    copied: str = ""
+    /// The number of the latest picture that counts as uploaded.
+    uploads: u32 = 0
+}
+
+priv fn open_cpu(dir: str, palette: viz.theme.Palette) -> std.sync.Shared<std.sync.Mutex<CpuDesk>> needs { viz.client.Daemon, std.sys.Clock } fails { viz.scene.Error } {
+    let app = open_app(dir, palette)?
+    let scene = ui.Scene.open<Msg>(4096, DEFAULT_W, DEFAULT_H)
+    scene.prefer(.Instant)
+    let d = CpuDesk { app, scene }
+    d.paint()
+    d.send(.FocusComposer)
+    d.paint()
+    std.sync.Shared.new_mutex(move d)
+}
+
+priv fn on_desk(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut app, move msg, mut cmds)
+    cmds
+}
+
+priv fn CpuDesk.paint(mut d: CpuDesk) {
+    let shell = ui.FakeShell {}
+    let _ = d.scene.step_with(d.app, mut shell, ui.OutlineText {}, draw)
+}
+
+priv fn CpuDesk.send(mut d: CpuDesk, move msg: Msg) { ui.dispatch_with(mut d.scene, mut d.app, move msg, draw, on_desk) }
+
+priv fn CpuDesk.feed(mut d: CpuDesk, input: viz.scene.Input) needs { viz.client.Daemon } fails { viz.scene.Error } {
+    match d.app.given(input)? {
+        .Message(msg) => d.send(msg)
+        .Events(events) => {
+            // A window shows what changed before it takes the next event.
+            d.paint()
+            let (x, y) = (0.0f32, 0.0f32)
+            for ev in events {
+                let .Some(one) = d.decoded(ev, x, y) else { continue }
+                if one is .Move { x: to_x, y: to_y } { x = to_x; y = to_y }
+                d.scene.input_with(mut d.app, one, draw, on_desk)
+            }
+        }
+    }
+}
+
+/// `ev` with the pointer at `x` and `y`. Text goes to the field that has the keyboard, and is so many keys without one.
+priv fn CpuDesk.decoded(d: CpuDesk, ev: ui.engine.HostEvent, x: f32, y: f32) -> Option<ui.Input> {
+    let focused = d.scene.focused()
+    if ev.kind == ui.engine.EV_TEXT && controls(d.scene).any({ c => c.id == focused && c.kind is .Field }) {
+        return .Some(.Commit { text: std.text.from_scalar(ev.b.to_u32()) })
+    }
+    ev.input(x, y)
+}
+
+/// Draws a frame, and does for it what `sync_frame` does for a window.
+priv fn CpuDesk.frame(mut d: CpuDesk, now_ms: i64, dt_ns: u64) -> bool {
+    d.app.now = viz.types.Moment { ms: now_ms }
+    d.now_ns += dt_ns
+    d.scene.input_with(mut d.app, .Tick { now_ns: d.now_ns }, draw, on_desk)
+    d.send(.Tick)
+    d.paint()
+    d.app.see_anchors(d.scene)
+    if d.app.clipboard_write.take() is .Some(text) { d.copied = text }
+    if std.mem.replace(mut d.app.want_paste, false) { let text = d.copied.clone(); d.send(.PasteText(text)) }
+    if !d.app.images.pending.is_empty() { d.upload() }
+    d.app.images.retire.clear()
+    let moved = follow_find(mut d.app, mut d.scene) || follow_tail(mut d.app, mut d.scene)
+    moved || is_changing(d.scene)
+}
+
+/// Without pixels a picture still has its size, and can be opened.
+priv fn CpuDesk.upload(mut d: CpuDesk) {
+    for (digest, img) in std.mem.take(mut d.app.images.pending) {
+        d.uploads += 1
+        d.app.images.ready.push(CachedImage { digest: digest.clone(), id: ui.ImageId { raw: d.uploads }, w: img.w, h: img.h })
+    }
+    d.send(.ImagesUploaded)
+}
+
+priv fn CpuDesk.resize(mut d: CpuDesk, w: u32, h: u32) {
+    let size = window_size(w, h)
+    d.scene.input_with(mut d.app, .Resize { width: size.w, height: size.h }, draw, on_desk)
+    d.send(.WindowChanged(ui.WindowInfo { w: size.w, h: size.h, focused: true }))
+}
+
+// --- With a window ---
+
+/// The most frames a picture may take to settle.
+priv const PATIENCE_FRAMES: u64 = 32
+/// How many events go into a turn, well within what a host queues and a runner polls.
+priv const EVENTS_A_TURN: u64 = 32
+
+struct WindowDesk {
+    app: App
+    runner: ui.app.Runner<ui.app.Main, Msg>
+}
+
+priv fn open_headless(dir: str, palette: viz.theme.Palette) -> std.sync.Shared<std.sync.Mutex<WindowDesk>> needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock } fails { viz.scene.Error } {
+    open_desk(open_app(dir, palette)?, ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x))?
+}
+
+priv fn open_live(dir: str, palette: viz.theme.Palette) -> std.sync.Shared<std.sync.Mutex<WindowDesk>> needs { viz.client.Daemon, ui.WindowHost, std.sys.Clock } fails { viz.scene.Error } {
+    open_desk(open_app(dir, palette)?, ui.app.Runner.open<ui.app.Main, Msg>())?
+}
+
+priv fn open_desk(move app: App, move runner: ui.app.Runner<ui.app.Main, Msg>) -> std.sync.Shared<std.sync.Mutex<WindowDesk>> needs { ui.WindowHost } fails { viz.scene.Error } {
+    let d = WindowDesk { app, runner }
+    if !open_window(mut d.app, mut d.runner, .Instant) {
+        d.runner.close()
+        fail viz.scene.Error { message: "the host couldn't open a window" }
+    }
+    // A step is followed by the next, not by waiting for someone to do something.
+    d.runner.set_idle_wait_ms(0)
+    std.sync.Shared.new_mutex(move d)
+}
+
+priv fn close_desk(move desk: std.sync.Shared<std.sync.Mutex<WindowDesk>>) needs { ui.WindowHost, BrandAssets, IconAssets } {
+    std.sync.Shared.release_mutex_with(move desk) { move d =>
+        release_textures(mut d.app, mut d.runner)
+        d.runner.close()
+    }
+}
+
+priv fn WindowDesk.send(mut d: WindowDesk, move msg: Msg) needs { ui.WindowHost } {
+    let _ = d.runner.send(mut d.app, ui.app.MAIN, move msg, update)
+}
+
+/// Draws what changed, and then takes the events that wait.
+priv fn WindowDesk.turn(mut d: WindowDesk) needs { ui.WindowHost } {
+    let _ = d.runner.next(mut d.app, { s, sh => declare_window(s, .Instant, mut sh) }, draw_window, update)
+}
+
+/// Lets `read` look at the latest frame. `None` once the window is closed.
+@inline
+priv fn WindowDesk.seen<R>(mut d: WindowDesk, read: |App, ui.Scene<Msg>| -> R from { read }) -> Option<R> {
+    let .Some(ix) = d.runner.find_slot(ui.app.MAIN) else { return .None }
+    let .Some(slot) = d.runner.take_slot(ix) else { return .None }
+    let out = read(d.app, slot.session.scene)
+    d.runner.restore_slot(ix, move slot)
+    .Some(out)
+}
+
+priv fn WindowDesk.post(mut d: WindowDesk, events: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost } {
+    let taken = true
+    d.runner.with_window(ui.app.MAIN) { mut win =>
+        for ev in events { taken = taken && win.post_event(ev.kind, ev.mods, ev.a, ev.b) }
+    } && taken
+}
+
+priv fn WindowDesk.feed(mut d: WindowDesk, input: viz.scene.Input) needs { viz.client.Daemon, ui.WindowHost } fails { viz.scene.Error } {
+    match d.app.given(input)? {
+        .Message(msg) => d.send(msg)
+        .Events(events) => {
+            let at = 0u64
+            while at < events.len() {
+                let end = std.num.min(at + EVENTS_A_TURN, events.len())
+                if !d.post(events[at..end]) { fail viz.scene.Error { message: "the window takes no input" } }
+                d.turn()
+                at = end
+            }
+        }
+    }
+}
+
+priv fn WindowDesk.hear(mut d: WindowDesk, news: [viz.client.News]) needs { ui.WindowHost } {
+    for one in news { d.send(.Stream(.News(one.clone()))) }
+}
+
+priv fn WindowDesk.drain_errands(mut d: WindowDesk) -> bool needs { viz.client.Daemon, ui.WindowHost } {
+    let done = answers(mut d.app)
+    for msg in done { d.send(msg.clone()) }
+    !done.is_empty()
+}
+
+/// Draws a frame of the window, and says whether another is due. A headless host has no display to tell it when, so it is told.
+priv fn WindowDesk.draw(mut d: WindowDesk) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    let _ = d.post([host_event(ui.engine.EV_TICK, 0, 0, 0)])
+    d.turn()
+    let changed = sync_frame(mut d.app, mut d.runner)
+    changed || (d.seen({ _app, scene => is_changing(scene) }) ?? false)
+}
+
+/// The host has a clock of its own for motion, so only what the app says of the time follows `now_ms`.
+priv fn WindowDesk.frame(mut d: WindowDesk, now_ms: i64) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    d.app.now = viz.types.Moment { ms: now_ms }
+    d.send(.Tick)
+    d.draw()
+}
+
+priv fn WindowDesk.find(mut d: WindowDesk, name: str, scope: Option<str>, nth: Option<u64>) -> Vec<viz.scene.Spot> {
+    d.seen({ _app, scene => spots(find_controls(scene, name, scope, nth)) }) ?? []
+}
+
+priv fn WindowDesk.offers(mut d: WindowDesk) -> Vec<viz.scene.Spot> { d.seen({ _app, scene => spots(controls(scene)) }) ?? [] }
+
+priv fn WindowDesk.text(mut d: WindowDesk) -> str { d.seen({ _app, scene => text_in(scene) }) ?? "" }
+
+priv fn WindowDesk.faults(mut d: WindowDesk) -> Vec<str> { d.seen({ app, scene => faults_in(app, scene) }) ?? ["the window is closed"] }
+
+priv fn WindowDesk.resize(mut d: WindowDesk, w: u32, h: u32) needs { ui.WindowHost } {
+    let size = window_size(w, h)
+    let _ = d.runner.with_window(ui.app.MAIN) { mut win => win.set_logical_size(size.w.to_u32(), size.h.to_u32()) }
+    // Hosts don't tell of a size that they were given.
+    let _ = d.post([pointed(ui.engine.EV_RESIZE, size.w, size.h)])
+    d.turn()
+}
+
+/// The icons are drawn in the colours of the theme, so they go with it.
+priv fn WindowDesk.wear(mut d: WindowDesk, palette: viz.theme.Palette) needs { ui.WindowHost } {
+    let _ = d.runner.with_window(ui.app.MAIN) { mut win => d.app.theme.icons.release(mut win) }
+    d.app.wear(palette)
+    d.runner.invalidate(ui.app.MAIN)
+}
+
+/// Writes a PNG of where everything ends up.
+priv fn WindowDesk.capture(mut d: WindowDesk, path: str) needs { ui.WindowHost, BrandAssets, IconAssets } fails { viz.scene.Error } {
+    let settled = for _ in 0..PATIENCE_FRAMES { if !d.draw() { break true } } else { false }
+    if !settled { fail viz.scene.Error { message: "$path: the window never came to rest" } }
+    let written = false
+    let _ = d.runner.with_window(ui.app.MAIN) { mut win => written = win.screenshot(path) }
+    if !written { fail viz.scene.Error { message: "$path: the picture couldn't be written" } }
+}

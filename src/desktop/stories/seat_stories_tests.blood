@@ -1,0 +1,122 @@
+/// The seats that Stage drives, against the real daemon in memory.
+namespace viz.desktop
+
+priv fn seat_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
+    viz.config.load("/config.toml", "/")?
+}
+
+/// Lets the daemon and the seat go on until neither has anything left to do.
+priv fn settle_seat() needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Clock, std.test.Asserts } fails { viz.client.Error } {
+    for _ in 0..500 {
+        let pulse = viz.daemon.Simulation.beat()?
+        let news: Vec<viz.client.News> = [.Changed(update.clone()) for update in pulse.updates]
+        viz.scene.Seat.hear(news)
+        let asked = viz.scene.Seat.drain_errands()
+        let moving = viz.scene.Seat.frame(std.sys.Clock.wall().ns / 1_000_000, 16_000_000)
+        if !(pulse.activity is .Active) && !asked && !moving { return }
+    }
+    assert false
+}
+
+priv fn click_seat(name: str) needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Clock, std.test.Asserts } fails { viz.scene.Error, viz.client.Error } {
+    let found = viz.scene.Seat.find(name, .None, .None)
+    assert found.len() == 1 && found[0].clickable
+    viz.scene.Seat.feed(.Click { x: found[0].x + found[0].w * 0.5, y: found[0].y + found[0].h * 0.5 })?
+    settle_seat()?
+}
+
+/// Has a conversation and looks around, all by what is on the screen.
+priv fn talk() needs { viz.scene.Seat, viz.client.Daemon, viz.daemon.Simulation, std.sys.Clock, std.test.Asserts } fails { viz.scene.Error, viz.client.Error } {
+    let routes: Map<str, acp.Scenario> = Map.new()
+    routes.insert("take your time and think it over", acp.Scenario { steps: [.Chunk { text: "Thinking it over" }, .Pause, .Chunk { text: ", and done" }, .Finish] })
+    viz.daemon.Simulation.set_scenarios(routes)?
+    viz.scene.Seat.hear([.Behind])
+    settle_seat()?
+    click_seat("Prompt")?
+    viz.scene.Seat.feed(.Text { text: "run echo hello from the seat > made" })?
+    settle_seat()?
+    assert viz.scene.Seat.text().contains("run echo hello from the seat > made")
+    viz.scene.Seat.feed(.Key { key: "Enter" })?
+    settle_seat()?
+
+    // An agent that takes its time leaves the window at rest, but for its spinner.
+    viz.scene.Seat.feed(.Text { text: "take your time and think it over" })?
+    viz.scene.Seat.feed(.Key { key: "Enter" })?
+    settle_seat()?
+    assert viz.scene.Seat.text().contains("Thinking it over") && !viz.scene.Seat.text().contains("and done")
+    assert viz.scene.Seat.told(1).turns[0].turn.ending is .None && viz.scene.Seat.faults() == []
+    viz.daemon.Simulation.resume_agent(.None)
+    settle_seat()?
+    assert viz.scene.Seat.text().contains("and done")
+
+    let told = viz.scene.Seat.told(std.u64.MAX)
+    assert told.threads.len() == 1 && told.active == .Some(told.threads[0].id)
+    assert told.turns.len() == 2 && told.turns.all({ t => t.turn.ending is .Some })
+    // Nothing of what was told in passing got lost.
+    let fresh = viz.session.Model {}
+    if viz.client.Daemon.ask(.Threads)? is .Threads { threads, silent } { fresh.replace_threads(threads, silent) }
+    let _ = fresh.select(told.active, viz.protocol.Written { text: "" })
+    fresh.opened(viz.client.Daemon.ask(.To { thread: told.threads[0].id, ask: .Show {} })?)
+    assert fresh.told().turns == told.turns && fresh.told().threads == told.threads
+
+    assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
+    click_seat("Toggle Git review")?
+    assert viz.scene.Seat.text().contains("made")
+    assert viz.scene.Seat.faults() == []
+    click_seat("Toggle session details")?
+    click_seat("Close inspector")?
+    assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
+    assert viz.scene.Seat.faults() == [] && viz.scene.Seat.error_toast() is .None
+}
+
+test "a conversation is had, reviewed and left in order on the CPU" (seed: u64) {
+    provide { viz.daemon.Memory } {
+        let config = seat_repo()?
+        provide { viz.daemon.InMemory(config, seed) } {
+            provide { CpuSeat("/repo", viz.theme.Palette.standard()) } { talk()? }
+        }
+    }
+}
+
+/// The width and height a PNG says it has.
+priv fn png_size(bytes: [u8]) -> (u64, u64) needs { std.test.Asserts } {
+    assert bytes.len() > 24 && bytes[0..8] == [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    (big_endian(bytes[16..20]), big_endian(bytes[20..24]))
+}
+
+priv fn big_endian(bytes: [u8]) -> u64 {
+    let n = 0u64
+    for b in bytes { n = n << 8 | b.to_u64() }
+    n
+}
+
+test "the same conversation is had in a headless window, whose pictures are as large as it is" (seed: u64) {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-seat")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        provide { viz.daemon.Memory, ui.WindowHost, BrandAssets, IconAssets } {
+            let config = seat_repo()?
+            provide { viz.daemon.InMemory(config, seed) } {
+                provide { HeadlessSeat("/repo", viz.theme.Palette.standard()) } {
+                    talk()?
+                    viz.scene.Seat.capture("$dir/dark.png")?
+                    viz.scene.Seat.resize(900, 640)
+                    viz.scene.Seat.set_theme(false, false)
+                    settle_seat()?
+                    assert viz.scene.Seat.faults() == []
+                    viz.scene.Seat.capture("$dir/light.png")?
+                    assert (try viz.scene.Seat.interact()) is .Err(viz.scene.Error { .. })
+                }
+            }
+        }
+        let dark = std.sys.Fs.read("$dir/dark.png")?
+        let light = std.sys.Fs.read("$dir/light.png")?
+        assert png_size(dark) == (1440, 920) && png_size(light) == (900, 640)
+        // Its top left corner is the frame of the window, in the palette it was asked for.
+        let (night, day) = (image.decode(dark, image.Caps.default())?, image.decode(light, image.Caps.default())?)
+        assert night.pixels[0] < 64 && day.pixels[0] > 192
+    }
+}

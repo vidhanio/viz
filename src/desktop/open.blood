@@ -41,6 +41,27 @@ pub fn open(
     fails { viz.client.Error }
 {
     let app = boot(dir, palette, theme_note, initial_thread)?
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    if !open_window(mut app, mut runner, .Full) { return 2u8 }
+    let exit_code = run_live_loop(mut app, mut runner)
+    release_textures(mut app, mut runner)
+    exit_code
+}
+
+/// Opens the window of `app` with the keyboard in the prompt. False if the host has no window to give.
+fn open_window(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>, motion: ui.MotionPref) -> bool needs { ui.WindowHost } {
+    runner.set_quit_policy(.LastWindowClosed)
+    // Nothing is waited for until the window is there.
+    runner.wake_now()
+    let going = runner.next(mut app, { s, sh => declare_window(s, motion, mut sh) }, draw_window, update)
+    going && runner.open_error_count() == 0 && runner.send(mut app, ui.app.MAIN, .FocusComposer, update)
+}
+
+/// Lets a person use the window until it closes, with whatever `app` already shows. Returns the exit code.
+fn run_live_loop(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> u8
+    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+{
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
     // Separate interactive FIFO lane, slow Git/hook lane, and dedicated image fetch/decode lane
@@ -51,10 +72,6 @@ pub fn open(
     defer std.sync.Channel.release(move slow_errands)
     let image_errands = std.sync.Channel.unbounded<Errand>()
     defer std.sync.Channel.release(move image_errands)
-
-    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer runner.close()
-    runner.set_quit_policy(.LastWindowClosed)
 
     // Workers never touch the window host. They write a byte here, and the shell watches the other end.
     let (woken, waker) = std.os.unix_pair_nonblocking() catch { std.os.Errno { .. } => return 2u8 }
@@ -70,14 +87,9 @@ pub fn open(
         let slow_worker = fork { run_errands(slow_errands, inbox, waker_fd) }
         let image_worker = fork { run_errands(image_errands, inbox, waker_fd) }
 
-        let focused_initial = false
         let term_sess: Option<ui.terminal.LocalSession> = .None
         while runner.next(mut app, { s, sh => declare_shell(s, woken_fd, terminal_session_fd(term_sess), mut sh) }, draw_window, update) {
             if runner.open_error_count() > 0u64 { break }
-            if !focused_initial {
-                focused_initial = true
-                let _ = runner.send(mut app, ui.app.MAIN, .FocusComposer, update)
-            }
             app.now = now_moment()
             // Quiet the wake before reading the inbox, so a message sent in between wakes the next turn.
             drain_wakes(woken)
@@ -100,13 +112,6 @@ pub fn open(
         }
         close_terminal_session(move term_sess)
         if runner.open_error_count() > 0u64 { exit_code = 2u8 }
-        app.images.retire_all()
-        app.marks.retire_all()
-        let _ = sync_images(mut app, mut runner)
-        let _ = runner.with_window(ui.app.MAIN) { mut win =>
-            app.theme.icons.release(mut win)
-            app.terminal.pane.release_gpu_media(mut win)
-        }
 
         inbox.close()
         fast_errands.close()
@@ -120,6 +125,17 @@ pub fn open(
     exit_code
 }
 
+/// Gives back what the window's GPU holds, before the window closes.
+fn release_textures(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, BrandAssets, IconAssets } {
+    app.images.retire_all()
+    app.marks.retire_all()
+    let _ = sync_images(mut app, mut runner)
+    let _ = runner.with_window(ui.app.MAIN) { mut win =>
+        app.theme.icons.release(mut win)
+        app.terminal.pane.release_gpu_media(mut win)
+    }
+}
+
 priv fn is_slow_errand(e: Errand) -> bool {
     match e {
         .Ask { request: .To { ask, .. }, .. } => viz.session.client.is_deed(ask) || ask is .Checkout { .. } | .Look { .. }
@@ -127,16 +143,22 @@ priv fn is_slow_errand(e: Errand) -> bool {
     }
 }
 
-priv fn declare_shell(s: App, woken_fd: i32, term_fd: Option<i32>, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+/// The window alone, without anything that goes off by itself.
+fn declare_window(s: App, motion: ui.MotionPref, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(DEFAULT_W, DEFAULT_H)
             min: .Some(ui.app.Size.new(MIN_W, MIN_H))
         }
         theme: s.theme.window_theme()
+        motion
     }
     sh.window_with(ui.app.MAIN, s.window_title(), spec)
     sh.on_change(|info| Msg.WindowChanged(info))
+}
+
+priv fn declare_shell(s: App, woken_fd: i32, term_fd: Option<i32>, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    declare_window(s, .Full, mut sh)
     sh.fd(woken_fd, .Noop)
     if term_fd is .Some(fd) { sh.fd(fd, .Noop) }
     if s.model.running_since() is .Some || s.inspector is .Session && s.model.background is .Some {
@@ -204,11 +226,16 @@ fn sync_pointer(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs
     let .Some(slot) = runner.take_slot(ix) else { return }
     let cursor = pointer_cursor(slot.session.scene)
     let _ = slot.sh.set_cursor(cursor)
-    app.anchors.clear()
-    for id in anchor_ids() {
-        if slot.session.scene.rect_of(id) is .Some(rect) { app.anchors.push((id, rect)) }
-    }
+    app.see_anchors(slot.session.scene)
     runner.restore_slot(ix, move slot)
+}
+
+/// Remembers where `scene` has what popovers hang from.
+fn App.see_anchors(mut s: App, scene: ui.Scene<Msg>) {
+    s.anchors.clear()
+    for id in anchor_ids() {
+        if scene.rect_of(id) is .Some(rect) { s.anchors.push((id, rect)) }
+    }
 }
 
 /// Brings the window and `app` in line after a frame: the pointer, where things are, the clipboard, the textures and the end
