@@ -2,8 +2,15 @@
 namespace viz.stage
 
 /// How a scene is played: in which client, and whether in the light palette. With `out` its pictures are written there. If it
-/// is `live`, it plays on the screen and is then handed over.
-struct Job { surface: viz.scene.Surface, light: bool = false, out: Option<str> = .None, live: bool = false }
+/// is `live`, it plays on the screen, and with `hold` is then handed over. With a `pace_ms` it is a tour, for someone to follow.
+struct Job {
+    surface: viz.scene.Surface
+    light: bool = false
+    out: Option<str> = .None
+    live: bool = false
+    hold: bool = false
+    pace_ms: Option<u64> = .None
+}
 
 bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 
@@ -50,29 +57,30 @@ fn play(scene: viz.scene.Scene, job: Job) -> RunReport
     seed(scene)?
     let dir = scene.file.dir
     let palette = if job.light { viz.theme.Palette.light() } else { viz.theme.Palette.standard() }
+    let shade: Shade = if job.light { .Light } else { .Dark }
     match (job.surface, job.live) {
         (.Desktop, true) => {
             let live = viz.desktop.LiveDesktop.open(dir, palette)?
-            match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None)? } } {
-                .Ok(report) => { live.interact()?; report }
+            match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None, shade, job.pace_ms)? } } {
+                .Ok(report) => { if job.hold { live.interact()? } else { live.close() }; report }
                 .Err(e) => { live.close(); fail e }
             }
         }
         (.Desktop, false) => {
-            if job.out.is_some() { provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out)? } }
-            provide { viz.desktop.CpuSeat(dir, palette) } { run_scene(scene, .None)? }
+            if job.out.is_some() { provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out, shade, job.pace_ms)? } }
+            provide { viz.desktop.CpuSeat(dir, palette) } { run_scene(scene, .None, shade, job.pace_ms)? }
         }
         (.Tui, true) => provide { viz.screen.Tty.Device } {
             let live = viz.screen.LiveTui.open(dir, palette)?
-            match try { provide { viz.screen.LiveTuiSeat(live) } { run_scene(scene, .None)? } } {
-                .Ok(report) => { provide { viz.herdr.Herdr.None } { live.interact()? }; report }
+            match try { provide { viz.screen.LiveTuiSeat(live) } { run_scene(scene, .None, shade, job.pace_ms)? } } {
+                .Ok(report) => { if job.hold { provide { viz.herdr.Herdr.None } { live.interact()? } } else { live.close() }; report }
                 .Err(e) => { live.close(); fail e }
             }
         }
         // What it tells the terminal is for nobody.
         (.Tui, false) => provide { viz.screen.Tty.Memory("", []) } {
-            if job.out.is_some() { provide { viz.screen.TuiCaptureSeat(dir, palette) } { return run_scene(scene, job.out)? } }
-            provide { viz.screen.TuiSeat(dir, palette) } { run_scene(scene, .None)? }
+            if job.out.is_some() { provide { viz.screen.TuiCaptureSeat(dir, palette) } { return run_scene(scene, job.out, shade, job.pace_ms)? } }
+            provide { viz.screen.TuiSeat(dir, palette) } { run_scene(scene, .None, shade, job.pace_ms)? }
         }
     }
 }

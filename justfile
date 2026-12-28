@@ -112,3 +112,7 @@ tui *args='test scenes/conversation.json --surface tui': build
 # Play a scene in the desktop client (pass e.g. `capture scenes/working.json OUT --surface desktop`)
 desktop *args='preview scenes/conversation.json --surface desktop': build
     @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/stage {{args}}
+
+# Watch a scene play out step by step in a desktop window (or pass `--out DIR` for numbered PNGs + manifest)
+tour *args='scenes/working.json --surface desktop': build
+    @unset VIZ_STATE VIZ_DIR VIZ_THREAD VIZ_CONFIG && {{built}}/stage watch {{args}}

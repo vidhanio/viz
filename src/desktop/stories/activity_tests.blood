@@ -126,31 +126,6 @@ priv fn act_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails 
     viz.config.load("/config.toml", "/")?
 }
 
-priv fn act_start(dir: str) -> App needs { viz.client.Daemon } fails { viz.client.Error } {
-    let app = App.new(dir, viz.theme.Palette.standard())
-    app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
-    flush_sync(mut app)
-    app
-}
-
-priv fn act_step(mut app: App, move msg: Msg) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, move msg, mut sink)
-    flush_sync(mut app)
-    act_watch(mut app)
-}
-
-priv fn act_watch(mut app: App) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    let _ = try viz.client.Daemon.listen() { news =>
-        update(mut app, .Stream(.News(news.clone())), mut sink)
-        true
-    }
-    flush_sync(mut app)
-}
-
 priv fn act_render(mut app: App) {
     let w = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
     let sh = ui.FakeShell {}
@@ -164,12 +139,12 @@ test "desktop conversation expands a tool row by keyboard and keeps its inline d
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = act_repo()?
         provide { viz.daemon.InMemory(config, seed) } {
-            let app = act_start("/repo")?
-            act_watch(mut app)
+            let app = start_app("/repo")?
+            watch(mut app)
             let _ = app.editor.insert("run echo hello > made")
-            act_step(mut app, .Send { hurry: false })
+            step(mut app, .Send { hurry: false })
             let _ = app.editor.insert("plans")
-            act_step(mut app, .Send { hurry: false })
+            step(mut app, .Send { hurry: false })
             act_render(mut app)
 
             assert app.model.turns.len() == 2

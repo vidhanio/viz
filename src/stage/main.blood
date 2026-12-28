@@ -4,8 +4,8 @@ namespace viz.stage
 @derive(Copy, Eq, Show, cli.Value)
 enum Choice { Tui, Desktop, All }
 
-@derive(Copy, Eq, Show, cli.Value)
-enum Shade { Dark, Light }
+/// How long someone who watches a window gets for each step.
+priv const PACE_MS: u64 = 120
 
 /// What to play, and how.
 @derive(cli.Command)
@@ -30,6 +30,16 @@ enum Command {
     }
     @cli.Command(help: "Play one scene in a window or this terminal, and carry on from there")
     Preview { cast: Cast }
+    @cli.Command(help: "Play scenes in the desktop window at a pace to follow, or write a numbered PNG after every step")
+    Watch {
+        cast: Cast
+        @cli.Command(value_name: "MS", help: "How long the pointer travels and each step stands: 120 in a window, and 0 with --out")
+        pace_ms: Option<u64>
+        @cli.Command(value_name: "DIR", complete: "files", help: "Play without a window, and write the pictures there")
+        out: Option<str>
+        @cli.Command(help: "Carry on from the end of each scene of a directory, as with a single one")
+        hold: bool
+    }
 }
 
 priv fn name_of(surface: viz.scene.Surface) -> str { match surface { .Tui => "tui", .Desktop => "desktop" } }
@@ -38,15 +48,22 @@ priv fn name_of(surface: viz.scene.Surface) -> str { match surface { .Tui => "tu
 fn plan(command: Command) -> Vec<(viz.scene.Scene, Job)>
     needs { std.sys.Fs, std.sys.Stdio } fails { viz.scene.Error }
 {
-    let (cast, out): (Cast, Option<str>) = match command {
-        .Test { cast } | .Preview { cast } => (cast.clone(), .None)
-        .Capture { cast, out } => (cast.clone(), .Some(out.clone()))
-    }
+    let cast = match command { .Test { cast } | .Preview { cast } | .Capture { cast, .. } | .Watch { cast, .. } => cast.clone() }
+    let out = out_of(command)
     let path = cast.path
-    let choice = cast.surface ?? .All
-    let live = command is .Preview { .. }
+    let watched = command is .Watch { .. }
+    let choice = cast.surface ?? if watched { .Desktop } else { .All }
+    let live = command is .Preview { .. } || watched && out.is_none()
     let bulk = path != "-" && (std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "$path: ${kind.message()}" } }).kind is .Dir
-    if live && (bulk || choice is .All) { fail viz.scene.Error { message: "preview takes one scene and one client: --surface desktop or --surface tui" } }
+    if command is .Preview { .. } && (bulk || choice is .All) { fail viz.scene.Error { message: "preview takes one scene and one client: --surface desktop or --surface tui" } }
+    let (pace_ms, hold): (Option<u64>, bool) = match command {
+        .Watch { pace_ms, hold, .. } => {
+            if live && !(choice is .Desktop) { fail viz.scene.Error { message: "only the desktop can be watched in a window: add --out DIR, or use preview --surface tui" } }
+            if hold && !live { fail viz.scene.Error { message: "--hold needs a window, and --out has none" } }
+            (.Some(pace_ms ?? if live { PACE_MS } else { 0 }), live && (hold || !bulk))
+        }
+        _ => (.None, live)
+    }
     let paths: Vec<str> = if bulk { viz.scene.list(path)? } else { [path] }
     let surfaces: Vec<viz.scene.Surface> = match choice { .Tui => [.Tui], .Desktop => [.Desktop], .All => [.Tui, .Desktop] }
     let jobs: Vec<(viz.scene.Scene, Job)> = []
@@ -56,10 +73,22 @@ fn plan(command: Command) -> Vec<(viz.scene.Scene, Job)>
             let dest = out.clone()
             if bulk && dest is .Some(dir) { dest = .Some(std.path.join(dir, scene.name)) }
             if choice is .All && dest is .Some(dir) { dest = .Some(std.path.join(dir, name_of(surface))) }
-            jobs.push((scene.clone(), Job { surface, light: cast.theme == .Some(.Light), out: dest, live }))
+            jobs.push((scene.clone(), Job { surface, light: cast.theme == .Some(.Light), out: dest, live, hold, pace_ms }))
         }
     }
     jobs
+}
+
+/// Where `command` has its pictures go.
+priv fn out_of(command: Command) -> Option<str> {
+    match command { .Capture { out, .. } => .Some(out.clone()), .Watch { out, .. } => out.clone(), .Test { .. } | .Preview { .. } => .None }
+}
+
+/// Lists `frames` in the `manifest.json` of `out`, by where they are from there.
+fn write_manifest(out: str, frames: [Frame]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out)?
+    let listed = [Frame { file: std.path.relative(out, one.file), ..one.clone() } for one in frames]
+    std.sys.write_text(std.path.join(out, "manifest.json"), "${std.json.encode_pretty(listed)}\n")?
 }
 
 pub fn main() -> u8 {
@@ -68,6 +97,7 @@ pub fn main() -> u8 {
         let jobs = plan(command) catch { viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: $message"); return 1 } }
         // One that fails doesn't keep the others from being played.
         let failed = 0u8
+        let frames: Vec<Frame> = []
         for (scene, job) in jobs {
             let seed = scene.file.seed
             let report = try {
@@ -91,7 +121,11 @@ pub fn main() -> u8 {
                 viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: ${name_of(job.surface)}: $message"); failed = 1; continue }
                 e => { std.sys.Stdio.eprintln("stage: database: $e"); return 1 }
             }
+            frames.append_move(move report.frames)
             std.sys.Stdio.write_out("ok ${scene.name} ${name_of(job.surface)} (${report.steps} steps, ${report.beats} beats)\n") catch { e => { std.sys.Stdio.eprintln("stage: $e"); return 1 } }
+        }
+        if out_of(command) is .Some(out) {
+            write_manifest(out, frames) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("stage: $path: ${kind.message()}"); return 1 } }
         }
         failed
     }

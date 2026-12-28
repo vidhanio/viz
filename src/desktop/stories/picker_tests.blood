@@ -10,51 +10,6 @@ priv fn picker_config() -> viz.config.Config
     viz.config.load("/config.toml", "/")?
 }
 
-priv fn picker_start(dir: str) -> App needs { viz.client.Daemon } fails { viz.client.Error } {
-    let app = App.new(dir, viz.theme.Palette.standard())
-    app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
-    picker_flush(mut app)
-    app
-}
-
-priv fn picker_flush(mut app: App) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    for _ in 0..4u64 {
-        let batch = std.mem.take(mut app.errands)
-        if batch.is_empty() { break }
-        for errand in batch {
-            match errand {
-                .Ask { request, after, seq } => {
-                    let reply = try viz.client.Daemon.ask(request)
-                    update(mut app, .Answered { request: request.clone(), after, seq, reply }, mut sink)
-                }
-                .FetchImage { digest } => {
-                    let outcome = fetch_and_decode_image(digest)
-                    update(mut app, .ImageDecoded { digest: digest.clone(), outcome }, mut sink)
-                }
-            }
-        }
-    }
-}
-
-priv fn picker_watch(mut app: App) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    let _ = try viz.client.Daemon.listen() { news =>
-        update(mut app, .Stream(.News(news.clone())), mut sink)
-        true
-    }
-    picker_flush(mut app)
-}
-
-priv fn picker_step(mut app: App, move msg: Msg) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, move msg, mut sink)
-    picker_flush(mut app)
-    picker_watch(mut app)
-}
-
 test "picker rows are grouped, human readable, and only show real desktop keycaps" {
     let app = App.new("/repo", viz.theme.Palette.standard())
     let items = app.menu_choices(.Commands)
@@ -101,12 +56,12 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = picker_config()?
         provide { viz.daemon.InMemory(config, seed) } {
-            let app = picker_start("/repo")?
-            picker_watch(mut app)
+            let app = start_app("/repo")?
+            watch(mut app)
 
             // Have an open thread so palette commands and deletion have real targets.
             let _ = app.editor.insert("hello")
-            picker_step(mut app, .Send { hurry: false })
+            step(mut app, .Send { hurry: false })
             assert app.model.active is .Some
 
             // Open palette focuses the stable `picker_field_id` path.
@@ -151,7 +106,7 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             app.theme = dark_theme
 
             // Search narrows the palette and Enter runs the first match.
-            picker_step(mut app, .PickerQuery("git"))
+            step(mut app, .PickerQuery("git"))
             let filtered = app.picker_items()
             assert !filtered.is_empty() && filtered[0].title == "/git"
             let search_scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
@@ -159,11 +114,11 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             search_scene.prefer(.Instant)
             let _ = search_scene.step_with(app, mut search_sh, ui.OutlineText {}, draw)
             assert search_scene.rect_of(picker_field_id()) is .Some
-            picker_step(mut app, .PickerSubmit)
+            step(mut app, .PickerSubmit)
             assert app.picker is .None && app.inspector is .Git
 
             // Deleting a thread opens a distinct confirmation dialog: no search field, no filtering.
-            picker_step(mut app, .RunCommand(.Delete))
+            step(mut app, .RunCommand(.Delete))
             if app.picker is .Some(p) {
                 assert menu_is_confirmation(p.menu)
             } else {
@@ -171,7 +126,7 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             }
             let before = app.picker_items()
             assert before.len() == 2 && before[0].title == "Cancel"
-            picker_step(mut app, .PickerQuery("zzz"))
+            step(mut app, .PickerQuery("zzz"))
             assert app.picker_items().len() == before.len()
             let confirm_scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
             let confirm_sh = ui.FakeShell {}
@@ -180,7 +135,7 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             let .Some(confirm_card) = confirm_scene.rect_of(card) else { assert false; return }
             assert confirm_card.w == 460.0
             assert confirm_scene.rect_of(picker_field_id()) is .None
-            picker_step(mut app, .DismissPicker)
+            step(mut app, .DismissPicker)
             assert app.picker is .None
         }
     }

@@ -9,31 +9,6 @@ priv fn diff_story_config() -> viz.config.Config needs { std.sys.Env, std.sys.Fs
     viz.config.load("/config.toml", "/")?
 }
 
-priv fn diff_story_start(dir: str) -> App needs { viz.client.Daemon } fails { viz.client.Error } {
-    let app = App.new(dir, viz.theme.Palette.standard())
-    app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
-    flush_sync(mut app)
-    app
-}
-
-priv fn diff_story_watch(mut app: App) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    let _ = try viz.client.Daemon.listen() { news =>
-        update(mut app, .Stream(.News(news.clone())), mut sink)
-        true
-    }
-    flush_sync(mut app)
-}
-
-priv fn diff_story_step(mut app: App, move msg: Msg) needs { viz.client.Daemon } {
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, move msg, mut sink)
-    flush_sync(mut app)
-    diff_story_watch(mut app)
-}
-
 priv fn diff_story_render(mut app: App) -> ui.Scene<Msg> {
     let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
     let sh = ui.FakeShell {}
@@ -55,10 +30,10 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
         std.sys.write_text("/repo/src/stream.ts", "const old = 0\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.InMemory(config, seed) } {
-            let app = diff_story_start("/repo")?
-            diff_story_watch(mut app)
+            let app = start_app("/repo")?
+            watch(mut app)
             let _ = app.editor.insert("hello")
-            diff_story_step(mut app, .Send { hurry: false })
+            step(mut app, .Send { hurry: false })
 
             // A 280-line newly added TypeScript file exercises syntax highlighting and the 220-row cap.
             let big = ""
@@ -67,8 +42,8 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
                 else { big.push("const widget_$i = $i\n") }
             }
             std.sys.write_text("/repo/src/widget.ts", big)?
-            diff_story_step(mut app, .SetInspector(.Git))
-            diff_story_step(mut app, .PickReviewSource(.Uncommitted))
+            step(mut app, .SetInspector(.Git))
+            step(mut app, .PickReviewSource(.Uncommitted))
             assert app.inspector is .Git
             let .Some(.File(file)) = app.review.current() else { assert false; return }
             assert file.path == "src/widget.ts" && file.added == 280
@@ -112,7 +87,7 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
             assert (after_r.y - before_y).abs() < 0.01
 
             // Expanding the limit renders the rest of the rows and keeps the honest footer for collapsing.
-            diff_story_step(mut app, .ToggleDiffFull)
+            step(mut app, .ToggleDiffFull)
             let full = diff_story_render(mut app)
             assert full.rect_of(rows_id.child("dr-220")) is .Some(_)
             assert full.rect_of(rows_id.child("dr-279")) is .Some(_)

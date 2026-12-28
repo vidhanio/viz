@@ -341,42 +341,48 @@ fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, he
     // there are enough.
     let roomy = height >= 16
     let gap = if roomy { 1u64 } else { 0u64 }
-    let free = std.u64.saturating_sub(height, 4 + 3 * gap + filter_bar)
-    let n = std.num.min(std.num.max(nav.len(), 1u64), std.num.max(1u64, free / 3))
+    let has_sources = height >= 2
+    let has_next = height >= 4
+    let has_heading = height >= 3
+    let fixed = 1 + (if has_sources { 1u64 } else { 0u64 }) + (if has_heading { 1u64 } else { 0u64 }) + (if has_next { 1u64 } else { 0u64 }) + 3 * gap + filter_bar
+    let free = std.u64.saturating_sub(height, fixed)
+    let n = if free == 0 { 0u64 } else { std.num.min(std.num.max(nav.len(), 1u64), std.num.max(1u64, free / 3)) }
     let shown_nav = std.num.min(nav.len(), n)
-    let rows = std.u64.saturating_sub(free, if nav.is_empty() && !s.panel.review.filter.is_empty() { 1u64 } else { shown_nav })
+    let nav_rows_used = if free > 0 && nav.is_empty() && !s.panel.review.filter.is_empty() { 1u64 } else { shown_nav }
+    let rows = std.u64.saturating_sub(free, nav_rows_used)
     s.panel.top = std.num.min(s.panel.top, std.u64.saturating_sub(s.panel.timeline.lines.len(), rows))
     let selected_nav = nav.find_index({ row => match row { .File { index, .. } | .Commit { index, .. } => index == s.panel.review.cursor, .Dir(_) => false } }) ?? 0
     v.col(width: cells(width), height: cells(height), padding: tui.Insets.x(1), background: v.theme.raised, clip: true) { v =>
         route(s.panel, mut v, room)
-        sources(s.panel, mut v)
+        if has_sources { sources(s.panel, mut v) }
         if roomy { v.divider(foreground: v.theme.selected) }
-        if filter_bar > 0 {
+        if filter_bar > 0 && height >= fixed {
             v.row(width: .Fill, height: cells(1), background: v.theme.base) { v =>
                 v.text("/ ", foreground: ink(v, if s.panel.filtering { .Accent } else { .Faint }), bold: s.panel.filtering)
                 label(mut v, if s.panel.review.filter.is_empty() { "Filter files…" } else { s.panel.review.filter }, if s.panel.review.filter.is_empty() { .Faint } else { .Text })
             }
         }
-        if nav.is_empty() && !s.panel.review.filter.is_empty() {
+        if free > 0 && nav.is_empty() && !s.panel.review.filter.is_empty() {
             label(mut v, "No matching files", .Faint)
-        } else {
+        } else if shown_nav > 0 {
             let start = window(selected_nav, nav.len(), shown_nav)
             for i in start..start + shown_nav { draw_nav_row(s, mut v, nav[i], room) }
         }
         if roomy { v.divider(foreground: v.theme.selected) }
-        file_heading(s.panel, mut v, room)
-        let nav_rows_used = if nav.is_empty() && !s.panel.review.filter.is_empty() { 1u64 } else { shown_nav }
+        if has_heading { file_heading(s.panel, mut v, room) }
         let end = std.num.min(s.panel.top + rows, s.panel.timeline.lines.len())
         s.panel.pane = Pane { x: x + 1, y: y + 2 + 2 * gap + filter_bar + nav_rows_used + 1, width: room, height: end - s.panel.top, top: s.panel.top }
-        v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) }
+        if rows > 0 { v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) } }
         let menu: Option<viz.session.client.Menu> = if s.popup is .Some(open) { .Some(open.menu.clone()) } else { .None }
-        v.row_keyed("next", width: .Fill, height: cells(1), background: v.theme.selected, hover_background: v.theme.overlay) { v =>
-            let next = s.panel.review.next_label(s.doing, menu)
-            v.text(" ", foreground: ink(v, .Accent))
-            label(mut v, next, if s.doing is .Some { .Warn } else { .Accent }, true)
-            if !next.is_empty() && s.doing is .None && menu is .None && width >= 40 { v.text("g ", foreground: ink(v, .Faint)) }
+        if has_next {
+            v.row_keyed("next", width: .Fill, height: cells(1), background: v.theme.selected, hover_background: v.theme.overlay) { v =>
+                let next = s.panel.review.next_label(s.doing, menu)
+                v.text(" ", foreground: ink(v, .Accent))
+                label(mut v, next, if s.doing is .Some { .Warn } else { .Accent }, true)
+                if !next.is_empty() && s.doing is .None && menu is .None && width >= 40 { v.text("g ", foreground: ink(v, .Faint)) }
+            }
+            v.on_click(.Next)
         }
-        v.on_click(.Next)
         if roomy { actions(s, mut v) }
     }
 }

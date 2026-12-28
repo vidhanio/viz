@@ -22,7 +22,7 @@ Blood, with no accounts and no central hub.
    is about parts working together, tell a story.** Every feature needs a story. `foo_tests.blood` sits beside `foo.blood` and needs no
    more of viz than it does; whole-viz stories are in `src/daemon/stories/`, `src/screen/stories/`, and `src/desktop/stories/`.
 4. `just stage test scenes` plays every scene in `scenes/` in both clients, against a real daemon in memory. To look at your work:
-   `just stage capture scenes/working.json out` writes a PNG at every `shot`, and `just desktop` or `just tui preview scenes/working.json --surface tui`
+   `just stage capture scenes/working.json out` writes a PNG at every `shot` plus `manifest.json`, `just tour` plays a scene live step by step in a window (or writes every step with `--out out`), and `just desktop` or `just tui preview scenes/working.json --surface tui`
    opens one to try. Write a new scene as JSON; `src/scene/scene.blood` says what it may hold.
 5. `just gate` before every commit: every line must say `ok`. Use `just gate-deep` for changes to tasks, processes or storage.
 

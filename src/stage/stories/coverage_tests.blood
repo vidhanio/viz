@@ -1,0 +1,152 @@
+namespace viz.stage
+
+priv struct Coverage { seen: Set<str> = Set.new() }
+
+priv fn Coverage.mark(mut c: Coverage, name: str) { let _ = c.seen.insert(name.clone()) }
+
+priv fn Coverage.entry(mut c: Coverage, item: viz.transcript.Entry) {
+    match item {
+        .Usage { .. } => c.mark("Usage")
+        .Text { .. } => c.mark("Text")
+        .Thought { .. } => c.mark("Thought")
+        .Tool { .. } => c.mark("Tool")
+        .Subagent { .. } => c.mark("Subagent")
+        .Plan { .. } => c.mark("Plan")
+        .Question { .. } => c.mark("Question")
+        // All corpus edits are attributed to tools. No standalone changes, compactions or handoffs.
+        .Changed { .. } | .Compacted { .. } | .System { .. } => {}
+        // Scripted Finish supplies no token totals. Bot editing doesn't run a Discord conversation.
+        .Took { .. } | .Discord { .. } | .Said { .. } | .Told { .. } => {}
+    }
+}
+
+priv fn Coverage.question(mut c: Coverage, kind: viz.protocol.QuestionKind) {
+    match kind {
+        .Form { .. } => c.mark("Form")
+        .Url { .. } => c.mark("Url")
+        .Choice { .. } => {} // Permission requests are auto-granted.
+    }
+}
+
+priv fn review_tag(source: viz.session.client.ReviewSource) -> str {
+    match source {
+        .Branch | .Uncommitted | .Thread | .Turn => "review:${source.label()}"
+    }
+}
+
+priv fn menu_tag(menu: viz.session.client.Menu) -> str {
+    match menu {
+        .Commands => "menu:Commands"
+        .Threads => "menu:Threads"
+        .Models => "menu:Models"
+        .Machines => "menu:Machines"
+        // Secondary dialogs & confirmations covered by dedicated desktop/screen stories.
+        .Move | .Repos | .Worktrees | .Bases | .Edits | .Values | .Results | .Argument
+        | .Message | .PullRequest | .ConfirmClear | .DeleteWorktree | .ConfirmDelete => ""
+    }
+}
+
+priv fn Coverage.observe(mut c: Coverage, world: viz.scene.WorldSpec) needs { viz.scene.Seat } {
+    let told = viz.scene.Seat.told(std.u64.MAX)
+    let text = viz.scene.Seat.text()
+    let offers = viz.scene.Seat.offers()
+    for past in told.turns {
+        for item in past.entries { c.entry(item) }
+        if !world.images.is_empty() && past.turn.anchors.any({ a => a.target is .Blob { .. } }) { c.mark("image") }
+    }
+    for q in told.questions { c.question(q.kind) }
+    if !world.machines.is_empty() && !told.silent.is_empty() { c.mark("offline") }
+    if !world.quotas.is_empty() && !told.quotas.is_empty() { c.mark("quotas") }
+    if !world.bots.is_empty() && text.contains("nova") { c.mark("bots") }
+    if !told.timers.is_empty() { c.mark("timers") }
+    if told.background is .Some(work) && !work.is_empty() { c.mark("background") }
+    if !offers.is_empty() { c.mark("controls") }
+    // Track Git review source tabs (Terminal PTY inspector is explicitly exempted).
+    for source in viz.session.client.REVIEW_SOURCES {
+        let label = source.label()
+        if offers.any({ o => o.name == label }) { c.mark(review_tag(source)) }
+    }
+    // Track Command / Thread / Model / Machine menus.
+    if text.contains("Command palette") || text.contains("Filter commands") || text.contains("Switch thread") { c.mark(menu_tag(.Commands)) }
+    if text.contains("Filter threads") || text.contains("Switch agent") || text.contains("Threads") { c.mark(menu_tag(.Threads)) }
+    if text.contains("Small") && text.contains("Large") { c.mark(menu_tag(.Models)) }
+    if text.contains("studio") && (text.contains("This machine") || text.contains("Machine")) { c.mark(menu_tag(.Machines)) }
+}
+
+priv fn observe_scene(scene: viz.scene.Scene, mut c: Coverage)
+    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
+{
+    let now = scene.file.now_ms
+    let _ = settle(now)?
+    verify(.None)?
+    c.observe(scene.file.world)
+    for step in scene.file.steps {
+        if !enabled(step) { continue }
+        perform(scene, step, .None, mut now)?
+        let _ = settle(now)?
+        verify(if step is .ExpectError { text } { .Some(text.clone()) } else { .None })?
+        c.observe(scene.file.world)
+        match step {
+            .Theme { dark, mono } => c.mark(if mono { "mono" } else if dark { "dark" } else { "light" })
+            .Resize { w, .. } => c.mark(if w < (if viz.scene.Seat.surface() == .Desktop { 1000u32 } else { 100u32 }) { "narrow" } else { "wide" })
+            _ => {}
+        }
+    }
+}
+
+priv fn missing(c: Coverage) -> Vec<str> {
+    let required = [
+        "Usage", "Text", "Thought", "Tool", "Subagent", "Plan", "Question", "Form", "Url",
+        "review:Branch", "review:Uncommitted", "review:Thread", "review:Turn",
+        "menu:Commands", "menu:Threads", "menu:Models", "menu:Machines",
+        "offline", "quotas", "bots", "timers", "background", "image", "controls", "dark", "light", "mono", "wide", "narrow",
+    ]
+    [name.clone() for name in required if !c.seen.contains(name)]
+}
+
+test "omitting a surface fails the coverage gate with its missing names" {
+    let c = Coverage {}
+    for name in ["Usage", "Text", "Thought", "Tool", "Subagent", "Plan", "Question", "Form",
+                 "review:Branch", "review:Uncommitted", "review:Thread", "review:Turn",
+                 "menu:Commands", "menu:Threads", "menu:Models", "menu:Machines",
+                 "offline", "quotas", "bots", "timers", "background", "image", "controls", "dark", "light", "mono", "wide", "narrow"] {
+        c.mark(name)
+    }
+    assert missing(c) == ["Url"]
+}
+
+test "the scene corpus reaches every required surface in each client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+        for surface in [viz.scene.Surface.Tui, viz.scene.Surface.Desktop] {
+            let c = Coverage {}
+            for path in viz.scene.list("scenes")? {
+                let scene = viz.scene.load(path)?
+                let world_seed = scene.file.seed
+                provide { viz.daemon.Memory } {
+                    let (first, first_config) = prepare_remote(scene, 0)?
+                    provide { viz.daemon.Links.InMemory(first, first_config, world_seed) } {
+                        provide { Machine } {
+                            let (second, second_config) = prepare_remote(scene, 1)?
+                            provide { viz.daemon.Links.InMemory(second, second_config, world_seed) } {
+                                provide { Machine } {
+                                    let config = prepare_local(scene)?
+                                    provide { viz.usage.Usage.Memory(scene.file.world.quotas.clone()), viz.daemon.InMemory(config, world_seed) } {
+                                        seed(scene)?
+                                        provide { std.sys.Host } {
+                                            let palette = viz.theme.Palette.standard()
+                                            match surface {
+                                                .Desktop => provide { viz.desktop.CpuSeat(scene.file.dir, palette) } { observe_scene(scene, mut c)? }
+                                                .Tui => provide { viz.screen.Tty.Memory("", []), viz.screen.TuiSeat(scene.file.dir, palette) } { observe_scene(scene, mut c)? }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !missing(c).is_empty() { dbg("$surface missing ${missing(c)}"); assert false }
+        }
+    }
+}

@@ -77,3 +77,44 @@ test "a scene has no more machines than there is room for" {
         assert (try prepare_local(scene)) is .Err(viz.scene.Error { message }) && message == "world.machines: at most 2"
     }
 }
+
+test "watching a scene to a directory writes numbered PNG frames and a manifest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+        let place = std.r#test.TempDir.with_prefix("viz-watch")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let out = std.r#test.TempDir.path(place).clone()
+        let jobs = plan(.Watch {
+            cast: Cast { path: "scenes/empty.json", surface: .Some(.Desktop), theme: .Some(.Dark) }
+            pace_ms: .Some(0), out: .Some(out.clone()), hold: false,
+        })?
+        assert jobs.len() == 1
+        let (scene, job) = (jobs[0].0.clone(), jobs[0].1.clone())
+        let frames: Vec<Frame> = []
+        provide { viz.daemon.Memory } {
+            let (first, first_config) = prepare_remote(scene, 0)?
+            provide { viz.daemon.Links.InMemory(first, first_config, scene.file.seed) } {
+                provide { Machine } {
+                    let (second, second_config) = prepare_remote(scene, 1)?
+                    provide { viz.daemon.Links.InMemory(second, second_config, scene.file.seed) } {
+                        provide { Machine } {
+                            let config = prepare_local(scene)?
+                            provide { viz.usage.Usage.Memory(scene.file.world.quotas.clone()), viz.daemon.InMemory(config, scene.file.seed) } {
+                                provide { std.sys.Host } {
+                                    let report = play(scene, job)?
+                                    frames.append_move(report.frames)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        write_manifest(out, frames)?
+        let listed = std.json.decode<Vec<Frame>>(std.sys.Fs.read_text(std.path.join(out, "manifest.json"))?)?
+        assert listed.len() == frames.len() && listed.any({ f => f.shot is .None }) && listed.any({ f => f.shot is .Some })
+        for one in listed {
+            let bytes = std.sys.Fs.read(std.path.join(out, one.file))?
+            assert bytes.len() > 24 && bytes[0..8] == [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        }
+    }
+}

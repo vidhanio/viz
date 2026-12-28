@@ -119,3 +119,42 @@ test "the same conversation is had in a headless window, whose pictures are as l
         assert night.pixels[0] < 64 && day.pixels[0] > 192
     }
 }
+
+test "an open overlay backdrop intercepts clicks on obscured controls behind it" {
+    provide { viz.daemon.Memory } {
+        let config = seat_repo()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            provide { CpuSeat("/repo", viz.theme.Palette.standard()) } {
+                viz.scene.Seat.hear([.Behind])
+                settle_seat()?
+                click_seat("Prompt")?
+                viz.scene.Seat.feed(.Text { text: "check backdrop interception" })?
+                viz.scene.Seat.feed(.Key { key: "Enter" })?
+                settle_seat()?
+
+                // Remember where the Git review toggle sits while unobstructed.
+                let git_before = viz.scene.Seat.find("Toggle Git review", .None, .None)
+                assert git_before.len() == 1 && git_before[0].clickable
+                let gx = git_before[0].x + git_before[0].w * 0.5
+                let gy = git_before[0].y + git_before[0].h * 0.5
+                assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
+
+                // Open the command palette overlay.
+                viz.scene.Seat.feed(.Key { key: "k", mods: [.Ctrl] })?
+                settle_seat()?
+                assert viz.scene.Seat.faults() == []
+                assert !viz.scene.Seat.find("Close picker", .None, .None).is_empty()
+
+                // The background Git button is now wholly blocked by the modal overlay and absent from hit targets.
+                assert viz.scene.Seat.find("Toggle Git review", .None, .None).is_empty()
+
+                // Clicking its coordinates hits the backdrop (dismissing the picker), NOT the Git toggle.
+                viz.scene.Seat.feed(.Click { x: gx, y: gy })?
+                settle_seat()?
+                assert viz.scene.Seat.find("Close picker", .None, .None).is_empty()
+                assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
+                assert viz.scene.Seat.faults() == []
+            }
+        }
+    }
+}

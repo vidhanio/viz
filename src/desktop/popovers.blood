@@ -115,7 +115,7 @@ fn draw_popup(mut v: ui.View<Msg>, s: App) {
                     draw_context(mut v, s)
                 }
             } else {
-                v.col("menu", ui.Box { w: .Fixed { pt: 222.0 } }) { mut v =>
+                v.col("menu", ui.Box { w: .Fixed { pt: 248.0 } }) { mut v =>
                     if git {
                         let acts = if s.review.checkout is .Some(c) { s.review.actions(c) } else { [] }
                         let rows = [git_row(one.act) for one in acts]

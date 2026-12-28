@@ -555,7 +555,9 @@ real daemon in memory, so it touches no files, network or running viz.
 ```sh
 just stage test scenes                                          # every scene in both clients
 just stage test scenes/working.json --surface tui --theme light
-just stage capture scenes out                                   # a PNG at every shot, in out/SCENE/CLIENT/
+just stage capture scenes out                                   # a PNG at every shot + manifest.json, in out/SCENE/CLIENT/
+just stage watch scenes/working.json --out out                  # numbered PNG after every step + manifest.json
+just tour                                                       # watch scenes/working.json play out live in a desktop window
 just stage preview scenes/working.json --surface desktop        # play it in a window, and carry on from there
 just stage preview scenes/working.json --surface tui
 ```

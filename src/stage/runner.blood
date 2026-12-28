@@ -1,9 +1,20 @@
 namespace viz.stage
 
-@derive(Copy)
-struct RunReport { steps: u64 = 0, beats: u64 = 0 }
+@derive(Copy, Eq, Show, cli.Value, std.Json)
+@std.Json(rename_all: "snake_case")
+enum Shade { Dark, Light }
+
+/// A picture that was taken: after which step, counting from 1, and what the scene calls it if it asked for it.
+@derive(Eq, Show, std.Json)
+struct Frame { scene: str, surface: viz.scene.Surface, theme: Shade, step: u64, shot: Option<str>, file: str }
+
+struct RunReport { steps: u64 = 0, beats: u64 = 0, frames: Vec<Frame> = [] }
 
 const BUDGET: u64 = 2048
+/// How many places the pointer passes on its way to a control.
+const GLIDE: u64 = 12
+/// How often a window that someone looks at is drawn while a tour pauses.
+priv const REDRAW_MS: u64 = 16
 
 fn pulse() -> viz.daemon.Pulse needs { viz.daemon.Simulation } fails { viz.scene.Error } {
     viz.daemon.Simulation.beat() catch { e => fail viz.scene.Error { message: "simulation: $e" } }
@@ -45,6 +56,65 @@ priv fn target(name: str, scope: Option<str>, nth: Option<u64>) -> viz.scene.Spo
     hits[0].clone()
 }
 
+priv fn middle(spot: viz.scene.Spot) -> (f32, f32) { (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0) }
+
+/// Lets whoever looks on follow. The window goes on being drawn.
+priv fn pause(now: i64, ms: u64) needs { viz.scene.Seat, std.sys.Clock } {
+    let left = ms
+    while left > 0 {
+        let nap = std.num.min(left, REDRAW_MS)
+        let _ = viz.scene.Seat.frame(now, nap * 1_000_000)
+        std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+        left -= nap
+    }
+}
+
+/// Moves the pointer to what `step` is about, over everything on the way, within `pace_ms`.
+priv fn glide(step: viz.scene.Step, mut pointer: (f32, f32), now: i64, pace_ms: u64)
+    needs { viz.scene.Seat, std.sys.Clock } fails { viz.scene.Error }
+{
+    let spot = match step {
+        .Click { name, scope, nth, .. } => target(name, scope, nth)?
+        .Wheel { at: .Some(name), .. } => target(name, .None, .None)?
+        _ => return
+    }
+    let (from, to) = (pointer, middle(spot))
+    for i in 1..=GLIDE {
+        let part = i.to_f32() / GLIDE.to_f32()
+        // It sets off and arrives slowly.
+        let eased = part * part * (3.0 - 2.0 * part)
+        viz.scene.Seat.feed(.Move { x: from.0 + (to.0 - from.0) * eased, y: from.1 + (to.1 - from.1) * eased })?
+        let _ = viz.scene.Seat.frame(now, 16_666_667)
+        pause(now, pace_ms * i / GLIDE - pace_ms * (i - 1) / GLIDE)
+    }
+    pointer = to
+}
+
+/// What a picture after `step` is called, if there is anything new to see then.
+priv fn deed(step: viz.scene.Step) -> Option<str> {
+    match step {
+        .Click { .. } => .Some("click")
+        .Key { .. } => .Some("key")
+        .Type { .. } => .Some("type")
+        .Paste { .. } => .Some("paste")
+        .PasteImage { .. } => .Some("paste-image")
+        .Wheel { .. } => .Some("wheel")
+        .Resize { .. } => .Some("resize")
+        .Theme { .. } => .Some("theme")
+        .Wait { .. } => .Some("wait")
+        .Resume { .. } => .Some("resume")
+        .Online { .. } => .Some("online")
+        .See { .. } | .Hide { .. } | .ExpectError { .. } | .Shot { .. } => .None
+    }
+}
+
+priv fn picture(dir: str, name: str) -> str needs { viz.scene.Seat, std.sys.Fs } fails { viz.scene.Error } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "$dir: ${kind.message()}" } }
+    let file = std.path.join(dir, "$name.png")
+    viz.scene.Seat.capture(file)?
+    file
+}
+
 priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<str>, mut now: i64)
     needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Fs } fails { viz.scene.Error }
 {
@@ -52,7 +122,8 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
         .Click { name, scope, nth, .. } => {
             let spot = target(name, scope, nth)?
             if !spot.clickable { fail viz.scene.Error { message: "'$name' is not clickable" } }
-            viz.scene.Seat.feed(.Click { x: spot.x + spot.w / 2.0, y: spot.y + spot.h / 2.0 })?
+            let (x, y) = middle(spot)
+            viz.scene.Seat.feed(.Click { x, y })?
         }
         .Key { key, mods, .. } => viz.scene.Seat.feed(.Key { key: key.clone(), mods: mods.clone() })?
         .Type { text, .. } => viz.scene.Seat.feed(.Text { text: text.clone() })?
@@ -62,10 +133,7 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
             viz.scene.Seat.feed(.PasteImage { blob })?
         }
         .Wheel { dy, at, .. } => {
-            let (x, y) = if at is .Some(name) {
-                let spot = target(name, .None, .None)?
-                (spot.x + spot.w / 2.0, spot.y + spot.h / 2.0)
-            } else { (0.0f32, 0.0f32) }
+            let (x, y) = if at is .Some(name) { middle(target(name, .None, .None)?) } else { (0.0f32, 0.0f32) }
             viz.scene.Seat.feed(.Wheel { x, y, dy })?
         }
         .Resize { w, h, .. } => viz.scene.Seat.resize(w, h)
@@ -83,27 +151,45 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
         .ExpectError { .. } => {}
         .Shot { name } => if shot_dir is .Some(dir) {
             if name.is_empty() || name.contains("/") { fail viz.scene.Error { message: "invalid shot name '$name'" } }
-            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail viz.scene.Error { message: "$dir: ${kind.message()}" } }
-            viz.scene.Seat.capture(std.path.join(dir, "$name.png"))?
+            let _ = picture(dir, name)?
         }
     }
 }
 
-fn run_scene(scene: viz.scene.Scene, shot_dir: Option<str>) -> RunReport
-    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
+/// Plays `scene`, with its pictures in `shot_dir`, beginning in `shade`. On a tour the pointer takes `pace_ms` to what it clicks,
+/// every step stands for as long, and all there is to see is in a numbered picture.
+fn run_scene(scene: viz.scene.Scene, shot_dir: Option<str>, shade: Shade = .Dark, pace_ms: Option<u64> = .None) -> RunReport
+    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs, std.sys.Clock } fails { viz.scene.Error }
 {
     let now = scene.file.now_ms
+    let surface = viz.scene.Seat.surface()
     let report = RunReport { beats: settle(now)? }
     verify(.None)?
+    let theme = shade
+    let pointer = (0.0f32, 0.0f32)
+    let numbered = 0u64
     let steps = scene.file.steps
     for i in 0..steps.len() {
         let step = steps[i]
         if !enabled(step) { continue }
         try {
+            if pace_ms is .Some(pace) { glide(step, mut pointer, now, pace)? }
             perform(scene, step, shot_dir, mut now)?
             report.beats += settle(now)?
             let expected: Option<str> = if step is .ExpectError { text } { .Some(text.clone()) } else { .None }
             verify(expected)?
+            if step is .Theme { dark, .. } { theme = if dark { .Dark } else { .Light } }
+            if shot_dir is .Some(dir) && step is .Shot { name } {
+                report.frames.push(Frame { scene: scene.name.clone(), surface, theme, step: i + 1, shot: .Some(name.clone()), file: std.path.join(dir, "$name.png") })
+            }
+            if pace_ms is .Some(pace) && deed(step) is .Some(what) {
+                if shot_dir is .Some(dir) {
+                    numbered += 1
+                    let file = picture(dir, "${if numbered < 10 { "00" } else if numbered < 100 { "0" } else { "" }}$numbered-$what")?
+                    report.frames.push(Frame { scene: scene.name.clone(), surface, theme, step: i + 1, shot: .None, file })
+                }
+                pause(now, pace)
+            }
         } catch {
             viz.scene.Error { message } => fail viz.scene.Error { message: "${scene.name} step ${i + 1} $step: $message\n${viz.scene.Seat.text()}" }
         }
