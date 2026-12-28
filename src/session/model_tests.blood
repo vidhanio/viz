@@ -106,7 +106,7 @@ priv fn both() -> Vec<viz.protocol.PastTurn> {
 test "a client that heard every update knows what a fresh one is told" {
     let model = client()
     for update in news() { let _ = model.update(update) }
-    assert told(model) == told(fresh())
+    assert model.told() == fresh().told()
 }
 
 test "a client that missed any one update doesn't" {
@@ -115,7 +115,7 @@ test "a client that missed any one update doesn't" {
     for missed in 0..all.len() {
         let model = client()
         for i in 0..all.len() { if i != missed { let _ = model.update(all[i]) } }
-        if told(model) == told(fresh()) { unnoticed.push(all[missed].clone()) }
+        if model.told() == fresh().told() { unnoticed.push(all[missed].clone()) }
     }
     assert unnoticed == []
 }
@@ -146,7 +146,7 @@ test "a client that heard any one update wrong doesn't either" {
     for (at, update) in wrong {
         let model = client()
         for i in 0..all.len() { let _ = model.update(if i == at { update } else { all[i] }) }
-        if told(model) == told(fresh()) { unnoticed.push(update.clone()) }
+        if model.told() == fresh().told() { unnoticed.push(update.clone()) }
     }
     assert unnoticed == []
 }
@@ -161,23 +161,23 @@ test "what a client keeps for itself, and turns beyond the daemon's page, make n
     model.meet([viz.protocol.Harness { id: viz.types.HarnessName.new("mock"), name: "Mock" }])
     // An archived thread isn't listed, so what it asks shows nowhere.
     let _ = model.update(.In { thread: numbered(8), event: .Questions { questions: [asked()] } })
-    assert told(model) == told(fresh())
+    assert model.told() == fresh().told()
 
     // The daemon shows only the last of the two turns now, but counts both.
     let page = fresh([both()[1].clone()])
-    assert told(model) != told(page)
-    assert told(model, page.turns.len()) == told(page)
+    assert model.told() != page.told()
+    assert model.told(page.turns.len()) == page.told()
     // It still tells when there are more turns than the client knows of.
-    assert told(model, 1) != told(fresh([both()[1].clone()], 3))
+    assert model.told(1) != fresh([both()[1].clone()], 3).told()
 }
 
 test "turns that were undone and timers that changed show in what a client was told" {
     let model = fresh()
     model.undone = 1
-    assert told(model) != told(fresh())
+    assert model.told() != fresh().told()
     let timed = fresh()
     timed.see_timers([viz.protocol.Scheduled {
         timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: numbered(1), due_at: moment(9), repeat: .None, prompt: "look" }, thread: .Some(numbered(1)),
     }])
-    assert told(timed) != told(fresh())
+    assert timed.told() != fresh().told()
 }

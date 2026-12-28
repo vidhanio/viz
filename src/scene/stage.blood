@@ -1,0 +1,133 @@
+/// Declarative Stage scene schema: real World inputs + ordered user/world Steps.
+/// Replaces static wire snapshots once Phase 4 completes the cutover.
+namespace viz.scene
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct StageFile {
+    pub now_ms: i64 = 1_798_459_200_000
+    pub dir: str = "/projects/atlas"
+    pub seed: u64 = 1
+    pub world: WorldSpec = WorldSpec {}
+    pub steps: Vec<Step> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct WorldSpec {
+    pub repos: Vec<RepoSpec> = []
+    pub harnesses: Vec<HarnessSpec> = []
+    pub default_harness: Option<str> = .None
+    pub machines: Vec<MachineSpec> = []
+    pub quotas: Vec<viz.usage.Quota> = []
+    pub bots: Vec<viz.protocol.BotSpec> = []
+    pub threads: Vec<ThreadSeed> = []
+    pub scenarios: Map<str, acp.Scenario> = Map.new()
+    pub images: Vec<Picture> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct RepoSpec {
+    pub path: str
+    pub branch: str = "main"
+    pub files: Map<str, str> = Map.new()
+    pub commits: Vec<CommitSpec> = []
+    pub dirty: Map<str, str> = Map.new()
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct CommitSpec {
+    pub message: str
+    pub files: Map<str, str> = Map.new()
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct HarnessSpec {
+    pub id: str
+    pub name: str
+    pub brand: Option<str> = .None
+    /// Scripted harness command flags (e.g. ["--v1"], ["--blind"]).
+    pub args: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct MachineSpec {
+    pub name: str
+    pub repos: Vec<RepoSpec> = []
+    pub offline: bool = false
+}
+
+/// Real daemon-level thread seed (runs through Daemon.ask(.Create) + .Send + Simulation.beat).
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct ThreadSeed {
+    pub dir: str
+    pub machine: Option<str> = .None
+    pub harness: Option<str> = .None
+    pub title: Option<str> = .None
+    pub prompts: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Step {
+    Click { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, only: Option<Surface> = .None }
+    Key { key: str, mods: Vec<Mod> = [], only: Option<Surface> = .None }
+    Type { text: str, only: Option<Surface> = .None }
+    Paste { text: str, only: Option<Surface> = .None }
+    PasteImage { name: str, only: Option<Surface> = .None }
+    Wheel { dy: f32, at: Option<str> = .None, only: Option<Surface> = .None }
+    Resize { w: u32, h: u32, only: Option<Surface> = .None }
+    Theme { dark: bool, mono: bool = false }
+    Wait { ms: u64 }
+    Resume { thread: Option<i64> = .None }
+    Online { machine: str, online: bool }
+    See { text: str, only: Option<Surface> = .None }
+    Hide { text: str, only: Option<Surface> = .None }
+    ExpectError { text: str }
+    Shot { name: str }
+}
+
+/// A loaded stage scene with decoded image blobs and its base name.
+pub struct StageScene {
+    pub name: str
+    pub file: StageFile
+    pub images: Vec<viz.blobs.Blob>
+}
+
+/// Loads a declarative Stage scene from `path` (or `-` for stdin).
+pub fn load_stage(path: str) -> StageScene needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if path == "-" {
+        let text = try { std.sys.Stdio.read_all_bytes(LONGEST)?.to_str()? } catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "stdin: ${kind.message()}" }
+            std.Malformed { .. } => fail Error { message: "stdin: not valid UTF-8" }
+        }
+        return parse_stage("stdin", ".", text)?
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail Error { message: "$path: not valid UTF-8" }
+    }
+    let file = std.path.file_name_view(path) ?? path
+    let name = file.strip_suffix(".json") ?? file.to_owned()
+    parse_stage(name, std.path.parent(path) ?? ".", text) catch { Error { message } => fail Error { message: "$path: $message" } }
+}
+
+pub fn parse_stage(name: str, dir: str, text: str) -> StageScene needs { std.sys.Fs } fails { Error } {
+    let file = std.json.decode<StageFile>(text) catch {
+        std.json.Bad { at, field, expected, found } => {
+            let line = 1u64
+            for b in std.bytes.of_str(text)[..std.num.min(at, text.len())] { if b == '\n' { line += 1 } }
+            fail Error { message: "line $line: ${field ?? "stage"}: expected $expected, found $found" }
+        }
+    }
+    for (key, scenario) in file.world.scenarios.entries() {
+        if !scenario.valid() { fail Error { message: "world.scenarios.$key: invalid ACP scenario" } }
+    }
+    let images = pictures(file.world.images, dir)?
+    StageScene { name: name.clone(), file, images }
+}

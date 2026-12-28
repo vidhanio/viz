@@ -43,27 +43,26 @@ pub struct Model {
 }
 
 /// What a model knows from the daemon alone. Two models that heard the same have equal ones, whatever order they heard it in.
-/// Only tests compare them so far. Once `viz.stage` does, this is `pub`, and `told` is `pub fn Model.told`.
 @derive(Eq, Show)
-struct Told {
+pub struct Told {
     /// By number, as clients sort them for themselves.
-    threads: Vec<viz.protocol.Thread>
-    silent: Vec<viz.types.MachineName>
+    pub threads: Vec<viz.protocol.Thread>
+    pub silent: Vec<viz.types.MachineName>
     /// Listed threads with an open question, by number.
-    waiting: Vec<viz.types.ThreadId>
-    timers: Vec<viz.protocol.Scheduled>
-    quotas: Vec<viz.usage.Quota>
+    pub waiting: Vec<viz.types.ThreadId>
+    pub timers: Vec<viz.protocol.Scheduled>
+    pub quotas: Vec<viz.usage.Quota>
     /// The thread that all below is of.
-    active: Option<viz.types.ThreadId>
-    turns: Vec<viz.protocol.PastTurn>
-    has_more: bool
-    turn_count: u64
-    tool_count: u64
-    questions: Vec<viz.protocol.Question>
-    undone: u64
-    followup: Option<viz.protocol.Written>
-    commands: Vec<acp.AvailableCommand>
-    background: Option<Vec<viz.protocol.Background>>
+    pub active: Option<viz.types.ThreadId>
+    pub turns: Vec<viz.protocol.PastTurn>
+    pub has_more: bool
+    pub turn_count: u64
+    pub tool_count: u64
+    pub questions: Vec<viz.protocol.Question>
+    pub undone: u64
+    pub followup: Option<viz.protocol.Written>
+    pub commands: Vec<acp.AvailableCommand>
+    pub background: Option<Vec<viz.protocol.Background>>
 }
 
 /// A harness and model pair used recently on a machine.
@@ -172,7 +171,7 @@ pub fn Model.tool_count(s: Model) -> u64 { s.earlier_tools + tools_in(s.turns) }
 
 /// All that the daemon told, with no more than the `latest` turns. A client keeps every turn it ever saw, but the daemon
 /// shows a page of them, so compare one with a fresh model by as many turns as that one has.
-priv fn told(s: Model, latest: u64 = std.u64.MAX) -> Told {
+pub fn Model.told(s: Model, latest: u64 = std.u64.MAX) -> Told {
     let threads = s.threads.clone()
     threads.sort_by_key { t => t.id.number() }
     let silent = s.silent.clone()
