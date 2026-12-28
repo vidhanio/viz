@@ -92,7 +92,9 @@ pub layer LiveSeat(live: LiveDesktop): viz.scene.Seat
     fn faults() -> Vec<str> { live.desk.with_mutex { mut d => d.faults() } }
     fn told(latest: u64) -> viz.session.Told { live.desk.with_mutex { mut d => d.app.model.told(latest) } }
     fn error_toast() -> Option<str> { live.desk.with_mutex { mut d => d.app.last_error() } }
-    fn resize(w: u32, h: u32) { live.desk.with_mutex { mut d => d.resize(w, h) } }
+    /// A window on a screen is as large as whoever arranges that screen has it. One that takes another size regardless leaves
+    /// the rest of its place on a tiling desktop bare, and isn't told its real size again.
+    fn resize(_w: u32, _h: u32) {}
     fn set_theme(dark: bool, _mono: bool) { live.desk.with_mutex { mut d => d.wear(palette_for(live.palette, dark)) } }
     fn text() -> str { live.desk.with_mutex { mut d => d.text() } }
     fn capture(path: str) fails { viz.scene.Error } { live.desk.with_mutex { mut d => d.capture(path)? } }

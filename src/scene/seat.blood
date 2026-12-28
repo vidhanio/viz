@@ -49,6 +49,7 @@ pub service Seat {
     fn faults() -> Vec<str>
     fn told(latest: u64) -> viz.session.Told
     fn error_toast() -> Option<str>
+    /// Nothing happens where someone else decides on the size, as for a window on a screen.
     fn resize(w: u32, h: u32)
     fn set_theme(dark: bool, mono: bool)
     fn text() -> str

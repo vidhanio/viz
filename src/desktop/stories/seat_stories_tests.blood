@@ -120,6 +120,26 @@ test "the same conversation is had in a headless window, whose pictures are as l
     }
 }
 
+test "a window on a screen keeps the size it has there, whatever a scene asks for" {
+    provide { viz.daemon.Memory, ui.WindowHost, BrandAssets, IconAssets } {
+        let config = seat_repo()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            // The host of a headless window takes any size, as a Wayland one does.
+            let live = LiveDesktop { desk: open_headless("/repo", viz.theme.Palette.standard())?, palette: viz.theme.Palette.standard() }
+            defer live.close()
+            provide { LiveSeat(live) } {
+                viz.scene.Seat.hear([.Behind])
+                settle_seat()?
+                let before = viz.scene.Seat.offers()
+                viz.scene.Seat.resize(760, 720)
+                settle_seat()?
+                assert !before.is_empty() && viz.scene.Seat.offers() == before
+                assert viz.scene.Seat.faults() == []
+            }
+        }
+    }
+}
+
 test "an open overlay backdrop intercepts clicks on obscured controls behind it" {
     provide { viz.daemon.Memory } {
         let config = seat_repo()?

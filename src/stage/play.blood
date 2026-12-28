@@ -62,7 +62,7 @@ fn play(scene: viz.scene.Scene, job: Job) -> RunReport
         (.Desktop, true) => {
             let live = viz.desktop.LiveDesktop.open(dir, palette)?
             match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None, shade, job.pace_ms)? } } {
-                .Ok(report) => { if job.hold { live.interact()? } else { live.close() }; report }
+                .Ok(report) => { if job.hold { provide { Lived } { live.interact()? } } else { live.close() }; report }
                 .Err(e) => { live.close(); fail e }
             }
         }
@@ -73,7 +73,7 @@ fn play(scene: viz.scene.Scene, job: Job) -> RunReport
         (.Tui, true) => provide { viz.screen.Tty.Device } {
             let live = viz.screen.LiveTui.open(dir, palette)?
             match try { provide { viz.screen.LiveTuiSeat(live) } { run_scene(scene, .None, shade, job.pace_ms)? } } {
-                .Ok(report) => { if job.hold { provide { viz.herdr.Herdr.None } { live.interact()? } } else { live.close() }; report }
+                .Ok(report) => { if job.hold { provide { viz.herdr.Herdr.None, Lived } { live.interact()? } } else { live.close() }; report }
                 .Err(e) => { live.close(); fail e }
             }
         }
