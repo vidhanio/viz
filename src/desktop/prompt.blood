@@ -251,6 +251,7 @@ fn draw_editor_surface(mut v: ui.View<Msg>, s: App, menu_below: bool, width: f32
         let spot = p.spot(s, ev.x, ev.y, top, most, advances)
         .Send(.ComposerInput { ev: move ev, spot })
     })
+    v.describe_click_label("Prompt")
 }
 
 /// Whether the window has a use for this key whoever has the keyboard.

@@ -13,3 +13,171 @@ test "a model learns each harness's name and brand once, and keeps the first" {
     model.meet([viz.protocol.Harness { id: work.clone(), name: "Other", brand: .Some("codex") }])
     assert model.name_of(work) == "Work" && model.brand_of(work) == .Some("claude")
 }
+
+priv fn numbered(id: i64) -> viz.types.ThreadId { viz.types.ThreadId.new(id) }
+
+priv fn moment(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
+priv fn laptop() -> viz.types.MachineName { viz.types.MachineName.new("laptop") }
+
+priv fn listed(id: i64, status: Option<viz.protocol.Status> = .None, waiting: bool = false) -> viz.protocol.Thread {
+    viz.protocol.Thread {
+        id: numbered(id), title: "job $id", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false, updated_at: moment(id), status, waiting,
+    }
+}
+
+priv fn turn(id: i64, ended: bool = false) -> viz.protocol.Turn {
+    viz.protocol.Turn {
+        id: viz.types.TurnId.new(id), prompt: "do $id", source: .None, started_at: moment(id),
+        ending: if ended { .Some(viz.protocol.Ending { how: .Completed, at: moment(id + 1) }) } else { .None },
+    }
+}
+
+priv fn ran(id: str) -> viz.transcript.Entry {
+    .Tool { id: acp.ToolCallId.new(id), act: .Other { title: "Look" }, status: .Completed }
+}
+
+priv fn asked() -> viz.protocol.Question { viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Which?", kind: .Choice { choices: [] } } }
+
+priv fn command() -> acp.AvailableCommand { acp.AvailableCommand { name: "review", description: "Reviews" } }
+
+priv fn server() -> viz.protocol.Background {
+    viz.protocol.Background { kind: .Terminal, id: "1", title: "serve", started_at: moment(5) }
+}
+
+priv fn quota() -> viz.usage.Quota { viz.usage.Quota { provider: .Claude, updated_at: moment(9) } }
+
+priv fn in_one(event: viz.protocol.Event) -> viz.protocol.Update { .In { thread: numbered(1), event: event.clone() } }
+
+/// A client that has thread 1 open, with nothing in it yet.
+priv fn client() -> Model {
+    let model = Model {}
+    model.replace_threads([listed(2), listed(1)], [])
+    model.created(numbered(1))
+    model
+}
+
+/// What happens to that client, each update changing something that shows.
+priv fn news() -> Vec<viz.protocol.Update> {
+    let first = viz.types.TurnId.new(1)
+    let second = viz.types.TurnId.new(2)
+    [
+        .Thread { thread: listed(1, .Some(.Running)) },
+        in_one(.Turn { turn: turn(1) }),
+        in_one(.Entry { turn: first, place: 0, entry: ran("a") }),
+        in_one(.Entry { turn: first, place: 1, entry: .Text { text: "All" } }),
+        in_one(.Grew { turn: first, place: 1, from: 3, more: " done" }),
+        in_one(.Turn { turn: turn(1, true) }),
+        in_one(.Turn { turn: turn(2) }),
+        in_one(.Entry { turn: second, place: 0, entry: ran("b") }),
+        in_one(.Questions { questions: [asked()] }),
+        in_one(.Followup { prompt: .Some(viz.protocol.Written.plain("then this")) }),
+        in_one(.Commands { commands: [command()] }),
+        in_one(.Background { work: .Some([server()]) }),
+        .In { thread: numbered(2), event: .Questions { questions: [asked()] } },
+        .Thread { thread: listed(3) },
+        .Machine { machine: laptop(), silent: true },
+        .Usage { quotas: [quota()] },
+    ]
+}
+
+/// The daemon's own answers after all of that, of which `turns` is the page it shows.
+priv fn fresh(turns: [viz.protocol.PastTurn] = both(), turn_count: u64 = 2, tool_count: u64 = 2) -> Model {
+    let model = Model {}
+    model.replace_threads([listed(3), listed(2, .None, true), listed(1, .Some(.Running), true)], [laptop()])
+    model.created(numbered(1))
+    model.opened(.Shown {
+        thread: listed(1, .Some(.Running), true), turns: turns.to_vec(), questions: [asked()],
+        followup: .Some(viz.protocol.Written.plain("then this")), commands: [command()], background: .Some([server()]),
+        has_more: turns.len() < turn_count, turn_count, tool_count, undone: 0,
+    })
+    model.quotas = [quota()]
+    model
+}
+
+priv fn both() -> Vec<viz.protocol.PastTurn> {
+    [
+        viz.protocol.PastTurn { turn: turn(1, true), entries: [ran("a"), .Text { text: "All done" }] },
+        viz.protocol.PastTurn { turn: turn(2), entries: [ran("b")] },
+    ]
+}
+
+test "a client that heard every update knows what a fresh one is told" {
+    let model = client()
+    for update in news() { let _ = model.update(update) }
+    assert told(model) == told(fresh())
+}
+
+test "a client that missed any one update doesn't" {
+    let all = news()
+    let unnoticed: Vec<viz.protocol.Update> = []
+    for missed in 0..all.len() {
+        let model = client()
+        for i in 0..all.len() { if i != missed { let _ = model.update(all[i]) } }
+        if told(model) == told(fresh()) { unnoticed.push(all[missed].clone()) }
+    }
+    assert unnoticed == []
+}
+
+test "a client that heard any one update wrong doesn't either" {
+    let first = viz.types.TurnId.new(1)
+    let wrong: Vec<(u64, viz.protocol.Update)> = [
+        (0, .Thread { thread: listed(1, .Some(.Failed)) }),
+        (1, in_one(.Turn { turn: turn(9) })),
+        (2, in_one(.Entry { turn: first, place: 0, entry: ran("z") })),
+        (3, in_one(.Entry { turn: first, place: 1, entry: .Text { text: "Not" } })),
+        (4, in_one(.Grew { turn: first, place: 1, from: 3, more: " gone" })),
+        (5, in_one(.Turn { turn: turn(1) })),
+        (6, in_one(.Turn { turn: turn(2, true) })),
+        (7, in_one(.Entry { turn: viz.types.TurnId.new(2), place: 0, entry: .Text { text: "b" } })),
+        (8, in_one(.Questions { questions: [asked(), asked()] })),
+        (9, in_one(.Followup { prompt: .Some(viz.protocol.Written.plain("not this")) })),
+        (10, in_one(.Commands { commands: [] })),
+        (11, in_one(.Background { work: .Some([]) })),
+        (12, .In { thread: numbered(3), event: .Questions { questions: [asked()] } }),
+        (13, .Thread { thread: listed(4) }),
+        (14, .Machine { machine: viz.types.MachineName.new("studio"), silent: true }),
+        (15, .Usage { quotas: [] }),
+    ]
+    let all = news()
+    assert wrong.len() == all.len()
+    let unnoticed: Vec<viz.protocol.Update> = []
+    for (at, update) in wrong {
+        let model = client()
+        for i in 0..all.len() { let _ = model.update(if i == at { update } else { all[i] }) }
+        if told(model) == told(fresh()) { unnoticed.push(update.clone()) }
+    }
+    assert unnoticed == []
+}
+
+test "what a client keeps for itself, and turns beyond the daemon's page, make no difference" {
+    let model = client()
+    for update in news() { let _ = model.update(update) }
+    model.created(numbered(3))
+    model.created(numbered(1))
+    model.loading_older = true
+    model.stop()
+    model.meet([viz.protocol.Harness { id: viz.types.HarnessName.new("mock"), name: "Mock" }])
+    // An archived thread isn't listed, so what it asks shows nowhere.
+    let _ = model.update(.In { thread: numbered(8), event: .Questions { questions: [asked()] } })
+    assert told(model) == told(fresh())
+
+    // The daemon shows only the last of the two turns now, but counts both.
+    let page = fresh([both()[1].clone()])
+    assert told(model) != told(page)
+    assert told(model, page.turns.len()) == told(page)
+    // It still tells when there are more turns than the client knows of.
+    assert told(model, 1) != told(fresh([both()[1].clone()], 3))
+}
+
+test "turns that were undone and timers that changed show in what a client was told" {
+    let model = fresh()
+    model.undone = 1
+    assert told(model) != told(fresh())
+    let timed = fresh()
+    timed.see_timers([viz.protocol.Scheduled {
+        timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: numbered(1), due_at: moment(9), repeat: .None, prompt: "look" }, thread: .Some(numbered(1)),
+    }])
+    assert told(timed) != told(fresh())
+}

@@ -336,6 +336,7 @@ fn draw_terminal_inspector(mut v: ui.View<Msg>, s: App) {
                 _ => .Pass
             }
         })
+        v.describe_click_label("Terminal")
     }
 }
 

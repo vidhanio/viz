@@ -42,6 +42,30 @@ pub struct Model {
     pub quotas: Vec<viz.usage.Quota> = []
 }
 
+/// What a model knows from the daemon alone. Two models that heard the same have equal ones, whatever order they heard it in.
+/// Only tests compare them so far. Once `viz.stage` does, this is `pub`, and `told` is `pub fn Model.told`.
+@derive(Eq, Show)
+struct Told {
+    /// By number, as clients sort them for themselves.
+    threads: Vec<viz.protocol.Thread>
+    silent: Vec<viz.types.MachineName>
+    /// Listed threads with an open question, by number.
+    waiting: Vec<viz.types.ThreadId>
+    timers: Vec<viz.protocol.Scheduled>
+    quotas: Vec<viz.usage.Quota>
+    /// The thread that all below is of.
+    active: Option<viz.types.ThreadId>
+    turns: Vec<viz.protocol.PastTurn>
+    has_more: bool
+    turn_count: u64
+    tool_count: u64
+    questions: Vec<viz.protocol.Question>
+    undone: u64
+    followup: Option<viz.protocol.Written>
+    commands: Vec<acp.AvailableCommand>
+    background: Option<Vec<viz.protocol.Background>>
+}
+
 /// A harness and model pair used recently on a machine.
 @derive(Eq, Show)
 pub struct RecentModel {
@@ -145,6 +169,24 @@ pub fn Model.turn_count(s: Model) -> u64 { s.earlier_turns + s.turns.len() }
 
 /// How many tools ran in them.
 pub fn Model.tool_count(s: Model) -> u64 { s.earlier_tools + tools_in(s.turns) }
+
+/// All that the daemon told, with no more than the `latest` turns. A client keeps every turn it ever saw, but the daemon
+/// shows a page of them, so compare one with a fresh model by as many turns as that one has.
+priv fn told(s: Model, latest: u64 = std.u64.MAX) -> Told {
+    let threads = s.threads.clone()
+    threads.sort_by_key { t => t.id.number() }
+    let silent = s.silent.clone()
+    silent.sort_by_key { machine => "$machine" }
+    let left_out = std.u64.saturating_sub(s.turns.len(), latest)
+    Told {
+        // A question in a thread that isn't listed shows nowhere, and a fresh model can't know of it.
+        waiting: [t.id for t in threads if s.waiting.contains(t.id)],
+        threads, silent, timers: s.timers.clone(), quotas: s.quotas.clone(),
+        active: s.active, turns: s.turns.slice(left_out, s.turns.len()), has_more: s.has_more || left_out > 0,
+        turn_count: s.turn_count(), tool_count: s.tool_count(), questions: s.questions.clone(), undone: s.undone,
+        followup: s.followup.clone(), commands: s.commands.clone(), background: s.background.clone(),
+    }
+}
 
 /// When the turn that runs in the open thread began, unless nobody knows how it is doing.
 pub fn Model.running_since(s: Model) -> Option<viz.types.Moment> {

@@ -1,0 +1,178 @@
+namespace viz.desktop
+
+/// A frame of `app` in a window as large as it takes itself to be.
+priv fn framed(app: App) -> ui.Scene<Msg> { drawn(app.viewport, { mut v => draw(app, mut v) }) }
+
+priv fn drawn(size: ui.Size, body: |mut ui.View<Msg>| -> ()) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(4096, size.w, size.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with((), mut shell, ui.OutlineText {}, { _app, mut v => body(mut v) })
+    scene
+}
+
+priv fn small() -> ui.Size { ui.Size { w: 400.0, h: 300.0 } }
+
+priv fn tile() -> ui.Box { ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 40.0 } } }
+
+priv fn names(found: [Control]) -> Vec<str> { [c.name.clone() for c in found] }
+
+test "a control goes by its click label, or else by its own words, and what only hears the pointer isn't one" {
+    let scene = drawn(small()) { mut v =>
+        v.col("root", ui.Box.fill()) { mut v =>
+            v.button("plain", "Save", .Noop)
+            v.button("told", "x", .Noop)
+            v.describe_click_label("Close")
+            v.row("words", tile()) { mut v => v.text("t", "Inside", v.style(ui.Style {})) }
+            v.on_click(.Noop)
+            v.field("field", "Name", "ava", ui.FieldSpec {}, |move _x| Msg.Noop)
+            v.rect("typed", tile())
+            v.on_input(|move _ev| -> ui.Reply<Msg> { .Pass })
+            v.describe_click_label("Prompt")
+            v.rect("hovered", tile())
+            v.on_input(|move _ev| -> ui.Reply<Msg> { .Pass })
+            v.rect("nameless", ui.Box { h: .Fixed { pt: 20.0 } })
+            v.on_click(.Noop)
+        }
+    }
+    let all = controls(scene)
+    assert names(all) == ["Save", "Close", "Inside", "Name", "Prompt", ""]
+    assert [c.kind for c in all] == [.Press, .Press, .Press, .Field, .Field, .Press]
+    assert all.all({ c => c.clickable })
+    let nameless = unnamed_controls(scene)
+    assert nameless.len() == 1 && nameless[0].id == ui.key("root").child("nameless")
+}
+
+test "a control with another over its middle is listed, but can't be clicked there" {
+    let scene = drawn(small()) { mut v =>
+        v.stack("root", ui.Box.fill()) { mut v =>
+            v.rect("under", tile())
+            v.on_click(.Noop)
+            v.describe_click_label("Under")
+            v.rect("over", ui.Box { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 30.0 } })
+            v.on_click(.Noop)
+            v.describe_click_label("Over")
+        }
+    }
+    assert find_controls(scene, "Under")[0].clickable == false
+    assert find_controls(scene, "Over")[0].clickable
+}
+
+test "controls that share a name are told apart by what is said beside them, or by their order" {
+    let scene = drawn(small()) { mut v =>
+        v.col("root", ui.Box.fill()) { mut v =>
+            for who in ["ava", "bob", "bob"] {
+                v.row("row-${v.node_count()}", ui.Box {}) { mut v =>
+                    v.text("who", who, v.style(ui.Style {}))
+                    v.button("remove", "Remove", .Noop)
+                }
+            }
+        }
+    }
+    let all = find_controls(scene, "Remove")
+    assert all.len() == 3 && find_controls(scene, "remove").is_empty()
+    assert [c.id for c in find_controls(scene, "Remove", .Some("ava"))] == [all[0].id]
+    // Two are beside a bob, which is for the caller to refuse.
+    assert find_controls(scene, "Remove", .Some("bob")).len() == 2
+    assert [c.id for c in find_controls(scene, "Remove", .Some("bob"), .Some(1))] == [all[2].id]
+    assert [c.id for c in find_controls(scene, "Remove", .None, .Some(0))] == [all[0].id]
+    assert find_controls(scene, "Remove", .Some("eve")).is_empty() && find_controls(scene, "Remove", .None, .Some(3)).is_empty()
+}
+
+/// Every control has a name, and those that `expected` names are there.
+priv fn assert_named(app: App, expected: [str]) needs { std.test.Asserts, std.sys.Stdio } {
+    let scene = framed(app)
+    let all = names(controls(scene))
+    for name in expected {
+        if !all.contains(name) { std.sys.Stdio.eprintln("no $name in $all") }
+        assert all.contains(name)
+    }
+    for one in unnamed_controls(scene) { std.sys.Stdio.eprintln("nameless ${one.kind} at ${one.rect.x}, ${one.rect.y}") }
+    assert unnamed_controls(scene).is_empty()
+}
+
+test "every control in the scenes has a name, whatever is open" {
+    provide { std.sys.Host } {
+        for path in viz.scene.list("scenes")? {
+            let snap = viz.scene.load(path)?
+            for (w, h) in [(1440.0f32, 920.0f32), (760.0, 720.0)] {
+                let app = scene_app(snap, viz.theme.Palette.standard(), w, h)
+                assert_named(app, [])
+                app.picker = .None
+                for tab in [InspectorTab.Closed, .Session, .Git, .Terminal] {
+                    app.inspector = tab
+                    for popup in [Popup.Closed, .Context, .Actions, .Git, .Compose, .History] {
+                        app.popup = popup
+                        let expected: Vec<str> = if popup is .Closed { [] } else { ["Close popover"] }
+                        assert_named(app, expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the prompt, the terminal, the splitters and the drawers say what they are" {
+    provide { std.sys.Host } {
+        let app = App.new("/repo", viz.theme.Palette.standard())
+        app.inspector = .Terminal
+        assert_named(app, ["Prompt", "Terminal", "Resize sidebar", "Resize inspector"])
+
+        let seen = viz.scene.load("scenes/git-review.json")?
+        let review = scene_app(seen, viz.theme.Palette.standard(), 1440.0, 920.0)
+        let .Some(checkout) = review.review.checkout else { fail std.NotFound {} }
+        review.commit_drawer = .Some(CommitDrawer { seen: checkout.seen.clone() })
+        assert_named(review, ["Close commit"])
+        review.commit_drawer = .None
+        review.pr_drawer = .Some(PrDrawer { seen: checkout.seen.clone() })
+        assert_named(review, ["Close pull request"])
+    }
+}
+
+test "a dialog can be closed from beside it, and its card is no control but keeps clicks to itself" {
+    provide { std.sys.Host } {
+        let app = App.new("/repo", viz.theme.Palette.standard())
+        app.bot_modal = true
+        app.bot_form = .Some(BotForm { schedules: [viz.session.client.ScheduleFields { name: "daily" }, viz.session.client.ScheduleFields {}] })
+        assert_named(app, ["Close dialog", "Remove schedule daily", "Remove schedule 2"])
+        // Without the schedules, the lines of its files are in sight.
+        app.bot_form = .Some(BotForm { identity: "one\ntwo" })
+        assert_named(app, ["Add a line after line 1 of IDENTITY.md", "Remove line 2 of IDENTITY.md"])
+
+        app.bot_deleting = true
+        let scene = framed(app)
+        let closers = find_controls(scene, "Close dialog")
+        assert closers.len() == 1
+        // Its middle is under the card.
+        assert !closers[0].clickable
+        let card = ui.key("root").child("bot_dialog").child("panel")
+        let .Some(rect) = scene.rect_of(card) else { fail std.NotFound {} }
+        let sent: Vec<Msg> = []
+        scene.input_with(mut sent, .Down { x: rect.x + 4.0, y: rect.y + 4.0 }, { _s, mut v => draw(app, mut v) }, { mut s, move msg, move cmds => s.push(move msg); cmds })
+        scene.input_with(mut sent, .Up { x: rect.x + 4.0, y: rect.y + 4.0 }, { _s, mut v => draw(app, mut v) }, { mut s, move msg, move cmds => s.push(move msg); cmds })
+        assert sent.is_empty()
+        scene.input_with(mut sent, .Down { x: 4.0, y: 4.0 }, { _s, mut v => draw(app, mut v) }, { mut s, move msg, move cmds => s.push(move msg); cmds })
+        scene.input_with(mut sent, .Up { x: 4.0, y: 4.0 }, { _s, mut v => draw(app, mut v) }, { mut s, move msg, move cmds => s.push(move msg); cmds })
+        assert sent.len() == 1 && sent[0] is .BotAction(.Close)
+    }
+}
+
+test "pictures say what they open, and the one that is open says how it closes" {
+    let app = App.new("/repo", viz.theme.Palette.standard())
+    let digest = viz.blobs.Digest.of("a picture")
+    app.images.ready.push(CachedImage { digest: digest.clone(), id: ui.ImageId { raw: 1u32 }, w: 64, h: 32 })
+    let sent = viz.protocol.Anchor { start: 0, end: 7, target: .Blob { digest: digest.clone(), mime: "image/png" } }
+    let scene = drawn(small()) { mut v =>
+        v.col("root", ui.Box.fill()) { mut v =>
+            draw_inline_image(mut v, 0, "Shot", digest, app.images, app.theme)
+            draw_inline_image(mut v, 1, "", digest, app.images, app.theme)
+            draw_user_image_thumbs(mut v, [sent.clone()], app.images, app.theme, 300.0)
+        }
+    }
+    assert names(controls(scene)) == ["Open image: Shot", "Open image", "Open [image]"]
+
+    provide { std.sys.SystemStdio } {
+        app.lightbox = .Some((digest.clone(), "Shot"))
+        assert_named(app, ["Close image", "Esc"])
+    }
+}

@@ -9,6 +9,27 @@ priv const DEFAULT_H: f32 = 920.0
 priv const MIN_W: f32 = 760.0
 priv const MIN_H: f32 = 560.0
 
+/// The app as it starts, with the threads, usage and timers that the daemon has, so that the first paint is populated.
+fn boot(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None, initial_thread: Option<viz.types.ThreadId> = .None) -> App
+    needs { viz.client.Daemon, std.sys.Clock }
+    fails { viz.client.Error }
+{
+    let app = App.new(dir, palette, theme_note)
+    app.now = now_moment()
+    app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
+    let sink = ui.Cmds.new<Msg>()
+    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
+    if initial_thread is .Some(tid) {
+        update(mut app, .SelectThread(tid), mut sink)
+    }
+    for request in [viz.protocol.Request.Usage, .Timers] {
+        let reply = try viz.client.Daemon.ask(request)
+        if reply is .Ok(_) { update(mut app, .Answered { request: request.clone(), after: .Nothing, reply }, mut sink) }
+    }
+    app.enqueue(.Bots)
+    app
+}
+
 /// Opens the native desktop window connected to `viz.client.Daemon`.
 pub fn open(
     dir: str,
@@ -19,24 +40,7 @@ pub fn open(
     needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
     fails { viz.client.Error }
 {
-    let app = App.new(dir, palette, theme_note)
-    app.now = now_moment()
-    let catalogue = viz.client.Daemon.ask(.Catalogue {})?
-    app.seed_catalogue(catalogue)
-    // Seed initial thread list and usage right away so first paint is populated.
-    let threads_reply = try viz.client.Daemon.ask(.Threads)
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: threads_reply }, mut sink)
-    if initial_thread is .Some(tid) {
-        update(mut app, .SelectThread(tid), mut sink)
-    }
-    if (try viz.client.Daemon.ask(.Usage)) is .Ok(lim) {
-        update(mut app, .Answered { request: .Usage, after: .Nothing, reply: .Ok(lim) }, mut sink)
-    }
-    if (try viz.client.Daemon.ask(.Timers)) is .Ok(timers) {
-        update(mut app, .Answered { request: .Timers, after: .Nothing, reply: .Ok(timers) }, mut sink)
-    }
-    app.enqueue(.Bots)
+    let app = boot(dir, palette, theme_note, initial_thread)?
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
     // Separate interactive FIFO lane, slow Git/hook lane, and dedicated image fetch/decode lane
@@ -92,13 +96,7 @@ pub fn open(
             if app.terminal.pane.has_pending_media_sync() {
                 let _ = runner.with_window(ui.app.MAIN) { mut win => app.terminal.pane.sync_gpu_media(mut win) }
             }
-            sync_pointer(mut app, mut runner)
-            sync_clipboard(mut app, mut runner)
-            let uploaded = sync_images(mut app, mut runner)
-            let _ = sync_tail(mut app, mut runner)
-            if uploaded {
-                let _ = runner.send(mut app, ui.app.MAIN, .ImagesUploaded, update)
-            }
+            let _ = sync_frame(mut app, mut runner)
         }
         close_terminal_session(move term_sess)
         if runner.open_error_count() > 0u64 { exit_code = 2u8 }
@@ -213,6 +211,19 @@ fn sync_pointer(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs
     runner.restore_slot(ix, move slot)
 }
 
+/// Brings the window and `app` in line after a frame: the pointer, where things are, the clipboard, the textures and the end
+/// of the conversation. True if there is something new to draw.
+fn sync_frame(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+    sync_pointer(mut app, mut runner)
+    sync_clipboard(mut app, mut runner)
+    let uploaded = sync_images(mut app, mut runner)
+    let moved = sync_tail(mut app, mut runner)
+    if uploaded {
+        let _ = runner.send(mut app, ui.app.MAIN, .ImagesUploaded, update)
+    }
+    uploaded || moved
+}
+
 priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
     if app.clipboard_write.take() is .Some(text) {
         let _ = runner.with_window(ui.app.MAIN) { mut win =>
@@ -310,18 +321,17 @@ priv fn run_stream(inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.clie
     viz.session.driver.follow_with() { ev => publish(inbox, waker_fd, .Stream(ev.clone())) }
 }
 
+/// Does what `errand` asks of the daemon, however long that takes. The answer is a message for `update`.
+fn run_errand(errand: Errand) -> Msg needs { viz.client.Daemon } {
+    match errand {
+        .Ask { request, after, seq } => .Answered { request: request.clone(), after, seq, reply: try viz.client.Daemon.ask(request) }
+        .FetchImage { digest } => .ImageDecoded { digest: digest.clone(), outcome: fetch_and_decode_image(digest) }
+    }
+}
+
 priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.client.Daemon, std.os.Libc } {
     loop {
         let .Ok(errand) = try errands.recv() else { return }
-        match errand {
-            .Ask { request, after, seq } => {
-                let reply = try viz.client.Daemon.ask(request)
-                if !publish(inbox, waker_fd, .Answered { request, after, seq, reply }) { return }
-            }
-            .FetchImage { digest } => {
-                let outcome = fetch_and_decode_image(digest)
-                if !publish(inbox, waker_fd, .ImageDecoded { digest, outcome }) { return }
-            }
-        }
+        if !publish(inbox, waker_fd, run_errand(errand)) { return }
     }
 }

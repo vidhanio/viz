@@ -9,9 +9,25 @@ fn say(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } {
 
 fn write(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } { for i in 0..text.len { act(mut s, text.byte(i).to_u32()) } }
 
+/// Presses a key on a terminal that shows `s`, as the host takes it. The frame is of a copy, as drawing notes where things
+/// are, and a story may go on in a terminal of another size.
 fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
-    let action = s.key(.Key { code, mods, kind: terminal.KEY_PRESS }, [])
-    let _ = dispatch(mut s, action)
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let seen = s.clone()
+    let _ = app.draw() { v => draw(mut seen, mut v) }
+    let _ = step_event(mut app.rt, mut s, .Key { code, mods, kind: terminal.KEY_PRESS }, app.now_ns)
+}
+
+/// Clicks the first place on such a terminal that says `words`.
+fn click_at(mut s: Screen, words: str) needs { Tty, viz.client.Daemon, std.test.Asserts, std.sys.Stdio } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let lines = app.text().lines()
+    let .Some(row) = lines.find_index({ line => line.contains(words) }) else { std.sys.Stdio.eprintln(app.text()); assert false; return }
+    let col = lines[row][..lines[row].find(words) ?? 0].str_width()
+    for kind in [terminal.MOUSE_PRESS, terminal.MOUSE_RELEASE] {
+        let _ = step_event(mut app.rt, mut s, .Mouse { kind, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }, app.now_ns)
+    }
 }
 
 /// Lets simulated time go by.
@@ -96,3 +112,33 @@ pub layer Tty.Memory(pen: str, picture: Vec<u8>): Tty {
 priv fn holding(picture: Vec<u8>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { picture: picture.clone() }) }
 
 priv fn wipe(move board: std.sync.Mutex<Board>) { let _ = std.sync.Mutex.into_inner(move board) }
+
+test "keys and clicks reach the screen the way the terminal's own do" {
+    let env = std.sys.EnvMap.from([])?
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
+    } {
+        let config = one_repo()?
+        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            assert s.model.active is .Some
+            // What is clickable on the frame gets the click, and keys it has no use for go to the prompt.
+            click_at(mut s, "+ New")
+            assert s.bots.form is .Some
+
+            // Ctrl+C clears the prompt before it quits.
+            let t = begin("/repo")?
+            write(mut t, "half")
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let stop = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            assert !(step_event(mut app.rt, mut t, stop, 0) is .Quit) && t.editor.is_empty()
+            let quits = false
+            for _ in 0..2 { if step_event(mut app.rt, mut t, stop, 0) is .Quit { quits = true } }
+            assert quits
+        }
+    }
+}

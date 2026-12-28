@@ -218,6 +218,7 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
         v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
             v.col("card", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), caption.clone()))))
+                v.describe_click_label(if caption.is_empty() { "Open image" } else { "Open image: $caption" })
                 v.image_styled("img", size, img.id, img_st)
             }
             v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -284,6 +285,7 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
             let img_st = v.style(ui.Style { corners: .Rounded, radius: 7.0 })
             v.col("th-$ti", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), label.clone()))))
+                v.describe_click_label("Open $label")
                 v.image_styled("img", size, img.id, img_st)
             }
         }
@@ -319,9 +321,9 @@ fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption:
     v.col("lightbox_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
         v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
         v.on_click(.OpenLightbox(.None))
+        v.describe_click_label("Close image")
         v.col("lightbox_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: card }) { mut v =>
             v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
-            v.on_click(.Noop)
             v.image_styled("img", size, img.id, img_st)
             v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                 let title = if caption.is_empty() { "${img.w}×${img.h}" } else { "$caption · ${img.w}×${img.h}" }
@@ -330,5 +332,6 @@ fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption:
                 lucide_ghost_btn(mut v, "close", .X, "Esc", false, t, .OpenLightbox(.None))
             }
         }
+        shelter(mut v)
     }
 }

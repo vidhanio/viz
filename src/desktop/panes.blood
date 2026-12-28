@@ -148,4 +148,5 @@ fn splitter(mut v: ui.View<Msg>, key: str, s: App, pane: SidePane, open: f32) {
             _ => .Pass
         }
     })
+    v.describe_click_label(match pane { .Sidebar => "Resize sidebar", .Inspector => "Resize inspector" })
 }

@@ -43,12 +43,12 @@ fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
     let items = s.picker_items()
     v.col("picker_backdrop", ui.Box { w: .Fill, h: .Fill, align: if modal { .Center } else { .Start }, justify: if up { .End } else { .Start }, style: backdrop }) { mut v =>
         v.on_click(.DismissPicker)
+        v.describe_click_label("Close picker")
         v.key(.Escape, ui.Mods {}, .DismissPicker)
         v.key(.Enter, ui.Mods {}, .PickerSubmit)
         v.key(.Up, ui.Mods {}, .PickerMove(true))
         v.key(.Down, ui.Mods {}, .PickerMove(false))
         v.col("picker_card", ui.Box { w: .Fill, h: .Hug, max_w: width, max_h: 520.0, style: card }) { mut v =>
-            v.on_click(.Noop)
             if confirmed {
                 draw_confirmation(mut v, s, p, items)
             } else if is_arg {
@@ -57,6 +57,7 @@ fn draw_picker_overlay(mut v: ui.View<Msg>, s: App, p: PickerState) {
                 draw_search_picker(mut v, s, p, items)
             }
         }
+        shelter(mut v)
     }
 }
 

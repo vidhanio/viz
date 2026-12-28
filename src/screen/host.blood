@@ -180,20 +180,10 @@ priv fn run_screen(
             rt.step_host_bytes([], false, ev_now, mut events)
             h.sync_input_deadline(rt.keys.deadline)
             for ev in events {
-                if rt.layout_dirty {
-                    rt.paint_with_canvas(ev_now, { mut v => draw(mut s, mut v) }, { _d, _l, mut _g => {} })
-                    rt.mark_dirty()
-                }
-                let routed = rt.route_event(ev)
-                let act: tui.Action = match routed {
-                    .Some(ix) => if rt.msg_at(ix) is .Some(msg) { apply_msg(mut s, move msg, changes) } else { .None }
-                    .None => apply_key(mut s, ev, rt.rx.view_of(), changes)
-                }
-                match act {
-                    .Quit => { quit = true; break }
-                    .Redraw => rt.mark_dirty()
-                    .None => if routed is .None && is_ctrl_c(ev) { quit = true; break }
-                }
+                s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
+                let next = step_event(mut rt, mut s, ev, ev_now)
+                let _ = changes.send(s.model.attention())
+                if next is .Quit { quit = true; break }
             }
         }
     }
@@ -201,6 +191,24 @@ priv fn run_screen(
     if !s.outbox.is_empty() { let _ = tell(mut h, std.mem.take(mut s.outbox), rt.caps.mux) }
     let hc = terminal.Host.close(move h)
     if hc != 0 { hc } else { status }
+}
+
+/// Takes one event from the terminal as the workspace does. What is clickable on the latest frame has the first say, and the
+/// screen's own keys and mouse follow. Ctrl+C that nothing had a use for quits. `rt` is dirty after anything that shows.
+fn step_event(mut rt: tui.Runtime<Msg>, mut s: Screen, ev: terminal.Event, now: u64) -> tui.Action needs { Tty, viz.client.Daemon } {
+    // An earlier event may have moved what this one points at.
+    if rt.layout_dirty {
+        rt.paint_with_canvas(now, { mut v => draw(mut s, mut v) }, { _d, _l, mut _g => {} })
+        rt.mark_dirty()
+    }
+    let routed = rt.route_event(ev)
+    let effect: Effect = match routed {
+        .Some(ix) => if rt.msg_at(ix) is .Some(msg) { s.receive(msg) } else { .Ignore }
+        .None => s.key(ev, rt.rx.view_of(), now)
+    }
+    let next = dispatch(mut s, effect)
+    if next is .Redraw { rt.mark_dirty() }
+    if next is .None && routed is .None && is_ctrl_c(ev) { .Quit } else { next }
 }
 
 /// Tells the terminal something that isn't a frame, past a multiplexer if there is one.
@@ -250,15 +258,6 @@ priv fn apply_msg(mut s: Screen, move msg: Msg, changes: std.sync.Channel<viz.se
     needs { Tty, viz.client.Daemon }
 {
     let next = dispatch(mut s, s.receive(msg))
-    let _ = changes.send(s.model.attention())
-    next
-}
-
-priv fn apply_key(mut s: Screen, ev: terminal.Event, rx: [u8], changes: std.sync.Channel<viz.session.Attention>) -> tui.Action
-    needs { Tty, std.sys.Clock, viz.client.Daemon }
-{
-    s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
-    let next = dispatch(mut s, s.key(ev, rx, std.sys.Clock.now()))
     let _ = changes.send(s.model.attention())
     next
 }

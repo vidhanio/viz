@@ -101,6 +101,7 @@ fn draw_popup(mut v: ui.View<Msg>, s: App) {
         if !hover {
             v.rect("outside", ui.Box.fill())
             v.on_click(.Popup(.Closed))
+            v.describe_click_label("Close popover")
             v.key(.Escape, ui.Mods {}, .Popup(.Closed))
         }
         let prompt = s.popup is .Compose | .History

@@ -226,6 +226,7 @@ fn draw_bot_modal(mut v: ui.View<Msg>, s: App) {
                         v.field("name", "Name", j.name, spec, |move x| Msg.BotAction(.Job { index: i, field: 0, value: move x }))
                         v.field("cron", "Cron", j.cron, spec, |move x| Msg.BotAction(.Job { index: i, field: 1, value: move x }))
                         lucide_btn(mut v, "remove", .X, false, t, .BotAction(.RemoveJob(i)))
+                        v.describe_click_label(if j.name.is_empty() { "Remove schedule ${i + 1}" } else { "Remove schedule ${j.name}" })
                     }
                     v.field("task-$i", "Prompt", j.prompt, spec, |move x| Msg.BotAction(.Job { index: i, field: 2, value: move x }))
                 }
@@ -239,7 +240,11 @@ fn draw_bot_modal(mut v: ui.View<Msg>, s: App) {
                             v.field("line", "Write Markdown…", lines[i], spec, |move x| Msg.BotAction(.Line { memory, index: i, value: .Some(move x) }))
                             v.on_key(.Enter, ui.Mods {}, .BotAction(.Insert { memory, index: i }))
                             lucide_btn(mut v, "add", .Plus, false, t, .BotAction(.Insert { memory, index: i }))
-                            if lines.len() > 1 { lucide_btn(mut v, "remove", .X, false, t, .BotAction(.Line { memory, index: i, value: .None })) }
+                            v.describe_click_label("Add a line after line ${i + 1} of $key")
+                            if lines.len() > 1 {
+                                lucide_btn(mut v, "remove", .X, false, t, .BotAction(.Line { memory, index: i, value: .None }))
+                                v.describe_click_label("Remove line ${i + 1} of $key")
+                            }
                         }
                     }
                 }

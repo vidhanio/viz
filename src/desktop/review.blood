@@ -508,6 +508,7 @@ priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, count: u64, bus
         v.row("ch", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
             section_label(mut v, "lbl", "Commit ${viz.session.client.counted_files(count)}", t)
             lucide_btn(mut v, "x", .X, false, t, .GitCommitClose)
+            v.describe_click_label("Close commit")
         }
         v.field("cmsg", "Commit message…", d.message, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitCommitText(move m))
         v.row("cacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
@@ -532,6 +533,7 @@ priv fn draw_pr_drawer(mut v: ui.View<Msg>, d: PrDrawer, busy: bool, t: Theme) {
         v.row("ph", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
             section_label(mut v, "lbl", if d.draft { "Draft pull request" } else { "Pull request" }, t)
             lucide_btn(mut v, "x", .X, false, t, .GitPrClose)
+            v.describe_click_label("Close pull request")
         }
         v.field("ptitle", "Pull request title…", d.title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrTitle(move m))
         v.field("pbody", "Description (optional)…", d.body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrBody(move m))
