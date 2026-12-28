@@ -65,10 +65,10 @@
               pkgs.tmux
             ];
             shellHook = ''
-              # Stage matching upstream Blood packages into gitignored `pkg/*` (see nix/blood-pkgs.nix).
-              if [ ! -f pkg/.vendor-rev ] || [ "$(cat pkg/.vendor-rev)" != "${blood-src}:${blood-pkgs.rev}" ]; then
-                ${blood-pkgs.stageCmd blood-src "pkg"}
-                printf '%s:%s\n' "${blood-src}" "${blood-pkgs.rev}" > pkg/.vendor-rev
+              # Stage matching upstream Blood packages into gitignored `vendor/*` (see nix/blood-pkgs.nix).
+              if [ ! -f vendor/.vendor-rev ] || [ "$(cat vendor/.vendor-rev)" != "${blood-src}:${blood-pkgs.rev}" ]; then
+                ${blood-pkgs.stageCmd blood-src "vendor"}
+                printf '%s:%s\n' "${blood-src}" "${blood-pkgs.rev}" > vendor/.vendor-rev
               fi
             '';
           };

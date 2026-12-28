@@ -2,11 +2,11 @@
 Workspace {
     members: [
         ".", "pkg/acp", "pkg/discord", "pkg/systemd", "tools/*",
-        "pkg/abi", "pkg/ansi", "pkg/color", "pkg/fuzzy", "pkg/gpu", "pkg/html", "pkg/http",
-        "pkg/image", "pkg/md", "pkg/mermaid", "pkg/motion", "pkg/pty", "pkg/regex", "pkg/schedule", "pkg/svg", "pkg/terminal", "pkg/tls", "pkg/tls/io", "pkg/tui",
-        "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc",
-        "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/terminal", "pkg/ui/tokens",
-        "pkg/verify", "pkg/vt", "pkg/xml",
+        "vendor/abi", "vendor/ansi", "vendor/color", "vendor/fuzzy", "vendor/gpu", "vendor/html", "vendor/http",
+        "vendor/image", "vendor/md", "vendor/mermaid", "vendor/motion", "vendor/pty", "vendor/regex", "vendor/schedule", "vendor/svg", "vendor/terminal", "vendor/tls", "vendor/tls/io", "vendor/tui",
+        "vendor/ui", "vendor/ui/app", "vendor/ui/authority", "vendor/ui/doc",
+        "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/terminal", "vendor/ui/tokens",
+        "vendor/verify", "vendor/vt", "vendor/xml",
     ]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },

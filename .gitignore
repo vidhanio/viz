@@ -6,10 +6,7 @@ result-*
 # blood
 .blood/
 /viz
-/pkg/*
-!/pkg/acp/
-!/pkg/discord/
-!/pkg/systemd/
+/vendor/
 
 # local state
 .env

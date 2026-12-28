@@ -1,4 +1,4 @@
-# Upstream Blood workspace packages staged from `blood-src` into gitignored `pkg/*`
+# Upstream Blood workspace packages staged from `blood-src` into gitignored `vendor/*`
 # while Blood cannot compile `ui` as a fetched dep on Linux (anomalyco/blood#229).
 let
   names = [
@@ -25,7 +25,7 @@ let
     "vt"
     "xml"
   ];
-  rev = builtins.hashString "sha256" (builtins.concatStringsSep "," names);
+  rev = builtins.hashString "sha256" ("vendor:" + builtins.concatStringsSep "," names);
 in
 {
   inherit names rev;
@@ -39,6 +39,7 @@ in
       rm -rf ${rmTargets}
       mkdir -p "${dst}"
       cp -r --no-preserve=mode ${srcs} "${dst}/"
+      find "${dst}" -name package.blood -exec sed -i 's|"pkg/|"vendor/|g' {} +
       rm -f "${dst}/ui/app/guide_tests.blood"
     '';
 }

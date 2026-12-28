@@ -28,7 +28,7 @@ buildBloodPackage {
   ];
 
   postUnpack = ''
-    ${blood-pkgs.stageCmd blood-src "$sourceRoot/pkg"}
+    ${blood-pkgs.stageCmd blood-src "$sourceRoot/vendor"}
   '';
 
   src = lib.fileset.toSource {
