@@ -10,6 +10,11 @@ test "all terminal scenes fit in color and mono" {
                     let shot = shoot(snap, viz.theme.Palette.standard(), move app)
                     assert !shot.text().trim().is_empty()
                     assert shot.issues == []
+                    if snap.name == "empty" && !mono {
+                        let text = shot.text()
+                        assert text.contains("/projects/atlas  ·  fix/chart-resize")
+                        assert !text.lines().any({ line => std.text.trim(line) == "viz" })
+                    }
                 }
             }
         }

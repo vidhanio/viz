@@ -1,0 +1,32 @@
+namespace viz.screen
+
+priv fn has_box_border(text: str) -> bool {
+    for ch in ["╭", "╮", "╰", "╯", "┌", "┐", "└", "┘", "╔", "╗", "╚", "╝", "┏", "┓", "┗", "┛"] {
+        if text.contains(ch) { return true }
+    }
+    false
+}
+
+test "bot form and delete confirmation dialogs render without box borders across sizes" {
+    let s = Screen { dir: "/projects/atlas" }
+    s.bots.form = .Some(BotForm.blank([viz.types.HarnessName.new("codex")], 0))
+    for (w, h) in [(140u16, 34u16), (80, 24), (40, 12), (28, 8)] {
+        let app = tui.TestApp.new<Msg>(w, h)
+        let _ = app.draw() { mut v => draw(mut s, mut v) }
+        let text = app.text()
+        assert text.contains("New bot") && text.contains("Save") && text.contains("Cancel")
+        assert !has_box_border(text)
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+
+    s.bots.form = .None
+    s.bots.doomed = .Some(viz.types.BotName.new("nova"))
+    for (w, h) in [(140u16, 34u16), (80, 24), (40, 12), (28, 8)] {
+        let app = tui.TestApp.new<Msg>(w, h)
+        let _ = app.draw() { mut v => draw(mut s, mut v) }
+        let text = app.text()
+        assert text.contains("Delete nova?") && text.contains("Delete") && text.contains("Cancel")
+        assert !has_box_border(text)
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}

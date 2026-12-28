@@ -160,11 +160,13 @@ priv fn BotForm.press(mut f: BotForm, code: u32, mods: u8, kind: u8) {
 /// Columns for what a field is called.
 priv const FIELD: u64 = 15
 
+/// Dimming strength behind a floating dialog, out of 255.
+priv const BACKDROP_DIM: u8 = 120
+
 /// Draws what lies over the workspace, if anything does.
 fn bot_dialogs(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     if s.bots.doomed is .Some(name) {
-        tui.kit.confirm_dialog(mut v, "bot-delete", "Delete $name?", "It stops, and its schedules go. Its thread is archived, and its files stay where they are.",
-            .Bot(.Confirm), .Bot(.Cancel), tui.kit.ConfirmOptions { ok_label: "Delete", width: .Fixed(std.num.min(width - 2, 48).to_u16()) })
+        draw_delete_dialog(mut v, name, width, height)
         return
     }
     let .Some(form) = s.bots.form.take() else { return }
@@ -172,19 +174,65 @@ fn bot_dialogs(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     s.bots.form = .Some(form)
 }
 
+priv fn draw_delete_dialog(mut v: tui.View<Msg>, name: viz.types.BotName, width: u64, height: u64) {
+    let wide = std.num.min(std.u64.saturating_sub(width, 2), 48)
+    let pad_x: u8 = if wide >= 16 { 2 } else { 1 }
+    let pad_y: u8 = if height >= 10 { 1 } else { 0 }
+    let gap: u8 = if height >= 10 { 1 } else { 0 }
+    v.overlay("bot-delete", tui.Overlay {
+        width: cells(wide),
+        height: .Hug,
+        max_height: std.num.max(std.u64.saturating_sub(height, 2), 1).to_u16(),
+        gap,
+        background: v.theme.overlay,
+        padding: tui.Insets.xy(pad_x, pad_y),
+        backdrop: true,
+        backdrop_alpha: BACKDROP_DIM,
+        trap_focus: true,
+    }) { v =>
+        v.text("Delete $name?", width: .Fill, height: cells(1), foreground: ink(v, .Text), bold: true)
+        v.box_keyed("prompt", width: .Fill, height: .Hug, min_height: 0, clip: true) { v =>
+            v.text("It stops, and its schedules go. Its thread is archived, and its files stay where they are.", width: .Fill, wrap: true, foreground: ink(v, .Quiet))
+        }
+        v.row_keyed("actions", width: .Fill, height: cells(1), gap: 1, justify: .End) { v =>
+            v.row_keyed("cancel", height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
+                v.text("Cancel", foreground: ink(v, .Quiet))
+            }
+            v.on_click(.Bot(.Cancel))
+            v.row_keyed("ok", height: cells(1), padding: tui.Insets.x(1), background: v.theme.selected) { v =>
+                v.text("Delete", foreground: ink(v, .Danger), bold: true)
+            }
+            v.on_click(.Bot(.Confirm))
+        }
+    }
+}
+
 priv fn draw_form(mut f: BotForm, mut v: tui.View<Msg>, width: u64, height: u64) {
     let wide = std.num.min(std.u64.saturating_sub(width, 2), 84)
     let tall = std.num.min(std.u64.saturating_sub(height, 2), 28)
-    let inner = wide - 4
-    // Its border, the title with a rule, what is wrong and the keys take the other rows.
-    let room = std.num.max(std.u64.saturating_sub(tall, 6), 1)
+    let pad_x = if wide >= 16 { 2u64 } else { 1u64 }
+    let pad_y = if tall >= 10 { 1u64 } else { 0u64 }
+    let gap = if tall >= 8 { 1u64 } else { 0u64 }
+    let inner = std.u64.saturating_sub(wide, 2 * pad_x)
+    // Padding, the title (plus a blank line when tall enough), what is wrong and the keys take the other rows.
+    let room = std.num.max(std.u64.saturating_sub(tall, 2 * pad_y + gap + 3), 1)
     let count = f.entries.len()
     let long = f.entries[f.at].field.is_long()
     let shown = std.num.min(count, if long { std.num.max(std.u64.saturating_sub(room, 5), 1) } else { room })
     let start = window(f.at, count, shown)
     let grown = std.u64.saturating_sub(room, shown)
     let title = if f.original is .Some(bot) { "Edit ${bot.name}" } else { "New bot" }
-    tui.kit.modal(mut v, "bot-form", title, tui.Overlay { width: cells(wide), height: cells(tall) }) { v =>
+    v.overlay("bot-form", tui.Overlay {
+        width: cells(wide),
+        height: cells(tall),
+        background: v.theme.overlay,
+        padding: tui.Insets.xy(pad_x.to_u8(), pad_y.to_u8()),
+        backdrop: true,
+        backdrop_alpha: BACKDROP_DIM,
+        trap_focus: true,
+    }) { v =>
+        v.text(title, width: .Fill, height: cells(1), foreground: ink(v, .Text), bold: true)
+        if gap > 0 { blank(mut v) }
         v.col(width: .Fill, height: cells(room), clip: true) { v =>
             for i in start..start + shown { f.draw_field(mut v, i, inner, grown) }
         }

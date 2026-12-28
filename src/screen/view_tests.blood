@@ -58,3 +58,21 @@ test "ctrl+k opens the command palette and panel / filter, s split, and a full t
     let _ = s.panel_key(terminal.KEY_ESCAPE, 0, .None)
     assert s.panel.review.filter.is_empty()
 }
+
+test "new thread empty state shows the cat and full repo path without a viz wordmark" {
+    let s = Screen { dir: "/projects/atlas" }
+    let app = tui.TestApp.new<Msg>(100, 28)
+    let _ = app.draw() { mut v => draw(mut s, mut v) }
+    let text = app.text()
+    assert text.contains("██▄")
+    assert text.contains("/projects/atlas")
+    assert !text.lines().any({ line => std.text.trim(line) == "viz" })
+
+    // When the path and branch are wider than the pane, the end of the path and branch stay visible.
+    let narrow = Screen { dir: "/home/alice/workspaces/long-project-name/atlas" }
+    let tight = tui.TestApp.new<Msg>(40, 20)
+    let _ = tight.draw() { mut v => draw(mut narrow, mut v) }
+    let tight_text = tight.text()
+    assert tight_text.contains("…/") && tight_text.contains("/atlas")
+    assert !tight_text.lines().any({ line => std.text.trim(line) == "viz" })
+}

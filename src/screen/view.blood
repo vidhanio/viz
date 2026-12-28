@@ -384,25 +384,25 @@ priv const LATEST: str = "↓ Latest"
 /// What a new thread shows: the cat where there is room for it, where the thread works, and the first keys to know.
 priv fn empty_state(s: Screen, mut v: tui.View<Msg>, width: u64, rows: u64) {
     if rows < 3 { return }
-    let cat = rows >= CAT_ROWS + 5 && width >= CAT_COLS + 4
-    let keys = rows >= if cat { CAT_ROWS + 7 } else { 6 }
-    let used = 2 + if cat { CAT_ROWS + 1 } else { 0u64 } + if keys { 2u64 } else { 0 }
+    let cat = rows >= CAT_ROWS + 4 && width >= CAT_COLS + 4
+    let keys = rows >= if cat { CAT_ROWS + 6 } else { 5 }
+    let used = 1 + if cat { CAT_ROWS + 1 } else { 0u64 } + if keys { 2u64 } else { 0 }
     v.spacer(.Fill, cells((rows - used) / 2))
     if cat { draw_cat_logo(mut v, .Quiet); blank(mut v) }
-    let cwd = if s.model.current() is .Some(i) { s.model.threads[i].cwd.clone() } else { s.repo.clone() ?? s.dir.clone() }
-    let folder = if std.path.file_name_view(cwd) is .Some(name) { name.to_owned() } else { cwd.clone() }
-    let here = s.model.threads.find({ t => t.cwd == cwd && t.branch is .Some && t.machine == s.machine })
-    let place = if here is .Some(t) && t.branch is .Some(branch) { "$folder  ·  $branch" } else { folder }
-    centered(mut v, "viz", width, .Accent, true)
-    centered(mut v, place, width, .Quiet)
+    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
+    let branch: Option<viz.types.BranchName> = if s.model.current() is .Some(i) { s.model.threads[i].branch.clone() }
+        else if s.model.threads.find({ t => t.cwd == cwd && t.branch is .Some && t.machine == s.machine }) is .Some(t) { t.branch.clone() }
+        else { .None }
+    let place = if branch is .Some(branch) { "$cwd  ·  $branch" } else { cwd }
+    centered(mut v, folder_line(place, width, v.width_method), width, .Quiet)
     if keys {
         blank(mut v)
         centered(mut v, "ctrl+p commands  ·  ctrl+x keys  ·  @ files", width, .Faint)
     }
 }
 
-priv fn centered(mut v: tui.View<Msg>, text: str, width: u64, meaning: ui.tokens.Ink, bold: bool = false) {
-    v.text_untrusted(ui.tokens.fit(text, width, .Right), width: .Fill, height: cells(1), align: .Center, foreground: ink(v, meaning), bold: bold)
+priv fn centered(mut v: tui.View<Msg>, text: str, width: u64, meaning: ui.tokens.Ink) {
+    v.text_untrusted(ui.tokens.fit_with(text, width, .Right, v.width_method), width: .Fill, height: cells(1), align: .Center, foreground: ink(v, meaning))
 }
 
 /// How strongly changed lines take the colour of what happened to them, out of 255.
