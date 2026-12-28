@@ -1,5 +1,28 @@
 namespace viz.daemon
 
+pub bundle Memory = {
+    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
+    viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty, Links.None, viz.usage.Usage.None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Activity { Active, Paused, Idle }
+
+pub struct Pulse {
+    pub updates: Vec<viz.protocol.Update>
+    pub activity: Activity
+}
+
+/// One lasting subscriber. Each beat drains all changes since the previous beat,
+/// including requests made between beats. Only advance_time moves the clock.
+pub service Simulation {
+    fn beat() -> Pulse fails { viz.client.Error }
+    fn advance_time(ns: u64)
+    fn resume_agent(thread: Option<viz.types.ThreadId>)
+    fn set_online(machine: viz.types.MachineName, online: bool)
+    fn set_scenarios(routes: Map<str, acp.Scenario>) fails { viz.client.Error }
+}
+
 /// How far time moves at once.
 priv const STEP_NS: u64 = 20_000_000
 
@@ -40,6 +63,8 @@ priv struct World {
     still: u64 = 0
     workspace: viz.workspace.Workspace
     /// Other machines.
+    offline: Set<viz.types.MachineName> = Set.new()
+    routes: Map<str, acp.Scenario> = Map.new()
     neighbours: Vec<viz.types.MachineName>
     playing: Vec<Playing> = []
     probing: Vec<Probing> = []
@@ -53,15 +78,48 @@ priv struct World {
 }
 
 /// A whole daemon in memory, for tests: the real workspace, with a script behind every harness, of ACP v1 if its command says `--v1`, that takes no
-/// images if it says `--blind`. Time only passes
-/// while someone listens, and `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
+/// images if it says `--blind`. Time passes during listening or by explicit advance, and
+/// `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
 /// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH`, `git switch BRANCH`,
 /// `git commit SUMMARY`, `git push` and use viz.
 /// Bots are stored in daemon state and logged into `discord.Town` dynamically. Other machines are `Links.InMemory`, or there are none.
-pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage }
+pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Simulation
+    needs { std.sim.ClockCtrl, Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
+    defer close_world(move world)
+
+    fn beat() -> Pulse fails { viz.client.Error } {
+        try {
+            world.with_mutex { mut w =>
+                let changes = w.step(.None)?
+                let activity: Activity = if changes.is_some() { .Active }
+                    else if w.playing.any({ p => p.with.link.is_paused() }) { .Paused }
+                    else { .Idle }
+                Pulse { activity, updates: changes ?? [] }
+            }
+        } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+    }
+    fn advance_time(ns: u64) { std.sim.ClockCtrl.advance(ns) }
+    fn resume_agent(thread: Option<viz.types.ThreadId>) {
+        world.with_mutex { mut w =>
+            for p in mut w.playing {
+                if (thread.is_none() || thread == p.with.place.thread) && p.with.link.is_paused() { p.with.link.resume() }
+            }
+        }
+    }
+    fn set_online(machine: viz.types.MachineName, online: bool) {
+        world.with_mutex { mut w =>
+            if online { let _ = w.offline.remove(machine) }
+            else if w.neighbours.contains(machine) && w.offline.insert(machine.clone()) { w.workspace.lost(machine) }
+        }
+    }
+    fn set_scenarios(routes: Map<str, acp.Scenario>) fails { viz.client.Error } {
+        for (key, scenario) in routes.entries() {
+            if !scenario.valid() { fail viz.client.Error.Confused { why: "invalid scenario for $key" } }
+        }
+        world.with_mutex { mut w => w.routes = routes.clone() }
+    }
 
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
         try { world.with_mutex { mut w => w.attend(request)? } } catch {
@@ -103,7 +161,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
         let quiet: u64 = 0
         let until = viz.types.Moment { ms: now().ms + HORIZON_MS }
         while quiet < PATIENCE_STEPS {
-            let updates = try { world.with_mutex { mut w => w.step(until)? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+            let updates = try { world.with_mutex { mut w => w.step(.Some(until))? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
             let .Some(news) = updates else { break }
             quiet = if news.is_empty() { quiet + 1 } else { 0 }
             for update in news { if !on(.Changed(update.clone())) { return } }
@@ -115,7 +173,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon
         let quiet: u64 = 0
         let horizon = viz.types.Moment { ms: now().ms + HORIZON_MS }
         while std.sys.Clock.now() < until && quiet < PATIENCE_STEPS {
-            let updates = try { world.with_mutex { mut w => w.step(horizon)? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
+            let updates = try { world.with_mutex { mut w => w.step(.Some(horizon))? } } catch { e => fail viz.client.Error.Confused { why: "$e" } }
             let .Some(news) = updates else { break }
             quiet = if news.is_empty() { quiet + 1 } else { 0 }
             for update in news { if !on(.Changed(update.clone())) { return } }
@@ -132,6 +190,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
     needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
 {
     let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
+    defer close_world(move world)
 
     fn ask(asked: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } {
         if asked != machine { fail unknown(asked) }
@@ -161,7 +220,7 @@ layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, 
         if asked != machine { fail unknown(asked) }
         // Whoever is subscribed to something over there is asked about over there.
         let heard = provide { viz.usage.Usage.None } {
-            try { world.with_mutex { mut w => w.step(now())? } } catch { e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost } }
+            try { world.with_mutex { mut w => w.step(.None)? } } catch { e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost } }
         }
         if !on(.Behind) { return }
         let .Some(updates) = heard else { fail viz.away.Silence.Unheard { why: "nothing is left to happen on $machine" } }
@@ -187,7 +246,10 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
         step = match step {
             .Answered(reply) => break reply
             .Unknown => fail viz.away.Silence.Lost
-            .Ask(errand) => w.workspace.hear_back(errand, try run_errand(errand) { digest => viz.store.blob(digest)? })?
+            .Ask(errand) => {
+                let outcome: std.Result<viz.protocol.Reply, viz.away.Silence> = if w.offline.contains(errand.machine) { .Err(viz.away.Silence.Lost) } else { try run_errand(errand) { digest => viz.store.blob(digest)? } }
+                w.workspace.hear_back(errand, outcome)?
+            }
             .Act(chore) => w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
             .Fetch(enquiry) => .Answered(w.workspace.enquired(enquiry, fetch(enquiry.watch), now())?)
             .Visit(visit) => {
@@ -312,6 +374,7 @@ priv fn World.listen_idle(mut w: World, only: Option<viz.types.ThreadId>) needs 
 priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, viz.blobs.Blobs, viz.git.Git } fails { sql.Error } {
     let busy = false
     for machine in w.neighbours.clone() {
+        if w.offline.contains(machine) { continue }
         let heard: Vec<viz.client.News> = []
         let ended = try Links.listen(machine) { news => heard.push(news.clone()); true }
         // A connection that breaks takes with it what was on the way.
@@ -327,6 +390,7 @@ priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, viz.b
         if !idle { busy = true }
     }
     for errand in w.workspace.owed()? {
+        if w.offline.contains(errand.machine) { continue }
         busy = true
         let outcome = try run_errand(errand) { digest => viz.store.blob(digest)? }
         if outcome is .Ok(_) { let _ = w.workspace.hear_back(errand, outcome)? }
@@ -339,6 +403,8 @@ priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs 
     let listed = try Links.ask(machine, .Threads)
     if listed is .Ok(.Threads { threads, .. }) { w.workspace.reunited(machine, threads)? }
 }
+
+priv fn close_world(move world: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move world) }
 
 priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
     needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.git.Git }
@@ -362,10 +428,10 @@ priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.
 }
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
-priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.protocol.Update>>
+priv fn World.step(mut w: World, until: Option<viz.types.Moment>) -> Option<Vec<viz.protocol.Update>>
     needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage } fails { sql.Error }
 {
-    std.sys.Clock.sleep(std.time.nanos(STEP_NS))
+    if until.is_some() { std.sys.Clock.sleep(std.time.nanos(STEP_NS)) }
     if std.sys.Clock.now() >= w.usage_due {
         for provider in w.usage.providers() { w.usage.ask(provider) }
         w.workspace.saw_usage(w.usage.quotas())
@@ -404,6 +470,7 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
                 let kept = w.open(spec.place) catch {
                     viz.workspace.NotOpened { why } => { w.workspace.ended(start.turn, .Failed { error: why }, now())?; continue }
                 }
+                kept.link.dispatch(w.routes)
                 kept.session.run(spec)
                 kept
             }
@@ -432,10 +499,11 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
     let chatting = w.chat()?
     let elsewhere = w.hear_neighbours()?
     let updates = w.workspace.take_updates()
-    w.still = if updates.is_empty() && !chatting && !elsewhere && w.is_silent() { w.still + 1 } else { 0 }
+    w.still = if updates.is_empty() && !chatting && !elsewhere && w.is_silent(until.is_some()) { w.still + 1 } else { 0 }
     if w.still > 0 && w.is_stuck() {
+        let .Some(limit) = until else { return .None }
         let .Some(at) = due else { return .None }
-        if at.ms > until.ms { return .None }
+        if at.ms > limit.ms { return .None }
         // Nobody has anything to do before the next timer.
         std.sys.Clock.sleep(std.time.millis(std.num.max(0i64, at.ms - now().ms)))
     }
@@ -443,10 +511,10 @@ priv fn World.step(mut w: World, until: viz.types.Moment) -> Option<Vec<viz.prot
 }
 
 /// Whether nothing is on its way to or from any agent, and none has to stop within some time.
-priv fn World.is_silent(w: World) -> bool needs { sql.Db, std.sys.Clock } {
+priv fn World.is_silent(w: World, ticking: bool) -> bool needs { sql.Db, std.sys.Clock } {
     let inbox_empty = (try viz.store.waiting_threads()).ok().map({ move all => all.is_empty() }) ?? true
     inbox_empty && w.probing.is_empty() && !w.workspace.has_due_probe(now())
-        && !w.playing.any({ p => !p.with.link.is_silent() || p.with.session.is_stopping() || p.with.session.is_unasked() || p.calling is .Some || p.wakes_at is .Some })
+        && !w.playing.any({ p => !p.with.link.is_silent() || p.with.session.is_stopping() || p.with.session.is_unasked() || p.calling is .Some || (ticking && p.wakes_at is .Some) })
         && !w.idle.kept.any({ one => !one.link.is_silent() || one.session.has_aside() })
 }
 
@@ -467,9 +535,18 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, moment), { mut s => p.with.link.exchange(mut s) },
         { step, change => w.workspace.follow(id, step, change, moment)? })
     if p.wakes_at is .Some(at) && std.sys.Clock.now() >= at { p.wakes_at = .None; p.with.link.ran("") }
-    if p.with.link.take_command() is .Some(command) {
-        if command.starts_with("sleep ") { p.wakes_at = .Some(std.sys.Clock.now() + (std.num.parse_u64(command["sleep ".len..]) ?? 0) * 1_000_000_000) }
-        else if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
+    match p.with.link.take_command() {
+        .None => {}
+        .Some(.Write { path, content }) => {
+            std.sys.write_text(std.path.join(p.with.place.cwd, path), content) catch {
+                std.sys.IoError { kind, path } => { p.with.link.ran("$path: ${kind.message()}"); return false }
+            }
+            p.with.link.ran("")
+        }
+        .Some(.Run { command }) => {
+            if command.starts_with("sleep ") { p.wakes_at = .Some(std.sys.Clock.now() + (std.num.parse_u64(command["sleep ".len..]) ?? 0) * 1_000_000_000) }
+            else if command.starts_with("viz ") { w.use_viz(mut p, command)? } else { p.with.link.ran(shell(p.with.place.cwd, command, now())) }
+        }
     }
     let .Some(how) = end else { return false }
     let candidates = w.workspace.image_candidates(id)

@@ -12,6 +12,11 @@ pub enum Step {
     Pause
     Plan { entries: Vec<PlanStep> }
     Tool { id: str, title: str, kind: ToolKind, output: str = "" }
+    ToolStart { id: str, title: str, kind: ToolKind }
+    ToolOutput { id: str, text: str }
+    ToolDone { id: str }
+    Write { path: str, content: str }
+    Run { command: str }
     Terminal { command: str }
     Child { title: str, text: str }
     Permission { title: str }
@@ -61,59 +66,95 @@ pub fn Scenario.named(name: str) -> Option<Scenario> {
 /// Exactly one final result. No duplicate tool or terminal starts.
 pub fn Scenario.valid(s: Scenario) -> bool {
     let ids = Set.new<str>()
+    let running = Set.new<str>()
     let terminal = false
     for i in 0..s.steps.len() {
         let step = s.steps[i]
         if (step is .Finish | .Fail { .. }) != (i + 1 == s.steps.len()) { return false }
         match step {
             .Tool { id, kind, .. } => if id.is_empty() || !ids.insert(id.clone()) || kind is .Other(_) { return false }
+            .ToolStart { id, kind, .. } => {
+                if id.is_empty() || !ids.insert(id.clone()) || kind is .Other(_) { return false }
+                let _ = running.insert(id.clone())
+            }
+            .ToolOutput { id, .. } => if !running.contains(id) { return false }
+            .ToolDone { id } => if !running.remove(id) { return false }
+            .Write { path, .. } => if path.is_empty() { return false }
+            .Run { command } => if command.is_empty() { return false }
             .Terminal { command } => { if terminal || command.is_empty() { return false }; terminal = true }
             .Form { schema, .. } => if !schema.trim().starts_with("{") { return false }
             .Usage { used, size, .. } => if size == 0 || used > size { return false }
             _ => {}
         }
     }
-    !s.steps.is_empty()
+    !s.steps.is_empty() && running.is_empty()
+}
+
+/// A synchronous operation for the embedding harness. Complete it with Script.ran.
+@derive(Eq, Show)
+pub enum Operation {
+    Write { path: str, content: str }
+    Run { command: str }
 }
 
 struct Playback {
+    output: Map<str, str> = Map.new()
     scenario: Scenario
     cursor: u64 = 0
-    active: bool = false
-    waiting: bool = false
-    sequence: u64 = 0
+    /// Exactly one event can continue a suspended script.
+    next: Resume = .Start
 }
 
 fn Actor.stop_playback(mut a: Actor) {
+    a.operation = .None
     if a.playback.take() is .Some(p) {
-        p.active = false
-        p.waiting = false
+        p.next = .Start
         a.playback = .Some(p)
     }
 }
 
 fn Actor.accepts(a: Actor, id: jsonrpc.Id) -> bool {
-    if a.playback is .Some(p) && !p.waiting { return false }
+    if a.playback is .Some(p) && p.next != .Answer { return false }
     id == jsonrpc.Id.str(a.question.clone())
 }
 
-@derive(Copy)
-enum Resume { Start, Tick, Answer }
+@derive(Copy, Eq)
+enum Resume { Start, Tick, Answer, Ran }
 
 fn Actor.advance(mut a: Actor, resume: Resume = .Tick) -> Vec<Beat> {
     let .Some(p) = a.playback.take() else { return [] }
-    if resume is .Start { p.active = true; p.cursor = 0; p.waiting = false; p.sequence += 1 }
+    if resume is .Start {
+        a.sequence += 1
+        p = Playback { scenario: p.scenario }
+    }
     let beats: Vec<Beat> = []
-    if p.active && p.waiting == (resume is .Answer) {
-        p.waiting = false
+    if p.next == resume {
+        p.next = .Start
         while p.cursor < p.scenario.steps.len() {
             let step = p.scenario.steps[p.cursor]
             p.cursor += 1
-            let seq = p.sequence
+            let seq = a.sequence
             match step {
                 .Chunk { text } => beats.push(.ChildSays { id: a.session.clone(), message: "answer-$seq", text: text.clone() })
                 .Thought { text } => beats.push(.Thought { message: "thought-$seq", text: text.clone() })
-                .Pause => break
+                .Pause => { p.next = .Tick; break }
+                .Write { path, content } => {
+                    a.operation = .Some(.Write { path: path.clone(), content: content.clone() })
+                    p.next = .Ran
+                    break
+                }
+                .Run { command } => {
+                    a.operation = .Some(.Run { command: command.clone() })
+                    p.next = .Ran
+                    break
+                }
+                .ToolStart { id, title, kind } => beats.push(.Tool { id: "$seq-$id", title: title.clone(), kind: kind.clone(), status: .InProgress })
+                .ToolOutput { id, text } => {
+                    let before = p.output.get_cloned(id) ?? ""
+                    p.output.insert(id.clone(), "$before$text")
+                    beats.push(.Printed { id: "$seq-$id", before, more: text.clone() })
+                }
+                .ToolDone { id } => beats.push(.ToolDone { id: "$seq-$id" })
                 .Plan { entries } => beats.push(.Plan(.Items { plan_id: PlanId.new("plan"), entries: [Open.Known(e.clone()) for e in entries] }))
                 .Tool { id, title, kind, output } => {
                     let key = "$seq-$id"
@@ -138,11 +179,11 @@ fn Actor.advance(mut a: Actor, resume: Resume = .Tick) -> Vec<Beat> {
                 .Compact => { beats.push(.Compaction(.InProgress)); beats.push(.Compaction(.Completed)) }
                 .Options => beats.push(.Options)
                 .Notice { title } => beats.push(.Notice { severity: .Warning, title: title.clone() })
-                .Fail { why } => { beats.push(.Fail { why: why.clone() }); p.active = false }
-                .Finish => { beats.push(.End { took: .None }); p.active = false }
+                .Fail { why } => { beats.push(.Fail { why: why.clone() }) }
+                .Finish => { beats.push(.End { took: .None }) }
             }
             if step is .Permission { .. } | .Form { .. } | .Url { .. } {
-                p.waiting = true
+                p.next = .Answer
                 a.question = "q-$seq-${p.cursor}"
                 break
             }

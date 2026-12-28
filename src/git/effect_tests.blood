@@ -344,7 +344,7 @@ priv fn plain_env(path: str) -> std.sys.EnvMap fails { std.Malformed } {
 }
 
 test "git in memory follows files, compares them and puts them back" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory } {
         let root = repo_in_memory()?
         assert Git.origin(root)? == viz.types.Origin.parse("https://github.com/ava/viz")
         follows_files(root)?
@@ -368,7 +368,7 @@ test "the git program follows files, compares them and puts them back" {
 }
 
 test "git in memory commits what it is told to, and never pushes or pulls over anything" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory } {
         commits_and_syncs(repo_in_memory()?) { m => let _: Option<()> = try meddle_in_memory(m) }?
     }
 }
@@ -387,7 +387,7 @@ test "the git program commits what it is told to, and never pushes or pulls over
 }
 
 test "git in memory makes worktrees on branches nobody else has, and drops them whole" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { makes_worktrees(repo_in_memory()?)? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory } { makes_worktrees(repo_in_memory()?)? }
 }
 
 test "the git program makes worktrees on branches nobody else has, and drops them whole" {
@@ -402,7 +402,7 @@ test "the git program makes worktrees on branches nobody else has, and drops the
 }
 
 test "git in memory lands a branch without touching an edit, and clears only what landed" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { lands_and_clears(repo_in_memory()?)? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory } { lands_and_clears(repo_in_memory()?)? }
 }
 
 test "the git program lands a branch without touching an edit, and clears only what landed" {
@@ -417,7 +417,7 @@ test "the git program lands a branch without touching an edit, and clears only w
 }
 
 test "git in memory carries a branch elsewhere with its commits and edits" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state") } { carries_branches(repo_in_memory()?)? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory } { carries_branches(repo_in_memory()?)? }
 }
 
 test "the git program carries a branch elsewhere with its commits and edits" {
@@ -432,7 +432,7 @@ test "the git program carries a branch elsewhere with its commits and edits" {
 }
 
 test "a trail tells each change once, and a turn outside git goes on without one" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state"), std.Log.Null } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory, std.Log.Null } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.Fs.make_dir_all("/plain")?
         let trail = Trail.begin("/repo", THREAD, viz.types.TurnId.new(1))

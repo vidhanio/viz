@@ -192,13 +192,9 @@ test "every request has a CLI command (or reason not to) and round-trips through
         }
     }
 
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(0)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let harnesses = sh("harnesses")?
             assert harnesses.contains("mock\tmock\tdefault") && harnesses.contains("spare\tspare")
             settle()

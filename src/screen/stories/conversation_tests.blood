@@ -1,13 +1,9 @@
 namespace viz.screen
 
 test "screen follows a conversation from the first prompt through an edit, a question and steering" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "run echo hi > made")
@@ -55,14 +51,10 @@ test "screen follows a conversation from the first prompt through an edit, a que
 }
 
 test "screen shows a bot's thread as a chat, and all of it when asked for details" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
                 name: viz.types.BotName.new("ava"), harness: .Some(viz.types.HarnessName.new("mock")),
             } })?
@@ -137,7 +129,7 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.fault.Fate.Nth(n),
             } {
                 let config = one_repo()?
                 provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, order + 1) } { provide { viz.client.Daemon.Faulty } { arrives_once(n)? } }
@@ -150,13 +142,9 @@ test "screen sends every prompt exactly once, whichever call to the daemon fails
 }
 
 test "screen picks a model, an effort and a mode from what the harness offers, and shows them" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -190,13 +178,9 @@ test "screen picks a model, an effort and a mode from what the harness offers, a
 }
 
 test "screen walks through a form with the keyboard, and the agent hears every answer" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "survey")
@@ -218,17 +202,13 @@ test "screen walks through a form with the keyboard, and the agent hears every a
 }
 
 test "screen calls an agent's commands, follows its plans, and sends its owner to a page" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
         if seed % 2 == 1 {
             std.sys.write_text("/config.toml", std.sys.Fs.read_text("/config.toml")?.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#))?
             config = viz.config.load("/config.toml", "/")?
         }
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "hello")
@@ -279,15 +259,11 @@ test "screen calls an agent's commands, follows its plans, and sends its owner t
 }
 
 test "screen takes its harness's title until the owner names the thread, and shows notices as toasts" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = one_repo_of(v1)?
-            provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+            provide { viz.daemon.InMemory(config, 1) } {
                 let s = begin("/repo")?
                 watch(mut s)
                 // The prompt is only a first title for a new thread.
@@ -319,13 +295,9 @@ test "screen takes its harness's title until the owner names the thread, and sho
 }
 
 test "screen picks from the models used last, and stands on the one in use" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "small talk")

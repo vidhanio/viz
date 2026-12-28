@@ -9,7 +9,8 @@ pub struct Scripted {
     priv arriving: std.bytes.Bytes
     priv gone: bool
     priv stderr: str = ""
-    priv wanted: Option<str> = .None
+    priv routes: Map<str, acp.Scenario> = Map.new()
+    priv wanted: Option<acp.Operation> = .None
     /// The command it left running, and when that is over.
     priv left: Option<str> = .None
     priv over_at: Option<u64> = .None
@@ -27,6 +28,7 @@ pub fn Scripted.new(seed: u64, version: acp.ProtocolVersion = .V2, skills: acp.S
 pub fn Scripted.exchange(mut a: Scripted, mut session: Session) {
     if session.take_redial() {
         a.script = acp.Script.new(a.script.version(), a.skills)
+        a.script.dispatch(a.routes)
         a.unread.clear()
         a.arriving.clear()
         a.gone = false
@@ -76,7 +78,7 @@ pub fn Scripted.look_after(mut a: Scripted, now: u64, run: |str| -> str) {
 }
 
 /// The command the agent wants run, once. `ran` answers it.
-pub fn Scripted.take_command(mut a: Scripted) -> Option<str> { a.wanted.take() }
+pub fn Scripted.take_command(mut a: Scripted) -> Option<acp.Operation> { a.wanted.take() }
 
 /// Tells the agent what its command printed.
 pub fn Scripted.ran(mut a: Scripted, printed: str) {
@@ -90,7 +92,7 @@ priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) {
     while !a.gone && line_end(a.unread, at) is .Some(end) {
         match a.script.receive(a.unread.view_range(at, end)) {
             .Exit { stderr } => { a.gone = true; a.stderr = stderr.clone() }
-            .Run { command } => a.wanted = .Some(command.clone())
+            .Run { command } => a.wanted = .Some(.Run { command: command.clone() })
             .Leave { command } => { a.left = .Some(command.clone()); a.over_at = .None }
             .Kill => a.left = .None
             .Improvise { prompt } => a.script.reply(improvised(prompt))
@@ -120,4 +122,19 @@ priv fn improvised(prompt: str) -> str {
 }
 
 /// Puts what the agent has to say on the wire.
-priv fn Scripted.say(mut a: Scripted) { a.arriving.push_bytes(a.script.take_output().view_of()) }
+priv fn Scripted.say(mut a: Scripted) {
+    if a.wanted.is_none() { a.wanted = a.script.take_operation() }
+    a.arriving.push_bytes(a.script.take_output().view_of())
+}
+
+pub fn Scripted.dispatch(mut a: Scripted, routes: Map<str, acp.Scenario>) {
+    a.routes = routes.clone()
+    a.script.dispatch(routes)
+}
+
+pub fn Scripted.is_paused(a: Scripted) -> bool { a.script.is_paused() }
+
+pub fn Scripted.resume(mut a: Scripted) {
+    a.script.advance()
+    a.say()
+}

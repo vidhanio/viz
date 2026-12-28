@@ -161,14 +161,9 @@ priv fn act_render(mut app: App) {
 }
 
 test "desktop conversation expands a tool row by keyboard and keeps its inline diff" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = act_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = act_start("/repo")?
             act_watch(mut app)
             let _ = app.editor.insert("run echo hello > made")

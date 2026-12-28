@@ -1,13 +1,9 @@
 namespace viz.daemon
 
 test "undone turns are forgotten until redone, with what they did to files" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let id = sh("new t")?
             assert sh("undo $id")? == "viz: there is nothing to undo"
             for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
@@ -39,14 +35,10 @@ test "undone turns are forgotten until redone, with what they did to files" (see
 }
 
 test "git failing now and then costs no turn, and an undo always ends" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Seeded(seed),
-    } {
+    provide { viz.daemon.Memory, viz.fault.Fate.Seeded(seed) } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
-            provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+            provide { InMemory(config, seed) } {
                 let id = ""
                 while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
                 for prompt in ["'run echo hi > made'", "'good morning'"] {
@@ -62,13 +54,9 @@ test "git failing now and then costs no turn, and an undo always ends" (seed: u6
 }
 
 test "a search finds old turns by their words and ignores what isn't one" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let id = sh("new 'from the shell'")?
             let _ = sh("send $id 'remember the milk'")?
             settle()
@@ -79,13 +67,9 @@ test "a search finds old turns by their words and ignores what isn't one" {
 }
 
 test "what happens to files after a turn's last word is still its doing" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let id = sh("new t")?
             let _ = sh("send $id hang")?
             settle()
@@ -103,13 +87,9 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
 }
 
 test "redo brings back what was last undone, never a branch that was given up" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let id = sh("new t")?
             for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
                 let printed = sh(order)?
@@ -135,13 +115,9 @@ priv fn page(thread: viz.types.ThreadId, before: Option<viz.types.TurnId> = .Non
 }
 
 test "a child session's words come together as it said them, and a message waits for it, in either version" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             for harness in ["mock", "spare"] {
                 let id = sh("new --harness $harness helped")?
                 let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
@@ -170,13 +146,9 @@ test "a child session's words come together as it said them, and a message waits
 }
 
 test "however much tools put out, a thread opens with the end of what the latest ones did, in either version" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let id = sh("new flooded")?
             let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
             let _ = sh("send $id 'flood 1 40'")?
@@ -206,13 +178,9 @@ test "however much tools put out, a thread opens with the end of what the latest
 }
 
 test "however much changed, a thread opens with the latest patches, and lists the files of the others" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(0)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let id = sh("new edited")?
             let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
             let patch = std.text.repeat("+ more\n", 30_000)
@@ -237,13 +205,9 @@ test "however much changed, a thread opens with the latest patches, and lists th
 }
 
 test "a long thread is shown a page at a time, and says how to see what came before" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(0)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let id = sh("new long")?
             let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
             let _ = sh("send $id preview")?

@@ -207,6 +207,30 @@ pub layer Town.Memory(scene: Scene): Town {
     fn typing(by: UserId, channel: ChannelId) fails { Error } { town.with_mutex { mut t => t.typing(by, channel)? } }
 }
 
+pub layer Town.Empty: Town {
+    let town: std.sync.Shared<std.sync.Mutex<Scene>> = open_town(Scene.new(GuildId.new(1)))
+    defer close_town(move town)
+
+    fn log_in(token: std.Redacted<str>) -> Option<UserId> { town.with_mutex { mut t => t.log_in(token) } }
+    fn cut(bot: UserId, back: Return) { town.with_mutex { mut t => t.cut(bot, back) } }
+    fn next(bot: UserId) -> Option<Event> { town.with_mutex { mut t => t.next(bot) } }
+    fn say(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        town.with_mutex { mut t => t.say(by, channel, text, reply_to)? }
+    }
+    fn take_deeds() -> Vec<Deed> { town.with_mutex { mut t => t.take_deeds() } }
+    fn channel(id: ChannelId, me: UserId) -> Channel fails { Error } { town.with_mutex { mut t => t.describe(id, me)? } }
+    fn post(by: UserId, channel: ChannelId, text: str, reply_to: Option<MessageId>) -> MessageId fails { Error } {
+        town.with_mutex { mut t => t.post(by, channel, text, reply_to)? }
+    }
+    fn react(by: UserId, channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
+        town.with_mutex { mut t => t.react(by, channel, message, emoji)? }
+    }
+    fn history(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error } {
+        town.with_mutex { mut t => t.history(channel, limit, before)? }
+    }
+    fn typing(by: UserId, channel: ChannelId) fails { Error } { town.with_mutex { mut t => t.typing(by, channel)? } }
+}
+
 /// What the bot `me` can do in town.
 pub layer Client.InTown(me: UserId): Client needs { Town } {
     fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {

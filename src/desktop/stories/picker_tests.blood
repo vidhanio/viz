@@ -98,14 +98,9 @@ test "picker rows are grouped, human readable, and only show real desktop keycap
 }
 
 test "desktop palette searches first, aligns desktop keycaps, and confirms deletion without filtering" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = picker_config()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = picker_start("/repo")?
             picker_watch(mut app)
 

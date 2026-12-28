@@ -6,15 +6,11 @@ priv fn listed_in(s: Screen) -> Vec<str> {
 }
 
 test "screen looks at changes from every side in the Git panel, and sends the lines it quotes" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             lead(mut s, 'g')
@@ -104,17 +100,13 @@ test "screen looks at changes from every side in the Git panel, and sends the li
 }
 
 test "screen commits what is ticked with a message its owner saw, pushes and pulls, and shows what a hook says" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo_of(seed % 2 == 1)?
         std.sys.write_text("/repo/old", "zero\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             for prompt in ["run echo a > made", "run echo one > old"] { say(mut s, prompt); watch(mut s) }
@@ -239,18 +231,14 @@ test "screen commits what is ticked with a message its owner saw, pushes and pul
 }
 
 test "screen starts the first prompt in a new worktree with a copy of unfinished work" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         std.sys.write_text("/repo/old", "half\n")?
         std.sys.write_text("/repo/loose", "new\n")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "/worktree")
@@ -280,15 +268,11 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
 }
 
 test "screen puts the Git panel beside the conversation, in its place, or across everything, and the mouse works in it" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             // A thread in a worktree of its own begins with the whole branch.
             let wish = viz.protocol.Wish { from: "/repo", title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
             let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
@@ -358,17 +342,13 @@ test "screen puts the Git panel beside the conversation, in its place, or across
 }
 
 test "screen lands via m, handles conflicts by prompting the agent, clears worktrees, and opens & displays pull requests" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
         std.sys.write_text("/repo/shared", "base\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             // 1. Linked worktree: draft & open PR via `r`, see PR + checks in top line and sidebar, then squash land via `m` and clear via `g`.
             let wish1 = viz.protocol.Wish { from: "/repo", title: "Login fix", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) }
             let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: wish1 })? else { fail std.NotFound {} }

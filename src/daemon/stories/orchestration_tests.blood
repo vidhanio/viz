@@ -1,13 +1,9 @@
 namespace viz.daemon
 
 test "a parent starts children in their own worktrees and waits for each" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let root = sh("new lead")?
             let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
             let one = sh("new --branch one first", .Some(parent))?
@@ -36,13 +32,9 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
 }
 
 test "a bot keeps a home and a schedule, and is reminded on time" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
@@ -68,14 +60,10 @@ test "a bot keeps a home and a schedule, and is reminded on time" {
 }
 
 test "a restart marks what was cut off, and nothing said to a bot is lost" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
         let ids: Vec<str> = []
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
             let _ = sh("bot new relay --harness mock")?
             for _ in 0..12 { ids.push(sh("new t")?) }
@@ -86,7 +74,7 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
             let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
             assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
         }
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
             let _ = sh("send ${ids[0]} 'back again'")?
             settle()
@@ -97,13 +85,9 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
 }
 
 test "a tree reports each session once and stopping it returns all waiting prompts" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
+        provide { InMemory(config, 0) } {
             let root = sh("new root")?
             let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
             let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
@@ -130,11 +114,7 @@ test "a tree reports each session once and stopping it returns all waiting promp
 }
 
 test "usage are what the providers of configured harnesses said, and nobody else is asked" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n[harnesses.agy]\ncommand = [\"agy\", \"acp\"]\n"
         let at = viz.types.Moment { ms: 1000 }
         let quotas: Vec<viz.usage.Quota> = [
@@ -146,7 +126,7 @@ test "usage are what the providers of configured harnesses said, and nobody else
             viz.usage.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.usage.Window { used_percent: 0 }), updated_at: at }
         ]
         let silence = "# no provider has said how much is used"
-        provide { Links.None, viz.usage.Usage.Memory(quotas) } {
+        provide { viz.usage.Usage.Memory(quotas) } {
             let config = settings_from(subscribed)?
             provide { InMemory(config, 1) } {
                 // Whoever asks gets what is known, and never waits for a provider.

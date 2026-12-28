@@ -10,8 +10,8 @@ struct Held { path: str, text: str }
 priv struct Kept { trees: Map<Tree, Listing>, refs: Map<str, Tree> }
 
 /// Git without Git, for tests: a repository is any directory with a `.git` in `Fs`, and a snapshot is a copy of its files.
-/// Knows no ignored files. `MemRepo` makes its commits. New worktrees go under `dir`.
-pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
+/// Knows no ignored files. `MemRepo` makes its commits. New worktrees go under `/state`.
+pub layer Git.Memory: Git needs { std.sys.Clock, std.sys.Fs } {
     let held: std.sync.Mutex<Kept> = nothing_kept()
     defer forget(move held)
     fn root(from: str) -> Option<str> fails { Error } {
@@ -42,7 +42,7 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
         try {
             let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
             let (branch, exists) = new.choose(title, repo.branches()?)?
-            let path = worktree_path(dir, repo.root, branch)
+            let path = worktree_path("/state", repo.root, branch)
             if std.sys.Fs.exists(path)? { fail Error.WorktreeExists }
             repo.spread(path, branch, exists, new)?
             Worktree { path, root: repo.root.clone(), new_branch: if exists { .None } else { .Some(branch) } }
@@ -60,7 +60,7 @@ pub layer Git.Memory(dir: str): Git needs { std.sys.Clock, std.sys.Fs } {
     fn place(from: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error } {
         try {
             let repo = MemRepo.around(from)? ?? fail Error.OutsideRepository
-            bundle.place(dir, repo.root, repo.branches()?, awaited)?
+            bundle.place("/state", repo.root, repo.branches()?, awaited)?
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn unbundle(bundle: Bundle, at: Worktree) fails { Error } {

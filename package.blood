@@ -28,6 +28,7 @@ Package {
         Batch { name: "frontends", include: ["src/command", "src/screen", "src/desktop"], exclude: ["src/*_tests.blood"] },
         Batch { name: "daemon", include: ["src/daemon"], exclude: ["src/*_tests.blood"] },
         Batch { name: "main", marks: [.Leaf], include: ["src/main.blood"] },
+        Batch { name: "stage", marks: [.Leaf], include: ["src/stage/main.blood"] },
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] },
     ]
     deps: [

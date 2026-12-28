@@ -6,15 +6,11 @@ priv fn shown_of(thread: viz.types.ThreadId) -> viz.protocol.Reply needs { viz.c
 }
 
 test "a harness speaking between turns opens its own turn, never filed under a later prompt, in either version" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         for v1 in [false, true] {
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
-            provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+            provide { InMemory(config, 1) } {
                 let id = sh("new bg")?
                 let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
                 let _ = sh("send $id 'background sleep 1; echo ready'")?
@@ -56,13 +52,9 @@ test "a harness speaking between turns opens its own turn, never filed under a l
 }
 
 test "a new turn sent while the shelved harness speaks unprompted keeps them apart" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(0)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let id = sh("new race")?
             let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
             let _ = sh("send $id 'background sleep 0; echo ready'")?
@@ -90,13 +82,9 @@ test "a new turn sent while the shelved harness speaks unprompted keeps them apa
 }
 
 test "stopping a background terminal between turns, detached subagents updating in place, and a harness dying between turns" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(0)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             // 1. Stop a running background terminal between turns via Ask.StopWork: no ghost turn is opened.
             let id = sh("new stop-bg")?
             let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)

@@ -90,7 +90,7 @@ test "shelf listen skips active turns, holds aside during chores or other harnes
 
 test "two idle harnesses keep their permission requests while another thread works in the same checkout" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory("/state") } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.Fs.make_dir_all("/repo/sub")?
@@ -138,7 +138,7 @@ test "two idle harnesses keep their permission requests while another thread wor
 
 test "a stop during a settings visit reports failure and can be retried on return" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory("/state") } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
         let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
@@ -168,7 +168,7 @@ test "a stop during a settings visit reports failure and can be retried on retur
 
 test "held words open their own turn before a queued prompt, and settings on an unprompted harness never spawn a second process" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory("/state") } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.mock]\ncommand = [\"mock\"]\n[harnesses.spare]\ncommand = [\"mock\"]\n")?

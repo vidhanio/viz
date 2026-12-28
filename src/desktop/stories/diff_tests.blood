@@ -50,16 +50,11 @@ priv fn diff_story_input(mut scene: ui.Scene<Msg>, mut app: App, ev: ui.Input) {
 }
 
 test "desktop review shows a compact file nav, pinned useful header, highlighted rows, honest limit and one-click quote" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = diff_story_config()?
         std.sys.write_text("/repo/src/stream.ts", "const old = 0\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = diff_story_start("/repo")?
             diff_story_watch(mut app)
             let _ = app.editor.insert("hello")

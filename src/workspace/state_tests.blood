@@ -2,7 +2,7 @@ namespace viz.workspace
 
 test "timers announce when one is set, fires, repeats or is forgotten" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory("/state") } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\ndefault_harness = \"alpha\"\n[harnesses.alpha]\ncommand = [\"alpha\"]\n")?
         let config = viz.config.load("/cfg.toml", "/")?

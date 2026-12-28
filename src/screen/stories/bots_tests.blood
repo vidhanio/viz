@@ -3,13 +3,9 @@ namespace viz.screen
 priv fn clear_field(mut s: Screen) needs { Tty, viz.client.Daemon } { act(mut s, 'u', terminal.MOD_CTRL) }
 
 test "screen makes a bot, edits who it is, pauses it and deletes it, all without leaving" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "half a thought")
@@ -78,13 +74,9 @@ test "screen makes a bot, edits who it is, pauses it and deletes it, all without
 }
 
 test "screen keeps a stored token without showing it, and passes on what the daemon refuses" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let name = viz.types.BotName.new("nova")
             let token = viz.protocol.BotToken.Inline { value: "sesame" }
             assert viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec { name: name.clone(), enabled: false, discord: .Some(viz.protocol.BotDiscord { token, users: [discord.UserId.new(7)] }) } })? is .Bot { .. }

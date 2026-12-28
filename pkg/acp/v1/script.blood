@@ -49,6 +49,10 @@ pub fn Script.receive(mut s: Script, line: [u8]) -> acp.Effect {
 
 /// Finishes the tool that ran a command, says what it printed, and ends the turn unless it was told to go on.
 pub fn Script.ran(mut s: Script, printed: str) {
+    if s.actor.playback is .Some(p) && p.next == .Ran {
+        for beat in s.actor.advance(.Ran) { s.play(beat) }
+        return
+    }
     for beat in s.actor.ran(printed) { s.play(beat) }
     if !s.actor.tireless { s.end(.EndTurn) }
 }
@@ -193,3 +197,12 @@ priv fn Script.end(mut s: Script, reason: acp.StopReason, took: Option<acp.Token
 
 
 fn Script.advance(mut s: Script) { for beat in s.actor.advance() { s.play(beat) } }
+
+fn Script.dispatch(mut s: Script, routes: Map<str, acp.Scenario>) {
+    s.actor.routes = routes.clone()
+    s.actor.playback = .None
+}
+
+fn Script.is_paused(s: Script) -> bool { s.actor.playback is .Some(p) && p.next == .Tick }
+
+fn Script.take_operation(mut s: Script) -> Option<acp.Operation> { s.actor.operation.take() }

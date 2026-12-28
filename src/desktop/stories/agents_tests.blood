@@ -99,16 +99,11 @@ test "completed tool groups stop at a failure, live tool, or response" {
 }
 
 test "desktop shows background work under Subagents in the Session pane, stops a terminal, and keeps detached subagents Working" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let app = start_app("/repo")?
             watch(mut app)
             let _ = app.editor.insert("background sleep 60")
@@ -149,12 +144,7 @@ test "desktop shows background work under Subagents in the Session pane, stops a
 }
 
 test "desktop shows the open thread's schedule, updates when it changes, and cancels only reminders" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/config.toml", r#"detect_harnesses = false
 default_harness = "mock"
@@ -163,7 +153,7 @@ name = "Mock Code"
 command = ["mock"]
 "#)?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
                 name: viz.types.BotName.new("keeper"),
                 harness: .Some(viz.types.HarnessName.new("mock")),

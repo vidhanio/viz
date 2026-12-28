@@ -1,17 +1,13 @@
 namespace viz.daemon
 
 test "land squashes or keeps commits, detects conflicts cleanly, refuses dirty base or busy agents, and clear cleans up safely" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
         std.sys.write_text("/repo/shared", "base\n")?
         std.sys.write_text("/repo/other", "stay\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let main_t = sh("new main")?
             // 1. Squash land on a linked worktree.
             let sq = sh("new --branch feat/squash 'Squash work'")?
@@ -100,7 +96,7 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
+                viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.Nth(n),
             } {
                 let config = settings(seed / 8)?
                 std.sys.write_text("/repo/base", "start\n")?
@@ -154,14 +150,10 @@ test "land and clear lose nothing wherever git fails, and retrying succeeds" (se
 priv fn expire_pr() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(16)) }
 
 test "viz pr creates a pull request via Forge.Memory and shows it in checkout; Forge.None never fails checkout" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
         let repo = half_done()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let id = sh("new --branch fix/pr 'PR work'")?
             works_through(id, ["echo ok > ready", "git commit Ready for PR"])?
 
@@ -209,7 +201,7 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
         }
         // Forge.None refuses `viz pr` cleanly and never breaks `viz checkout`.
         provide { viz.forge.Forge.None } {
-            provide { Links.None, viz.usage.Usage.None, InMemory(config, seed + 1) } {
+            provide { InMemory(config, seed + 1) } {
                 let id = sh("new --branch fix/nogh 'No gh'")?
                 works_through(id, ["echo x > x", "git commit Add x"])?
                 assert sh("checkout $id")?.contains("branch\tfix/nogh")
@@ -220,17 +212,13 @@ test "viz pr creates a pull request via Forge.Memory and shows it in checkout; F
 }
 
 test "clearing a landed worktree retires undo, redo and harness sessions across restarts without hiding history" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(1)?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         std.sys.write_text("/repo/base", "root\n")?
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
         let id = ""
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             id = sh("new --branch undo-scope Scope")?
             works_through(id, ["echo first > shared", "git commit First"])?
             assert sh("land $id")?.len() == 40
@@ -242,7 +230,7 @@ test "clearing a landed worktree retires undo, redo and harness sessions across 
             assert sh("undo $id")?.contains("removed worktree")
             assert sh("redo $id")?.contains("nothing to redo")
         }
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 2) } {
+        provide { InMemory(config, 2) } {
             assert sh("undo $id")?.contains("removed worktree")
             assert sh("undo --from 1 $id")?.contains("removed worktree")
             assert sh("redo $id")?.contains("nothing to redo")
@@ -255,11 +243,7 @@ test "clearing a landed worktree retires undo, redo and harness sessions across 
 
 test "a PR push releases the checkout before and after a lost forge reply and never publishes a stale draft" {
     for n in 0u64..2 {
-        let env = std.sys.EnvMap.from([])?
-        provide {
-            std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-            viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), viz.fault.Fate.NthOf("Forge.propose", n),
-        } {
+        provide { viz.daemon.Memory, viz.fault.Fate.NthOf("Forge.propose", n) } {
             let config = settings(n)?
             let repo = half_done()?
             provide { viz.forge.Forge.Faulty, Links.None, viz.usage.Usage.None, InMemory(config, n) } {

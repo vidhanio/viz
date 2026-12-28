@@ -2,13 +2,9 @@
 namespace viz.daemon
 
 test "bots are created, evolved on disk, paused, edited and deleted live without touching config.toml" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             // 1. Create a bot live via CLI with initial identity and schedule.
             let created = sh("bot new nova --harness mock --identity '# Nova\nCurious researcher.' --schedule 'daily=0 9 * * *=check inbox'")?
             assert created.contains("bot\tnova") && created.contains("Curious researcher.")
@@ -38,7 +34,7 @@ test "bots are created, evolved on disk, paused, edited and deleted live without
         }
 
         // 4. Restarting the daemon preserves SQLite bot state AND never clobbers disk identity/memory.
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let after_restart = sh("bot show nova")?
             assert after_restart.contains("harness\tspare") && after_restart.contains("Self-evolved identity.") && after_restart.contains("Owner loves crisp Blood code.")
 
@@ -56,11 +52,7 @@ test "bots are created, evolved on disk, paused, edited and deleted live without
 }
 
 test "copying a bot folder into a fresh viz instance auto-discovers it and preserves its markdown identity and memory" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         // Simulate pasting a bot's folder into a brand-new viz instance before the daemon even starts.
         std.sys.Fs.make_dir_all("/state/bots/echo/notes")?
         std.sys.write_text("/state/bots/echo/IDENTITY.md", "# Echo\nPortable specialist copied from another machine.")?
@@ -68,7 +60,7 @@ test "copying a bot folder into a fresh viz instance auto-discovers it and prese
         std.sys.write_text("/state/bots/echo/notes/context.md", "Project notes stay intact.")?
 
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             assert sh("bots")?.contains("echo\tactive\tmock\t/state/bots/echo")
             let shown = sh("bot show echo")?
             assert shown.contains("Portable specialist copied from another machine.")

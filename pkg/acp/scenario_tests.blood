@@ -45,3 +45,42 @@ test "scenario validation rejects early completion and missing results" {
     assert !Scenario { steps: [.Finish, .Finish] }.valid()
     assert !Scenario { steps: [.Chunk { text: "unfinished" }] }.valid()
 }
+
+test "dispatch holds a running tool and waits for each operation before continuing" (seed: u64) {
+    for version in [ProtocolVersion.V1, ProtocolVersion.V2] {
+        let plan = Scenario { steps: [
+            .ToolStart { id: "edit", title: "Update file", kind: .Edit },
+            .ToolOutput { id: "edit", text: "first" }, .Pause,
+            .Write { path: "file", content: "exact" }, .Run { command: "echo hello" },
+            .ToolOutput { id: "edit", text: "second" }, .ToolDone { id: "edit" }, .Finish,
+        ] }
+        assert plan.valid()
+        let routes = Map.new<str, Scenario>()
+        routes.insert("run ignored", plan)
+        let script = Script.new(version)
+        script.dispatch(routes)
+        assert script.receive(PROMPT_LINE) == .Nothing
+        let opening = script.take_output().to_str()?
+        assert opening.contains("first") && !opening.contains("second") && script.is_paused()
+        for _ in 0..(1 + seed % 32) { assert script.take_output().is_empty() && script.take_operation().is_none() }
+        script.advance()
+        assert !script.is_paused() && script.take_operation() == .Some(.Write { path: "file", content: "exact" })
+        script.advance()
+        assert script.take_operation().is_none() && script.take_output().is_empty()
+        script.ran("")
+        assert script.take_operation() == .Some(.Run { command: "echo hello" })
+        script.ran("hello")
+        let closing = script.take_output().to_str()?
+        assert closing.contains("second") && closing.contains("end_turn")
+        assert script.receive(PROMPT_LINE.replace("run ignored", "run ordinary")) == .Run { command: "ordinary" }
+    }
+}
+
+test "split tools must have one start and one completion in order" {
+    let start = Step.ToolStart { id: "x", title: "Read", kind: .Read }
+    let done = Step.ToolDone { id: "x" }
+    assert !Scenario { steps: [start.clone(), .Finish] }.valid()
+    assert !Scenario { steps: [done.clone(), .Finish] }.valid()
+    assert !Scenario { steps: [start.clone(), start.clone(), done.clone(), .Finish] }.valid()
+    assert !Scenario { steps: [start, done, .ToolOutput { id: "x", text: "late" }, .Finish] }.valid()
+}

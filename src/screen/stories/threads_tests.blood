@@ -1,13 +1,9 @@
 namespace viz.screen
 
 test "screen keeps a draft for each tab, and renames a thread without losing it" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "first one")
@@ -32,11 +28,7 @@ test "screen keeps a draft for each tab, and renames a thread without losing it"
 }
 
 test "screen starts a thread on another machine, and says where it is" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let _ = one_repo()?
         // It has other harnesses than this machine.
         std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"theirs\"\n[harnesses.theirs]\nname = \"Their Code\"\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
@@ -47,7 +39,7 @@ test "screen starts a thread on another machine, and says where it is" {
             // Someone worked on it there before.
             let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: "/repo", title: "before" } }
             assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
                 let _ = one_repo()?
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
@@ -95,76 +87,74 @@ test "screen starts a thread on another machine, and says where it is" {
 }
 
 test "screen picks one of another machine's repositories, and moves a thread there" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.None, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio, viz.daemon.Links.None,
-    } {
-        let there = one_repo()?
-        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-        std.sys.Fs.make_dir_all("/other/.git")?
-        std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
-        for name in ["notes.md", "origin.md"] { std.sys.write_text("/other/$name", "")? }
-        let laptop = viz.types.MachineName.new("laptop")
-        provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
-            for dir in ["/repo", "/other"] {
-                let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
-                assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
-            }
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory("/state"), viz.blobs.Blobs.Memory } {
-                let _ = one_repo()?
-                std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
-                std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
-                let here = viz.config.load("/config.toml", "/")?
-                provide { viz.usage.Usage.None, viz.daemon.InMemory(here, 2) } {
-                    let s = begin("/repo")?
-                    watch(mut s)
-                    say(mut s, "/machine")
-                    say(mut s, "laptop")
-                    say(mut s, "/repo")
-                    assert_shows(mut s, ["Choose repository", "This repository", "/repo", "/other", "github.com/ava/other"])
-                    say(mut s, "/other")
-                    assert_shows(mut s, ["Mock Code on laptop · in other"])
-                    // Its files are over there. The keys don't wait for them, and what was typed meanwhile counts.
-                    write(mut s, "@not")
-                    assert s.errands.len() == 1 && s.items().is_empty()
-                    run_out(mut s)
-                    assert_shows(mut s, ["notes.md"])
-                    assert_hides(mut s, ["origin.md"])
-                    s.editor.clear()
-                    say(mut s, "run echo hi > made")
-                    watch(mut s)
-                    let .Some(far) = s.model.current() else { assert false; return }
-                    assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
-                    assert_shows(mut s, ["made", "+1 -0"])
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        provide { viz.forge.Forge.None } {
+            let there = one_repo()?
+            std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+            std.sys.Fs.make_dir_all("/other/.git")?
+            std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
+            for name in ["notes.md", "origin.md"] { std.sys.write_text("/other/$name", "")? }
+            let laptop = viz.types.MachineName.new("laptop")
+            provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
+                for dir in ["/repo", "/other"] {
+                    let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
+                    assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
+                }
+                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
+                    let _ = one_repo()?
+                    std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
+                    std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
+                    let here = viz.config.load("/config.toml", "/")?
+                    provide { viz.usage.Usage.None, viz.daemon.InMemory(here, 2) } {
+                        let s = begin("/repo")?
+                        watch(mut s)
+                        say(mut s, "/machine")
+                        say(mut s, "laptop")
+                        say(mut s, "/repo")
+                        assert_shows(mut s, ["Choose repository", "This repository", "/repo", "/other", "github.com/ava/other"])
+                        say(mut s, "/other")
+                        assert_shows(mut s, ["Mock Code on laptop · in other"])
+                        // Its files are over there. The keys don't wait for them, and what was typed meanwhile counts.
+                        write(mut s, "@not")
+                        assert s.errands.len() == 1 && s.items().is_empty()
+                        run_out(mut s)
+                        assert_shows(mut s, ["notes.md"])
+                        assert_hides(mut s, ["origin.md"])
+                        s.editor.clear()
+                        say(mut s, "run echo hi > made")
+                        watch(mut s)
+                        let .Some(far) = s.model.current() else { assert false; return }
+                        assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
+                        assert_shows(mut s, ["made", "+1 -0"])
 
-                    // Another machine has other repositories.
-                    say(mut s, "/machine")
-                    say(mut s, "This machine")
-                    assert_shows(mut s, ["Mock Code · Small"])
-                    assert_hides(mut s, ["in other"])
-                    say(mut s, "/move")
-                    assert_shows(mut s, ["Open a thread first"])
-                    say(mut s, "run echo mine > loose")
-                    watch(mut s)
-                    let .Some(id) = s.model.active else { assert false; return }
-                    say(mut s, "/move")
-                    assert_shows(mut s, ["Move thread to", "laptop"])
-                    say(mut s, "laptop")
-                    watch(mut s)
-                    // It is the same thread in the same tab, only elsewhere.
-                    assert s.model.active == .Some(id)
-                    assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
-                    say(mut s, "carry on")
-                    watch(mut s)
-                    assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
-                    lead(mut s, 'g')
-                    assert_shows(mut s, ["A loose"])
-                    act(mut s, terminal.KEY_ESCAPE)
-                    say(mut s, "/move")
-                    say(mut s, "laptop")
-                    watch(mut s)
-                    assert_shows(mut s, ["it runs on laptop already"])
+                        // Another machine has other repositories.
+                        say(mut s, "/machine")
+                        say(mut s, "This machine")
+                        assert_shows(mut s, ["Mock Code · Small"])
+                        assert_hides(mut s, ["in other"])
+                        say(mut s, "/move")
+                        assert_shows(mut s, ["Open a thread first"])
+                        say(mut s, "run echo mine > loose")
+                        watch(mut s)
+                        let .Some(id) = s.model.active else { assert false; return }
+                        say(mut s, "/move")
+                        assert_shows(mut s, ["Move thread to", "laptop"])
+                        say(mut s, "laptop")
+                        watch(mut s)
+                        // It is the same thread in the same tab, only elsewhere.
+                        assert s.model.active == .Some(id)
+                        assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
+                        say(mut s, "carry on")
+                        watch(mut s)
+                        assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
+                        lead(mut s, 'g')
+                        assert_shows(mut s, ["A loose"])
+                        act(mut s, terminal.KEY_ESCAPE)
+                        say(mut s, "/move")
+                        say(mut s, "laptop")
+                        watch(mut s)
+                        assert_shows(mut s, ["it runs on laptop already"])
+                    }
                 }
             }
         }
@@ -172,13 +162,9 @@ test "screen picks one of another machine's repositories, and moves a thread the
 }
 
 test "screen can archive and delete threads, and moves on to the next one" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "first thread")
@@ -208,13 +194,9 @@ test "screen can archive and delete threads, and moves on to the next one" {
 }
 
 test "screen cycles through waiting questions with Ctrl+X j" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             act(mut s, 'x', terminal.MOD_CTRL)
@@ -261,13 +243,9 @@ test "screen cycles through waiting questions with Ctrl+X j" {
 }
 
 test "screen shows the cost of a child beside its parent's own session cost" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "preview")
@@ -290,11 +268,7 @@ test "screen shows the cost of a child beside its parent's own session cost" {
 }
 
 test "screen shows how much of each subscription is used at the foot of the agents, as soon as the daemon hears" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let _ = one_repo()?
         std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n[harnesses.opencode]\ncommand = [\"mock\"]\n[harnesses.agy]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
@@ -319,7 +293,7 @@ test "screen shows how much of each subscription is used at the foot of the agen
             viz.usage.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.usage.Window { used_percent: 100 }), updated_at: at }
             viz.usage.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.usage.Window { used_percent: 25 }), updated_at: at }
         ]
-        provide { viz.daemon.Links.None, viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
+        provide { viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
             for title in ["one", "two", "three", "four"] { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: title.clone() } })? }
             let s = begin("/repo")?
             // The screen opens without them.
@@ -393,13 +367,9 @@ fn click_on(mut s: Screen, text: str, from: u64, width: u16, height: u16) needs 
 priv fn list_of(frame: str) -> str { std.text.join([ui.tokens.fit(row, 32, .Right) for row in std.text.lines(frame)], "\n") }
 
 test "screen lists threads by what they need, leaves idle children to the session pane, and opens them from there" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "boss")
@@ -460,13 +430,9 @@ test "screen lists threads by what they need, leaves idle children to the sessio
 }
 
 test "the panes beside the conversation scroll by themselves, as far as they go, and the list follows the open thread" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             for i in 10..40 { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: "job $i" } })? }
             let s = begin("/repo")?
             watch(mut s)
@@ -516,13 +482,9 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
 }
 
 test "screen shows background terminals in the session pane, lets the owner stop one, hides when unreported, and keeps detached subagents Working" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "background sleep 60")
@@ -546,7 +508,7 @@ test "screen shows background terminals in the session pane, lets the owner stop
         // A v1 harness reports no background list, so the Background section stays hidden.
         viz.store.wipe_for_tests()?
         let v1_config = one_repo_of(true)?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(v1_config, 0) } {
+        provide { viz.daemon.InMemory(v1_config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "background sleep 60")
@@ -557,11 +519,7 @@ test "screen shows background terminals in the session pane, lets the owner stop
 }
 
 test "screen shows the open thread's schedule, updates when it changes, and cancels only reminders" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/config.toml", r#"detect_harnesses = false
 default_harness = "mock"
@@ -570,7 +528,7 @@ name = "Mock Code"
 command = ["mock"]
 "#)?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 0) } {
+        provide { viz.daemon.InMemory(config, 0) } {
             let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
                 name: viz.types.BotName.new("keeper"),
                 harness: .Some(viz.types.HarnessName.new("mock")),

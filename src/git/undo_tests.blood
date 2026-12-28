@@ -83,7 +83,7 @@ priv fn read_all(paths: [str]) -> str needs { std.sys.Fs } {
 }
 
 test "undo keeps the owner's edits, and redo won't lose one" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state"), std.Log.Null } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory, std.Log.Null } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         let (one, two) = (viz.types.TurnId.new(1), viz.types.TurnId.new(2))
         put("/repo", "a", "0")?
@@ -145,7 +145,7 @@ priv fn survives(n: u64) -> bool needs { Git, std.Log, std.sys.Fs, std.sys.Stdio
 test "an undo and a redo that fail anywhere can be tried again, and lose nothing" {
     let n: u64 = 0
     loop {
-        let failed = provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory("/state"), std.Log.Null, std.sys.SystemStdio, viz.fault.Fate.Nth(n) } { survives(n)? }
+        let failed = provide { std.sys.Clock.Fixed, std.sys.MemFs, Git.Memory, std.Log.Null, std.sys.SystemStdio, viz.fault.Fate.Nth(n) } { survives(n)? }
         if !failed { break }
         n += 1
     }

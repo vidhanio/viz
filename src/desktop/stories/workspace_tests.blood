@@ -63,14 +63,9 @@ priv fn choose_undone(mut app: App) {
 }
 
 test "desktop follows a conversation through file edits, undo, redo, questions and command palette" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
             render_frame(mut app)
@@ -136,16 +131,11 @@ test "desktop follows a conversation through file edits, undo, redo, questions a
 }
 
 test "desktop inspects diffs across sources, quotes lines into the composer and commits files" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
 
@@ -192,14 +182,9 @@ test "desktop inspects diffs across sources, quotes lines into the composer and 
 }
 
 test "desktop isolates drafts across tabs, filters sidebar and renders dark and light Base16 themes" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
 
@@ -238,14 +223,9 @@ test "desktop isolates drafts across tabs, filters sidebar and renders dark and 
 }
 
 test "desktop guards stale replies, CJK truncation, narrow auto-layout, /quit and delete confirmation" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
 
@@ -292,17 +272,12 @@ test "desktop guards stale replies, CJK truncation, narrow auto-layout, /quit an
 }
 
 test "desktop fetches, decodes, renders assistant markdown images and opens lightbox" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
     let png = viz.daemon.picture(32, [60, 160, 240, 255])?
     let digest = viz.blobs.Digest.of(png)
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.Fs.write("/repo/shot.png", png)?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, seed) } {
+        provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
 
@@ -357,12 +332,7 @@ priv fn usage_story_input(mut scene: ui.Scene<Msg>, mut app: App, ev: ui.Input) 
 }
 
 test "desktop shows compact usage bars, reset countdowns and Go, scrollable in a short viewport" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory,
-        discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let _ = one_repo()?
         std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n[harnesses.opencode]\ncommand = [\"mock\"]\n[harnesses.agy]\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
@@ -395,7 +365,7 @@ test "desktop shows compact usage bars, reset countdowns and Go, scrollable in a
                 weekly: .Some(usage_window(now, 90, .Some(60)))
             },
         ]
-        provide { viz.daemon.Links.None, viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
+        provide { viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
             let app = start_app("/repo")?
             watch(mut app)
             let _ = app.editor.insert("hello")

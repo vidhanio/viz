@@ -1,14 +1,10 @@
 namespace viz.screen
 
 test "screen cuts, copies and pastes between the prompt, the conversation and the clipboard, and lends the prompt to an editor" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory(", edited", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory(", edited", []), std.sys.SystemStdio } {
         std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = [\"mock\"]\n")?
         let config = viz.config.load("/config.toml", "/")?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/")?
             watch(mut s)
             write(mut s, "one two")
@@ -56,13 +52,9 @@ test "what follows /now is said, even if it reads like a command" {
 }
 
 test "screen goes on with a list, shows Markdown as it is written, and sends the exact draft" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Tty.Memory("", []), std.sys.SystemStdio,
-    } {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         let config = one_repo()?
-        provide { viz.daemon.Links.None, viz.usage.Usage.None, viz.daemon.InMemory(config, 1) } {
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "- first")

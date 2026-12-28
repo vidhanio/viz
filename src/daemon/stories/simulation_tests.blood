@@ -1,0 +1,101 @@
+namespace viz.daemon
+
+/// Collect the lasting subscription up to the next barrier.
+priv fn collect_until(expected: Activity) -> Vec<viz.protocol.Update> needs { Simulation } fails { viz.client.Error } {
+    let changes: Vec<viz.protocol.Update> = []
+    for _ in 0..500 {
+        let pulse = Simulation.beat()?
+        for update in move pulse.updates { changes.push(move update) }
+        if pulse.activity == expected { return changes }
+    }
+    fail viz.client.Error.Confused { why: "simulation never reached $expected" }
+}
+
+test "a lasting subscription covers requests, pauses, edits and answers without advancing time" (seed: u64) {
+    provide { Memory } {
+        let config = settings(seed)?
+        provide { InMemory(config, seed) } {
+            let routes = Map.new<str, acp.Scenario>()
+            routes.insert("edit", acp.Scenario { steps: [
+                .Chunk { text: "Starting" },
+                .ToolStart { id: "edit", title: "Write made", kind: .Edit }, .Pause,
+                .Write { path: "made", content: "exact\n" }, .ToolDone { id: "edit" },
+                .Run { command: "echo more > other" },
+                .Form { message: "Pick", schema: r#"{"type":"object","properties":{"color":{"type":"string"}}}"# },
+                .Chunk { text: "Finished" }, .Finish,
+            ] })
+            Simulation.set_scenarios(routes)?
+            let at = std.sys.Clock.now()
+            let id = sh("new t")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            assert Simulation.beat()?.updates.any({ u => u is .Thread { thread: row } && row.id == thread })
+            assert sh("send $id edit")? == ""
+            let first = collect_until(.Paused)?
+            assert first.any({ u => u is .In { event: .Entry { entry: .Text { text }, .. }, .. } && text == "Starting" })
+            Simulation.resume_agent(.Some(viz.types.ThreadId.new(9999)))
+            for _ in 0..4 {
+                let pulse = Simulation.beat()?
+                assert pulse.activity == .Paused && pulse.updates.is_empty()
+            }
+            assert !std.sys.Fs.exists("/repo/made")?
+            Simulation.resume_agent(.Some(thread))
+            let next = collect_until(.Idle)?
+            assert next.any({ u => u is .In { event: .Questions { questions }, .. } && !questions.is_empty() })
+            assert std.sys.Fs.read_text("/repo/made")? == "exact\n"
+            assert std.sys.Fs.read_text("/repo/other")? == "more\n"
+            assert sh("answer $id 1 '{\"color\":\"teal\"}'")? == ""
+            let last = collect_until(.Idle)?
+            assert last.any({ u => u is .In { event: .Turn { .. }, .. } })
+            assert statuses(id)? == "completed"
+            assert sh("diff $id")?.contains("+exact")
+            assert sh("show $id")?.contains("Finished")
+            assert std.sys.Clock.now() == at
+        }
+    }
+}
+
+test "only explicit time fires a reminder, even while host files are in scope" (seed: u64) {
+    provide { Memory } {
+        let config = settings(seed)?
+        provide { InMemory(config, seed) } {
+            let id = sh("new t")?
+            assert sh("remind --thread $id 5m stretch")? == ""
+            let at = std.sys.Clock.now()
+            provide { std.sys.Host } {
+                let place = std.r#test.TempDir.with_prefix("viz-stage")?
+                defer std.r#test.TempDir.close_quiet(move place)
+                let dir = std.r#test.TempDir.path(place).clone()
+                std.sys.write_text("$dir/frame", "host")?
+                let _ = collect_until(.Idle)?
+                Simulation.advance_time(300_000_000_000)
+                assert collect_until(.Idle)?.any({ u => u is .TimersChanged })
+                assert std.sys.Fs.read_text("$dir/frame")? == "host"
+            }
+            assert std.sys.Clock.now() == at + 300_000_000_000
+            assert sh("show $id")?.contains("stretch")
+        }
+    }
+}
+
+test "a silent neighbour rejoins the subscription once" (seed: u64) {
+    provide { Memory } {
+        let there = settings()?
+        let machine = viz.types.MachineName.new("studio")
+        provide { Links.InMemory(machine, there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+                let here = settings_from("machines = [\"studio\"]\n$CONFIG")?
+                provide { InMemory(here, seed) } {
+                    let at = std.sys.Clock.now()
+                    let _ = collect_until(.Idle)?
+                    Simulation.set_online(machine, false)
+                    assert collect_until(.Idle)?.any({ u => u is .Machine { silent: true, .. } })
+                    assert Simulation.beat()?.updates.is_empty()
+                    Simulation.set_online(machine, true)
+                    assert collect_until(.Idle)?.any({ u => u is .Machine { silent: false, .. } })
+                    assert Simulation.beat()?.updates.is_empty()
+                    assert std.sys.Clock.now() == at
+                }
+            }
+        }
+    }
+}

@@ -113,6 +113,9 @@ pub struct Skills {
 
 /// Who plays the agent.
 struct Actor {
+    routes: Map<str, Scenario> = Map.new()
+    sequence: u64 = 0
+    operation: Option<Operation> = .None
     playback: Option<Playback> = .None
     question: str = "q"
     out: std.bytes.Bytes
@@ -215,13 +218,15 @@ fn Actor.instruct(mut a: Actor, request: jsonrpc.Request) -> Option<str> {
 
 /// What it does for `text`.
 fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
-    if a.playback.is_some() { return (a.advance(.Start), .Nothing) }
     let lines = std.text.split(text, "\n")
     let order: str = std.text.trim(lines[lines.len() - 1])
     if order.starts_with("@") {
         let at = std.text.find(order, " ") ?? 0
         if at > 0 { order = order[at + 1..].clone() }
     }
+    if !a.routes.is_empty() { a.playback = a.routes.get_cloned(order).map({ move scenario => Playback { scenario } }) }
+    if a.playback.is_some() { return (a.advance(.Start), .Nothing) }
+    a.question = "q"
     a.tireless = order.starts_with("work ") || order.starts_with("delegate ")
     a.child = ""
     if (try order.strip_prefix("delegate ")) is .Ok(command) {
@@ -499,3 +504,12 @@ pub fn Script.scenario(version: ProtocolVersion, skills: Skills, scenario: Scena
         .V2 => .V2(acp.v2.Script.new(skills, .Some(scenario.clone())))
     })
 }
+
+/// Select by the last prompt line, using the same mention stripping as built-in commands.
+pub fn Script.dispatch(mut s: Script, routes: Map<str, Scenario>) {
+    s.on({ mut one => one.dispatch(routes) }, { mut one => one.dispatch(routes) })
+}
+
+pub fn Script.is_paused(s: Script) -> bool { match s { .V1(one) => one.is_paused(), .V2(one) => one.is_paused() } }
+
+pub fn Script.take_operation(mut s: Script) -> Option<Operation> { s.on({ mut one => one.take_operation() }, { mut one => one.take_operation() }) }

@@ -72,13 +72,9 @@ priv fn after(id: discord.MessageId) -> discord.MessageId fails { std.Malformed,
 }
 
 test "a bot on Discord hears whoever it may, and answers them there" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from(BOTS)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { discord.Town.Memory(village()), InMemory(config, seed) } {
             seed_discord_bots()?
             let hello = say(VEE, DIRECT, "hello ava")?
             settle()
@@ -108,13 +104,9 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
 }
 
 test "bots on Discord talk to each other, and join in only where they just spoke" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from(BOTS)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { discord.Town.Memory(village()), InMemory(config, seed) } {
             seed_discord_bots()?
             settle()
             let asked = say(VEE, GENERAL, "<@$AVA> run viz discord send $GENERAL 'morning @ben'")?
@@ -137,13 +129,9 @@ test "bots on Discord talk to each other, and join in only where they just spoke
 }
 
 test "a bot whose Discord connection keeps breaking hears everything once, in order" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from(BOTS)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { discord.Town.Memory(village()), InMemory(config, seed) } {
             seed_discord_bots()?
             settle()
             let rng = std.rand.seeded(seed)
@@ -175,13 +163,9 @@ priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.cli
 }
 
 test "a bot harness crash keeps stderr diagnostics out of Discord while viz show displays them sanitized" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(village()),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from(BOTS)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { discord.Town.Memory(village()), InMemory(config, 1) } {
             seed_discord_bots()?
             let asked = say(VEE, DIRECT, "crash \u{1b}[31mSECRET_API_KEY=sk-test-99999\u{1b}[0m")?
             settle()

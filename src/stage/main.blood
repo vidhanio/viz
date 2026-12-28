@@ -1,0 +1,19 @@
+namespace viz.stage
+
+pub fn main() -> u8 {
+    try {
+        provide { viz.daemon.Memory } {
+            let config = viz.config.Config { machines: [], default_harness: .None, harnesses: Map.new() }
+            provide { viz.daemon.InMemory(config, 0) } {
+                let .Threads { .. } = viz.client.Daemon.ask(.Threads)? else { return 1 }
+                let _ = viz.daemon.Simulation.beat()?
+                0
+            }
+        }
+    } catch {
+        _ => {
+            provide { std.sys.Host } { std.sys.Stdio.eprintln("stage: could not start the in-memory daemon") }
+            1
+        }
+    }
+}

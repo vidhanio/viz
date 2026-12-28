@@ -1,13 +1,9 @@
 namespace viz.daemon
 
 test "a custom harness id that runs a known command gets its brand on the wire" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from("$CONFIG\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/claude-agent-acp\"]\n")?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             let .Harnesses { harnesses, preferred, .. } = viz.client.Daemon.ask(.Harnesses {})? else { assert false; return }
             let work = harnesses.find({ one => "${one.id}" == "work" }) ?? fail std.NotFound {}
             assert work.name == "work" && work.brand == .Some("claude")

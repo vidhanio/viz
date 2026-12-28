@@ -38,17 +38,13 @@ priv fn complete_in_daemon(words: [str], cursor: u64, cfg: viz.config.File) -> V
 priv fn cand_values(cs: [viz.command.Candidate]) -> Vec<str> { [c.value.clone() for c in cs] }
 
 test "live completion reads daemon state without starting a harness and degrades silently offline" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings_from(COMPLETION_CONFIG)?
         let parsed_cfg = viz.config.parse(COMPLETION_CONFIG)?
         let repo = half_done()?
         let _ = repo
 
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 0) } {
+        provide { InMemory(config, 0) } {
             let _ = sh("bot new keeper --harness mock")?
             let idle = sh("new 'Finished task'")?
             let _ = sh("send $idle hello")?

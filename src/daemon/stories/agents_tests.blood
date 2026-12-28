@@ -28,13 +28,9 @@ fn last_line(text: str) -> str {
 }
 
 test "an agent runs other agents, and answers them with what viz prints" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let lead = sh("new lead")?
             let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
 
@@ -95,13 +91,9 @@ test "an agent runs other agents, and answers them with what viz prints" (seed: 
 }
 
 test "a script reads the same as objects" (seed: u64) {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings(seed)?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, seed) } {
+        provide { InMemory(config, seed) } {
             let (code, new, aside) = typed("--json new first")?
             assert code == 0 && aside == "" && new.starts_with(r#"{"thread":1,"title":"first","dir":"/repo","branch":"#) && new.ends_with(r#","machine":null}"#)
             let (code, run, aside) = typed("run --json --detach ask")?
@@ -124,13 +116,9 @@ test "a script reads the same as objects" (seed: u64) {
 }
 
 test "what isn't there is refused by every command, and nothing changed is said" {
-    let env = std.sys.EnvMap.from([])?
-    provide {
-        std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-        viz.git.Git.Memory("/state"), viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))),
-    } {
+    provide { viz.daemon.Memory } {
         let config = settings()?
-        provide { Links.None, viz.usage.Usage.None, InMemory(config, 1) } {
+        provide { InMemory(config, 1) } {
             for line in ["stop 99", "stop --tree 99", "hurry 99", "unsend 99", "answer 99 1 x", "show 99", "diff 99", "send 99 hi", "wait 99",
                 "rename 99 t", "settings 99", "archive 99", "delete 99", "redo 99", "files --thread 99"]
             {
