@@ -19,7 +19,7 @@ fn Crew.ids(c: Crew) -> Vec<discord.UserId> { [bot.1 for bot in c.bots] }
 pub fn run(
     name: viz.types.BotName, generation: u64, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
     notes: std.sync.Channel<viz.connector.Note>,
-) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
+) -> discord.Stopped needs { viz.blobs.Blobs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let ear = Ear.new(name, config)
     provide { discord.Client.Live(config.token, config.api) } {
@@ -56,7 +56,7 @@ priv fn known(crew: std.sync.Shared<std.sync.Mutex<Crew>>) -> Crew { crew.with_m
 priv fn work(
     config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
     notes: std.sync.Channel<viz.connector.Note>, stop: std.sync.Atomic<bool>,
-) needs { discord.Client, std.sys.Clock } {
+) needs { viz.blobs.Blobs, discord.Client, std.sys.Clock } {
     let hand = Hand.new(config)
     while !stop.load(std.sync.Ordering.Acquire) {
         let wait = std.num.min(std.u64.saturating_sub(hand.keep_typing(), std.sys.Clock.now()), WAIT_SLICE_NS)

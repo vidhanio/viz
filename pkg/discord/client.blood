@@ -9,7 +9,7 @@ pub enum Error {
 }
 
 pub shareable service Client {
-    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error }
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>, files: Vec<Upload>) -> MessageId fails { Error }
     fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error }
     /// Oldest first. Discord returns at most 100.
     fn read_messages(channel: ChannelId, limit: u64, before: Option<MessageId>) -> Vec<Message> fails { Error }
@@ -41,8 +41,8 @@ priv fn channel_of(body: str) -> Channel fails { Error } {
 pub layer Client.Live(token: std.Redacted<str>, base: str): Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
 {
-    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {
-        answer<Created>(perform(base, token, create_message(channel, content, reply_to))?)?.id
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>, files: Vec<Upload>) -> MessageId fails { Error } {
+        answer<Created>(perform(base, token, create_message(channel, content, reply_to, files))?)?.id
     }
     fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
         let _ = perform(base, token, add_reaction(channel, message, emoji))?
@@ -60,8 +60,8 @@ pub layer Client.Live(token: std.Redacted<str>, base: str): Client
 
 /// A fixed reply per route, without a network, token or clock.
 pub layer Client.Memory(routes: Vec<http.StubRoute>): Client {
-    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>) -> MessageId fails { Error } {
-        answer<Created>(stub(routes, create_message(channel, content, reply_to))?)?.id
+    fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>, files: Vec<Upload>) -> MessageId fails { Error } {
+        answer<Created>(stub(routes, create_message(channel, content, reply_to, files))?)?.id
     }
     fn add_reaction(channel: ChannelId, message: MessageId, emoji: Emoji) fails { Error } {
         let _ = stub(routes, add_reaction(channel, message, emoji))?

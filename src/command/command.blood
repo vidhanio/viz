@@ -120,6 +120,8 @@ pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
             let .Some(request) = known.request(here)? else { return 0 }
             let thread: Option<viz.types.ThreadId> = if request is .To { thread, .. } { .Some(thread) } else { .None }
             if request is .To { ask: .Discord { .. }, .. } {
+                let files = discord_files(mut request, here.dir)?
+                for blob in files { let _ = viz.client.Daemon.put_blob(blob)? }
                 let done = call(request)?
                 print(if json { outcome(thread, done) } else { safe(done) })?
             } else { emit(viz.client.Daemon.ask(request)?, thread, json)? }
@@ -225,12 +227,43 @@ priv fn follow(threads: [viz.types.ThreadId], any: bool, brief: bool, until: u64
 
 /// Has the daemon keep the file at `path`, to be attached.
 priv fn upload(path: str) -> viz.protocol.Target needs { viz.client.Daemon, std.sys.Fs } fails { viz.client.Error, std.sys.IoError, Refused } {
+    let meta = viz.client.Daemon.put_blob(local_file(path)?)?
+    .Blob { digest: meta.digest, mime: meta.mime, name: meta.name }
+}
+
+priv fn local_file(path: str) -> viz.blobs.Blob needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let name = std.path.file_name_view(path).map({ move name => name.clone() })
     if std.sys.Fs.stat(path)?.len > viz.blobs.MAX_BYTES { fail Refused { why: "$path is over ${viz.blobs.MAX_BYTES >> 20} MiB, the most viz attaches" } }
     let bytes = std.sys.Fs.read_regular_bounded(path, viz.blobs.MAX_BYTES)?.into_vec()
     let mime = std.mime.from_path(path) ?? std.mime.sniff(bytes)
-    let meta = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes, mime: mime.clone(), name })?
-    .Blob { digest: meta.digest, mime: meta.mime, name: meta.name }
+    viz.blobs.Blob { bytes, mime: mime.clone(), name }
+}
+
+/// Read files where the command ran. The connector only ever opens blobs by digest.
+pub fn discord_files(mut request: viz.protocol.Request, dir: str) -> Vec<viz.blobs.Blob> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .To { thread, ask: .Discord { action } } = request else { return [] }
+    let paths = match action {
+        .Reply { attach, .. } | .Send { attach, .. } => attach.clone()
+        _ => return []
+    }
+    if paths.len() > 10 { fail no("attach at most 10 files") }
+    let blobs: Vec<viz.blobs.Blob> = []
+    let files: Vec<viz.connector.discord.Attachment> = []
+    let total = 0u64
+    for path in paths {
+        let blob = local_file(std.path.join(dir, path.name))?
+        total += blob.bytes.len()
+        if total > viz.blobs.MAX_PROMPT_BYTES { fail no("attachments exceed 40 MiB") }
+        files.push(viz.connector.discord.Attachment { name: blob.name.clone() ?? "file", digest: .Some(viz.blobs.Digest.of(blob.bytes)) })
+        blobs.push(blob)
+    }
+    let ready: viz.connector.discord.Action = match action {
+        .Reply { channel, message, text, .. } => .Reply { channel, message, text: text.clone(), attach: files }
+        .Send { channel, text, .. } => .Send { channel, text: text.clone(), attach: files }
+        _ => return []
+    }
+    request = .To { thread, ask: .Discord { action: ready } }
+    blobs
 }
 
 /// A reply as what a shell prints, `safe` for a terminal. Only a patch is as Git has it, or it wouldn't apply.
@@ -667,8 +700,8 @@ fn source_text(source: viz.connector.Source) -> str {
 
 priv fn discord_text(action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome>) -> str {
     let what = match action {
-        .Send { text, .. } => "→ Discord: $text"
-        .Reply { text, .. } => "↳ Discord: $text"
+        .Send { text, attach } => "→ Discord: ${viz.connector.discord.caption(text, attach)}"
+        .Reply { text, attach } => "↳ Discord: ${viz.connector.discord.caption(text, attach)}"
         .React { emoji, .. } => "reacted $emoji on Discord"
         .Read { last, .. } => "read the last $last messages on Discord"
     }

@@ -259,3 +259,25 @@ test "a person can follow a tag with a correction before the bot has spoken" {
         }
     }
 }
+
+test "Discord replies and standalone posts carry the bot's files" {
+    provide { viz.daemon.Memory } {
+        let config = settings_from(BOTS)?
+        provide { discord.Town.Memory(village()), InMemory(config, 42) } {
+            seed_discord_bots()?
+            std.sys.write_text("/report.txt", "ready")?
+            std.sys.write_text("/notes.txt", "notes")?
+            let first = say(VEE, DIRECT, "hello")?
+            settle()
+            let _ = say(VEE, DIRECT, "run viz discord reply $DIRECT $first 'here' --attach /report.txt --attach /notes.txt")?
+            settle()
+            assert deeds() == ["$AVA in $DIRECT to $first: here"]
+            let replies = discord.Town.history(channel(DIRECT), 1, .None)?
+            assert replies[0].files.len() == 2 && replies[0].files[0].ends_with("/report.txt") && replies[0].files[1].ends_with("/notes.txt")
+            let _ = say(VEE, DIRECT, "run viz discord send $GENERAL --attach /report.txt")?
+            settle()
+            let posts = discord.Town.history(channel(GENERAL), 1, .None)?
+            assert posts.len() == 1 && posts[0].content.is_empty() && posts[0].files.len() == 1
+        }
+    }
+}

@@ -80,7 +80,7 @@ test "the memory client answers all five calls with typed values" {
     provide { Client.Memory(routes) } {
         assert Client.get_channel(channel)? == Channel { kind: .Direct, name: .None }
         Client.trigger_typing(channel)?
-        assert Client.create_message(channel, Content.from_str("hi")?, .None)? == message
+        assert Client.create_message(channel, Content.from_str("hi")?, .None, [])? == message
         let messages = Client.read_messages(channel, 1, .None)?
         assert messages.len() == 1 && messages[0].id == message
         Client.add_reaction(channel, message, Emoji.parse("wave:123")?)?
@@ -98,8 +98,22 @@ test "the client distinguishes a refusal from a malformed success" {
     let text = Content.from_str("hi")?
     provide { Client.Memory(routes) } {
         assert (try Client.get_channel(channel)) is .Err(.InvalidResponse)
-        assert (try Client.create_message(channel, text, .None)) is .Err(.InvalidResponse)
+        assert (try Client.create_message(channel, text, .None, [])) is .Err(.InvalidResponse)
         assert (try Client.read_messages(channel, 1, .None)) is .Err(.InvalidResponse)
         assert (try Client.trigger_typing(channel)) is .Err(.Refused { status: 403, code: .Some(50013), message: .Some("Missing Permissions") })
     }
+}
+
+test "multipart replies preserve JSON and binary bytes" {
+    let files: Vec<Upload> = [Upload { name: "raw.bin", bytes: [0, 255] }]
+    let request = create_message(ChannelId.new(1), Content.from_str("here")?, .Some(MessageId.new(2)), files)
+    let req = build_http_request("https://discord.test", std.Redacted.new("test"), request, "boundary")?
+    let .Bytes { data } = req.body else { assert false; return }
+    let expected = std.bytes.of_str("--boundary\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n${request.body}\r\n--boundary\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"raw.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    expected.push(0)
+    expected.push(255)
+    expected.append_copy(std.bytes.of_str("\r\n--boundary--\r\n"))
+    assert data == expected
+    let bad: Vec<Upload> = [Upload { name: "bad\r\nheader", bytes: [] }]
+    assert (try multipart(req, "", bad, "boundary")) is .Err(.InvalidRequest(_))
 }

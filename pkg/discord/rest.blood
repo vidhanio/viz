@@ -7,6 +7,7 @@ priv struct Request {
     method: http.Method
     path: str
     body: str
+    files: Vec<Upload> = []
 }
 
 @derive(std.Json)
@@ -24,13 +25,13 @@ priv struct MessageBody {
 }
 
 /// Posts a message, as a reply if `reply_to` is given. It can ping people it tags, but never everyone or a role.
-priv fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId> = .None) -> Request {
+priv fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId> = .None, files: Vec<Upload> = []) -> Request {
     let message_reference: Option<Reference> = .None
     if reply_to is .Some(id) { message_reference = .Some(Reference { message_id: id }) }
     let body = std.json.encode(MessageBody {
         content: content.text.clone(), allowed_mentions: AllowedMentions { parse: ["users"] }, message_reference,
     })
-    Request { method: .Post, path: "/channels/$channel/messages", body }
+    Request { method: .Post, path: "/channels/$channel/messages", body, files: files.clone() }
 }
 
 /// Reacts to a message with an emoji: a Unicode one, or `name:id` for a server's own.
@@ -107,7 +108,7 @@ priv fn retry_after_ns(header: Option<str>, body: str) -> u64 {
 priv fn perform(base: str, token: std.Redacted<str>, request: Request) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } fails { Error }
 {
-    let req = build_http_request(base, token, request)?
+    let req = build_http_request(base, token, request, "viz-${random_word()}-${random_word()}")?
     provide { http.ClientFetch(fetch_config(base)), http.DnsLookup } {
         let result = schedule.retry_with<str, Attempt>(
             schedule.spaced(0), random_word(),
@@ -167,7 +168,7 @@ priv fn attempt_once(req: http.ClientRequest, attempt: u64) -> Result<str, Attem
     interpret(resp.status, resp.header("retry-after"), body, attempt)
 }
 
-priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request) -> http.ClientRequest fails { Error } {
+priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request, boundary: str = "viz-test") -> http.ClientRequest fails { Error } {
     let auth = std.text.with_capacity(4 + token.expose().len)
     auth.push("Bot ")
     auth.push(token.expose())
@@ -175,5 +176,24 @@ priv fn build_http_request(base: str, token: std.Redacted<str>, request: Request
     let req = http.ClientRequest.new(request.method, "$base${request.path}").with_header("Authorization", auth) catch {
         err => fail .InvalidRequest("invalid request: $err")
     }
+    if !request.files.is_empty() { return multipart(req, request.body, request.files, boundary)? }
     if request.body.len > 0 { req.with_json_body(request.body) } else { req }
+}
+
+@derive(Eq, Show)
+pub struct Upload { pub name: str, pub bytes: Vec<u8> }
+
+priv fn multipart(req: http.ClientRequest, json: str, files: Vec<Upload>, boundary: str) -> http.ClientRequest fails { Error } {
+    let body = std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n$json\r\n")
+    for i in 0..files.len() {
+        let file = files[i]
+        let name = file.name.replace("\"", "_").replace("\\", "_").replace("/", "_")
+        if name.is_empty() || std.bytes.of_str(name).any({ b => b < 32 || b == 127 }) { fail .InvalidRequest("invalid attachment filename") }
+        body.append_copy(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n"))
+        body.append_copy(file.bytes)
+        body.append_copy(std.bytes.of_str("\r\n"))
+    }
+    body.append_copy(std.bytes.of_str("--$boundary--\r\n"))
+    let form = req.clone().with_header("Content-Type", "multipart/form-data; boundary=$boundary") catch { err => fail .InvalidRequest("$err") }
+    form.with_bytes_body(move body)
 }

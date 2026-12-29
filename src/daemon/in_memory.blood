@@ -574,6 +574,7 @@ priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
         let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
         if typed.looks_at() is .Some(thread) && w.attend(.To { thread, ask: .Checkout {} })? is .Checkout { checkout } { typed = typed.knowing(checkout) }
         let .Some(request) = typed.request(here)? else { p.with.link.ran("viz: not in this shell"); return }
+        for blob in viz.command.discord_files(mut request, here.dir)? { let _ = keep(blob)? }
         let reply = w.attend(request)?
         if reply is .Calling { call } { p.calling = .Some(call); return }
         std.text.join(viz.command.lines(reply)?, "\n")
@@ -588,7 +589,7 @@ priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
 }
 
 /// Lets each bot do or hear one thing on Discord, or dawdle. False once nothing is left to do or hear.
-priv fn World.chat(mut w: World) -> bool needs { discord.Town, sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn World.chat(mut w: World) -> bool needs { viz.blobs.Blobs, discord.Town, sql.Db, std.sys.Clock } fails { sql.Error } {
     for post in w.workspace.take_posts() {
         if w.members.find_index({ member => member.bot == post.bot }) is .Some(i) { w.members[i].mail.push(post.message.clone()) }
     }
@@ -614,7 +615,7 @@ priv fn Playing.hear_back(mut p: Playing, call: viz.types.CallId, outcome: viz.c
 }
 
 /// Does the next thing the bot was told to do. False if there is none.
-priv fn Member.act(mut m: Member, mut notes: Vec<viz.connector.Note>, crew: viz.connector.discord.Crew) -> bool needs { discord.Town, std.sys.Clock } {
+priv fn Member.act(mut m: Member, mut notes: Vec<viz.connector.Note>, crew: viz.connector.discord.Crew) -> bool needs { viz.blobs.Blobs, discord.Town, std.sys.Clock } {
     provide { discord.Client.InTown(m.id) } {
         let _ = m.hand.keep_typing()
         let order = m.mail.remove(0) ?? return false

@@ -9,7 +9,7 @@ priv fn keeps_its_promises(channel: ChannelId, ben: UserId, heard: |MessageId| -
     let place = Client.get_channel(channel)?
     assert place.kind == .Other(0) && place.guild_id is .Some && place.name is .Some && place.recipients.is_empty()
 
-    let hello = Client.create_message(channel, Content.from_str("<@$ben> hello 👋 from a test")?, .None)?
+    let hello = Client.create_message(channel, Content.from_str("<@$ben> hello 👋 from a test")?, .None, [])?
     let first = heard(hello)
     assert first is .Some(_)
     if first is .Some(m) {
@@ -17,7 +17,7 @@ priv fn keeps_its_promises(channel: ChannelId, ben: UserId, heard: |MessageId| -
         assert m.content == "<@$ben> hello 👋 from a test" && m.mentions.len() == 1 && m.is_for(ben) && m.reply_to is .None
     }
 
-    let answer = Client.create_message(channel, Content.from_str("and a reply")?, .Some(hello))?
+    let answer = Client.create_message(channel, Content.from_str("and a reply")?, .Some(hello), [])?
     let second = heard(answer)
     assert second is .Some(_)
     if second is .Some(m) {

@@ -53,6 +53,16 @@ pub fn Post.heading(p: Post) -> str {
     std.text.join(lines, "\n")
 }
 
+/// The shell resolves a local path to a stored file before making the request.
+@derive(Eq, Show, std.Json)
+pub struct Attachment { pub name: str, pub digest: Option<viz.blobs.Digest> = .None }
+
+impl cli.Value for Attachment {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { Attachment { name: cli.Value.read(move texts)? } }
+    fn choices() -> Vec<str> { [] }
+}
+
 /// Something a bot can do on Discord. Ids are Discord's own.
 @derive(Eq, Show, std.Json, cli.Command)
 @std.Json(tag: "act", rename_all: "snake_case")
@@ -64,14 +74,18 @@ pub enum Action {
         @cli.Command(positional: true, help: "The message's id")
         message: discord.MessageId
         @cli.Command(positional: true, help: "What to say")
-        text: str
+        text: str = ""
+        @cli.Command(value_name: "PATH", complete: "files", help: "Attach a file (repeat for several)")
+        attach: Vec<Attachment> = []
     }
     @cli.Command(help: "Post in a channel")
     Send {
         @cli.Command(positional: true, help: "The channel's id")
         channel: discord.ChannelId
         @cli.Command(positional: true, help: "What to say")
-        text: str
+        text: str = ""
+        @cli.Command(value_name: "PATH", complete: "files", help: "Attach a file (repeat for several)")
+        attach: Vec<Attachment> = []
     }
     @cli.Command(help: "React to a message")
     React {
@@ -93,4 +107,14 @@ pub enum Action {
 
 fn Action.channel(a: Action) -> discord.ChannelId {
     match a { .Send { channel, .. } | .Reply { channel, .. } | .React { channel, .. } | .Read { channel, .. } => channel }
+}
+
+/// What was sent, including filenames even for a post with no caption.
+pub fn caption(text: str, files: Vec<Attachment>) -> str {
+    let out = text.clone()
+    for file in files {
+        if !out.is_empty() { out.push(" ") }
+        out.push("[${terminal.sanitize(file.name)}]")
+    }
+    out
 }

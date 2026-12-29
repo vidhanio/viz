@@ -20,7 +20,7 @@ fn listen(token: std.Redacted<str>, stop: std.sync.Atomic<bool>) -> discord.Stop
         discord.run(token, intents, stop) { event =>
             let .MessageCreate(m) = event else { return }
             if m.author.bot || m.content != "ping" { return }
-            if (try discord.Client.create_message(m.channel_id, pong, .Some(m.id))) is .Err(err) {
+            if (try discord.Client.create_message(m.channel_id, pong, .Some(m.id), [])) is .Err(err) {
                 std.Log.warn("reply failed: $err")
             }
         }

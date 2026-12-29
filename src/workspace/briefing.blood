@@ -7,7 +7,7 @@ fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName], bot:
         return """
         You are $name, a bot in viz thread $thread. Read AGENTS.md in your project.
         Before asking someone to repeat themselves, check `viz search "keywords"` or your own history with `viz show $thread`.
-        Send progress and results where you were asked. Use `viz say "text"` in viz or `viz discord reply CHANNEL MESSAGE "text"` on Discord.
+        Send progress and results where you were asked. Use `viz say "text"` in viz or `viz discord reply CHANNEL MESSAGE "text"` on Discord. Add `--attach PATH` for each file on Discord.
         Prefer delegating coding work to subagents with `viz run "task"`. Keep this thread focused on decisions, progress and results.
         You get a child ID immediately. End your turn while it works. Questions and results wake you.$away
         """

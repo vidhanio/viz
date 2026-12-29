@@ -482,7 +482,7 @@ On the Bot page enable Message Content Intent and save. Keep the token outside t
 Use [Guild Install with the bot scope](https://docs.discord.com/developers/quick-start/getting-started)
 in a server you share. For one-to-one DMs, give viz only `--discord-user` and open a DM with the bot.
 For server conversations, also give `--discord-channel` and grant the bot permission to view that channel,
-read history and send messages. viz listens for messages. It has no slash commands for User Install or group DMs.
+read history, send messages and attach files. viz listens for messages. It has no slash commands for User Install or group DMs.
 
 `viz bots` and `viz bot show ava` report gateway failures. After fixing the portal settings, run
 `viz bot reconnect ava` or choose **Reconnect Discord** in the bot inspector.
@@ -508,6 +508,10 @@ changes. A bot that ends its turn without answering you is reminded once. All it
 | `viz search build` | Search saved prompts and entries, on every machine |
 
 A DM, tag or reply from a person can steer a busy bot. The chat shows pending messages while a tool finishes.
+Discord attachments you send appear as links in the bot’s prompt. Bots can add `--attach PATH` to `discord send` or
+`discord reply`, for example `viz discord reply CHANNEL MESSAGE "Results" --attach report.pdf --attach chart.png`.
+Text is optional with files. viz allows up to 10 files, 20 MiB each and 40 MiB total. Discord may impose lower limits.
+
 Each message keeps its original Discord reply address. Messages from other conversations wait their turn in SQLite.
 When the daemon stops, queued and running work remains in the transcript as interrupted turns. You choose which
 ones to retry.

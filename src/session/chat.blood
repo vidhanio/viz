@@ -70,8 +70,8 @@ priv fn remark(entry: viz.transcript.Entry, source: Option<viz.connector.Source>
         .Discord { action, outcome, .. } => {
             let what = match action {
                 .Read { .. } => return .None
-                .Reply { channel, message, text } => "→ ${addressee(channel, .Some(message), source)}: $text"
-                .Send { channel, text } => "→ ${addressee(channel, .None, source)}: $text"
+                .Reply { channel, message, text, attach } => "→ ${addressee(channel, .Some(message), source)}: ${viz.connector.discord.caption(text, attach)}"
+                .Send { channel, text, attach } => "→ ${addressee(channel, .None, source)}: ${viz.connector.discord.caption(text, attach)}"
                 .React { channel, message, emoji } => "$emoji → ${addressee(channel, .Some(message), source)}"
             }
             if outcome is .Some(done) && !done.ok { .Some(.Trouble { text: "$what (failed: ${done.text})" }) } else { .Some(.Elsewhere { text: what }) }

@@ -53,6 +53,16 @@ priv fn digests_of(all: Vec<Written>) -> Vec<viz.blobs.Digest> {
 pub fn Request.attached(request: Request) -> Vec<viz.blobs.Digest> {
     match request {
         .To { ask: .Send { prompt, anchors, .. }, .. } => digests_of([Written { text: prompt.clone(), anchors: anchors.clone() }])
+        .To { ask: .Discord { action }, .. } => {
+            let out: Vec<viz.blobs.Digest> = []
+            match action {
+                .Send { attach, .. } | .Reply { attach, .. } => for file in attach {
+                    if file.digest is .Some(digest) && !out.contains(digest) { out.push(digest.clone()) }
+                }
+                _ => {}
+            }
+            out
+        }
         .ReceiveMove { parcel } => {
             let out = digests_of([past.turn.asked() for past in parcel.turns])
             for past in parcel.turns {

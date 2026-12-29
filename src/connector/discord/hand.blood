@@ -12,7 +12,7 @@ pub struct Hand {
 pub fn Hand.new(config: Config) -> Hand { Hand { config: config.clone() } }
 
 /// Does one thing, and returns how it went if anyone waits to hear.
-pub fn Hand.take(mut h: Hand, order: viz.connector.Outgoing, crew: Crew) -> Option<viz.connector.Note> needs { discord.Client, std.sys.Clock } {
+pub fn Hand.take(mut h: Hand, order: viz.connector.Outgoing, crew: Crew) -> Option<viz.connector.Note> needs { viz.blobs.Blobs, discord.Client, std.sys.Clock } {
     match order {
         .Typing { channel } => h.typing.insert(channel, std.sys.Clock.now())
         .Idle { channel } => { let _ = h.typing.remove(channel) }
@@ -57,13 +57,13 @@ fn failed(why: str) -> viz.connector.Outcome { viz.connector.Outcome { ok: false
 priv struct Refused { why: str }
 
 priv fn carry_out(config: Config, crew: Crew, action: Action) -> viz.connector.Outcome
-    needs { discord.Client }
+    needs { viz.blobs.Blobs, discord.Client }
     fails { discord.Error, Refused }
 {
     let guild = check_channel(config, action.channel())?
     match action {
-        .Send { channel, text } => say(crew, guild, channel, text, .None)?
-        .Reply { channel, message, text } => say(crew, guild, channel, text, .Some(message))?
+        .Send { channel, text, attach } => say(crew, guild, channel, text, attach, .None)?
+        .Reply { channel, message, text, attach } => say(crew, guild, channel, text, attach, .Some(message))?
         .React { channel, message, emoji } => {
             discord.Client.add_reaction(channel, message, emoji)?
             viz.connector.Outcome { ok: true, text: "reacted", link: .Some(discord.link(guild, channel, message)) }
@@ -93,15 +93,30 @@ priv fn check_channel(config: Config, channel: discord.ChannelId) -> Option<disc
 
 /// Posts `text`, in several messages if it is long. Only the first is a reply.
 priv fn say(
-    crew: Crew, guild: Option<discord.GuildId>, channel: discord.ChannelId, text: str, reply_to: Option<discord.MessageId>,
+    crew: Crew, guild: Option<discord.GuildId>, channel: discord.ChannelId, text: str, attach: Vec<Attachment>, reply_to: Option<discord.MessageId>,
 ) -> viz.connector.Outcome
-    needs { discord.Client }
+    needs { viz.blobs.Blobs, discord.Client }
     fails { discord.Error, Refused }
 {
     let tagged = tag_bots(text, crew.bots)
     let first: Option<discord.MessageId> = .None
-    for part in discord.split_message(tagged) {
-        let id = discord.Client.create_message(channel, part, if first is .None { reply_to } else { .None })?
+    let files: Vec<discord.Upload> = []
+    let total = 0u64
+    if attach.len() > 10 { fail Refused { why: "attach at most 10 files" } }
+    for file in attach {
+        let .Some(digest) = file.digest else { fail Refused { why: "attachment was not uploaded" } }
+        let .Ok(.Some(bytes)) = try viz.blobs.Blobs.get(digest) else { fail Refused { why: "cannot read ${file.name}" } }
+        total += bytes.len()
+        if total > viz.blobs.MAX_PROMPT_BYTES { fail Refused { why: "attachments exceed 40 MiB" } }
+        files.push(discord.Upload { name: file.name.clone(), bytes: bytes.clone() })
+    }
+    let parts = discord.split_message(tagged)
+    if parts.is_empty() && !files.is_empty() {
+        parts.push(discord.Content.from_str("") catch { _ => fail Refused { why: "invalid content" } })
+    }
+    for part in parts {
+        let id = discord.Client.create_message(channel, part, if first is .None { reply_to } else { .None }, files)?
+        files = []
         if first is .None { first = .Some(id) }
     }
     let .Some(id) = first else { fail Refused { why: "there is nothing to send" } }
