@@ -178,3 +178,84 @@ test "a bot harness crash keeps stderr diagnostics out of Discord while viz show
         }
     }
 }
+
+test "Discord failure is visible and retry reloads the token without restarting the daemon" {
+    provide { viz.daemon.Memory } {
+        let config = settings_from(BOTS)?
+        provide { discord.Town.Memory(village()), InMemory(config, 1) } {
+            std.sys.write_text("/ava.token", "bad-token")?
+            let created = sh("bot new ava --discord-token-file /ava.token --discord-user 1")?
+            assert created.contains("discord\tdisconnected") && created.contains("problem\t")
+            assert sh("bots")?.contains("error: Discord")
+            std.sys.write_text("/ava.token", "ava-token")?
+            assert sh("bot reconnect ava")? == ""
+            assert sh("bot show ava")?.contains("discord\tconnected")
+            let _ = sh("bot edit ava --disabled")?
+            assert sh("bot reconnect ava")?.contains("paused")
+            let _ = sh("bot edit ava --enabled")?
+            let _ = say(VEE, DIRECT, "back again")?
+            settle()
+            assert shows("ava", "back again")?
+        }
+    }
+}
+
+test "a DM steers a working bot, stays visible while a tool runs, and keeps its reply address" {
+    provide { viz.daemon.Memory } {
+        let config = settings_from(BOTS)?
+        provide { discord.Town.Memory(village()), InMemory(config, 1) } {
+            seed_discord_bots()?
+            let routes = Map.new<str, acp.Scenario>()
+            routes.insert("busy", acp.Scenario { steps: [
+                .ToolStart { id: "edit", title: "Writing", kind: .Edit }, .Pause,
+                .ToolDone { id: "edit" }, .Chunk { text: "Finished" }, .Finish,
+            ] })
+            Simulation.set_scenarios(routes)?
+            let id = bot("ava")?
+            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let first = say(VEE, DIRECT, "busy")?
+            settle()
+            let second = say(VEE, DIRECT, "run viz discord reply $DIRECT ${after(first)?} 'got it'")?
+            let seen = false
+            for _ in 0..40 {
+                if Simulation.beat()?.updates.any({ u => u is .In { event: .DiscordWaiting { messages }, .. } && !messages.is_empty() }) { seen = true; break }
+            }
+            assert seen && sh("show $id")?.contains("*waiting:* Discord DM")
+            let model = viz.session.Model { active: .Some(thread) }
+            model.opened(viz.client.Daemon.ask(.To { thread, ask: .Show {} })?)
+            assert model.chat().any({ line => line is .Elsewhere { text } && text.contains("Queued") && text.contains("got it") })
+            Simulation.resume_agent(.Some(thread))
+            settle()
+            assert deeds() == ["$AVA in $DIRECT to $second: got it"]
+            assert !sh("show $id")?.contains("*waiting:*")
+            let _ = say(VEE, DIRECT, "wait-cancel")?
+            settle()
+            let _ = say(VEE, DIRECT, "change of plan")?
+            settle()
+            assert statuses(id)?.ends_with("cancelled completed completed") || statuses(id)?.ends_with("cancelled completed")
+            assert shows("ava", "change of plan")?
+        }
+    }
+}
+
+test "a person can follow a tag with a correction before the bot has spoken" {
+    provide { viz.daemon.Memory } {
+        let config = settings_from(BOTS)?
+        provide { discord.Town.Memory(village()), InMemory(config, 1) } {
+            seed_discord_bots()?
+            let _ = say(VEE, GENERAL, "ordinary chatter")?
+            let _ = say(VEE, GENERAL, "<@$AVA> wait-cancel")?
+            settle()
+            let id = bot("ava")?
+            assert statuses(id)? == "running"
+            let _ = say(STRANGER, GENERAL, "from a stranger")?
+            let _ = say(VEE, GENERAL, "<@$BEN> for ben")?
+            settle()
+            assert statuses(id)? == "running"
+            let _ = say(VEE, GENERAL, "correction")?
+            settle()
+            assert shows("ava", "correction")? && !shows("ava", "from a stranger")? && !shows("ava", "for ben")?
+            assert !shows("ben", "correction")?
+        }
+    }
+}

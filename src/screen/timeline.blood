@@ -160,6 +160,7 @@ priv fn Timeline.source(mut t: Timeline, source: viz.connector.Source, details: 
         }
         .Bot { name, .. } => t.write("From $name", .From)
         .Timer { name } => t.write(name ?? "Reminder", .From)
+        .Child { thread } => t.write("Thread $thread", .From)
         .Nudge => t.write("viz", .From)
         .Harness => t.write("Background", .From)
     }
@@ -370,7 +371,10 @@ priv const OLDER: str = "↑ PageUp for older turns"
 
 fn Screen.measure(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: s.gutter }
-    if s.chatting() { s.write_chat(mut t) } else { s.write_turns(mut t) }
+    if s.chatting() { s.write_chat(mut t) } else {
+        s.write_turns(mut t)
+        for message in s.model.discord_waiting { t.write_row("Queued · $message", .Aside) }
+    }
     if s.working() && !s.chatting() && s.model.running_since() is .Some(began) {
         let elapsed = s.now.ms - began.ms
         let text = "${viz.session.client.spinner()} $WORKING${viz.session.elapsed_text(elapsed)}"

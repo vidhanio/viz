@@ -133,8 +133,8 @@ test "a dialog can be closed from beside it, and its card is no control but keep
         app.bot_form = .Some(BotForm { schedules: [viz.session.client.ScheduleFields { name: "daily" }, viz.session.client.ScheduleFields {}] })
         assert_named(app, ["Close dialog", "Remove schedule daily", "Remove schedule 2"])
         // Without the schedules, the lines of its files are in sight.
-        app.bot_form = .Some(BotForm { identity: "one\ntwo" })
-        assert_named(app, ["Add a line after line 1 of IDENTITY.md", "Remove line 2 of IDENTITY.md"])
+        app.bot_form = .Some(BotForm { instructions: "one\ntwo" })
+        assert_named(app, ["Add a line after line 1 of Description", "Remove line 2 of Description"])
 
         app.bot_deleting = true
         let scene = framed(app)

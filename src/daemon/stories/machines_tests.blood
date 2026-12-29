@@ -726,3 +726,39 @@ test "another machine's catalogue is asked through here, and changes to it are r
         }
     }
 }
+
+test "a bot gets questions and completion from another machine with the local child number" {
+    provide { viz.daemon.Memory } {
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, 1) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, 2) } {
+                    let _ = sh("bot new lead")?
+                    let lead = bot("lead")?
+                    let parent = Option.Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
+                    let child = sh("run --on laptop --dir /repo ask", parent)?
+                    settle()
+                    assert sh("show $lead")?.contains("Child thread $child needs an answer")
+                    assert sh("answer $child 1 '{\"color\":\"teal\"}'")? == ""
+                    settle()
+                    assert sh("show $lead")?.contains("Child thread $child completed")
+                    assert statuses(lead)? == "completed completed"
+                    // Lose every update for another successful turn. The snapshot alone should wake the bot once.
+                    Simulation.advance_time(1_000_000_000)
+                    let _ = sh("send $child again")?
+                    Simulation.set_online(laptop(), false)
+                    for _ in 0..40 { let _ = try Links.listen(laptop()) { _ => true } }
+                    settle()
+                    Simulation.set_online(laptop(), true)
+                    settle()
+                    assert statuses(lead)? == "completed completed completed"
+                    Simulation.set_online(laptop(), false)
+                    Simulation.set_online(laptop(), true)
+                    settle()
+                    assert statuses(lead)? == "completed completed completed"
+                }
+            }
+        }
+    }
+}

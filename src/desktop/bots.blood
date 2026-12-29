@@ -11,19 +11,17 @@ struct BotForm {
     users: str = ""
     channels: str = ""
     schedules: Vec<viz.session.client.ScheduleFields> = []
-    identity: str = ""
-    memory: str = ""
-    initial_identity: str = ""
-    initial_memory: str = ""
+    instructions: str = ""
+    initial_instructions: str = ""
     error: str = ""
 }
 
-fn BotForm.from_bot(b: viz.protocol.Bot, identity: str, memory: str) -> BotForm {
+fn BotForm.from_bot(b: viz.protocol.Bot, instructions: str) -> BotForm {
     BotForm {
         original: .Some(b.clone()), name: "${b.name}", harness: "${b.harness}", workspace: b.workspace.clone(),
         enabled: b.enabled, token: viz.session.client.token_text(b), users: viz.session.client.users_text(b),
-        channels: viz.session.client.channels_text(b), identity: identity.clone(), memory: memory.clone(),
-        initial_identity: identity.clone(), initial_memory: memory.clone(),
+        channels: viz.session.client.channels_text(b), instructions: instructions.clone(),
+        initial_instructions: instructions.clone(),
         schedules: [viz.session.client.ScheduleFields { name: j.name.clone(), cron: "${j.cron}", prompt: j.prompt.clone() } for j in b.schedules]
     }
 }
@@ -32,8 +30,7 @@ fn BotForm.spec(f: BotForm) -> std.Result<viz.protocol.BotSpec, str> {
     viz.session.client.bot_spec_from_form(viz.session.client.BotFields {
         original: f.original.clone(), name: f.name.clone(), harness: f.harness.clone(), workspace: f.workspace.clone(), enabled: f.enabled
         token: f.token.clone(), users: f.users.clone(), channels: f.channels.clone(), schedules: f.schedules.clone()
-        identity: if f.identity != f.initial_identity { .Some(f.identity.clone()) } else { .None }
-        memory: if f.memory != f.initial_memory { .Some(f.memory.clone()) } else { .None }
+        instructions: if f.instructions != f.initial_instructions { .Some(f.instructions.clone()) } else { .None }
     })
 }
 
@@ -46,6 +43,7 @@ enum BotAction {
     Confirm
     Save
     Toggle
+    Reconnect
     Name(str)
     Harness(str)
     Workspace(str)
@@ -55,8 +53,8 @@ enum BotAction {
     AddJob
     RemoveJob(u64)
     Job { index: u64, field: u64, value: str }
-    Line { memory: bool, index: u64, value: Option<str> }
-    Insert { memory: bool, index: u64 }
+    Line { index: u64, value: Option<str> }
+    Insert { index: u64 }
 }
 
 fn App.reload_bot(mut s: App, name: viz.types.BotName) {
@@ -91,6 +89,7 @@ fn App.bot_action(mut s: App, move action: BotAction, mut cmds: ui.Cmds<Msg>) {
             if s.bot_name is .Some(name) && s.inspector is .Bot { s.reload_bot(name.clone()) }
             else { cmds.focus(composer_id()) }
         }
+        .Reconnect => if s.bot_name is .Some(name) { s.enqueue(.ReconnectBot { name: name.clone() }) }
         .Delete => { s.bot_deleting = true; s.bot_modal = true }
         .Confirm => if s.bot_deleting && s.bot_name is .Some(name) {
             s.bot_busy = true
@@ -124,17 +123,15 @@ fn App.bot_action(mut s: App, move action: BotAction, mut cmds: ui.Cmds<Msg>) {
                     else if field == 1 { f.schedules[index].cron = value }
                     else { f.schedules[index].prompt = value }
                 }
-                .Line { memory, index, value } => {
-                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
+                .Line { index, value } => {
+                    let lines = std.text.split(f.instructions, "\n")
                     if value is .Some(text) { lines[index] = text.clone() } else if (try lines.remove(index)) is .Err(_) { f.error = "That line is already gone" }
-                    let next = std.text.join(lines, "\n")
-                    if memory { f.memory = next } else { f.identity = next }
+                    f.instructions = std.text.join(lines, "\n")
                 }
-                .Insert { memory, index } => {
-                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
+                .Insert { index } => {
+                    let lines = std.text.split(f.instructions, "\n")
                     if (try lines.insert(index + 1, "")) is .Err(_) { f.error = "That line is already gone" }
-                    let next = std.text.join(lines, "\n")
-                    if memory { f.memory = next } else { f.identity = next }
+                    f.instructions = std.text.join(lines, "\n")
                 }
                 _ => {}
             }
@@ -185,14 +182,15 @@ fn draw_bot_inspector(mut v: ui.View<Msg>, s: App) {
                 stat_row(mut v, "harness", "Harness", "${b.harness}", t)
                 stat_row(mut v, "discord", "Status", viz.session.client.bot_status_label(s.bot_state(b)), t)
                 if b.problem is .Some(why) { v.text_box("problem", why, .Fill, .Hug, v.style(ui.Style { font: font_meta(), color: .Some(t.danger) })) }
-                for j in b.schedules { v.text_box("job-${j.name}", "${j.name} · ${j.cron}\n${j.prompt}", .Fill, .Hug, text) }
-                for (key, body) in [("IDENTITY.md", f.identity.clone()), ("MEMORY.md", f.memory.clone())] {
-                    section_label(mut v, key, key, t)
-                    draw_markdown(mut v, "doc-$key", body, s.images, t, s.inspector_width() - 26.0, false, Lit {}, s.expanded)
+                if b.enabled && b.discord is .Some {
+                    lucide_ghost_btn(mut v, "reconnect", .RefreshCw, "Reconnect Discord", false, t, .BotAction(.Reconnect))
                 }
+                for j in b.schedules { v.text_box("job-${j.name}", "${j.name} · ${j.cron}\n${j.prompt}", .Fill, .Hug, text) }
                 btn_primary(mut v, "edit", "Edit bot", t, .BotAction(.Edit))
-                lucide_ghost_btn(mut v, "reload", .RefreshCw, "Reload files", false, t, .BotAction(.Open(b.name.clone())))
+                lucide_ghost_btn(mut v, "reload", .RefreshCw, "Reload AGENTS.md", false, t, .BotAction(.Open(b.name.clone())))
                 lucide_danger_btn(mut v, "delete", .Trash2, "Delete bot", t, .BotAction(.Delete))
+                section_label(mut v, "instructions", "AGENTS.md", t)
+                draw_markdown(mut v, "doc", f.instructions, s.images, t, s.inspector_width() - 26.0, false, Lit {}, s.expanded)
             } else { section_label(mut v, "pending", "Bot workspace", t) }
         }
     }
@@ -231,20 +229,18 @@ fn draw_bot_modal(mut v: ui.View<Msg>, s: App) {
                     v.field("task-$i", "Prompt", j.prompt, spec, |move x| Msg.BotAction(.Job { index: i, field: 2, value: move x }))
                 }
                 lucide_ghost_btn(mut v, "add", .Plus, "Add schedule", false, t, .BotAction(.AddJob))
-                for memory in [false, true] {
-                    let key = if memory { "MEMORY.md" } else { "IDENTITY.md" }
-                    section_label(mut v, key, key, t)
-                    let lines = std.text.split(if memory { f.memory } else { f.identity }, "\n")
-                    for i in 0..lines.len() {
-                        v.row("$key-$i", ui.Box { gap: 4.0 }) { mut v =>
-                            v.field("line", "Write Markdown…", lines[i], spec, |move x| Msg.BotAction(.Line { memory, index: i, value: .Some(move x) }))
-                            v.on_key(.Enter, ui.Mods {}, .BotAction(.Insert { memory, index: i }))
-                            lucide_btn(mut v, "add", .Plus, false, t, .BotAction(.Insert { memory, index: i }))
-                            v.describe_click_label("Add a line after line ${i + 1} of $key")
-                            if lines.len() > 1 {
-                                lucide_btn(mut v, "remove", .X, false, t, .BotAction(.Line { memory, index: i, value: .None }))
-                                v.describe_click_label("Remove line ${i + 1} of $key")
-                            }
+                let key = if f.original is .None { "Description" } else { "AGENTS.md" }
+                section_label(mut v, key, key, t)
+                let lines = std.text.split(f.instructions, "\n")
+                for i in 0..lines.len() {
+                    v.row("$key-$i", ui.Box { gap: 4.0 }) { mut v =>
+                        v.field("line", "Write Markdown…", lines[i], spec, |move x| Msg.BotAction(.Line { index: i, value: .Some(move x) }))
+                        v.on_key(.Enter, ui.Mods {}, .BotAction(.Insert { index: i }))
+                        lucide_btn(mut v, "add", .Plus, false, t, .BotAction(.Insert { index: i }))
+                        v.describe_click_label("Add a line after line ${i + 1} of $key")
+                        if lines.len() > 1 {
+                            lucide_btn(mut v, "remove", .X, false, t, .BotAction(.Line { index: i, value: .None }))
+                            v.describe_click_label("Remove line ${i + 1} of $key")
                         }
                     }
                 }

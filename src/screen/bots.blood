@@ -9,6 +9,7 @@ enum BotDeed {
     Edit(viz.types.BotName)
     /// Pauses it, or has it go on.
     Toggle(viz.types.BotName)
+    Reconnect(viz.types.BotName)
     Delete(viz.types.BotName)
     /// Clicks in what lies over the workspace: on a field, and on what ends it.
     Field(u64)
@@ -19,7 +20,7 @@ enum BotDeed {
 }
 
 /// A bot as it was last read, with what it has on disk.
-struct BotPage { bot: viz.protocol.Bot, identity: str, memory: str }
+struct BotPage { bot: viz.protocol.Bot, instructions: str }
 
 struct Bots {
     all: Vec<viz.protocol.Bot> = []
@@ -86,7 +87,7 @@ fn Screen.local_bot(s: Screen) -> Option<viz.types.BotName> {
 fn Screen.bot_items(s: Screen) -> Vec<viz.session.client.Item> {
     let out = [bot_item("new-bot", "Create a persistent bot")]
     if s.local_bot() is .Some(name) {
-        out.push(bot_item("edit-bot", "Edit $name: identity, memory, schedules, Discord"))
+        out.push(bot_item("edit-bot", "Edit $name: AGENTS.md, schedules, Discord"))
         out.push(bot_item("pause-bot", "Pause $name, or have it go on"))
         out.push(bot_item("delete-bot", "Delete $name"))
     }
@@ -113,6 +114,7 @@ fn Screen.do_bot(mut s: Screen, deed: BotDeed) -> Effect {
             s.bots.form = .Some(BotForm.blank(harnesses, at))
         }
         // It may have changed on disk since it was last shown.
+        .Reconnect(name) => return .Ask(.ReconnectBot { name: name.clone() })
         .Edit(name) => { s.bots.wanted = .Some(name.clone()); return .Ask(.Bot { name: name.clone() }) }
         .Toggle(name) => {
             let .Some(bot) = s.bots.all.find({ one => one.name == name }) else { return .Ask(.Bots) }
@@ -148,7 +150,7 @@ fn Screen.bot_harnesses(s: Screen) -> Vec<viz.types.HarnessName> {
 }
 
 /// What came of reading or writing a bot.
-fn Screen.saw_bot(mut s: Screen, request: viz.protocol.Request, bot: viz.protocol.Bot, identity: str, memory: str) -> Effect {
+fn Screen.saw_bot(mut s: Screen, request: viz.protocol.Request, bot: viz.protocol.Bot, instructions: str) -> Effect {
     if request is .CreateBot { .. } | .UpdateBot { .. } {
         s.bots.form = .None
         s.errands.push(.Ask { request: .Bots })
@@ -160,9 +162,9 @@ fn Screen.saw_bot(mut s: Screen, request: viz.protocol.Request, bot: viz.protoco
     }
     if s.bots.wanted == .Some(bot.name.clone()) {
         s.bots.wanted = .None
-        s.bots.form = .Some(BotForm.of(bot, identity, memory, s.bot_harnesses()))
+        s.bots.form = .Some(BotForm.of(bot, instructions, s.bot_harnesses()))
     }
-    if s.model.bot() == .Some(bot.name.clone()) { s.bots.page = .Some(BotPage { bot: bot.clone(), identity: identity.clone(), memory: memory.clone() }) }
+    if s.model.bot() == .Some(bot.name.clone()) { s.bots.page = .Some(BotPage { bot: bot.clone(), instructions: instructions.clone() }) }
     .Draw
 }
 
@@ -174,7 +176,7 @@ fn Screen.refused_bot(mut s: Screen, request: viz.protocol.Request, why: str) {
     else if asked || !(request is .Bot { .. } | .Bots) { s.toast = .Some(.Bad(why.clone())) }
 }
 
-/// Rows of `IDENTITY.md` or `MEMORY.md` shown beside the conversation. The form has the rest.
+/// Rows of `AGENTS.md` shown beside the conversation. The form has the rest.
 priv const FILE_ROWS: u64 = 12
 
 /// What the open bot keeps on disk: who it is, and what it remembers.
@@ -182,13 +184,15 @@ fn Screen.bot_file_parts(s: Screen, name: viz.types.BotName, width: u64) -> Vec<
     let .Some(page) = s.bots.page else { return [] }
     if page.bot.name != name { return [] }
     let more: Vec<Fact> = []
-    for (title, text) in [("IDENTITY.md", page.identity.clone()), ("MEMORY.md", page.memory.clone())] {
-        more.push(.Blank)
-        more.push(.Head { text: title.clone() })
-        if std.text.trim(text).is_empty() { more.push(.Note { text: "Empty" }); continue }
+    let text = page.instructions
+    more.push(.Blank)
+    more.push(.Head { text: "AGENTS.md" })
+    if std.text.trim(text).is_empty() { more.push(.Note { text: "Empty" }) } else {
         let lines = markdown(terminal.sanitize(text), width, .Osc8)
-        for line in lines[..std.num.min(lines.len(), FILE_ROWS)] { more.push(.Text(line.clone())) }
-        if lines.len() > FILE_ROWS { more.push(.Note { text: "… ${lines.len() - FILE_ROWS} more lines" }) }
+        if lines.len() > FILE_ROWS {
+            more.push(.Note { text: "… ${lines.len() - FILE_ROWS} earlier lines" })
+        }
+        for line in lines[std.u64.saturating_sub(lines.len(), FILE_ROWS)..] { more.push(.Text(line.clone())) }
     }
     [Part { rows: more }]
 }
@@ -217,6 +221,7 @@ fn Screen.bot_page_parts(s: Screen, name: viz.types.BotName, width: u64) -> Vec<
         act_row(.Toggle(name.clone()), if bot.enabled { "‖ Pause" } else { "› Resume" }, .Quiet)
         act_row(.Delete(name.clone()), "› Delete", .Danger)
     ]
+    if bot.enabled && bot.discord is .Some { parts.push(act_row(.Reconnect(name.clone()), "› Reconnect Discord", .Accent)) }
     let more: Vec<Fact> = []
     if !bot.schedules.is_empty() { more.push(.Blank); more.push(.Head { text: "Schedules", tail: "${bot.schedules.len()}" }) }
     for one in bot.schedules {

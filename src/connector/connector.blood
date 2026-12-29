@@ -8,6 +8,7 @@ pub enum Source {
     Discord { post: viz.connector.discord.Post }
     /// Another bot. `hops` counts the messages bots have sent each other since a person last spoke.
     Bot { name: viz.types.BotName, hops: viz.types.Hops }
+    Child { thread: viz.types.ThreadId }
     Timer { name: Option<str> }
     /// viz itself, when a person seems to have been left without an answer.
     Nudge
@@ -30,6 +31,7 @@ pub fn Source.introduce(source: Source, prompt: str) -> str {
         .Bot { name, .. } => "[From the bot $name, in viz. Reply with: viz message $name \"...\"]\n$prompt"
         .Timer { name: .Some(name) } => "[Your schedule \"$name\"]\n$prompt"
         .Timer { name: .None } => "[Your reminder]\n$prompt"
+        .Child { thread } => "[viz] Child thread $thread $prompt. Check it with `viz show $thread --brief`."
         .Nudge => "[viz] $prompt"
         .Harness => prompt.clone()
     }
@@ -54,8 +56,9 @@ pub enum Outgoing {
 
 /// What the desk is told between turns.
 pub enum Note {
+    Gateway { bot: viz.types.BotName, generation: u64, problem: Option<str> }
     /// Someone said something to the bot.
-    Message { bot: viz.types.BotName, text: str, source: Source }
+    Message { bot: viz.types.BotName, text: str, post: viz.connector.discord.Post, unaddressed: bool }
     Did { call: viz.types.CallId, outcome: Outcome }
     /// The next timer may be due sooner than before.
     TimersChanged

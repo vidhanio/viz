@@ -49,7 +49,7 @@ pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
             if !refused.is_empty() { fail no(std.text.join(refused, "; ")) }
         }
         .Watch => watch()?
-        .Bot { action: .New { name, harness, workspace, identity, memory, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, schedule } } => {
+        .Bot { action: .New { name, harness, workspace, description, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, schedule } } => {
             let discord = parse_bot_discord(
                 .None, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, false,
             )?
@@ -59,15 +59,14 @@ pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
                 harness: harness.clone(),
                 workspace: workspace.clone(),
                 enabled: !disabled,
-                identity: identity.clone(),
-                memory: memory.clone(),
+                instructions: description.clone(),
                 discord,
                 keep_token: false,
                 schedules,
             }
             emit(viz.client.Daemon.ask(.CreateBot { spec })?, .None, json)?
         }
-        .Bot { action: .Edit { name, harness, workspace, identity, memory, enabled, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord, schedule, clear_schedules } } => {
+        .Bot { action: .Edit { name, harness, workspace, instructions, enabled, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord, schedule, clear_schedules } } => {
             if enabled && disabled { fail Refused { why: "choose --enabled or --disabled, not both" } }
             let existing = match viz.client.Daemon.ask(.Bot { name: name.clone() })? {
                 .Bot { bot, .. } => bot
@@ -84,8 +83,7 @@ pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
                 harness: if harness is .Some { harness.clone() } else { .Some(existing.harness) },
                 workspace: if workspace is .Some { workspace.clone() } else { .Some(existing.workspace) },
                 enabled: next_enabled,
-                identity: identity.clone(),
-                memory: memory.clone(),
+                instructions: instructions.clone(),
                 discord: next_discord,
                 keep_token: true,
                 schedules: next_schedules,
@@ -177,13 +175,14 @@ priv fn deadline(timeout: Option<viz.timer.Span>, here: Here) -> u64 needs { std
     std.u64.saturating_add(std.sys.Clock.now(), patience)
 }
 
-/// Starts a thread, gives it the prompt and, unless it is to `detach`, waits for what comes of it.
+/// Bots get their answer in their inbox. Other callers wait unless they detach.
 priv fn start(setup: Setup, detach: bool, until: u64, prompt: str, here: Here, json: bool) -> u8
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     // Until its harness gives it a better one, what was asked is what it is called.
     let title = ui.tokens.fit(std.text.trim(prompt.replace("\n", " ")), 52, .Right)
     let wish = setup.wish(here, title)?
+    let background = detach || wish.parent is .Some(parent) && viz.client.Daemon.ask(.Bots)? is .Bots { bots } && bots.any({ b => b.thread == .Some(parent) })
     wish.title_locked = false
     let thread = match viz.client.Daemon.ask(.Create { wish })? {
         .Created { thread } => thread
@@ -191,9 +190,9 @@ priv fn start(setup: Setup, detach: bool, until: u64, prompt: str, here: Here, j
         _ => fail Refused { why: "no thread was made" }
     }
     // Said at once, for whoever gives up before the answer comes.
-    if !json && !detach { std.sys.Stdio.eprintln("viz: thread $thread") }
+    if !json && !background { std.sys.Stdio.eprintln("viz: thread $thread") }
     if viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: prompt.clone() } })? is .Refused { why } { fail no("thread $thread was made, but $why") }
-    if detach {
+    if background {
         emit(.Created { thread }, .None, json)?
         return 0
     }
@@ -265,12 +264,13 @@ priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> 
             out
         }
         .Unsent { prompt } => [prompt.text.clone()]
-        .Shown { thread, turns, questions, followup, has_more, undone, .. } => {
+        .Shown { thread, turns, questions, followup, discord_waiting, has_more, undone, .. } => {
             let out: Vec<str> = if has_more && !turns.is_empty() { ["# older turns: viz show --before ${turns[0].turn.id} ${thread.id}\n"] } else { [] }
             let model = viz.session.Model { turns: turns.clone(), undone }
             for i in 0..turns.len() { out.push(turn_text(model, i)) }
             if viz.session.client.undone_row(model) is .Some(row) { out.push("- ${row.text}\n") }
             for question in questions { out.push(question_text(thread.id, question)) }
+            for message in discord_waiting { out.push("*waiting:* ${safe(message)}") }
             if followup is .Some(prompt) { out.push("*waiting:* ${prompt.text}") }
             if !waiting {
                 let costs = cost_line(thread.costs)
@@ -317,7 +317,7 @@ priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> 
         }
         .Usage { quotas } => if quotas.is_empty() { ["# no provider has said how much is used"] } else { [quota_line(q)? for q in quotas] }
         .Bots { bots } => [bot_line(b) for b in bots]
-        .Bot { bot, identity, memory } => bot_detail_lines(bot, identity, memory)
+        .Bot { bot, instructions } => bot_detail_lines(bot, instructions)
         .Refused { why } => fail no(why)
         .Diff { .. } | .Found { .. } | .Done | .Calling { .. } => []
     }
@@ -327,14 +327,14 @@ priv fn bot_line(b: viz.protocol.Bot) -> str {
     let state = if b.enabled { "active" } else { "paused" }
     let disc = if b.problem is .Some(why) { "error: ${safe(why)}" }
         else if b.discord_connected { "discord" }
-        else if b.discord is .Some { "discord (paused)" }
+        else if b.discord is .Some { if b.enabled { "discord (connecting)" } else { "discord (paused)" } }
         else { "-" }
     let sched = if b.schedules.is_empty() { "-" } else { "${b.schedules.len()} schedules" }
     let thread = if b.thread is .Some(id) { "$id" } else { "-" }
     "${b.name}\t$state\t${b.harness}\t${safe(b.workspace)}\t$disc\t$sched\t$thread"
 }
 
-priv fn bot_detail_lines(b: viz.protocol.Bot, identity: str, memory: str) -> Vec<str> {
+priv fn bot_detail_lines(b: viz.protocol.Bot, instructions: str) -> Vec<str> {
     let out: Vec<str> = [
         "bot\t${b.name}",
         "state\t${if b.enabled { "active" } else { "paused" }}",
@@ -348,17 +348,13 @@ priv fn bot_detail_lines(b: viz.protocol.Bot, identity: str, memory: str) -> Vec
             .File { path } => "file:$path"
             .Inline { .. } => "inline:(stored)"
         }
-        out.push("discord\t${if b.discord_connected { "connected" } else { "configured" }}\t$token_desc\tusers=${d.users.len()}\tchannels=${d.channels.len()}")
+        out.push("discord\t${if b.discord_connected { "connected" } else if !b.enabled { "paused" } else if b.problem is .Some { "disconnected" } else { "connecting" }}\t$token_desc\tusers=${d.users.len()}\tchannels=${d.channels.len()}")
     }
     if b.problem is .Some(why) { out.push("problem\t${safe(why)}") }
     for s in b.schedules { out.push("schedule\t${safe(s.name)}\t${s.cron}\t${safe(s.prompt)}") }
-    if !std.text.trim(identity).is_empty() {
-        out.push("--- IDENTITY.md ---")
-        out.push(safe(std.text.trim_end(identity)))
-    }
-    if !std.text.trim(memory).is_empty() {
-        out.push("--- MEMORY.md ---")
-        out.push(safe(std.text.trim_end(memory)))
+    if !std.text.trim(instructions).is_empty() {
+        out.push("--- AGENTS.md ---")
+        out.push(safe(std.text.trim_end(instructions)))
     }
     out
 }
@@ -519,10 +515,10 @@ priv fn tell(reply: viz.protocol.Reply) -> bool needs { std.sys.Clock, std.sys.S
 
 /// A thread as it was shown, with only its latest turn.
 priv fn latest(reply: viz.protocol.Reply) -> viz.protocol.Reply {
-    let .Shown { thread, turns, questions, followup, commands, background, turn_count, tool_count, undone, .. } = reply else { return reply.clone() }
+    let .Shown { thread, turns, questions, followup, discord_waiting, commands, background, turn_count, tool_count, undone, .. } = reply else { return reply.clone() }
     let last: Vec<viz.protocol.PastTurn> = []
     if !turns.is_empty() { last.push(turns[turns.len() - 1].clone()) }
-    .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), commands: commands.clone(), background: background.clone(), has_more: false, turn_count, tool_count, undone }
+    .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), discord_waiting: discord_waiting.clone(), commands: commands.clone(), background: background.clone(), has_more: false, turn_count, tool_count, undone }
 }
 
 /// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.
@@ -663,6 +659,7 @@ fn source_text(source: viz.connector.Source) -> str {
         .Bot { name, .. } => "from $name"
         .Timer { name: .Some(name) } => "schedule $name"
         .Timer { name: .None } => "reminder"
+        .Child { thread } => "from thread $thread"
         .Nudge => "from viz"
         .Harness => "from the harness"
     }

@@ -25,7 +25,7 @@ pub enum Cli {
         @cli.Command(positional: true, complete: "none", help: "What to call it")
         title: str
     }
-    @cli.Command(help: "Start a thread with a prompt, wait for its answer and print it. Exits 0 when it completed, 3 when it asks something, 4 when it failed or was cancelled, and 124 while it still works")
+    @cli.Command(help: "Start a thread. Bots get its id and wake on questions and results. Other callers wait for the answer. Exits 0 when it completed, 3 when it asks something, 4 when it failed or was cancelled, and 124 while it still works")
     Run {
         setup: Setup
         @cli.Command(help: "Only start it, and print its id")
@@ -337,7 +337,7 @@ pub enum Cli {
     Discord { action: viz.connector.discord.Action }
     @cli.Command(help: "List persistent bots: name, state, harness, workspace, Discord status, schedules and thread id")
     Bots
-    @cli.Command(help: "Create, inspect, edit or delete persistent bots (their IDENTITY.md, MEMORY.md and working files live in their workspace)")
+    @cli.Command(help: "Create, inspect, edit or delete persistent bots (their AGENTS.md and working files live in their workspace)")
     Bot { action: BotAction }
     @cli.Command(help: "Print every change as it happens, as JSON. Its shape is the daemon's own, and may change")
     Watch
@@ -369,16 +369,19 @@ pub enum Cli {
 /// Subcommands of `viz bot`.
 @derive(cli.Command)
 pub enum BotAction {
-    @cli.Command(help: "Create a persistent bot with its workspace (IDENTITY.md, MEMORY.md, notes/, work/), thread and optional schedules/Discord")
+    @cli.Command(help: "Reconnect a bot to Discord and reload its token")
+    Reconnect {
+        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
+        name: viz.types.BotName
+    }
+    @cli.Command(help: "Create a persistent bot with its workspace (Git and AGENTS.md), thread and optional schedules/Discord")
     New {
         @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness to run the bot on (defaults to default_harness)")
         harness: Option<viz.types.HarnessName>
         @cli.Command(value_name: "DIR", complete: "@dir", help: "Persistent workspace directory (defaults to VIZ_STATE/bots/<name>)")
         workspace: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Initial IDENTITY.md contents")
-        identity: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Initial MEMORY.md contents")
-        memory: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Description to include in the starter AGENTS.md")
+        description: Option<str>
         @cli.Command(help: "Create the bot paused (no Discord connection or scheduled timers yet)")
         disabled: bool
         @cli.Command(long: "discord-token-env", value_name: "VAR", complete: "none", help: "Environment variable holding the Discord bot token")
@@ -400,7 +403,7 @@ pub enum BotAction {
         @cli.Command(positional: true, complete: "none", help: "The bot's name")
         name: viz.types.BotName
     }
-    @cli.Command(help: "Show a bot's configuration and its live IDENTITY.md and MEMORY.md")
+    @cli.Command(help: "Show a bot's configuration and its live AGENTS.md")
     Show {
         @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
         name: viz.types.BotName
@@ -411,10 +414,8 @@ pub enum BotAction {
         harness: Option<viz.types.HarnessName>
         @cli.Command(value_name: "DIR", complete: "@dir", help: "Change the bot's workspace directory")
         workspace: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace IDENTITY.md contents")
-        identity: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace MEMORY.md contents")
-        memory: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace AGENTS.md contents")
+        instructions: Option<str>
         @cli.Command(help: "Enable the bot")
         enabled: bool
         @cli.Command(help: "Pause the bot (stops Discord connector and schedules)")
@@ -625,6 +626,7 @@ pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { R
         .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
         .Bots => .Bots
         .Bot { action: .Show { name } } => .Bot { name: name.clone() }
+        .Bot { action: .Reconnect { name } } => .ReconnectBot { name: name.clone() }
         .Bot { action: .Delete { name, delete_thread } } => .DeleteBot { name: name.clone(), delete_thread }
         .Bot { .. } | .Tui | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
     })

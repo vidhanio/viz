@@ -113,6 +113,7 @@ pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz
         .Bot { name } => w.get_bot(name)?
         .CreateBot { spec } => w.create_bot(spec, now)?
         .UpdateBot { spec } => w.update_bot(spec, now)?
+        .ReconnectBot { name } => w.reconnect_bot(name)?
         .DeleteBot { name, delete_thread } => w.delete_bot(name, delete_thread)?
     })
 }

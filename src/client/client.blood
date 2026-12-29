@@ -139,7 +139,7 @@ priv fn pace(request: viz.protocol.Request) -> Pace {
         .Catalogue { on } => if on is .Some { .Moving } else { .Default }
         .Branches { .. } | .BranchesHere { .. } | .Files { .. } | .FilesHere { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } | .Repos { .. } | .Timers => .Moving
         .Forget { on, .. } => if on is .Some { .Moving } else { .Default }
-        .Threads | .Archived | .TimersHere | .SearchHere { .. } | .Usage | .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .DeleteBot { .. } => .Default
+        .Threads | .Archived | .TimersHere | .SearchHere { .. } | .Usage | .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .ReconnectBot { .. } | .DeleteBot { .. } => .Default
     }
 }
 

@@ -258,7 +258,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             // The panel has room to say so itself.
             match request {
                 .To { thread, ask } if ask is .Checkout { .. } | .Look { .. } => s.saw_nothing(thread, ask, why)
-                .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .DeleteBot { .. } => s.refused_bot(request, why)
+                .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .ReconnectBot { .. } | .DeleteBot { .. } => s.refused_bot(request, why)
                 _ => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())) }
             }
             return .Draw
@@ -363,7 +363,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         .Usage { quotas } => s.model.quotas = quotas.clone()
         .Timers { timers, .. } => s.model.see_timers(timers.clone())
         .Bots { bots } => s.bots.all = bots.clone()
-        .Bot { bot, identity, memory } => return s.saw_bot(request, bot, identity, memory)
+        .Bot { bot, instructions } => return s.saw_bot(request, bot, instructions)
         .Settings { .. } | .Harnesses { .. } | .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Calling { .. } | .Found { .. } => {}
     }
     .Draw

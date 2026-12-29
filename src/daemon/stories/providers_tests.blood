@@ -163,7 +163,7 @@ priv fn rounds_of_usage(dir: str, url: str) -> Vec<str>
         ("detect_harnesses = false\nusage = false\n[harnesses.opencode]\ncommand = [\"sh\"]\n[harnesses.agy]\ncommand = [\"$dir/agy\"]\n", 300u64),
         ("detect_harnesses = false\n[harnesses.antigravity]\ncommand = [\"$dir/agy\", \"acp\"]\n", 300u64),
     ]
-    let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), program: "viz" }
+    let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone() }
     for round in 0..rounds.len() {
         let (text, patience_ms) = rounds[round]
         std.sys.write_text("$dir/config.toml", text)?

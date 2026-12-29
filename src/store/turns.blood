@@ -99,6 +99,21 @@ pub fn waiting(thread: viz.types.ThreadId) -> Option<Prompt> needs { sql.Db } fa
     .Some(Prompt { said: viz.protocol.Written { text: next.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(next.anchors)? }, source: source_of(next.source)?, receipt: .Some(next.id) })
 }
 
+/// A short view of the same inbox that dispatch consumes. Discord posts keep their own source and receipt.
+pub fn discord_waiting(thread: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let messages: Vec<str> = []
+    for row in sql"""
+        SELECT id, thread, prompt, anchors, source, received_at FROM inbox
+        WHERE thread = $thread AND json_extract(source, '$.from') = 'discord' ORDER BY id LIMIT 20
+    """.query_as<Waiting>()? {
+        if source_of(row.source)? is .Some(.Discord { post }) {
+            let place = if post.channel_name is .Some(channel) { "#$channel" } else { "DM" }
+            messages.push("Discord $place · ${post.author}: ${row.prompt}")
+        }
+    }
+    messages
+}
+
 /// Threads with a prompt waiting in the inbox, in order of arrival.
 pub fn waiting_threads() -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     sql.column<viz.types.ThreadId>(sql"SELECT thread FROM inbox GROUP BY thread ORDER BY MIN(id)")?
@@ -136,7 +151,11 @@ pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment
 pub fn end_turn(turn: viz.types.TurnId, end: viz.protocol.End, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
     let status = end.status()
     let (error, detail): (Option<str>, Option<str>) = if end is .Failed { error: why, detail } { (.Some(why.clone()), detail.clone()) } else { (.None, .None) }
-    let _ = sql"UPDATE turns SET status = $status, error = $error, detail = $detail, ended_at = $now WHERE id = $turn AND status = 'running'".exec()?
+    sql.tx_write { tx =>
+        if tx.scalar_opt<viz.types.ThreadId>(sql"UPDATE turns SET status = $status, error = $error, detail = $detail, ended_at = $now WHERE id = $turn AND status = 'running' RETURNING thread")? is .Some(thread) {
+            let _ = tx.exec(child_notice(thread, "$status", now))?
+        }
+    }?
 }
 
 /// Preserve unfinished work for the owner to retry. Never replay a queued message automatically.

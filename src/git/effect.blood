@@ -3,6 +3,7 @@ namespace viz.git
 
 @derive(viz.fault.Faulty)
 pub service Git {
+    fn init(dir: str) fails { Error }
     /// Root of the main repository around `dir`, even from one of its worktrees. `None` outside Git.
     fn root(dir: str) -> Option<str> fails { Error }
     /// Where the repository around `dir` was cloned from. `None` if it wasn't.
@@ -63,6 +64,9 @@ pub service Git {
 
 /// The `git` program. New worktrees go under `dir`.
 pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn init(folder: str) fails { Error } {
+        let _ = run_git(folder, ["init", "--quiet"]) catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    }
     fn root(from: str) -> Option<str> fails { Error } {
         try { main_root(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }

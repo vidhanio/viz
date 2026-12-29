@@ -74,11 +74,11 @@ test "a form says what is wrong with it" {
 
 test "a form becomes what the daemon is sent" {
     let form = BotFields {
-        name: " nova ", harness: "codex", workspace: " /w ", enabled: false, memory: .Some("tea")
+        name: " nova ", harness: "codex", workspace: " /w ", enabled: false, instructions: .Some("tea")
         schedules: [ScheduleFields { name: " daily ", cron: " 0 9 * * * ", prompt: "Tidy up" }]
     }
     let .Ok(spec) = bot_spec_from_form(form) else { assert false; return }
     assert spec.name == viz.types.BotName.new("nova") && spec.harness == .Some(viz.types.HarnessName.new("codex")) && spec.workspace == .Some("/w")
-    assert !spec.enabled && spec.identity is .None && spec.memory == .Some("tea") && spec.discord is .None
+    assert !spec.enabled && spec.instructions == .Some("tea") && spec.discord is .None
     assert spec.schedules.len() == 1 && spec.schedules[0].name == "daily" && spec.schedules[0].prompt == "Tidy up"
 }

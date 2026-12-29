@@ -28,7 +28,8 @@ pub fn Ear.hear(mut e: Ear, event: discord.Event, crew: Crew) -> Option<viz.conn
             let .Some(why) = e.attention.notice(message, me, e.config, bots) else { return .None }
             let place = channel_name(message, mut e.names)
             let post = post_of(message, why, e.config.users, bots, place)
-            return .Some(.Message { bot: e.name.clone(), text: message.readable(), source: .Discord { post } })
+            let unaddressed = message.mentions.is_empty() && message.reply_to is .None
+            return .Some(.Message { bot: e.name.clone(), text: message.readable(), post, unaddressed })
         }
         _ => {}
     }

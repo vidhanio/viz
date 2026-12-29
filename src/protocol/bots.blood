@@ -1,4 +1,4 @@
-/// Persistent bots as runtime state: operational settings in SQLite, malleable identity & memory on disk.
+/// Persistent bots as runtime state: operational settings in SQLite, malleable instructions on disk.
 namespace viz.protocol
 
 /// One repeating scheduled prompt for a bot.
@@ -38,7 +38,7 @@ pub fn BotDiscord.masked(d: BotDiscord) -> BotDiscord {
 }
 
 /// Operational runtime state of a persistent bot.
-/// Its malleable personality (`IDENTITY.md`), long-term memory (`MEMORY.md`), and working files live on disk in `workspace`.
+/// Its instructions and other project files live in `workspace`.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 pub struct Bot {
     pub name: viz.types.BotName
@@ -61,10 +61,8 @@ pub struct BotSpec {
     /// Custom workspace directory; omit for `$VIZ_STATE/bots/<name>`.
     pub workspace: Option<str> = .None
     pub enabled: bool = true
-    /// Optional contents to write to `IDENTITY.md`. When `None`, leaves existing `IDENTITY.md` untouched (or writes a starter on create).
-    pub identity: Option<str> = .None
-    /// Optional contents to write to `MEMORY.md`. When `None`, leaves existing `MEMORY.md` untouched (or writes a starter on create).
-    pub memory: Option<str> = .None
+    /// Description for the starter on creation, full AGENTS.md on edit. Omit to leave an existing file alone.
+    pub instructions: Option<str> = .None
     pub discord: Option<BotDiscord> = .None
     /// On update, preserve an existing stored inline token when `discord.token` is empty.
     pub keep_token: bool = false

@@ -20,6 +20,7 @@ pub struct Model {
     /// How many turns were undone since the last one, and can be redone.
     pub undone: u64 = 0
     /// What waits for the running turn.
+    pub discord_waiting: Vec<str> = []
     pub followup: Option<viz.protocol.Written> = .None
     /// What the open thread's harness can be called to do.
     pub commands: Vec<acp.AvailableCommand> = []
@@ -60,6 +61,7 @@ pub struct Told {
     pub tool_count: u64
     pub questions: Vec<viz.protocol.Question>
     pub undone: u64
+    pub discord_waiting: Vec<str> = []
     pub followup: Option<viz.protocol.Written>
     pub commands: Vec<acp.AvailableCommand>
     pub background: Option<Vec<viz.protocol.Background>>
@@ -128,7 +130,7 @@ pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
 /// Takes in the open thread as it is now, and nothing about another one.
 pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
-    let .Shown { thread, turns, questions, followup, commands, background, has_more, turn_count, tool_count, undone } = shown else { return }
+    let .Shown { thread, turns, questions, followup, discord_waiting, commands, background, has_more, turn_count, tool_count, undone } = shown else { return }
     if s.active != .Some(thread.id) { return }
     s.upsert(thread)
     s.turns = turns.clone()
@@ -138,6 +140,7 @@ pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
     s.earlier_tools = std.u64.saturating_sub(tool_count, tools_in(turns))
     s.questions = questions.clone()
     s.followup = followup.clone()
+    s.discord_waiting = discord_waiting.clone()
     s.commands = commands.clone()
     s.background = background.clone()
     s.undone = undone
@@ -183,7 +186,7 @@ pub fn Model.told(s: Model, latest: u64 = std.u64.MAX) -> Told {
         threads, silent, timers: s.timers.clone(), quotas: s.quotas.clone(),
         active: s.active, turns: s.turns.slice(left_out, s.turns.len()), has_more: s.has_more || left_out > 0,
         turn_count: s.turn_count(), tool_count: s.tool_count(), questions: s.questions.clone(), undone: s.undone,
-        followup: s.followup.clone(), commands: s.commands.clone(), background: s.background.clone(),
+        discord_waiting: s.discord_waiting.clone(), followup: s.followup.clone(), commands: s.commands.clone(), background: s.background.clone(),
     }
 }
 
@@ -281,6 +284,7 @@ priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protoc
         .Folder => {}
         .Notice { .. } => return .Unchanged
         .Questions { questions } => s.questions = questions.clone()
+        .DiscordWaiting { messages } => s.discord_waiting = messages.clone()
         .Followup { prompt } => s.followup = prompt.clone()
         .Commands { commands } => s.commands = commands.clone()
         .Background { work } => s.background = work.clone()

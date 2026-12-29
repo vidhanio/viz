@@ -14,6 +14,9 @@ priv struct Kept { trees: Map<Tree, Listing>, refs: Map<str, Tree> }
 pub layer Git.Memory: Git needs { std.sys.Clock, std.sys.Fs } {
     let held: std.sync.Mutex<Kept> = nothing_kept()
     defer forget(move held)
+    fn init(folder: str) fails { Error } {
+        std.sys.Fs.make_dir_all("$folder/.git") catch { std.sys.IoError { kind, path } => fail unreadable(kind, path) }
+    }
     fn root(from: str) -> Option<str> fails { Error } {
         try {
             if !std.sys.Fs.exists(from)? { fail std.sys.io(.NotFound, from) }

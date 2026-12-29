@@ -97,6 +97,16 @@ pub fn seen_away(thread: viz.types.ThreadId, machine: viz.types.MachineName, the
     let shown = std.json.encode(there.settings)
     let costs = std.json.encode(there.costs)
     sql.tx_write { tx =>
+        // A snapshot after reconnect and a live update can report the same transition.
+        if there.waiting {
+            if tx.scalar<bool>(sql"SELECT waiting = 0 FROM away WHERE thread = $thread")? {
+                let _ = tx.exec(child_notice(thread, "needs an answer", there.updated_at))?
+            }
+        } else if there.status is .Some(status) && !(status is .Running) {
+            if tx.scalar<bool>(sql"SELECT a.status IS NOT $status OR t.updated_at < ${there.updated_at} FROM away a JOIN threads t ON t.id = a.thread WHERE a.thread = $thread")? {
+                let _ = tx.exec(child_notice(thread, "$status", there.updated_at))?
+            }
+        }
         let _ = tx.exec(sql"""
             UPDATE threads SET title = ${there.title}, repo = ${there.repo}, cwd = ${there.cwd}, origin = ${there.origin}, branch = ${there.branch}, pr = ${there.pr}, harness = ${there.harness},
                 archived = ${there.archived}, updated_at = ${there.updated_at},
@@ -121,5 +131,10 @@ pub fn keep_machines(known: Vec<viz.types.MachineName>) needs { sql.Db } fails {
 
 /// Records whether a remote thread currently has an open question.
 pub fn note_away_waiting(thread: viz.types.ThreadId, waiting: bool) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE away SET waiting = $waiting WHERE thread = $thread".exec()?
+    sql.tx_write { tx =>
+        if tx.exec(sql"UPDATE away SET waiting = $waiting WHERE thread = $thread AND waiting != $waiting")? > 0 && waiting {
+            let at = tx.scalar<viz.types.Moment>(sql"SELECT updated_at FROM threads WHERE id = $thread")?
+            let _ = tx.exec(child_notice(thread, "needs an answer", at))?
+        }
+    }?
 }

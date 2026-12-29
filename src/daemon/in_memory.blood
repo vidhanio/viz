@@ -268,26 +268,26 @@ priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protoco
             .Some(stored) => w.workspace.bot_view(stored)?
             .None => bot.clone()
         }
-        let (identity, memory) = read_bot_files(refreshed.workspace)
-        reply = .Bot { bot: refreshed, identity, memory }
+        let instructions = read_instructions(refreshed.workspace)
+        reply = .Bot { bot: refreshed, instructions }
     }
     w.forget_sessions()
     w.deliver_stop_orders() ?? reply
 }
 
 /// Syncs bot workspaces on MemFs and updates in-memory Discord connectors for `discord.Town`.
-priv fn World.reconcile_bots(mut w: World) needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn World.reconcile_bots(mut w: World) needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.git.Git } {
     let writes = w.workspace.take_bot_writes()
-    let specs = sync_bots("viz", "/", time.TimeZone.utc(), writes, mut w.workspace) catch {
-        std.sys.IoError { kind, path } => { std.Log.error("$path: ${kind.message()}"); [] }
+    let specs = sync_bots("/", time.TimeZone.utc(), writes, mut w.workspace) catch {
         e => { std.Log.error("bot sync failed: $e"); [] }
     }
     let next: Vec<Member> = []
     for spec in specs {
         let .Some(id) = discord.Town.log_in(spec.config.token) else {
-            std.Log.error("Discord doesn't know the bot ${spec.name}")
+            w.workspace.gateway(spec.name, spec.generation, .Some("Discord rejected the bot token"))
             continue
         }
+        w.workspace.gateway(spec.name, spec.generation, .None)
         w.crew.join(spec.name, id)
         next.push(Member {
             bot: spec.name.clone(),

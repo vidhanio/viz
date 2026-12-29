@@ -34,6 +34,7 @@ priv fn cli_for_request(req: viz.protocol.Request) -> Asked {
         .Bot { .. } => .ByCli("bot show keeper")
         .CreateBot { .. } => .Internal("sent by viz bot new after parsing flags")
         .UpdateBot { .. } => .Internal("sent by viz bot edit after merging with existing bot state")
+        .ReconnectBot { .. } => .ByCli("bot reconnect keeper")
         .DeleteBot { .. } => .ByCli("bot delete --delete-thread keeper")
         .To { ask, .. } => cli_for_ask(ask)
     }
@@ -135,6 +136,7 @@ test "every request has a CLI command (or reason not to) and round-trips through
         .Bot { name: viz.types.BotName.new("keeper") },
         .CreateBot { spec: viz.protocol.BotSpec { name: viz.types.BotName.new("keeper"), harness: .Some(mock.clone()) } },
         .UpdateBot { spec: viz.protocol.BotSpec { name: viz.types.BotName.new("keeper"), harness: .Some(mock.clone()) } },
+        .ReconnectBot { name: viz.types.BotName.new("keeper") },
         .DeleteBot { name: viz.types.BotName.new("keeper"), delete_thread: true },
         .To { thread, ask: .Show { before: .Some(turn) } },
         .To { thread, ask: .Send { prompt: "hello", hurry: true } },

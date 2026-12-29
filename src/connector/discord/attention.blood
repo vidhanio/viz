@@ -36,5 +36,7 @@ fn Attention.notice(mut a: Attention, message: discord.Message, me: discord.User
     if speaker is .Stranger { return .None }
     if message.guild_id is .None { return .Some(.Direct) }
     if message.is_for(me) { return .Some(.Tagged) }
-    if spoke_nearby { .Some(.Nearby) } else { .None }
+    if spoke_nearby { return .Some(.Nearby) }
+    // Only the workspace knows if this person is still talking to a busy bot.
+    if message.mentions.is_empty() && message.reply_to is .None { .Some(.Followup) } else { .None }
 }

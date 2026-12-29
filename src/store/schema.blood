@@ -212,7 +212,7 @@ ALTER TABLE turns ADD COLUMN ran TEXT;
 ALTER TABLE seats ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
 "#
 
-/// Persistent bots live in state (with malleable `IDENTITY.md` and `MEMORY.md` in their workspace).
+/// Persistent bots live in state (with malleable `AGENTS.md` in their workspace).
 priv const BOTS: str = r#"
 CREATE TABLE bots (
     name       TEXT PRIMARY KEY,

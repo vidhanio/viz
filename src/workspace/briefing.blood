@@ -1,13 +1,19 @@
-/// What agents are told about viz.
+/// The short brief ACP receives when a session opens or resumes. Project instructions stay in the project.
 namespace viz.workspace
 
-/// For the agent of `thread`, which can have others work on `machines` too. It should stay the same for as long as they do:
-/// harnesses are given it again whenever a session is resumed.
-fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName]) -> str {
-    let away = if machines.is_empty() { "" } else { " `--on MACHINE` has it work on another machine (${std.text.join(["$m" for m in machines], ", ")})." }
+fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName], bot: Option<viz.types.BotName> = .None) -> str {
+    let away = if machines.is_empty() { "" } else { " Add `--on MACHINE` to work remotely (${std.text.join(["$m" for m in machines], ", ")})." }
+    if bot is .Some(name) {
+        return """
+        You are $name, a bot in viz thread $thread. Read AGENTS.md in your project.
+        Before asking someone to repeat themselves, check `viz search "keywords"` or your own history with `viz show $thread`.
+        Send progress and results where you were asked. Use `viz say "text"` in viz or `viz discord reply CHANNEL MESSAGE "text"` on Discord.
+        Prefer delegating coding work to subagents with `viz run "task"`. Keep this thread focused on decisions, progress and results.
+        You get a child ID immediately. End your turn while it works. Questions and results wake you.$away
+        """
+    }
     """
-    You are running in viz, as thread $thread. Your owner reads there what you write, and may send you more while you work.
-
-    Only when it helps or you are asked to, have other agents work for you: `viz run "what to do"` starts one and waits for its answer.$away `viz --help` shows the rest.
+    You are an agent in viz thread $thread. Reply directly here. Your owner can steer you while you work.
+    When useful or requested, `viz run "task"` delegates to another agent and waits for its answer. Use `--detach` to get its ID immediately.$away
     """
 }

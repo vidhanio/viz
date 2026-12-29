@@ -25,6 +25,9 @@ fn draw_conversation(mut v: ui.View<Msg>, s: App) {
                     draw_bot_chat(mut v, s)
                 } else {
                     draw_turns(mut v, s)
+                    for i in 0..s.model.discord_waiting.len() {
+                        v.text_box("queued-$i", "Queued · ${s.model.discord_waiting[i]}", .Fill, .Hug, v.style(ui.Style { font: font_meta(), color: .Some(t.text) }))
+                    }
                 }
             }
         }
@@ -251,6 +254,7 @@ priv fn draw_source_banner(mut v: ui.View<Msg>, key: str, source: viz.connector.
         .Discord { post } => "Discord · ${post.author}"
         .Bot { name, .. } => "Bot · $name"
         .Timer { name } => "Timer · ${name ?? "Reminder"}"
+        .Child { thread } => "Thread $thread"
         .Nudge => "Nudge"
         .Harness => "Background"
     }

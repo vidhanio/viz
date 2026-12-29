@@ -22,13 +22,16 @@ pub struct Workspace {
     stop_orders: Vec<StopOrder> = []
     starts: Vec<Start>
     posts: Vec<Post>
-    /// The bots that can use Discord.
+    connectors: Vec<BotConnectorSpec> = []
+    generation: u64 = 0
+    reconnect: Option<viz.types.BotName> = .None
+    /// Bots whose gateways have reported ready.
     on_discord: Vec<viz.types.BotName>
     /// Per-bot setup/token problems reported by the daemon.
     bot_problems: Map<viz.types.BotName, str> = Map.new()
     /// Whether bots changed in state and need workspace/connector reconciliation.
     bots_dirty: bool = false
-    /// Explicit `IDENTITY.md` / `MEMORY.md` file writes requested via `CreateBot` / `UpdateBot`.
+    /// Explicit `AGENTS.md` file writes requested via `CreateBot` / `UpdateBot`.
     bot_writes: Vec<BotFileWrite> = []
     /// Other machines that threads can work on.
     machines: Vec<viz.types.MachineName>
@@ -48,12 +51,12 @@ pub struct Workspace {
 @derive(Eq, Show)
 pub struct Post { pub bot: viz.types.BotName, pub message: viz.connector.Outgoing }
 
-/// Plaintext files to write into a bot's workspace after a create or update.
+/// An optional description on creation or the whole file on edit.
 @derive(Eq, Show)
 pub struct BotFileWrite {
     pub workspace: str
-    pub identity: Option<str> = .None
-    pub memory: Option<str> = .None
+    pub instructions: str
+    pub creating: bool
 }
 
 /// A turn for a turn runner. `spec` is `None` when the harness began it on its own.
@@ -116,12 +119,6 @@ priv fn harness_same(a: viz.config.Harness, b: viz.config.Harness) -> bool {
 pub fn Workspace.take_bots_dirty(mut w: Workspace) -> bool { std.mem.replace(mut w.bots_dirty, false) }
 
 pub fn Workspace.take_bot_writes(mut w: Workspace) -> Vec<BotFileWrite> { std.mem.take(mut w.bot_writes) }
-
-/// Updates live Discord connection state and per-bot problems after the daemon reconciles bots.
-pub fn Workspace.set_bot_runtime(mut w: Workspace, on_discord: Vec<viz.types.BotName>, problems: Map<viz.types.BotName, str>) {
-    w.on_discord = on_discord.clone()
-    w.bot_problems = problems.clone()
-}
 
 pub fn Workspace.take_starts(mut w: Workspace) -> Vec<Start> { std.mem.take(mut w.starts) }
 
@@ -226,6 +223,7 @@ pub fn Workspace.follow(mut w: Workspace, turn: viz.types.TurnId, step: viz.run.
 pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.transcript.News, now: viz.types.Moment = viz.types.Moment { ms: 0 }) needs { sql.Db, std.Log } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
     let thread = w.live[i].thread
+    let questions = w.live[i].questions.len()
     match news {
         // The owner lets agents work unasked. Only a choice viz can't make for them becomes a question.
         .Permission { id, title, description, choices } => match acp.grant(choices) {
@@ -245,6 +243,9 @@ pub fn Workspace.heard(mut w: Workspace, turn: viz.types.TurnId, news: viz.trans
             return
         }
         _ => {}
+    }
+    if questions == 0 && !w.live[i].questions.is_empty() {
+        viz.store.child_question(thread, now)?
     }
     let places: Vec<u64> = if news is .PlanRemoved(id) && w.is_older(i, id)? { [w.live[i].transcript.note(.Plan { id: .Some(id.clone()), plan: .Items([]) })] }
         else { w.live[i].transcript.apply(news) }
@@ -374,6 +375,7 @@ priv fn Workspace.dispatch(mut w: Workspace, thread: viz.types.ThreadId, prompt:
     let .Refused { why } = w.start(thread, prompt, now)? else { return }
     let turn = prompt.start(thread, now) catch { viz.store.Busy {} => fail sql.Error.Busy, _ => ? }
     viz.store.end_turn(turn, .Failed { error: why.clone() }, now)?
+    if prompt.source is .Some(.Discord { .. }) { w.discord_queue(thread)? }
     w.turn_changed(thread)?
     let bot = viz.store.thread(thread)?.and_then({ move found => found.bot })
     w.tell_person(bot, prompt.source, "I couldn't start: $why")
@@ -457,6 +459,7 @@ fn Workspace.show(w: Workspace, id: viz.types.ThreadId, before: Option<viz.types
         .None => ([], .None)
     }
     .Shown {
+        discord_waiting: if thread.bot is .Some { viz.store.discord_waiting(id)? } else { [] },
         commands: w.callable(id, thread.harness), background: w.background(id, thread.harness), thread, turns, questions, followup,
         has_more: at > 0, turn_count, tool_count, undone: if before is .None { viz.store.undone(id)? } else { 0 },
     }
@@ -487,6 +490,7 @@ fn Workspace.start(mut w: Workspace, id: viz.types.ThreadId, incoming: viz.store
         thread: id, turn, harness: thread.harness.clone(), cwd: thread.cwd.clone(),
         spec: .Some(viz.run.Spec { place: w.place_in(thread, thread.harness, harness, seat), prompt, missed, whole, picks: seat.picks.clone(), first: seat.seen is .None }),
     })
+    if source is .Some(.Discord { .. }) { w.discord_queue(id)? }
     if thread.bot is .Some(bot) && source is .Some(.Discord { post }) && post.why != .Nearby {
         w.posts.push(Post { bot: bot.clone(), message: .Typing { channel: post.channel } })
     }

@@ -57,8 +57,7 @@ pub struct BotFields {
     pub channels: str = ""
     pub schedules: Vec<ScheduleFields> = []
     /// `None` leaves the file alone, as the bot may be writing it.
-    pub identity: Option<str> = .None
-    pub memory: Option<str> = .None
+    pub instructions: Option<str> = .None
 }
 
 /// What stands for the token of `bot` in its form. Nothing for one that is stored, as it is never shown.
@@ -82,7 +81,7 @@ pub fn bot_spec_from_form(f: BotFields) -> std.Result<viz.protocol.BotSpec, str>
         let .Ok(name) = try viz.types.BotName.parse(std.text.trim(f.name)) else { return .Err("Give it a name of letters, digits, - and _") }
         name
     }
-    let spec = viz.protocol.BotSpec { name, enabled: f.enabled, identity: f.identity.clone(), memory: f.memory.clone() }
+    let spec = viz.protocol.BotSpec { name, enabled: f.enabled, instructions: f.instructions.clone() }
     let harness = std.text.trim(f.harness)
     if !harness.is_empty() {
         let .Ok(known) = try viz.types.HarnessName.parse(harness) else { return .Err("$harness is no harness ID") }

@@ -8,6 +8,8 @@ pub enum Why {
     Direct
     /// Tagged the bot, or replied to it.
     Tagged
+    /// An untagged continuation from the person the bot is answering.
+    Followup
     /// Neither, but the bot spoke in the channel a moment ago.
     Nearby
 }
@@ -39,6 +41,7 @@ pub fn Post.heading(p: Post) -> str {
     let why = match p.why {
         .Direct => ""
         .Tagged => ", tagging you"
+        .Followup => ", following up"
         .Nearby => ", not tagging you: it may not be meant for you"
     }
     let lines: Vec<str> = ["[Discord, $place, from $who$why. channel ${p.channel}, message ${p.message}, tag them with <@${p.author_id}>]"]

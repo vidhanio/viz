@@ -46,12 +46,14 @@ pub enum Request {
     SearchHere { query: str }
     /// Persistent bots stored in daemon state.
     Bots
-    /// One bot's operational state plus its live `IDENTITY.md` and `MEMORY.md` from disk.
+    /// One bot's operational state plus its live `AGENTS.md` from disk.
     Bot { name: viz.types.BotName }
     /// Creates a persistent bot, its workspace, thread, schedules, and connector immediately.
     CreateBot { spec: BotSpec }
     /// Updates a persistent bot's settings, workspace files, schedules, and connector live.
     UpdateBot { spec: BotSpec }
+    /// Retry Discord after a portal or credential change.
+    ReconnectBot { name: viz.types.BotName }
     /// Deletes a bot from state and stops its connector. Optionally deletes its thread too.
     DeleteBot { name: viz.types.BotName, delete_thread: bool = false }
 }
@@ -191,6 +193,7 @@ pub enum Reply {
         turns: Vec<PastTurn>
         questions: Vec<Question>
         followup: Option<Written>
+        discord_waiting: Vec<str> = []
         commands: Vec<acp.AvailableCommand> = []
         /// What goes on beside the conversation. `None` if the harness doesn't say.
         background: Option<Vec<Background>> = .None
@@ -230,8 +233,8 @@ pub enum Reply {
     Usage { quotas: Vec<viz.usage.Quota> }
     /// Every bot stored on this daemon.
     Bots { bots: Vec<Bot> }
-    /// One bot's runtime state along with its current `IDENTITY.md` and `MEMORY.md`.
-    Bot { bot: Bot, identity: str, memory: str }
+    /// One bot's runtime state along with its current `AGENTS.md`.
+    Bot { bot: Bot, instructions: str }
     Refused { why: str }
 }
 
@@ -366,6 +369,7 @@ pub enum Event {
     Questions { questions: Vec<Question> }
     /// What waits for the running turn is now this.
     Followup { prompt: Option<Written> }
+    DiscordWaiting { messages: Vec<str> }
     /// The thread's harness can now be called to do these, and nothing else.
     Commands { commands: Vec<acp.AvailableCommand> }
     /// What goes on beside the conversation now. `None` if the harness doesn't say, or is gone.

@@ -144,6 +144,7 @@ priv struct Page {
     turns: Vec<Told>
     questions: Vec<Open>
     waiting: Option<str>
+    discord_waiting: Vec<str>
     background: Option<Vec<viz.protocol.Background>>
 }
 
@@ -366,7 +367,7 @@ fn report(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>) -> str n
             std.json.encode(Settings { harness: harness.clone(), settings: settings_json(settings) })
         }
         .Branches { names } => std.json.encode(Branches { branches: names.clone() })
-        .Shown { thread, turns, questions, followup, has_more, undone, background, .. } => {
+        .Shown { thread, turns, questions, followup, discord_waiting, has_more, undone, background, .. } => {
             let model = viz.session.Model { turns: turns.clone(), undone }
             let now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
             let told: Vec<Told> = []
@@ -380,7 +381,7 @@ fn report(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>) -> str n
             }
             std.json.encode(Page {
                 thread: thread.id, title: thread.title.clone(), older: if has_more && !turns.is_empty() { .Some(turns[0].turn.id) } else { .None },
-                background: background.clone(), turns: told, questions: [open(q) for q in questions], waiting: if followup is .Some(prompt) { .Some(prompt.text.clone()) } else { .None },
+                discord_waiting: discord_waiting.clone(), background: background.clone(), turns: told, questions: [open(q) for q in questions], waiting: if followup is .Some(prompt) { .Some(prompt.text.clone()) } else { .None },
             })
         }
         .Unsent { prompt } => std.json.encode(Unsent { thread, prompt: prompt.text.clone() })
@@ -422,7 +423,7 @@ fn report(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>) -> str n
             provider: q.provider.as_str().clone(), group: q.group.clone(), five_hour: window(q.five_hour), weekly: window(q.weekly), monthly: window(q.monthly), updated_ms: q.updated_at.ms,
         } for q in quotas] })
         .Bots { bots } => std.json.encode(BotsReport { bots: bots.clone() })
-        .Bot { bot, identity, memory } => std.json.encode(BotReport { bot: bot.clone(), identity: identity.clone(), memory: memory.clone() })
+        .Bot { bot, instructions } => std.json.encode(BotReport { bot: bot.clone(), instructions: instructions.clone() })
         .Refused { why } => fail no(why)
         // No command gets these: one machine asks another, and `discord` waits for how it went.
         .Found { .. } | .Calling { .. } => std.json.encode(Nothing {})
@@ -433,4 +434,4 @@ fn report(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>) -> str n
 priv struct BotsReport { bots: Vec<viz.protocol.Bot> }
 
 @derive(std.Json)
-priv struct BotReport { bot: viz.protocol.Bot, identity: str, memory: str }
+priv struct BotReport { bot: viz.protocol.Bot, instructions: str }

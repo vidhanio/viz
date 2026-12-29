@@ -10,6 +10,8 @@ pub const SETTLE_MS: i64 = 400
 pub struct Lane {
     /// What to ask next. It waits until a tool batch settles, or the turn ends.
     followup: Option<viz.protocol.Written> = .None
+    /// A directed Discord message waits in the inbox, independently of the editable follow-up.
+    discord: bool = false
     /// When the last tool finished and no other has started yet.
     rested_at: Option<viz.types.Moment> = .None
     /// Another tool started before what waits could go in. That happens to it once.
@@ -31,11 +33,11 @@ pub fn Lane.take_back(mut lane: Lane) -> Option<viz.protocol.Written> {
 pub fn Lane.stop(mut lane: Lane) -> bool { !std.mem.replace(mut lane.stopping, true) }
 
 /// Makes way for what is waiting, if anything is. Returns whether the turn still has to be told to stop.
-pub fn Lane.hurry(mut lane: Lane) -> bool { lane.followup is .Some && lane.stop() }
+pub fn Lane.hurry(mut lane: Lane) -> bool { (lane.followup is .Some || lane.discord) && lane.stop() }
 
 /// A tool is now running, so any settle window from an earlier tool is over.
 pub fn Lane.note_busy(mut lane: Lane) {
-    if lane.rested_at.take() is .Some && lane.followup is .Some { lane.passed_over = true }
+    if lane.rested_at.take() is .Some && (lane.followup is .Some || lane.discord) { lane.passed_over = true }
 }
 
 /// No tool is running after a tool finished at `now`. Returns whether the turn should be stopped at once: a model that is quick

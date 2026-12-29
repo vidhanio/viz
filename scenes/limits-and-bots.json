@@ -55,15 +55,13 @@
     "bots": [
       {
         "name": "nova",
-        "identity": "# Nova\nI track releases.",
-        "memory": "Atlas ships on Fridays.",
+        "instructions": "# Nova\nI track releases.\nAtlas ships on Fridays.",
         "schedules": [{ "name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes" }]
       },
       {
         "name": "keeper",
         "enabled": false,
-        "identity": "# Keeper\nI maintain the archive.",
-        "memory": "Retain snapshots for 30 days.",
+        "instructions": "# Keeper\nI maintain the archive.\nRetain snapshots for 30 days.",
         "schedules": [{ "name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes" }]
       }
     ],
@@ -78,7 +76,7 @@
     { "do": "shot", "name": "02-bot" },
     { "do": "click", "name": "Edit bot", "only": "desktop" },
     { "do": "click", "name": "Edit", "only": "tui" },
-    { "do": "see", "text": "MEMORY.md" },
+    { "do": "see", "text": "AGENTS.md" },
     { "do": "shot", "name": "03-edit" },
     { "do": "theme", "dark": false },
     { "do": "shot", "name": "04-light" },

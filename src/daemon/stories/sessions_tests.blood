@@ -177,7 +177,7 @@ test "a cold harness answers settings live and creates tuned threads in one step
             let _ = sh("send $id brief")?
             settle()
             let told = sh("show $id --brief")?
-            assert told.contains("You are running in viz, as thread $id.") && told.contains("Only when it helps or you are asked to") && told.contains("`viz run")
+            assert told.contains("You are an agent in viz thread $id.") && told.contains("Reply directly here") && told.contains("`viz run")
         }
     }
 }

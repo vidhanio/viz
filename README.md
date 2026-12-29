@@ -7,7 +7,9 @@ Use the native desktop app (`viz desktop`), terminal UI (`viz`), and CLI against
 
 On Linux, `nix build` produces `result/bin/viz`, with the compiler from
 [blood-nix](https://github.com/grisetio/blood-nix). In the dev shell you can also run
-`blood build viz.main -o ./viz`. This example assumes `dsh` is installed for ACP; viz finds it on `PATH`.
+`blood build viz.main -o ./viz`. Downstream flakes should keep viz’s `blood-nix` pin unless their compiler supports the Blood version in `package.lock`.
+
+This example assumes `dsh` is installed for ACP; viz finds it on `PATH`.
 
 ```sh
 nix build
@@ -177,9 +179,9 @@ system prompt over ACP, such as Claude and Codex, get it there. Others read it a
 
 ## Agents and scripts
 
-`viz run "prompt"` starts a thread, gives it the prompt, waits and prints the answer. It takes `viz new`'s options,
-`--detach` to only start it, and `--timeout 10m`. The thread is called after the prompt until its harness names it, and its
-number goes to stderr at once.
+`viz run "prompt"` starts a thread and gives it the prompt. In a shell or a regular agent it prints the thread number
+to stderr, waits and prints the answer. It takes `viz new`'s options and `--timeout 10m`. With `--detach` or inside
+a [bot](#bots), it prints the thread number to stdout and returns immediately.
 
 ```sh
 viz run "Fix the login test"
@@ -456,17 +458,40 @@ A bot is a named thread with a home and one conversation across viz and Discord.
 either workspace. It is ready at once, without a restart. Leave out the Discord options to use it only inside viz.
 
 ```sh
-viz bot new ava --harness dsh --identity "You are Ava. You look after the build." \
+viz bot new ava --harness dsh --description "You look after the build." \
   --schedule "morning=0 9 * * *=What broke overnight?" \
   --discord-token-file /run/secrets/ava --discord-user 198273645091827364 --discord-channel 1319482207996870718
 ```
 
-`viz bot show`, `edit` and `delete` do the rest.
+Each bot has a Git project in `$VIZ_STATE/bots/NAME` or the directory you choose with `--workspace`.
+A new project starts with one `AGENTS.md`. It introduces viz, gives examples of how to talk to people and agents,
+and puts the description under `## Identity`. The bot can edit the whole file and commit its changes.
+`viz bot show ava` reads it from disk. `viz bot edit ava --instructions "..."` replaces the whole file.
+Changing settings leaves it alone. A project that already has `AGENTS.md` keeps it.
+
+Inside a bot, `viz run "check the build"` returns the child ID immediately. The bot can end its turn and take more
+messages. A question or the end of a child turn wakes it, even for `viz run --on laptop --dir /repo "check the build"`.
+Bots are encouraged to delegate coding work so the edits and test output stay in the child thread.
+Use `viz show ID --brief` to review the result, `viz answer` to answer a question and `viz send` to continue.
+In a shell or a regular agent, `viz run` waits unless you give `--detach`.
+
+### Discord setup
+
+Before creating the bot, open its app in the [Discord Developer Portal](https://discord.com/developers/applications).
+On the Bot page enable Message Content Intent and save. Keep the token outside the project.
+Use [Guild Install with the bot scope](https://docs.discord.com/developers/quick-start/getting-started)
+in a server you share. For one-to-one DMs, give viz only `--discord-user` and open a DM with the bot.
+For server conversations, also give `--discord-channel` and grant the bot permission to view that channel,
+read history and send messages. viz listens for messages. It has no slash commands for User Install or group DMs.
+
+`viz bots` and `viz bot show ava` report gateway failures. After fixing the portal settings, run
+`viz bot reconnect ava` or choose **Reconnect Discord** in the bot inspector.
 
 Each connected bot uses its own Discord app with Message Content Intent enabled. Server messages need both
 an allowed user and an allowed channel. DMs require an allowed user. Tags and replies wake the bot even with
-the reply ping off. Other messages from you wake it if it spoke in the previous five messages. Other viz bots
-can tag or reply to it. After twenty consecutive bot messages the bots wait for a person.
+the reply ping off. While it is answering you, you can follow up in the same channel without tagging it again.
+Other messages from you wake it if it spoke in the previous five messages. Other viz bots can tag or reply
+to it. After twenty consecutive bot messages the bots wait for a person.
 
 A bot's thread reads like a chat. It shows your messages, what the bot sends you with `viz say`, and a dim row for each thing it
 heard or did elsewhere. Everything else it writes is a note to itself: Ctrl+T (`/details`) shows that too, with its tools and
@@ -482,8 +507,10 @@ changes. A bot that ends its turn without answering you is reminded once. All it
 | `viz discord read CHANNEL --last 20` | Read channel history, oldest first |
 | `viz search build` | Search saved prompts and entries, on every machine |
 
-Messages to a busy bot wait in SQLite. When the daemon stops, queued and running work remains in the
-transcript as interrupted turns. You choose which ones to retry.
+A DM, tag or reply from a person can steer a busy bot. The chat shows pending messages while a tool finishes.
+Each message keeps its original Discord reply address. Messages from other conversations wait their turn in SQLite.
+When the daemon stops, queued and running work remains in the transcript as interrupted turns. You choose which
+ones to retry.
 
 Use Discord's own numeric IDs. `viz show` includes the source, channel and message links. Quotes and requested
 history can include strangers' words, marked as untrusted. Only give trusted people access to a bot that runs

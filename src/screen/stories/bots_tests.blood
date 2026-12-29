@@ -12,7 +12,7 @@ test "screen makes a bot, edits who it is, pauses it and deletes it, all without
             // The list has a way to make one before there are any.
             assert_shows(mut s, ["Bots", "+ New"])
             let _ = dispatch(mut s, s.receive(.Bot(.New)))
-            assert_shows(mut s, ["New bot", "Letters, digits", "IDENTITY.md", "MEMORY.md", "Discord token", "ctrl+s"])
+            assert_shows(mut s, ["New bot", "Letters, digits", "Description", "Discord token", "ctrl+s"])
 
             // It says what is wrong and keeps what was typed.
             write(mut s, "no spaces")
@@ -31,20 +31,25 @@ test "screen makes a bot, edits who it is, pauses it and deletes it, all without
             act(mut s, 's', terminal.MOD_CTRL)
             watch(mut s)
             assert s.bots.form is .None && s.toast == .Some(.Good("Created ava"))
-            let .Bot { bot, identity, .. } = viz.client.Daemon.ask(.Bot { name: viz.types.BotName.new("ava") })? else { fail std.NotFound {} }
-            assert std.text.trim(identity) == "# Ava\nShe helps."
+            let .Bot { bot, instructions, .. } = viz.client.Daemon.ask(.Bot { name: viz.types.BotName.new("ava") })? else { fail std.NotFound {} }
+            assert instructions.contains("# Ava\nShe helps.")
             assert bot.schedules[0].prompt == "Say hello\nand how" && bot.enabled
 
             // Its thread is open, with who it is beside it, and what was being written waits where it was.
             assert s.model.active == bot.thread && s.local_bot() is .Some(_)
-            assert_shows(mut s, ["IDENTITY.md", "She helps.", "MEMORY.md", "daily", "0 9 * * *", "Enabled", "‖ Pause"])
+            assert_shows(mut s, ["AGENTS.md", "She helps.", "daily", "0 9 * * *", "Enabled", "‖ Pause"])
             assert !s.editor.text().contains("ava")
+            let .Some(thread) = bot.thread else { fail std.NotFound {} }
+            let _ = dispatch(mut s, s.receive(news_for_screen(.Changed(.In { thread, event: .DiscordWaiting { messages: ["Discord DM · Vee: check again"] } }))))
+            assert_shows(mut s, ["Queued", "check again"])
+            let _ = dispatch(mut s, s.receive(news_for_screen(.Changed(.In { thread, event: .DiscordWaiting { messages: [] } }))))
+            assert_hides(mut s, ["check again"])
 
             // What it writes about itself meanwhile shows, and isn't undone by a form that left it alone.
-            std.sys.write_text("${bot.workspace}/MEMORY.md", "Likes tea.")?
+            std.sys.write_text("${bot.workspace}/AGENTS.md", "Likes tea.")?
             say(mut s, "/edit-bot")
             assert_shows(mut s, ["Edit ava", "Likes tea."])
-            std.sys.write_text("${bot.workspace}/MEMORY.md", "Likes coffee.")?
+            std.sys.write_text("${bot.workspace}/AGENTS.md", "Likes coffee.")?
             act(mut s, terminal.KEY_TAB)
             act(mut s, ' ')
             assert_shows(mut s, ["[ ] Paused"])
@@ -53,7 +58,7 @@ test "screen makes a bot, edits who it is, pauses it and deletes it, all without
             assert_shows(mut s, ["Not saved. Esc again leaves it"])
             act(mut s, 's', terminal.MOD_CTRL)
             watch(mut s)
-            assert s.toast == .Some(.Good("Saved ava")) && std.sys.Fs.read_text("${bot.workspace}/MEMORY.md")? == "Likes coffee."
+            assert s.toast == .Some(.Good("Saved ava")) && std.sys.Fs.read_text("${bot.workspace}/AGENTS.md")? == "Likes coffee."
             assert_shows(mut s, ["Paused", "› Resume", "Likes coffee."])
             say(mut s, "/pause-bot")
             watch(mut s)
@@ -68,7 +73,7 @@ test "screen makes a bot, edits who it is, pauses it and deletes it, all without
             say(mut s, "/delete-bot")
             act(mut s, 'y')
             watch(mut s)
-            assert s.bots.all.is_empty() && s.bots.page is .None && std.sys.Fs.exists("${bot.workspace}/IDENTITY.md")?
+            assert s.bots.all.is_empty() && s.bots.page is .None && std.sys.Fs.exists("${bot.workspace}/AGENTS.md")?
         }
     }
 }

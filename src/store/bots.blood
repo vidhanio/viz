@@ -90,3 +90,18 @@ pub fn update_bot(entry: StoredBot) -> bool needs { sql.Db } fails { sql.Error }
 pub fn delete_bot(name: viz.types.BotName) -> bool needs { sql.Db } fails { sql.Error } {
     sql"DELETE FROM bots WHERE name = $name".exec()? > 0
 }
+
+/// Only the machine with the parent bot delivers a child update. Use its local ID in the prompt.
+fn child_notice(child: viz.types.ThreadId, message: str, now: viz.types.Moment) -> sql.Query {
+    let source = std.json.encode(viz.connector.Source.Child { thread: child })
+    sql"""
+        INSERT INTO inbox (thread, prompt, source, received_at, priority)
+        SELECT parent.id, $message, $source, $now, 0 FROM threads c
+        JOIN threads parent ON parent.id = c.parent JOIN bots b ON b.name = parent.bot
+        WHERE c.id = $child AND b.enabled AND NOT EXISTS (SELECT 1 FROM away WHERE thread = parent.id)
+    """
+}
+
+pub fn child_question(thread: viz.types.ThreadId, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let _ = child_notice(thread, "needs an answer", now).exec()?
+}

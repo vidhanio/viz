@@ -38,12 +38,11 @@ pub fn main() -> u8 {
                 let watchdog = systemd.watchdog_from_env()
                 let activated = systemd.take_first_unix_listener()?
                 let environment = systemd.strip_env(std.sys.Env.snapshot())
-                let program = own_path()
                 provide { systemd.Notify.Live(notify_socket, watchdog), std.sys.Env.Fixed(move environment) } {
                     if journald {
-                        provide { systemd.JournalStderr(.Info) } { serve(program, data, socket, move activated)? }
+                        provide { systemd.JournalStderr(.Info) } { serve(data, socket, move activated)? }
                     } else {
-                        provide { log.Stderr(.{}) } { serve(program, data, socket, move activated)? }
+                        provide { log.Stderr(.{}) } { serve(data, socket, move activated)? }
                     }
                 }
                 return 0
@@ -163,14 +162,6 @@ priv fn config_path() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$config/viz/config.toml"
 }
 
-/// Where this program is, for bots to run it by.
-fn own_path() -> str needs { std.sys.Env, std.sys.Fs } {
-    let .Some(bytes) = std.os.argv0_bytes() else { return "viz" }
-    let name = bytes.into_str_lossy()
-    let found = std.sys.which(name, .BinaryOnly) ?? name
-    (try std.path.resolve(found)).ok() ?? found
-}
-
 /// The thread whose harness ran this program.
 priv fn own_thread() -> Option<viz.types.ThreadId> needs { std.sys.Env } {
     let .Some(id) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
@@ -178,7 +169,7 @@ priv fn own_thread() -> Option<viz.types.ThreadId> needs { std.sys.Env } {
     .Some(viz.types.ThreadId.new(raw))
 }
 
-priv fn serve(program: str, dir: str, socket: str, move activated: Option<std.os.Fd>)
+priv fn serve(dir: str, socket: str, move activated: Option<std.os.Fd>)
     needs {
         http.Tls, systemd.Notify, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net,
         std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -211,7 +202,7 @@ priv fn serve(program: str, dir: str, socket: str, move activated: Option<std.os
         }
         provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
             viz.store.migrate()?
-            let places = viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, program: program.clone(), config: cfg_path }
+            let places = viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, config: cfg_path }
             viz.daemon.serve(places, config, viz.usage.Source {}, std.mem.replace(mut pending, .None))?
         }
         viz.journal.write(.Info, .Daemon, "stopped")

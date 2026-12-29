@@ -49,8 +49,6 @@ pub struct Places {
     pub data: str
     /// Where the ways to other machines are kept.
     pub room: str
-    /// What bots run to reach viz.
-    pub program: str
     /// Config file reloaded on `SIGHUP`, if any.
     pub config: str = ""
 }
@@ -145,7 +143,7 @@ pub fn serve(
             .None => http.BoundServer.bind_unix(places.socket, move server_cfg)?
         }
         defer handle.release()
-        provide { OpenDesk(config, places.program, places.data, bot_hub, checks, notes, wake_probe, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
+        provide { OpenDesk(config, places.data, bot_hub, checks, notes, wake_probe, zone, handle), Links.Ssh(config.machines, places.room), Counter(jobs) } {
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
                 defer {
@@ -420,7 +418,8 @@ fn wrap_up(
 /// Tells the workspace what a connector had to say.
 fn heed(mut w: viz.workspace.Workspace, note: viz.connector.Note) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     match note {
-        .Message { bot, text, source } => w.deliver_to(bot, text, source, now())?
+        .Gateway { bot, generation, problem } => w.gateway(bot, generation, problem)
+        .Message { bot, text, post, unaddressed } => w.deliver_to(bot, text, post, unaddressed, now())?
         .Did { call, outcome } => w.did(call, outcome)?
         // Whoever asked looks at the timers next anyway.
         .TimersChanged => {}

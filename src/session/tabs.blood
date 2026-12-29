@@ -23,6 +23,7 @@ pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, said: viz.pr
     s.stopping = .None
     s.questions.clear()
     s.followup = .None
+    s.discord_waiting.clear()
     s.commands.clear()
     s.background = .None
     s.active = next

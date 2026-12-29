@@ -86,7 +86,7 @@ test "every reply has its own shape" {
             (.Branches { names: [viz.types.BranchName.new("main")] }, r#"{"branches":["main"]}"#),
             (.Shown { thread: thread(7, .Some(.Completed)), turns: [eventful], questions: [], followup: .None, has_more: true, turn_count: 2, tool_count: 0, undone: 0,
                 background: .Some([viz.protocol.Background { kind: .Terminal, id: "t", title: "build", started_at: viz.types.Moment { ms: 500 }, can_stop: true }]) },
-                r#"{"thread":7,"title":"Fix login","older":31,"turns":[{"turn":31,"prompt":"go","status":"completed","reply":"Done.","error":null,"tools":0,"seconds":312,"events":["Compaction cut off","Moved to desk"]}],"questions":[],"waiting":null,"background":[{"kind":"terminal","id":"t","title":"build","started_at":500,"can_stop":true}]}"#),
+                r#"{"thread":7,"title":"Fix login","older":31,"turns":[{"turn":31,"prompt":"go","status":"completed","reply":"Done.","error":null,"tools":0,"seconds":312,"events":["Compaction cut off","Moved to desk"]}],"questions":[],"waiting":null,"discord_waiting":[],"background":[{"kind":"terminal","id":"t","title":"build","started_at":500,"can_stop":true}]}"#),
             (.Unsent { prompt: viz.protocol.Written.plain("also this") }, r#"{"thread":7,"prompt":"also this"}"#),
             (.Undone { prompt: viz.protocol.Written.plain("go"), restored }, r#"{"thread":7,"prompt":"go","files":[{"path":"a","fate":"modified","added":1,"removed":1,"binary":false}],"unknown":0}"#),
             (.Diff { change: viz.change.Change { files: [file], patch: "p\n" } },

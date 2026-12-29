@@ -42,7 +42,7 @@ fn Workspace.add(mut w: Workspace, i: u64, prompt: viz.protocol.Written, hurry: 
 
 /// Cuts the turn off for what is waiting, if anything is.
 fn Workspace.hurry(mut w: Workspace, i: u64) {
-    if w.live[i].lane.followup is .Some { w.live[i].cancel() }
+    if w.live[i].lane.followup is .Some || w.live[i].lane.discord { w.live[i].cancel() }
 }
 
 /// Tells the turn to stop, as often as the owner says so. A harness that heard it before loses nothing by hearing it again, and
@@ -65,7 +65,7 @@ pub struct Standing {
 /// How the thread's turn stands, for the log. `None` if it has no turn.
 pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<Standing> {
     let live = w.live[w.find(thread) ?? return .None]
-    .Some(Standing { turn: live.turn, told: live.lane.stopping, prompt_waits: live.lane.followup is .Some, tool_runs: !live.transcript.at_rest() })
+    .Some(Standing { turn: live.turn, told: live.lane.stopping, prompt_waits: live.lane.followup is .Some || live.lane.discord, tool_runs: !live.transcript.at_rest() })
 }
 
 fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<viz.protocol.Written> needs { sql.Db } fails { sql.Error } {

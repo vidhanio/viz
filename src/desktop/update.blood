@@ -416,10 +416,10 @@ priv fn App.accept(mut s: App, request: viz.protocol.Request, reply: viz.protoco
                 else { s.reload_bot(name.clone()) }
             }
         }
-        .Bot { bot, identity, memory } => {
+        .Bot { bot, instructions } => {
             if request is .Bot { .. } {
                 if s.bot_name == .Some(bot.name.clone()) && !s.bot_modal {
-                    s.bot_form = .Some(BotForm.from_bot(bot, identity, memory))
+                    s.bot_form = .Some(BotForm.from_bot(bot, instructions))
                 }
             } else {
                 s.bot_modal = false

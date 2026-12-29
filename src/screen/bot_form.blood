@@ -2,12 +2,12 @@
 namespace viz.screen
 
 @derive(Copy, Eq, Show)
-enum BotField { Name, Harness, Status, Workspace, Token, Users, Channels, Schedules, Identity, Memory }
+enum BotField { Name, Harness, Status, Workspace, Token, Users, Channels, Schedules, Instructions }
 
 priv fn BotField.label(f: BotField) -> str {
     match f {
         .Name => "Name", .Harness => "Harness", .Status => "Status", .Workspace => "Workspace", .Token => "Discord token", .Users => "Discord users"
-        .Channels => "Channels", .Schedules => "Schedules", .Identity => "IDENTITY.md", .Memory => "MEMORY.md"
+        .Channels => "Channels", .Schedules => "Schedules", .Instructions => "AGENTS.md"
     }
 }
 
@@ -20,14 +20,13 @@ priv fn BotField.hint(f: BotField, kept: bool) -> str {
         .Users => "IDs of those it answers, with commas"
         .Channels => "IDs of channels it reads, with commas"
         .Schedules => "daily = 0 9 * * * = What to do"
-        .Identity => "Who it is and how it works"
-        .Memory => "What it should remember"
+        .Instructions => "Who it is and how it works"
         .Harness | .Status => ""
     }
 }
 
 /// Whether it has rows of its own. The others are one row, and are picked from or typed.
-priv fn BotField.is_long(f: BotField) -> bool { f is .Schedules | .Identity | .Memory }
+priv fn BotField.is_long(f: BotField) -> bool { f is .Schedules | .Instructions }
 
 struct BotEntry { field: BotField, input: tui.TextInputState, was: str }
 
@@ -52,12 +51,12 @@ priv fn entry(field: BotField, text: str = "") -> BotEntry {
 
 /// A form for a bot that isn't there yet.
 fn BotForm.blank(harnesses: Vec<viz.types.HarnessName>, harness: u64) -> BotForm {
-    let fields: [BotField; 10] = [.Name, .Harness, .Status, .Workspace, .Token, .Users, .Channels, .Schedules, .Identity, .Memory]
+    let fields: [BotField; 9] = [.Name, .Harness, .Status, .Workspace, .Token, .Users, .Channels, .Schedules, .Instructions]
     BotForm { entries: [entry(field) for field in fields], harnesses: harnesses.clone(), harness }
 }
 
 /// A form for `bot` as it is now. A bot keeps its name.
-fn BotForm.of(bot: viz.protocol.Bot, identity: str, memory: str, harnesses: Vec<viz.types.HarnessName>) -> BotForm {
+fn BotForm.of(bot: viz.protocol.Bot, instructions: str, harnesses: Vec<viz.types.HarnessName>) -> BotForm {
     let all = harnesses.clone()
     if !all.contains(bot.harness) { all.push(bot.harness.clone()) }
     BotForm {
@@ -65,7 +64,7 @@ fn BotForm.of(bot: viz.protocol.Bot, identity: str, memory: str, harnesses: Vec<
         entries: [
             entry(.Harness), entry(.Status), entry(.Workspace, bot.workspace), entry(.Token, viz.session.client.token_text(bot)),
             entry(.Users, viz.session.client.users_text(bot)), entry(.Channels, viz.session.client.channels_text(bot)),
-            entry(.Schedules, std.text.join([schedule_line(one) for one in bot.schedules], "\n")), entry(.Identity, identity), entry(.Memory, memory),
+            entry(.Schedules, std.text.join([schedule_line(one) for one in bot.schedules], "\n")), entry(.Instructions, instructions),
         ]
     }
 }
@@ -100,8 +99,7 @@ fn BotForm.spec(f: BotForm) -> std.Result<viz.protocol.BotSpec, str> {
     viz.session.client.bot_spec_from_form(viz.session.client.BotFields {
         original: f.original.clone(), name: f.text(.Name), harness: if f.harness < f.harnesses.len() { "${f.harnesses[f.harness]}" } else { "" }
         workspace: f.text(.Workspace), enabled: f.enabled, token: f.text(.Token), users: f.text(.Users), channels: f.text(.Channels), schedules
-        identity: if f.changed(.Identity) { .Some(f.text(.Identity)) } else { .None }
-        memory: if f.changed(.Memory) { .Some(f.text(.Memory)) } else { .None }
+        instructions: if f.changed(.Instructions) { .Some(f.text(.Instructions)) } else { .None }
     })
 }
 
@@ -262,7 +260,7 @@ priv fn BotForm.draw_field(mut f: BotForm, mut v: tui.View<Msg>, i: u64, inner: 
     let ground = if here { v.theme.selected } else { v.theme.overlay }
     v.row_keyed("field-$i", width: .Fill, height: cells(1), background: ground, hover_background: v.theme.selected) { v =>
         v.text(if here { "› " } else { "  " }, foreground: ink(v, .Accent), background: ground)
-        v.text(field.label(), width: cells(FIELD), foreground: ink(v, if here { .Accent } else { .Quiet }), bold: here)
+        v.text(if field is .Instructions && f.original is .None { "Description" } else { field.label() }, width: cells(FIELD), foreground: ink(v, if here { .Accent } else { .Quiet }), bold: here)
         match field {
             .Harness => label(mut v, if f.harness < f.harnesses.len() { "${if here { "‹ " } else { "" }}${f.harnesses[f.harness]}${if here { " ›" } else { "" }}" } else { "Default" }, .Text)
             .Status => label(mut v, if f.enabled { "[✓] Enabled" } else { "[ ] Paused" }, if f.enabled { .Ok } else { .Quiet })

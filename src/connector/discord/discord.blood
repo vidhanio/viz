@@ -17,7 +17,7 @@ fn Crew.ids(c: Crew) -> Vec<discord.UserId> { [bot.1 for bot in c.bots] }
 
 /// Runs the bot called `name` until `outgoing` closes or Discord closes the gateway fatally.
 pub fn run(
-    name: viz.types.BotName, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
+    name: viz.types.BotName, generation: u64, config: Config, crew: std.sync.Shared<std.sync.Mutex<Crew>>, outgoing: std.sync.Channel<viz.connector.Outgoing>,
     notes: std.sync.Channel<viz.connector.Note>,
 ) -> discord.Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, std.Log } {
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
@@ -28,15 +28,20 @@ pub fn run(
             let intents = discord.Intents { guild_messages: true, direct_messages: true, message_content: true }
             let stopped = discord.run(config.token, intents, stop, config.gateway) { event =>
                 if event is .Ready { me } { join(crew, name, me) }
+                if event is .Ready { .. } | .Resumed {
+                    let _ = notes.send(.Gateway { bot: name.clone(), generation, problem: .None })
+                }
                 if ear.hear(event, known(crew)) is .Some(note) { let _ = notes.send(note.clone()) }
             }
             // Whoever is waiting on a call still gets an answer.
+            outgoing.close()
             stop.store(true, std.sync.Ordering.Release)
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move hand)
             if stopped is .Fatal { reason } {
                 viz.journal.write(.Error, .Bot, "Discord turned it away", [log.OwnedField.str("bot", "$name"), log.OwnedField.str("why", "$reason")])
-                refuse_calls(outgoing, notes, "$reason")
+                let _ = notes.send(.Gateway { bot: name.clone(), generation, problem: .Some("$reason") })
             }
+            while outgoing.try_recv() is .Ok(next) { reject(next, notes, "Discord disconnected") }
             stopped
         }
     }
@@ -63,10 +68,7 @@ priv fn work(
     }
 }
 
-priv fn refuse_calls(
-    outgoing: std.sync.Channel<viz.connector.Outgoing>, notes: std.sync.Channel<viz.connector.Note>, why: str,
-) {
-    while (try outgoing.recv()) is .Ok(next) {
-        if next is .Do(call) && answer(call, failed(why)) is .Some(note) { let _ = notes.send(note.clone()) }
-    }
+/// Never leave a caller waiting on a closed mailbox.
+pub fn reject(next: viz.connector.Outgoing, notes: std.sync.Channel<viz.connector.Note>, why: str) {
+    if next is .Do(call) && answer(call, failed(why)) is .Some(note) { let _ = notes.send(note.clone()) }
 }

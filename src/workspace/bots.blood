@@ -2,12 +2,28 @@
 namespace viz.workspace
 
 /// Gives a bot a message from outside viz. One that is disabled or removed hears nothing.
-pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: str, source: viz.connector.Source, now: viz.types.Moment)
+pub fn Workspace.deliver_to(mut w: Workspace, bot: viz.types.BotName, prompt: str, post: viz.connector.discord.Post, unaddressed: bool, now: viz.types.Moment)
     needs { sql.Db } fails { sql.Error }
 {
     let .Some(stored) = viz.store.bot(bot)? else { return }
     if !stored.enabled { return }
-    if viz.store.bot_thread(bot)? is .Some(thread) { w.deliver(thread.id, prompt, .Some(source.clone()), now)? }
+    let .Some(thread) = viz.store.bot_thread(bot)? else { return }
+    let active = w.find(thread.id)
+    let same = active is .Some(i) && w.live[i].source is .Some(.Discord { post: earlier })
+        && earlier.why != .Nearby && earlier.channel == post.channel && earlier.author_id == post.author_id
+    if post.why == .Followup && !same { return }
+    let why = if same && unaddressed && post.why == .Nearby { viz.connector.discord.Why.Followup } else { post.why }
+    let source = viz.connector.Source.Discord { post: viz.connector.discord.Post { why, ..post.clone() } }
+    w.deliver(thread.id, prompt, .Some(source.clone()), now)?
+    w.discord_queue(thread.id)?
+    let .Some(i) = active else { return }
+    if source.from_person() is .None || (!same && w.live[i].source is .Some(.Discord { .. })) { return }
+    w.live[i].lane.discord = true
+    if w.live[i].transcript.at_rest() && w.live[i].lane.hurry() { w.live[i].commands.push(.Cancel) }
+}
+
+fn Workspace.discord_queue(mut w: Workspace, thread: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    w.updates.push(.In { thread, event: .DiscordWaiting { messages: viz.store.discord_waiting(thread)? } })
 }
 
 /// Shows the owner what the bot says. It is kept with the turn it was said in, so there has to be one.
@@ -46,6 +62,7 @@ fn Workspace.call(mut w: Workspace, thread: viz.types.ThreadId, action: viz.conn
 {
     let .Some(found) = viz.store.thread(thread)? else { return refused("there is no thread $thread") }
     let .Some(bot) = found.bot else { return refused("only bots can use Discord") }
+    if w.bot_problems.get_cloned(bot) is .Some(why) { return refused(why) }
     if !w.on_discord.contains(bot) { return refused("$bot is not on Discord") }
     w.last_call = w.last_call.next()
     let call = w.last_call
@@ -115,10 +132,10 @@ fn Workspace.list_bots(w: Workspace) -> viz.protocol.Reply needs { sql.Db } fail
     .Bots { bots: out }
 }
 
-/// Looks up one bot by name; the daemon populates `identity` and `memory` from its workspace on disk.
+/// Looks up one bot by name; the daemon populates `instructions` from its workspace on disk.
 fn Workspace.get_bot(w: Workspace, name: viz.types.BotName) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     let .Some(stored) = viz.store.bot(name)? else { return refused("no bot is called $name") }
-    .Bot { bot: w.bot_view(stored)?, identity: "", memory: "" }
+    .Bot { bot: w.bot_view(stored)?, instructions: "" }
 }
 
 priv fn Workspace.pick_bot_harness(w: Workspace, named: Option<viz.types.HarnessName>) -> std.Result<viz.types.HarnessName, str> {
@@ -224,14 +241,14 @@ fn Workspace.create_bot(mut w: Workspace, spec: viz.protocol.BotSpec, now: viz.t
         }, now)?
     }
     reconcile_bot_schedules(thread, stored.enabled, stored.schedules, w.zone, now)?
-    if spec.identity is .Some || spec.memory is .Some {
-        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), identity: spec.identity.clone(), memory: spec.memory.clone() })
+    if spec.instructions is .Some(text) {
+        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), instructions: text.clone(), creating: true })
     }
     w.bots_dirty = true
     w.thread_changed(thread)?
     w.timers_changed()
     w.updates.push(.Bots)
-    .Bot { bot: w.bot_view(stored)?, identity: "", memory: "" }
+    .Bot { bot: w.bot_view(stored)?, instructions: "" }
 }
 
 /// Updates an existing bot's operational state, workspace files, schedules, and thread.
@@ -291,14 +308,14 @@ fn Workspace.update_bot(mut w: Workspace, spec: viz.protocol.BotSpec, now: viz.t
         }, now)?
     }
     reconcile_bot_schedules(thread, updated.enabled, updated.schedules, w.zone, now)?
-    if spec.identity is .Some || spec.memory is .Some {
-        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), identity: spec.identity.clone(), memory: spec.memory.clone() })
+    if spec.instructions is .Some(text) {
+        w.bot_writes.push(BotFileWrite { workspace: workspace.clone(), instructions: text.clone(), creating: false })
     }
     w.bots_dirty = true
     w.thread_changed(thread)?
     w.timers_changed()
     w.updates.push(.Bots)
-    .Bot { bot: w.bot_view(updated)?, identity: "", memory: "" }
+    .Bot { bot: w.bot_view(updated)?, instructions: "" }
 }
 
 /// Deletes a bot from state, cancels its schedules, and detaches or deletes its thread.
@@ -320,6 +337,64 @@ fn Workspace.delete_bot(mut w: Workspace, name: viz.types.BotName, delete_thread
     }
     w.bots_dirty = true
     w.timers_changed()
+    w.updates.push(.Bots)
+    .Done
+}
+
+/// One resolved Discord connector ready to run in `run_bot_hub`.
+pub struct BotConnectorSpec {
+    pub name: viz.types.BotName
+    pub generation: u64 = 0
+    pub config: viz.connector.discord.Config
+}
+
+priv fn connector_same(a: viz.connector.discord.Config, b: viz.connector.discord.Config) -> bool {
+    a.token.expose() == b.token.expose()
+        && a.users == b.users
+        && a.channels == b.channels
+        && a.gateway == b.gateway
+        && a.api == b.api
+}
+
+/// Retain status only while the same connector is running. Ignore late reports from retired connections.
+pub fn Workspace.set_bot_runtime(mut w: Workspace, move specs: Vec<BotConnectorSpec>, move problems: Map<viz.types.BotName, str>) -> Vec<BotConnectorSpec> {
+    let connected: Vec<viz.types.BotName> = []
+    for i in 0..specs.len() {
+        let name = specs[i].name.clone()
+        if w.reconnect != .Some(name.clone()) && w.connectors.find({ old => old.name == name && connector_same(old.config, specs[i].config) }) is .Some(old) {
+            specs[i].generation = old.generation
+            if w.on_discord.contains(name) { connected.push(name.clone()) }
+            if w.bot_problems.get_cloned(name) is .Some(why) { problems.insert(name.clone(), why) }
+        } else {
+            w.generation += 1
+            specs[i].generation = w.generation
+        }
+    }
+    w.reconnect = .None
+    w.on_discord = connected
+    w.bot_problems = move problems
+    w.connectors = specs.clone()
+    specs
+}
+
+pub fn Workspace.gateway(mut w: Workspace, bot: viz.types.BotName, generation: u64, problem: Option<str>) {
+    if !w.connectors.any({ c => c.name == bot && c.generation == generation }) { return }
+    if problem is .Some(why) {
+        w.on_discord.retain { name => name != bot }
+        w.bot_problems.insert(bot.clone(), why.clone())
+    } else {
+        let _ = w.bot_problems.remove(bot)
+        if !w.on_discord.contains(bot) { w.on_discord.push(bot.clone()) }
+    }
+    w.updates.push(.Bots)
+}
+
+fn Workspace.reconnect_bot(mut w: Workspace, name: viz.types.BotName) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(bot) = viz.store.bot(name)? else { return refused("no bot is called $name") }
+    if !bot.enabled { return refused("$name is paused") }
+    if bot.discord is .None { return refused("$name has no Discord settings") }
+    w.reconnect = .Some(name.clone())
+    w.bots_dirty = true
     w.updates.push(.Bots)
     .Done
 }

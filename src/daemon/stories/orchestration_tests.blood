@@ -31,17 +31,18 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     }
 }
 
-test "a bot keeps a home and a schedule, and is reminded on time" {
+test "a bot keeps a home and a schedule, and is reminded on time" (seed: u64) {
     provide { viz.daemon.Memory } {
-        let config = settings()?
+        let config = settings(seed)?
         provide { InMemory(config, 1) } {
             let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
             let keeper = bot("keeper")?
             assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
-            // It reads about viz there, so it isn't told twice.
             let _ = sh("send $keeper brief")?
             settle()
-            assert sh("show $keeper")?.contains("told:") && !sh("show $keeper")?.contains("You are running in viz")
+            let told = sh("show $keeper")?
+            assert told.contains("Read AGENTS.md") && told.contains("viz discord reply") && told.contains("wake you")
+            assert told.contains("viz search") && told.contains("viz show $keeper")
             assert sh("timers")?.contains("\t$keeper\t") && sh("timers")?.contains(" 03:00")
             let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(keeper)?))
             assert sh("remind 1m stretch", me)? == "" && sh("remind --thread $keeper 30m 'not yet'")? == ""
@@ -146,6 +147,29 @@ test "usage are what the providers of configured harnesses said, and nobody else
                     assert sh("usage")? == silence
                 }
             }
+        }
+    }
+}
+
+test "a bot is woken for detached child questions and outcomes without polling" {
+    provide { viz.daemon.Memory } {
+        let config = settings()?
+        provide { InMemory(config, 1) } {
+            let _ = sh("bot new lead --harness mock")?
+            let lead = bot("lead")?
+            let parent = Option.Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
+            let one = sh("run hello", parent)?
+            let two = sh("run crash", parent)?
+            let three = sh("run ask", parent)?
+            settle()
+            let shown = sh("show $lead")?
+            assert shown.contains("Child thread $one completed") && shown.contains("Child thread $two failed")
+            assert shown.contains("Child thread $three needs an answer")
+            assert shown.contains("viz show $one --brief") && shown.contains("viz show $three --brief")
+            assert sh("show $three --brief", parent)?.contains("viz answer $three 1")
+            let _ = sh("stop $three")?
+            settle()
+            assert sh("show $lead")?.contains("Child thread $three cancelled")
         }
     }
 }
