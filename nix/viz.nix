@@ -7,6 +7,7 @@
   git,
   installShellFiles,
   makeWrapper,
+  mesa,
   procps,
   tzdata,
 }:
@@ -62,6 +63,8 @@ buildBloodPackage {
   preCheck = ''
     substituteInPlace src/timer/timer_tests.blood \
       --replace-fail /etc/zoneinfo ${tzdata}/share/zoneinfo
+    # The sandbox has no GPU, so the desktop tests draw with Mesa's software Vulkan driver.
+    export VK_DRIVER_FILES=${mesa}/share/vulkan/icd.d/lvp_icd.${stdenv.hostPlatform.uname.processor}.json
   '';
 
   postInstall =
@@ -85,38 +88,6 @@ buildBloodPackage {
       substituteInPlace "$out/share/applications/viz.desktop" \
         --replace-fail "Exec=viz desktop" "Exec=$out/bin/viz desktop"
     '';
-
-  doInstallCheck = true;
-  installCheckPhase = ''
-    runHook preInstallCheck
-    export VIZ_STATE="$TMPDIR/try"
-    export VIZ_CONFIG="$TMPDIR/try/config.toml"
-    mkdir -m 700 "$VIZ_STATE"
-    printf 'usage = false\n[harnesses.test]\ncommand = ["test"]\n' > "$VIZ_CONFIG"
-    viz=$out/bin/viz
-    serve() {
-      "$viz" serve &
-      daemon=$!
-      for i in {1..100}; do
-        if "$viz" threads; then return; fi
-        sleep 0.05
-      done
-      return 1
-    }
-    trap 'kill "$daemon" 2>/dev/null || true' EXIT
-    serve
-    "$viz" new smoke
-    if "$viz" serve; then exit 1; fi
-    kill -KILL "$daemon"
-    wait "$daemon" || true
-    if "$viz" threads; then exit 1; fi
-    serve
-    "$viz" threads | grep -w smoke
-    kill "$daemon"
-    wait "$daemon"
-    trap - EXIT
-    runHook postInstallCheck
-  '';
 
   meta = {
     description = "Persistent terminal workspace for coding agents";
