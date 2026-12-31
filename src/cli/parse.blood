@@ -272,10 +272,32 @@ pub struct RunWorktreeArgs {
     pub run: RunArgs
 }
 
+/// Default number of recent diagnostic log records shown by `viz server logs`.
+pub const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
+
+/// Validated offline server or thread diagnostic log inspection request.
+@derive(Copy, Eq)
+pub struct ServerLogsArgs {
+    pub thread: Option<PositiveId>
+    pub limit: u64
+    pub json: bool
+}
+
+/// Validated offline server configuration validation request.
+@derive(Eq)
+pub struct ServerValidateArgs {
+    pub config: Option<AttachPathArg>
+    pub json: bool
+}
+
 /// Outcome of parsing a command line.
 pub enum Parsed {
     /// Run the server process (`viz server run`).
     Serve
+    /// Read offline structured diagnostic logs (`viz server logs`).
+    ServerLogs(ServerLogsArgs)
+    /// Validate server configuration offline (`viz server validate`).
+    ServerValidate(ServerValidateArgs)
     /// Run a client command against the server socket.
     Run(ClientCommand)
     /// Run a local Git inspection command.
@@ -441,7 +463,17 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
     }
     let active_cmd = cli.chosen(matched, cli.ROOT_CMD)
     match decoded.action {
-        .Server { action: .Run } => .Serve
+        .Server { action } => match move action {
+            .Run => .Serve
+            .Logs { limit, json, thread } => {
+                let effective_limit = match limit {
+                    .Some(n) => n.value
+                    .None => DEFAULT_SERVER_LOG_LIMIT
+                }
+                .ServerLogs(ServerLogsArgs { thread, limit: effective_limit, json })
+            }
+            .Validate { config, json } => .ServerValidate(ServerValidateArgs { config, json })
+        }
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }

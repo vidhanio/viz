@@ -91,9 +91,52 @@ test "bare viz, tui, desktop, old commands, and unknown commands exit 2 with emp
     assert(dc == 2 && do_.is_empty() && de == "viz desktop is unavailable in this build\n")
 }
 
-test "server run dispatches to Serve" {
+test "server run, logs, and validate parse offline options and help" {
     assert(parse(["server", "run"]) is .Serve)
+    assert(parse(["server", "logs"]) is .ServerLogs(ServerLogsArgs {
+        thread: .None, limit: DEFAULT_SERVER_LOG_LIMIT, json: false,
+    }))
+    assert(parse(["server", "logs", "7", "--limit", "25", "--json"]) is .ServerLogs(ServerLogsArgs {
+        thread: .Some(PositiveId { value: 7 }), limit: 25, json: true,
+    }))
+    assert(parse(["server", "logs", "--limit", "500"]) is .ServerLogs(ServerLogsArgs {
+        thread: .None, limit: 500, json: false,
+    }))
+    assert(parse(["server", "validate"]) is .ServerValidate(ServerValidateArgs {
+        config: .None, json: false,
+    }))
+    assert(parse(["server", "validate", "--config", "/tmp/viz.toml", "--json"]) is .ServerValidate(ServerValidateArgs {
+        config: .Some(AttachPathArg { value: "/tmp/viz.toml" }), json: true,
+    }))
+
+    // Help text includes logs and validate subcommands and their flags.
+    let srv_help = parse(["server", "--help"])
+    let .Output { code: hc, stdout: ho, stderr: he } = srv_help else { assert(false); return }
+    assert(hc == 0 && he.is_empty() && ho.contains("run") && ho.contains("logs") && ho.contains("validate"))
+
+    let logs_help = parse(["server", "logs", "--help"])
+    let .Output { code: lc, stdout: lo, stderr: le } = logs_help else { assert(false); return }
+    assert(lc == 0 && le.is_empty() && lo.contains("--limit") && lo.contains("--json"))
+
+    let val_help = parse(["server", "validate", "--help"])
+    let .Output { code: vc, stdout: vo, stderr: ve } = val_help else { assert(false); return }
+    assert(vc == 0 && ve.is_empty() && vo.contains("--config") && vo.contains("--json"))
+
+    // Offline validation rejects zero/non-numeric thread/limit, blank/NUL config path, and unknown subcommands.
     assert_usage_error(["server", "stop"])
+    assert_usage_error(["server", "logs", "0"])
+    assert_usage_error(["server", "logs", "not-a-thread"])
+    assert_usage_error(["server", "logs", "--limit", "0"])
+    assert_usage_error(["server", "logs", "--limit", "abc"])
+    assert_usage_error(["server", "validate", "--config", ""])
+    assert_usage_error(["server", "validate", "--config", "   "])
+    assert_usage_error(["server", "validate", "--config", "/tmp/bad\0.toml"])
+
+    // Server subcommands do not fail on invalid VIZ_THREAD.
+    let bad = CallerEnv.from_raw(.Some("invalid"))
+    assert(parse_env(["server", "logs"], bad) is .ServerLogs(ServerLogsArgs { thread: .None, .. }))
+    assert(parse_env(["server", "logs", "3"], bad) is .ServerLogs(ServerLogsArgs { thread: .Some(PositiveId { value: 3 }), .. }))
+    assert(parse_env(["server", "validate"], bad) is .ServerValidate(ServerValidateArgs { config: .None, json: false }))
 }
 
 test "run supports prompt, stdin dash, flags, --detach, --json, and rejects removed --id/--stdin" {

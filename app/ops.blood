@@ -1,0 +1,235 @@
+namespace viz
+
+// Offline operational dispatch for `viz server logs` and `viz server validate`.
+// Composes `viz.cli` and `viz.runtime` at the app/ root so `viz.cli` stays decoupled from runtime.
+
+@derive(std.Json)
+priv struct LogRecordJson {
+    priv timestamp: str
+    priv level: str
+    priv thread: Option<u64>
+    priv component: str
+    priv event: str
+    priv detail: str
+}
+
+@derive(std.Json)
+priv struct ServerValidateJson {
+    priv config: str
+    priv valid: bool
+    priv default_harness: Option<str>
+    priv harnesses: Vec<str>
+    priv presets: Vec<str>
+    priv warm_idle_ttl_ms: u64
+    priv warm_max_idle: u64
+    priv warm_max_background: u64
+}
+
+priv const OPS_VALIDATE_REDACT_MAX_BYTES: u64 = 65_536u64
+
+priv fn ops_write_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
+}
+
+priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
+    match kind {
+        .TooLarge => "too_large"
+        .ReadFailed => "read_failed"
+        .InvalidToml => "invalid_toml"
+        .InvalidConfig => "invalid_config"
+    }
+}
+
+priv fn ops_is_secret_key(key: str) -> bool {
+    if viz.runtime.RedactionFilter.is_forbidden_key(key) { return true }
+    let lower = std.text.ascii_lower_str(key.trim())
+    lower.contains("_key") || lower.contains("-key") || lower.contains("auth") || lower.contains("bearer")
+}
+
+priv fn ops_is_redactable_secret(value: str, explicit: bool) -> bool {
+    if value.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(value.trim())
+    if lower == "0" || lower == "1" || lower == "true" || lower == "false" { return false }
+    if !explicit && value.len() < 8u64 { return false }
+    true
+}
+
+priv fn ops_strip_quotes(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return trimmed[1u64..(trimmed.len() - 1u64)].clone()
+        }
+    }
+    trimmed
+}
+
+priv fn ops_extract_value(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let first = trimmed.byte(0u64)
+    if first == '"' || first == '\'' {
+        let i: u64 = 1u64
+        let esc = false
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if first == '"' && esc {
+                esc = false
+            } else if first == '"' && b == '\\' {
+                esc = true
+            } else if b == first {
+                return trimmed[1u64..i].clone()
+            }
+            i += 1u64
+        }
+        return trimmed[1u64..trimmed.len()].trim()
+    }
+    match (try trimmed.find("#")) {
+        .Ok(pos) => trimmed[0u64..pos].trim()
+        .Err(_) => trimmed
+    }
+}
+
+priv fn ops_register_config_secrets(mut filter: viz.runtime.RedactionFilter, config_path: str) needs { std.sys.Env, std.sys.Fs } {
+    for (k, v) in std.sys.Env.vars() {
+        if ops_is_secret_key(k) && ops_is_redactable_secret(v, false) {
+            filter.register_secret(v)
+        }
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(config_path)
+    let .Some(raw) = raw_opt else { return }
+    if raw.len() > OPS_VALIDATE_REDACT_MAX_BYTES { return }
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let .Ok(eq_pos) = try trimmed.find("=") else { continue }
+        let key = ops_strip_quotes(trimmed[0u64..eq_pos].clone())
+        if !ops_is_secret_key(key) { continue }
+        let val = ops_extract_value(trimmed[(eq_pos + 1u64)..trimmed.len()].clone())
+        if ops_is_redactable_secret(val, true) {
+            filter.register_secret(val)
+        }
+    }
+}
+
+priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
+    let thread_num: Option<u64> = match rec.thread_id {
+        .Some(t) => .Some(t.value)
+        .None => .None
+    }
+    LogRecordJson {
+        timestamp: std.time.format_rfc3339(rec.timestamp),
+        level: std.text.ascii_lower_str(rec.level.as_str()),
+        thread: thread_num,
+        component: rec.component.clone(),
+        event: rec.event.clone(),
+        detail: rec.detail.clone(),
+    }
+}
+
+priv fn ops_format_log_line(rec: viz.runtime.LogRecord) -> str {
+    let ts = std.time.format_rfc3339(rec.timestamp)
+    let lvl = std.text.ascii_lower_str(rec.level.as_str())
+    let scope = match rec.thread_id {
+        .Some(t) => "#${t.value} "
+        .None => ""
+    }
+    if rec.detail.is_empty() {
+        "$ts [$lvl] ${scope}${rec.component} ${rec.event}\n"
+    } else {
+        "$ts [$lvl] ${scope}${rec.component} ${rec.event} ${rec.detail}\n"
+    }
+}
+
+priv fn ops_report_log_error(err: viz.runtime.LogError, log_path: str) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .InvalidPath => std.sys.Stdio.eprintln("invalid diagnostic log path: $log_path")
+        .InvalidRecord => std.sys.Stdio.eprintln("corrupt diagnostic log record in $log_path")
+        .Io => std.sys.Stdio.eprintln("failed to read diagnostic logs from $log_path")
+    }
+    1
+}
+
+/// Read structured diagnostic logs offline directly from `<VIZ_STATE>/logs/`.
+fn run_server_logs(args: viz.cli.ServerLogsArgs, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let log_path = match args.thread {
+        .Some(tid) => viz.runtime.thread_log_path(state_dir, .Some(.{ value: tid.value }))
+        .None => viz.runtime.thread_log_path(state_dir, .None)
+    }
+    let records = match args.thread {
+        .Some(tid) => match (try viz.runtime.read_thread_logs(state_dir, .{ value: tid.value }, args.limit)) {
+            .Ok(recs) => recs
+            .Err(err) => return ops_report_log_error(err, log_path)
+        }
+        .None => match (try viz.runtime.read_server_logs(state_dir, args.limit)) {
+            .Ok(recs) => recs
+            .Err(err) => return ops_report_log_error(err, log_path)
+        }
+    }
+    if args.json {
+        let rows: Vec<LogRecordJson> = Vec.with_capacity(records.len())
+        for rec in records {
+            rows.push(ops_record_to_json(rec))
+        }
+        ops_write_json(rows)?
+        return 0
+    }
+    let out = std.io.StdoutWriter.new()
+    for rec in records {
+        out.write_str(ops_format_log_line(rec))?
+    }
+    out.finish()?
+    0
+}
+
+/// Validate a server configuration file offline without contacting or disturbing a running server.
+fn run_server_validate(args: viz.cli.ServerValidateArgs, default_config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let config_path = match args.config {
+        .Some(p) => p.value.clone()
+        .None => default_config.clone()
+    }
+    let reloader = match (try viz.runtime.ConfigReloader.from_file(config_path)) {
+        .Ok(r) => r
+        .Err(err) => {
+            let filter = viz.runtime.RedactionFilter.new()
+            ops_register_config_secrets(mut filter, config_path)
+            let kind = ops_reload_kind_str(err.kind)
+            let source = filter.scrub_text(err.source)
+            let detail = filter.scrub_text(err.detail)
+            std.sys.Stdio.eprintln("invalid config ($kind) in $source: $detail")
+            return 1
+        }
+    }
+    let agents = reloader.agents()
+    let warm = reloader.warm_limits()
+    let default_harness: Option<str> = match agents.default_harness {
+        .Some(h) => .Some(h.value.clone())
+        .None => .None
+    }
+    let harnesses: Vec<str> = []
+    for h in agents.harnesses {
+        harnesses.push(h.name.value.clone())
+    }
+    let presets: Vec<str> = []
+    for p in agents.presets {
+        presets.push(p.name.value.clone())
+    }
+    if args.json {
+        ops_write_json(ServerValidateJson {
+            config: config_path,
+            valid: true,
+            default_harness,
+            harnesses,
+            presets,
+            warm_idle_ttl_ms: warm.idle_ttl_ns / 1_000_000u64,
+            warm_max_idle: warm.max_idle,
+            warm_max_background: warm.max_background,
+        })?
+        return 0
+    }
+    let dh_label = default_harness ?? "(none)"
+    std.sys.Stdio.write_out("valid: $config_path (default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()})\n")?
+    0
+}

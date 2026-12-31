@@ -92,12 +92,21 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         assert(help.stdout.contains("Examples:"))
         assert(help.stdout.contains("Exit codes:"))
         for sub in [
-            "run", "send", "stop", "show", "search", "list", "models", "usage",
+            "server", "run", "send", "stop", "show", "search", "list", "models", "usage",
             "project", "thread", "queue", "questions", "answer", "tasks",
             "bot", "watch", "wait", "message", "git", "worktree", "completions",
         ] {
             assert(help.stdout.contains(sub))
         }
+
+        let srv_help = cli_proc_run(cfg, ["server", "--help"])?
+        assert(!srv_help.timed_out && srv_help.status == .Code { code: 0 } && srv_help.stderr.is_empty())
+        assert(srv_help.stdout.contains("run") && srv_help.stdout.contains("logs") && srv_help.stdout.contains("validate"))
+
+        // Offline server logs against an absent state directory succeeds cleanly with no side effects.
+        let empty_logs = cli_proc_run(cfg, ["server", "logs", "--json"])?
+        assert(!empty_logs.timed_out && empty_logs.status == .Code { code: 0 })
+        assert(empty_logs.stderr.is_empty() && empty_logs.stdout == "[]\n")
 
         for shell in ["bash", "zsh", "fish"] {
             let comp = cli_proc_run(cfg, ["completions", shell.clone()])?
@@ -130,6 +139,9 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["project", "create", "demo", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["thread", "move", "1", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["bot", "create", "Ops", "--cwd", "relative/dir"])?
+        cli_proc_assert_unavailable(cfg, ["server", "logs", "0"])?
+        cli_proc_assert_unavailable(cfg, ["server", "logs", "--limit", "0"])?
+        cli_proc_assert_unavailable(cfg, ["server", "validate", "--config", ""])?
 
         // [P1-11] Invalid VIZ_THREAD does not break non-caller commands and fails exit 2 when consulted.
         let bad_env: Vec<(str, str)> = [("VIZ_THREAD", "invalid")]
@@ -137,6 +149,8 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         assert(!help_bad.timed_out && help_bad.status == .Code { code: 0 } && help_bad.stderr.is_empty())
         let comp_bad = cli_proc_run(cfg, ["completions", "bash"], bad_env.view_of())?
         assert(!comp_bad.timed_out && comp_bad.status == .Code { code: 0 } && comp_bad.stderr.is_empty())
+        let logs_bad = cli_proc_run(cfg, ["server", "logs", "--json"], bad_env.view_of())?
+        assert(!logs_bad.timed_out && logs_bad.status == .Code { code: 0 } && logs_bad.stderr.is_empty())
         let caller_cmds: Vec<Vec<str>> = [
             ["show"],
             ["thread", "show"],

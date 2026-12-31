@@ -41,6 +41,8 @@ Examples:
   viz git quote src/main.blood --start 1 --end 20 --json
   viz worktree create ../wt-feat --branch feat/demo --json
   viz run "Implement feature" --worktree --branch feat/demo
+  viz server logs 1 --limit 50 --json
+  viz server validate --json
 
 Exit codes:
   0    ok
@@ -266,10 +268,26 @@ pub enum Action {
 }
 
 /// Server subcommands.
-@derive(Copy, Eq, cli.Command)
+@derive(cli.Command)
 pub enum ServerAction {
     /// Run the local viz server.
     Run
+    /// Read offline structured diagnostic logs for the server or one thread.
+    Logs {
+        @cli.Command(value_name: "N", help: "Maximum number of recent log records to display (default: 100)")
+        limit: Option<PositiveId>
+        @cli.Command(help: "Emit log records as a JSON array")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Optional numeric thread ID (defaults to server logs)")
+        thread: Option<PositiveId>
+    }
+    /// Validate a server configuration file offline without contacting the server.
+    Validate {
+        @cli.Command(value_name: "PATH", help: "Path to config.toml (defaults to VIZ_CONFIG)")
+        config: Option<AttachPathArg>
+        @cli.Command(help: "Emit validation result as JSON")
+        json: bool
+    }
 }
 
 /// Queue subcommands.

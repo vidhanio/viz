@@ -129,6 +129,10 @@ pub fn run(args: Vec<str>, socket: str, caller: Option<PositiveId> = .None, cwd:
             std.sys.Stdio.eprintln("viz server run must be invoked through the viz executable")
             2
         }
+        .ServerLogs(_) | .ServerValidate(_) => {
+            std.sys.Stdio.eprintln("viz server commands must be invoked through the viz executable")
+            2
+        }
         .Git(_) | .Worktree(_) | .RunWorktree(_) => {
             std.sys.Stdio.eprintln("viz git and worktree commands must be invoked through the viz executable")
             2

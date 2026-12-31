@@ -40,6 +40,8 @@ priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys
             }
             0
         }
+        .ServerLogs(log_args) => run_server_logs(log_args, path(.State))?
+        .ServerValidate(val_args) => run_server_validate(val_args, path(.Config))?
         .Run(command) => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"))?
         .Git(git_cmd) => run_git_command(git_cmd)?
         .Worktree(wt_cmd) => run_worktree_command(move wt_cmd)?
