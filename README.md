@@ -2,7 +2,7 @@
 
 viz is a persistent workspace for coding agents. The [rebuild plan](plan.md) starts with a headless
 server, client library and CLI. The [stories](stories.md) describe the workflows they will support.
-The local CLI creates threads, streams answers and inspects durable history.
+The local CLI manages projects and conversations, streams answers and searches durable history.
 Bare `viz`, `viz tui` and `viz desktop` remain unavailable.
 
 ## Develop
@@ -92,40 +92,102 @@ the local executable and the scripted harness. Run the block in Bash.
   server=$!
   trap 'kill "$server" 2>/dev/null || true; wait "$server" || true; rm -rf "$scratch"' EXIT
   until test -S "$VIZ_STATE/viz.sock"; do kill -0 "$server"; sleep 0.01; done
-  target/bin/viz create 1
-  target/bin/viz send 1 "hello"
-  target/bin/viz send 1 hold --detach
-  until target/bin/viz history 1 | grep -Fq '[running]'; do sleep 0.01; done
-  target/bin/viz stop 1
-  target/bin/viz send 1 "again"
-  target/bin/viz history 1
+  v=target/bin/viz
+  mkdir "$scratch/first" "$scratch/second"
+  "$v" project create 2 Atlas "$scratch/first"
+  "$v" thread start 10 Atlas Parent
+  "$v" thread start 11 Atlas Child Parent
+  "$v" send Child "first question"
+  "$v" project move Atlas "$scratch/second"
+  "$v" thread tree Atlas
+  "$v" thread archive Child
+  "$v" thread restore Child
+  "$v" send Child hold --detach
+  until "$v" history Child | grep -Fq '[running]'; do sleep 0.01; done
+  "$v" page Child latest 3
+  "$v" page Child before 4 3
+  "$v" search question thread Child
+  "$v" page Child at 1 3
+  "$v" stop Child
+  until "$v" history Child | grep -Fq '[cancelled]'; do sleep 0.01; done
+  "$v" history Child
+  "$v" project delete Atlas  # Preview only
 )
 ```
 
 `viz server run` reads one TOML string, `harness`, naming an ACP v1 executable.
 Use an absolute path or a program on PATH. For arguments use a wrapper executable.
-The server starts one child per thread on first use, in the server working directory,
-and keeps its session for later prompts. All threads use that same configured command.
-The scripted agent echoes ordinary prompts and waits for cancellation on `hold`.
-Use only trusted harnesses with synthetic data. History contains prompts, output
-and bounded stderr diagnostics. Recognized credential markers suppress stderr,
-but arbitrary sensitive text cannot be reliably detected.
+The server starts one child per thread on first use. Both the process and ACP
+session use the thread's effective working directory. All threads use the same
+configured command. The scripted agent echoes ordinary prompts and waits for
+cancellation on `hold`. Use only trusted harnesses with synthetic data. History
+contains prompts, output and bounded stderr diagnostics. Recognized credential
+markers suppress stderr, but arbitrary sensitive text cannot be reliably detected.
 
 State defaults to `$XDG_STATE_HOME/viz` or `~/.local/state/viz`. Configuration
 defaults to `$XDG_CONFIG_HOME/viz/config.toml` or `~/.config/viz/config.toml`.
 `VIZ_STATE` and `VIZ_CONFIG` override those paths. Keep both overrides set for
 development. The server owns `viz.db` and `viz.sock` in its state directory.
 SIGINT and SIGTERM close the socket and reap children. Startup refuses an occupied
-socket path, including a stale socket after an unclean exit. Use fresh private
-state for this checkpoint. There is no migration or reset.
+socket path, including a stale socket after an unclean exit. An existing database
+must match format 2. Use its matching build or point this build at fresh isolated
+state. There is no automatic migration or reset.
 
-| Command | Observable result |
+## CLI reference
+
+Run `viz --help` for all argument forms. Commands below follow `viz`.
+Choose fresh positive decimal IDs when creating a project or thread. Each project
+number permanently identifies its one lead. Thread numbers are global within
+the store. Neither kind of number can be reused after deletion. Project 1,
+initially named `local`, starts in the server's first working directory.
+Targets accept an ID or exact case-sensitive name. Names and titles must be
+nonblank, nonnumeric and at most 128 UTF-8 bytes. Duplicate names are allowed.
+A lookup includes archived threads and refuses multiple matches. A command
+addresses the number resolved from that snapshot, even if a name later changes.
+
+| Command | Standard output and effect |
 | --- | --- |
-| `viz create N` | Create a positive numbered thread in the single local project and print N. |
-| `viz send N TEXT` | Print new answer bytes as they arrive, then a newline on completion. Ctrl-C leaves the work running. |
-| `viz send N TEXT --detach` | Exit silently after durable acceptance. Further sends wait in acceptance order within the thread. |
-| `viz stop N` | Request cancellation of the observed running turn. Return after acceptance. A completion can win the race. |
-| `viz history N` | Print the persisted prompts, output, statuses and interruption diagnostics at a fresh snapshot. |
+| `project create ID NAME DIRECTORY` | Print the new project number. |
+| `project list`, `project show PROJECT` | JSON array of project, lead, name and working directory. |
+| `project rename PROJECT NAME`, `project move PROJECT DIRECTORY` | Update the name or working directory silently. |
+| `thread start ID PROJECT TITLE [PARENT]` | Print the new thread number. Its optional parent must already belong to this project. |
+| `create ID` | Start a numbered thread in project 1 and print the number. |
+| `thread list`, `thread show THREAD`, `thread tree PROJECT` | JSON array in creation order with project, thread, title, parent (zero for roots), archived, cwd and inherits. Parents precede children. |
+| `thread rename THREAD TITLE`, `thread move THREAD DIRECTORY` | Change title or override the working directory silently. Use `inherit` to return to the project directory. |
+| `thread archive THREAD`, `thread restore THREAD` | Change state silently. Archived threads remain readable and searchable. Restore before sending. |
+| `thread delete THREAD`, `project delete PROJECT` | Preview the removal in JSON. Append `--confirm KEY` with the returned `confirm` value to apply silently. |
+| `send THREAD PROMPT [--detach]` | Stream new answer bytes followed by a newline on completion. Pass `--stdin` for the prompt to read UTF-8 stdin. With `--detach`, exit silently after durable acceptance. Ctrl-C also leaves work running. |
+| `stop THREAD` | Silently request cancellation of the observed running turn. A completion can win the race. |
+| `history THREAD` | Print prompts, output, statuses and diagnostics through the last entry observed at the start. |
+| `page THREAD latest LIMIT` | JSON array of the latest entries, oldest first. |
+| `page THREAD before ENTRY LIMIT`, `page THREAD after ENTRY LIMIT` | Read strictly before the first or after the last entry on the current page, oldest first. |
+| `page THREAD at ENTRY LIMIT` | Start at the selected entry, including a search match. |
+| `search TERM [thread THREAD or project PROJECT] [before CURSOR LIMIT]` | JSON matches across all conversations or the specified scope, newest first. Use the last result's cursor to continue. Zero starts a fresh search. |
+
+**Moves and removal.** Directories must already exist and be absolute paths
+of at most 1,024 bytes. A move changes where new work runs. It never moves files.
+Project moves preserve explicit thread overrides and retire idle workers whose
+directory changes. Moves, archive and deletion refuse pending or active work in
+scope. Individual thread deletion requires a leaf. Project deletion includes
+every listed conversation, archived or active, and the lead identity.
+The preview key binds the store, revision and target. Preview again if anything
+changed. Deletion reaps idle workers and removes catalog identities and transcript
+entries from the live view, history and search. External files, working directories
+and viz-owned files stay on disk. **The internal retry and recovery journal retains
+the original commands and delivery data, including text.** Deletion provides
+no secure erasure.
+
+**Reading.** Pages and search share JSON fields `project`, `name`, `thread`,
+`title`, `turn` (acceptance revision), `entry` (thread position), `cursor`
+(global search position), `kind` and `text`. The three positions per turn hold
+the prompt, assistant text and a status with any interruption diagnostic.
+Assistant text grows in place and status changes in place. New turns append.
+Repeat an anchored read to refresh its contents. Page limits are 1–48 entries.
+Search defaults to 24 and returns the entire bounded matching entry as its
+preview. A term is a literal substring of up to 256 bytes with ASCII case
+folding. Search covers prompts, output and diagnostics. An in-progress entry
+can start matching as more text arrives. Restart the search to include matches
+newer than a continuation cursor.
 
 Diagnostics go to stderr. Exit codes are 0 for success, 1 for server or local
 failure, 2 for usage or unavailable commands, 3 for refusal or capacity, 4 for
@@ -134,31 +196,36 @@ lost reply, inspect history. Each new CLI submission is a fresh intent.
 
 ## Local transport and durability
 
-Compare the [pure story](tools/lab/values_tests.blood), [scripted link](tools/lab/main_tests.blood),
-[Unix socket and SQLite tests](tools/lab/local_tests.blood) and [process checks](tools/process-tests.py).
-The latter run under `just test-cli` and `just gate` and use the same [ACP double](pkg/acp/README.md)
-as the pure SDK tests.
+Compare the [pure lifecycle stories](tools/lab/projects_tests.blood),
+[scripted link](tools/lab/main_tests.blood), [Unix socket and SQLite tests](tools/lab/local_tests.blood)
+and [process checks](tools/process-tests.py). The latter run under `just test-cli`
+and `just gate` and use the same [ACP double](pkg/acp/README.md) as the pure SDK tests.
 
-The [private v2 codec](src/transport/codec.blood) uses a big-endian u32 body
+The [private v3 codec](src/transport/codec.blood) uses a big-endian u32 body
 length, one-byte tags, big-endian u64 numbers and length-prefixed UTF-8. Hello
 negotiates the version. Welcome identifies the machine and durable store.
-Submit and reply carry the complete intent and operation ID. Stop also names
-the send being stopped. Snapshots contain counted targets and turns, with
-acceptance time, revision, status, output and diagnostics. Subscribe establishes
-a snapshot cursor. Next returns Idle, a reconstructible ordered event or a
-replacement snapshot for progress changes or lag over four revisions. Only the
-client library reconciles replies, snapshots and events.
+Submit and reply carry the complete intent and operation ID. Stop names
+the send being stopped. Subscribe establishes a snapshot cursor over the
+catalog and up to 48 live or recent turns. Next returns Idle, an ordered
+event or a replacement snapshot for catalog changes, progress, eviction or lag
+over four revisions. Read returns a separate revisioned page without advancing
+the subscription. The [client](src/client/history.blood) owns the reading position,
+rejects stale pages and updates visible text and labels without moving the anchor.
+The connection drives `query` and `receive` separately or together via `read`.
 
-The server admits eight peers and eight threads. Each peer has one outstanding
-request and one partial input frame. Failed nonblocking writes retire only that
-peer. The store admits 64 turns and 256 receipts including refusals. Prompts and
-answers each allow 1,024 UTF-8 bytes per turn, diagnostics 384 bytes. Excess output
-interrupts the turn. These temporary limits keep snapshots within 170,000 bytes.
+The server admits eight peers, eight projects and eight threads. Each peer
+has one outstanding request and one partial input frame. Failed nonblocking
+writes retire only that peer. Frames are bounded at 170,000 body bytes.
+The store admits 48 pending turns and 4,096 receipts including refusals.
+Prompts and answers each allow 1,024 UTF-8 bytes per turn, diagnostics 384
+bytes. Excess output interrupts the turn. Completed turns can leave the live
+window while remaining available through the [SQLite index](src/runtime/history.blood).
 
 The [store](src/runtime/store.blood) takes a sibling lock before opening SQLite
 or binding a socket. Transactions check store identity and version and commit
-receipts or delivery records with FULL synchronization. Recovery replays both
-in commit order through the same server decisions. A send receipt establishes
+receipts or delivery records with their transcript changes using FULL
+synchronization. Recovery replays the journal through the same server decisions,
+including the original directory validation result. A send receipt establishes
 pending work. A separate durable claim precedes external I/O. Running means the
 prompt was written to the child. Subsequent chunks and terminal outcomes advance
 the visible revision. A restart interrupts unresolved attempts with an explicit
