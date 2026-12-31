@@ -87,6 +87,7 @@ test "retrieve-a-saved-image" {
     }
 }
 
+@tag("host")
 test "blob store persists across real TempDir restart and enforces validation" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir = std.r#test.TempDir.with_prefix("viz-blobs-")?

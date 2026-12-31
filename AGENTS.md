@@ -6,7 +6,7 @@ Do not write to `README.md` during the rebuild; keep [plan.md](plan.md) as the s
 ## Blood Workflow
 
 - Follow the `$blood` skill (`~/.agents/skills/blood/SKILL.md`) and verify 0.0.27 details in `nix develop` with `blood guide <topic>` and `blood map --sig`.
-- Commands live in [justfile](justfile): `just check`, `just lint`, `just test [PATH|changed]`, `just build`, `just test-cli`, `just gate`.
+- Commands live in [justfile](justfile): `just check`, `just lint`, `just test [pure|host|all|changed|PATH]`, `just build`, `just test-cli`, `just gate`.
 - Finish every change with `just gate` (0 lint findings) and verify `nix build .#default --no-link` when changing manifests, lockfiles, or Nix files.
 
 ### Check Built-ins Before Writing Code
@@ -25,7 +25,7 @@ Use the matching stdlib/package instead of duplicating it:
 Follow conventional Blood (Rust-like type safety, Switchblade/Bloodshot modularity and discipline):
 
 1. **Parse, don't validate.** Never pass bare `str` or `u64` for meaningful domain values. Use distinct `Copy, Eq, Hash` newtypes (`Machine`, `StoreId`, `Project`, `Thread`, `SessionId`, `Operation`, `Revision`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`), `Option<T>` instead of magic `0`/`""` sentinels, exhaustive enums instead of magic strings, and `cli.Value` impls so CLI operands parse into domain types at the edge.
-2. **Sans-I/O two-phase core.** `viz.contract`, `viz.server`, `viz.client`, and `pkg/acp` stay `caps: []` with zero FFI and zero host services (enforced by [tools/check-boundaries.py](tools/check-boundaries.py)). All state transitions follow `decide`/`plan` (pure, version-checked, zero `State.clone()`) → persist → `commit`. Expose `view` borrows (`snapshot_view`) on read paths; never block pure decisions or transactions behind subprocess, Git, ACP, or network I/O.
+2. **Sans-I/O two-phase core.** `viz.contract`, `viz.server`, `viz.client`, `pkg/acp`, and `pkg/discord` stay `caps: []` with zero FFI and zero host services (enforced by [tools/lab/boundaries_tests.blood](tools/lab/boundaries_tests.blood)). All state transitions follow `decide`/`plan` (pure, version-checked, zero `State.clone()`) → persist → `commit`. Expose `view` borrows (`snapshot_view`) on read paths; never block pure decisions or transactions behind subprocess, Git, ACP, or network I/O.
 3. **Strict relational SQLite.** Keep one persistent `sql.sqlite.Open` layer per locked runtime lifetime (`StoreLock` → `sql.sqlite.Open` → socket; teardown in reverse), `needs { sql.Db }`, `sql.migrate`, `STRICT` tables with `CHECK` constraints and partial unique indexes, FTS5 search, and real normalized columns—no JSON blobs for structured domain data.
 4. **Small, cohesive modules.** Keep files focused (~100–250 lines) with one clear responsibility per file (`schema`/`parse`/`cli`, `transport`/`codec`, `journal`/`store`/`history`/`session`). Prefer borrowing (`view`, `get_view`, `view_of`) and `move` over `.clone()`.
 5. **Agent-native CLI.** Primary target/prompt positional; all modifiers/scopes/pagination as `--flags`; universal `--json`; stdout strictly data, stderr strictly diagnostics; server-assigned IDs only (no `--id`); `VIZ_THREAD` injected into ACP workers and parsed once at `app/main.blood` (auto-parent on `run`/`thread create`, default target on read-only `show`, explicit `THREAD` required on mutating/destructive commands).

@@ -29,6 +29,7 @@ priv layer LocalHost = {
     std.sys.Net.Live, std.sys.Unix.Live,
 }
 
+@tag("host")
 test "retry-after-lost-reply over Unix and SQLite" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -119,6 +120,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
     }
 }
 
+@tag("host")
 test "SQLite rollback, committed before publication and published before reply" {
     provide { LocalHost } {
         let faults: Vec<viz.runtime.Fault> = [.BeforeCommit, .AfterCommit, .BeforeReply]
@@ -206,6 +208,7 @@ test "SQLite rollback, committed before publication and published before reply" 
     }
 }
 
+@tag("host")
 test "a vanished client cannot cancel, repeat or resurrect an external attempt" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -273,6 +276,7 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
     }
 }
 
+@tag("host")
 test "one unread snapshot, bounded lag, then ordered catch-up across the snapshot boundary" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -328,6 +332,7 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
     }
 }
 
+@tag("host")
 test "incompatible handshake and replacement store cannot settle outstanding operations" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -392,6 +397,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
     }
 }
 
+@tag("host")
 test "writer exclusion precedes bind even for another live socket" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -452,6 +458,7 @@ test "writer exclusion precedes bind even for another live socket" {
     }
 }
 
+@tag("host")
 test "a full pending queue stays readable and retries still resolve" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -507,6 +514,7 @@ test "a full pending queue stays readable and retries still resolve" {
     }
 }
 
+@tag("host")
 test "find-an-old-turn beyond live projection during a stream over Unix and SQLite" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
@@ -566,6 +574,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
     }
 }
 
+@tag("host")
 test "delete-with-clear-consequences survives lost reply and retires another reader's search page" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?

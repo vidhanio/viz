@@ -38,7 +38,7 @@ Everything in viz builds on five orthogonal primitives:
 
 ## 2. Package Boundaries & Standalone SDKs
 
-Enforced by Blood manifests and [tools/check-boundaries.py](tools/check-boundaries.py):
+Enforced by Blood manifests and [tools/lab/boundaries_tests.blood](tools/lab/boundaries_tests.blood):
 
 | Path & Package | Allowed App Deps | Caps | Owns |
 | --- | --- | --- | --- |

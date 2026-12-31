@@ -1,5 +1,6 @@
 namespace viz.runtime
 
+@tag("host")
 test "stale SQLite proposal rechecks a winning refusal and preserves its receipt" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.new()?
@@ -30,6 +31,7 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
     }
 }
 
+@tag("host")
 test "a stale create must be decided again against the durable winner" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.new()?
@@ -56,6 +58,7 @@ test "a stale create must be decided again against the durable winner" {
     }
 }
 
+@tag("host")
 test "never initialize over an unversioned or future-format SQLite database" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.new()?

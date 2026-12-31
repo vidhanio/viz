@@ -3,19 +3,33 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 @default:
     just --list
 
-# Check declared dependencies, capabilities and imports including tests
-structure:
-    python3 tools/check-boundaries.py
+# Check declared dependencies, capabilities, pure-core invariants and imports
+check:
+    blood test tools/lab/boundaries_tests.blood
     blood check app pkg src tools/lab
-
-check: structure
 
 lint:
     blood lint app pkg src tools/lab
 
-# Run all Blood tests, a path, or the consumers of changed files
-test target="all":
-    python3 tools/test.py {{quote(target)}}
+# Run Blood tests: pure (default), host, all, changed, or a path
+test target="pure":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{target}}" in
+      pure)    exec blood test --skip-tag host app pkg src tools/lab ;;
+      host)    exec blood test --tag host app pkg src tools/lab ;;
+      all)     exec blood test app pkg src tools/lab ;;
+      changed)
+        mapfile -t files < <(git diff --name-only HEAD; git ls-files --others --exclude-standard)
+        blood_files=()
+        for f in "${files[@]}"; do [[ "$f" == *.blood ]] && blood_files+=("$f"); done
+        if [ "${#blood_files[@]}" -eq 0 ]; then
+          exec blood test --skip-tag host app pkg src tools/lab
+        fi
+        exec blood test --all-reaching "${blood_files[@]}"
+        ;;
+      *)       exec blood test --all-reaching "{{target}}" ;;
+    esac
 
 # Rebuild Lab from this checkout and replay a saved trace
 replay file:
@@ -41,4 +55,4 @@ fmt:
 fmt-check:
     treefmt --walk filesystem --ci flake.nix nix
 
-gate: check lint test test-cli fmt-check
+gate: check lint (test "all") test-cli fmt-check

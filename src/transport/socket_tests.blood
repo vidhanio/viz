@@ -1,5 +1,6 @@
 namespace viz.transport
 
+@tag("host")
 test "partial reads wait for the body and coalesced frames stay ordered" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
         let (a,b) = std.sys.Unix.pair_nonblocking()?
@@ -22,6 +23,7 @@ test "partial reads wait for the body and coalesced frames stay ordered" {
     }
 }
 
+@tag("host")
 test "premature EOF and oversized prefix fail without reading the missing payload" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
         let samples: Vec<Vec<u8>> = [[0,0], [0,0,0,9,1], [255,255,255,255]]
@@ -46,6 +48,7 @@ test "premature EOF and oversized prefix fail without reading the missing payloa
     }
 }
 
+@tag("host")
 test "each peer has one subscription slot and excess streams get Busy" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
         let dir = std.r#test.TempDir.new()?
@@ -86,6 +89,7 @@ priv fn close_all(move streams: Vec<Stream>) needs { std.sys.Net } {
     std.Vec.drain_with(move streams) { move stream => stream.close() }
 }
 
+@tag("host")
 test "shutdown leaves a replacement socket at the same path alone" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
         let dir = std.r#test.TempDir.new()?
