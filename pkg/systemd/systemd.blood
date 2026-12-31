@@ -1,0 +1,605 @@
+/// Standalone, pure systemd notification protocol, socket activation parser,
+/// watchdog scheduler, lifecycle state machine, and deterministic test double.
+namespace systemd
+
+/// First file descriptor passed by systemd socket activation (`SD_LISTEN_FDS_START`).
+pub const SD_LISTEN_FDS_START: i32 = 3
+
+/// Upper bound on socket-activated file descriptors accepted by `parse_activation`.
+pub const MAX_LISTEN_FDS: u64 = 64
+
+/// Lifecycle phase of a `Type=notify` / `Type=notify-reload` systemd service.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LifecyclePhase {
+    Starting
+    Ready
+    Reloading
+    Stopping
+}
+
+/// Errors produced when parsing systemd environment variables or advancing invalid lifecycle transitions.
+@derive(Eq, Show)
+pub enum Error {
+    EmptyEndpoint
+    InvalidEndpoint { reason: str }
+    InvalidPid { raw: str }
+    InvalidListenFds { raw: str }
+    TooManyListenFds { count: u64, max: u64 }
+    MismatchedFdNames { expected: u64, actual: u64 }
+    InvalidFdName { index: u64, reason: str }
+    InvalidWatchdogUsec { raw: str }
+    InvalidTransition { from: LifecyclePhase, to: LifecyclePhase }
+}
+
+/// Validated `NOTIFY_SOCKET` endpoint (filesystem Unix socket path or Linux abstract socket).
+@derive(Eq, Ord, Hash, Show)
+pub struct NotifyEndpoint {
+    pub raw: str
+    pub is_abstract: bool
+}
+
+/// Validates a `NOTIFY_SOCKET` value according to `sd_notify(3)` rules:
+/// must start with `'/'` or `'@'`, have length `>= 2`, and contain no NUL bytes.
+pub fn NotifyEndpoint.parse(raw: str) -> NotifyEndpoint fails { Error } {
+    if raw.is_empty() { fail .EmptyEndpoint }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 {
+            fail .InvalidEndpoint { reason: "endpoint contains NUL byte" }
+        }
+    }
+    let first = bytes[0]
+    if first != 47u8 && first != 64u8 {
+        fail .InvalidEndpoint { reason: "endpoint must start with '/' or '@'" }
+    }
+    if bytes.len() < 2 {
+        fail .InvalidEndpoint { reason: "endpoint path/name must not be empty" }
+    }
+    NotifyEndpoint { raw: raw.clone(), is_abstract: first == 64u8 }
+}
+
+/// Parses an optional `NOTIFY_SOCKET` environment value.
+pub fn NotifyEndpoint.parse_opt(raw: Option<str>) -> Option<NotifyEndpoint> fails { Error } {
+    match raw {
+        .None => .None,
+        .Some(v) => .Some(NotifyEndpoint.parse(v)?),
+    }
+}
+
+/// Returns the socket address name (stripping the leading `'@'` for abstract sockets).
+pub fn NotifyEndpoint.socket_name(ep: NotifyEndpoint) -> str {
+    if ep.is_abstract { ep.raw[1..ep.raw.len()].clone() } else { ep.raw.clone() }
+}
+
+/// Structured notification assignment emitted over `NOTIFY_SOCKET`.
+@derive(Eq, Ord, Hash, Show)
+pub enum NotifyEvent {
+    Ready
+    Reloading { monotonic_usec: u64 }
+    Stopping
+    Watchdog
+    Status(str)
+    MainPid(u64)
+    Errno(u32)
+}
+
+/// Sanitizes an untrusted status string for single-line `STATUS=...` payloads.
+/// Replaces line/tab separators (`\r\n`, `\n`, `\r`, `\t`, U+2028, U+2029) with a single space
+/// and strips all other ASCII C0/DEL and Unicode C1 control characters so `KEY=VALUE` injection is impossible.
+pub fn sanitize_status(text: str) -> str {
+    let out = std.text.Builder.new()
+    let prev_cr = false
+    for ch in text.chars() {
+        let u: u32 = ch
+        if u == 13u32 {
+            out.push_byte(32u8)
+            prev_cr = true
+        } else if u == 10u32 {
+            if !prev_cr { out.push_byte(32u8) }
+            prev_cr = false
+        } else {
+            prev_cr = false
+            if u == 9u32 || u == 0x2028u32 || u == 0x2029u32 {
+                out.push_byte(32u8)
+            } else if u < 32u32 || u == 127u32 || (u >= 0x80u32 && u <= 0x9Fu32) {
+                // Drop control characters.
+            } else {
+                out.push_char(ch)
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Formats a batch of `NotifyEvent` values as a newline-separated systemd `sd_notify` payload.
+pub fn format_payload(events: Vec<NotifyEvent>) -> str {
+    let lines: Vec<str> = []
+    for ev in events {
+        match ev {
+            .Ready => lines.push("READY=1"),
+            .Reloading { monotonic_usec } => {
+                lines.push("RELOADING=1")
+                lines.push("MONOTONIC_USEC=${monotonic_usec}")
+            }
+            .Stopping => lines.push("STOPPING=1"),
+            .Watchdog => lines.push("WATCHDOG=1"),
+            .Status(text) => lines.push("STATUS=${sanitize_status(text)}"),
+            .MainPid(pid) => lines.push("MAINPID=${pid}"),
+            .Errno(code) => lines.push("ERRNO=${code}"),
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Parsed systemd socket activation state (`LISTEN_PID`, `LISTEN_FDS`, optional `LISTEN_FDNAMES`).
+@derive(Eq, Ord, Hash, Show)
+pub struct SocketActivation {
+    pub pid: u64
+    pub fds: Vec<i32>
+    pub names: Vec<str>
+}
+
+/// Number of activated file descriptors.
+pub fn SocketActivation.len(a: SocketActivation) -> u64 { a.fds.len() }
+
+/// Looks up the first activated file descriptor matching `name`, if `LISTEN_FDNAMES` was provided.
+pub fn SocketActivation.fd_by_name(a: SocketActivation, name: str) -> Option<i32> {
+    let limit = std.num.min(a.fds.len(), a.names.len())
+    for i in 0u64..limit {
+        if a.names[i] == name { return .Some(a.fds[i]) }
+    }
+    .None
+}
+
+priv fn parse_strict_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    .Some(val)
+}
+
+priv fn parse_strict_pid(raw: str) -> u64 fails { Error } {
+    let .Some(pid) = parse_strict_u64(raw) else {
+        fail .InvalidPid { raw: raw.clone() }
+    }
+    if pid == 0 { fail .InvalidPid { raw: raw.clone() } }
+    pid
+}
+
+priv fn validate_fd_name(index: u64, name: str) fails { Error } {
+    if name.is_empty() {
+        fail .InvalidFdName { index, reason: "fd name must not be empty" }
+    }
+    let bytes: [u8] = name
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            fail .InvalidFdName { index, reason: "fd name contains control character" }
+        }
+    }
+}
+
+/// Parses systemd socket activation environment values using `sd_listen_fds_with_names(3)` semantics.
+/// Returns `.None` when `LISTEN_PID` or `LISTEN_FDS` is absent or when `LISTEN_PID != current_pid`.
+pub fn parse_activation(
+    current_pid: u64,
+    listen_pid: Option<str>,
+    listen_fds: Option<str>,
+    listen_fdnames: Option<str>,
+) -> Option<SocketActivation> fails { Error } {
+    let .Some(pid_raw) = listen_pid else { return .None }
+    let .Some(fds_raw) = listen_fds else { return .None }
+
+    let pid = parse_strict_pid(pid_raw)?
+    if pid != current_pid { return .None }
+
+    let .Some(count) = parse_strict_u64(fds_raw) else {
+        fail .InvalidListenFds { raw: fds_raw.clone() }
+    }
+    if count == 0 {
+        fail .InvalidListenFds { raw: fds_raw.clone() }
+    }
+    if count > MAX_LISTEN_FDS {
+        fail .TooManyListenFds { count, max: MAX_LISTEN_FDS }
+    }
+
+    let fds: Vec<i32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        fds.push(SD_LISTEN_FDS_START + i.to_i32())
+    }
+
+    let names: Vec<str> = match listen_fdnames {
+        .None => [],
+        .Some(raw_names) => {
+            if raw_names.is_empty() {
+                fail .MismatchedFdNames { expected: count, actual: 0 }
+            }
+            let parts = raw_names.split(":")
+            if parts.len() != count {
+                fail .MismatchedFdNames { expected: count, actual: parts.len() }
+            }
+            for i in 0u64..parts.len() {
+                validate_fd_name(i, parts[i])?
+            }
+            parts
+        }
+    }
+
+    .Some(SocketActivation { pid, fds, names })
+}
+
+/// Parsed systemd watchdog interval and recommended half-interval heartbeat schedule.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WatchdogSchedule {
+    pub timeout_usec: u64
+    pub heartbeat_usec: u64
+}
+
+/// Parses `WATCHDOG_USEC` and optional `WATCHDOG_PID` using `sd_watchdog_enabled(3)` semantics.
+/// Returns `.None` when `WATCHDOG_USEC` is unset or `WATCHDOG_PID` does not match `current_pid`.
+/// Computes `heartbeat_usec = max(timeout_usec / 2, 1)`.
+pub fn parse_watchdog(
+    current_pid: u64,
+    watchdog_usec: Option<str>,
+    watchdog_pid: Option<str>,
+) -> Option<WatchdogSchedule> fails { Error } {
+    let .Some(usec_raw) = watchdog_usec else { return .None }
+
+    if watchdog_pid is .Some(pid_raw) {
+        let pid = parse_strict_pid(pid_raw)?
+        if pid != current_pid { return .None }
+    }
+
+    let .Some(timeout_usec) = parse_strict_u64(usec_raw) else {
+        fail .InvalidWatchdogUsec { raw: usec_raw.clone() }
+    }
+    if timeout_usec == 0 {
+        fail .InvalidWatchdogUsec { raw: usec_raw.clone() }
+    }
+
+    let half = timeout_usec / 2
+    let heartbeat_usec = if half == 0 { 1u64 } else { half }
+    .Some(WatchdogSchedule { timeout_usec, heartbeat_usec })
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Pure sans-I/O state machine tracking systemd service lifecycle (`Starting -> Ready -> Reloading -> Ready -> Stopping`)
+/// and watchdog heartbeat timing from explicit monotonic microsecond timestamps.
+@derive(Eq, Show)
+pub struct Session {
+    priv phase: LifecyclePhase
+    priv endpoint: Option<NotifyEndpoint>
+    priv watchdog: Option<WatchdogSchedule>
+    priv last_watchdog_ping_usec: Option<u64>
+    priv reload_count: u64
+    priv watchdog_ping_count: u64
+    priv last_status: Option<str>
+}
+
+/// Creates a new session in the `Starting` phase.
+pub fn Session.new(
+    endpoint: Option<NotifyEndpoint>,
+    watchdog: Option<WatchdogSchedule>,
+) -> Session {
+    Session {
+        phase: .Starting,
+        endpoint: endpoint.clone(),
+        watchdog,
+        last_watchdog_ping_usec: .None,
+        reload_count: 0,
+        watchdog_ping_count: 0,
+        last_status: .None,
+    }
+}
+
+pub fn Session.phase(s: Session) -> LifecyclePhase { s.phase }
+pub fn Session.endpoint(s: Session) -> Option<NotifyEndpoint> { s.endpoint.clone() }
+pub fn Session.is_notify_enabled(s: Session) -> bool { s.endpoint.is_some() }
+pub fn Session.watchdog(s: Session) -> Option<WatchdogSchedule> { s.watchdog }
+pub fn Session.last_watchdog_ping_usec(s: Session) -> Option<u64> { s.last_watchdog_ping_usec }
+pub fn Session.reload_count(s: Session) -> u64 { s.reload_count }
+pub fn Session.watchdog_ping_count(s: Session) -> u64 { s.watchdog_ping_count }
+pub fn Session.last_status(s: Session) -> Option<str> { s.last_status.clone() }
+
+/// Returns the monotonic timestamp (in microseconds) when the next watchdog heartbeat is due,
+/// or `.None` when watchdog is disabled or the service is stopping.
+pub fn Session.next_watchdog_due_usec(s: Session) -> Option<u64> {
+    if s.phase == .Stopping { return .None }
+    let .Some(sched) = s.watchdog else { return .None }
+    match s.last_watchdog_ping_usec {
+        .None => .Some(0),
+        .Some(last) => .Some(saturating_add_u64(last, sched.heartbeat_usec)),
+    }
+}
+
+/// Returns `true` if a watchdog heartbeat should be sent at `now_usec`.
+pub fn Session.watchdog_overdue(s: Session, now_usec: u64) -> bool {
+    match s.next_watchdog_due_usec() {
+        .None => false,
+        .Some(due) => now_usec >= due,
+    }
+}
+
+priv fn push_optional_status(mut s: Session, mut events: Vec<NotifyEvent>, status: Option<str>) {
+    if status is .Some(msg) {
+        s.last_status = .Some(msg.clone())
+        events.push(.Status(msg.clone()))
+    }
+}
+
+/// Transitions `Starting -> Ready` or `Reloading -> Ready`, emitting `READY=1` (and optional `STATUS=...`).
+pub fn Session.mark_ready(
+    mut s: Session,
+    now_usec: u64,
+    status: Option<str> = .None,
+) -> Vec<NotifyEvent> fails { Error } {
+    if s.phase != .Starting && s.phase != .Reloading {
+        fail .InvalidTransition { from: s.phase, to: .Ready }
+    }
+    s.phase = .Ready
+    if s.watchdog.is_some() {
+        s.last_watchdog_ping_usec = .Some(now_usec)
+    }
+    let events: Vec<NotifyEvent> = [.Ready]
+    push_optional_status(mut s, mut events, status)
+    events
+}
+
+/// Transitions `Ready -> Reloading`, emitting `RELOADING=1` + `MONOTONIC_USEC=...` (and optional `STATUS=...`).
+pub fn Session.begin_reload(
+    mut s: Session,
+    monotonic_usec: u64,
+    status: Option<str> = .None,
+) -> Vec<NotifyEvent> fails { Error } {
+    if s.phase != .Ready {
+        fail .InvalidTransition { from: s.phase, to: .Reloading }
+    }
+    s.phase = .Reloading
+    s.reload_count += 1
+    let events: Vec<NotifyEvent> = [.Reloading { monotonic_usec }]
+    push_optional_status(mut s, mut events, status)
+    events
+}
+
+/// Transitions `Reloading -> Ready`, emitting `READY=1` (and optional `STATUS=...`).
+pub fn Session.finish_reload(
+    mut s: Session,
+    now_usec: u64,
+    status: Option<str> = .None,
+) -> Vec<NotifyEvent> fails { Error } {
+    if s.phase != .Reloading {
+        fail .InvalidTransition { from: s.phase, to: .Ready }
+    }
+    s.mark_ready(now_usec, status)?
+}
+
+/// Transitions `Starting | Ready | Reloading -> Stopping`, emitting `STOPPING=1` (and optional `STATUS=...`).
+pub fn Session.begin_stop(
+    mut s: Session,
+    status: Option<str> = .None,
+) -> Vec<NotifyEvent> fails { Error } {
+    if s.phase == .Stopping {
+        fail .InvalidTransition { from: .Stopping, to: .Stopping }
+    }
+    s.phase = .Stopping
+    let events: Vec<NotifyEvent> = [.Stopping]
+    push_optional_status(mut s, mut events, status)
+    events
+}
+
+/// Evaluates watchdog scheduling at `now_usec` and emits `[.Watchdog]` when due.
+pub fn Session.tick_watchdog(mut s: Session, now_usec: u64) -> Vec<NotifyEvent> {
+    if !s.watchdog_overdue(now_usec) { return [] }
+    s.last_watchdog_ping_usec = .Some(now_usec)
+    s.watchdog_ping_count += 1
+    [.Watchdog]
+}
+
+/// Produces a `STATUS=...` notification batch and records the latest status message.
+pub fn Session.set_status(mut s: Session, status: str) -> Vec<NotifyEvent> {
+    s.last_status = .Some(status.clone())
+    [.Status(status.clone())]
+}
+
+/// Produces an `ERRNO=...` notification batch (with optional `STATUS=...`).
+pub fn Session.report_errno(
+    s: Session,
+    code: u32,
+    status: Option<str> = .None,
+) -> Vec<NotifyEvent> {
+    let _ = s.phase
+    let events: Vec<NotifyEvent> = [.Errno(code)]
+    if status is .Some(msg) {
+        events.push(.Status(msg.clone()))
+    }
+    events
+}
+
+/// Produces a `MAINPID=...` notification batch.
+pub fn Session.announce_main_pid(s: Session, pid: u64) -> Vec<NotifyEvent> {
+    let _ = s.phase
+    [.MainPid(pid)]
+}
+
+/// Formats `events` into a payload only when a `NOTIFY_SOCKET` endpoint is configured and `events` is non-empty.
+pub fn Session.format_if_enabled(s: Session, events: Vec<NotifyEvent>) -> Option<str> {
+    if s.endpoint.is_none() || events.is_empty() { return .None }
+    .Some(format_payload(events))
+}
+
+/// Captured notification payload emitted to `FakeSystemd`.
+@derive(Eq, Show)
+pub struct CapturedNotify {
+    pub payload: str
+    pub events: Vec<NotifyEvent>
+    pub phase: LifecyclePhase
+    pub at_usec: Option<u64>
+}
+
+/// Captured lifecycle state transition recorded by `FakeSystemd`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TransitionRecord {
+    pub from: LifecyclePhase
+    pub to: LifecyclePhase
+    pub at_usec: u64
+}
+
+/// Deterministic in-memory test double capturing formatted `sd_notify` payloads and lifecycle transitions.
+@derive(Eq, Show)
+pub struct FakeSystemd {
+    priv endpoint: NotifyEndpoint
+    priv activation: Option<SocketActivation>
+    priv session: Session
+    priv records: Vec<CapturedNotify>
+    priv transitions: Vec<TransitionRecord>
+}
+
+/// Creates a `FakeSystemd` with a default synthetic notify socket path and optional watchdog schedule.
+pub fn FakeSystemd.new(watchdog: Option<WatchdogSchedule> = .None) -> FakeSystemd {
+    let ep = NotifyEndpoint { raw: "/run/fake-systemd/notify", is_abstract: false }
+    FakeSystemd.with_endpoint(ep, watchdog, .None)
+}
+
+/// Creates a `FakeSystemd` with an explicit endpoint, watchdog schedule, and optional socket activation state.
+pub fn FakeSystemd.with_endpoint(
+    endpoint: NotifyEndpoint,
+    watchdog: Option<WatchdogSchedule> = .None,
+    activation: Option<SocketActivation> = .None,
+) -> FakeSystemd {
+    let session = Session.new(.Some(endpoint.clone()), watchdog)
+    FakeSystemd {
+        endpoint: endpoint.clone(),
+        activation: activation.clone(),
+        session,
+        records: [],
+        transitions: [],
+    }
+}
+
+pub fn FakeSystemd.endpoint(f: FakeSystemd) -> NotifyEndpoint { f.endpoint.clone() }
+pub fn FakeSystemd.phase(f: FakeSystemd) -> LifecyclePhase { f.session.phase() }
+pub fn FakeSystemd.watchdog(f: FakeSystemd) -> Option<WatchdogSchedule> { f.session.watchdog() }
+pub fn FakeSystemd.activation(f: FakeSystemd) -> Option<SocketActivation> { f.activation.clone() }
+pub fn FakeSystemd.watchdog_pings(f: FakeSystemd) -> u64 { f.session.watchdog_ping_count() }
+pub fn FakeSystemd.reload_count(f: FakeSystemd) -> u64 { f.session.reload_count() }
+pub fn FakeSystemd.records(f: FakeSystemd) -> Vec<CapturedNotify> { f.records.clone() }
+pub fn FakeSystemd.transitions(f: FakeSystemd) -> Vec<TransitionRecord> { f.transitions.clone() }
+
+/// Returns all captured formatted payloads in emission order.
+pub fn FakeSystemd.payloads(f: FakeSystemd) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(f.records.len())
+    for r in f.records {
+        out.push(r.payload.clone())
+    }
+    out
+}
+
+/// Formats and captures an explicit batch of `NotifyEvent`s.
+pub fn FakeSystemd.emit(
+    mut f: FakeSystemd,
+    events: Vec<NotifyEvent>,
+    at_usec: Option<u64> = .None,
+) -> str {
+    let payload = format_payload(events)
+    if !payload.is_empty() {
+        f.records.push(CapturedNotify {
+            payload: payload.clone(),
+            events: events.clone(),
+            phase: f.session.phase(),
+            at_usec,
+        })
+    }
+    payload
+}
+
+/// Captures a pre-formatted raw payload produced by an external `Session` driver.
+pub fn FakeSystemd.record_payload(mut f: FakeSystemd, payload: str, at_usec: Option<u64> = .None) {
+    if !payload.is_empty() {
+        f.records.push(CapturedNotify {
+            payload: payload.clone(),
+            events: [],
+            phase: f.session.phase(),
+            at_usec,
+        })
+    }
+}
+
+/// Drives `Starting | Reloading -> Ready` and captures the transition and formatted payload.
+pub fn FakeSystemd.mark_ready(
+    mut f: FakeSystemd,
+    now_usec: u64,
+    status: Option<str> = .None,
+) -> str fails { Error } {
+    let from = f.session.phase()
+    let events = f.session.mark_ready(now_usec, status)?
+    f.transitions.push(TransitionRecord { from, to: f.session.phase(), at_usec: now_usec })
+    f.emit(events, .Some(now_usec))
+}
+
+/// Drives `Ready -> Reloading` and captures the transition and formatted payload.
+pub fn FakeSystemd.begin_reload(
+    mut f: FakeSystemd,
+    monotonic_usec: u64,
+    status: Option<str> = .None,
+) -> str fails { Error } {
+    let from = f.session.phase()
+    let events = f.session.begin_reload(monotonic_usec, status)?
+    f.transitions.push(TransitionRecord { from, to: f.session.phase(), at_usec: monotonic_usec })
+    f.emit(events, .Some(monotonic_usec))
+}
+
+/// Drives `Reloading -> Ready` and captures the transition and formatted payload.
+pub fn FakeSystemd.finish_reload(
+    mut f: FakeSystemd,
+    now_usec: u64,
+    status: Option<str> = .None,
+) -> str fails { Error } {
+    let from = f.session.phase()
+    let events = f.session.finish_reload(now_usec, status)?
+    f.transitions.push(TransitionRecord { from, to: f.session.phase(), at_usec: now_usec })
+    f.emit(events, .Some(now_usec))
+}
+
+/// Drives `Starting | Ready | Reloading -> Stopping` and captures the transition and formatted payload.
+pub fn FakeSystemd.begin_stop(
+    mut f: FakeSystemd,
+    now_usec: u64,
+    status: Option<str> = .None,
+) -> str fails { Error } {
+    let from = f.session.phase()
+    let events = f.session.begin_stop(status)?
+    f.transitions.push(TransitionRecord { from, to: f.session.phase(), at_usec: now_usec })
+    f.emit(events, .Some(now_usec))
+}
+
+/// Evaluates watchdog scheduling at `now_usec` and captures `WATCHDOG=1` when due.
+pub fn FakeSystemd.tick_watchdog(mut f: FakeSystemd, now_usec: u64) -> Option<str> {
+    let events = f.session.tick_watchdog(now_usec)
+    if events.is_empty() { return .None }
+    .Some(f.emit(events, .Some(now_usec)))
+}
+
+/// Emits and captures a `STATUS=...` notification.
+pub fn FakeSystemd.set_status(
+    mut f: FakeSystemd,
+    status: str,
+    at_usec: Option<u64> = .None,
+) -> str {
+    let events = f.session.set_status(status)
+    f.emit(events, at_usec)
+}
+
+/// Clears captured records and transition history while preserving current lifecycle state.
+pub fn FakeSystemd.clear(mut f: FakeSystemd) {
+    f.records.clear()
+    f.transitions.clear()
+}

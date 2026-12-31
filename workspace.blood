@@ -8,6 +8,7 @@ Workspace {
         ".",
         "pkg/acp",
         "pkg/discord",
+        "pkg/systemd",
         "src/contract",
         "src/server",
         "src/client",

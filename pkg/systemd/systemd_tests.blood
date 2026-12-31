@@ -1,0 +1,311 @@
+namespace systemd
+
+test "NotifyEndpoint parses filesystem and abstract sockets and rejects malformed values" {
+    let fs_ep = NotifyEndpoint.parse("/run/systemd/notify")?
+    assert(fs_ep.raw == "/run/systemd/notify")
+    assert(!fs_ep.is_abstract)
+    assert(fs_ep.socket_name() == "/run/systemd/notify")
+
+    let abs_ep = NotifyEndpoint.parse("@/org/freedesktop/systemd1/notify")?
+    assert(abs_ep.raw == "@/org/freedesktop/systemd1/notify")
+    assert(abs_ep.is_abstract)
+    assert(abs_ep.socket_name() == "/org/freedesktop/systemd1/notify")
+
+    assert(NotifyEndpoint.parse_opt(.None)? is .None)
+    assert(NotifyEndpoint.parse_opt(.Some("/run/notify"))? == .Some(NotifyEndpoint {
+        raw: "/run/notify",
+        is_abstract: false,
+    }))
+
+    assert((try NotifyEndpoint.parse("")) is .Err(.EmptyEndpoint))
+    assert((try NotifyEndpoint.parse("relative/notify")) is .Err(.InvalidEndpoint { .. }))
+    assert((try NotifyEndpoint.parse("/")) is .Err(.InvalidEndpoint { .. }))
+    assert((try NotifyEndpoint.parse("@")) is .Err(.InvalidEndpoint { .. }))
+
+    let with_nul = std.bytes.Bytes.new()
+    with_nul.push_str("/run/notify")
+    with_nul.push_byte(0u8)
+    with_nul.push_str("tail")
+    let nul_str = with_nul.to_str()?
+    assert((try NotifyEndpoint.parse(nul_str)) is .Err(.InvalidEndpoint { .. }))
+}
+
+test "format_payload formats all events and sanitizes embedded newlines and control chars" {
+    assert(format_payload([]).is_empty())
+    assert(format_payload([.Ready]) == "READY=1")
+    assert(format_payload([.Stopping]) == "STOPPING=1")
+    assert(format_payload([.Watchdog]) == "WATCHDOG=1")
+    assert(format_payload([.MainPid(4242)]) == "MAINPID=4242")
+    assert(format_payload([.Errno(111)]) == "ERRNO=111")
+    assert(format_payload([.Reloading { monotonic_usec: 987_654_321 }]) == "RELOADING=1\nMONOTONIC_USEC=987654321")
+
+    let combined = format_payload([
+        .Ready,
+        .MainPid(1001),
+        .Status("Serving 4 threads"),
+    ])
+    assert(combined == "READY=1\nMAINPID=1001\nSTATUS=Serving 4 threads")
+
+    // Embedded newlines, CRLF, tabs, NUL, ESC, DEL, and Unicode line separators cannot inject new KEY=VALUE lines.
+    let nasty = std.bytes.Bytes.new()
+    nasty.push_str("ok\nSTOPPING=1\r\nREADY=0\tmore")
+    nasty.push_byte(0u8)
+    nasty.push_byte(27u8)
+    nasty.push_str("[31m")
+    nasty.push_byte(127u8)
+    nasty.push_str("café")
+    nasty.push_scalar(0x2028u32)
+    nasty.push_str("end")
+    let injected = nasty.to_str()?
+
+    let safe = format_payload([.Status(injected)])
+    assert(safe == "STATUS=ok STOPPING=1 READY=0 more[31mcafé end")
+    assert(!safe.contains("\n"))
+    assert(!safe.contains("\r"))
+}
+
+test "parse_activation handles matching PID, non-matching PID, named fds, and error cases" {
+    // Missing env vars -> None.
+    assert(parse_activation(1234, .None, .None, .None)?.is_none())
+    assert(parse_activation(1234, .Some("1234"), .None, .None)?.is_none())
+    assert(parse_activation(1234, .None, .Some("2"), .None)?.is_none())
+
+    // Non-matching PID -> None (matches sd_listen_fds child-process inheritance semantics).
+    assert(parse_activation(1234, .Some("9999"), .Some("3"), .Some("a:b:c"))?.is_none())
+    assert(parse_activation(1234, .Some("9999"), .Some("not-a-number"), .None)?.is_none())
+
+    // Matching PID without names.
+    let .Some(act1) = parse_activation(1234, .Some("1234"), .Some("3"), .None)? else {
+        assert(false)
+        return
+    }
+    assert(act1.pid == 1234)
+    assert(act1.len() == 3)
+    assert(act1.fds == [3, 4, 5])
+    assert(act1.names.is_empty())
+    assert(act1.fd_by_name("control").is_none())
+
+    // Matching PID with named fds.
+    let .Some(act2) = parse_activation(500, .Some("500"), .Some("2"), .Some("control:metrics"))? else {
+        assert(false)
+        return
+    }
+    assert(act2.fds == [3, 4])
+    assert(act2.names == ["control", "metrics"])
+    assert(act2.fd_by_name("control") == .Some(3))
+    assert(act2.fd_by_name("metrics") == .Some(4))
+    assert(act2.fd_by_name("missing").is_none())
+
+    // Max boundary (64 fds) succeeds; 65 fails.
+    let .Some(act64) = parse_activation(77, .Some("77"), .Some("64"), .None)? else {
+        assert(false)
+        return
+    }
+    assert(act64.fds.len() == 64)
+    assert(act64.fds[0] == SD_LISTEN_FDS_START)
+    assert(act64.fds[63] == SD_LISTEN_FDS_START + 63)
+
+    // Malformed / invalid values fail with specific Error variants.
+    assert((try parse_activation(10, .Some("abc"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
+    assert((try parse_activation(10, .Some("0"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
+    assert((try parse_activation(10, .Some("+10"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("0"), .None)) is .Err(.InvalidListenFds { .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("-2"), .None)) is .Err(.InvalidListenFds { .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("nope"), .None)) is .Err(.InvalidListenFds { .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("65"), .None)) is .Err(.TooManyListenFds { count: 65, max: 64 }))
+    assert((try parse_activation(10, .Some("10"), .Some("2"), .Some("only-one"))) is .Err(.MismatchedFdNames { expected: 2, actual: 1 }))
+    assert((try parse_activation(10, .Some("10"), .Some("1"), .Some(""))) is .Err(.MismatchedFdNames { expected: 1, actual: 0 }))
+    assert((try parse_activation(10, .Some("10"), .Some("2"), .Some("ok:"))) is .Err(.InvalidFdName { index: 1, .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("1"), .Some("bad\nname"))) is .Err(.InvalidFdName { index: 0, .. }))
+}
+
+test "parse_watchdog handles unset, PID matching, half-interval clamping, and malformed input" {
+    assert(parse_watchdog(42, .None, .None)?.is_none())
+    assert(parse_watchdog(42, .None, .Some("42"))?.is_none())
+    assert(parse_watchdog(42, .Some("30000000"), .Some("99"))?.is_none())
+
+    // Without WATCHDOG_PID, applies to current process.
+    let .Some(wd1) = parse_watchdog(42, .Some("30000000"), .None)? else {
+        assert(false)
+        return
+    }
+    assert(wd1 == WatchdogSchedule { timeout_usec: 30_000_000, heartbeat_usec: 15_000_000 })
+
+    // With matching WATCHDOG_PID.
+    let .Some(wd2) = parse_watchdog(42, .Some("5001"), .Some("42"))? else {
+        assert(false)
+        return
+    }
+    assert(wd2 == WatchdogSchedule { timeout_usec: 5_001, heartbeat_usec: 2_500 })
+
+    // Clamp heartbeat_usec >= 1 when timeout_usec == 1.
+    let .Some(wd_min) = parse_watchdog(42, .Some("1"), .Some("42"))? else {
+        assert(false)
+        return
+    }
+    assert(wd_min == WatchdogSchedule { timeout_usec: 1, heartbeat_usec: 1 })
+
+    // Malformed values fail cleanly.
+    assert((try parse_watchdog(42, .Some("0"), .None)) is .Err(.InvalidWatchdogUsec { .. }))
+    assert((try parse_watchdog(42, .Some("abc"), .None)) is .Err(.InvalidWatchdogUsec { .. }))
+    assert((try parse_watchdog(42, .Some("-10"), .None)) is .Err(.InvalidWatchdogUsec { .. }))
+    assert((try parse_watchdog(42, .Some("1000"), .Some("badpid"))) is .Err(.InvalidPid { .. }))
+    assert((try parse_watchdog(42, .Some("1000"), .Some("0"))) is .Err(.InvalidPid { .. }))
+}
+
+test "Session enforces notify-reload lifecycle transitions and watchdog schedule" {
+    let ep = NotifyEndpoint.parse("/run/systemd/notify")?
+    let wd = WatchdogSchedule { timeout_usec: 10_000_000, heartbeat_usec: 5_000_000 }
+    let s = Session.new(.Some(ep), .Some(wd))
+
+    assert(s.phase() == .Starting)
+    assert(s.is_notify_enabled())
+    assert(s.reload_count() == 0)
+    assert(s.watchdog_ping_count() == 0)
+    assert(s.next_watchdog_due_usec() == .Some(0))
+
+    // Cannot reload before Ready.
+    assert((try s.begin_reload(1_000)) is .Err(.InvalidTransition { from: .Starting, to: .Reloading }))
+    assert((try s.finish_reload(1_000)) is .Err(.InvalidTransition { from: .Starting, to: .Ready }))
+
+    // Starting -> Ready at t = 1_000_000.
+    let ev_ready = s.mark_ready(1_000_000, .Some("Listening"))?
+    assert(s.phase() == .Ready)
+    assert(ev_ready == [.Ready, .Status("Listening")])
+    assert(s.last_status() == .Some("Listening"))
+    assert(s.last_watchdog_ping_usec() == .Some(1_000_000))
+    assert(s.next_watchdog_due_usec() == .Some(6_000_000))
+
+    // Ready -> Ready rejected.
+    assert((try s.mark_ready(1_500_000)) is .Err(.InvalidTransition { from: .Ready, to: .Ready }))
+
+    // Watchdog not due before 6_000_000 (and handles out-of-order clock without underflow).
+    assert(s.tick_watchdog(500_000).is_empty())
+    assert(s.tick_watchdog(5_999_999).is_empty())
+    assert(!s.watchdog_overdue(5_999_999))
+
+    // Watchdog due at 6_000_000.
+    assert(s.watchdog_overdue(6_000_000))
+    assert(s.tick_watchdog(6_000_000) == [.Watchdog])
+    assert(s.watchdog_ping_count() == 1)
+    assert(s.last_watchdog_ping_usec() == .Some(6_000_000))
+    assert(s.next_watchdog_due_usec() == .Some(11_000_000))
+
+    // Ready -> Reloading -> Ready.
+    let ev_reloading = s.begin_reload(8_000_000, .Some("Reloading config"))?
+    assert(s.phase() == .Reloading)
+    assert(s.reload_count() == 1)
+    assert(ev_reloading == [.Reloading { monotonic_usec: 8_000_000 }, .Status("Reloading config")])
+    assert(format_payload(ev_reloading) == "RELOADING=1\nMONOTONIC_USEC=8000000\nSTATUS=Reloading config")
+
+    // Reloading -> Reloading rejected.
+    assert((try s.begin_reload(8_100_000)) is .Err(.InvalidTransition { from: .Reloading, to: .Reloading }))
+
+    let ev_reloaded = s.finish_reload(8_500_000, .Some("Reloaded"))?
+    assert(s.phase() == .Ready)
+    assert(ev_reloaded == [.Ready, .Status("Reloaded")])
+    assert(s.next_watchdog_due_usec() == .Some(13_500_000))
+
+    // Auxiliary events.
+    assert(format_payload(s.announce_main_pid(777)) == "MAINPID=777")
+    assert(format_payload(s.report_errno(13, .Some("EACCES"))) == "ERRNO=13\nSTATUS=EACCES")
+    assert(format_payload(s.set_status("Idle")) == "STATUS=Idle")
+
+    // Ready -> Stopping; terminal state rejects further transitions and disables watchdog.
+    let ev_stop = s.begin_stop(.Some("Draining"))?
+    assert(s.phase() == .Stopping)
+    assert(ev_stop == [.Stopping, .Status("Draining")])
+    assert(s.next_watchdog_due_usec().is_none())
+    assert(s.tick_watchdog(99_000_000).is_empty())
+    assert((try s.mark_ready(99_000_000)) is .Err(.InvalidTransition { from: .Stopping, to: .Ready }))
+    assert((try s.begin_reload(99_000_000)) is .Err(.InvalidTransition { from: .Stopping, to: .Reloading }))
+    assert((try s.begin_stop()) is .Err(.InvalidTransition { from: .Stopping, to: .Stopping }))
+
+    // Disabled notify socket returns None from format_if_enabled.
+    let disabled = Session.new(.None, .None)
+    assert(!disabled.is_notify_enabled())
+    assert(disabled.format_if_enabled([.Ready]).is_none())
+    assert(disabled.tick_watchdog(1_000).is_empty())
+}
+
+test "FakeSystemd captures payloads, watchdog heartbeats, and lifecycle transitions" {
+    let ep = NotifyEndpoint.parse("@/viz/test-notify")?
+    let wd = parse_watchdog(100, .Some("2000000"), .Some("100"))?
+    let act = parse_activation(100, .Some("100"), .Some("2"), .Some("ipc:http"))?
+
+    let fake = FakeSystemd.with_endpoint(ep, wd, act)
+    assert(fake.phase() == .Starting)
+    assert(fake.endpoint().is_abstract)
+    assert(fake.activation() == act)
+
+    let p1 = fake.mark_ready(1_000_000, .Some("Ready\non unix"))?
+    assert(p1 == "READY=1\nSTATUS=Ready on unix")
+
+    // Before heartbeat interval (1_000_000 usec) -> no ping.
+    assert(fake.tick_watchdog(1_999_999).is_none())
+    assert(fake.tick_watchdog(2_000_000) == .Some("WATCHDOG=1"))
+
+    let p2 = fake.begin_reload(2_500_000, .Some("Reloading"))?
+    assert(p2 == "RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading")
+
+    let p3 = fake.finish_reload(2_750_000)?
+    assert(p3 == "READY=1")
+
+    let p4 = fake.begin_stop(3_000_000, .Some("Shutting down"))?
+    assert(p4 == "STOPPING=1\nSTATUS=Shutting down")
+
+    assert(fake.watchdog_pings() == 1)
+    assert(fake.reload_count() == 1)
+    assert(fake.payloads() == [
+        "READY=1\nSTATUS=Ready on unix",
+        "WATCHDOG=1",
+        "RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading",
+        "READY=1",
+        "STOPPING=1\nSTATUS=Shutting down",
+    ])
+    assert(fake.transitions() == [
+        TransitionRecord { from: .Starting, to: .Ready, at_usec: 1_000_000 },
+        TransitionRecord { from: .Ready, to: .Reloading, at_usec: 2_500_000 },
+        TransitionRecord { from: .Reloading, to: .Ready, at_usec: 2_750_000 },
+        TransitionRecord { from: .Ready, to: .Stopping, at_usec: 3_000_000 },
+    ])
+    assert(fake.records().len() == 5)
+
+    fake.clear()
+    assert(fake.payloads().is_empty())
+    assert(fake.transitions().is_empty())
+    assert(fake.phase() == .Stopping)
+}
+
+test "Session and FakeSystemd handle startup/reload stops, slow-start watchdog, and saturating deadlines" {
+    // Watchdog ping during slow startup before Ready, plus u64.MAX saturation.
+    let wd = WatchdogSchedule { timeout_usec: 2_000, heartbeat_usec: 1_000 }
+    let s = Session.new(.None, .Some(wd))
+    assert(s.tick_watchdog(500) == [.Watchdog])
+    assert(s.watchdog_ping_count() == 1)
+    assert(s.next_watchdog_due_usec() == .Some(1_500))
+
+    let near_max = std.u64.MAX - 10
+    assert(s.mark_ready(near_max)? == [.Ready])
+    assert(s.next_watchdog_due_usec() == .Some(std.u64.MAX))
+
+    // Stopping directly from Starting and from Reloading are both valid.
+    let abort_start = FakeSystemd.new()
+    assert(abort_start.begin_stop(100, .Some("Startup aborted"))? == "STOPPING=1\nSTATUS=Startup aborted")
+    assert(abort_start.phase() == .Stopping)
+
+    let abort_reload = FakeSystemd.new(.Some(wd))
+    let _ = abort_reload.mark_ready(100)?
+    let _ = abort_reload.set_status("Healthy", .Some(150))
+    let _ = abort_reload.begin_reload(200)?
+    let _ = abort_reload.begin_stop(250, .Some("Stopped mid-reload"))?
+    abort_reload.record_payload("ERRNO=4", .Some(260))
+    assert(abort_reload.phase() == .Stopping)
+    assert(abort_reload.payloads() == [
+        "READY=1",
+        "STATUS=Healthy",
+        "RELOADING=1\nMONOTONIC_USEC=200",
+        "STOPPING=1\nSTATUS=Stopped mid-reload",
+        "ERRNO=4",
+    ])
+}
