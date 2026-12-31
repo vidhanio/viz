@@ -1,0 +1,495 @@
+namespace viz.server
+
+/// Maximum allowed byte length for a `TransferId`.
+pub const MAX_TRANSFER_ID_BYTES: u64 = 128
+
+/// Validated non-empty UUID or transfer identifier used for idempotent cross-machine moves.
+@derive(Eq, Ord, Hash)
+pub struct TransferId {
+    pub value: str
+}
+
+impl std.Show for TransferId {
+    fn show(id: TransferId, mut s: str) {
+        s.push(id.value)
+    }
+}
+
+priv fn xfer_is_id_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn xfer_is_id_char(b: u8) -> bool {
+    xfer_is_id_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn xfer_valid_id(raw: str) -> bool {
+    let bytes: [u8] = raw
+    if bytes.is_empty() || bytes.len() > MAX_TRANSFER_ID_BYTES { return false }
+    if !xfer_is_id_alnum(bytes[0]) { return false }
+    for b in bytes {
+        if !xfer_is_id_char(b) { return false }
+    }
+    true
+}
+
+/// Parses and validates a `TransferId`.
+/// Accepts canonical UUID strings as well as ASCII identifier tokens (`[A-Za-z0-9][A-Za-z0-9._-]*`).
+pub fn TransferId.parse(raw: str) -> TransferId fails { TransferRefusal } {
+    if !xfer_valid_id(raw) { fail .InvalidId }
+    TransferId { value: raw.clone() }
+}
+
+/// Constructs a `TransferId` from a canonical `std.Uuid`.
+pub fn TransferId.from_uuid(u: std.Uuid) -> TransferId {
+    TransferId { value: u.text() }
+}
+
+/// Returns whether this `TransferId` parses as a valid RFC 9562 UUID.
+pub fn TransferId.is_uuid(id: TransferId) -> bool {
+    (try std.Uuid.parse(id.value)).is_ok()
+}
+
+/// Borrows the underlying identifier string.
+pub fn TransferId.view_str(id: TransferId) -> view str from { id } {
+    id.value
+}
+
+/// Durable lifecycle stage of a cross-machine move.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TransferStage { Prepared, PayloadStaged, Adopted, SourceArchived, Aborted }
+
+/// Returns whether this stage is terminal (`SourceArchived` or `Aborted`).
+pub fn TransferStage.is_terminal(s: TransferStage) -> bool { s is .SourceArchived | .Aborted }
+
+/// Returns whether destination ownership has been durably established.
+pub fn TransferStage.is_adopted(s: TransferStage) -> bool { s is .Adopted | .SourceArchived }
+
+/// Typed refusal reasons for cross-machine transfer validation, adoption, and archival.
+@derive(Eq)
+pub enum TransferRefusal {
+    InvalidId
+    SameMachine
+    UnknownSource
+    ActiveWork
+    LeadProtected
+    BotProtected
+    MissingHarness(str)
+    PayloadTooLarge { bytes: u64, limit: u64 }
+    AlreadyOwnedByOther(viz.contract.Machine)
+    ConflictingTransferId
+    NotAdoptedYet
+}
+
+impl std.Show for TransferRefusal {
+    fn show(r: TransferRefusal, mut s: str) {
+        match r {
+            .InvalidId => s.push("InvalidId")
+            .SameMachine => s.push("SameMachine")
+            .UnknownSource => s.push("UnknownSource")
+            .ActiveWork => s.push("ActiveWork")
+            .LeadProtected => s.push("LeadProtected")
+            .BotProtected => s.push("BotProtected")
+            .MissingHarness(h) => s.push("MissingHarness(${h})")
+            .PayloadTooLarge { bytes, limit } => s.push("PayloadTooLarge(bytes=${bytes}, limit=${limit})")
+            .AlreadyOwnedByOther(m) => s.push("AlreadyOwnedByOther(machine=${m.value})")
+            .ConflictingTransferId => s.push("ConflictingTransferId")
+            .NotAdoptedYet => s.push("NotAdoptedYet")
+        }
+    }
+}
+
+/// Composite `(Machine, Target)` address identifying a thread on a specific machine.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RemoteLocation {
+    pub machine: viz.contract.Machine
+    pub target: viz.contract.Target
+}
+
+/// Immutable transfer plan describing what is moved from source to destination.
+@derive(Eq)
+pub struct TransferManifest {
+    pub id: TransferId
+    pub source: RemoteLocation
+    pub dest_machine: viz.contract.Machine
+    pub harness: str
+    pub payload_bytes: u64
+    pub dirty_files: Vec<str> = []
+    pub local_commits: Vec<str> = []
+    pub timer_count: u64 = 0
+}
+
+/// Durable coordinator record for one cross-machine transfer.
+@derive(Eq)
+pub struct TransferRecord {
+    pub manifest: TransferManifest
+    pub stage: TransferStage
+    pub dest_target: Option<viz.contract.Target> = .None
+    pub created_at: viz.contract.Timestamp
+    pub updated_at: viz.contract.Timestamp
+}
+
+/// Returns the adopted destination `RemoteLocation` once destination ownership is recorded.
+pub fn TransferRecord.destination(r: TransferRecord) -> Option<RemoteLocation> {
+    match r.dest_target {
+        .Some(target) => .Some(RemoteLocation { machine: r.manifest.dest_machine, target })
+        .None => .None
+    }
+}
+
+/// Persisted forwarding entry mapping an archived source thread to its adopted destination.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ForwardingEntry {
+    pub source: RemoteLocation
+    pub moved_to: RemoteLocation
+}
+
+/// Deterministic serializable snapshot of all transfer records and forwarding pointers.
+@derive(Eq)
+pub struct TransferSnapshot {
+    pub records: Vec<TransferRecord> = []
+    pub forwarding: Vec<ForwardingEntry> = []
+}
+
+/// Pure two-phase coordinator governing cross-machine moves, durable adoption, and source archival.
+pub struct TransferCoordinator {
+    priv records: Map<TransferId, TransferRecord>
+    priv active_by_source: Map<RemoteLocation, TransferId>
+    priv adopted_dest: Map<RemoteLocation, TransferId>
+    priv forwarding: Map<RemoteLocation, RemoteLocation>
+}
+
+pub fn TransferCoordinator.new() -> TransferCoordinator {
+    TransferCoordinator {
+        records: Map.new<TransferId, TransferRecord>()
+        active_by_source: Map.new<RemoteLocation, TransferId>()
+        adopted_dest: Map.new<RemoteLocation, TransferId>()
+        forwarding: Map.new<RemoteLocation, RemoteLocation>()
+    }
+}
+
+priv fn xfer_valid_target(t: viz.contract.Target) -> bool {
+    t.project.value > 0 && t.thread.value > 0
+}
+
+priv fn xfer_has_harness(harnesses: [str], wanted: str) -> bool {
+    if wanted.is_empty() { return false }
+    for h in harnesses {
+        if h == wanted { return true }
+    }
+    false
+}
+
+/// Borrows the transfer record for `id`, if known.
+pub fn TransferCoordinator.get_view(c: TransferCoordinator, id: TransferId) -> Option<view TransferRecord> from { c } {
+    c.records.get_view(id)
+}
+
+/// Borrows the currently active (in-flight or adopted-unarchived) transfer for `source`.
+pub fn TransferCoordinator.active_transfer_for(
+    c: TransferCoordinator,
+    source: RemoteLocation,
+) -> Option<view TransferRecord> from { c } {
+    let .Some(id) = c.active_by_source.get_view(source) else { return .None }
+    c.records.get_view(id)
+}
+
+/// Returns whether `source` has been durably archived with a forwarding pointer.
+pub fn TransferCoordinator.is_source_archived(c: TransferCoordinator, source: RemoteLocation) -> bool {
+    c.forwarding.contains(source)
+}
+
+/// Returns the single adopted destination owner for `id`, if durable adoption has occurred.
+pub fn TransferCoordinator.destination_owner(c: TransferCoordinator, id: TransferId) -> Option<RemoteLocation> {
+    let .Some(rec) = c.records.get_view(id) else { return .None }
+    if !rec.stage.is_adopted() { return .None }
+    match rec.dest_target {
+        .Some(target) => .Some(RemoteLocation { machine: rec.manifest.dest_machine, target })
+        .None => .None
+    }
+}
+
+/// Resolves the forwarding pointer for an archived source location (following chained moves safely).
+pub fn TransferCoordinator.lookup_forwarding(c: TransferCoordinator, source: RemoteLocation) -> Option<RemoteLocation> {
+    let .Some(first) = c.forwarding.get_cloned(source) else { return .None }
+    let cur = first
+    let max_hops = c.forwarding.len()
+    let hops: u64 = 0
+    while hops < max_hops {
+        let .Some(next) = c.forwarding.get_cloned(cur) else { break }
+        if next == cur || next == source { break }
+        cur = next
+        hops += 1
+    }
+    .Some(cur)
+}
+
+/// Returns the total number of tracked transfer records.
+pub fn TransferCoordinator.transfer_count(c: TransferCoordinator) -> u64 { c.records.len() }
+
+/// Returns the total number of durable forwarding pointers.
+pub fn TransferCoordinator.forwarding_count(c: TransferCoordinator) -> u64 { c.forwarding.len() }
+
+/// Initiates a cross-machine move in `Prepared` stage.
+/// Retrying with the same `TransferId` and identical manifest is idempotent across all stages.
+/// Reusing a `TransferId` with a different manifest fails `ConflictingTransferId`.
+/// Unsafe moves are refused cleanly with zero state mutation.
+pub fn TransferCoordinator.initiate_move(
+    mut c: TransferCoordinator,
+    move manifest: TransferManifest,
+    source_is_busy: bool,
+    source_kind: ThreadKind,
+    dest_harnesses: [str],
+    max_payload_bytes: u64,
+    now: viz.contract.Timestamp,
+) -> TransferRecord fails { TransferRefusal } {
+    if !xfer_valid_id(manifest.id.value) { fail .InvalidId }
+
+    // Idempotent retry / conflict check by TransferId takes precedence over transient source state.
+    if c.records.get_view(manifest.id) is .Some(existing) {
+        if existing.manifest == manifest {
+            return existing.to_owned()
+        }
+        fail .ConflictingTransferId
+    }
+
+    // Validate source address, machine separation, protection policy, activity, harness, and payload size.
+    if !xfer_valid_target(manifest.source.target) { fail .UnknownSource }
+    if manifest.source.machine == manifest.dest_machine { fail .SameMachine }
+    match source_kind {
+        .Lead => fail .LeadProtected
+        .Bot => fail .BotProtected
+        .Thread => {}
+    }
+    if source_is_busy { fail .ActiveWork }
+    if !xfer_has_harness(dest_harnesses, manifest.harness) {
+        fail .MissingHarness(manifest.harness.clone())
+    }
+    if manifest.payload_bytes > max_payload_bytes {
+        fail .PayloadTooLarge { bytes: manifest.payload_bytes, limit: max_payload_bytes }
+    }
+
+    // Refuse moving a source that has already been archived/forwarded or has another live transfer.
+    if c.forwarding.get_cloned(manifest.source) is .Some(moved) {
+        fail .AlreadyOwnedByOther(moved.machine)
+    }
+    if c.active_by_source.get_cloned(manifest.source) is .Some(other_id) {
+        if c.records.get_view(other_id) is .Some(other_rec) {
+            if other_rec.stage.is_adopted() {
+                fail .AlreadyOwnedByOther(other_rec.manifest.dest_machine)
+            }
+        }
+        fail .ActiveWork
+    }
+
+    let id = manifest.id.clone()
+    let source = manifest.source
+    let rec = TransferRecord {
+        manifest: move manifest
+        stage: .Prepared
+        dest_target: .None
+        created_at: now
+        updated_at: now
+    }
+    c.records.insert(id.clone(), rec.clone())
+    c.active_by_source.insert(source, id)
+    rec
+}
+
+/// Marks the transfer payload (repo bundle, commits, dirty work, timers) as durably staged.
+/// Idempotent on retries in `PayloadStaged`, `Adopted`, or `SourceArchived` without regressing stage.
+pub fn TransferCoordinator.mark_payload_staged(
+    mut c: TransferCoordinator,
+    id: TransferId,
+    now: viz.contract.Timestamp,
+) -> TransferRecord fails { TransferRefusal } {
+    let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
+    match existing.stage {
+        .Prepared => {
+            let updated = existing.to_owned()
+            updated.stage = .PayloadStaged
+            updated.updated_at = now
+            c.records.insert(id.clone(), updated.clone())
+            updated
+        }
+        .PayloadStaged | .Adopted | .SourceArchived => existing.to_owned()
+        .Aborted => fail .ConflictingTransferId
+    }
+}
+
+/// Durably adopts the transfer at the destination machine and target.
+/// Guarantees a single owner: retries with the same `TransferId` and destination are idempotent,
+/// while any rival destination machine or target fails `AlreadyOwnedByOther`.
+pub fn TransferCoordinator.adopt_at_destination(
+    mut c: TransferCoordinator,
+    id: TransferId,
+    dest_machine: viz.contract.Machine,
+    dest_target: viz.contract.Target,
+    now: viz.contract.Timestamp,
+) -> TransferRecord fails { TransferRefusal } {
+    let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
+    if existing.stage == .Aborted { fail .ConflictingTransferId }
+    if !xfer_valid_target(dest_target) { fail .UnknownSource }
+
+    // Enforce single destination owner across retries and rival adoption attempts.
+    if existing.stage.is_adopted() {
+        if dest_machine == existing.manifest.dest_machine && existing.dest_target == .Some(dest_target) {
+            return existing.to_owned()
+        }
+        fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
+    }
+
+    // Only the planned destination machine may adopt this transfer.
+    if dest_machine != existing.manifest.dest_machine {
+        fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
+    }
+
+    let dest_loc = RemoteLocation { machine: dest_machine, target: dest_target }
+    if c.adopted_dest.get_view(dest_loc) is .Some(owner_id) {
+        if owner_id != id {
+            fail .AlreadyOwnedByOther(dest_machine)
+        }
+    }
+
+    let updated = existing.to_owned()
+    updated.stage = .Adopted
+    updated.dest_target = .Some(dest_target)
+    updated.updated_at = now
+    c.records.insert(id.clone(), updated.clone())
+    c.adopted_dest.insert(dest_loc, id.clone())
+    updated
+}
+
+/// Archives the source thread and records its durable forwarding pointer.
+/// Enforces the ironclad invariant: source can NEVER be archived before `Adopted` (`NotAdoptedYet`).
+/// Idempotent on retry once `SourceArchived`.
+pub fn TransferCoordinator.archive_source_after_adoption(
+    mut c: TransferCoordinator,
+    id: TransferId,
+    now: viz.contract.Timestamp,
+) -> TransferRecord fails { TransferRefusal } {
+    let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
+    match existing.stage {
+        .SourceArchived => existing.to_owned()
+        .Adopted => {
+            let .Some(dest_target) = existing.dest_target else { fail .NotAdoptedYet }
+            let moved_to = RemoteLocation { machine: existing.manifest.dest_machine, target: dest_target }
+            let source = existing.manifest.source
+            let updated = existing.to_owned()
+            updated.stage = .SourceArchived
+            updated.updated_at = now
+            c.records.insert(id.clone(), updated.clone())
+            let _ = c.active_by_source.remove(source)
+            c.forwarding.insert(source, moved_to)
+            updated
+        }
+        .Prepared | .PayloadStaged | .Aborted => fail .NotAdoptedYet
+    }
+}
+
+/// Cleanly aborts an un-adopted transfer, leaving source untouched and unarchived.
+/// Refuses to abort once destination adoption has succeeded (`AlreadyOwnedByOther`).
+pub fn TransferCoordinator.abort_before_adoption(
+    mut c: TransferCoordinator,
+    id: TransferId,
+    now: viz.contract.Timestamp,
+) -> TransferRecord fails { TransferRefusal } {
+    let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
+    match existing.stage {
+        .Prepared | .PayloadStaged => {
+            let source = existing.manifest.source
+            let updated = existing.to_owned()
+            updated.stage = .Aborted
+            updated.updated_at = now
+            c.records.insert(id.clone(), updated.clone())
+            let _ = c.active_by_source.remove(source)
+            updated
+        }
+        .Aborted => existing.to_owned()
+        .Adopted | .SourceArchived => fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
+    }
+}
+
+/// Exports deterministic coordinator state for persistence or restart hydration.
+pub fn TransferCoordinator.export(c: TransferCoordinator) -> TransferSnapshot {
+    let records: Vec<TransferRecord> = []
+    for k in c.records.keys_view() {
+        if c.records.get_cloned(k) is .Some(rec) {
+            records.push(move rec)
+        }
+    }
+    let forwarding: Vec<ForwardingEntry> = []
+    for src in c.forwarding.keys_view() {
+        if c.forwarding.get_cloned(src) is .Some(moved_to) {
+            forwarding.push(ForwardingEntry { source: src, moved_to })
+        }
+    }
+    TransferSnapshot { records, forwarding }
+}
+
+/// Deterministically rebuilds a `TransferCoordinator` from a persisted `TransferSnapshot`.
+/// Validates every stage, ownership, and forwarding invariant during restart recovery.
+pub fn hydrate_transfers(snapshot: TransferSnapshot) -> TransferCoordinator fails { TransferRefusal } {
+    let c = TransferCoordinator.new()
+
+    for rec in snapshot.records {
+        if !xfer_valid_id(rec.manifest.id.value) { fail .InvalidId }
+        if !xfer_valid_target(rec.manifest.source.target) { fail .UnknownSource }
+        if rec.manifest.source.machine == rec.manifest.dest_machine { fail .SameMachine }
+
+        if c.records.get_view(rec.manifest.id) is .Some(prev) {
+            if prev == rec { continue }
+            fail .ConflictingTransferId
+        }
+
+        let id = rec.manifest.id.clone()
+        let src = rec.manifest.source
+        match rec.stage {
+            .Prepared | .PayloadStaged => {
+                if rec.dest_target.is_some() { fail .ConflictingTransferId }
+                if c.forwarding.get_cloned(src) is .Some(moved) {
+                    fail .AlreadyOwnedByOther(moved.machine)
+                }
+                if c.active_by_source.contains(src) { fail .ActiveWork }
+                c.active_by_source.insert(src, id.clone())
+            }
+            .Aborted => {
+                if rec.dest_target.is_some() { fail .ConflictingTransferId }
+            }
+            .Adopted | .SourceArchived => {
+                let .Some(dt) = rec.dest_target else { fail .NotAdoptedYet }
+                if !xfer_valid_target(dt) { fail .UnknownSource }
+                let dest_loc = RemoteLocation { machine: rec.manifest.dest_machine, target: dt }
+                if c.adopted_dest.contains(dest_loc) { fail .AlreadyOwnedByOther(dest_loc.machine) }
+                if c.active_by_source.contains(src) { fail .AlreadyOwnedByOther(dest_loc.machine) }
+                if c.forwarding.get_cloned(src) is .Some(prev_dest) {
+                    if rec.stage == .Adopted || prev_dest != dest_loc {
+                        fail .AlreadyOwnedByOther(prev_dest.machine)
+                    }
+                }
+                c.adopted_dest.insert(dest_loc, id.clone())
+                if rec.stage == .Adopted {
+                    c.active_by_source.insert(src, id.clone())
+                } else {
+                    c.forwarding.insert(src, dest_loc)
+                }
+            }
+        }
+        c.records.insert(id, rec.clone())
+    }
+
+    for entry in snapshot.forwarding {
+        if !xfer_valid_target(entry.source.target) || !xfer_valid_target(entry.moved_to.target) {
+            fail .UnknownSource
+        }
+        if entry.source.machine == entry.moved_to.machine { fail .SameMachine }
+        if c.active_by_source.contains(entry.source) { fail .NotAdoptedYet }
+        if c.forwarding.get_cloned(entry.source) is .Some(existing) {
+            if existing != entry.moved_to { fail .AlreadyOwnedByOther(existing.machine) }
+            continue
+        }
+        c.forwarding.insert(entry.source, entry.moved_to)
+    }
+
+    c
+}

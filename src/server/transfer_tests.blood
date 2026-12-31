@@ -1,0 +1,798 @@
+namespace viz.server
+
+priv const XFER_M1: viz.contract.Machine = viz.contract.Machine { value: 1 }
+priv const XFER_M2: viz.contract.Machine = viz.contract.Machine { value: 2 }
+priv const XFER_M3: viz.contract.Machine = viz.contract.Machine { value: 3 }
+
+priv fn xfer_target(project: u64, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project }
+        thread: viz.contract.Thread { value: thread }
+    }
+}
+
+priv fn xfer_loc(machine: viz.contract.Machine, project: u64, thread: u64) -> RemoteLocation {
+    RemoteLocation { machine, target: xfer_target(project, thread) }
+}
+
+priv fn xfer_ts(v: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: v }
+}
+
+priv fn xfer_id(raw: str) -> TransferId {
+    TransferId.parse(raw) ?? TransferId { value: "fallback-id" }
+}
+
+priv fn xfer_manifest(
+    id: str,
+    source: RemoteLocation,
+    dest_machine: viz.contract.Machine,
+    harness: str = "claude",
+    payload_bytes: u64 = 4096,
+    dirty_files: Vec<str> = ["src/main.blood"],
+    local_commits: Vec<str> = ["abc1234"],
+    timer_count: u64 = 2,
+) -> TransferManifest {
+    TransferManifest {
+        id: xfer_id(id)
+        source
+        dest_machine
+        harness: harness.clone()
+        payload_bytes
+        dirty_files: dirty_files.clone()
+        local_commits: local_commits.clone()
+        timer_count
+    }
+}
+
+test "transfer id parsing validates uuid and identifier syntax" {
+    let valid_uuid = TransferId.parse("550e8400-e29b-41d4-a716-446655440000")?
+    assert(valid_uuid.is_uuid())
+    assert(valid_uuid.view_str() == "550e8400-e29b-41d4-a716-446655440000")
+
+    let from_u = TransferId.from_uuid(std.Uuid.v7_from(1700000000000, 1, 2))
+    assert(from_u.is_uuid())
+    assert(TransferId.parse(from_u.value)? == from_u)
+
+    let named = TransferId.parse("xfer_move-42.v1")?
+    assert(!named.is_uuid())
+    assert(std.text.show(named) == "xfer_move-42.v1")
+
+    assert((try TransferId.parse("")) == .Err(.InvalidId))
+    assert((try TransferId.parse("   ")) == .Err(.InvalidId))
+    assert((try TransferId.parse(" xfer-1")) == .Err(.InvalidId))
+    assert((try TransferId.parse("xfer-1 ")) == .Err(.InvalidId))
+    assert((try TransferId.parse("-leading-dash")) == .Err(.InvalidId))
+    assert((try TransferId.parse("bad/slash")) == .Err(.InvalidId))
+    assert((try TransferId.parse("bad space")) == .Err(.InvalidId))
+
+    let long_s = ""
+    for _i in 0..129 { long_s.push("a") }
+    assert((try TransferId.parse(long_s)) == .Err(.InvalidId))
+}
+
+test "cross-machine move happy path and multi-hop forwarding resolution" {
+    let c = TransferCoordinator.new()
+    let src = xfer_loc(XFER_M1, 1, 7)
+    let dest_t = xfer_target(3, 19)
+    let dest_loc = RemoteLocation { machine: XFER_M2, target: dest_t }
+    let m = xfer_manifest("xfer-happy-1", src, XFER_M2, "claude", 8192, ["a.blood", "b.blood"], ["c1", "c2"], 3)
+
+    let r1 = c.initiate_move(m.clone(), false, .Thread, ["claude", "codex"], 65536, xfer_ts(10))?
+    assert(r1.stage == .Prepared)
+    assert(r1.dest_target.is_none())
+    assert(!c.is_source_archived(src))
+    assert(c.lookup_forwarding(src).is_none())
+    assert(c.destination_owner(m.id).is_none())
+
+    let r2 = c.mark_payload_staged(m.id, xfer_ts(20))?
+    assert(r2.stage == .PayloadStaged)
+    assert(!c.is_source_archived(src))
+
+    let r3 = c.adopt_at_destination(m.id, XFER_M2, dest_t, xfer_ts(30))?
+    assert(r3.stage == .Adopted)
+    assert(r3.dest_target == .Some(dest_t))
+    assert(r3.destination() == .Some(dest_loc))
+    assert(c.destination_owner(m.id) == .Some(dest_loc))
+    assert(!c.is_source_archived(src))
+
+    let r4 = c.archive_source_after_adoption(m.id, xfer_ts(40))?
+    assert(r4.stage == .SourceArchived)
+    assert(c.is_source_archived(src))
+    assert(c.lookup_forwarding(src) == .Some(dest_loc))
+    assert(c.active_transfer_for(src).is_none())
+    assert(c.forwarding_count() == 1)
+
+    // Move the thread a second time (M2 -> M3) and verify forwarding resolves M1 -> M3 cleanly.
+    let final_t = xfer_target(5, 42)
+    let final_loc = RemoteLocation { machine: XFER_M3, target: final_t }
+    let m2 = xfer_manifest("xfer-happy-2", dest_loc, XFER_M3, "codex", 1024, [], ["c3"], 1)
+    let _ = c.initiate_move(m2.clone(), false, .Thread, ["codex"], 65536, xfer_ts(50))?
+    let _ = c.mark_payload_staged(m2.id, xfer_ts(60))?
+    let _ = c.adopt_at_destination(m2.id, XFER_M3, final_t, xfer_ts(70))?
+    let _ = c.archive_source_after_adoption(m2.id, xfer_ts(80))?
+
+    assert(c.lookup_forwarding(dest_loc) == .Some(final_loc))
+    assert(c.lookup_forwarding(src) == .Some(final_loc))
+    assert(c.forwarding_count() == 2)
+
+    // Restart hydration preserves the multi-hop forwarding chain deterministically.
+    let rehydrated = hydrate_transfers(c.export())?
+    assert(rehydrated.lookup_forwarding(src) == .Some(final_loc))
+    assert(rehydrated.lookup_forwarding(dest_loc) == .Some(final_loc))
+    assert(rehydrated.forwarding_count() == 2)
+}
+
+test "break and retry at every step including restart yields single owner and safe archive" {
+    let src = xfer_loc(XFER_M1, 1, 12)
+    let dest_t = xfer_target(2, 55)
+    let rival_t = xfer_target(2, 99)
+    let dest_loc = RemoteLocation { machine: XFER_M2, target: dest_t }
+    let m = xfer_manifest("550e8400-e29b-41d4-a716-446655440001", src, XFER_M2)
+
+    // Step 1: Prepare, crash/restart, retry initiate_move idempotently, refuse premature archive.
+    let c = TransferCoordinator.new()
+    let prep = c.initiate_move(m.clone(), false, .Thread, ["claude"], 16384, xfer_ts(100))?
+    assert(prep.stage == .Prepared)
+    c = hydrate_transfers(c.export())?
+    let prep_retry = c.initiate_move(m.clone(), true, .Thread, ["claude"], 16384, xfer_ts(101))?
+    assert(prep_retry == prep)
+    assert((try c.archive_source_after_adoption(m.id, xfer_ts(102))) == .Err(.NotAdoptedYet))
+    assert(!c.is_source_archived(src))
+
+    // Step 2: Stage payload, crash/restart, retry initiate & stage idempotently, still refuse archive.
+    let staged = c.mark_payload_staged(m.id, xfer_ts(110))?
+    assert(staged.stage == .PayloadStaged)
+    c = hydrate_transfers(c.export())?
+    assert(c.initiate_move(m.clone(), false, .Thread, ["claude"], 16384, xfer_ts(111))? == staged)
+    assert(c.mark_payload_staged(m.id, xfer_ts(112))? == staged)
+    assert((try c.archive_source_after_adoption(m.id, xfer_ts(113))) == .Err(.NotAdoptedYet))
+    assert(!c.is_source_archived(src))
+
+    // Step 3: Adopt at destination, lose confirmation & restart; retry returns same owner; rivals refused.
+    let adopted = c.adopt_at_destination(m.id, XFER_M2, dest_t, xfer_ts(120))?
+    assert(adopted.stage == .Adopted)
+    c = hydrate_transfers(c.export())?
+    assert(c.adopt_at_destination(m.id, XFER_M2, dest_t, xfer_ts(121))? == adopted)
+    assert(c.initiate_move(m.clone(), false, .Thread, ["claude"], 16384, xfer_ts(122))? == adopted)
+    assert(c.mark_payload_staged(m.id, xfer_ts(123))? == adopted)
+    assert((try c.adopt_at_destination(m.id, XFER_M3, rival_t, xfer_ts(124))) == .Err(.AlreadyOwnedByOther(XFER_M2)))
+    assert((try c.adopt_at_destination(m.id, XFER_M2, rival_t, xfer_ts(125))) == .Err(.AlreadyOwnedByOther(XFER_M2)))
+    assert((try c.abort_before_adoption(m.id, xfer_ts(126))) == .Err(.AlreadyOwnedByOther(XFER_M2)))
+    assert(c.destination_owner(m.id) == .Some(dest_loc))
+
+    // Step 4: Archive source after adoption, lose confirmation & restart; retry is idempotent.
+    let archived = c.archive_source_after_adoption(m.id, xfer_ts(130))?
+    assert(archived.stage == .SourceArchived)
+    c = hydrate_transfers(c.export())?
+    assert(c.archive_source_after_adoption(m.id, xfer_ts(131))? == archived)
+    assert(c.adopt_at_destination(m.id, XFER_M2, dest_t, xfer_ts(132))? == archived)
+    assert((try c.abort_before_adoption(m.id, xfer_ts(133))) == .Err(.AlreadyOwnedByOther(XFER_M2)))
+    assert(c.lookup_forwarding(src) == .Some(dest_loc))
+
+    // A fresh transfer ID attempting to re-move the already archived source fails cleanly.
+    let fresh = xfer_manifest("xfer-after-archive", src, XFER_M3)
+    assert((try c.initiate_move(fresh, false, .Thread, ["claude"], 16384, xfer_ts(140))) == .Err(.AlreadyOwnedByOther(XFER_M2)))
+}
+
+test "unsafe moves and conflicting transfer ids fail cleanly without mutating source" {
+    let c = TransferCoordinator.new()
+    let src = xfer_loc(XFER_M1, 1, 5)
+    let base = xfer_manifest("xfer-guard-1", src, XFER_M2, "claude", 2048)
+
+    // Invalid direct TransferId struct literal.
+    let bad_id_m = TransferManifest {
+        id: TransferId { value: "" }
+        source: src
+        dest_machine: XFER_M2
+        harness: "claude"
+        payload_bytes: 100
+    }
+    assert((try c.initiate_move(bad_id_m, false, .Thread, ["claude"], 4096, xfer_ts(1))) == .Err(.InvalidId))
+
+    // Unknown zero source target.
+    let zero_src = xfer_manifest("xfer-zero", xfer_loc(XFER_M1, 0, 5), XFER_M2)
+    assert((try c.initiate_move(zero_src, false, .Thread, ["claude"], 4096, xfer_ts(2))) == .Err(.UnknownSource))
+
+    // Same machine move refused.
+    let same = xfer_manifest("xfer-same", src, XFER_M1)
+    assert((try c.initiate_move(same, false, .Thread, ["claude"], 4096, xfer_ts(3))) == .Err(.SameMachine))
+
+    // Protected lead and bot targets refused.
+    assert((try c.initiate_move(base.clone(), false, .Lead, ["claude"], 4096, xfer_ts(4))) == .Err(.LeadProtected))
+    assert((try c.initiate_move(base.clone(), false, .Bot, ["claude"], 4096, xfer_ts(5))) == .Err(.BotProtected))
+
+    // Busy source refused.
+    assert((try c.initiate_move(base.clone(), true, .Thread, ["claude"], 4096, xfer_ts(6))) == .Err(.ActiveWork))
+
+    // Missing harness on destination refused.
+    assert((try c.initiate_move(base.clone(), false, .Thread, ["codex"], 4096, xfer_ts(7))) == .Err(.MissingHarness("claude")))
+
+    // Oversized payload refused.
+    assert(
+        (try c.initiate_move(base.clone(), false, .Thread, ["claude"], 1024, xfer_ts(8)))
+        == .Err(.PayloadTooLarge { bytes: 2048, limit: 1024 })
+    )
+
+    // None of the refusals mutated coordinator state or archived the source.
+    assert(c.transfer_count() == 0)
+    assert(c.forwarding_count() == 0)
+    assert(!c.is_source_archived(src))
+
+    // Now initiate cleanly, then verify conflicting manifest under same TransferId fails.
+    let _ = c.initiate_move(base.clone(), false, .Thread, ["claude"], 4096, xfer_ts(9))?
+    let diff_dest = xfer_manifest("xfer-guard-1", src, XFER_M3, "claude", 2048)
+    assert((try c.initiate_move(diff_dest, false, .Thread, ["claude"], 4096, xfer_ts(10))) == .Err(.ConflictingTransferId))
+
+    let diff_payload = xfer_manifest("xfer-guard-1", src, XFER_M2, "claude", 2049)
+    assert((try c.initiate_move(diff_payload, false, .Thread, ["claude"], 4096, xfer_ts(11))) == .Err(.ConflictingTransferId))
+
+    // Second transfer with a different ID on the same in-flight source fails ActiveWork.
+    let rival = xfer_manifest("xfer-guard-2", src, XFER_M3, "claude", 2048)
+    assert((try c.initiate_move(rival, false, .Thread, ["claude"], 4096, xfer_ts(12))) == .Err(.ActiveWork))
+
+    // Downstream calls with unknown TransferId fail UnknownSource.
+    let unknown = xfer_id("xfer-does-not-exist")
+    assert((try c.mark_payload_staged(unknown, xfer_ts(13))) == .Err(.UnknownSource))
+    assert((try c.adopt_at_destination(unknown, XFER_M2, xfer_target(1, 2), xfer_ts(14))) == .Err(.UnknownSource))
+    assert((try c.archive_source_after_adoption(unknown, xfer_ts(15))) == .Err(.UnknownSource))
+    assert((try c.abort_before_adoption(unknown, xfer_ts(16))) == .Err(.UnknownSource))
+}
+
+test "abort before adoption leaves source intact and allows subsequent move" {
+    let c = TransferCoordinator.new()
+    let src = xfer_loc(XFER_M1, 1, 21)
+    let m1 = xfer_manifest("xfer-abort-1", src, XFER_M2)
+
+    let _ = c.initiate_move(m1.clone(), false, .Thread, ["claude"], 8192, xfer_ts(10))?
+    let _ = c.mark_payload_staged(m1.id, xfer_ts(20))?
+    let aborted = c.abort_before_adoption(m1.id, xfer_ts(30))?
+    assert(aborted.stage == .Aborted)
+    assert(!c.is_source_archived(src))
+    assert(c.lookup_forwarding(src).is_none())
+    assert(c.active_transfer_for(src).is_none())
+
+    // Retrying abort is idempotent; trying to stage/adopt/archive an aborted transfer fails cleanly.
+    assert(c.abort_before_adoption(m1.id, xfer_ts(31))? == aborted)
+    assert((try c.mark_payload_staged(m1.id, xfer_ts(32))) == .Err(.ConflictingTransferId))
+    assert((try c.adopt_at_destination(m1.id, XFER_M2, xfer_target(2, 1), xfer_ts(33))) == .Err(.ConflictingTransferId))
+    assert((try c.archive_source_after_adoption(m1.id, xfer_ts(34))) == .Err(.NotAdoptedYet))
+
+    // Because source was untouched, a fresh TransferId can move it cleanly even after restart.
+    let restarted = hydrate_transfers(c.export())?
+    let m2 = xfer_manifest("xfer-abort-retry-2", src, XFER_M3)
+    let r = restarted.initiate_move(m2.clone(), false, .Thread, ["claude"], 8192, xfer_ts(40))?
+    assert(r.stage == .Prepared)
+    let _ = restarted.mark_payload_staged(m2.id, xfer_ts(50))?
+    let dest_t = xfer_target(9, 1)
+    let _ = restarted.adopt_at_destination(m2.id, XFER_M3, dest_t, xfer_ts(60))?
+    let _ = restarted.archive_source_after_adoption(m2.id, xfer_ts(70))?
+    assert(restarted.lookup_forwarding(src) == .Some(RemoteLocation { machine: XFER_M3, target: dest_t }))
+}
+
+test "hydrate transfers rejects corrupted snapshot invariants" {
+    let src = xfer_loc(XFER_M1, 1, 30)
+    let m = xfer_manifest("xfer-corrupt-1", src, XFER_M2)
+
+    // SourceArchived without destination target must be refused.
+    let bad_archived = TransferSnapshot {
+        records: [
+            TransferRecord {
+                manifest: m.clone()
+                stage: .SourceArchived
+                dest_target: .None
+                created_at: xfer_ts(1)
+                updated_at: xfer_ts(2)
+            },
+        ]
+    }
+    assert((try hydrate_transfers(bad_archived)) is .Err(.NotAdoptedYet))
+
+    // Prepared with unexpected destination target must be refused.
+    let bad_prep = TransferSnapshot {
+        records: [
+            TransferRecord {
+                manifest: m.clone()
+                stage: .Prepared
+                dest_target: .Some(xfer_target(2, 1))
+                created_at: xfer_ts(1)
+                updated_at: xfer_ts(2)
+            },
+        ]
+    }
+    assert((try hydrate_transfers(bad_prep)) is .Err(.ConflictingTransferId))
+
+    // Forwarding entry for an active un-adopted source must be refused.
+    let bad_fwd = TransferSnapshot {
+        records: [
+            TransferRecord {
+                manifest: m.clone()
+                stage: .PayloadStaged
+                dest_target: .None
+                created_at: xfer_ts(1)
+                updated_at: xfer_ts(2)
+            },
+        ]
+        forwarding: [
+            ForwardingEntry { source: src, moved_to: xfer_loc(XFER_M2, 2, 1) },
+        ]
+    }
+    assert((try hydrate_transfers(bad_fwd)) is .Err(.NotAdoptedYet))
+}
+
+// ---------------------------------------------------------------------------
+// Formal state-machine model, SUT conformance, ReachTracker & mutation proofs
+// ---------------------------------------------------------------------------
+
+priv const XFER_M_SRC: RemoteLocation = RemoteLocation {
+    machine: XFER_M1
+    target: viz.contract.Target {
+        project: viz.contract.Project { value: 1 }
+        thread: viz.contract.Thread { value: 10 }
+    }
+}
+priv const XFER_M_DEST_A: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 2 }
+    thread: viz.contract.Thread { value: 20 }
+}
+priv const XFER_M_DEST_RIVAL: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 2 }
+    thread: viz.contract.Thread { value: 21 }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum XferModelStage {
+    None
+    Prepared
+    PayloadStaged
+    Adopted
+    SourceArchived
+    Aborted
+}
+
+@derive(Copy, Eq, Hash)
+priv enum XferLastEvent {
+    Init
+    Prepared
+    Staged
+    Adopted
+    Archived
+    Aborted
+    IdempotentRetry
+    ConflictRefused
+    OtherOwnerRefused
+    NotAdoptedRefused
+    AbortAfterAdoptRefused
+    UnsafeRefused
+    Hydrated
+}
+
+@derive(Copy, Eq, Hash)
+priv enum XferModelAct {
+    Initiate
+    InitiateConflict
+    InitiateUnsafeBusy
+    Stage
+    AdoptDestA
+    AdoptDestB
+    AdoptDestAOtherTarget
+    ArchiveSource
+    Abort
+    Restart
+}
+
+@derive(Copy, Eq, Hash)
+priv struct XferRefState {
+    priv stage: XferModelStage = .None
+    priv owner_machine: u8 = 0
+    priv owner_thread: u8 = 0
+    priv owner_count: u8 = 0
+    priv source_archived: bool = false
+    priv forwarding_machine: u8 = 0
+    priv forwarding_thread: u8 = 0
+    priv premature_archive: bool = false
+    priv last: XferLastEvent = .Init
+}
+
+priv fn xfer_ref_step(s: XferRefState, a: XferModelAct) -> XferRefState {
+    let next = s
+    match a {
+        .Initiate => {
+            if s.stage == .None {
+                next.stage = .Prepared
+                next.last = .Prepared
+            } else {
+                next.last = .IdempotentRetry
+            }
+        }
+        .InitiateConflict => {
+            if s.stage != .None {
+                next.last = .ConflictRefused
+            }
+        }
+        .InitiateUnsafeBusy => {
+            next.last = .UnsafeRefused
+        }
+        .Stage => {
+            match s.stage {
+                .None => {}
+                .Prepared => {
+                    next.stage = .PayloadStaged
+                    next.last = .Staged
+                }
+                .PayloadStaged | .Adopted | .SourceArchived => {
+                    next.last = .IdempotentRetry
+                }
+                .Aborted => {
+                    next.last = .ConflictRefused
+                }
+            }
+        }
+        .AdoptDestA => {
+            match s.stage {
+                .None => {}
+                .Prepared | .PayloadStaged => {
+                    next.stage = .Adopted
+                    next.owner_machine = 2
+                    next.owner_thread = 20
+                    next.owner_count = 1
+                    next.last = .Adopted
+                }
+                .Adopted | .SourceArchived => {
+                    next.last = .IdempotentRetry
+                }
+                .Aborted => {
+                    next.last = .ConflictRefused
+                }
+            }
+        }
+        .AdoptDestB | .AdoptDestAOtherTarget => {
+            match s.stage {
+                .None => {}
+                .Prepared | .PayloadStaged => {
+                    if a == .AdoptDestB {
+                        next.last = .OtherOwnerRefused
+                    } else {
+                        // Only tested after adoption in model actions.
+                    }
+                }
+                .Adopted | .SourceArchived => {
+                    next.last = .OtherOwnerRefused
+                }
+                .Aborted => {
+                    next.last = .ConflictRefused
+                }
+            }
+        }
+        .ArchiveSource => {
+            match s.stage {
+                .None => {}
+                .Prepared | .PayloadStaged | .Aborted => {
+                    next.last = .NotAdoptedRefused
+                }
+                .Adopted => {
+                    next.stage = .SourceArchived
+                    next.source_archived = true
+                    next.forwarding_machine = 2
+                    next.forwarding_thread = 20
+                    next.last = .Archived
+                }
+                .SourceArchived => {
+                    next.last = .IdempotentRetry
+                }
+            }
+        }
+        .Abort => {
+            match s.stage {
+                .None => {}
+                .Prepared | .PayloadStaged => {
+                    next.stage = .Aborted
+                    next.last = .Aborted
+                }
+                .Aborted => {
+                    next.last = .IdempotentRetry
+                }
+                .Adopted | .SourceArchived => {
+                    next.last = .AbortAfterAdoptRefused
+                }
+            }
+        }
+        .Restart => {
+            next.last = .Hydrated
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct XferModel {}
+
+impl verify.Named<XferModelAct> for XferModel {
+    fn action_name(_m: Self, a: XferModelAct) -> str {
+        match a {
+            .Initiate => "initiate"
+            .InitiateConflict => "initiate_conflict"
+            .InitiateUnsafeBusy => "initiate_unsafe_busy"
+            .Stage => "stage"
+            .AdoptDestA => "adopt_dest_a"
+            .AdoptDestB => "adopt_dest_b"
+            .AdoptDestAOtherTarget => "adopt_dest_a_other_target"
+            .ArchiveSource => "archive_source"
+            .Abort => "abort"
+            .Restart => "restart"
+        }
+    }
+}
+
+impl verify.Model<XferRefState, XferModelAct> for XferModel {
+    fn init(_m: Self, mut out: Vec<XferRefState>) {
+        out.push(XferRefState {})
+    }
+
+    fn actions(_m: Self, s: XferRefState, mut out: Vec<XferModelAct>) {
+        out.push(.Initiate)
+        out.push(.InitiateUnsafeBusy)
+        if s.stage != .None {
+            out.push(.InitiateConflict)
+            out.push(.Stage)
+            out.push(.AdoptDestA)
+            out.push(.AdoptDestB)
+            if s.stage is .Adopted | .SourceArchived {
+                out.push(.AdoptDestAOtherTarget)
+            }
+            out.push(.ArchiveSource)
+            out.push(.Abort)
+            out.push(.Restart)
+        }
+    }
+
+    fn step(_m: Self, s: XferRefState, a: XferModelAct) -> Option<XferRefState> {
+        .Some(xfer_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: XferRefState, mut broken: Vec<verify.FailureId>) {
+        if s.premature_archive {
+            broken.push(verify.FailureId.invariant("archive", .Custom("premature-source-archive")))
+        }
+        if s.owner_count > 1 {
+            broken.push(verify.FailureId.invariant("owner", .Custom("dual-destination-owner")))
+        }
+        if s.source_archived {
+            if s.stage != .SourceArchived || s.owner_count != 1 || s.forwarding_machine != 2 || s.forwarding_thread != 20 {
+                broken.push(verify.FailureId.invariant("archive", .Custom("archive-without-adoption-forwarding")))
+            }
+        }
+        if s.stage is .Adopted | .SourceArchived {
+            if s.owner_count != 1 || s.owner_machine != 2 || s.owner_thread != 20 {
+                broken.push(verify.FailureId.invariant("owner", .Custom("adopted-owner-mismatch")))
+            }
+        }
+        if s.stage == .Aborted {
+            if s.source_archived || s.owner_count != 0 || s.forwarding_machine != 0 {
+                broken.push(verify.FailureId.invariant("abort", .Custom("aborted-mutated-source-or-owner")))
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum XferMutant {
+    None
+    PrematureArchive
+    DualOwner
+}
+
+priv struct XferSut {
+    priv coord: TransferCoordinator
+    priv primary: TransferManifest
+    priv conflict: TransferManifest
+    priv unsafe_m: TransferManifest
+    priv owners: Set<RemoteLocation>
+    priv premature_archive: bool = false
+    priv last: XferLastEvent = .Init
+    priv mutant: XferMutant = .None
+}
+
+priv fn XferSut.new(mutant: XferMutant = .None) -> XferSut {
+    XferSut {
+        coord: TransferCoordinator.new()
+        primary: xfer_manifest("xfer-model-primary", XFER_M_SRC, XFER_M2)
+        conflict: xfer_manifest("xfer-model-primary", XFER_M_SRC, XFER_M3)
+        unsafe_m: xfer_manifest("xfer-model-unsafe", XFER_M_SRC, XFER_M2)
+        owners: Set.new<RemoteLocation>()
+        mutant
+    }
+}
+
+priv fn xfer_stage_to_model(rec: Option<view TransferRecord>) -> XferModelStage {
+    let .Some(r) = rec else { return .None }
+    match r.stage {
+        .Prepared => .Prepared
+        .PayloadStaged => .PayloadStaged
+        .Adopted => .Adopted
+        .SourceArchived => .SourceArchived
+        .Aborted => .Aborted
+    }
+}
+
+impl verify.Sut<XferRefState, XferModelAct> for XferSut {
+    fn reset(mut sut: Self) {
+        sut.coord = TransferCoordinator.new()
+        sut.owners = Set.new<RemoteLocation>()
+        sut.premature_archive = false
+        sut.last = .Init
+    }
+
+    fn apply(mut sut: Self, a: XferModelAct) fails { verify.Refused } {
+        match a {
+            .Initiate => {
+                let existed = sut.coord.get_view(sut.primary.id).is_some()
+                match try sut.coord.initiate_move(sut.primary.clone(), false, .Thread, ["claude"], 65536, xfer_ts(10)) {
+                    .Ok(_) => sut.last = if existed { .IdempotentRetry } else { .Prepared }
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .InitiateConflict => {
+                match try sut.coord.initiate_move(sut.conflict.clone(), false, .Thread, ["claude"], 65536, xfer_ts(11)) {
+                    .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
+                    _ => fail verify.Refused {}
+                }
+            }
+            .InitiateUnsafeBusy => {
+                match try sut.coord.initiate_move(sut.unsafe_m.clone(), true, .Thread, ["claude"], 65536, xfer_ts(12)) {
+                    .Err(.ActiveWork) => sut.last = .UnsafeRefused
+                    _ => fail verify.Refused {}
+                }
+            }
+            .Stage => {
+                let before = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
+                match try sut.coord.mark_payload_staged(sut.primary.id, xfer_ts(20)) {
+                    .Ok(_) => sut.last = if before == .Prepared { .Staged } else { .IdempotentRetry }
+                    .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .AdoptDestA => {
+                let before = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
+                match try sut.coord.adopt_at_destination(sut.primary.id, XFER_M2, XFER_M_DEST_A, xfer_ts(30)) {
+                    .Ok(_) => {
+                        let _ = sut.owners.insert(RemoteLocation { machine: XFER_M2, target: XFER_M_DEST_A })
+                        sut.last = if before is .Prepared | .PayloadStaged { .Adopted } else { .IdempotentRetry }
+                    }
+                    .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .AdoptDestB => {
+                // Mutant: allows a rival destination machine to also claim ownership after adoption.
+                if sut.mutant == .DualOwner && sut.coord.destination_owner(sut.primary.id).is_some() {
+                    let _ = sut.owners.insert(RemoteLocation { machine: XFER_M3, target: XFER_M_DEST_RIVAL })
+                    sut.last = .Adopted
+                    return
+                }
+                match try sut.coord.adopt_at_destination(sut.primary.id, XFER_M3, XFER_M_DEST_RIVAL, xfer_ts(31)) {
+                    .Err(.AlreadyOwnedByOther(_)) => sut.last = .OtherOwnerRefused
+                    .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
+                    _ => fail verify.Refused {}
+                }
+            }
+            .AdoptDestAOtherTarget => {
+                match try sut.coord.adopt_at_destination(sut.primary.id, XFER_M2, XFER_M_DEST_RIVAL, xfer_ts(32)) {
+                    .Err(.AlreadyOwnedByOther(_)) => sut.last = .OtherOwnerRefused
+                    .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
+                    _ => fail verify.Refused {}
+                }
+            }
+            .ArchiveSource => {
+                let before = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
+                // Mutant: prematurely archives source during PayloadStaged before destination adoption.
+                if sut.mutant == .PrematureArchive && before == .PayloadStaged {
+                    sut.premature_archive = true
+                    sut.last = .Archived
+                    return
+                }
+                match try sut.coord.archive_source_after_adoption(sut.primary.id, xfer_ts(40)) {
+                    .Ok(_) => sut.last = if before == .Adopted { .Archived } else { .IdempotentRetry }
+                    .Err(.NotAdoptedYet) => sut.last = .NotAdoptedRefused
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .Abort => {
+                let before = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
+                match try sut.coord.abort_before_adoption(sut.primary.id, xfer_ts(50)) {
+                    .Ok(_) => sut.last = if before == .Aborted { .IdempotentRetry } else { .Aborted }
+                    .Err(.AlreadyOwnedByOther(_)) => sut.last = .AbortAfterAdoptRefused
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .Restart => {
+                match try hydrate_transfers(sut.coord.export()) {
+                    .Ok(rebuilt) => {
+                        sut.coord = rebuilt
+                        sut.last = .Hydrated
+                    }
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> XferRefState {
+        let stage = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
+        let (owner_machine, owner_thread) = match sut.coord.destination_owner(sut.primary.id) {
+            .Some(loc) => (loc.machine.value.to_u8(), loc.target.thread.value.to_u8())
+            .None => (0u8, 0u8)
+        }
+        let (forwarding_machine, forwarding_thread) = match sut.coord.lookup_forwarding(XFER_M_SRC) {
+            .Some(loc) => (loc.machine.value.to_u8(), loc.target.thread.value.to_u8())
+            .None => (0u8, 0u8)
+        }
+        XferRefState {
+            stage
+            owner_machine
+            owner_thread
+            owner_count: sut.owners.len().to_u8()
+            source_archived: sut.coord.is_source_archived(XFER_M_SRC)
+            forwarding_machine
+            forwarding_thread
+            premature_archive: sut.premature_archive
+            last: sut.last
+        }
+    }
+}
+
+test "cross-machine transfer coordinator conforms to formal state-machine model" {
+    let sp = verify.spec<XferModel, XferRefState, XferModelAct>(XferModel {})
+    let space = sp.explore(.{ name: "transfer_protocol", deadlock: false })
+    let sut = XferSut.new()
+    sp.conform(space, mut sut, .{ name: "transfer_protocol" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "prepared")
+    rt.expect(.Sometimes, "staged")
+    rt.expect(.Sometimes, "adopted")
+    rt.expect(.Sometimes, "archived_with_forwarding")
+    rt.expect(.Sometimes, "aborted_before_adoption")
+    rt.expect(.Sometimes, "idempotent_retry_after_adopt")
+    rt.expect(.Sometimes, "conflict_refused")
+    rt.expect(.Sometimes, "other_owner_refused")
+    rt.expect(.Sometimes, "not_adopted_refused")
+    rt.expect(.Sometimes, "abort_after_adopt_refused")
+    rt.expect(.Sometimes, "unsafe_refused_intact")
+    rt.expect(.Sometimes, "restarted_at_prepared")
+    rt.expect(.Sometimes, "restarted_at_staged")
+    rt.expect(.Sometimes, "restarted_at_adopted")
+    rt.expect(.Sometimes, "restarted_at_archived")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("prepared", st.stage == .Prepared && st.last == .Prepared)
+        let _ = rt.sometimes("staged", st.stage == .PayloadStaged && st.last == .Staged)
+        let _ = rt.sometimes("adopted", st.stage == .Adopted && st.owner_count == 1 && !st.source_archived)
+        let _ = rt.sometimes("archived_with_forwarding", st.stage == .SourceArchived && st.source_archived && st.forwarding_machine == 2 && st.forwarding_thread == 20)
+        let _ = rt.sometimes("aborted_before_adoption", st.stage == .Aborted && !st.source_archived && st.owner_count == 0)
+        let _ = rt.sometimes("idempotent_retry_after_adopt", st.stage == .Adopted && st.last == .IdempotentRetry && st.owner_count == 1)
+        let _ = rt.sometimes("conflict_refused", st.last == .ConflictRefused)
+        let _ = rt.sometimes("other_owner_refused", st.last == .OtherOwnerRefused)
+        let _ = rt.sometimes("not_adopted_refused", st.last == .NotAdoptedRefused && !st.source_archived)
+        let _ = rt.sometimes("abort_after_adopt_refused", st.last == .AbortAfterAdoptRefused && st.owner_count == 1)
+        let _ = rt.sometimes("unsafe_refused_intact", st.last == .UnsafeRefused && !st.source_archived)
+        let _ = rt.sometimes("restarted_at_prepared", st.stage == .Prepared && st.last == .Hydrated)
+        let _ = rt.sometimes("restarted_at_staged", st.stage == .PayloadStaged && st.last == .Hydrated)
+        let _ = rt.sometimes("restarted_at_adopted", st.stage == .Adopted && st.last == .Hydrated)
+        let _ = rt.sometimes("restarted_at_archived", st.stage == .SourceArchived && st.last == .Hydrated)
+    }
+    rt.assert_all()
+}
+
+test "conformance check catches premature archive and dual-owner mutants" {
+    let sp = verify.spec<XferModel, XferRefState, XferModelAct>(XferModel {})
+    let space = sp.explore(.{ name: "transfer_mutants", deadlock: false })
+
+    let mutant_archive = XferSut.new(.PrematureArchive)
+    let proof_archive = sp.try_conform(space, mut mutant_archive, .{ name: "mutant_premature_archive" })
+    verify.breaks("premature_source_archive", proof_archive, kind: .Some(.ConformDrift)).assert_caught()
+
+    let mutant_owner = XferSut.new(.DualOwner)
+    let proof_owner = sp.try_conform(space, mut mutant_owner, .{ name: "mutant_dual_owner" })
+    verify.breaks("dual_destination_owner", proof_owner, kind: .Some(.ConformDrift)).assert_caught()
+}
