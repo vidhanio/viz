@@ -1,0 +1,432 @@
+/// Phase 2h Runtime Driver: Named `DiscordBridge` / `DiscordHub` managing Discord connectors.
+///
+/// Loads named `DiscordConnector` instances from `DiscordTomlConfig` + `SecretProvider`,
+/// enforces the explicit `live_send_opt_in` gate before live external outbound sends,
+/// exposes redacted `ConnectorStatusView` summaries, and integrates secret scrubbing with
+/// `ThreadLogStore` and `RedactionFilter`.
+namespace viz.runtime
+
+/// Explicit execution target controlling the `live_send_opt_in` outbound guard.
+/// `Live` refuses external outbound sends unless `live_send_opt_in == true`.
+/// `LocalDouble` explicitly marks deterministic in-memory `discord.LocalDiscord` runs.
+@derive(Copy, Eq, Hash, Show)
+pub enum DiscordTransportMode {
+    Live
+    LocalDouble
+}
+
+/// Structured runtime errors for `DiscordBridge` and `DiscordHub` (never leaks secrets).
+@derive(Eq, Show)
+pub enum DiscordRuntimeError {
+    Config(DiscordConfigError)
+    Connector(DiscordConnectorError)
+    DuplicateConnector(str)
+    UnknownConnector(str)
+    Disabled(str)
+    LiveSendOptInRequired(str)
+}
+
+/// Redacted runtime status summary for one named Discord connector (zero secret leaks).
+@derive(Eq, Show)
+pub struct ConnectorStatusView {
+    pub name: str
+    pub enabled: bool
+    pub phase: ConnectorPhase
+    pub secret_present: bool
+    pub unresolved_count: u64
+    pub bot_user_id: Option<discord.UserId>
+}
+
+/// Single named Discord connector managed by `DiscordHub`.
+pub struct DiscordBridge {
+    priv config: DiscordTomlConfig
+    priv connector: DiscordConnector
+    priv mode: DiscordTransportMode
+    priv secret_present: bool
+}
+
+impl std.Show for DiscordBridge {
+    fn show(b: Self, mut out: str) {
+        let unresolved = b.connector.unresolved_deliveries().len()
+        out.push("DiscordBridge { name: ${b.config.name}, enabled: ${b.config.enabled}, mode: ${b.mode}, phase: ${b.connector.phase()}, secret_present: ${b.secret_present}, unresolved: $unresolved }")
+    }
+}
+
+pub fn DiscordBridge.new(
+    config: DiscordTomlConfig,
+    secrets: SecretProvider,
+    mode: DiscordTransportMode = .Live,
+    buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> DiscordBridge fails { DiscordRuntimeError } {
+    let connector = DiscordConnector.new(config.to_connector_config(buckets)) catch {
+        err => fail .Connector(err)
+    }
+    if secrets.lookup(config.token_env) is .Some(val) {
+        let raw = val.expose().to_owned()
+        connector.register_secret("Bot $raw")
+        connector.register_secret(raw)
+    }
+    DiscordBridge {
+        config: config.clone()
+        connector
+        mode
+        secret_present: secrets.contains(config.token_env)
+    }
+}
+
+pub fn DiscordBridge.allows_outbound_send(b: DiscordBridge) -> bool {
+    b.mode == .LocalDouble || b.config.live_send_opt_in
+}
+
+pub fn DiscordBridge.check_live_send_guard(b: DiscordBridge) fails { DiscordRuntimeError } {
+    if !b.allows_outbound_send() { fail .LiveSendOptInRequired(b.config.name.clone()) }
+}
+
+pub fn DiscordBridge.status_summary(b: DiscordBridge) -> ConnectorStatusView {
+    let bot_user_id: Option<discord.UserId> = match b.connector.bot_user() {
+        .Some(u) => .Some(u.id)
+        .None => .None
+    }
+    ConnectorStatusView {
+        name: b.config.name.clone()
+        enabled: b.config.enabled
+        phase: b.connector.phase()
+        secret_present: b.secret_present
+        unresolved_count: b.connector.unresolved_deliveries().len()
+        bot_user_id
+    }
+}
+
+pub fn DiscordBridge.connect(mut b: DiscordBridge, secrets: SecretProvider, now_ns: u64) fails { DiscordRuntimeError } {
+    b.secret_present = secrets.contains(b.config.token_env)
+    if !b.config.enabled { fail .Disabled(b.config.name.clone()) }
+    b.connector.connect(secrets, now_ns) catch { err => fail .Connector(err) }
+}
+
+pub fn DiscordBridge.check_secret(mut b: DiscordBridge, secrets: SecretProvider) -> bool {
+    b.secret_present = secrets.contains(b.config.token_env)
+    if !b.config.enabled { return b.secret_present }
+    let ok = b.connector.check_secret(secrets)
+    if !ok { b.secret_present = secrets.contains(b.config.token_env) }
+    ok
+}
+
+pub fn DiscordBridge.disconnect(mut b: DiscordBridge, reason: str = "manual disconnect") {
+    b.connector.disconnect(reason)
+}
+
+pub fn DiscordBridge.receive_gateway_frame(
+    mut b: DiscordBridge,
+    frame: str,
+    secrets: SecretProvider,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<ConnectorEvent> fails { DiscordRuntimeError } {
+    b.secret_present = secrets.contains(b.config.token_env)
+    if !b.config.enabled { fail .Disabled(b.config.name.clone()) }
+    b.connector.receive_gateway_frame(frame, secrets, now_ns, rand_u64) catch { err => fail .Connector(err) }
+}
+
+pub fn DiscordBridge.tick(mut b: DiscordBridge, secrets: SecretProvider, now_ns: u64, rand_u64: u64) -> Option<ConnectorEvent> {
+    b.secret_present = secrets.contains(b.config.token_env)
+    if !b.config.enabled { return .None }
+    b.connector.tick(secrets, now_ns, rand_u64)
+}
+
+pub fn DiscordBridge.enqueue_op(mut b: DiscordBridge, delivery_id: DeliveryId, op: OutboundOp, is_dm: bool = false) -> DeliveryOutcome {
+    if !b.config.enabled { return .Refused("connector '${b.config.name}' is disabled") }
+    if dr_is_outbound_send(op) && !b.allows_outbound_send() { return .Refused(dr_opt_in_refusal(b.config.name)) }
+    b.connector.enqueue(delivery_id, op, is_dm)
+}
+
+pub fn DiscordBridge.enqueue_send(mut b: DiscordBridge, delivery_id: DeliveryId, channel_id: discord.ChannelId, content: str, is_dm: bool = false) -> DeliveryOutcome {
+    b.enqueue_op(delivery_id, .Send(discord.SendRequest { channel_id, content: content.clone() }), is_dm)
+}
+
+pub fn DiscordBridge.enqueue_reply_to_inbound(mut b: DiscordBridge, delivery_id: DeliveryId, inbound: InboundMessage, content: str) -> DeliveryOutcome {
+    if !b.config.enabled { return .Refused("connector '${b.config.name}' is disabled") }
+    if !b.allows_outbound_send() { return .Refused(dr_opt_in_refusal(b.config.name)) }
+    b.connector.enqueue_reply_to_inbound(delivery_id, inbound, content)
+}
+
+pub fn DiscordBridge.next_rest_request(mut b: DiscordBridge, secrets: SecretProvider, now_ns: u64) -> Option<OutboundDispatch> {
+    b.secret_present = secrets.contains(b.config.token_env)
+    if !b.config.enabled { return .None }
+    let .Some(dispatch) = b.connector.next_rest_request(secrets, now_ns) else { return .None }
+    if dr_action_is_outbound_send(dispatch.action) && !b.allows_outbound_send() {
+        let _ = b.connector.handle_rest_transport_error(dispatch.delivery_id, dr_opt_in_refusal(b.config.name))
+        return .None
+    }
+    .Some(dispatch)
+}
+
+/// Multi-connector Discord runtime hub managing named `DiscordBridge` instances,
+/// live-send opt-in enforcement, secret revocation, and `ThreadLogStore`/`RedactionFilter` scrubbing.
+pub struct DiscordHub {
+    priv bridges: Vec<DiscordBridge> = []
+    priv index: Map<str, u64> = Map.new<str, u64>()
+    priv mode: DiscordTransportMode = .Live
+    priv tracked_secrets: Vec<std.Redacted<str>> = []
+    priv redactor: RedactionFilter = RedactionFilter.new()
+}
+
+impl std.Show for DiscordHub {
+    fn show(h: Self, mut out: str) {
+        let parts = ["${b.config.name}:${b.connector.phase()}" for b in h.bridges]
+        out.push("DiscordHub { mode: ${h.mode}, count: ${h.bridges.len()}, connectors: [${std.text.join(parts, ",")}] }")
+    }
+}
+
+pub fn DiscordHub.new(
+    configs: Vec<DiscordTomlConfig>,
+    secrets: SecretProvider,
+    mode: DiscordTransportMode = .Live,
+    buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> DiscordHub fails { DiscordRuntimeError } {
+    let hub = DiscordHub { mode }
+    for cfg in configs {
+        if hub.index.contains(cfg.name) { fail .DuplicateConnector(cfg.name.clone()) }
+        let bridge = DiscordBridge.new(cfg, secrets, mode, buckets)?
+        let idx = hub.bridges.len()
+        hub.index.insert(bridge.config.name.clone(), idx)
+        hub.bridges.push(move bridge)
+    }
+    dr_sync_secrets(mut hub, secrets)
+    hub
+}
+
+pub fn DiscordHub.from_toml(
+    raw_toml: str,
+    secrets: SecretProvider,
+    mode: DiscordTransportMode = .Live,
+    buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> DiscordHub fails { DiscordRuntimeError } {
+    let configs = parse_discord_configs_toml(raw_toml) catch { err => fail .Config(err) }
+    DiscordHub.new(configs, secrets, mode, buckets)?
+}
+
+pub fn DiscordHub.len(h: DiscordHub) -> u64 { h.bridges.len() }
+pub fn DiscordHub.mode(h: DiscordHub) -> DiscordTransportMode { h.mode }
+pub fn DiscordHub.names(h: DiscordHub) -> Vec<str> { [b.config.name.clone() for b in h.bridges] }
+pub fn DiscordHub.status_summaries(h: DiscordHub) -> Vec<ConnectorStatusView> { [b.status_summary() for b in h.bridges] }
+
+pub fn DiscordHub.check_live_send_guard(h: DiscordHub, name: str) fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].check_live_send_guard()?
+}
+
+/// Returns a `RedactionFilter` populated with every Discord secret observed by this hub.
+pub fn DiscordHub.redaction_filter(h: DiscordHub) -> RedactionFilter {
+    let filter = RedactionFilter.new()
+    for sec in h.tracked_secrets {
+        let raw = sec.expose().to_owned()
+        filter.register_secret("Bot $raw")
+        filter.register_secret(raw)
+    }
+    filter
+}
+
+/// Registers every tracked and currently available Discord secret into `store`.
+pub fn DiscordHub.register_secrets_into_log_store(mut h: DiscordHub, secrets: SecretProvider, mut store: ThreadLogStore) {
+    dr_sync_secrets(mut h, secrets)
+    for sec in h.tracked_secrets {
+        let raw = sec.expose().to_owned()
+        store.register_secret("Bot $raw")
+        store.register_secret(raw)
+    }
+}
+
+/// Writes a scrubbed Discord diagnostic log event into `ThreadLogStore`.
+pub fn DiscordHub.log_event(
+    h: DiscordHub,
+    store: ThreadLogStore,
+    connector: str,
+    level: std.log.Level,
+    event: str,
+    detail: str,
+    thread_id: Option<viz.contract.Thread> = .None,
+) needs { std.Log, std.sys.Fs, std.sys.Clock } fails { LogError } {
+    store.record(LogEvent {
+        level
+        thread_id
+        component: h.redactor.scrub_text("discord.$connector")
+        event: h.redactor.scrub_text(event)
+        detail: h.redactor.scrub_text(detail)
+    })?
+}
+
+pub fn DiscordHub.connect(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64) fails { DiscordRuntimeError } {
+    dr_sync_secrets(mut h, secrets)
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connect(secrets, now_ns)?
+}
+
+/// Checks every connector's secret, immediately disconnecting any whose secret was removed/rotated.
+pub fn DiscordHub.reconcile_secrets(mut h: DiscordHub, secrets: SecretProvider) -> Vec<str> {
+    dr_sync_secrets(mut h, secrets)
+    let disconnected: Vec<str> = []
+    for i in 0u64..h.bridges.len() {
+        let was_active = h.bridges[i].connector.phase() is .Connecting | .Ready | .Reconnecting { .. }
+        if !h.bridges[i].check_secret(secrets) && was_active {
+            disconnected.push(h.bridges[i].config.name.clone())
+        }
+    }
+    disconnected
+}
+
+pub fn DiscordHub.disconnect(mut h: DiscordHub, name: str, reason: str = "manual disconnect") fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].disconnect(reason)
+}
+
+pub fn DiscordHub.receive_gateway_frame(
+    mut h: DiscordHub,
+    name: str,
+    frame: str,
+    secrets: SecretProvider,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<ConnectorEvent> fails { DiscordRuntimeError } {
+    dr_sync_secrets(mut h, secrets)
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].receive_gateway_frame(frame, secrets, now_ns, rand_u64)?
+}
+
+pub fn DiscordHub.take_gateway_output(mut h: DiscordHub, name: str) -> Vec<std.Redacted<str>> fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.take_gateway_output()
+}
+
+pub fn DiscordHub.tick(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64, rand_u64: u64) -> Option<ConnectorEvent> fails { DiscordRuntimeError } {
+    dr_sync_secrets(mut h, secrets)
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].tick(secrets, now_ns, rand_u64)
+}
+
+pub fn DiscordHub.enqueue_op(mut h: DiscordHub, name: str, delivery_id: DeliveryId, op: OutboundOp, is_dm: bool = false) -> DeliveryOutcome fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].enqueue_op(delivery_id, op, is_dm)
+}
+
+pub fn DiscordHub.enqueue_send(mut h: DiscordHub, name: str, delivery_id: DeliveryId, channel_id: discord.ChannelId, content: str, is_dm: bool = false) -> DeliveryOutcome fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].enqueue_send(delivery_id, channel_id, content, is_dm)
+}
+
+pub fn DiscordHub.enqueue_reply_to_inbound(mut h: DiscordHub, name: str, delivery_id: DeliveryId, inbound: InboundMessage, content: str) -> DeliveryOutcome fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].enqueue_reply_to_inbound(delivery_id, inbound, content)
+}
+
+pub fn DiscordHub.next_rest_request(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64) -> Option<OutboundDispatch> fails { DiscordRuntimeError } {
+    dr_sync_secrets(mut h, secrets)
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].next_rest_request(secrets, now_ns)
+}
+
+pub fn DiscordHub.handle_rest_response(mut h: DiscordHub, name: str, delivery_id: DeliveryId, resp: discord.RestResponse, now_ns: u64) -> DeliveryOutcome fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.handle_rest_response(delivery_id, resp, now_ns)
+}
+
+pub fn DiscordHub.delivery_outcome(h: DiscordHub, name: str, delivery_id: DeliveryId) -> Option<DeliveryOutcome> fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.delivery_outcome(delivery_id)
+}
+
+pub fn DiscordHub.diagnostics(h: DiscordHub, name: str) -> Vec<str> fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.diagnostics()
+}
+
+pub fn DiscordHub.can_bot_reply(h: DiscordHub, name: str, channel: discord.ChannelId) -> bool fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.can_bot_reply(channel)
+}
+
+/// Completes a deterministic Gateway Identify/Resume handshake against `discord.LocalDiscord`.
+pub fn DiscordHub.handshake_local(
+    mut h: DiscordHub,
+    name: str,
+    mut server: discord.LocalDiscord,
+    secrets: SecretProvider,
+    now_ns: u64,
+    heartbeat_ms: u64 = 10_000u64,
+) -> Vec<ConnectorEvent> fails { DiscordRuntimeError } {
+    h.connect(name, secrets, now_ns)?
+    let hello = server.connect_gateway(heartbeat_ms)
+    let events: Vec<ConnectorEvent> = []
+    if h.receive_gateway_frame(name, hello, secrets, now_ns, 500u64)? is .Some(ev) { events.push(ev) }
+    for out_frame in h.take_gateway_output(name)? {
+        let reply = server.handle_gateway_frame(out_frame.expose().to_owned())
+        for in_frame in reply.frames {
+            if h.receive_gateway_frame(name, in_frame, secrets, now_ns + 1_000u64, 1u64)? is .Some(ev) {
+                events.push(ev)
+            }
+        }
+    }
+    events
+}
+
+/// Pumps one ready REST request from connector `name` against `discord.LocalDiscord`.
+pub fn DiscordHub.pump_local_rest_one(
+    mut h: DiscordHub,
+    name: str,
+    mut server: discord.LocalDiscord,
+    secrets: SecretProvider,
+    now_ns: u64,
+) -> Option<(DeliveryId, DeliveryOutcome)> fails { DiscordRuntimeError } {
+    let .Some(dispatch) = h.next_rest_request(name, secrets, now_ns)? else { return .None }
+    let resp = server.execute_rest(dispatch.request)
+    let outcome = h.handle_rest_response(name, dispatch.delivery_id, resp, now_ns)?
+    .Some((dispatch.delivery_id, outcome))
+}
+
+// --- Private runtime helpers (`dr_` prefix) ---
+
+priv fn dr_is_outbound_send(op: OutboundOp) -> bool {
+    match op {
+        .Send(_) | .Edit(_) | .React { .. } | .Unreact { .. } => true
+        .ReadHistory(_) => false
+    }
+}
+
+priv fn dr_action_is_outbound_send(action: DiscordAction) -> bool {
+    match action {
+        .Send | .Reply | .React | .UploadFile | .Admin => true
+        .ReadHistory => false
+    }
+}
+
+priv fn dr_opt_in_refusal(name: str) -> str {
+    "live Discord outbound send refused: set live_send_opt_in = true for connector '$name'"
+}
+
+priv fn dr_lookup_idx(h: DiscordHub, name: str) -> u64 fails { DiscordRuntimeError } {
+    let .Some(idx) = h.index.lookup(name) else { fail .UnknownConnector(name.clone()) }
+    idx
+}
+
+priv fn dr_sync_secrets(mut h: DiscordHub, secrets: SecretProvider) {
+    for i in 0u64..h.bridges.len() {
+        let key = h.bridges[i].config.token_env.clone()
+        h.bridges[i].secret_present = secrets.contains(key)
+        if secrets.lookup(key) is .Some(val) {
+            let raw = val.expose().to_owned()
+            if raw.len() >= DISCORD_MIN_SECRET_LEN {
+                let seen = for existing in h.tracked_secrets {
+                    if existing.eq_str(raw) { break true }
+                } else {
+                    false
+                }
+                if !seen {
+                    h.tracked_secrets.push(std.Redacted.new<str>(raw.clone()))
+                    h.redactor.register_secret("Bot $raw")
+                    h.redactor.register_secret(raw)
+                }
+            }
+            h.bridges[i].connector.register_secret("Bot $raw")
+            h.bridges[i].connector.register_secret(raw)
+        }
+    }
+}
