@@ -1,14 +1,32 @@
 # viz
 
-Never touch `~/.local/state/viz` or a running viz. Use isolated test data.
+Never touch `~/.local/state/viz` or a running viz. Use isolated test data and private temporary paths (`VIZ_STATE`, `VIZ_CONFIG`).
+Do not write to `README.md` during the rebuild; keep [plan.md](plan.md) and [stories.md](stories.md) as the source of truth.
 
-For Blood work, use the `$blood` skill (`~/.agents/skills/blood/SKILL.md`).
-Verify version-specific details with the pinned toolchain in `nix develop` using `blood guide list` and `blood map --sig`.
+## Blood Workflow
 
-Before writing a reusable helper or a large amount of new code (parsers, CLI handling/help/completions, codecs, path or IO helpers, config/secrets, simulation or test harnesses, caching, schedules, time, Git, logging, HTTP, images, queues, etc.), check both places first:
-- The Blood standard library: run `blood guide std`, `blood map --sig 'std.*<keyword>*'` (and top-level `cli.*` / `bind.*`) and `blood map --docs --sig 'std.<namespace>.*'` (for example `cli` with `@derive(cli.Command)`, `bind.Pack`, `std.io`, `std.path`, `std.sim`, `std.tape`, `std.gen`, `std.tasks`, `std.Redacted`, `std.time`, `std.url`, `std.mime`). Standard library modules need no manifest dependency.
-- Blood packages: run `blood pkg search <keyword>`, read the matching catalog entries/READMEs, and preview `blood pkg add <name> --dry-run` (for example `config`, `cache`, `schedule`, `time`, `git`, `diff`, `walk`, `log`, `verify`, `jsonrpc`, `sql.sqlite`, `http`, `tls`, `ratelimit`, `image`, `decimal`).
+- Follow the `$blood` skill (`~/.agents/skills/blood/SKILL.md`) and verify 0.0.27 details in `nix develop` with `blood guide <topic>` and `blood map --sig`.
+- Commands live in [justfile](justfile): `just check`, `just lint`, `just test [PATH|changed]`, `just build`, `just test-cli`, `just gate`.
+- Finish every change with `just gate` (0 lint findings) and verify `nix build .#default --no-link` when changing manifests, lockfiles, or Nix files.
 
-Use the matching std type/package instead of duplicating it. If you still handroll something with material overlap, say why in the change/report (package unsuitable, capabilities, semantics or size) and keep it small.
+### Check Built-ins Before Writing Code
 
-[README.md](README.md) describes the product. The [justfile](justfile) lists the repository commands.
+Before writing any reusable helper or subsystem, check both:
+1. **Stdlib** (no manifest dep): `blood guide std`, `blood map --sig 'std.*<kw>*'`, and top-level `cli.*` / `bind.*`.
+2. **Official packages**: `blood pkg search <kw>`, read the package README, and preview `blood pkg add <name> --dry-run`.
+
+Use the matching stdlib/package instead of duplicating it:
+- **Used now:** `cli` (`@derive(cli.Command)`, `cli.Value`, `cli.help`, `cli.complete`, `cli.render_error`), `bind.Pack`, `std.json` + `std.json.Framer`, `std.path`, `std.time`, `std.io`, `std.Redacted`, `config` (`@derive(config.Config)`), `sql` / `sql.sqlite` (`sql.migrate`), `jsonrpc`, `verify`.
+- **Use by phase:** `cache` (2b warm sessions), `decimal` (2b tree costs), `std.url` (2c/2h), `image` + `std.mime` + `walk` (2d), `git` + `diff` + `walk` (2e), `schedule` + `time` (2f), `http` + `tls` + `ratelimit` (2h), `tar`/`zip` (2j), `log` + `std.Log` (2k), `tui`/`terminal`/`pty`/`vt`/`ui.*`/`md`/`syntax`/`fuzzy`/`ansi` (Phases 4–5).
+- If you handroll something with material overlap, state why in the commit/report and keep it small.
+
+## Architecture & Code Standards
+
+Follow conventional Blood (Rust-like type safety, Switchblade/Bloodshot modularity and discipline):
+
+1. **Parse, don't validate.** Never pass bare `str` or `u64` for meaningful domain values. Use distinct `Copy, Eq, Hash` newtypes (`Machine`, `StoreId`, `Project`, `Thread`, `SessionId`, `Operation`, `Revision`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`), `Option<T>` instead of magic `0`/`""` sentinels, exhaustive enums instead of magic strings, and `cli.Value` impls so CLI operands parse into domain types at the edge.
+2. **Sans-I/O two-phase core.** `viz.contract`, `viz.server`, `viz.client`, and `pkg/acp` stay `caps: []` with zero FFI and zero host services (enforced by [tools/check-boundaries.py](tools/check-boundaries.py)). All state transitions follow `decide`/`plan` (pure, version-checked, zero `State.clone()`) → persist → `commit`. Expose `view` borrows (`snapshot_view`) on read paths; never block pure decisions or transactions behind subprocess, Git, ACP, or network I/O.
+3. **Strict relational SQLite.** Keep one persistent `sql.sqlite.Open` layer per locked runtime lifetime (`StoreLock` → `sql.sqlite.Open` → socket; teardown in reverse), `needs { sql.Db }`, `sql.migrate`, `STRICT` tables with `CHECK` constraints and partial unique indexes, FTS5 search, and real normalized columns—no JSON blobs for structured domain data.
+4. **Small, cohesive modules.** Keep files focused (~100–250 lines) with one clear responsibility per file (`schema`/`parse`/`cli`, `wire`/`codec`, `journal`/`store`/`history`/`session`). Prefer borrowing (`view`, `get_view`, `view_of`) and `move` over `.clone()`.
+5. **Agent-native CLI.** Primary target/prompt positional; all modifiers/scopes/pagination as `--flags`; universal `--json`; stdout strictly data, stderr strictly diagnostics; auto-assigned IDs with optional `--id`; `VIZ_THREAD` injected into ACP workers and parsed once at `app/main.blood` (auto-parent on `run`/`thread create`, default target on read-only `show`, explicit `THREAD` required on mutating/destructive commands).
+6. **Prove invariants.** Use `verify.Model`/`Sut`/`ReachTracker`/`breaks` and `verify.property` for pure rules, deterministic replay in `tools/lab`, `sql.sqlite.Memory` + `std.sys.{MemFs,Clock.Fixed,Random.Fixed}` for fast adapter tests, and isolated real-process checks in `tools/process-tests.py`.
