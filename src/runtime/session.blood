@@ -1,7 +1,7 @@
 namespace viz.runtime
 
 // Private session binding persisted in the relational `sessions` table.
-// Never copy it into the transcript index, deliveries.body, snapshots or diagnostics.
+// Never copy it into the transcript index, turns, snapshots, or diagnostics.
 priv struct Binding {
     priv program: str
     priv cwd: str
@@ -17,7 +17,7 @@ priv struct SessionRow {
     priv session_id: str
 }
 
-fn save_session(mut tx: sql.Tx, target: viz.contract.Target, binding: Binding, ordinal: u64) needs { sql.Db } fails { sql.Error } {
+fn save_session(mut tx: sql.Tx, target: viz.contract.Target, binding: Binding, version: u64) needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
     let program = binding.program
@@ -25,13 +25,13 @@ fn save_session(mut tx: sql.Tx, target: viz.contract.Target, binding: Binding, o
     let acp_version = binding.version
     let session_id = binding.session.value
     let _ = tx.exec(sql"""
-INSERT INTO sessions(project_id, thread_id, program, cwd, acp_version, session_id, updated_ordinal)
-VALUES($project, $thread, $program, $cwd, $acp_version, $session_id, $ordinal)
+INSERT INTO sessions(project_id, thread_id, program, cwd, acp_version, session_id, updated_version)
+VALUES($project, $thread, $program, $cwd, $acp_version, $session_id, $version)
 ON CONFLICT(project_id, thread_id, program) DO UPDATE SET
     cwd = excluded.cwd,
     acp_version = excluded.acp_version,
     session_id = excluded.session_id,
-    updated_ordinal = excluded.updated_ordinal
+    updated_version = excluded.updated_version
 """)?
 }
 
@@ -62,7 +62,7 @@ priv struct SessionProgramRow {
 fn latest_session_program(target: viz.contract.Target, exclude_program: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
-    let .Some(row) = sql"SELECT program FROM sessions WHERE project_id=$project AND thread_id=$thread AND program<>$exclude_program ORDER BY updated_ordinal DESC LIMIT 1".query_opt<SessionProgramRow>()? else { return .None }
+    let .Some(row) = sql"SELECT program FROM sessions WHERE project_id=$project AND thread_id=$thread AND program<>$exclude_program ORDER BY updated_version DESC LIMIT 1".query_opt<SessionProgramRow>()? else { return .None }
     .Some(row.program.clone())
 }
 

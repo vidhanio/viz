@@ -1,0 +1,315 @@
+namespace viz.runtime
+
+@derive(sql.Row)
+priv struct Head {
+    priv machine: str
+    priv instance: str
+    priv cwd: str
+    priv version: u64
+    priv revision: u64
+}
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    priv id: str
+    priv name: str
+    priv cwd: str
+    priv deleted: u64
+}
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    priv id: str
+    priv project_id: str
+    priv title: str
+    priv parent_id: Option<str>
+    priv cwd: Option<str>
+    priv archived: u64
+    priv deleted: u64
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
+}
+
+@derive(sql.Row)
+priv struct TurnRow {
+    priv revision: u64
+    priv project_id: str
+    priv thread_id: str
+    priv session: str
+    priv sequence: str
+    priv status: str
+    priv prompt: str
+    priv output: str
+    priv diagnostic: str
+    priv accepted_at: str
+    priv pending: u64
+    priv attempted: u64
+}
+
+@derive(sql.Row)
+priv struct ReceiptRow {
+    priv session: str
+    priv sequence: str
+    priv machine: str
+    priv project: str
+    priv thread: str
+    priv intent: str
+    priv prompt: Option<str>
+    priv name: Option<str>
+    priv cwd: Option<str>
+    priv parent_id: Option<str>
+    priv delete_revision: Option<u64>
+    priv stop_session: Option<str>
+    priv stop_sequence: Option<str>
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
+    priv revision: Option<u64>
+    priv refusal: Option<str>
+    priv allocated_project: Option<str>
+    priv allocated_thread: Option<str>
+}
+
+priv fn unsigned(text: str) -> u64 fails { sql.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { fail .Decode }
+    n
+}
+
+priv fn refusal_name(reason: viz.contract.Refusal) -> str {
+    match reason {
+        .Busy => "busy"
+        .Invalid => "invalid"
+        .HasChildren => "children"
+        .Capacity => "capacity"
+        .Archived => "archived"
+        .WrongMachine => "wrong-machine"
+        .UnknownThread => "unknown-thread"
+        .AlreadyCreated => "already-created"
+        .NotRunning => "not-running"
+        .OperationConflict => "conflict"
+    }
+}
+
+priv fn refusal_from_str(text: str) -> viz.contract.Refusal fails { sql.Error } {
+    match text {
+        "busy" => .Busy
+        "invalid" => .Invalid
+        "children" => .HasChildren
+        "capacity" => .Capacity
+        "archived" => .Archived
+        "wrong-machine" => .WrongMachine
+        "unknown-thread" => .UnknownThread
+        "already-created" => .AlreadyCreated
+        "not-running" => .NotRunning
+        "conflict" => .OperationConflict
+        _ => fail .Decode
+    }
+}
+
+priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply fails { sql.Error } {
+    let id = viz.contract.Operation {
+        session: viz.contract.SessionId { value: unsigned(row.session)? },
+        sequence: unsigned(row.sequence)?,
+    }
+    let machine = viz.contract.Machine { value: unsigned(row.machine)? }
+    let target = viz.contract.Target {
+        project: viz.contract.Project { value: unsigned(row.project)? },
+        thread: viz.contract.Thread { value: unsigned(row.thread)? },
+    }
+    let intent: viz.contract.Intent = match ReceiptIntent.from_str(row.intent)? {
+        .Send => {
+            let .Some(text) = row.prompt else { fail .Decode }
+            .Send(text.clone())
+        }
+        .Stop => {
+            let .Some(session) = row.stop_session else { fail .Decode }
+            let .Some(sequence) = row.stop_sequence else { fail .Decode }
+            .Stop(viz.contract.Operation {
+                session: viz.contract.SessionId { value: unsigned(session)? },
+                sequence: unsigned(sequence)?,
+            })
+        }
+        .NewProject => {
+            let .Some(name) = row.name else { fail .Decode }
+            let .Some(path) = row.cwd else { fail .Decode }
+            .NewProject(name.clone(), path.clone())
+        }
+        .Start => {
+            let .Some(title) = row.name else { fail .Decode }
+            let parent: Option<viz.contract.Thread> = match row.parent_id {
+                .Some(text) => .Some(viz.contract.Thread { value: unsigned(text)? })
+                .None => .None
+            }
+            .StartThread(title.clone(), parent)
+        }
+        .Rename => {
+            let .Some(name) = row.name else { fail .Decode }
+            .Rename(name.clone())
+        }
+        .Move => .Move(row.cwd.clone() ?? "")
+        .Select => {
+            let harness = row.harness.clone().map { move h => viz.contract.HarnessName { value: h } }
+            let model = row.model.clone().map { move m => viz.contract.ModelName { value: m } }
+            let effort = row.effort.clone().map { move e => viz.contract.EffortLevel { value: e } }
+            .Select(viz.contract.AgentSelection { harness, model, effort })
+        }
+        .Archive => .Archive
+        .Restore => .Restore
+        .Delete => {
+            let .Some(rev) = row.delete_revision else { fail .Decode }
+            .Delete(viz.contract.Revision { value: rev })
+        }
+    }
+    let allocated: Option<viz.contract.Target> = match (row.allocated_project, row.allocated_thread) {
+        (.Some(ap), .Some(at)) => .Some(viz.contract.Target {
+            project: viz.contract.Project { value: unsigned(ap)? },
+            thread: viz.contract.Thread { value: unsigned(at)? },
+        })
+        (.None, .None) => .None
+        _ => fail .Decode
+    }
+    let result: viz.contract.Decision = match (row.revision, row.refusal) {
+        (.Some(rev), .None) => .Accepted(viz.contract.Revision { value: rev })
+        (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
+        _ => fail .Decode
+    }
+    viz.contract.Reply { allocated, command: viz.contract.Command { id, machine, target, intent }, result }
+}
+
+priv fn push_turn(
+    row: TurnRow,
+    machine: viz.contract.Machine,
+    mut turns: Vec<viz.contract.Turn>,
+    mut pending: Vec<(viz.contract.Operation, viz.contract.Command)>,
+    mut attempted: Vec<viz.contract.Operation>,
+) fails { sql.Error } {
+    let target = viz.contract.Target {
+        project: viz.contract.Project { value: unsigned(row.project_id)? },
+        thread: viz.contract.Thread { value: unsigned(row.thread_id)? },
+    }
+    let id = viz.contract.Operation {
+        session: viz.contract.SessionId { value: unsigned(row.session)? },
+        sequence: unsigned(row.sequence)?,
+    }
+    let status = status_from_str(row.status)?
+    let accepted_at = viz.contract.Timestamp { value: unsigned(row.accepted_at)? }
+    let revision = viz.contract.Revision { value: row.revision }
+    if row.pending == 1 {
+        let cmd = viz.contract.Command { id, machine, target, intent: .Send(row.prompt.clone()) }
+        pending.push((id, cmd))
+    }
+    if row.attempted == 1 {
+        attempted.push(id)
+    }
+    turns.push(viz.contract.Turn {
+        target,
+        status,
+        output: row.output.clone(),
+        diagnostic: row.diagnostic.clone(),
+        id,
+        prompt: row.prompt.clone(),
+        revision,
+        accepted_at,
+    })
+}
+
+priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.contract.AgentCatalog) -> Store needs { sql.Db } fails { sql.Error } {
+    let orphans = sql"SELECT COUNT(*) FROM threads t JOIN projects p ON t.project_id = p.id WHERE t.deleted=0 AND p.deleted=1".scalar<u64>()?
+    if orphans != 0 { fail .Decode }
+
+    let catalog = viz.contract.Catalog {}
+    let retired_projects: Vec<viz.contract.Project> = []
+    for row in (sql"SELECT id, name, cwd, deleted FROM projects".query_as<ProjectRow>()?) {
+        let id = viz.contract.Project { value: unsigned(row.id)? }
+        if row.deleted == 1 {
+            retired_projects.push(id)
+        } else {
+            catalog.projects.push(viz.contract.Workspace { id, name: row.name.clone(), cwd: row.cwd.clone() })
+        }
+    }
+
+    let retired_threads: Vec<viz.contract.Thread> = []
+    for row in (sql"SELECT id, project_id, title, parent_id, cwd, archived, deleted, harness, model, effort FROM threads".query_as<ThreadRow>()?) {
+        let thread = viz.contract.Thread { value: unsigned(row.id)? }
+        if row.deleted == 1 {
+            retired_threads.push(thread)
+        } else {
+            let target = viz.contract.Target {
+                project: viz.contract.Project { value: unsigned(row.project_id)? },
+                thread,
+            }
+            let parent: Option<viz.contract.Thread> = match row.parent_id {
+                .Some(text) => .Some(viz.contract.Thread { value: unsigned(text)? })
+                .None => .None
+            }
+            let next_selection = viz.contract.AgentSelection {
+                harness: row.harness.clone().map { move h => viz.contract.HarnessName { value: h } },
+                model: row.model.clone().map { move m => viz.contract.ModelName { value: m } },
+                effort: row.effort.clone().map { move e => viz.contract.EffortLevel { value: e } },
+            }
+            catalog.threads.push(viz.contract.Conversation {
+                target,
+                title: row.title.clone(),
+                parent,
+                cwd: row.cwd.clone() ?? "",
+                archived: row.archived == 1,
+                next_selection,
+            })
+        }
+    }
+
+    let pending_rows = sql"SELECT revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted FROM turns WHERE pending=1 ORDER BY revision ASC".query_as<TurnRow>()?
+    let remaining: u64 = if pending_rows.len() < viz.contract.LIVE_TURNS {
+        viz.contract.LIVE_TURNS - pending_rows.len()
+    } else {
+        0
+    }
+    let recent: Vec<TurnRow> = if remaining > 0 {
+        sql"SELECT revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted FROM turns WHERE pending=0 ORDER BY revision DESC LIMIT $remaining".query_as<TurnRow>()?
+    } else {
+        []
+    }
+    let turns: Vec<viz.contract.Turn> = []
+    let pending: Vec<(viz.contract.Operation, viz.contract.Command)> = []
+    let attempted: Vec<viz.contract.Operation> = []
+    let i: u64 = 0
+    let j = recent.len()
+    while i < pending_rows.len() || j > 0 {
+        let take_pending = if j == 0 {
+            true
+        } else if i == pending_rows.len() {
+            false
+        } else {
+            pending_rows[i].revision < recent[j - 1].revision
+        }
+        if take_pending {
+            push_turn(pending_rows[i], machine, mut turns, mut pending, mut attempted)?
+            i += 1
+        } else {
+            j -= 1
+            push_turn(recent[j], machine, mut turns, mut pending, mut attempted)?
+        }
+    }
+
+    let receipts: Vec<viz.contract.Reply> = []
+    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
+        receipts.push(decode_receipt(row)?)
+    }
+
+    let state = viz.server.State.hydrate(
+        machine,
+        head.version,
+        viz.contract.Revision { value: head.revision },
+        move catalog,
+        retired_projects,
+        retired_threads,
+        move turns,
+        move pending,
+        attempted,
+        move receipts,
+        agents.clone(),
+    )
+    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state }
+}

@@ -22,6 +22,70 @@ pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
     s
 }
 
+pub fn State.hydrate(
+    machine: viz.contract.Machine,
+    version: u64,
+    revision: viz.contract.Revision,
+    move catalog: viz.contract.Catalog,
+    retired_projects: Vec<viz.contract.Project>,
+    retired_threads: Vec<viz.contract.Thread>,
+    move turns: Vec<viz.contract.Turn>,
+    move pending: Vec<(viz.contract.Operation, viz.contract.Command)>,
+    attempted: Vec<viz.contract.Operation>,
+    move receipts: Vec<viz.contract.Reply>,
+    move agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
+) -> State {
+    let s = State {
+        version,
+        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns },
+    }
+    for p in s.snapshot.catalog.projects {
+        let _ = s.projects.insert(p.id)
+        if p.id.value < std.u64.MAX {
+            s.next_project = std.num.max(s.next_project, p.id.value + 1)
+        }
+    }
+    for p in retired_projects {
+        let _ = s.projects.insert(p)
+        if p.value < std.u64.MAX {
+            s.next_project = std.num.max(s.next_project, p.value + 1)
+        }
+    }
+    for t in s.snapshot.catalog.threads {
+        let _ = s.threads.insert(t.target.thread)
+        if t.target.thread.value != 0 && t.target.thread.value < std.u64.MAX {
+            s.next_thread = std.num.max(s.next_thread, t.target.thread.value + 1)
+        }
+    }
+    for t in retired_threads {
+        let _ = s.threads.insert(t)
+        if t.value != 0 && t.value < std.u64.MAX {
+            s.next_thread = std.num.max(s.next_thread, t.value + 1)
+        }
+    }
+    std.Vec.drain_with(move pending) { move pair =>
+        let (id, cmd) = move pair
+        s.pending.insert(id, move cmd)
+    }
+    for id in attempted {
+        let _ = s.attempted.insert(id)
+    }
+    std.Vec.drain_with(move receipts) { move reply =>
+        let id = reply.command.id
+        s.receipts.insert(id, move reply)
+    }
+    let active_targets: Vec<viz.contract.Target> = []
+    for turn in s.snapshot.turns {
+        if turn.status is .Running | .Stopping {
+            active_targets.push(turn.target)
+        }
+    }
+    for target in active_targets {
+        s.set_active_selection(target, true)
+    }
+    s
+}
+
 pub fn State.snapshot(s: State) -> viz.contract.Snapshot {
     s.snapshot.clone()
 }

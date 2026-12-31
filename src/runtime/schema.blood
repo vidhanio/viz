@@ -1,10 +1,11 @@
 namespace viz.runtime
 
-// One receipt row per intent, including refusals. The accepted rows in
-// revision order are the transcript. A send also owns its delivery state.
+// Direct relational STRICT SQLite schema v4. Projects, threads, turns,
+// sessions, receipts (idempotency only), and FTS5 entries are single-source
+// tables with no chunk-replay log and no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 3
-priv const MIGRATION_NAME: str = "viz_relational_v3"
+priv const SCHEMA_FORMAT: u64 = 4
+priv const MIGRATION_NAME: str = "viz_relational_v4"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -13,7 +14,8 @@ CREATE TABLE head (
     cwd TEXT NOT NULL,
     machine TEXT NOT NULL,
     instance TEXT NOT NULL,
-    version INTEGER NOT NULL
+    version INTEGER NOT NULL,
+    revision INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,
@@ -27,14 +29,31 @@ CREATE TABLE threads (
     title TEXT NOT NULL CHECK (title <> ''),
     parent_id TEXT,
     cwd TEXT,
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     harness TEXT,
     model TEXT,
-    effort TEXT,
-    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+    effort TEXT
 ) STRICT;
 CREATE INDEX threads_by_project ON threads(project_id);
 CREATE INDEX threads_by_parent ON threads(parent_id);
+CREATE TABLE turns (
+    revision INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('accepted','running','stopping','completed','cancelled','interrupted')),
+    prompt TEXT NOT NULL,
+    output TEXT NOT NULL,
+    diagnostic TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
+    attempted INTEGER NOT NULL CHECK (attempted IN (0, 1)),
+    UNIQUE(session, sequence)
+) STRICT;
+CREATE INDEX turns_thread ON turns(thread_id, revision);
+CREATE INDEX turns_pending ON turns(revision) WHERE pending = 1;
 CREATE TABLE sessions (
     project_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -42,11 +61,11 @@ CREATE TABLE sessions (
     cwd TEXT NOT NULL,
     acp_version INTEGER NOT NULL,
     session_id TEXT NOT NULL,
-    updated_ordinal INTEGER NOT NULL,
+    updated_version INTEGER NOT NULL,
     PRIMARY KEY (project_id, thread_id, program)
 ) STRICT;
 CREATE TABLE receipts (
-    ordinal INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     session TEXT NOT NULL,
     sequence TEXT NOT NULL,
     machine TEXT NOT NULL,
@@ -57,24 +76,17 @@ CREATE TABLE receipts (
     name TEXT,
     cwd TEXT,
     parent_id TEXT,
-    harness TEXT,
-    model TEXT,
-    effort TEXT,
     delete_revision INTEGER,
     stop_session TEXT,
     stop_sequence TEXT,
-    accepted_at TEXT NOT NULL,
+    harness TEXT,
+    model TEXT,
+    effort TEXT,
     revision INTEGER,
     refusal TEXT,
-    directory_ok INTEGER NOT NULL CHECK (directory_ok IN (0, 1)),
+    allocated_project TEXT,
+    allocated_thread TEXT,
     UNIQUE(session, sequence)
-) STRICT;
-CREATE TABLE deliveries (
-    ordinal INTEGER PRIMARY KEY,
-    session TEXT NOT NULL,
-    sequence TEXT NOT NULL,
-    stage TEXT NOT NULL,
-    body TEXT NOT NULL
 ) STRICT;
 CREATE TABLE entries (
     cursor INTEGER PRIMARY KEY,
@@ -94,6 +106,18 @@ CREATE INDEX by_turn ON entries(turn);
 CREATE INDEX by_project ON entries(project, cursor);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
 """
+
+fn status_from_str(text: str) -> viz.contract.Status fails { sql.Error } {
+    match text {
+        "accepted" => .Accepted
+        "running" => .Running
+        "stopping" => .Stopping
+        "completed" => .Completed
+        "cancelled" => .Cancelled
+        "interrupted" => .Interrupted
+        _ => fail .Decode
+    }
+}
 
 @derive(Copy, Eq)
 priv enum ReceiptIntent {

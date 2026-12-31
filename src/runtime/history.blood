@@ -93,9 +93,8 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
     }
 }
 
-// The append-only receipt journal remains authoritative on retry. Its query
-// index has three stable slots per turn, including during partial delivery,
-// and keeps `entries_fts` synced atomically inside the same transaction.
+// Keeps the FTS5-backed transcript query index synchronized with relational
+// state mutations. Each turn occupies three stable slots even during partial delivery.
 fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: viz.contract.Revision, resolved_sel: Option<viz.contract.AgentSelection>) needs { sql.Db } fails { sql.Error } {
     sync_catalog(mut tx, cmd, allocated, resolved_sel)?
     let rev = revision.value
