@@ -59,6 +59,11 @@
               pkgs.python3
             ];
             shellHook = ''
+              # Keep one compiler store per checkout, outside Blood's source tree.
+              if [ -z "''${BLOOD_DB:-}" ]; then
+                checkout=$(printf %s "$PWD" | sha256sum | cut -c1-16)
+                export BLOOD_DB="''${XDG_CACHE_HOME:-$HOME/.cache}/viz-blood/$checkout"
+              fi
               # Stage matching upstream Blood packages into gitignored `vendor/*` (see nix/blood-pkgs.nix).
               if [ ! -f vendor/.vendor-rev ] || [ "$(cat vendor/.vendor-rev)" != "${blood-src}:${blood-pkgs.rev}" ]; then
                 ${blood-pkgs.stageCmd blood-src "vendor"}

@@ -13,9 +13,15 @@ check: structure
 lint:
     blood lint app src tools/lab
 
-# Run the project's Blood tests
-test:
-    blood test app src tools/lab
+# Run all Blood tests, a path, or the consumers of changed files
+test target="all":
+    python3 tools/test.py {{quote(target)}}
+
+# Rebuild Lab from this checkout and replay a saved trace
+replay file:
+    mkdir -p target/bin
+    blood build lab.main -o target/bin/lab
+    target/bin/lab {{quote(file)}}
 
 # Build both executables locally
 build:
