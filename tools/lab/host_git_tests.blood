@@ -46,7 +46,7 @@ priv fn hgit_make_env(root: str) -> HgitEnv needs { std.sys.Env, std.sys.Fs } fa
     assert(std.sys.Fs.exists(viz_bin)?)
     assert(std.sys.Fs.exists(agent_bin)?)
     let path_var = std.sys.Env.var("PATH") ?? ""
-    let state = std.path.join(root, "private")
+    let state = std.path.join(root, "p")
     let config = std.path.join(root, "config.toml")
     let sock = std.path.join(state, "viz.sock")
     let xdg_state = std.path.join(root, "xdg_state")
@@ -428,7 +428,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
 @tag("process")
 test "viz run --worktree --branch runs worker inside the created linked worktree" {
     provide { HgitHost } {
-        let dir = std.r#test.TempDir.with_prefix("viz-hgit-run-")?
+        let dir = std.r#test.TempDir.with_prefix("vg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = hgit_make_env(dir.path())?
         let bash = hgit_bash()?
