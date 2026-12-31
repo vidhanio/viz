@@ -74,15 +74,21 @@ fn read_history(path: str, s: viz.contract.Snapshot, q: viz.contract.Query) -> v
     let thread = "${q.scope.thread.value}"
     let n = q.limit
     let pos = q.cursor
+    let end: u64 = if pos == 0 { 9223372036854775807 } else { pos }
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
     provide { sql.sqlite.Open(path, .{}) } {
         let hits = if !term.is_empty() {
-            if q.direction != .Before { fail .Usage }
-            sql"SELECT * FROM entries WHERE ($project='0' OR project=$project) AND ($thread='0' OR thread=$thread) AND ($pos=0 OR cursor<$pos) AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            if thread != "0" {
+                sql"SELECT * FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            } else if project != "0" {
+                sql"SELECT * FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            } else {
+                sql"SELECT * FROM entries WHERE cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            }
         } else {
             match q.direction {
-                .Before => sql"SELECT * FROM entries WHERE thread=$thread AND ($pos=0 OR entry<$pos) ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
+                .Before => sql"SELECT * FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
                 .After => sql"SELECT * FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
                 .At => sql"SELECT * FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
                 .Turn => sql"SELECT * FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?

@@ -20,6 +20,7 @@ priv enum Status {
     Busy
     Archived
     HasChildren
+    Capacity
 }
 
 // Commands and replies have separate zero-based slots in issue/commit order.
@@ -86,6 +87,7 @@ priv fn status(result: viz.client.Outcome) -> Status {
             .Busy => .Busy
             .Archived => .Archived
             .HasChildren => .HasChildren
+            .Capacity => .Capacity
             .OperationConflict => .OperationConflict
         }
     }

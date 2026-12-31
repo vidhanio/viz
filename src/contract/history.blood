@@ -2,6 +2,7 @@ namespace viz.contract
 
 pub const PAGE_SIZE: u64 = 48
 pub const LIVE_TURNS: u64 = 48
+pub const CATALOG_LIMIT: u64 = 8
 
 @derive(Copy, Eq)
 pub enum Direction { Before, After, At, Turn }

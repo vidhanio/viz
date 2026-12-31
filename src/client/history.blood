@@ -18,6 +18,7 @@ pub fn Client.observe_page(mut c: Client, q: viz.contract.Query, page: viz.contr
     if !c.connected || page.revision < c.view.revision || page.revision < c.latest || page.entries.len() > q.limit { return false }
     let previous: u64 = 0
     for e in page.entries {
+        if e.entry == 0 || e.cursor == 0 || e.turn > page.revision { return false }
         if q.scope.project.value != 0 && !q.scope.includes(e.target) { return false }
         if q.term.is_empty() {
             match q.direction {
@@ -26,7 +27,7 @@ pub fn Client.observe_page(mut c: Client, q: viz.contract.Query, page: viz.contr
                 .At => if previous == 0 && e.entry != q.cursor { return false }
                 .Turn => if e.turn != q.cursor { return false }
             }
-            if previous != 0 && e.entry != previous + 1 { return false }
+            if previous != 0 && e.entry - 1 != previous { return false }
             previous = e.entry
         } else {
             if q.cursor != 0 && e.cursor >= q.cursor { return false }
@@ -39,10 +40,21 @@ pub fn Client.observe_page(mut c: Client, q: viz.contract.Query, page: viz.contr
     true
 }
 
-fn Client.refresh_labels(mut c: Client) {
+fn Client.refresh_reading(mut c: Client) {
     if c.page.revision > c.view.revision { return }
     c.page.entries = c.page.entries.filter { e => c.view.targets.contains(e.target) }
     for e in mut c.page.entries {
+        for turn in c.view.turns {
+            if turn.revision != e.turn || turn.target != e.target { continue }
+            match e.kind {
+                .Prompt => {}
+                .Assistant => e.text = turn.output.clone()
+                .State(_) => {
+                    e.kind = .State(turn.status)
+                    e.text = turn.diagnostic.clone()
+                }
+            }
+        }
         for p in c.view.catalog.projects {
             if p.id == e.target.project { e.project_name = p.name.clone() }
         }

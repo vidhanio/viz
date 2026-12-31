@@ -216,6 +216,7 @@ def exercise(root):
         cli("page", "Child", "latest", "49", status=3)
         hits = data("search", "%_", "project", "Atlas")
         assert [h["kind"] for h in hits] == ["assistant", "prompt"]
+        assert data("search", "%_", "before", "0", "1") == hits[:1]
         assert all(h["title"] == "Child" and h["name"] == "Atlas" for h in hits)
         assert data("search", "%_", "before", str(hits[0]["cursor"]), "1") == hits[1:]
         assert not data("search", "%_", "thread", "Parent")

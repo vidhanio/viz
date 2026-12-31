@@ -21,6 +21,7 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
         if s.projects.contains(id.value) { fail .AlreadyCreated }
         check_name(name)?
         check_path(cwd, valid)?
+        if c.projects.len() >= viz.contract.CATALOG_LIMIT { fail .Capacity }
         c.projects.push(viz.contract.Workspace { id, name: name.clone(), cwd: cwd.clone() })
         return c
     }
@@ -35,6 +36,7 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
             let dest = viz.contract.Target { project: id, thread: viz.contract.Thread { value: parent } }
             if !s.snapshot.targets.contains(dest) { fail .Invalid }
         }
+        if c.threads.len() >= viz.contract.CATALOG_LIMIT { fail .Capacity }
         c.threads.push(viz.contract.Conversation { target, title: title.clone(), parent })
         return c
     }

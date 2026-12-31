@@ -2,7 +2,7 @@ namespace viz.transport
 
 pub const VERSION: u64 = 3
 pub const MAX_PROMPT: u64 = 1024
-pub const MAX_THREADS: u64 = 8
+pub const MAX_THREADS: u64 = viz.contract.CATALOG_LIMIT
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 priv const MAX_FRAME: u64 = 170000
 pub const MAX_STREAMS: u64 = 8

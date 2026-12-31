@@ -38,7 +38,10 @@ fn read_command(args: Vec<str>, mut link: viz.connection.Connection, mut c: viz.
         let scope = if scoped { c.locate(args[3], args[2] == "project")? } else { viz.client.destination(0, 0) }
         let i: u64 = if scoped { 4 } else { 2 }
         if args.len() == i { viz.client.search(scope, args[1])? }
-        else { viz.client.search(scope, args[1], number(args[i + 1])?, number(args[i + 2])?)? }
+        else {
+            let cursor: u64 = if args[i + 1] == "0" { 0 } else { number(args[i + 1])? }
+            viz.client.search(scope, args[1], cursor, number(args[i + 2])?)?
+        }
     } else {
         let t = c.locate(args[1])?
         match args[2] {

@@ -40,7 +40,7 @@ pub struct Command {
     pub intent: Intent
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum Refusal {
     WrongMachine
     AlreadyCreated
@@ -51,6 +51,7 @@ pub enum Refusal {
     Busy
     Archived
     HasChildren
+    Capacity
 }
 
 @derive(Copy, Eq)

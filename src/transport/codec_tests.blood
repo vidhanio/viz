@@ -37,7 +37,15 @@ test "operation, owner, target, intent and result survive retries and refusals" 
 test "maximum snapshot fits and larger prompts and histories are refused" {
     let machine = viz.contract.Machine { value: 4 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
-    let s = viz.contract.Snapshot { machine, targets: [dest], revision: MAX_TURNS + 1 }
+    let s = viz.contract.Snapshot { machine, revision: MAX_TURNS + 1 }
+    let catalog = viz.contract.Catalog {}
+    for i in 0..MAX_THREADS {
+        let p = viz.contract.Project { value: i + 1 }
+        let t = viz.contract.Target { project: p, thread: viz.contract.Thread { value: i + 2 } }
+        catalog.projects.push(viz.contract.Workspace { id: p, name: std.text.repeat("p", 128), cwd: std.text.repeat("/", 1024) })
+        catalog.threads.push(viz.contract.Conversation { target: t, title: std.text.repeat("t", 128), cwd: std.text.repeat("/", 1024) })
+    }
+    s.replace_catalog(catalog)
     for i in 0..MAX_TURNS {
         let id = viz.contract.Operation { session: i, sequence: 8 }
         s.turns.push(viz.contract.Turn { target: dest, output: std.text.repeat("o", 1024), diagnostic: std.text.repeat("d", 384), id, revision: i + 2, accepted_at: i + 9, prompt: std.text.repeat("x", MAX_PROMPT) })

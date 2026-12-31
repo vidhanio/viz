@@ -155,10 +155,11 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                         .UnknownThread => 3
                         .OperationConflict => 4
                         .NotRunning => 5
-                        .HasChildren => 9
-                        .Archived => 8
-                        .Busy => 7
                         .Invalid => 6
+                        .Busy => 7
+                        .Archived => 8
+                        .HasChildren => 9
+                        .Capacity => 10
                     })
                 }
             }
@@ -167,9 +168,6 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 b.push_byte(11)
                 b.push_u64_be(s.machine.value)
                 b.push_u64_be(s.revision)
-                if s.targets.len() > MAX_THREADS { fail .Limit }
-                b.push_u64_be(s.targets.len())
-                for dest in s.targets { put_target(mut b, dest) }
                 put_catalog(mut b, s.catalog)?
                 b.push_u64_be(s.turns.len())
                 for turn in s.turns { put_turn(mut b, turn)? }
@@ -336,10 +334,11 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
                 3 => .Refused(.UnknownThread)
                 4 => .Refused(.OperationConflict)
                 5 => .Refused(.NotRunning)
-                9 => .Refused(.HasChildren)
-                8 => .Refused(.Archived)
-                7 => .Refused(.Busy)
                 6 => .Refused(.Invalid)
+                7 => .Refused(.Busy)
+                8 => .Refused(.Archived)
+                9 => .Refused(.HasChildren)
+                10 => .Refused(.Capacity)
                 _ => fail .Malformed
             }
             .Answer(.Reply(viz.contract.Reply { command: cmd, result }))
@@ -348,10 +347,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
             let machine = viz.contract.Machine { value: number(mut r)? }
             let revision = number(mut r)?
             let s = viz.contract.Snapshot { machine, revision }
-            let threads = number(mut r)?
-            if threads > MAX_THREADS { fail .Limit }
-            for _ in 0..threads { s.targets.push(target(mut r)?) }
-            s.catalog = read_catalog(mut r)?
+            s.replace_catalog(read_catalog(mut r)?)
             let count = number(mut r)?
             if count > MAX_TURNS { fail .Limit }
             for _ in 0..count { s.turns.push(turn(mut r)?) }

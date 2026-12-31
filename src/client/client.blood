@@ -96,7 +96,7 @@ pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
     for turn in snapshot.turns { c.confirm(turn.target, turn) }
     c.view = snapshot.clone()
-    c.refresh_labels()
+    c.refresh_reading()
     c.resync = false
 }
 
@@ -107,18 +107,24 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     c.view.revision = change.revision
     if change.turn is .Some(turn) {
         c.confirm(change.target, turn)
+        let replaced = false
         for item in mut c.view.turns {
             if item.id == turn.id {
+                replaced = true
                 item = turn.clone()
-                return
+                break
             }
         }
-        if change.evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
-        c.view.turns.push(turn.clone())
+        if replaced {
+            c.refresh_reading()
+        } else {
+            if change.evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
+            c.view.turns.push(turn.clone())
+        }
     } else {
         if change.catalog is .Some(catalog) {
             c.view.replace_catalog(catalog)
-            c.refresh_labels()
+            c.refresh_reading()
         } else { c.resync = true }
     }
 }

@@ -69,6 +69,7 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Op
         .Send(_) => {
             for t in s.catalog.threads { if t.target == command.target && t.archived { fail .Archived } }
             if !s.targets.contains(command.target) { fail .UnknownThread }
+            if state.pending_count() >= viz.contract.LIVE_TURNS { fail .Capacity }
         }
     }
     .None
@@ -86,7 +87,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
     let catalog = try { validate(s, command, directory_ok)? } catch {
         reason => {
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
-            return Plan { version, record: true, reply }
+            return Plan { version, record: reason != .Capacity, reply }
         }
     }
     let revision = s.snapshot.revision + 1

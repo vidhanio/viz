@@ -89,7 +89,7 @@ pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -
 }
 
 @derive(Copy, Show)
-pub enum Failure { Lost, Capacity, Refused }
+pub enum Failure { Lost, Capacity, Refused, Denied(viz.contract.Refusal) }
 
 pub fn Connection.exchange(mut link: Connection, mut client: viz.client.Client) -> Delivery needs { std.sys.Net } fails { Failure } {
     try { link.receive(mut client)? } catch {
@@ -106,7 +106,7 @@ pub fn Connection.perform(mut link: Connection, mut client: viz.client.Client, c
     let _ = link.exchange(mut client)?
     match client.outcome(cmd.id) {
         .Accepted(_) => {}
-        .Refused(_) => fail .Refused
+        .Refused(reason) => fail .Denied(reason)
         .Unknown => fail .Lost
     }
 }

@@ -180,6 +180,10 @@ test "SQLite rollback, committed before publication and published before reply" 
             assert(fresh.snapshot().turns.len() == 1)
             let accepted: u64 = if fault == .BeforeCommit { 14 } else { 9 }
             assert(fresh.snapshot().turns[0].accepted_at == accepted)
+            b.link.query(viz.client.page(target, .Before, 0, 8))?
+            assert(pump(mut server, mut b, mut fresh)? == .Page)
+            assert(fresh.reading().entries.len() == 3)
+            assert(fresh.reading().entries[0].text == "Go")
             assert(server.pending_count() == 1)
             assert(server.attempt(cmd.id)? == cmd)
         }
@@ -477,6 +481,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
                 peer.link.subscribe()?
                 assert(pump(mut server, mut peer, mut a)? == .Snapshot)
                 assert(a.reading().entries[0].entry == anchor)
+                assert(a.reading().entries[7].text == "stream")
                 peer.link.query(viz.client.page(t, .Before, anchor, 5))?
                 assert(pump(mut server, mut peer, mut a)? == .Page)
                 for j in 0..5 { assert(a.reading().entries[j].entry == 197 + j) }
@@ -497,5 +502,82 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
         assert(pump(mut server, mut peer, mut a)? == .Page)
         assert(a.reading().entries[0] == hit)
         assert(a.reading().entries[2].kind == .State(.Completed))
+    }
+}
+
+test "delete-with-clear-consequences survives lost reply and retires another reader's search page" {
+    provide { LocalHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("db")?
+        let socket = dir.join("socket")?
+        let machine = viz.contract.Machine { value: 1 }
+        let alice = viz.client.local(2)
+        let bob = viz.client.local(3)
+        let target = viz.client.destination(2, 4)
+        let scope = viz.client.destination(2, 0)
+        let search = viz.client.search(viz.client.destination(0, 0), "match")?
+        let deletion = {
+            let server = viz.runtime.Runtime.start(path, socket, machine)?
+            defer viz.runtime.Runtime.close(move server)?
+            let a = connect(mut server, socket, mut alice)?
+            defer detach(move a, mut alice)
+            let b = connect(mut server, socket, mut bob)?
+            defer detach(move b, mut bob)
+            b.link.subscribe()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+            let cwd = dir.join("workspace")?
+            std.sys.Fs.make_dir_all(cwd)?
+            a.link.submit(alice.new_project(2, "Atlas", cwd))?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            a.link.submit(alice.start(target, "first"))?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            let send = alice.send(target, "match")
+            a.link.submit(send)?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            let _ = server.attempt(send.id)?
+            let owner = viz.server.Finished { machine, target, id: send.id }
+            server.progress(owner, .Started)?
+            server.progress(owner, .Completed)?
+            a.link.subscribe()?
+            assert(pump(mut server, mut a, mut alice)? == .Snapshot)
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+            assert(alice.snapshot() == bob.snapshot())
+            b.link.query(search)?
+            assert(pump(mut server, mut b, mut bob)? == .Page)
+            assert(bob.reading().entries.len() == 1)
+            let cmd = alice.remove(scope)
+            a.link.submit(cmd)?
+            let failed = try {
+                let _ = server.step(a.id, 10, .AfterCommit)?
+                false
+            } catch {
+                viz.runtime.Error.Interrupted => true
+                _ => ?
+            }
+            assert(failed)
+            cmd
+        }
+        let old = bob.reading().to_owned()
+        let server = viz.runtime.Runtime.start(path, socket, machine)?
+        defer viz.runtime.Runtime.close(move server)?
+        let a = connect(mut server, socket, mut alice)?
+        defer detach(move a, mut alice)
+        let b = connect(mut server, socket, mut bob)?
+        defer detach(move b, mut bob)
+        a.link.submit(alice.retry(deletion.id)?)?
+        assert(pump(mut server, mut a, mut alice)? == .Reply)
+        assert(alice.outcome(deletion.id) == .Accepted(6))
+        a.link.subscribe()?
+        assert(pump(mut server, mut a, mut alice)? == .Snapshot)
+        b.link.subscribe()?
+        assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+        assert(alice.snapshot() == bob.snapshot())
+        assert(!bob.observe_page(search, old))
+        assert(bob.reading().entries.is_empty())
+        b.link.query(search)?
+        assert(pump(mut server, mut b, mut bob)? == .Page)
+        assert(bob.reading().entries.is_empty())
     }
 }
