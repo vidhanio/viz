@@ -27,10 +27,8 @@ priv struct Removal {
     priv effect: str
 }
 
-priv fn describe(c: viz.client.Client, args: Vec<str>) -> str fails { NotFound } {
-    let project = args[0] == "project"
-    let action = args[1]
-    let scope = if args.len() > 2 { c.locate(args[2], project || action == "tree")? } else { viz.client.destination(0, 0) }
+priv fn describe(c: viz.client.Client, project_id: u64, thread_id: u64, as_project: bool, removal: bool) -> str {
+    let scope = viz.client.destination(project_id, thread_id)
     let projects: Vec<Project> = []
     let threads: Vec<Thread> = []
     let catalog = c.snapshot().catalog
@@ -43,51 +41,98 @@ priv fn describe(c: viz.client.Client, args: Vec<str>) -> str fails { NotFound }
         threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
             parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
     }
-    if action == "delete" {
-        if !project { projects.clear() }
+    if removal {
+        if !as_project { projects.clear() }
         return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations: threads,
             effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
     }
-    if project { return std.json.encode(projects) }
+    if as_project { return std.json.encode(projects) }
     std.json.encode(threads)
 }
 
-fn catalog_command(args: Vec<str>, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let project = args[0] == "project"
-    let action = args[1]
+fn project_command(action: ProjectAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        "list" | "show" | "tree" => std.sys.Stdio.write_out("${describe(c, args)?}\n")?
-        "create" => {
-            let id = number(args[2])?
-            let cmd = c.new_project(id, args[3], args[4])
-            link.perform(mut c, cmd)?
-            std.sys.Stdio.write_out("$id\n")?
+        .List => std.sys.Stdio.write_out("${describe(c, 0, 0, true, false)}\n")?
+        .Show { project } => {
+            let scope = c.locate(project, true)?
+            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, true, false)}\n")?
         }
-        "start" => {
-            let id = number(args[2])?
-            let p = c.locate(args[3], true)?
-            let parent: u64 = if args.len() == 6 { c.locate(args[5])?.thread.value } else { 0 }
-            let cmd = c.start(viz.client.destination(p.project.value, id), args[4], parent)
+        .Create { id, name, directory } => {
+            let n = number(id)?
+            let cmd = c.new_project(n, name, directory)
             link.perform(mut c, cmd)?
-            std.sys.Stdio.write_out("$id\n")?
+            std.sys.Stdio.write_out("$n\n")?
         }
-        _ => {
-            let t = c.locate(args[2], project)?
-            let cmd = match action {
-                "rename" => c.rename(t, args[3])
-                "move" => c.relocate(t, if !project && args[3] == "inherit" { "" } else { args[3].clone() })
-                "archive" => c.archive(t)
-                "restore" => c.restore(t)
-                "delete" => {
-                    if args.len() == 3 {
-                        std.sys.Stdio.write_out("${describe(c, args)?}\n")?
-                        return
-                    }
-                    if args[4] != c.review_key(t) { fail .Refused }
-                    c.remove(t)
-                }
-                _ => fail NotFound {}
+        .Rename { project, name } => {
+            let t = c.locate(project, true)?
+            let cmd = c.rename(t, name)
+            link.perform(mut c, cmd)?
+        }
+        .Move { project, directory } => {
+            let t = c.locate(project, true)?
+            let cmd = c.relocate(t, directory)
+            link.perform(mut c, cmd)?
+        }
+        .Delete { project, confirm } => {
+            let t = c.locate(project, true)?
+            let .Some(key) = confirm else {
+                std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, true, true)}\n")?
+                return
             }
+            if key != c.review_key(t) { fail .Refused }
+            let cmd = c.remove(t)
+            link.perform(mut c, cmd)?
+        }
+    }
+}
+
+fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    match action {
+        .List => std.sys.Stdio.write_out("${describe(c, 0, 0, false, false)}\n")?
+        .Show { thread } => {
+            let scope = c.locate(thread, false)?
+            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, false, false)}\n")?
+        }
+        .Tree { project } => {
+            let scope = c.locate(project, true)?
+            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, false, false)}\n")?
+        }
+        .Start { id, project, title, parent } => {
+            let n = number(id)?
+            let p = c.locate(project, true)?
+            let parent_id: u64 = if parent is .Some(parent_key) { c.locate(parent_key)?.thread.value } else { 0 }
+            let cmd = c.start(viz.client.destination(p.project.value, n), title, parent_id)
+            link.perform(mut c, cmd)?
+            std.sys.Stdio.write_out("$n\n")?
+        }
+        .Rename { thread, title } => {
+            let t = c.locate(thread)?
+            let cmd = c.rename(t, title)
+            link.perform(mut c, cmd)?
+        }
+        .Move { thread, directory } => {
+            let t = c.locate(thread)?
+            let cmd = c.relocate(t, if directory == "inherit" { "" } else { directory })
+            link.perform(mut c, cmd)?
+        }
+        .Archive { thread } => {
+            let t = c.locate(thread)?
+            let cmd = c.archive(t)
+            link.perform(mut c, cmd)?
+        }
+        .Restore { thread } => {
+            let t = c.locate(thread)?
+            let cmd = c.restore(t)
+            link.perform(mut c, cmd)?
+        }
+        .Delete { thread, confirm } => {
+            let t = c.locate(thread)?
+            let .Some(key) = confirm else {
+                std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, false, true)}\n")?
+                return
+            }
+            if key != c.review_key(t) { fail .Refused }
+            let cmd = c.remove(t)
             link.perform(mut c, cmd)?
         }
     }

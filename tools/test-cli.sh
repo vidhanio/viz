@@ -8,10 +8,24 @@ out="$scratch/out"
 err="$scratch/err"
 
 target/bin/viz --help >"$out" 2>"$err"
-grep -Fq 'Usage: viz --help' "$out"
+grep -Fq 'Usage: viz' "$out"
 test ! -s "$err"
 
+for shell in bash zsh fish; do
+    target/bin/viz completions "$shell" >"$out" 2>"$err"
+    grep -Fq 'viz' "$out"
+    test ! -s "$err"
+done
+
 unavailable() {
+    local status=0
+    target/bin/viz "$@" >"$out" 2>"$err" || status=$?
+    test "$status" -eq 2
+    test ! -s "$out"
+    test -s "$err"
+}
+
+exact_unavailable() {
     local status=0
     target/bin/viz "$@" >"$out" 2>"$err" || status=$?
     test "$status" -eq 2
@@ -20,8 +34,8 @@ unavailable() {
 }
 
 unavailable
-unavailable tui
-unavailable desktop
+exact_unavailable tui
+exact_unavailable desktop
 unavailable unknown
 unavailable --unknown
 test ! -e "$XDG_STATE_HOME"

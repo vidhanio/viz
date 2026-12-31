@@ -1,73 +1,368 @@
 namespace viz.cli
 
-// Each line describes one accepted shape. Uppercase words are operands.
-priv const USAGE: str = """
-server run
-project create ID NAME DIRECTORY
-project list
-project show PROJECT
-project rename PROJECT NAME
-project move PROJECT DIRECTORY
-project delete PROJECT
-project delete PROJECT --confirm KEY
-thread start ID PROJECT TITLE
-thread start ID PROJECT TITLE PARENT
-thread list
-thread tree PROJECT
-thread show THREAD
-thread rename THREAD TITLE
-thread move THREAD DIRECTORY
-thread archive THREAD
-thread restore THREAD
-thread delete THREAD
-thread delete THREAD --confirm KEY
-create ID
-send THREAD PROMPT
-send THREAD PROMPT --detach
-stop THREAD
-history THREAD
-page THREAD latest LIMIT
-page THREAD before ENTRY LIMIT
-page THREAD after ENTRY LIMIT
-page THREAD at ENTRY LIMIT
-search TERM
-search TERM before CURSOR LIMIT
-search TERM thread THREAD
-search TERM thread THREAD before CURSOR LIMIT
-search TERM project PROJECT
-search TERM project PROJECT before CURSOR LIMIT
-"""
-
-priv fn help() -> str {
-    let text = "viz — a persistent workspace for coding agents\n\nUsage: viz --help\n"
-    for line in USAGE.lines() { text.push("       viz $line\n") }
-    text.push("\nUse positive IDs or unique exact names. Directories must be absolute.\n")
-    text.push("Thread move accepts inherit. Delete previews the scope and confirmation key.\n")
-    text.push("Server config takes harness and optional acp_version (1 or 2, default 1).\n")
-    text.push("Send follows by default. Ctrl-C detaches. Use --stdin as PROMPT to read stdin.\n")
-    text
+/// A persistent workspace for coding agents.
+@derive(cli.Command)
+@cli.Command(name: "viz", after_help: """
+Use positive IDs or unique exact names. Directories must be absolute.
+Thread move accepts inherit. Delete previews the scope and confirmation key.
+Server config takes harness and optional acp_version (1 or 2, default 1).
+Send follows by default. Ctrl-C detaches. Use --stdin to read the prompt from stdin.
+""")
+pub struct Cli {
+    pub action: Action
 }
 
-priv enum Command {
-    Help
-    Unavailable(str)
-    Task
-}
-
-priv fn parse(args: Vec<str>) -> Command {
-    if args.is_empty() { return .Unavailable("viz") }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Help }
-    for line in USAGE.lines() {
-        let words = line.split(" ")
-        if args.len() != words.len() { continue }
-        let ok = true
-        for i in 0..words.len() {
-            let word = words[i]
-            if args[i].is_empty() || (word == std.text.ascii_lower_str(word) && args[i] != word) { ok = false }
-        }
-        if ok { return .Task }
+/// Top-level viz commands.
+@derive(cli.Command)
+pub enum Action {
+    /// Manage the local server.
+    Server { action: ServerAction }
+    /// Manage projects and their leads.
+    Project { action: ProjectAction }
+    /// Manage conversations and hierarchy.
+    Thread { action: ThreadAction }
+    /// Start a numbered thread in project 1.
+    Create {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive thread ID")
+        id: str
     }
-    .Unavailable("viz ${args[0]}")
+    /// Send a prompt to a thread and stream output.
+    Send {
+        @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
+        stdin: bool
+        @cli.Command(help: "Exit after durable acceptance without waiting for completion")
+        detach: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text")
+        prompt: Option<str>
+    }
+    /// Stop the running turn on a thread.
+    Stop {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Print a thread's transcript.
+    History {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Read a bounded JSON page of transcript entries.
+    Page {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "DIRECTION", help: "Page direction: latest, before, after, or at")
+        direction: PageDirection
+        @cli.Command(positional: true, value_name: "ENTRY|LIMIT", help: "LIMIT for latest, or ENTRY for before/after/at")
+        first: str
+        @cli.Command(positional: true, value_name: "LIMIT", help: "Number of entries (1-48) for before/after/at")
+        second: Option<str>
+    }
+    /// Search transcript entries.
+    Search {
+        @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
+        term: str
+        @cli.Command(positional: true, value_name: "SCOPE", help: "Optional 'thread THREAD', 'project PROJECT', and/or 'before CURSOR LIMIT'")
+        rest: Vec<str>
+    }
+    /// Print a shell completion script.
+    Completions {
+        @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
+        shell: Shell
+    }
+    /// Open the terminal client (unavailable in this build).
+    @cli.Command(hidden: true)
+    Tui
+    /// Open the desktop client (unavailable in this build).
+    @cli.Command(hidden: true)
+    Desktop
+}
+
+/// Server subcommands.
+@derive(Copy, Eq, cli.Command)
+pub enum ServerAction {
+    /// Run the local viz server.
+    Run
+}
+
+/// Project subcommands.
+@derive(cli.Command)
+pub enum ProjectAction {
+    /// Create a project with a lead identity and working directory.
+    Create {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive project ID")
+        id: str
+        @cli.Command(positional: true, value_name: "NAME", help: "Project name")
+        name: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory")
+        directory: str
+    }
+    /// List projects as JSON.
+    List
+    /// Show one project as JSON.
+    Show {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+    /// Rename a project.
+    Rename {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "NAME", help: "New project name")
+        name: str
+    }
+    /// Change a project's working directory.
+    Move {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory")
+        directory: str
+    }
+    /// Preview or confirm deletion of a project and its conversations.
+    Delete {
+        @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
+        confirm: Option<str>
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+}
+
+/// Thread subcommands.
+@derive(cli.Command)
+pub enum ThreadAction {
+    /// Start a thread in a project, optionally under a parent thread.
+    Start {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive thread ID")
+        id: str
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "TITLE", help: "Thread title")
+        title: str
+        @cli.Command(positional: true, value_name: "PARENT", help: "Optional parent thread ID or unique exact title")
+        parent: Option<str>
+    }
+    /// List threads as JSON.
+    List
+    /// List threads in a project as JSON.
+    Tree {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+    /// Show one thread as JSON.
+    Show {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Rename a thread.
+    Rename {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
+        title: str
+    }
+    /// Override a thread's working directory or pass inherit.
+    Move {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory or inherit")
+        directory: str
+    }
+    /// Archive a thread.
+    Archive {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Restore an archived thread.
+    Restore {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Preview or confirm deletion of a thread.
+    Delete {
+        @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
+        confirm: Option<str>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+}
+
+/// Direction for transcript paging.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum PageDirection { Latest, Before, After, At }
+
+/// Supported shells for completion scripts.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Shell { Bash, Zsh, Fish }
+
+/// Source of prompt text for send.
+@derive(Eq)
+pub enum PromptSource {
+    Text(str)
+    Stdin
+}
+
+/// Optional target scope for search.
+@derive(Eq)
+pub enum SearchScope {
+    All
+    Thread(str)
+    Project(str)
+}
+
+/// Pagination cursor and limit for search.
+@derive(Eq)
+pub struct SearchBefore {
+    pub cursor: str
+    pub limit: str
+}
+
+/// Validated page request.
+@derive(Eq)
+pub struct PageArgs {
+    pub thread: str
+    pub direction: PageDirection
+    pub entry: Option<str>
+    pub limit: str
+}
+
+/// Validated search request.
+@derive(Eq)
+pub struct SearchArgs {
+    pub term: str
+    pub scope: SearchScope
+    pub before: Option<SearchBefore>
+}
+
+/// Validated client command dispatched against the server socket.
+pub enum ClientCommand {
+    Project(ProjectAction)
+    Thread(ThreadAction)
+    Create { id: str }
+    Send { thread: str, prompt: PromptSource, detach: bool }
+    Stop { thread: str }
+    History { thread: str }
+    Page(PageArgs)
+    Search(SearchArgs)
+}
+
+/// Outcome of parsing a command line.
+pub enum Parsed {
+    /// Run the server process (`viz server run`).
+    Serve
+    /// Run a client command against the server socket.
+    Run(ClientCommand)
+    /// Already produced output (help, completions, or usage error) and exit code.
+    Output { code: u8, stdout: str, stderr: str }
+}
+
+/// Build the canonical CLI specification.
+pub fn spec() -> cli.Spec {
+    cli.describe<Cli>("viz")
+}
+
+/// Render help text for the root command.
+pub fn help_text(level: cli.HelpLevel = .Long) -> str {
+    cli.help(spec(), cli.ROOT_CMD, level)
+}
+
+/// Render a shell completion script from the single command definition.
+pub fn completion_script(shell: Shell) -> str {
+    let target = match shell {
+        .Bash => cli.Shell.Bash
+        .Zsh => cli.Shell.Zsh
+        .Fish => cli.Shell.Fish
+    }
+    cli.complete(spec(), target)
+}
+
+priv fn usage_output(move u: cli.Usage) -> Parsed {
+    if u.code == 0 {
+        Parsed.Output { code: 0, stdout: u.message, stderr: "" }
+    } else {
+        Parsed.Output { code: u.code, stdout: "", stderr: u.message }
+    }
+}
+
+priv fn refuse_cmd(s: cli.Spec, cmd: cli.CmdId, move message: str) -> Parsed {
+    let rendered = cli.render_error(s, .Custom { cmd, message }, .Clap)
+    Parsed.Output { code: 2, stdout: "", stderr: rendered }
+}
+
+priv fn parse_search(move term: str, rest: Vec<str>) -> SearchArgs fails { NotFound } {
+    let scope: SearchScope = .All
+    let i: u64 = 0
+    if rest.len() >= 2 && (rest[0] == "thread" || rest[0] == "project") {
+        if rest[1].is_empty() { fail NotFound {} }
+        scope = if rest[0] == "thread" { .Thread(rest[1].clone()) } else { .Project(rest[1].clone()) }
+        i = 2
+    }
+    let before: Option<SearchBefore> = if rest.len() == i {
+        .None
+    } else if rest.len() == i + 3 && rest[i] == "before" {
+        if rest[i + 1].is_empty() || rest[i + 2].is_empty() { fail NotFound {} }
+        .Some(SearchBefore { cursor: rest[i + 1].clone(), limit: rest[i + 2].clone() })
+    } else {
+        fail NotFound {}
+    }
+    SearchArgs { term, scope, before }
+}
+
+/// Parse and validate command-line arguments without performing I/O.
+pub fn parse(args: Vec<str>) -> Parsed {
+    let s = spec()
+    let matched = match (try cli.matches(s, args)) {
+        .Ok(m) => m
+        .Err(u) => return usage_output(move u)
+    }
+    let decoded = match (try cli.Command.decode<Cli>(matched, cli.ROOT_CMD)) {
+        .Ok(c) => c
+        .Err(u) => return usage_output(move u)
+    }
+    let active_cmd = cli.chosen(matched, cli.ROOT_CMD)
+    match decoded.action {
+        .Server { action: .Run } => .Serve
+        .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
+        .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
+        .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
+        .Project { action } => .Run(.Project(action))
+        .Thread { action } => .Run(.Thread(action))
+        .Create { id } => .Run(.Create { id })
+        .Stop { thread } => .Run(.Stop { thread })
+        .History { thread } => .Run(.History { thread })
+        .Send { stdin, detach, thread, prompt } => {
+            let source: PromptSource = if stdin {
+                .Stdin
+            } else if prompt is .Some(text) {
+                .Text(text)
+            } else {
+                return refuse_cmd(matched.spec, active_cmd, "missing PROMPT or --stdin")
+            }
+            .Run(.Send { thread, prompt: source, detach })
+        }
+        .Page { thread, direction, first, second } => {
+            let page_args = match direction {
+                .Latest => {
+                    if second.is_some() {
+                        return refuse_cmd(matched.spec, active_cmd, "latest takes only LIMIT, not an entry cursor")
+                    }
+                    PageArgs { thread, direction, entry: .None, limit: first }
+                }
+                .Before | .After | .At => {
+                    let .Some(limit) = second else {
+                        return refuse_cmd(matched.spec, active_cmd, "direction requires both ENTRY and LIMIT")
+                    }
+                    PageArgs { thread, direction, entry: .Some(first), limit }
+                }
+            }
+            .Run(.Page(page_args))
+        }
+        .Search { term, rest } => {
+            let .Ok(search_args) = try parse_search(move term, rest) else {
+                return refuse_cmd(matched.spec, active_cmd, "expected: viz search TERM [thread THREAD | project PROJECT] [before CURSOR LIMIT]")
+            }
+            .Run(.Search(search_args))
+        }
+    }
 }
 
 fn number(text: str) -> u64 fails { NotFound } {
@@ -77,48 +372,51 @@ fn number(text: str) -> u64 fails { NotFound } {
     value
 }
 
-priv fn execute(args: Vec<str>, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let _ = link.exchange(mut client)?
     let _ = link.refresh(mut client)?
-    match args[0] {
-        "project" | "thread" => catalog_command(args, mut link, mut client)?
-        "create" => {
-            let n = number(args[1])?
+    match command {
+        .Project(action) => project_command(action, mut link, mut client)?
+        .Thread(action) => thread_command(action, mut link, mut client)?
+        .Create { id } => {
+            let n = number(id)?
             let cmd = client.create(viz.client.thread(n))
             link.perform(mut client, cmd)?
             std.sys.Stdio.write_out("$n\n")?
         }
-        "stop" => {
-            let t = client.locate(args[1])?
+        .Stop { thread } => {
+            let t = client.locate(thread)?
             let .Ok(cmd) = try client.stop(t) else { fail .Refused }
             link.perform(mut client, cmd)?
         }
-        "history" => history(args[1], mut link, mut client)?
-        "page" | "search" => read_command(args, mut link, mut client)?
-        "send" => {
-            let prompt = if args[2] == "--stdin" {
-                let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
-                let .Some(text) = value else { fail .Refused }
-                if text.is_empty() { fail .Refused }
-                text.clone()
-            } else { args[2].clone() }
-            return follow(args[1], prompt, args.len() == 4, mut link, mut client)?
+        .History { thread } => history(thread, mut link, mut client)?
+        .Page(args) => page_command(args, mut link, mut client)?
+        .Search(args) => search_command(args, mut link, mut client)?
+        .Send { thread, prompt, detach } => {
+            let text = match prompt {
+                .Stdin => {
+                    let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
+                    let .Some(read) = value else { fail .Refused }
+                    if read.is_empty() { fail .Refused }
+                    read.clone()
+                }
+                .Text(value) => value
+            }
+            return follow(thread, text, detach, mut link, mut client)?
         }
-        _ => return 2
     }
     0
 }
 
-pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
-    let command = parse(args)
-    if command is .Help {
-        std.sys.Stdio.write_out(help())?
-        return 0
-    }
-    if command is .Unavailable(name) {
-        std.sys.Stdio.eprintln("$name is unavailable in this build")
-        return 2
-    }
+/// Write pre-rendered stderr text without adding a duplicate trailing newline.
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let trimmed = if (try std.text.strip_suffix(text, "\n")) is .Ok(s) { s } else { text }
+    std.sys.Stdio.eprintln(trimmed)
+}
+
+/// Execute a validated client command against the given server socket path.
+pub fn run_action(command: ClientCommand, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else { return 1 }
     let client = viz.client.local(std.bytes.load_u64_be(seed, 0))
     let connection: Option<viz.connection.Connection> = try viz.connection.Connection.open(socket)
@@ -127,7 +425,7 @@ pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net
         return 4
     }
     defer viz.connection.Connection.close(move link, mut client)
-    try { execute(args, mut link, mut client)? } catch {
+    try { execute(command, mut link, mut client)? } catch {
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             3
@@ -153,5 +451,21 @@ pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net
             3
         }
         _ => ?
+    }
+}
+
+/// Parse args and execute any client command against the given server socket path.
+pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    match parse(args) {
+        .Serve => {
+            std.sys.Stdio.eprintln("viz server run must be invoked through the viz executable")
+            2
+        }
+        .Run(command) => run_action(command, socket)?
+        .Output { code, stdout, stderr } => {
+            if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
+            write_stderr(stderr)
+            code
+        }
     }
 }

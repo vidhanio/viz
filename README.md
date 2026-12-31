@@ -160,13 +160,14 @@ addresses the number resolved from that snapshot, even if a name later changes.
 | `thread rename THREAD TITLE`, `thread move THREAD DIRECTORY` | Change title or override the working directory silently. Use `inherit` to return to the project directory. |
 | `thread archive THREAD`, `thread restore THREAD` | Change state silently. Archived threads remain readable and searchable. Restore before sending. |
 | `thread delete THREAD`, `project delete PROJECT` | Preview the removal in JSON. Append `--confirm KEY` with the returned `confirm` value to apply silently. |
-| `send THREAD PROMPT [--detach]` | Stream new answer bytes followed by a newline on completion. Pass `--stdin` for the prompt to read UTF-8 stdin. With `--detach`, exit silently after durable acceptance. Ctrl-C also leaves work running. |
+| `send THREAD [PROMPT] [--stdin] [--detach]` | Stream new answer bytes followed by a newline on completion. Pass `--stdin` instead of `PROMPT` to read UTF-8 stdin. With `--detach`, exit silently after durable acceptance. Ctrl-C also leaves work running. |
 | `stop THREAD` | Silently request cancellation of the observed running turn. A completion can win the race. |
 | `history THREAD` | Print prompts, output, statuses and diagnostics through the last entry observed at the start. |
 | `page THREAD latest LIMIT` | JSON array of the latest entries, oldest first. |
 | `page THREAD before ENTRY LIMIT`, `page THREAD after ENTRY LIMIT` | Read strictly before the first or after the last entry on the current page, oldest first. |
 | `page THREAD at ENTRY LIMIT` | Start at the selected entry, including a search match. |
 | `search TERM [thread THREAD or project PROJECT] [before CURSOR LIMIT]` | JSON matches across all conversations or the specified scope, newest first. Use the last result's cursor to continue. Zero starts a fresh search. |
+| `completions SHELL` | Print a shell completion script for `bash`, `zsh`, or `fish`. |
 
 **Moves and removal.** Directories must already exist and be absolute paths
 of at most 1,024 bytes. A move changes where new work runs. It never moves files.

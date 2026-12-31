@@ -1,14 +1,171 @@
 namespace viz.cli
 
-test "help only works on its own" {
-    assert(parse(["--help"]) is .Help)
-    assert(parse(["--help", "other"]) is .Unavailable(_))
+test "help prints usage and lists commands without hiding behind errors" {
+    let long = parse(["--help"])
+    let .Output { code, stdout, stderr } = long else { assert(false); return }
+    assert(code == 0)
+    assert(stderr.is_empty())
+    assert(stdout.contains("Usage:"))
+    assert(stdout.contains("server"))
+    assert(stdout.contains("project"))
+    assert(stdout.contains("thread"))
+    assert(stdout.contains("send"))
+    assert(stdout.contains("page"))
+    assert(stdout.contains("search"))
+    assert(stdout.contains("completions"))
+    assert(!stdout.contains("unavailable in this build"))
+
+    let short = parse(["-h"])
+    let .Output { code: sc, stdout: so, stderr: se } = short else { assert(false); return }
+    assert(sc == 0 && se.is_empty() && so.contains("Usage:"))
+
+    let all = parse(["--help-all"])
+    let .Output { code: ac, stdout: ao, stderr: ae } = all else { assert(false); return }
+    assert(ac == 0 && ae.is_empty() && ao.contains("tui") && ao.contains("desktop"))
 }
 
-test "delete requires an explicit confirmation operand and page directions have distinct shapes" {
-    assert(parse(["project", "delete", "2"]) is .Task)
-    assert(parse(["project", "delete", "2", "--confirm"]) is .Unavailable(_))
-    assert(parse(["thread", "delete", "2", "--other", "key"]) is .Unavailable(_))
-    assert(parse(["page", "1", "after", "9"]) is .Unavailable(_))
-    assert(parse(["page", "1", "after", "9", "10"]) is .Task)
+test "subcommand help prints usage for that command" {
+    for sub in ["server", "project", "thread", "send", "page", "search"] {
+        let res = parse([sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
+    }
+}
+
+test "completions emit shell scripts for bash, zsh, and fish" {
+    for shell in ["bash", "zsh", "fish"] {
+        let res = parse(["completions", shell.clone()])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0)
+        assert(stderr.is_empty())
+        assert(stdout.contains("viz"))
+        assert(stdout.contains("project"))
+        assert(stdout.contains("search"))
+    }
+    let bad = parse(["completions", "powershell"])
+    let .Output { code, stdout, stderr } = bad else { assert(false); return }
+    assert(code == 2 && stdout.is_empty() && !stderr.is_empty())
+}
+
+test "bare viz, tui, desktop, and unknown commands exit 2 with empty stdout" {
+    let empty = parse([])
+    let .Output { code: ec, stdout: eo, stderr: ee } = empty else { assert(false); return }
+    assert(ec == 2 && eo.is_empty() && !ee.is_empty())
+
+    let tui = parse(["tui"])
+    let .Output { code: tc, stdout: to, stderr: te } = tui else { assert(false); return }
+    assert(tc == 2 && to.is_empty() && te == "viz tui is unavailable in this build\n")
+
+    let desktop = parse(["desktop"])
+    let .Output { code: dc, stdout: do_, stderr: de } = desktop else { assert(false); return }
+    assert(dc == 2 && do_.is_empty() && de == "viz desktop is unavailable in this build\n")
+
+    let unknown = parse(["unknown"])
+    let .Output { code: uc, stdout: uo, stderr: ue } = unknown else { assert(false); return }
+    assert(uc == 2 && uo.is_empty() && !ue.is_empty())
+
+    let flag = parse(["--unknown"])
+    let .Output { code: fc, stdout: fo, stderr: fe } = flag else { assert(false); return }
+    assert(fc == 2 && fo.is_empty() && !fe.is_empty())
+}
+
+test "server run dispatches to Serve" {
+    assert(parse(["server", "run"]) is .Serve)
+    let bad = parse(["server", "stop"])
+    let .Output { code, stdout, stderr } = bad else { assert(false); return }
+    assert(code == 2 && stdout.is_empty() && !stderr.is_empty())
+}
+
+test "send supports positional prompts, hyphen values, --stdin, and --detach" {
+    let pos = parse(["send", "1", "hello"])
+    assert(pos is .Run(.Send { thread: "1", prompt: .Text("hello"), detach: false }))
+
+    let detached = parse(["send", "2", "detached", "--detach"])
+    assert(detached is .Run(.Send { thread: "2", prompt: .Text("detached"), detach: true }))
+
+    let hyphen = parse(["send", "1", "-leading-dash"])
+    assert(hyphen is .Run(.Send { thread: "1", prompt: .Text("-leading-dash"), detach: false }))
+
+    let stdin = parse(["send", "Child", "--stdin"])
+    assert(stdin is .Run(.Send { thread: "Child", prompt: .Stdin, detach: false }))
+
+    let stdin_detach = parse(["send", "Child", "--stdin", "--detach"])
+    assert(stdin_detach is .Run(.Send { thread: "Child", prompt: .Stdin, detach: true }))
+
+    let missing = parse(["send", "Child"])
+    let .Output { code: mc, stdout: mo, stderr: me } = missing else { assert(false); return }
+    assert(mc == 2 && mo.is_empty() && !me.is_empty())
+
+    let conflict = parse(["send", "Child", "hello", "--stdin"])
+    let .Output { code: cc, stdout: co, stderr: ce } = conflict else { assert(false); return }
+    assert(cc == 2 && co.is_empty() && !ce.is_empty())
+}
+
+test "delete supports preview and --confirm key and rejects invalid flags" {
+    let preview = parse(["project", "delete", "2"])
+    assert(preview is .Run(.Project(.Delete { project: "2", confirm: .None })))
+
+    let confirmed = parse(["project", "delete", "2", "--confirm", "abc"])
+    assert(confirmed is .Run(.Project(.Delete { project: "2", confirm: .Some("abc") })))
+
+    let thread_confirmed = parse(["thread", "delete", "5", "--confirm", "xyz"])
+    assert(thread_confirmed is .Run(.Thread(.Delete { thread: "5", confirm: .Some("xyz") })))
+
+    let missing_key = parse(["project", "delete", "2", "--confirm"])
+    let .Output { code: mc, stdout: mo, stderr: me } = missing_key else { assert(false); return }
+    assert(mc == 2 && mo.is_empty() && !me.is_empty())
+
+    let wrong_flag = parse(["thread", "delete", "2", "--other", "key"])
+    let .Output { code: wc, stdout: wo, stderr: we } = wrong_flag else { assert(false); return }
+    assert(wc == 2 && wo.is_empty() && !we.is_empty())
+}
+
+test "page directions validate required arguments" {
+    assert(parse(["page", "1", "latest", "3"]) is .Run(.Page(PageArgs { thread: "1", direction: .Latest, entry: .None, limit: "3" })))
+    assert(parse(["page", "1", "before", "9", "3"]) is .Run(.Page(PageArgs { thread: "1", direction: .Before, entry: .Some("9"), limit: "3" })))
+    assert(parse(["page", "1", "after", "9", "10"]) is .Run(.Page(PageArgs { thread: "1", direction: .After, entry: .Some("9"), limit: "10" })))
+    assert(parse(["page", "1", "at", "5", "1"]) is .Run(.Page(PageArgs { thread: "1", direction: .At, entry: .Some("5"), limit: "1" })))
+
+    let extra = parse(["page", "1", "latest", "3", "4"])
+    let .Output { code: ec, stdout: eo, stderr: ee } = extra else { assert(false); return }
+    assert(ec == 2 && eo.is_empty() && !ee.is_empty())
+
+    let short = parse(["page", "1", "after", "9"])
+    let .Output { code: sc, stdout: so, stderr: se } = short else { assert(false); return }
+    assert(sc == 2 && so.is_empty() && !se.is_empty())
+
+    let bad_dir = parse(["page", "1", "sideways", "3"])
+    let .Output { code: bc, stdout: bo, stderr: be } = bad_dir else { assert(false); return }
+    assert(bc == 2 && bo.is_empty() && !be.is_empty())
+}
+
+test "search parses all scope and pagination shapes" {
+    assert(parse(["search", "ambiguous"]) is .Run(.Search(SearchArgs { term: "ambiguous", scope: .All, before: .None })))
+    assert(parse(["search", "' OR 1=1 --"]) is .Run(.Search(SearchArgs { term: "' OR 1=1 --", scope: .All, before: .None })))
+    assert(parse(["search", "%_", "project", "Atlas"]) is .Run(.Search(SearchArgs { term: "%_", scope: .Project("Atlas"), before: .None })))
+    assert(parse(["search", "%_", "thread", "Parent"]) is .Run(.Search(SearchArgs { term: "%_", scope: .Thread("Parent"), before: .None })))
+    assert(parse(["search", "%_", "before", "0", "1"]) is .Run(.Search(SearchArgs { term: "%_", scope: .All, before: .Some(SearchBefore { cursor: "0", limit: "1" }) })))
+    assert(parse(["search", "again", "thread", "1", "before", "12", "5"]) is .Run(.Search(SearchArgs { term: "again", scope: .Thread("1"), before: .Some(SearchBefore { cursor: "12", limit: "5" }) })))
+
+    let bad = parse(["search", "x", "unknown", "y"])
+    let .Output { code, stdout, stderr } = bad else { assert(false); return }
+    assert(code == 2 && stdout.is_empty() && !stderr.is_empty())
+}
+
+test "project and thread catalog subcommands parse cleanly" {
+    assert(parse(["project", "create", "2", "draft", "/tmp"]) is .Run(.Project(.Create { id: "2", name: "draft", directory: "/tmp" })))
+    assert(parse(["project", "list"]) is .Run(.Project(.List)))
+    assert(parse(["project", "show", "Atlas"]) is .Run(.Project(.Show { project: "Atlas" })))
+    assert(parse(["project", "rename", "draft", "Atlas"]) is .Run(.Project(.Rename { project: "draft", name: "Atlas" })))
+    assert(parse(["project", "move", "Atlas", "/tmp/new"]) is .Run(.Project(.Move { project: "Atlas", directory: "/tmp/new" })))
+
+    assert(parse(["thread", "start", "4", "Atlas", "draft"]) is .Run(.Thread(.Start { id: "4", project: "Atlas", title: "draft", parent: .None })))
+    assert(parse(["thread", "start", "5", "Atlas", "Child", "Parent"]) is .Run(.Thread(.Start { id: "5", project: "Atlas", title: "Child", parent: .Some("Parent") })))
+    assert(parse(["thread", "list"]) is .Run(.Thread(.List)))
+    assert(parse(["thread", "tree", "Atlas"]) is .Run(.Thread(.Tree { project: "Atlas" })))
+    assert(parse(["thread", "show", "Parent"]) is .Run(.Thread(.Show { thread: "Parent" })))
+    assert(parse(["thread", "rename", "4", "Parent"]) is .Run(.Thread(.Rename { thread: "4", title: "Parent" })))
+    assert(parse(["thread", "move", "Parent", "inherit"]) is .Run(.Thread(.Move { thread: "Parent", directory: "inherit" })))
+    assert(parse(["thread", "archive", "Child"]) is .Run(.Thread(.Archive { thread: "Child" })))
+    assert(parse(["thread", "restore", "5"]) is .Run(.Thread(.Restore { thread: "5" })))
 }

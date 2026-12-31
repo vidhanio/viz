@@ -12,25 +12,32 @@ priv fn path(location: Location) -> str needs { std.sys.Env } {
         if !value.is_empty() { return value.clone() }
     }
     if std.sys.Env.var(xdg) is .Some(base) {
-        if !base.is_empty() { return "$base/$suffix" }
+        if !base.is_empty() { return std.path.join(base, suffix) }
     }
     let home = std.sys.Env.var("HOME") ?? ""
-    "$home/$fallback/$suffix"
+    std.path.join(std.path.join(home, fallback), suffix)
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let state = path(.State)
-        if args == ["server", "run"] {
-            let config = path(.Config)
-            let ran: Option<()> = try viz.runtime.serve(state, config)
-            if ran.is_none() {
-                std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
-                return 1
+        match viz.cli.parse(args) {
+            .Serve => {
+                let state = path(.State)
+                let config = path(.Config)
+                let ran: Option<()> = try viz.runtime.serve(state, config)
+                if ran.is_none() {
+                    std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
+                    return 1
+                }
+                0
             }
-            return 0
+            .Run(command) => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"))?
+            .Output { code, stdout, stderr } => {
+                if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
+                viz.cli.write_stderr(stderr)
+                code
+            }
         }
-        viz.cli.run(args, "$state/viz.sock")?
     }
 }

@@ -32,24 +32,30 @@ priv fn entries(c: viz.client.Client) -> Vec<Entry> {
     result
 }
 
-fn read_command(args: Vec<str>, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let query = if args[0] == "search" {
-        let scoped = args.len() == 4 || args.len() == 7
-        let scope = if scoped { c.locate(args[3], args[2] == "project")? } else { viz.client.destination(0, 0) }
-        let i: u64 = if scoped { 4 } else { 2 }
-        if args.len() == i { viz.client.search(scope, args[1])? }
-        else {
-            let cursor: u64 = if args[i + 1] == "0" { 0 } else { number(args[i + 1])? }
-            viz.client.search(scope, args[1], cursor, number(args[i + 2])?)?
-        }
-    } else {
-        let t = c.locate(args[1])?
-        match args[2] {
-            "latest" => viz.client.page(t, .Before, 0, number(args[3])?)
-            "before" => viz.client.page(t, .Before, number(args[3])?, number(args[4])?)
-            "after" => viz.client.page(t, .After, number(args[3])?, number(args[4])?)
-            "at" => viz.client.page(t, .At, number(args[3])?, number(args[4])?)
-            _ => fail NotFound {}
+fn page_command(args: PageArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(args.thread)?
+    let limit = number(args.limit)?
+    let query = match args.direction {
+        .Latest => viz.client.page(t, .Before, 0, limit)
+        .Before => viz.client.page(t, .Before, number(args.entry ?? "")?, limit)
+        .After => viz.client.page(t, .After, number(args.entry ?? "")?, limit)
+        .At => viz.client.page(t, .At, number(args.entry ?? "")?, limit)
+    }
+    link.read(mut c, query)?
+    std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+}
+
+fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let scope = match args.scope {
+        .All => viz.client.destination(0, 0)
+        .Thread(key) => c.locate(key)?
+        .Project(key) => c.locate(key, true)?
+    }
+    let query = match args.before {
+        .None => viz.client.search(scope, args.term)?
+        .Some(before) => {
+            let cursor: u64 = if before.cursor == "0" { 0 } else { number(before.cursor)? }
+            viz.client.search(scope, args.term, cursor, number(before.limit)?)?
         }
     }
     link.read(mut c, query)?
@@ -63,22 +69,24 @@ fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Clie
     link.read(mut c, viz.client.page(t, .Before, 0, 1))?
     if c.reading().entries.is_empty() { return }
     let last = c.reading().entries[0].entry
+    let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
         link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(48, last - cursor)))?
         if c.reading().entries.is_empty() { fail .Lost }
         for e in entries(c) {
             match e.kind {
-                "prompt" => std.sys.Stdio.write_out("> ${e.text}\n")?
-                "assistant" => std.sys.Stdio.write_out("${e.text}\n")?
+                "prompt" => out.write_str("> ${e.text}\n")?
+                "assistant" => out.write_str("${e.text}\n")?
                 _ => {
-                    std.sys.Stdio.write_out("[${e.kind}]\n")?
-                    if !e.text.is_empty() { std.sys.Stdio.write_out("${e.text}\n")? }
+                    out.write_str("[${e.kind}]\n")?
+                    if !e.text.is_empty() { out.write_str("${e.text}\n")? }
                 }
             }
             cursor = e.entry
         }
     }
+    out.finish()?
 }
 
 fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
