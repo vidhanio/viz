@@ -125,6 +125,8 @@ def exercise(root, version):
         for prompt, expected in (("events", "events"), ("permission", "cancelled"),
                                  ("form", "decline"), ("url", "decline")):
             assert cli("send", "2", prompt) == f"started {expected}\n"
+        usage = data("usage", "--thread", "2", "--json")
+        assert usage["currencies"] == [{"currency": "USD", "total": "0.2", "counted_threads": 1}], usage
         assert "private" not in cli("show", "2")
         assert "[running]" in cli("show", "1")
         cli("stop", "1")

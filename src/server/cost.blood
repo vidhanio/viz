@@ -49,6 +49,16 @@ pub fn CostAmount.new(currency: Currency, amount: decimal.Decimal) -> CostAmount
     CostAmount { currency: currency.clone(), amount }
 }
 
+pub fn CostAmount.from_f64(currency_raw: str, amount: f64) -> CostAmount fails { CostError } {
+    let currency = Currency.parse(currency_raw)?
+    let parsed = try {
+        decimal.Decimal.from_f64(amount)?
+    } catch {
+        _ => fail .Overflow
+    }
+    CostAmount.new(currency, parsed.normalize())?
+}
+
 /// A thread's usage report at a specific server revision.
 /// Missing cost is represented strictly as `.None`, never as `0.00`.
 @derive(Eq)

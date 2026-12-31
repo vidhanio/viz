@@ -2,8 +2,8 @@
 
 **Build the complete headless product first.** A person or agent can run viz, delegate work across local and remote machines, leave it working, reconnect from any client, and recover cleanly after disconnects or restarts. Only after the headless server, client library, and CLI pass acceptance across the full feature set do we start the TUI, followed by Desktop.
 
-**Current status** — Phase 0, Phase 1 (1a–1d), Phase 2 row **2a**, stdlib/package migration (`cli`, `bind.Pack`, `pkg/config`, `std.json.Framer`, `verify`, persistent `sql.sqlite.Open`, zero-clone `DeliveryPlan`, flag-driven CLI, auto-assigned IDs), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and **2b-1** (dual-version ACP v1/v2 over real subprocess pipes) are complete.
-Next: remaining **Phase 2b** through **2k**.
+**Current status** — Phase 0, Phase 1 (1a–1d), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and Phase 2 rows **2a** and **2b** (ACP v1/v2 auto-negotiation & dynamic `configOptions`, multi-harness config/presets, discovery generation fencing, mid-turn model/effort selection, bounded warm-session LRU via `pkg/cache`, structured context handoff & lost-session recovery, exact `pkg/decimal` tree cost totals, subscription quota/pace tracking with `std.Redacted`, and `viz usage`/`harnesses`/`models`) are complete.
+Next: **Phase 2c** (steer by default & queue on request, stop a tree, background tools/notices/commands, permissions/forms/URL questions) through **2k**.
 
 See [AGENTS.md](AGENTS.md) for coding standards, [stories.md](stories.md) for named acceptance stories, and [plan-evidence.md](plan-evidence.md) for benchmarks and prior investigations.
 
@@ -72,7 +72,7 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
   - Read-only `viz show` / `viz thread show`: defaults `THREAD` to `VIZ_THREAD` when omitted.
   - Mutating/destructive commands (`send`, `stop`, `delete`, `archive`, `move`, `rename`): always require explicit `THREAD`.
   - Future 2g reactive wakeups (`--notify`, `viz watch`): automatically target `VIZ_THREAD`.
-- **Core commands:** `server run`, `run`, `send`, `stop`, `show`, `search`, `list`, `project`, `thread`, `completions` — growing cleanly with `harnesses`/`models` (2b), `queue`/`answer` (2c), `git` (2e), `timer` (2f), `watch`/`wait`/`bot` (2g), `server logs` (2k).
+- **Core commands:** `server run`, `run`, `send`, `stop`, `show`, `search`, `list`, `project`, `thread`, `harnesses`, `models`, `usage`, `completions` — growing cleanly with `queue`/`answer` (2c), `git` (2e), `timer` (2f), `watch`/`wait`/`bot` (2g), `server logs` (2k).
 
 ---
 
@@ -82,19 +82,17 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
 - [x] **Phase 0 (0a–0b):** Clean headless build root, package boundaries, `viz` naming.
 - [x] **Phase 1 (1a–1d):** Core retry/dedup story, deterministic Lab loop & replay, durable Unix socket + SQLite store, standalone `pkg/acp` over real pipes.
 - [x] **Phase 2a:** Projects, lead identities, threads, hierarchy, archive/restore, safe preview-confirmed deletion, transcript paging & search.
-- [x] **Stdlib & Architecture Pass:** `@derive(cli.Command)` flag-driven CLI with auto-assigned IDs, `@derive(bind.Pack)` wire codec, `pkg/config` (`@derive(config.Config)`), `std.json.Framer`, `std.time`, `std.path`, persistent `sql.sqlite.Open` layer, zero-clone `DeliveryPlan`, `verify.Model`/`Sut`/`ReachTracker`/`breaks`, dual-version ACP v1/v2 pipes (**2b-1**).
+- [x] **Stdlib & Architecture Pass:** `@derive(cli.Command)` flag-driven CLI with auto-assigned IDs, `@derive(bind.Pack)` wire codec, `pkg/config` (`@derive(config.Config)`), `std.json.Framer`, `std.time`, `std.path`, persistent `sql.sqlite.Open` layer, zero-clone `DeliveryPlan`, `verify.Model`/`Sut`/`ReachTracker`/`breaks`.
+- [x] **F1 · Relational `STRICT` SQLite schema & FTS5:** Zero JSON blobs in SQLite, `STRICT` tables (`head`, `projects`, `threads`, `sessions`, `receipts`, `deliveries`, `entries`), partial/FK constraints, `sql.migrate`, external-content FTS5 search.
+- [x] **F2 · Domain Newtypes, `cli.Value` & `VIZ_THREAD`:** `StoreId`, `SessionId`, `Revision`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`, `WireVersion`, `Option<Thread>` parents, `cli.Value` operand parsers, and `VIZ_THREAD` worker injection + safe CLI defaults.
+- [x] **Phase 2b:** Dual-version ACP v1/v2 auto-negotiation & dynamic `configOptions`, multi-harness config/presets, `ProbeGen`-fenced discovery, mid-turn model/effort selection, bounded warm-session LRU/TTI (`pkg/cache`), structured context handoff & `SessionLost` recovery, exact `pkg/decimal` tree cost totals, subscription quota/pace tracking (`std.Redacted`), and `viz harnesses`/`models`/`usage`/`thread set`.
 
-### Foundation Polish (Completed)
-- [x] **F1 · Relational `STRICT` SQLite schema & FTS5:** Replace JSON-in-SQLite (`receipts.edit`, `deliveries.body` bindings) and replay-everything startup with `STRICT` normalized tables (`projects`, `threads`, `turns`, `entries`, `sessions`, `receipts`, `deliveries`), partial unique indexes, `sql.migrate`, and FTS5 `search` index. Lift tiny Phase-1 `CATALOG_LIMIT = 8` / `MAX_RECEIPTS = 4096` caps cleanly.
-- [x] **F2 · Domain Newtypes, `cli.Value` & `VIZ_THREAD`:** Replace raw `u64`/`str` fields across `contract`/`server`/`client`/`transport`/`runtime` with `Revision`, `StoreId`, `SessionId`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`, `Option<Thread>` parents, and `Set<Project>`/`Set<Thread>`. Implement `cli.Value` parsers for CLI operands and wire `VIZ_THREAD` from `Worker.launch` → `app/main.blood` → `viz.cli`.
-
-### Phase 2 · Full Headless Server, Client & CLI
+### Phase 2 · Remaining Headless Server, Client & CLI
 
 Ship each row as small verified commits (failing case → pure decision → adapter → client projection → CLI → isolated process test). Every row stays open until all its stories in [stories.md](stories.md) pass.
 
 | Row | Deliverable | Stdlib / Packages to Use | Required Demonstration |
 | --- | --- | --- | --- |
-| **2b** | Multi-harness catalogue, discovery, presets, models, settings, effort, mid-turn model switch, per-harness session resume & context handoff, bounded warm-session LRU, tree cost totals, subscription usage & secret refs (`2b-1` pipes done) | `pkg/acp`, `config`, `std.Redacted`, `cache`, `decimal` | Switch harnesses and back, lose a session, rebuild context, ignore late discovery probes, evict warm sessions LRU, sum tree costs by currency, check usage providers with missing secrets hidden. |
 | **2c** | **Steer by default, queue on request** (server-owned), edit/promote queued prompts, stop a tree, background tools/notices/commands, permissions, forms & URL questions | `pkg/acp`, `std.url`, `pty`/`vt` (when terminal tools arrive) | Run the 4 steering/queueing sequences below; race cancel against output/end/restart; race two clients answering; confirm late receipt for A never unlocks B. |
 | **2d** | Files, mentions, ordered attachments, image ingestion & fallback, content-addressed blob store (`BlobRef { digest, size, mime }`), limits, retention & cleanup | `image`, `std.mime`, `walk`, `std.enc`, `std.hash` | Delete source after ingestion, fetch saved image, reject oversized input, retain referenced blobs across cleanup & restart. |
 | **2e** | Git status, branches, files, diffs by thread/tool/turn/branch/commit/working tree, worktree create/setup/copy/remove | `git`, `diff`, `walk`, `std.path`, `std.sys.Process` (write ops) | Real temp repos with staged/unstaged edits; interrupt setup; copy dirty work without touching index/stash; refuse unsafe removal; discard stale diffs. |

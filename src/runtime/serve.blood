@@ -266,6 +266,24 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
         if Worker.take_config(mut workers[index]) is .Some(opts) {
             r.record_discovered_version(dest, protocol_number(workers[index].version), opts.view_of())
         }
+        if Worker.take_usage(mut workers[index]) is .Some(u) {
+            let rev = r.snapshot_view().revision
+            let cost: Option<viz.server.CostAmount> = match u.cost {
+                .Some(c) => match (try viz.server.CostAmount.from_f64(c.currency, c.amount)) {
+                    .Ok(amount) => .Some(amount)
+                    .Err(_) => .None
+                }
+                .None => .None
+            }
+            let _ = r.store.state.record_usage(dest, viz.server.UsageReport {
+                revision: rev,
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cost,
+            }) catch {
+                viz.server.CostError.InvalidCurrency | viz.server.CostError.NegativeAmount | viz.server.CostError.Overflow => false
+            }
+        }
         let bg = Worker.take_bg(mut workers[index])
         if !bg.is_empty() {
             pool.push_warm_output(dest, bg)

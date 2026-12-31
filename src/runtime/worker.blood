@@ -62,6 +62,12 @@ fn FrameQueue.finish(mut q: FrameQueue) -> Option<str> fails { acp.Error } {
     }
 }
 
+priv struct PendingUsage {
+    priv input_tokens: u64 = 0
+    priv output_tokens: u64 = 0
+    priv cost: Option<acp.Cost> = .None
+}
+
 // One child per thread. No task or descriptor belongs to the submitting peer.
 priv linear struct Worker {
     priv target: viz.contract.Target
@@ -77,6 +83,7 @@ priv linear struct Worker {
     priv lost_session: bool = false
     priv pending_bg: str = ""
     priv pending_config: Option<Vec<std.json.Value>> = .None
+    priv pending_usage: Option<PendingUsage> = .None
     priv stopping: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
@@ -189,6 +196,23 @@ fn Worker.take_config(mut w: Worker) -> Option<Vec<std.json.Value>> {
     std.mem.replace(mut w.pending_config, .None)
 }
 
+fn Worker.take_usage(mut w: Worker) -> Option<PendingUsage> {
+    std.mem.replace(mut w.pending_usage, .None)
+}
+
+priv fn record_usage_update(mut w: Worker, u: acp.Usage) {
+    let cur = w.pending_usage.clone() ?? PendingUsage {}
+    if u.cost is .Some(c) { cur.cost = .Some(c.clone()) }
+    w.pending_usage = .Some(cur)
+}
+
+priv fn record_tokens_update(mut w: Worker, tok: acp.Tokens) {
+    let cur = w.pending_usage.clone() ?? PendingUsage {}
+    cur.input_tokens = tok.input_tokens ?? tok.total_tokens
+    cur.output_tokens = tok.output_tokens ?? 0
+    w.pending_usage = .Some(cur)
+}
+
 fn Worker.reopen_fresh(mut w: Worker, prompt: str, now: u64) fails { acp.Error } {
     w.wire_prompt = prompt.clone()
     w.binding = .None
@@ -288,20 +312,24 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             if text.len() + t.output.len() > viz.contract.MAX_OUTPUT { fail acp.Error.Limit }
             if !text.is_empty() { return .Some(.Chunk(text.clone())) }
         }
-        .Ended(reason) => match reason {
-            .Complete => return .Some(.Completed)
-            .Cancelled => return .Some(.Cancelled)
-            .Refusal | .Failed => fail acp.Error.Refused
-            .MaxTokens | .MaxTurnRequests | .Other(_) => fail acp.Error.Unsupported
+        .Ended(reason) => {
+            if w.protocol.tokens is .Some(tok) { record_tokens_update(mut w, tok) }
+            match reason {
+                .Complete => return .Some(.Completed)
+                .Cancelled => return .Some(.Cancelled)
+                .Refusal | .Failed => fail acp.Error.Refused
+                .MaxTokens | .MaxTurnRequests | .Other(_) => fail acp.Error.Unsupported
+            }
         }
         .Asked(q) => {
             let reply = w.protocol.respond(q.ticket, .Decline)?
             w.queue(reply)?
         }
-        .Stream(change) => {
-            if change.update is .Config(opts) {
-                w.pending_config = .Some(opts.clone())
-            }
+        .Stream(change) => match change.update {
+            .Config(opts) => w.pending_config = .Some(opts.clone())
+            .Usage(u) => record_usage_update(mut w, u)
+            .Tokens(tok, _) => record_tokens_update(mut w, tok)
+            _ => {}
         }
         .Background(change) => {
             if change.update is .Config(opts) {
