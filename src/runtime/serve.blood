@@ -1,6 +1,7 @@
 namespace viz.runtime
 
 priv const CONFIG_POLL_INTERVAL_NS: u64 = 250_000_000u64
+priv const MAX_WORKER_FRAMES_PER_TICK: u64 = 32u64
 
 @derive(Copy, Eq)
 priv struct ConfigStamp {
@@ -24,36 +25,25 @@ priv fn stat_config_stamp(config_path: str) -> Option<ConfigStamp> needs { std.s
     })
 }
 
-priv fn ops_is_secret_env_key(key: str) -> bool {
-    if RedactionFilter.is_forbidden_key(key) { return true }
-    let lower = std.text.ascii_lower_str(key.trim())
-    lower.contains("_key") || lower.contains("-key") || lower.contains("auth") || lower.contains("bearer")
-}
-
-priv fn ops_is_redactable_value(value: str, explicit_harness_env: bool) -> bool {
-    if value.is_empty() { return false }
-    let lower = std.text.ascii_lower_str(value.trim())
-    if lower == "0" || lower == "1" || lower == "true" || lower == "false" { return false }
-    if !explicit_harness_env && value.len() < 8u64 { return false }
-    true
-}
-
 priv fn register_configured_secrets(mut logs: ThreadLogStore, settings: Settings) needs { std.sys.Env } {
-    let from_cfg: Vec<str> = []
     for name in settings.endpoints.keys_view() {
         if settings.endpoints.get_view(name) is .Some(ep) {
             for (k, v) in ep.env {
-                if ops_is_secret_env_key(k) && ops_is_redactable_value(v, true) {
-                    from_cfg.push(v.clone())
+                let lower = std.text.ascii_lower_str(v.trim())
+                if SecretScrubber.is_secret_key(k) && lower != "true" && lower != "false" {
+                    let secret = v.clone()
+                    logs.register_secret(secret)
                 }
             }
         }
     }
-    for secret in from_cfg {
-        logs.register_secret(secret)
+    for dc in settings.discord {
+        if std.sys.Env.var(dc.token_env.env_var) is .Some(v) && v.len() >= 8u64 {
+            logs.register_secret(v)
+        }
     }
     for (k, v) in std.sys.Env.vars() {
-        if ops_is_secret_env_key(k) && ops_is_redactable_value(v, false) {
+        if SecretScrubber.is_secret_key(k) && v.len() >= 8u64 {
             logs.register_secret(v)
         }
     }
@@ -102,7 +92,7 @@ pub fn ServerOps.from_file(
 ) -> ServerOps needs { std.sys.Fs, std.sys.Env } fails { ReloadError } {
     let reloader = ConfigReloader.from_file(config_path)?
     let logs = ThreadLogStore.new(state_dir)
-    register_configured_secrets(mut logs, reloader.settings().to_owned())
+    register_configured_secrets(mut logs, reloader.settings_view())
     let stamp = stat_config_stamp(config_path)
     ServerOps {
         config_path: config_path.clone(),
@@ -122,7 +112,8 @@ pub fn ServerOps.generation(ops: ServerOps) -> ConfigGeneration { ops.reloader.g
 pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.reloader.program() }
 pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.reloader.warm_limits() }
 pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.reloader.agents() }
-fn ServerOps.active_settings(ops: ServerOps) -> Settings { ops.reloader.settings().to_owned() }
+fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.reloader.settings_view() }
+fn settings_view(ops: ServerOps) -> view Settings from { ops } { ops.settings_view() }
 pub fn ServerOps.systemd_bridge(ops: ServerOps) -> view SystemdBridge from { ops } { ops.systemd }
 pub fn ServerOps.leak_report(ops: ServerOps) -> LeakReport { ops.shutdown.leak_report() }
 pub fn ServerOps.shutdown_next_phase(ops: ServerOps) -> Option<ShutdownPhase> { ops.shutdown.next_phase() }
@@ -374,8 +365,7 @@ pub fn reload_server_config(
     ops.last_config_check_ns = now_ns
     match outcome {
         .Reloaded { generation } => {
-            let next_settings = ops.active_settings()
-            register_configured_secrets(mut ops.logs, next_settings)
+            register_configured_secrets(mut ops.logs, ops.reloader.settings_view())
             r.set_agent_catalog(ops.agents().to_owned())
             let retired = pool.set_limits(ops.warm_limits(), now_ns)
             if began_reload {
@@ -559,7 +549,7 @@ priv fn Runtime.recover(mut r: Runtime) needs { sql.Db } fails { Error } {
     r.cancel_all_pending_questions()?
 }
 
-priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.contract.Timestamp) needs { sql.Db } fails { Error } {
+priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.contract.Timestamp) -> bool needs { sql.Db } fails { Error } {
     let ready: Vec<(viz.contract.Target, viz.contract.QueueId)> = []
     {
         let s = r.snapshot_view()
@@ -569,9 +559,11 @@ priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.contract.Timestamp
             }
         }
     }
+    if ready.is_empty() { return false }
     for (target, qid) in ready {
         r.dispatch_queued(target, qid, now)?
     }
+    true
 }
 
 priv struct DispatchJob {
@@ -697,14 +689,14 @@ priv fn Runtime.dispatch(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
-    settings: Settings,
     now: u64,
     mut next_session_gen: u64,
     mut ops: ServerOps,
-) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
+        let settings = settings_view(ops)
         for conv in s.catalog.threads {
             let target = conv.target
             let .Some(id) = r.store.state.next_work(target) else { continue }
@@ -728,6 +720,7 @@ priv fn Runtime.dispatch(
             })
         }
     }
+    if ready.is_empty() { return false }
     for item in ready {
         let work = r.attempt(item.id)?
         let (prompt, attachments): (str, Vec<viz.contract.AttachmentSlot>) = match work.intent {
@@ -807,6 +800,7 @@ priv fn Runtime.dispatch(
             pool.mark_active(item.target, now)
         }
     }
+    true
 }
 
 priv fn convert_inquiry(q: acp.Question) -> Option<viz.contract.QuestionKind> {
@@ -866,8 +860,8 @@ priv fn Runtime.evict_wiped_workers(
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
     mut ops: ServerOps,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if r.pending_wipes.is_empty() { return }
+) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if r.pending_wipes.is_empty() { return false }
     let wiped = std.mem.replace(mut r.pending_wipes, [])
     for target in wiped {
         r.store.state.clear_commands(target)
@@ -886,6 +880,7 @@ priv fn Runtime.evict_wiped_workers(
             }
         }
     }
+    true
 }
 
 fn Runtime.resolve_steering_if_active(
@@ -908,11 +903,11 @@ priv fn Runtime.drive(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
-    settings: Settings,
     now: u64,
     wall_now: viz.contract.Timestamp,
     mut ops: ServerOps,
-) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let did_work = false
     let to_close: Vec<Retired> = []
     let count = workers.len_linear()
     for n in 0..count {
@@ -923,6 +918,7 @@ priv fn Runtime.drive(
         let turn: Option<viz.contract.Turn> = .None
         {
             let s = r.snapshot_view()
+            let settings = settings_view(ops)
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
@@ -952,6 +948,7 @@ priv fn Runtime.drive(
             }
         }
         if retire_reason is .Some(reason) {
+            did_work = true
             r.store.state.clear_commands(dest)
             r.drop_pending_controls_for(dest)
             let _ = pool.retire(dest, reason)
@@ -962,11 +959,44 @@ priv fn Runtime.drive(
             continue
         }
         let failure = ""
-        let event = try {
-            Worker.poll(mut workers[index], turn, now)?
-        } catch {
-            std.sys.IoError { .. } => { failure = "agent pipe failed"; .None }
-            e => { failure = "ACP ${std.text.show(e)}"; .None }
+        let coalesced_chunk = ""
+        let final_event: Option<viz.server.Progress> = .None
+        let frames_drained: u64 = 0u64
+        while frames_drained < MAX_WORKER_FRAMES_PER_TICK {
+            let had_buffered = !workers[index].frames.is_empty()
+            let polled = try {
+                Worker.poll(mut workers[index], turn, now)?
+            } catch {
+                std.sys.IoError { .. } => { failure = "agent pipe failed"; .None }
+                e => { failure = "ACP ${std.text.show(e)}"; .None }
+            }
+            if !failure.is_empty() {
+                did_work = true
+                break
+            }
+            frames_drained += 1u64
+            if had_buffered { did_work = true }
+            match polled {
+                .Some(.Chunk(text)) => {
+                    coalesced_chunk.push(text)
+                    did_work = true
+                }
+                .Some(other) => {
+                    final_event = .Some(other)
+                    did_work = true
+                    break
+                }
+                .None => {}
+            }
+            if workers[index].lost_session
+                || workers[index].session_opened
+                || !workers[index].pending_inquiries.is_empty()
+                || !workers[index].pending_withdrawals.is_empty()
+            {
+                did_work = true
+                break
+            }
+            if workers[index].frames.is_empty() { break }
         }
         if !failure.is_empty() {
             r.store.state.clear_commands(dest)
@@ -977,6 +1007,9 @@ priv fn Runtime.drive(
             ops.unregister_worker(dest)
             defer Worker.close(move dead)
             if active is .Some(job) {
+                if !coalesced_chunk.is_empty() {
+                    r.progress(job, .Chunk(coalesced_chunk), wall_now)?
+                }
                 let message = Worker.diagnostic(mut dead, failure)
                 let end = message.floor_char_boundary(std.num.min(message.len(), viz.contract.MAX_DIAGNOSTIC))
                 r.progress(job, .Interrupted(message[0..end].clone()), wall_now)?
@@ -985,16 +1018,20 @@ priv fn Runtime.drive(
             continue
         }
         if Worker.take_session_opened(mut workers[index]) {
+            did_work = true
             r.store.state.clear_commands(dest)
         }
         if Worker.take_discovered_caps(mut workers[index]) {
+            did_work = true
             r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, [])
         }
         let harness_tag = workers[index].harness_name.clone()
         let model_tag = workers[index].model_name.clone()
         let session_gen = workers[index].session_gen
         let is_v2 = workers[index].version == .V2
-        for ev in Worker.take_tasks(mut workers[index]) {
+        let tasks = Worker.take_tasks(mut workers[index])
+        if !tasks.is_empty() { did_work = true }
+        for ev in tasks {
             r.store.state.record_task(viz.contract.BackgroundTask {
                 id: ev.id.clone(),
                 target: dest,
@@ -1009,7 +1046,9 @@ priv fn Runtime.drive(
                 updated_at: wall_now,
             })
         }
-        for n in Worker.take_notices(mut workers[index]) {
+        let notices = Worker.take_notices(mut workers[index])
+        if !notices.is_empty() { did_work = true }
+        for n in notices {
             r.store.state.record_notice(viz.contract.NoticeEntry {
                 target: dest,
                 severity: n.severity.clone(),
@@ -1022,14 +1061,19 @@ priv fn Runtime.drive(
             })
         }
         if Worker.take_commands(mut workers[index]) is .Some(cmds) {
+            did_work = true
             r.store.state.set_commands(dest, harness_tag, session_gen, cmds.view_of())
         }
-        for ticket in Worker.take_withdrawals(mut workers[index]) {
+        let withdrawals = Worker.take_withdrawals(mut workers[index])
+        if !withdrawals.is_empty() { did_work = true }
+        for ticket in withdrawals {
             if Worker.take_question_for_ticket(mut workers[index], ticket) is .Some(qid) {
                 r.withdraw_question(dest, qid)?
             }
         }
-        for inq in Worker.take_inquiries(mut workers[index]) {
+        let inquiries = Worker.take_inquiries(mut workers[index])
+        if !inquiries.is_empty() { did_work = true }
+        for inq in inquiries {
             match convert_inquiry(inq.question) {
                 .Some(kind) => {
                     match try r.ask_question(dest, kind, wall_now) {
@@ -1073,6 +1117,7 @@ priv fn Runtime.drive(
         }
         if workers[index].offset == workers[index].output.len() {
             if r.take_pending_answer_for(dest) is .Some((qid, val)) {
+                did_work = true
                 if (try Worker.respond_question(mut workers[index], qid, val)).is_err() {
                     r.store.state.record_notice(viz.contract.NoticeEntry {
                         target: dest,
@@ -1089,6 +1134,7 @@ priv fn Runtime.drive(
         }
         if workers[index].offset == workers[index].output.len() && workers[index].cancelling_task.is_none() && workers[index].steering.is_none() && workers[index].ready {
             if r.take_pending_cancel_for(dest) is .Some((task_id, kind)) {
+                did_work = true
                 if (try Worker.cancel_task(mut workers[index], task_id, kind)).is_err() {
                     r.store.state.record_notice(viz.contract.NoticeEntry {
                         target: dest,
@@ -1104,10 +1150,12 @@ priv fn Runtime.drive(
             }
         }
         if Worker.take_steer_result(mut workers[index]) is .Some((qid, outcome, note)) {
+            did_work = true
             let _resolved = r.resolve_steering_if_active(dest, qid, outcome, note)?
         }
         if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].offset == workers[index].output.len() && workers[index].ready {
             if r.store.state.next_steering_work(dest) is .Some(item) {
+                did_work = true
                 if workers[index].caps_steering {
                     let steer_text = if item.attachments.is_empty() {
                         item.prompt.clone()
@@ -1137,9 +1185,11 @@ priv fn Runtime.drive(
             }
         }
         if Worker.take_config(mut workers[index]) is .Some(opts) {
+            did_work = true
             r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
         }
         if Worker.take_usage(mut workers[index]) is .Some(u) {
+            did_work = true
             let rev = r.snapshot_view().revision
             let cost: Option<viz.server.CostAmount> = match u.cost {
                 .Some(c) => (try viz.server.CostAmount.from_f64(c.currency, c.amount)).ok()
@@ -1153,14 +1203,19 @@ priv fn Runtime.drive(
         }
         let bg = Worker.take_bg(mut workers[index])
         if !bg.is_empty() {
+            did_work = true
             pool.push_warm_output(dest, bg)
             if active.is_none() {
                 for retired in pool.mark_background(dest, now) { to_close.push(retired) }
             }
         }
         if Worker.take_session_lost(mut workers[index]) {
+            did_work = true
             let .Some(job) = active else { fail .Unavailable }
             let .Some(t) = turn else { fail .Unavailable }
+            if !coalesced_chunk.is_empty() {
+                r.progress(job, .Chunk(coalesced_chunk), wall_now)?
+            }
             let .Ok(_) = try delete_session(dest, workers[index].harness_name) else { fail .Storage }
             let to_harness = workers[index].harness_name.clone()
             let ctx_since = for conv in r.snapshot_view().catalog.threads {
@@ -1185,7 +1240,11 @@ priv fn Runtime.drive(
             }
             continue
         }
-        if event is .Some(change) {
+        if !coalesced_chunk.is_empty() {
+            let .Some(job) = active else { fail .Unavailable }
+            r.progress(job, .Chunk(coalesced_chunk), wall_now)?
+        }
+        if final_event is .Some(change) {
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
@@ -1208,7 +1267,11 @@ priv fn Runtime.drive(
             }
         }
     }
-    if !to_close.is_empty() { close_retired(mut workers, to_close.view_of(), mut ops) }
+    if !to_close.is_empty() {
+        did_work = true
+        close_retired(mut workers, to_close.view_of(), mut ops)
+    }
+    did_work
 }
 
 priv fn is_transient_accept_io(kind: std.sys.IoKind) -> bool {
@@ -1248,18 +1311,31 @@ priv fn run_serve_loop(
     ops.notify_ready(std.sys.Clock.now())
     let next_session_gen: u64 = 1
     while std.sys.Signals.try_recv(watch)?.is_none() {
-        let admitted = try_accept_peer(mut r, mut ops)?
+        let did_work = try_accept_peer(mut r, mut ops)?
         let wall_now = viz.contract.Timestamp { value: std.sys.Clock.wall().ns.to_u64() }
         let live_peers = r.peer_ids()
-        ops.sync_peers(live_peers.view_of())
-        for id in live_peers {
-            let _handled: Option<bool> = try r.step(id, wall_now)
-            if r.stopped { fail .Storage }
+        let peers_changed = live_peers.len() != ops.peer_subs.len()
+        if !live_peers.is_empty() {
+            for id in live_peers {
+                let handled: Option<bool> = try r.step(id, wall_now)
+                match handled {
+                    .Some(true) => did_work = true
+                    .Some(false) => {}
+                    .None => {
+                        peers_changed = true
+                        did_work = true
+                    }
+                }
+                if r.stopped { fail .Storage }
+            }
         }
-        ops.sync_peers(r.peer_ids().view_of())
+        if peers_changed {
+            ops.sync_peers(r.peer_ids().view_of())
+        }
         let now = std.sys.Clock.now()
         let _ = ops.tick_watchdog(now)
         if check_config_reload_if_due(mut ops, mut r, mut pool, now) is .Some((_, retired_on_reload)) {
+            did_work = true
             if !retired_on_reload.is_empty() {
                 for s in retired_on_reload {
                     r.store.state.clear_commands(s.target)
@@ -1268,18 +1344,21 @@ priv fn run_serve_loop(
                 close_retired(mut workers, retired_on_reload.view_of(), mut ops)
             }
         }
-        let active_settings = ops.active_settings()
         let swept = pool.sweep(now)
         if !swept.is_empty() {
+            did_work = true
             for s in swept {
                 r.store.state.clear_commands(s.target)
                 r.drop_pending_controls_for(s.target)
             }
             close_retired(mut workers, swept.view_of(), mut ops)
         }
-        r.evict_wiped_workers(mut workers, mut pool, mut ops)
-        if !workers.is_empty_linear() { r.drive(mut workers, mut pool, active_settings, now, wall_now, mut ops)? }
+        if r.evict_wiped_workers(mut workers, mut pool, mut ops) { did_work = true }
+        if !workers.is_empty_linear() {
+            if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
+        }
         let (timer_count, fired_timers) = r.tick_timers_with_targets(wall_now)?
+        if timer_count > 0 { did_work = true }
         if !fired_timers.is_empty() {
             for (target, timer_id) in fired_timers {
                 ops.log_timer_fired(target, timer_id)
@@ -1295,6 +1374,7 @@ priv fn run_serve_loop(
             })
         }
         let (wakeup_count, wakeup_targets) = r.drain_wakeups_with_targets(wall_now)?
+        if wakeup_count > 0 { did_work = true }
         if !wakeup_targets.is_empty() {
             for target in wakeup_targets {
                 ops.log_wakeup_delivered(target)
@@ -1311,9 +1391,11 @@ priv fn run_serve_loop(
                 fields: [log.OwnedField.uint("count", extra)],
             })
         }
-        r.promote_ready_queued(wall_now)?
-        if r.pending_count() > 0 { r.dispatch(mut workers, mut pool, active_settings, now, mut next_session_gen, mut ops)? }
-        if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
+        if r.promote_ready_queued(wall_now)? { did_work = true }
+        if r.pending_count() > 0 {
+            if r.dispatch(mut workers, mut pool, now, mut next_session_gen, mut ops)? { did_work = true }
+        }
+        if !did_work { std.sys.Clock.sleep(std.time.millis(2)) }
     }
 }
 
@@ -1368,10 +1450,6 @@ priv fn open_store_and_serve(
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
 ) needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    if !lock.existed {
-        let .Ok(cwd) = try std.sys.Fs.resolve(".") else { fail .Storage }
-        if cwd.len() > 1024 { fail .Storage }
-    }
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             ops.mark_store_open()

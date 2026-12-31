@@ -4,9 +4,8 @@ namespace viz.runtime
 // thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
 
 /// Redaction placeholder replacing registered secrets in diagnostic logs.
-pub const LOG_REDACTED: str = "[REDACTED]"
+pub const LOG_REDACTED: str = REDACTED_MARKER
 
-priv const OPS_MAX_CONFIG_BYTES: u64 = 65_536u64
 priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
 
 // ---------------------------------------------------------------------------
@@ -65,26 +64,17 @@ priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { Relo
 }
 
 priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ReloadError } {
-    if raw_toml.len() > OPS_MAX_CONFIG_BYTES {
-        fail ReloadError { kind: .TooLarge, source: source_name.clone(), detail: "configuration exceeds 65536-byte limit" }
-    }
-    let snap = match (try config.Loader.new().with_toml_str(raw_toml, source_name).finish()) {
-        .Ok(s) => s
-        .Err(err) => {
-            let kind: ReloadErrorKind = if (try toml.parse(raw_toml)).is_err() { .InvalidToml } else { .InvalidConfig }
-            fail ReloadError { kind, source: source_name.clone(), detail: std.text.show(err) }
+    parse_settings_toml(raw_toml) catch {
+        ConfigError.TooLarge => fail ReloadError {
+            kind: .TooLarge, source: source_name.clone(), detail: "configuration exceeds 65536-byte limit"
+        }
+        ConfigError.InvalidToml(msg) => fail ReloadError {
+            kind: .InvalidToml, source: source_name.clone(), detail: msg
+        }
+        err => fail ReloadError {
+            kind: .InvalidConfig, source: source_name.clone(), detail: std.text.show(err)
         }
     }
-    if (try load_settings_str(raw_toml, source_name)) is .Ok(settings) { return settings }
-    let detail: str = if !snap.contains("harnesses") {
-        match (try snap.decode<ServerConfig>()) {
-            .Err(err) => std.text.show(err)
-            .Ok(_) => "invalid runtime configuration values"
-        }
-    } else {
-        "invalid runtime configuration values"
-    }
-    fail ReloadError { kind: .InvalidConfig, source: source_name.clone(), detail }
 }
 
 /// Wraps active runtime `Settings` with a monotonic generation and atomic swap-on-valid reload.
@@ -107,12 +97,14 @@ pub fn ConfigReloader.from_file(path: str) -> ConfigReloader needs { std.sys.Fs 
     ConfigReloader.from_toml(ops_read_config_file(path)?, path)?
 }
 
-fn ConfigReloader.settings(r: ConfigReloader) -> view Settings from { r } { r.active }
+fn ConfigReloader.settings_view(r: ConfigReloader) -> view Settings from { r } { r.active }
 pub fn ConfigReloader.generation(r: ConfigReloader) -> ConfigGeneration { r.generation }
 pub fn ConfigReloader.source(r: ConfigReloader) -> view str from { r } { r.source }
 pub fn ConfigReloader.program(r: ConfigReloader) -> view str from { r } { r.active.program }
 pub fn ConfigReloader.warm_limits(r: ConfigReloader) -> WarmLimits { r.active.warm }
 pub fn ConfigReloader.agents(r: ConfigReloader) -> view viz.contract.AgentCatalog from { r } { r.active.agents }
+pub fn ConfigReloader.discord(r: ConfigReloader) -> [DiscordTomlConfig] from { r } { r.active.discord.view_of() }
+pub fn ConfigReloader.machines(r: ConfigReloader) -> [RemoteMachineConfig] from { r } { r.active.machines.view_of() }
 
 /// Validates `raw_toml` via the existing runtime config rules; swaps active config and increments
 /// generation only on success, preserving the prior working config intact on any error.
@@ -145,65 +137,27 @@ pub fn ConfigReloader.reload_from_file(mut r: ConfigReloader, path: str) -> Relo
 pub enum LogError { InvalidPath, InvalidRecord, Io }
 
 /// Privacy filter enforcing that prompts, assistant answers, and registered secrets
-/// never appear in diagnostic logs.
+/// never appear in diagnostic logs. Delegates secret matching and scrubbing to `SecretScrubber`.
 pub struct RedactionFilter {
-    priv secrets: Vec<std.Redacted<str>> = []
+    priv scrubber: SecretScrubber = SecretScrubber.new()
 }
 
 pub fn RedactionFilter.new() -> RedactionFilter { RedactionFilter {} }
 
 pub fn RedactionFilter.register_secret(mut f: RedactionFilter, secret: str) {
-    if secret.is_empty() { return }
-    for existing in f.secrets {
-        if std.Redacted.eq_str(existing, secret) { return }
-    }
-    let idx: u64 = 0u64
-    while idx < f.secrets.len() && std.Redacted.expose(f.secrets[idx]).len() >= secret.len() {
-        idx += 1u64
-    }
-    let updated: Vec<std.Redacted<str>> = Vec.with_capacity(f.secrets.len() + 1u64)
-    for i in 0..idx { updated.push(std.Redacted.new(std.Redacted.expose(f.secrets[i]).to_owned())) }
-    updated.push(std.Redacted.new(secret.clone()))
-    for i in idx..f.secrets.len() { updated.push(std.Redacted.new(std.Redacted.expose(f.secrets[i]).to_owned())) }
-    f.secrets = move updated
+    f.scrubber.register_secret(secret)
 }
 
-pub fn RedactionFilter.secret_count(f: RedactionFilter) -> u64 { f.secrets.len() }
+pub fn RedactionFilter.secret_count(f: RedactionFilter) -> u64 { f.scrubber.len() }
 
 /// Returns true for field keys that may carry user prompts, assistant answers, or credentials.
 pub fn RedactionFilter.is_forbidden_key(key: str) -> bool {
-    let lower = std.text.ascii_lower_str(key.trim())
-    if lower.is_empty() { return false }
-    if lower.contains("prompt") || lower.contains("answer") || lower.contains("secret")
-        || lower.contains("token") || lower.contains("password") || lower.contains("passwd")
-        || lower.contains("api_key") || lower.contains("api-key") || lower.contains("apikey")
-        || lower.contains("private_key") || lower.contains("private-key")
-        || lower.contains("authorization") || lower.contains("auth") || lower.contains("bearer")
-        || lower.contains("oauth") || lower.contains("jwt")
-        || lower.contains("credential") || lower.contains("cookie")
-        || lower.contains("assistant_text") || lower.contains("assistant-text")
-        || lower.contains("user_message") || lower.contains("user-message")
-        || lower.contains("request_body") || lower.contains("request-body")
-    {
-        return true
-    }
-    match lower {
-        "reply" | "response" | "completion" | "assistant" | "transcript"
-        | "message_body" | "message-body" | "content" | "body" => true
-        _ => false
-    }
+    SecretScrubber.is_forbidden_log_key(key)
 }
 
 /// Replaces all registered secrets inside `text` with `LOG_REDACTED`.
 pub fn RedactionFilter.scrub_text(f: RedactionFilter, text: str) -> str {
-    let out = text.clone()
-    for secret in f.secrets {
-        let needle: view str = std.Redacted.expose(secret)
-        if !needle.is_empty() && out.contains(needle) {
-            out = out.replace(needle, LOG_REDACTED)
-        }
-    }
-    out
+    f.scrubber.scrub_str(text)
 }
 
 priv fn ops_scrub_value(f: RedactionFilter, v: log.OwnedValue) -> log.OwnedValue {
@@ -344,8 +298,24 @@ priv fn ops_is_reserved_log_key(key: str) -> bool {
     }
 }
 
-/// Sanitizes `event`, writes one JSONL record to `<state_dir>/logs/thread-<N>.jsonl` (or
-/// `server.jsonl`) via `log.File`, and forwards the redacted event through `std.Log`.
+priv fn ops_append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+    try {
+        if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let fd = std.sys.Fs.open(path, .Append)?
+        let write_res = try std.sys.Fs.write_all(fd, bytes)
+        let close_res = try std.sys.Fs.close(move fd)
+        write_res?
+        close_res?
+    } catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+}
+
+/// Sanitizes `event`, appends one structured JSONL record directly to
+/// `<state_dir>/logs/thread-<N>.jsonl` (or `server.jsonl`), and emits the
+/// redacted event to ambient `std.Log`.
 pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std.Log, std.sys.Fs, std.sys.Clock } fails { LogError } {
     if store.state_dir.is_empty() || store.state_dir.contains("\0") { fail .InvalidPath }
     if !log.level_at_least(event.level, store.min_level) { return }
@@ -358,22 +328,24 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
     for extra in clean.fields {
         if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
     }
+    let rec = log.OwnedRecord {
+        kind: .Event,
+        level: clean.level,
+        target: clean.component.clone(),
+        ts_ns: std.sys.Clock.wall().ns,
+        ctx: .None,
+        parent_id: .None,
+        msg: clean.event.clone(),
+        fields: owned.clone(),
+        duration_ns: 0u64,
+        status: .Ok,
+    }
+    let line = std.bytes.Bytes.with_capacity(192u64)
+    log.push_jsonl(mut line, rec)
+    ops_append_jsonl(thread_log_path(store.state_dir, clean.thread_id), line.view_of())?
     let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
     for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
-    let cfg = log.File.Config {
-        path: thread_log_path(store.state_dir, clean.thread_id)
-        min_level: store.min_level
-        create_parent_dir: true
-    }
-    try {
-        provide { log.File(move cfg) } {
-            provide { RedactingLog(store.filter) } {
-                std.Log.log(clean.level, clean.component, clean.event, wire_fields)
-            }
-        }
-    } catch {
-        std.sys.IoError { .. } => fail .Io
-    }
+    std.Log.log(clean.level, clean.component, clean.event, wire_fields)
 }
 
 priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {

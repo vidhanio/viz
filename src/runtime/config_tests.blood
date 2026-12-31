@@ -1,17 +1,16 @@
 namespace viz.runtime
 
-test "ServerConfig decodes auto-negotiated default, pinned v1, and pinned v2 configs" {
-    let d1 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\n", "config.toml").decode<ServerConfig>()?
-    let s1 = d1.validate()?
+test "parse_settings_toml decodes auto-negotiated default, pinned v1, and pinned v2 configs" {
+    let s1 = parse_settings_toml("harness = \"/bin/agent\"\n")?
     assert s1.program == "/bin/agent"
     assert s1.version.is_none()
+    assert s1.discord.is_empty()
+    assert s1.machines.is_empty()
 
-    let d2 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\nacp_version = 1\n", "config.toml").decode<ServerConfig>()?
-    let s2 = d2.validate()?
+    let s2 = parse_settings_toml("harness = \"/bin/agent\"\nacp_version = 1\n")?
     assert s2.version == .Some(.V1)
 
-    let d3 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\nacp_version = 2\n", "config.toml").decode<ServerConfig>()?
-    let s3 = d3.validate()?
+    let s3 = parse_settings_toml("harness = \"/bin/agent\"\nacp_version = 2\n")?
     assert s3.version == .Some(.V2)
 }
 
@@ -36,20 +35,19 @@ test "load_settings reads TOML file from MemFs and rejects invalid configs" {
     }
 }
 
-test "config loader rejects missing harness, bad acp_version, and invalid TOML without leaking values" {
-    let assert .Err(missing_err) = try config.Loader.new().with_toml_str("acp_version = 1\n", "config.toml").decode<ServerConfig>()
-    assert missing_err.len() == 1
-    assert missing_err.issues[0].kind == config.IssueKind.Missing
-    assert missing_err.issues[0].key == "harness"
+test "parse_settings_toml rejects missing harness, bad acp_version, and invalid TOML without leaking values" {
+    let assert .Err(missing_err) = try parse_settings_toml("acp_version = 1\n")
+    assert missing_err == .MissingField { section: "root", field: "harness" }
 
     let secret = "SUPER_SECRET_VERSION_VALUE"
-    let assert .Err(bad_ver_err) = try config.Loader.new().with_toml_str("harness = \"/bin/agent\"\nacp_version = \"$secret\"\n", "config.toml").decode<ServerConfig>()
+    let assert .Err(bad_ver_err) = try parse_settings_toml("harness = \"/bin/agent\"\nacp_version = \"$secret\"\n")
+    assert bad_ver_err is .InvalidField { section: "root", field: "acp_version", .. }
     let bad_ver_text = std.text.show(bad_ver_err)
-    assert bad_ver_text.contains("<REDACTED>")
     assert !bad_ver_text.contains(secret)
 
     let bad_toml_secret = "SECRET_TOML_PAYLOAD"
-    let assert .Err(toml_err) = try config.Loader.new().with_toml_str("harness = \"$bad_toml_secret\n", "config.toml").decode<ServerConfig>()
+    let assert .Err(toml_err) = try parse_settings_toml("harness = \"$bad_toml_secret\n")
+    assert toml_err is .InvalidToml(_)
     let toml_text = std.text.show(toml_err)
     assert !toml_text.contains(bad_toml_secret)
 }
@@ -380,4 +378,123 @@ test "config rejects whitespace-only and NUL-containing harness program paths" {
     assert (try load_settings_str("harness = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
     assert (try load_settings_str("[harnesses.a]\nprogram = \"\\t  \"\n", "config.toml")).is_err()
     assert (try load_settings_str("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
+}
+
+test "unified single-parse config validates harnesses, sessions, discord, machines, and allowed top-level sections" {
+    let full_toml = """
+default_harness = "alpha"
+
+[harnesses.alpha]
+program = "/bin/alpha"
+models = ["m1"]
+default_model = "m1"
+
+[presets.quick]
+harness = "alpha"
+model = "m1"
+
+[sessions]
+idle_timeout = "2m"
+max_idle = 3
+max_background = 1
+
+[connectors.discord.main]
+enabled = true
+token_env = "VIZ_DISCORD_BOT_TOKEN"
+owners = ["100000000000000001"]
+allowed_channels = ["200000000000000002"]
+max_bot_hops = 2
+
+[machines.devbox]
+id = 2
+host = "devbox.internal"
+user = "alice"
+port = 2222
+
+[secrets]
+backend = "env"
+
+[usage]
+enabled = true
+
+[theme]
+name = "dark"
+"""
+    let s = parse_settings_toml(full_toml)?
+    assert s.program == "/bin/alpha"
+    assert s.warm == WarmLimits { idle_ttl_ns: 120_000_000_000u64, max_idle: 3, max_background: 1 }
+    assert s.agents.harnesses.len() == 1
+    assert s.agents.presets.len() == 1
+    assert s.discord.len() == 1
+    assert s.discord[0].name == "main"
+    assert s.discord[0].token_env == SecretRef { env_var: "VIZ_DISCORD_BOT_TOKEN" }
+    assert s.machines.len() == 1
+    assert s.machines[0].name == "devbox"
+    assert s.machines[0].id == viz.contract.Machine { value: 2 }
+}
+
+test "unified single-parse config rejects bad [connectors.discord.*], bad [machines.*], and unknown top-level keys without leaking secrets" {
+    // 1. Unknown top-level key rejected without echoing secret value.
+    let secret = "sk-top-level-secret-value-998877"
+    let assert .Err(unknown_err) = try parse_settings_toml("harness = \"/bin/agent\"\napi_key = \"$secret\"\n")
+    assert unknown_err == .UnknownTopLevelKey("api_key")
+    let unknown_msg = std.text.show(unknown_err)
+    assert unknown_msg.contains("api_key")
+    assert !unknown_msg.contains(secret)
+
+    let assert .Err(unknown_tbl) = try parse_settings_toml("harness = \"/bin/agent\"\n[bogus_section]\nfoo = 1\n")
+    assert unknown_tbl == .UnknownTopLevelKey("bogus_section")
+
+    // 2. Bad [connectors.discord.*]: raw token forbidden without echoing token, missing token_env, bad snowflake.
+    let raw_tok = "MTIzNDU2Nzg5.secret-bot-token-value"
+    let assert .Err(raw_tok_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[connectors.discord.main]
+token = "$raw_tok"
+token_env = "VIZ_DISCORD_TOKEN"
+""")
+    assert raw_tok_err is .InvalidDiscord(.RawTokenForbidden { connector: "main", field: "token" })
+    assert !std.text.show(raw_tok_err).contains(raw_tok)
+
+    let assert .Err(missing_env_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[connectors.discord.main]
+owners = ["100000000000000001"]
+""")
+    assert missing_env_err is .InvalidDiscord(.MissingField { connector: "main", field: "token_env" })
+
+    let assert .Err(bad_sf_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[connectors.discord.main]
+token_env = "VIZ_DISCORD_TOKEN"
+owners = ["not-a-snowflake"]
+""")
+    assert bad_sf_err is .InvalidDiscord(.InvalidSnowflake { connector: "main", field: "owners", .. })
+
+    // 3. Bad [machines.*]: missing host, duplicate ID, SSH option injection.
+    let assert .Err(missing_host_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.box1]
+id = 2
+""")
+    assert missing_host_err is .InvalidMachines(.MissingField { name: "box1", field: "host" })
+
+    let assert .Err(dup_id_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.box1]
+id = 2
+host = "box1.example.com"
+[machines.box2]
+id = 2
+host = "box2.example.com"
+""")
+    assert dup_id_err is .InvalidMachines(.DuplicateMachineId { .. })
+
+    let assert .Err(bad_ssh_err) = try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.badhost]
+id = 3
+host = "-oProxyCommand=evil"
+""")
+    assert bad_ssh_err is .InvalidMachines(.InvalidSsh { name: "badhost", .. })
 }

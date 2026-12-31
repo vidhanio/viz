@@ -388,6 +388,13 @@ test "RedactionFilter catches hyphenated credential keys, auth/oauth/jwt, and me
     for safe in ["harness", "op_seq", "phase", "component", "event", "detail", "thread_id", "outcome"] {
         assert !RedactionFilter.is_forbidden_key(safe)
     }
+    assert LOG_REDACTED == REDACTED_MARKER
+    let f = RedactionFilter.new()
+    f.register_secret("abcd")
+    f.register_secret("abcdefgh")
+    f.register_secret("xy")
+    assert f.secret_count() == 2u64
+    assert f.scrub_text("val=abcdefgh and xy") == "val=[REDACTED] and xy"
 }
 
 test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read size" {
@@ -426,4 +433,54 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         assert bounded[0].event == "ev2"
         assert bounded[1].event == "ev3"
     }
+}
+
+test "ConfigReloader rejects unknown top-level keys, bad Discord configs, and bad machine configs while preserving active config" {
+    let reloader = ConfigReloader.from_toml(ops_valid_v1_toml(), "v1.toml")?
+    assert reloader.settings_view().program == "/bin/alpha"
+
+    let top_secret = "sk-should-never-echo-554433"
+    let bad_key = reloader.reload_from_toml("harness = \"/bin/x\"\nsecret_token = \"$top_secret\"\n", "bad_key.toml")
+    let .Rejected { generation: g1, error: e1 } = bad_key else {
+        assert false
+        return
+    }
+    assert g1 == ConfigGeneration { value: 1u64 }
+    assert e1.kind == .InvalidConfig
+    assert e1.detail.contains("secret_token")
+    assert !e1.detail.contains(top_secret)
+
+    let raw_discord_tok = "MTIz-raw-discord-secret-value"
+    let bad_discord = reloader.reload_from_toml("""
+harness = "/bin/x"
+[connectors.discord.main]
+token = "$raw_discord_tok"
+token_env = "VIZ_DISCORD_TOKEN"
+""", "bad_discord.toml")
+    let .Rejected { generation: g2, error: e2 } = bad_discord else {
+        assert false
+        return
+    }
+    assert g2 == ConfigGeneration { value: 1u64 }
+    assert e2.kind == .InvalidConfig
+    assert !e2.detail.contains(raw_discord_tok)
+
+    let bad_machine = reloader.reload_from_toml("""
+harness = "/bin/x"
+[machines.bad]
+id = 2
+host = "-oProxyCommand=id"
+""", "bad_machine.toml")
+    let .Rejected { generation: g3, error: e3 } = bad_machine else {
+        assert false
+        return
+    }
+    assert g3 == ConfigGeneration { value: 1u64 }
+    assert e3.kind == .InvalidConfig
+
+    // Prior working config remains untouched across all rejections.
+    assert reloader.generation() == ConfigGeneration { value: 1u64 }
+    assert reloader.program() == "/bin/alpha"
+    assert reloader.discord().is_empty()
+    assert reloader.machines().is_empty()
 }

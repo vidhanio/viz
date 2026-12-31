@@ -854,3 +854,54 @@ test "Runtime.open unlinks stale leftover socket after unclean exit and refuses 
         }
     }
 }
+
+@tag("host")
+test "ops runtime: settings_view borrows unified discord and machine settings and idle timers/wakeups return empty" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-settings-view-")?
+            defer std.r#test.TempDir.close(move dir)?
+
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+            std.sys.write_text(config_path, """
+[harnesses.alpha]
+program = "/bin/alpha"
+
+[connectors.discord.ops]
+token_env = "VIZ_OPS_DISCORD_TOKEN"
+owners = ["100000000000000001"]
+
+[machines.remote1]
+id = 2
+host = "remote1.internal"
+user = "bob"
+""")?
+
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            let sv = settings_view(ops)
+            assert(sv.program == "/bin/alpha")
+            assert(sv.discord.len() == 1u64)
+            assert(sv.discord[0].name == "ops")
+            assert(sv.machines.len() == 1u64)
+            assert(sv.machines[0].name == "remote1")
+
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                defer Runtime.close(move r)?
+                let (tc, tf) = r.tick_timers_with_targets(opsrt_ts(100))?
+                assert(tc == 0u64 && tf.is_empty())
+                let (wc, wt) = r.drain_wakeups_with_targets(opsrt_ts(100))?
+                assert(wc == 0u64 && wt.is_empty())
+            }
+        }
+    }
+}
