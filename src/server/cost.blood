@@ -132,16 +132,12 @@ pub fn CostLedger.remove_thread(mut l: CostLedger, target: viz.contract.Target) 
     l.reports.remove(target).is_some()
 }
 
-/// Drops any stored usage report whose target is not in `keep`.
+/// Drops any stored usage report whose target is not present in `catalog`.
 /// Returns `true` if at least one report was removed.
-pub fn CostLedger.retain_targets(mut l: CostLedger, keep: [viz.contract.Target]) -> bool {
-    let keep_set = Set.new<viz.contract.Target>()
-    for target in keep {
-        let _ = keep_set.insert(target)
-    }
+pub fn CostLedger.retain_catalog(mut l: CostLedger, catalog: view viz.contract.Catalog) -> bool {
     let stale: Vec<viz.contract.Target> = []
     l.reports.for_each { target, _ =>
-        if !keep_set.contains(target) {
+        if !catalog.has_thread(target) {
             stale.push(target)
         }
     }

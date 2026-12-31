@@ -6,7 +6,7 @@ priv fn setup_send() -> (State, viz.contract.Command, Finished) {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Create
+        intent: .StartThread("", .None)
     }
     let cp = state.decide(create, viz.contract.Timestamp { value: 1 })
     let _ = state.commit(move cp)
@@ -26,7 +26,7 @@ test "snapshot_view matches snapshot without cloning" {
     let (state, send, owner) = setup_send()
     assert(state.snapshot_view() == state.snapshot())
     assert(state.snapshot_view().machine == MODEL_MACHINE)
-    assert(state.snapshot_view().targets.contains(MODEL_TARGET))
+    assert(state.snapshot_view().catalog.has_thread(MODEL_TARGET))
     assert(state.snapshot_view().turns.len() == 1)
 
     let attempt = state.plan_attempt(send.id)?
@@ -63,9 +63,10 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
     assert(state.snapshot_view().revision == r0.next())
     assert(state.snapshot_view().turns[0].status == .Running)
 
-    let chunk = state.plan_advance(owner, .Chunk(std.text.repeat("a", viz.contract.MAX_OUTPUT)))?
+    let big = std.text.repeat("a", 12 * 1024)
+    let chunk = state.plan_advance(owner, .Chunk(big.clone()))?
     assert(state.commit_delivery(move chunk))
-    assert(state.snapshot_view().turns[0].output.len() == viz.contract.MAX_OUTPUT)
+    assert(state.snapshot_view().turns[0].output.len() == big.len())
     assert(state.version() == v0 + 3)
     assert(state.snapshot_view().revision == r0.next().next())
 
@@ -166,16 +167,16 @@ test "invalid delivery transitions fail cleanly during planning" {
     // Oversized diagnostic fails.
     assert((try state.plan_advance(owner, .Interrupted(std.text.repeat("x", viz.contract.MAX_DIAGNOSTIC + 1)))).is_err())
 
-    // Advance to Running and check duplicate Started + empty/oversized Chunk.
+    // Advance to Running and check duplicate Started + empty Chunk + multi-KB Chunks.
     let start = state.plan_advance(owner, .Started)?
     assert(state.commit_delivery(move start))
     assert((try state.plan_advance(owner, .Started)).is_err())
     assert((try state.plan_advance(owner, .Chunk(""))).is_err())
-    assert((try state.plan_advance(owner, .Chunk(std.text.repeat("a", viz.contract.MAX_OUTPUT + 1)))).is_err())
 
-    let chunk = state.plan_advance(owner, .Chunk(std.text.repeat("a", viz.contract.MAX_OUTPUT)))?
+    let chunk = state.plan_advance(owner, .Chunk(std.text.repeat("a", 12 * 1024)))?
     assert(state.commit_delivery(move chunk))
-    assert((try state.plan_advance(owner, .Chunk("b"))).is_err())
+    let chunk2 = state.plan_advance(owner, .Chunk("b"))?
+    assert(state.commit_delivery(move chunk2))
 
     // After terminal transition, late chunks fail.
     let cancel = state.plan_advance(owner, .Cancelled)?

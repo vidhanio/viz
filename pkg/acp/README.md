@@ -33,7 +33,7 @@ test "cancel a streaming prompt" {
 - `Asked` distinguishes permission, form and extension requests. Use `decline` to
   return a method error. Approval, form submission and vendor methods are outside
   this first subset. Unknown notifications and updates preserve their payload.
-- Limits are 65,536 bytes per frame, 8,192 per prompt, 4,096 per absolute working
+- Limits are 4,194,304 bytes (4 MiB) per frame, 2,097,152 (2 MiB) per prompt, 4,096 per absolute working
   directory and 512 per session ID. No retry or reconnect queue is maintained.
   On transport failure call `disconnect` and use a new client for a new stream.
   Errors omit payloads. Treat raw frames, IDs and event bodies as private.

@@ -73,7 +73,7 @@ priv fn op_for(slot: u8) -> viz.contract.Operation {
 
 priv fn cmd_for(a: ModelAct) -> viz.contract.Command {
     let intent: viz.contract.Intent = match a.kind {
-        .Create => .Create
+        .Create => .StartThread("", .None)
         .SendA => .Send("alpha")
         .SendB => .Send("beta")
     }
@@ -245,7 +245,7 @@ impl verify.Sut<RefState, ModelAct> for ServerSut {
     fn observe(sut: Self) -> RefState {
         let snap = sut.state.snapshot()
         RefState {
-            created: snap.targets.contains(MODEL_TARGET)
+            created: snap.catalog.has_thread(MODEL_TARGET)
             revision: snap.revision.value
             turns: snap.turns.len()
             r0: sut.r0

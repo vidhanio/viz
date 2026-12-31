@@ -55,7 +55,7 @@ priv fn setup_harness_state() -> State {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Create
+        intent: .StartThread("", .None)
     }
     let plan = state.decide(create, viz.contract.Timestamp { value: 1 })
     let _ = state.commit(move plan)
@@ -67,7 +67,7 @@ priv fn select_cmd(seq: u64, sel: viz.contract.AgentSelection) -> viz.contract.C
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Edit(.Select(sel.clone()))
+        intent: .Select(sel.clone())
     }
 }
 
@@ -303,7 +303,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 12 }
         machine: MODEL_MACHINE
         target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 0 } }
-        intent: .Edit(.Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) }))
+        intent: .Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) })
     }
     assert(state.decide(proj_sel, viz.contract.Timestamp { value: 12 }).reply().result == .Refused(.Invalid))
 
@@ -311,7 +311,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 13 }
         machine: MODEL_MACHINE
         target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 99 } }
-        intent: .Edit(.Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) }))
+        intent: .Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) })
     }
     assert(state.decide(missing_sel, viz.contract.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))
 

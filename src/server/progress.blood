@@ -57,9 +57,6 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress) -> Delive
             }
             .Chunk(text) => {
                 if !(turn.status is .Running | .Stopping) || text.is_empty() { fail NotFound {} }
-                if turn.output.len() > viz.contract.MAX_OUTPUT || text.len() > viz.contract.MAX_OUTPUT - turn.output.len() {
-                    fail NotFound {}
-                }
             }
             .Completed | .Cancelled => {
                 if !(turn.status is .Running | .Stopping) { fail NotFound {} }

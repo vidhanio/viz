@@ -65,17 +65,9 @@ priv fn parse_table_u64(snap: config.Snapshot, table: toml.Value, section: str, 
 }
 
 priv fn parse_sessions_limits(snap: config.Snapshot, root: toml.Value) -> WarmLimits fails { Error } {
-    let sessions = root.get("sessions")
-    let warm = root.get("warm")
-    if sessions.is_some() && warm.is_some() { fail .Unavailable }
-    // Temporary `[warm]` fallback alias until process-tests.py migrates to `[sessions]`.
-    let (section, tbl_opt): (str, Option<toml.Value>) = if sessions.is_some() {
-        ("sessions", sessions)
-    } else {
-        ("warm", warm)
-    }
-    let .Some(tbl) = tbl_opt else { return default_warm_limits() }
+    let .Some(tbl) = root.get("sessions") else { return default_warm_limits() }
     if !(tbl is toml.Value.Table { .. }) { fail .Unavailable }
+    let section = "sessions"
     let timeout_val = tbl.get("idle_timeout")
     let ttl_ms_opt = parse_table_u64(snap, tbl, section, "idle_ttl_ms")?
     if timeout_val.is_some() && ttl_ms_opt.is_some() { fail .Unavailable }

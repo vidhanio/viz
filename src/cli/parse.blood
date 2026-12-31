@@ -181,6 +181,13 @@ priv fn parse_show(
     ShowArgs { thread, mode, limit, json }
 }
 
+priv fn resolve_thread_target(move thread: Option<TargetRef>, caller: Option<PositiveId>) -> Option<TargetRef> {
+    match move thread {
+        .Some(t) => .Some(t)
+        .None => caller.map { move c => TargetRef.Id(c.value) }
+    }
+}
+
 priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<TargetRef>, root: bool, caller: Option<PositiveId>) -> Option<TargetRef> {
     if parent.is_none() && project.is_none() && !root {
         if caller is .Some(caller_id) {
@@ -219,12 +226,8 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         }
         .Stop { thread } => .Run(.Stop { thread })
         .Show { before, after, at, turn, limit, json, thread } => {
-            let resolved_thread: TargetRef = match thread {
-                .Some(t) => t
-                .None => match caller {
-                    .Some(caller_id) => .Id(caller_id.value)
-                    .None => return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
-                }
+            let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {
+                return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
             }
             .Run(.Show(parse_show(move resolved_thread, move before, move after, move at, move turn, move limit, json)))
         }
@@ -283,12 +286,8 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                     .Run(.Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, json, title }))
                 }
                 .Show { json, thread } => {
-                    let resolved_thread: TargetRef = match thread {
-                        .Some(t) => t
-                        .None => match caller {
-                            .Some(caller_id) => .Id(caller_id.value)
-                            .None => return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
-                        }
+                    let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {
+                        return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
                     }
                     .Run(.Thread(.Show { json, thread: .Some(resolved_thread) }))
                 }

@@ -76,8 +76,6 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
         let _ = sql.migrate(migrations().view_of())?
         let state = viz.server.State.new(machine, head.cwd)
         state.set_agent_catalog(agents)
-        if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
-        if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > MAX_RECEIPTS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
         let events = sql"SELECT ordinal, session, sequence, stage, body FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
         let i: u64 = 0
         for row in (sql"SELECT ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, harness, model, effort, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
@@ -138,7 +136,6 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             let stop_session: Option<str> = .None
             let stop_sequence: Option<str> = .None
             let intent_kind: ReceiptIntent = match cmd.intent {
-                .Create => .Create
                 .Send(text) => {
                     prompt = .Some(text.clone())
                     .Send
@@ -148,33 +145,33 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
                     stop_sequence = .Some("${id.sequence}")
                     .Stop
                 }
-                .Edit(.NewProject(proj_name, path)) => {
+                .NewProject(proj_name, path) => {
                     name = .Some(proj_name.clone())
                     cwd = .Some(path.clone())
                     .NewProject
                 }
-                .Edit(.Start(title, parent)) => {
+                .StartThread(title, parent) => {
                     name = .Some(title.clone())
                     if parent is .Some(p) { parent_id = .Some("${p.value}") }
                     .Start
                 }
-                .Edit(.Rename(new_name)) => {
+                .Rename(new_name) => {
                     name = .Some(new_name.clone())
                     .Rename
                 }
-                .Edit(.Move(path)) => {
+                .Move(path) => {
                     if !path.is_empty() { cwd = .Some(path.clone()) }
                     .Move
                 }
-                .Edit(.Select(sel)) => {
+                .Select(sel) => {
                     if sel.harness is .Some(h) { harness = .Some(h.value.clone()) }
                     if sel.model is .Some(m) { model = .Some(m.value.clone()) }
                     if sel.effort is .Some(e) { effort = .Some(e.value.clone()) }
                     .Select
                 }
-                .Edit(.Archive) => .Archive
-                .Edit(.Restore) => .Restore
-                .Edit(.Delete(rev)) => {
+                .Archive => .Archive
+                .Restore => .Restore
+                .Delete(rev) => {
                     delete_revision = .Some(rev.value)
                     .Delete
                 }
@@ -223,7 +220,6 @@ priv struct Proposal {
 priv fn prepare(s: Store, cmd: viz.contract.Command, now: viz.contract.Timestamp, directory_ok: bool = true) -> Proposal fails { viz.transport.Error } {
     let plan = s.state.decide(cmd, now, directory_ok)
     if plan.reply().result == .Refused(.Capacity) { fail .Limit }
-    if plan.records() && s.state.receipt_count() >= MAX_RECEIPTS { fail .Limit }
     Proposal { plan, now, directory_ok }
 }
 

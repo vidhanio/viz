@@ -6,7 +6,7 @@ pub const MAX_QUOTA_WINDOWS: u64 = 16
 pub const MAX_USAGE_TEXT: u64 = 64
 
 /// Exact summed cost for a single currency across a set of threads.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct CurrencyTotalView {
     pub currency: str
     pub total: str
@@ -15,7 +15,7 @@ pub struct CurrencyTotalView {
 
 /// Latest token and optional exact decimal cost report for one thread.
 /// `currency` and `amount` are either both `.Some` or both `.None`.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct ThreadUsageView {
     pub target: Target
     pub revision: Revision
@@ -26,7 +26,7 @@ pub struct ThreadUsageView {
 }
 
 /// One visible subscription quota accounting window evaluated at snapshot time.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct QuotaWindowView {
     pub name: str
     pub used_basis_points: u64
@@ -35,7 +35,7 @@ pub struct QuotaWindowView {
 }
 
 /// Visible quota status for a single provider whose secret requirement is met.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct QuotaView {
     pub provider: str
     pub windows: Vec<QuotaWindowView> = []
@@ -44,7 +44,7 @@ pub struct QuotaView {
 }
 
 /// Snapshot projection of per-thread usage reports and visible subscription quotas.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct UsageSnapshot {
     pub threads: Vec<ThreadUsageView> = []
     pub quotas: Vec<QuotaView> = []

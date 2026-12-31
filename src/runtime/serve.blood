@@ -131,18 +131,15 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: War
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
-        for target in s.targets {
+        for conv in s.catalog.threads {
+            let target = conv.target
             let .Some(id) = r.store.state.next_work(target) else { continue }
             let revision = for t in s.turns {
                 if t.id == id { break t.revision }
             } else {
                 viz.contract.Revision { value: 0 }
             }
-            let sel = for t in s.catalog.threads {
-                if t.target == target { break t.next_selection.clone() }
-            } else {
-                viz.contract.AgentSelection {}
-            }
+            let sel = conv.next_selection.clone()
             let ep = settings.resolve_endpoint(sel)?
             let harness_name = match s.agents.effective_harness(sel) {
                 .Some(h) => h.value.clone()
@@ -213,7 +210,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
         {
             let s = r.snapshot_view()
             if active.is_none() {
-                if !s.targets.contains(dest) {
+                if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
                 } else if s.catalog.directory(dest) != workers[index].cwd {
                     retire_reason = .Some(.Moved)

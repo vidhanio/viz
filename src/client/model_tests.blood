@@ -68,7 +68,9 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     let snap = viz.contract.Snapshot {
                         machine
                         revision: rev_id
-                        targets: [target]
+                        catalog: viz.contract.Catalog {
+                            threads: [viz.contract.Conversation { target, title: "Thread 1" }]
+                        }
                         turns: [viz.contract.Turn { target, id: cmd.id, prompt: "hello", revision: rev_id, accepted_at: viz.contract.Timestamp { value: rev } }]
                     }
                     c.observe(snap)

@@ -57,7 +57,7 @@ test "delete-with-clear-consequences" {
     a.observe(s.snapshot())
     assert(apply_command(mut s, mut b, a.remove(t))? == .Refused(.HasChildren))
     assert(apply_command(mut s, mut b, a.remove(viz.client.destination(1, 0)))? == .Accepted(viz.contract.Revision { value: 3 }))
-    assert(b.snapshot().targets.is_empty())
+    assert(b.snapshot().catalog.threads.is_empty())
     assert(apply_command(mut s, mut b, a.new_project(1, "again", "/a"))? == .Refused(.AlreadyCreated))
 }
 

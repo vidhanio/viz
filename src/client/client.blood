@@ -35,7 +35,7 @@ fn Client.issue(mut c: Client, target: viz.contract.Target, move intent: viz.con
 }
 
 pub fn Client.create(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
-    c.issue(target, .Create)
+    c.issue(target, .StartThread("", .None))
 }
 
 pub fn Client.send(mut c: Client, target: viz.contract.Target, prompt: str) -> viz.contract.Command {

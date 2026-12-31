@@ -242,8 +242,8 @@ fn Worker.reopen_fresh(mut w: Worker, prompt: str, now: u64) fails { acp.Error }
 priv fn push_bg_text(mut w: Worker, text: str) {
     if text.is_empty() { return }
     w.pending_bg.push(text)
-    if w.pending_bg.len() > viz.contract.MAX_OUTPUT {
-        let end = w.pending_bg.floor_char_boundary(viz.contract.MAX_OUTPUT)
+    if w.pending_bg.len() > MAX_BG_OUTPUT {
+        let end = w.pending_bg.floor_char_boundary(MAX_BG_OUTPUT)
         w.pending_bg = w.pending_bg[0..end].clone()
     }
 }
@@ -326,8 +326,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             w.prompt(text)?
         }
         .Text(text) => {
-            let .Some(t) = turn else { fail acp.Error.Mismatch }
-            if text.len() + t.output.len() > viz.contract.MAX_OUTPUT { fail acp.Error.Limit }
+            if turn.is_none() { fail acp.Error.Mismatch }
             if !text.is_empty() { return .Some(.Chunk(text.clone())) }
         }
         .Ended(reason) => {

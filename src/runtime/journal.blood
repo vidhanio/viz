@@ -65,7 +65,6 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
     }
     if row.ordinal != state.version() + 1 { fail .Decode }
     let intent: viz.contract.Intent = match ReceiptIntent.from_str(row.intent)? {
-        .Create => .Create
         .Send => {
             let .Some(text) = row.prompt else { fail .Decode }
             .Send(text.clone())
@@ -81,7 +80,7 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
         .NewProject => {
             let .Some(name) = row.name else { fail .Decode }
             let .Some(path) = row.cwd else { fail .Decode }
-            .Edit(.NewProject(name.clone(), path.clone()))
+            .NewProject(name.clone(), path.clone())
         }
         .Start => {
             let .Some(title) = row.name else { fail .Decode }
@@ -89,24 +88,24 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
                 .Some(text) => .Some(viz.contract.Thread { value: unsigned(text)? })
                 .None => .None
             }
-            .Edit(.Start(title.clone(), parent))
+            .StartThread(title.clone(), parent)
         }
         .Rename => {
             let .Some(name) = row.name else { fail .Decode }
-            .Edit(.Rename(name.clone()))
+            .Rename(name.clone())
         }
-        .Move => .Edit(.Move(row.cwd.clone() ?? ""))
+        .Move => .Move(row.cwd.clone() ?? "")
         .Select => {
             let harness = row.harness.clone().map { move h => viz.contract.HarnessName { value: h } }
             let model = row.model.clone().map { move m => viz.contract.ModelName { value: m } }
             let effort = row.effort.clone().map { move e => viz.contract.EffortLevel { value: e } }
-            .Edit(.Select(viz.contract.AgentSelection { harness, model, effort }))
+            .Select(viz.contract.AgentSelection { harness, model, effort })
         }
-        .Archive => .Edit(.Archive)
-        .Restore => .Edit(.Restore)
+        .Archive => .Archive
+        .Restore => .Restore
         .Delete => {
             let .Some(rev) = row.delete_revision else { fail .Decode }
-            .Edit(.Delete(viz.contract.Revision { value: rev }))
+            .Delete(viz.contract.Revision { value: rev })
         }
     }
     let machine = viz.contract.Machine { value: unsigned(row.machine)? }

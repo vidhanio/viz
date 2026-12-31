@@ -73,13 +73,9 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
         fail .WrongMachine
     }
     match command.intent {
-        .Create => {
-            let (resolved, catalog) = state.edit(command.target, .Start("", .None), valid)?
-            return Validated { target: resolved, allocated: .Some(resolved), catalog: .Some(catalog) }
-        }
-        .Edit(.Select(sel)) => {
+        .Select(sel) => {
             if command.target.thread.value == 0 { fail .Invalid }
-            if !s.targets.contains(command.target) { fail .UnknownThread }
+            if !s.catalog.has_thread(command.target) { fail .UnknownThread }
             let existing: viz.contract.AgentSelection = for t in s.catalog.threads {
                 if t.target == command.target { break t.next_selection.clone() }
             } else {
@@ -95,11 +91,6 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
             }
             return Validated { target: command.target, catalog: .Some(c) }
         }
-        .Edit(edit) => {
-            let (resolved, catalog) = state.edit(command.target, edit, valid)?
-            let allocated: Option<viz.contract.Target> = if edit is .NewProject(_, _) | .Start(_, _) { .Some(resolved) } else { .None }
-            return Validated { target: resolved, allocated, catalog: .Some(catalog) }
-        }
         .Stop(id) => {
             for turn in s.turns {
                 if turn.id == id && turn.target == command.target && turn.status == .Running {
@@ -110,8 +101,13 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
         }
         .Send(_) => {
             for t in s.catalog.threads { if t.target == command.target && t.archived { fail .Archived } }
-            if !s.targets.contains(command.target) { fail .UnknownThread }
+            if !s.catalog.has_thread(command.target) { fail .UnknownThread }
             if state.pending_count() >= viz.contract.LIVE_TURNS { fail .Capacity }
+        }
+        intent => {
+            let (resolved, catalog) = state.edit(command.target, intent, valid)?
+            let allocated: Option<viz.contract.Target> = if intent is .NewProject(_, _) | .StartThread(_, _) { .Some(resolved) } else { .None }
+            return Validated { target: resolved, allocated, catalog: .Some(catalog) }
         }
     }
     Validated { target: command.target }
@@ -138,7 +134,6 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
     }
     let revision = s.snapshot.revision.next()
     let turn: Option<viz.contract.Turn> = match command.intent {
-        .Create | .Edit(_) => .None
         .Stop(id) => {
             let found: Option<viz.contract.Turn> = .None
             for item in s.snapshot.turns {
@@ -151,6 +146,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
             found
         }
         .Send(prompt) => .Some(viz.contract.Turn { target: command.target, id: command.id, prompt: prompt.clone(), revision, accepted_at: now })
+        _ => .None
     }
     let evicted: Option<viz.contract.Operation> = .None
     if command.intent is .Send(_) && s.snapshot.turns.len() >= viz.contract.LIVE_TURNS {
@@ -187,7 +183,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             }
         } else if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
-            if s.costs.retain_targets(s.snapshot.targets) {
+            if s.costs.retain_catalog(s.snapshot.catalog) {
                 s.snapshot.usage.threads = s.costs.to_views()
             }
             let _ = s.projects.insert(change.target.project)
@@ -233,10 +229,6 @@ pub fn State.attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.C
 
 pub fn State.attempted(s: State, id: viz.contract.Operation) -> bool {
     s.attempted.contains(id)
-}
-
-pub fn State.receipt_count(s: State) -> u64 {
-    s.receipts.len()
 }
 
 pub fn Plan.version(p: Plan) -> u64 {

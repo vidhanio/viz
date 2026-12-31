@@ -4,6 +4,7 @@ namespace viz.runtime
 pub const DEFAULT_IDLE_TTL_NS: u64 = 300_000_000_000u64
 pub const DEFAULT_MAX_IDLE: u64 = 8u64
 pub const DEFAULT_MAX_BACKGROUND: u64 = 8u64
+pub const MAX_BG_OUTPUT: u64 = 65_536u64
 
 @derive(Copy, Eq, Show)
 pub struct WarmLimits {
@@ -335,13 +336,13 @@ pub fn WarmPool.retire_scope(mut p: WarmPool, scope: viz.contract.Target, reason
 }
 
 // Buffers unsolicited output emitted by a warm session so the runtime can drain
-// it before sending the next prompt. Prefix-bounded to MAX_OUTPUT on a UTF-8 boundary.
+// it before sending the next prompt. Prefix-bounded to MAX_BG_OUTPUT on a UTF-8 boundary.
 pub fn WarmPool.push_warm_output(mut p: WarmPool, target: viz.contract.Target, text: str) {
     if text.is_empty() { return }
     let existing = p.outputs.remove(target) ?? ""
     existing.push(text)
-    if existing.len() > viz.contract.MAX_OUTPUT {
-        existing = existing[0..existing.floor_char_boundary(viz.contract.MAX_OUTPUT)].clone()
+    if existing.len() > MAX_BG_OUTPUT {
+        existing = existing[0..existing.floor_char_boundary(MAX_BG_OUTPUT)].clone()
     }
     p.outputs.insert(target, move existing)
 }

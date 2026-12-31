@@ -144,55 +144,55 @@ test "legacy single-harness config populates default AgentCatalog entry" {
     assert pinned.agents.harnesses[0].acp_version == .Some(2)
 }
 
-test "warm TOML table parses defaults, overrides, and rejects invalid values" {
+test "sessions TOML table parses defaults, overrides, and rejects invalid values" {
     let defaults = load_settings_str("harness = \"/bin/single\"\n", "config.toml")?
     assert defaults.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 8, max_background: 4 }
 
-    let legacy_warm = """
+    let single_sessions = """
 harness = "/bin/single"
-[warm]
+[sessions]
 idle_ttl_ms = 5000
 max_idle = 1
 max_background = 2
 """
-    let lw = load_settings_str(legacy_warm, "config.toml")?
+    let lw = load_settings_str(single_sessions, "config.toml")?
     assert lw.warm == WarmLimits { idle_ttl_ns: 5_000_000_000u64, max_idle: 1, max_background: 2 }
 
-    let multi_warm = """
+    let multi_sessions = """
 [harnesses.alpha]
 program = "/bin/alpha"
-[warm]
+[sessions]
 idle_ttl_ms = 0
 max_idle = 0
 max_background = 0
 """
-    let mw = load_settings_str(multi_warm, "config.toml")?
+    let mw = load_settings_str(multi_sessions, "config.toml")?
     assert mw.warm == WarmLimits { idle_ttl_ns: 0, max_idle: 0, max_background: 0 }
 
     let too_many_idle = """
 harness = "/bin/single"
-[warm]
+[sessions]
 max_idle = ${cache.MAX_ENTRIES + 1}
 """
     assert (try load_settings_str(too_many_idle, "config.toml")).is_err()
 
     let too_many_bg = """
 harness = "/bin/single"
-[warm]
+[sessions]
 max_background = ${cache.MAX_ENTRIES + 1}
 """
     assert (try load_settings_str(too_many_bg, "config.toml")).is_err()
 
     let overflow_ttl = """
 harness = "/bin/single"
-[warm]
+[sessions]
 idle_ttl_ms = 18446744073709551615
 """
     assert (try load_settings_str(overflow_ttl, "config.toml")).is_err()
 
     let bad_type = """
 harness = "/bin/single"
-[warm]
+[sessions]
 max_idle = "lots"
 """
     assert (try load_settings_str(bad_type, "config.toml")).is_err()
@@ -242,15 +242,6 @@ idle_timeout = "5m"
 idle_ttl_ms = 1000
 """
     assert (try load_settings_str(conflict_duration, "config.toml")).is_err()
-
-    let conflict_alias = """
-harness = "/bin/single"
-[sessions]
-idle_timeout = "5m"
-[warm]
-max_idle = 2
-"""
-    assert (try load_settings_str(conflict_alias, "config.toml")).is_err()
 
     let non_string_timeout = """
 harness = "/bin/single"

@@ -2,14 +2,14 @@ namespace viz.contract
 
 // The project number is also its permanent lead number. Thread zero addresses
 // the project itself. None parent denotes a root, empty cwd inherits the project.
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Workspace {
     pub id: Project
     pub name: str
     pub cwd: str
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Conversation {
     pub target: Target
     pub title: str
@@ -20,10 +20,17 @@ pub struct Conversation {
     pub active_selection: Option<AgentSelection> = .None
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Catalog {
     pub projects: Vec<Workspace> = []
     pub threads: Vec<Conversation> = []
+}
+
+pub fn Catalog.has_thread(c: Catalog, target: Target) -> bool {
+    for t in c.threads {
+        if t.target == target { return true }
+    }
+    false
 }
 
 pub fn Catalog.directory(c: Catalog, target: Target) -> str {
@@ -40,21 +47,7 @@ pub fn Target.includes(scope: Target, t: Target) -> bool {
     scope.project == t.project && (scope.thread.value == 0 || scope == t)
 }
 
-@derive(Eq)
-pub enum Edit {
-    NewProject(str, str)
-    Start(str, Option<Thread>)
-    Rename(str)
-    Move(str)
-    Select(AgentSelection)
-    Archive
-    Restore
-    Delete(Revision)
-}
-
 pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.catalog = catalog.clone()
-    s.targets.clear()
-    for t in catalog.threads { s.targets.push(t.target) }
-    s.turns = s.turns.filter { turn => s.targets.contains(turn.target) }
+    s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }
 }

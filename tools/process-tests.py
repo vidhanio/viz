@@ -134,7 +134,6 @@ def exercise(root, version):
         assert cli("send", "1", "again") == "started again\n"
         assert alive(pid) and len(children()) == 2
         cli("stop", "1", status=3)
-        cli("send", "1", "x" * 1025, status=3)
         # A vanished reader cannot cancel the job.
         reader = follow("1")
         reader.kill()
@@ -142,6 +141,11 @@ def exercise(root, version):
         assert "[running]" in cli("show", "1") and alive(pid)
         cli("stop", "1")
         show_contains("1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")
+        # 12 KB prompt & 12 KB streaming reply prove the old 1 KB wall is gone.
+        big = "B" * (12 * 1024)
+        big_reply = cli("send", "1", "-", stdin=big)
+        assert big_reply == f"started {big}\n", len(big_reply)
+        show_contains("1", f"started {big}\n[completed]")
         # Fence delivery behind another turn until the submitter has exited.
         blocker = follow("2")
         cli("send", "2", "detached", "--detach")
@@ -271,8 +275,8 @@ def exercise(root, version):
         assert "Atlas child %_" in child_after[len(before):]
         assert "## Original Goal" in child_after[len(before):]
         assert "## Next Request\ncontinue\n[completed]\n" in child_after[len(before):]
-        # CLI rejects --limit 49 at parse time via PageLimit (exit 2).
-        cli("show", "Child", "--limit", "49", status=2)
+        # CLI rejects --limit 201 at parse time via PageLimit (exit 2).
+        cli("show", "Child", "--limit", "201", status=2)
         # VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
         assert cli("show", extra_env={"VIZ_THREAD": "4"}) == cli("show", "4")
         assert data("thread", "show", "--json", extra_env={"VIZ_THREAD": "4"}) == data("thread", "show", "4", "--json")
@@ -565,7 +569,7 @@ def exercise_warm_lru(root):
     harness.chmod(0o700)
     config.write_text(
         "harness = " + json.dumps(str(harness)) + "\n"
-        "[warm]\nidle_ttl_ms = 300000\nmax_idle = 1\nmax_background = 1\n"
+        "[sessions]\nidle_timeout = \"5m\"\nmax_idle = 1\nmax_background = 1\n"
     )
 
     def cli(*args):

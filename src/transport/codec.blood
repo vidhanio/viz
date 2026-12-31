@@ -1,392 +1,125 @@
 namespace viz.transport
 
-priv fn wire_target(t: viz.contract.Target) -> WireTarget { WireTarget { project: t.project.value, thread: t.thread.value } }
-priv fn from_target(t: WireTarget) -> viz.contract.Target {
-    viz.contract.Target { project: viz.contract.Project { value: t.project }, thread: viz.contract.Thread { value: t.thread } }
-}
-priv fn wire_op(id: viz.contract.Operation) -> WireOp { WireOp { session: id.session.value, sequence: id.sequence } }
-priv fn from_op(id: WireOp) -> viz.contract.Operation { viz.contract.Operation { session: viz.contract.SessionId { value: id.session }, sequence: id.sequence } }
+priv const MAGIC: [u8; 3] = b"VIZ"
+priv const MAX_NAME: u64 = 128
+priv const MAX_TERM: u64 = 256
+priv const MAX_PATH: u64 = 4096
 
-priv fn wire_status(s: viz.contract.Status) -> WireStatus {
-    match s { .Accepted => .Accepted, .Running => .Running, .Stopping => .Stopping, .Completed => .Completed, .Cancelled => .Cancelled, .Interrupted => .Interrupted }
-}
-priv fn from_status(s: WireStatus) -> viz.contract.Status {
-    match s { .Accepted => .Accepted, .Running => .Running, .Stopping => .Stopping, .Completed => .Completed, .Cancelled => .Cancelled, .Interrupted => .Interrupted }
-}
-priv fn wire_direction(d: viz.contract.Direction) -> WireDirection {
-    match d { .Before => .Before, .After => .After, .At => .At, .Turn => .Turn }
-}
-priv fn from_direction(d: WireDirection) -> viz.contract.Direction {
-    match d { .Before => .Before, .After => .After, .At => .At, .Turn => .Turn }
-}
-priv fn wire_kind(k: viz.contract.Kind) -> WireKind {
-    match k { .Prompt => .Prompt, .Assistant => .Assistant, .State(s) => .State(wire_status(s)) }
-}
-priv fn from_kind(k: WireKind) -> viz.contract.Kind {
-    match k { .Prompt => .Prompt, .Assistant => .Assistant, .State(s) => .State(from_status(s)) }
+priv fn check_len(text: str, limit: u64) fails { Error } {
+    if text.len() > limit { fail .Limit }
 }
 
-priv fn wire_decision(d: viz.contract.Decision) -> WireDecision {
-    match d {
-        .Accepted(rev) => .Accepted(rev.value)
-        .Refused(.WrongMachine) => .Refused(.WrongMachine)
-        .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
-        .Refused(.UnknownThread) => .Refused(.UnknownThread)
-        .Refused(.OperationConflict) => .Refused(.OperationConflict)
-        .Refused(.NotRunning) => .Refused(.NotRunning)
-        .Refused(.Invalid) => .Refused(.Invalid)
-        .Refused(.Busy) => .Refused(.Busy)
-        .Refused(.Archived) => .Refused(.Archived)
-        .Refused(.HasChildren) => .Refused(.HasChildren)
-        .Refused(.Capacity) => .Refused(.Capacity)
+priv fn validate_selection(sel: viz.contract.AgentSelection) fails { Error } {
+    if sel.harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
+    if sel.model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+    if sel.effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
+}
+
+priv fn validate_agents(agents: viz.contract.AgentCatalog) fails { Error } {
+    if agents.default_harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
+    if agents.harnesses.len() > viz.contract.MAX_HARNESSES || agents.presets.len() > viz.contract.MAX_PRESETS { fail .Limit }
+    for h in agents.harnesses {
+        check_len(h.name.value, viz.contract.MAX_AGENT_NAME)?
+        if h.acp_version is .Some(v) && v != 1 && v != 2 { fail .Malformed }
+        if h.models.len() > viz.contract.MAX_MODELS || h.efforts.len() > viz.contract.MAX_EFFORTS { fail .Limit }
+        for m in h.models { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+        for e in h.efforts { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
+        if h.default_model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+        if h.default_effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
     }
-}
-priv fn from_decision(d: WireDecision) -> viz.contract.Decision {
-    match d {
-        .Accepted(rev) => .Accepted(viz.contract.Revision { value: rev })
-        .Refused(.WrongMachine) => .Refused(.WrongMachine)
-        .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
-        .Refused(.UnknownThread) => .Refused(.UnknownThread)
-        .Refused(.OperationConflict) => .Refused(.OperationConflict)
-        .Refused(.NotRunning) => .Refused(.NotRunning)
-        .Refused(.Invalid) => .Refused(.Invalid)
-        .Refused(.Busy) => .Refused(.Busy)
-        .Refused(.Archived) => .Refused(.Archived)
-        .Refused(.HasChildren) => .Refused(.HasChildren)
-        .Refused(.Capacity) => .Refused(.Capacity)
+    for p in agents.presets {
+        check_len(p.name.value, viz.contract.MAX_AGENT_NAME)?
+        validate_selection(p.selection)?
     }
 }
 
-priv fn wire_selection(sel: viz.contract.AgentSelection) -> WireSelection {
-    WireSelection {
-        harness: if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
-        model: if sel.model is .Some(m) { .Some(m.value.clone()) } else { .None },
-        effort: if sel.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
+    match cmd.intent {
+        .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
+        .StartThread(title, _) => check_len(title, MAX_NAME)?
+        .Rename(name) => check_len(name, MAX_NAME)?
+        .Move(cwd) => check_len(cwd, MAX_PATH)?
+        .Select(sel) => validate_selection(sel)?
+        .Archive | .Restore | .Delete(_) | .Send(_) | .Stop(_) => {}
     }
 }
 
-priv fn from_selection(sel: WireSelection) -> viz.contract.AgentSelection {
-    viz.contract.AgentSelection {
-        harness: if sel.harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
-        model: if sel.model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
-        effort: if sel.effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
-    }
+priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
+    check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
 }
 
-priv fn wire_agents(a: viz.contract.AgentCatalog) -> WireAgentCatalog {
-    let harnesses: Vec<WireHarness> = []
-    for h in a.harnesses {
-        let models: Vec<str> = []
-        for m in h.models { models.push(m.value.clone()) }
-        let efforts: Vec<str> = []
-        for e in h.efforts { efforts.push(e.value.clone()) }
-        harnesses.push(WireHarness {
-            name: h.name.value.clone(),
-            acp_version: h.acp_version,
-            models,
-            efforts,
-            default_model: if h.default_model is .Some(m) { .Some(m.value.clone()) } else { .None },
-            default_effort: if h.default_effort is .Some(e) { .Some(e.value.clone()) } else { .None },
-            available: h.available,
-            generation: h.generation.value,
-        })
-    }
-    let presets: Vec<WirePreset> = []
-    for p in a.presets {
-        presets.push(WirePreset { name: p.name.value.clone(), selection: wire_selection(p.selection) })
-    }
-    WireAgentCatalog {
-        default_harness: if a.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None },
-        harnesses,
-        presets,
-    }
-}
-
-priv fn from_agents(a: WireAgentCatalog) -> viz.contract.AgentCatalog {
-    let harnesses: Vec<viz.contract.HarnessSpec> = []
-    for h in a.harnesses {
-        let models: Vec<viz.contract.ModelName> = []
-        for m in h.models { models.push(viz.contract.ModelName { value: m.clone() }) }
-        let efforts: Vec<viz.contract.EffortLevel> = []
-        for e in h.efforts { efforts.push(viz.contract.EffortLevel { value: e.clone() }) }
-        harnesses.push(viz.contract.HarnessSpec {
-            name: viz.contract.HarnessName { value: h.name.clone() },
-            acp_version: h.acp_version,
-            models,
-            efforts,
-            default_model: if h.default_model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
-            default_effort: if h.default_effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
-            available: h.available,
-            generation: viz.contract.ProbeGen { value: h.generation },
-        })
-    }
-    let presets: Vec<viz.contract.PresetSpec> = []
-    for p in a.presets {
-        presets.push(viz.contract.PresetSpec {
-            name: viz.contract.PresetName { value: p.name.clone() },
-            selection: from_selection(p.selection),
-        })
-    }
-    viz.contract.AgentCatalog {
-        default_harness: if a.default_harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
-        harnesses,
-        presets,
-    }
-}
-
-priv fn wire_command(cmd: viz.contract.Command) -> WireCommand {
-    let intent: WireIntent = match cmd.intent {
-        .Create => .Create
-        .Send(text) => .Send(text.clone())
-        .Stop(id) => .Stop(wire_op(id))
-        .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(name.clone(), cwd.clone()))
-        .Edit(.Start(title, parent)) => {
-            let parent_id: u64 = if parent is .Some(p) { p.value } else { 0 }
-            .Edit(.Start(title.clone(), parent_id))
-        }
-        .Edit(.Rename(name)) => .Edit(.Rename(name.clone()))
-        .Edit(.Move(cwd)) => .Edit(.Move(cwd.clone()))
-        .Edit(.Select(sel)) => .Edit(.Select(wire_selection(sel)))
-        .Edit(.Archive) => .Edit(.Archive)
-        .Edit(.Restore) => .Edit(.Restore)
-        .Edit(.Delete(rev)) => .Edit(.Delete(rev.value))
-    }
-    WireCommand { id: wire_op(cmd.id), machine: cmd.machine.value, target: wire_target(cmd.target), intent }
-}
-
-priv fn from_command(move cmd: WireCommand) -> viz.contract.Command {
-    let WireCommand { id, machine, target, intent } = move cmd
-    let out: viz.contract.Intent = match move intent {
-        .Create => .Create
-        .Send(text) => .Send(move text)
-        .Stop(op) => .Stop(from_op(op))
-        .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(move name, move cwd))
-        .Edit(.Start(title, parent)) => {
-            let parent_thread: Option<viz.contract.Thread> = if parent == 0 { .None } else { .Some(viz.contract.Thread { value: parent }) }
-            .Edit(.Start(move title, parent_thread))
-        }
-        .Edit(.Rename(name)) => .Edit(.Rename(move name))
-        .Edit(.Move(cwd)) => .Edit(.Move(move cwd))
-        .Edit(.Select(sel)) => .Edit(.Select(from_selection(sel)))
-        .Edit(.Archive) => .Edit(.Archive)
-        .Edit(.Restore) => .Edit(.Restore)
-        .Edit(.Delete(rev)) => .Edit(.Delete(viz.contract.Revision { value: rev }))
-    }
-    viz.contract.Command { id: from_op(id), machine: viz.contract.Machine { value: machine }, target: from_target(target), intent: move out }
-}
-
-priv fn wire_turn(t: viz.contract.Turn) -> WireTurn {
-    WireTurn {
-        target: wire_target(t.target), revision: t.revision.value, status: wire_status(t.status),
-        output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: wire_op(t.id),
-        accepted_at: t.accepted_at.value, prompt: t.prompt.clone(),
-    }
-}
-priv fn from_turn(t: WireTurn) -> viz.contract.Turn {
-    viz.contract.Turn {
-        target: from_target(t.target), revision: viz.contract.Revision { value: t.revision }, status: from_status(t.status),
-        output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: from_op(t.id),
-        accepted_at: viz.contract.Timestamp { value: t.accepted_at }, prompt: t.prompt.clone(),
-    }
-}
-
-priv fn wire_catalog(c: viz.contract.Catalog) -> WireCatalog {
-    let projects: Vec<WireWorkspace> = []
-    for p in c.projects { projects.push(WireWorkspace { id: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() }) }
-    let threads: Vec<WireConversation> = []
+priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
+    for p in c.projects { check_len(p.name, MAX_NAME)?; check_len(p.cwd, MAX_PATH)? }
     for t in c.threads {
-        let parent: u64 = if t.parent is .Some(p) { p.value } else { 0 }
-        let active: Option<WireSelection> = if t.active_selection is .Some(sel) { .Some(wire_selection(sel)) } else { .None }
-        threads.push(WireConversation {
-            target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived,
-            next_selection: wire_selection(t.next_selection), active_selection: active,
-        })
+        check_len(t.title, MAX_NAME)?
+        check_len(t.cwd, MAX_PATH)?
+        validate_selection(t.next_selection)?
+        if t.active_selection is .Some(sel) { validate_selection(sel)? }
     }
-    WireCatalog { projects, threads }
-}
-priv fn from_catalog(c: WireCatalog) -> viz.contract.Catalog {
-    let out = viz.contract.Catalog {}
-    for p in c.projects { out.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: p.id }, name: p.name.clone(), cwd: p.cwd.clone() }) }
-    for t in c.threads {
-        let parent: Option<viz.contract.Thread> = if t.parent == 0 { .None } else { .Some(viz.contract.Thread { value: t.parent }) }
-        let active: Option<viz.contract.AgentSelection> = if t.active_selection is .Some(sel) { .Some(from_selection(sel)) } else { .None }
-        out.threads.push(viz.contract.Conversation {
-            target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived,
-            next_selection: from_selection(t.next_selection), active_selection: active,
-        })
-    }
-    out
 }
 
-priv fn wire_usage(u: viz.contract.UsageSnapshot) -> WireUsageSnapshot {
-    let threads: Vec<WireThreadUsage> = []
-    for t in u.threads {
-        threads.push(WireThreadUsage {
-            target: wire_target(t.target),
-            revision: t.revision.value,
-            input_tokens: t.input_tokens,
-            output_tokens: t.output_tokens,
-            currency: t.currency.clone(),
-            amount: t.amount.clone(),
-        })
+priv fn validate_usage(usage: viz.contract.UsageSnapshot) fails { Error } {
+    if usage.threads.len() > viz.contract.MAX_THREAD_USAGE { fail .Limit }
+    for t in usage.threads {
+        if t.currency.is_some() != t.amount.is_some() { fail .Malformed }
+        if t.currency is .Some(c) { check_len(c, viz.contract.MAX_USAGE_TEXT)? }
+        if t.amount is .Some(a) { check_len(a, viz.contract.MAX_USAGE_TEXT)? }
     }
-    let quotas: Vec<WireQuota> = []
-    for q in u.quotas {
-        let windows: Vec<WireQuotaWindow> = []
+    if usage.quotas.len() > viz.contract.MAX_QUOTA_PROVIDERS { fail .Limit }
+    for q in usage.quotas {
+        check_len(q.provider, viz.contract.MAX_USAGE_TEXT)?
+        if q.windows.len() > viz.contract.MAX_QUOTA_WINDOWS { fail .Limit }
         for w in q.windows {
-            windows.push(WireQuotaWindow {
-                name: w.name.clone(),
-                used_basis_points: w.used_basis_points,
-                resets_at: w.resets_at.value,
-                ahead_of_pace: w.ahead_of_pace,
-            })
+            check_len(w.name, viz.contract.MAX_USAGE_TEXT)?
+            if w.used_basis_points > 10000 { fail .Malformed }
         }
-        quotas.push(WireQuota {
-            provider: q.provider.clone(),
-            windows,
-            checked_at: if q.checked_at is .Some(ts) { .Some(ts.value) } else { .None },
-            last_error: q.last_error.clone(),
-        })
+        if q.last_error is .Some(e) { check_len(e, viz.contract.MAX_USAGE_TEXT)? }
     }
-    WireUsageSnapshot { threads, quotas }
 }
 
-priv fn from_usage(u: WireUsageSnapshot) -> viz.contract.UsageSnapshot {
-    let threads: Vec<viz.contract.ThreadUsageView> = []
-    for t in u.threads {
-        threads.push(viz.contract.ThreadUsageView {
-            target: from_target(t.target),
-            revision: viz.contract.Revision { value: t.revision },
-            input_tokens: t.input_tokens,
-            output_tokens: t.output_tokens,
-            currency: t.currency.clone(),
-            amount: t.amount.clone(),
-        })
-    }
-    let quotas: Vec<viz.contract.QuotaView> = []
-    for q in u.quotas {
-        let windows: Vec<viz.contract.QuotaWindowView> = []
-        for w in q.windows {
-            windows.push(viz.contract.QuotaWindowView {
-                name: w.name.clone(),
-                used_basis_points: w.used_basis_points,
-                resets_at: viz.contract.Timestamp { value: w.resets_at },
-                ahead_of_pace: w.ahead_of_pace,
-            })
-        }
-        quotas.push(viz.contract.QuotaView {
-            provider: q.provider.clone(),
-            windows,
-            checked_at: if q.checked_at is .Some(ts) { .Some(viz.contract.Timestamp { value: ts }) } else { .None },
-            last_error: q.last_error.clone(),
-        })
-    }
-    viz.contract.UsageSnapshot { threads, quotas }
-}
-
-priv fn to_wire(msg: Message) -> WireMessage {
+priv fn validate(msg: Message) fails { Error } {
     match msg {
-        .Ask(.Hello(version)) => .Hello(version.value)
-        .Ask(.Subscribe) => .Subscribe
-        .Ask(.Next) => .Next
-        .Ask(.Read(q)) => .Read(WireQuery { scope: wire_target(q.scope), term: q.term.clone(), direction: wire_direction(q.direction), cursor: q.cursor.value, limit: q.limit })
-        .Ask(.Submit(cmd)) => .Submit(wire_command(cmd))
-        .Answer(.Welcome(machine, store)) => .Welcome(machine.value, store.value)
-        .Answer(.Incompatible) => .Incompatible
-        .Answer(.Busy) => .Busy
-        .Answer(.Limit) => .Limit
-        .Answer(.Idle) => .Idle
+        .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
+        .Ask(.Submit(cmd)) => validate_command(cmd)?
+        .Answer(.Reply(reply)) => validate_command(reply.command)?
         .Answer(.Page(page)) => {
-            let entries: Vec<WireEntry> = []
-            for e in page.entries {
-                entries.push(WireEntry {
-                    target: wire_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
-                    turn: e.turn.value, entry: e.entry.value, cursor: e.cursor.value, kind: wire_kind(e.kind), text: e.text.clone(),
-                })
-            }
-            .Page(WirePage { revision: page.revision.value, entries })
+            if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
+            for e in page.entries { check_len(e.project_name, MAX_NAME)?; check_len(e.title, MAX_NAME)? }
         }
-        .Answer(.Reply(reply)) => .Reply(WireReply {
-            command: wire_command(reply.command),
-            result: wire_decision(reply.result),
-            allocated: if reply.allocated is .Some(t) { .Some(wire_target(t)) } else { .None },
-        })
         .Answer(.Snapshot(s)) => {
-            let turns: Vec<WireTurn> = []
-            for t in s.turns { turns.push(wire_turn(t)) }
-            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), agents: wire_agents(s.agents), usage: wire_usage(s.usage), turns })
+            if s.turns.len() > MAX_TURNS { fail .Limit }
+            validate_catalog(s.catalog)?
+            validate_agents(s.agents)?
+            validate_usage(s.usage)?
+            for t in s.turns { validate_turn(t)? }
         }
-        .Answer(.Event(e)) => .Event(WireUpdate {
-            machine: e.machine.value, revision: e.revision.value, target: wire_target(e.target),
-            evicted: if e.evicted is .Some(id) { .Some(wire_op(id)) } else { .None },
-            turn: if e.turn is .Some(t) { .Some(wire_turn(t)) } else { .None },
-            catalog: if e.catalog is .Some(c) { .Some(wire_catalog(c)) } else { .None },
-            agents: if e.agents is .Some(a) { .Some(wire_agents(a)) } else { .None },
-        })
+        .Answer(.Event(e)) => {
+            if e.revision.value == 0 { fail .Malformed }
+            if e.catalog is .Some(c) { validate_catalog(c)? }
+            if e.agents is .Some(a) { validate_agents(a)? }
+            if e.turn is .Some(t) { validate_turn(t)? }
+        }
+        _ => {}
     }
 }
 
-priv fn from_wire(move wire: WireMessage) -> Message {
-    match move wire {
-        .Hello(version) => .Ask(.Hello(WireVersion { value: version }))
-        .Subscribe => .Ask(.Subscribe)
-        .Next => .Ask(.Next)
-        .Read(q) => .Ask(.Read(viz.contract.Query { scope: from_target(q.scope), term: q.term.clone(), direction: from_direction(q.direction), cursor: viz.contract.Cursor { value: q.cursor }, limit: q.limit }))
-        .Submit(cmd) => .Ask(.Submit(from_command(move cmd)))
-        .Welcome(machine, store) => .Answer(.Welcome(viz.contract.Machine { value: machine }, viz.contract.StoreId { value: store }))
-        .Incompatible => .Answer(.Incompatible)
-        .Busy => .Answer(.Busy)
-        .Limit => .Answer(.Limit)
-        .Idle => .Answer(.Idle)
-        .Page(page) => {
-            let out = viz.contract.Page { revision: viz.contract.Revision { value: page.revision } }
-            for e in page.entries {
-                out.entries.push(viz.contract.Entry {
-                    target: from_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
-                    turn: viz.contract.Revision { value: e.turn }, entry: viz.contract.EntryPos { value: e.entry }, cursor: viz.contract.Cursor { value: e.cursor }, kind: from_kind(e.kind), text: e.text.clone(),
-                })
-            }
-            .Answer(.Page(out))
-        }
-        .Reply(reply) => {
-            let WireReply { command, result, allocated } = move reply
-            let resolved: Option<viz.contract.Target> = if allocated is .Some(t) { .Some(from_target(t)) } else { .None }
-            .Answer(.Reply(viz.contract.Reply { allocated: resolved, command: from_command(move command), result: from_decision(result) }))
-        }
-        .Snapshot(s) => {
-            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision }, agents: from_agents(s.agents), usage: from_usage(s.usage) }
-            snap.replace_catalog(from_catalog(s.catalog))
-            for t in s.turns { snap.turns.push(from_turn(t)) }
-            .Answer(.Snapshot(snap))
-        }
-        .Event(e) => .Answer(.Event(viz.contract.Update {
-            machine: viz.contract.Machine { value: e.machine }, revision: viz.contract.Revision { value: e.revision }, target: from_target(e.target),
-            evicted: if e.evicted is .Some(id) { .Some(from_op(id)) } else { .None },
-            turn: if e.turn is .Some(t) { .Some(from_turn(t)) } else { .None },
-            catalog: if e.catalog is .Some(c) { .Some(from_catalog(c)) } else { .None },
-            agents: if e.agents is .Some(a) { .Some(from_agents(a)) } else { .None },
-        }))
-    }
-}
-
-priv fn pack_body_into(mut b: std.bytes.Bytes, wire: WireMessage) {
+priv fn pack_body_into(mut b: std.bytes.Bytes, msg: Message) {
     b.push_bytes(MAGIC)
     b.push_byte(VERSION.value.to_u8())
-    b.with_vec { mut v => bind.Pack.pack(wire, mut v.items) }
+    b.with_vec { mut v => bind.Pack.pack(msg, mut v.items) }
 }
 
-priv fn pack_body(wire: WireMessage) -> std.bytes.Bytes {
+priv fn pack_body(msg: Message) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    pack_body_into(mut b, wire)
+    pack_body_into(mut b, msg)
     b
 }
 
 priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
     validate(msg)?
-    let wire = to_wire(msg)
     let b = std.bytes.Bytes.new()
     b.push_u32_be(0)
-    pack_body_into(mut b, wire)
+    pack_body_into(mut b, msg)
     let len = b.len() - 4
     if len > MAX_FRAME { fail .Limit }
     b.put_u32_be(0, len.to_u32())
@@ -397,15 +130,14 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
     let r = try { bind.reader_with_limit(bytes, MAX_FRAME)? } catch {
         bind.TooLarge { .. } => fail .Limit
     }
-    let wire = try {
+    let msg = try {
         bind.expect_header(bytes, mut r, MAGIC, VERSION.value.to_u8())?
-        let msg: WireMessage = bind.Pack.unpack(bytes, mut r)?
+        let decoded: Message = bind.Pack.unpack(bytes, mut r)?
         bind.finished(bytes, r)?
-        msg
+        decoded
     } catch {
         std.Malformed { .. } => fail .Malformed
     }
-    let msg = from_wire(move wire)
     validate(msg)?
     msg
 }

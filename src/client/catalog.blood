@@ -5,23 +5,23 @@ pub fn destination(project: u64, thread: u64) -> viz.contract.Target {
 }
 
 pub fn Client.new_project(mut c: Client, id: u64, name: str, cwd: str) -> viz.contract.Command {
-    c.issue(destination(id, 0), .Edit(.NewProject(name.clone(), cwd.clone())))
+    c.issue(destination(id, 0), .NewProject(name.clone(), cwd.clone()))
 }
 
 pub fn Client.start(mut c: Client, target: viz.contract.Target, title: str, parent: Option<viz.contract.Thread> = .None) -> viz.contract.Command {
-    c.issue(target, .Edit(.Start(title.clone(), parent)))
+    c.issue(target, .StartThread(title.clone(), parent))
 }
 
 pub fn Client.rename(mut c: Client, target: viz.contract.Target, name: str) -> viz.contract.Command {
-    c.issue(target, .Edit(.Rename(name.clone())))
+    c.issue(target, .Rename(name.clone()))
 }
 
 pub fn Client.relocate(mut c: Client, target: viz.contract.Target, cwd: str) -> viz.contract.Command {
-    c.issue(target, .Edit(.Move(cwd.clone())))
+    c.issue(target, .Move(cwd.clone()))
 }
 
 pub fn Client.select(mut c: Client, target: viz.contract.Target, selection: viz.contract.AgentSelection) -> viz.contract.Command {
-    c.issue(target, .Edit(.Select(selection.clone())))
+    c.issue(target, .Select(selection.clone()))
 }
 
 /// Build an `AgentSelection` by resolving an optional preset name against the
@@ -50,15 +50,15 @@ pub fn Client.resolve_selection(
 }
 
 pub fn Client.archive(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
-    c.issue(target, .Edit(.Archive))
+    c.issue(target, .Archive)
 }
 
 pub fn Client.restore(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
-    c.issue(target, .Edit(.Restore))
+    c.issue(target, .Restore)
 }
 
 pub fn Client.remove(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
-    c.issue(target, .Edit(.Delete(c.view.revision)))
+    c.issue(target, .Delete(c.view.revision))
 }
 
 // Resolve once against an observed catalog, then address the stable identity.

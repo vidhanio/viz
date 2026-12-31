@@ -1,7 +1,7 @@
 namespace acp
 
-pub const MAX_FRAME: u64 = 65536
-pub const MAX_INPUT: u64 = 8192
+pub const MAX_FRAME: u64 = 4_194_304
+pub const MAX_INPUT: u64 = 2_097_152
 
 @derive(Copy, Eq, Show)
 pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, SessionLost, Transport, Cancelled, Unsupported }

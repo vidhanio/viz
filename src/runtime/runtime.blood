@@ -168,8 +168,8 @@ fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: v
 
 priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {
     let path = match cmd.intent {
-        .Edit(.NewProject(_, cwd)) => cwd.clone()
-        .Edit(.Move(cwd)) => cwd.clone()
+        .NewProject(_, cwd) => cwd.clone()
+        .Move(cwd) => cwd.clone()
         _ => return true
     }
     if path.is_empty() { return true }

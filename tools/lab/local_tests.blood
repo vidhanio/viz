@@ -60,7 +60,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
                     assert(pump(mut server, mut a, mut alice)? == .Snapshot)
                     assert(pump(mut server, mut b, mut bob)? == .Snapshot)
                     assert(alice.snapshot() == bob.snapshot())
-                    assert(alice.snapshot().targets.contains(target))
+                    assert(alice.snapshot().catalog.has_thread(target))
                     assert(alice.snapshot().turns.is_empty())
                     a.link.submit(first)?
                     assert(server.step(a.id, viz.contract.Timestamp { value: 9 })?)

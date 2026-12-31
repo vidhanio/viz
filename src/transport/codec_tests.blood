@@ -6,7 +6,7 @@ priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
     assert(decode(frame.view_of()[4..frame.len()])? == msg)
 }
 
-test "bad header, tags, incomplete fields and trailing bytes are malformed" {
+test "bad header, tags, incomplete fields, trailing bytes and oversized frames fail" {
     assert((try decode([])) is .Err(.Malformed))
     assert((try decode([0, 0, 0, 0])) is .Err(.Malformed))
     let good = encode(.Ask(.Subscribe))?
@@ -47,24 +47,24 @@ test "every request and response variant round-trips" {
     round_trip(.Answer(.Idle))?
 
     let intents: Vec<viz.contract.Intent> = [
-        .Create,
-        .Send("Go\n☃"),
-        .Send(""),
-        .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 }),
-        .Edit(.NewProject("Atlas", "/tmp/atlas")),
-        .Edit(.Start("Parent", .None)),
-        .Edit(.Start("Child", .Some(viz.contract.Thread { value: 10 }))),
-        .Edit(.Rename("Renamed")),
-        .Edit(.Move("/tmp/moved")),
-        .Edit(.Select(viz.contract.AgentSelection {
+        .NewProject("Atlas", "/tmp/atlas"),
+        .StartThread("Parent", .None),
+        .StartThread("Child", .Some(viz.contract.Thread { value: 10 })),
+        .StartThread("", .None),
+        .Rename("Renamed"),
+        .Move("/tmp/moved"),
+        .Select(viz.contract.AgentSelection {
             harness: .Some(viz.contract.HarnessName { value: "alpha" })
             model: .Some(viz.contract.ModelName { value: "m1" })
             effort: .Some(viz.contract.EffortLevel { value: "high" })
-        })),
-        .Edit(.Select(viz.contract.AgentSelection {})),
-        .Edit(.Archive),
-        .Edit(.Restore),
-        .Edit(.Delete(viz.contract.Revision { value: 55 })),
+        }),
+        .Select(viz.contract.AgentSelection {}),
+        .Archive,
+        .Restore,
+        .Delete(viz.contract.Revision { value: 55 }),
+        .Send("Go\n☃"),
+        .Send(""),
+        .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 }),
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
@@ -131,77 +131,89 @@ test "every request and response variant round-trips" {
     }
     round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 3 }, target: dest, turn: .None, catalog: .Some(catalog), agents: .Some(agents) })))?
     assert((try encode(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 0 }, target: dest, turn: .None })))) is .Err(.Malformed))
-    let zero_rev = pack_body(.Event(WireUpdate { machine: 1, revision: 0, target: WireTarget { project: 1, thread: 2 }, evicted: .None, turn: .None, catalog: .None, agents: .None }))
+    let zero_rev = pack_body(.Answer(.Event(viz.contract.Update { machine: viz.contract.Machine { value: 1 }, revision: viz.contract.Revision { value: 0 }, target: dest, turn: .None })))
     assert((try decode(zero_rev.view_of())) is .Err(.Malformed))
 }
 
-test "maximum snapshot fits and domain limits fail on encode and decode" {
+test "large prompts, outputs, and catalogs round-trip while structural limits fail" {
     let machine = viz.contract.Machine { value: 4 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
+
+    // 12 KB prompt and 12 KB output round-trip without hitting the old 1 KB ceiling.
+    let big = std.text.repeat("x", 12 * 1024)
+    round_trip(.Ask(.Submit(viz.contract.Command { machine, target: dest, id, intent: .Send(big.clone()) })))?
+    round_trip(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 1 }, target: dest,
+        turn: .Some(viz.contract.Turn {
+            target: dest, status: .Completed, output: big.clone(), diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC),
+            id, revision: viz.contract.Revision { value: 1 }, accepted_at: viz.contract.Timestamp { value: 1 }, prompt: big,
+        }),
+    })))?
+
+    // Catalogs with > 8 projects and > 8 threads round-trip cleanly.
     let s = viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: MAX_TURNS + 1 } }
     let catalog = viz.contract.Catalog {}
-    for i in 0..MAX_THREADS {
+    for i in 0..12 {
         let p = viz.contract.Project { value: i + 1 }
         let t = viz.contract.Target { project: p, thread: viz.contract.Thread { value: i + 2 } }
-        catalog.projects.push(viz.contract.Workspace { id: p, name: std.text.repeat("p", 128), cwd: std.text.repeat("/", 1024) })
-        catalog.threads.push(viz.contract.Conversation { target: t, title: std.text.repeat("t", 128), cwd: std.text.repeat("/", 1024) })
+        catalog.projects.push(viz.contract.Workspace { id: p, name: "proj-$i", cwd: "/tmp/p$i" })
+        catalog.threads.push(viz.contract.Conversation { target: t, title: "thread-$i", cwd: "/tmp/t$i" })
     }
     s.replace_catalog(catalog)
     for i in 0..MAX_TURNS {
-        let id = viz.contract.Operation { session: viz.contract.SessionId { value: i }, sequence: 8 }
-        s.turns.push(viz.contract.Turn { target: dest, output: std.text.repeat("o", 1024), diagnostic: std.text.repeat("d", 384), id, revision: viz.contract.Revision { value: i + 2 }, accepted_at: viz.contract.Timestamp { value: i + 9 }, prompt: std.text.repeat("x", MAX_PROMPT) })
+        let turn_id = viz.contract.Operation { session: viz.contract.SessionId { value: i }, sequence: 8 }
+        s.turns.push(viz.contract.Turn { target: dest, output: "out-$i", diagnostic: "", id: turn_id, revision: viz.contract.Revision { value: i + 2 }, accepted_at: viz.contract.Timestamp { value: i + 9 }, prompt: "p-$i" })
     }
     round_trip(.Answer(.Snapshot(s.clone())))?
 
-    let extra = s.turns[0].clone()
     let too_many_turns = s.clone()
-    too_many_turns.turns.push(extra.clone())
+    too_many_turns.turns.push(s.turns[0].clone())
     assert((try encode(.Answer(.Snapshot(too_many_turns)))) is .Err(.Limit))
 
-    let cmd = viz.contract.Command { machine, target: dest, id: extra.id, intent: .Send(std.text.repeat("x", MAX_PROMPT + 1)) }
-    assert((try encode(.Ask(.Submit(cmd)))) is .Err(.Limit))
-    let raw_prompt = pack_body(.Submit(WireCommand { id: WireOp { session: 1, sequence: 2 }, machine: 4, target: WireTarget { project: 5, thread: 6 }, intent: .Send(std.text.repeat("x", MAX_PROMPT + 1)) }))
-    assert((try decode(raw_prompt.view_of())) is .Err(.Limit))
-
-    let raw_name = pack_body(.Submit(WireCommand { id: WireOp { session: 1, sequence: 2 }, machine: 4, target: WireTarget { project: 5, thread: 6 }, intent: .Edit(.NewProject(std.text.repeat("n", MAX_PROMPT + 1), "/ok")) }))
+    let raw_name = pack_body(.Ask(.Submit(viz.contract.Command { id, machine, target: dest, intent: .NewProject(std.text.repeat("n", MAX_NAME + 1), "/ok") })))
     assert((try decode(raw_name.view_of())) is .Err(.Limit))
 
-    let raw_term = pack_body(.Read(WireQuery { scope: WireTarget { project: 1, thread: 2 }, term: std.text.repeat("q", 257), direction: .Before, cursor: 0, limit: 1 }))
+    let raw_term = pack_body(.Ask(.Read(viz.contract.Query { scope: dest, term: std.text.repeat("q", MAX_TERM + 1), direction: .Before, cursor: viz.contract.Cursor { value: 0 }, limit: 1 })))
     assert((try decode(raw_term.view_of())) is .Err(.Limit))
 
-    let bad_cat = wire_catalog(catalog)
-    bad_cat.projects.push(WireWorkspace { id: 99, name: "x", cwd: "/" })
-    let empty_agents = WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }
-    let empty_usage = WireUsageSnapshot { threads: [], quotas: [] }
-    let raw_cat = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: bad_cat, agents: empty_agents, usage: empty_usage, turns: [] }))
-    assert((try decode(raw_cat.view_of())) is .Err(.Limit))
-
-    let raw_cat_name = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: WireCatalog { projects: [WireWorkspace { id: 1, name: std.text.repeat("n", 129), cwd: "/" }], threads: [] }, agents: WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }, usage: WireUsageSnapshot { threads: [], quotas: [] }, turns: [] }))
+    let raw_cat_name = pack_body(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 1 },
+        catalog: viz.contract.Catalog { projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: std.text.repeat("n", MAX_NAME + 1), cwd: "/" }], threads: [] },
+    })))
     assert((try decode(raw_cat_name.view_of())) is .Err(.Limit))
 
-    let too_many_harnesses: Vec<WireHarness> = []
+    let too_many_harnesses: Vec<viz.contract.HarnessSpec> = []
     for i in 0..(viz.contract.MAX_HARNESSES + 1) {
-        too_many_harnesses.push(WireHarness { name: "h$i", acp_version: .None, models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 })
+        too_many_harnesses.push(viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "h$i" } })
     }
-    let raw_harnesses = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 1, thread: 1 }, evicted: .None, turn: .None, catalog: .None,
-        agents: .Some(WireAgentCatalog { default_harness: .None, harnesses: too_many_harnesses, presets: [] }) }))
+    let raw_harnesses = pack_body(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 1 }, target: dest, turn: .None,
+        agents: .Some(viz.contract.AgentCatalog { harnesses: too_many_harnesses }),
+    })))
     assert((try decode(raw_harnesses.view_of())) is .Err(.Limit))
 
-    let raw_bad_ver = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 1, thread: 1 }, evicted: .None, turn: .None, catalog: .None,
-        agents: .Some(WireAgentCatalog { default_harness: .None, harnesses: [WireHarness { name: "bad", acp_version: .Some(3), models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 }], presets: [] }) }))
+    let raw_bad_ver = pack_body(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 1 }, target: dest, turn: .None,
+        agents: .Some(viz.contract.AgentCatalog { harnesses: [viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "bad" }, acp_version: .Some(3) }] }),
+    })))
     assert((try decode(raw_bad_ver.view_of())) is .Err(.Malformed))
 
-    let raw_bad_sel = pack_body(.Submit(WireCommand { id: WireOp { session: 1, sequence: 2 }, machine: 4, target: WireTarget { project: 5, thread: 6 },
-        intent: .Edit(.Select(WireSelection { harness: .Some(std.text.repeat("h", viz.contract.MAX_AGENT_NAME + 1)), model: .None, effort: .None })) }))
+    let raw_bad_sel = pack_body(.Ask(.Submit(viz.contract.Command {
+        id, machine, target: dest,
+        intent: .Select(viz.contract.AgentSelection { harness: .Some(viz.contract.HarnessName { value: std.text.repeat("h", viz.contract.MAX_AGENT_NAME + 1) }) }),
+    })))
     assert((try decode(raw_bad_sel.view_of())) is .Err(.Limit))
 
-    let raw_diag = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None, agents: .None,
-        turn: .Some(WireTurn { target: WireTarget { project: 5, thread: 6 }, revision: 1, status: .Interrupted, output: "", diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC + 1), id: WireOp { session: 1, sequence: 1 }, accepted_at: 1, prompt: "" }) }))
+    let raw_diag = pack_body(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 1 }, target: dest,
+        turn: .Some(viz.contract.Turn {
+            target: dest, revision: viz.contract.Revision { value: 1 }, status: .Interrupted,
+            output: "", diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC + 1),
+            id, accepted_at: viz.contract.Timestamp { value: 1 }, prompt: "",
+        }),
+    })))
     assert((try decode(raw_diag.view_of())) is .Err(.Limit))
-
-    let raw_out = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None, agents: .None,
-        turn: .Some(WireTurn { target: WireTarget { project: 5, thread: 6 }, revision: 1, status: .Completed, output: std.text.repeat("o", viz.contract.MAX_OUTPUT + 1), diagnostic: "", id: WireOp { session: 1, sequence: 1 }, accepted_at: 1, prompt: "" }) }))
-    assert((try decode(raw_out.view_of())) is .Err(.Limit))
 }
 
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {
@@ -218,13 +230,11 @@ test "every truncated send, invalid utf8 and overflowing lengths fail decoding" 
     bad_utf8[bad_utf8.len() - 1] = 255
     assert((try decode(bad_utf8)) is .Err(.Malformed))
 
-    // Overflowing length prefix for Send string (u64.MAX as LEB128 varint).
     let overflow_str = frame.view_of()[4..(end - 2)].to_vec()
     for _ in 0..9 { overflow_str.push(255) }
     overflow_str.push(1)
     assert((try decode(overflow_str)) is .Err(.Malformed))
 
-    // Overflowing element count for Snapshot turns list (u64.MAX as LEB128 varint).
     let snap = encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 1 } })))?
     let overflow_vec = snap.view_of()[4..(snap.len() - 1)].to_vec()
     for _ in 0..9 { overflow_vec.push(255) }
@@ -247,16 +257,14 @@ test "page scope, directions, maximum entries and limit survive bind framing" {
         let kind = kinds[i % kinds.len()]
         page.entries.push(viz.contract.Entry {
             target: scope, turn: viz.contract.Revision { value: 8 }, entry: viz.contract.EntryPos { value: i }, cursor: viz.contract.Cursor { value: 24 + i }, kind,
-            project_name: std.text.repeat("p", 128), title: std.text.repeat("t", 128), text: std.text.repeat("x", 1024),
+            project_name: "proj", title: "title", text: "entry text $i",
         })
     }
     round_trip(.Answer(.Page(page.clone())))?
     let overflow = page.clone()
     overflow.entries.push(page.entries[0].clone())
-    assert((try encode(.Answer(.Page(overflow)))) is .Err(.Limit))
-    let raw_page = pack_body(.Page(WirePage { revision: 9, entries: Vec.filled(viz.contract.PAGE_SIZE + 1, WireEntry {
-        target: WireTarget { project: 1, thread: 2 }, project_name: "p", title: "t", turn: 1, entry: 1, cursor: 1, kind: .Prompt, text: "",
-    }) }))
+    assert((try encode(.Answer(.Page(overflow.clone())))) is .Err(.Limit))
+    let raw_page = pack_body(.Answer(.Page(overflow)))
     assert((try decode(raw_page.view_of())) is .Err(.Limit))
 }
 
@@ -266,30 +274,21 @@ test "usage snapshot round-trips and enforces bounds" {
     let usage = viz.contract.UsageSnapshot {
         threads: [
             viz.contract.ThreadUsageView {
-                target: dest,
-                revision: viz.contract.Revision { value: 4 },
-                input_tokens: 120,
-                output_tokens: 45,
-                currency: .Some("USD"),
-                amount: .Some("0.30"),
+                target: dest, revision: viz.contract.Revision { value: 4 },
+                input_tokens: 120, output_tokens: 45, currency: .Some("USD"), amount: .Some("0.30"),
             },
             viz.contract.ThreadUsageView {
                 target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 4 } },
                 revision: viz.contract.Revision { value: 5 },
-                input_tokens: 10,
-                output_tokens: 2,
-                currency: .None,
-                amount: .None,
+                input_tokens: 10, output_tokens: 2, currency: .None, amount: .None,
             },
         ],
         quotas: [
             viz.contract.QuotaView {
                 provider: "anthropic",
                 windows: [viz.contract.QuotaWindowView {
-                    name: "5h",
-                    used_basis_points: 6000,
-                    resets_at: viz.contract.Timestamp { value: 10800000000000 },
-                    ahead_of_pace: true,
+                    name: "5h", used_basis_points: 6000,
+                    resets_at: viz.contract.Timestamp { value: 10800000000000 }, ahead_of_pace: true,
                 }],
                 checked_at: .Some(viz.contract.Timestamp { value: 1000000000 }),
                 last_error: .Some("rate limited"),
@@ -298,7 +297,6 @@ test "usage snapshot round-trips and enforces bounds" {
     }
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 5 }, usage })))?
 
-    // Too many thread usage entries fail encode and decode.
     let too_many_threads = viz.contract.UsageSnapshot {
         threads: Vec.filled(viz.contract.MAX_THREAD_USAGE + 1, viz.contract.ThreadUsageView {
             target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 0, output_tokens: 0,
@@ -306,13 +304,11 @@ test "usage snapshot round-trips and enforces bounds" {
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_threads })))) is .Err(.Limit))
 
-    // Too many quota providers fail encode.
     let too_many_providers = viz.contract.UsageSnapshot {
         quotas: Vec.filled(viz.contract.MAX_QUOTA_PROVIDERS + 1, viz.contract.QuotaView { provider: "p" }),
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_providers })))) is .Err(.Limit))
 
-    // Too many windows fail encode.
     let too_many_windows = viz.contract.UsageSnapshot {
         quotas: [viz.contract.QuotaView {
             provider: "p",
@@ -323,13 +319,11 @@ test "usage snapshot round-trips and enforces bounds" {
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_windows })))) is .Err(.Limit))
 
-    // Oversized strings fail encode and decode.
     let long_err = viz.contract.UsageSnapshot {
         quotas: [viz.contract.QuotaView { provider: "p", last_error: .Some(std.text.repeat("e", viz.contract.MAX_USAGE_TEXT + 1)) }],
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: long_err })))) is .Err(.Limit))
 
-    // Half-specified cost (currency without amount) is malformed.
     let half_cost = viz.contract.UsageSnapshot {
         threads: [viz.contract.ThreadUsageView {
             target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 1, output_tokens: 1,
@@ -338,19 +332,14 @@ test "usage snapshot round-trips and enforces bounds" {
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: half_cost })))) is .Err(.Malformed))
 
-    // Basis points above 10000 is malformed on decode.
-    let empty_cat = WireCatalog { projects: [], threads: [] }
-    let empty_agents = WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }
-    let bad_bp = pack_body(.Snapshot(WireSnapshot {
-        machine: 1, revision: 1, catalog: empty_cat, agents: empty_agents, turns: [],
-        usage: WireUsageSnapshot {
-            threads: [],
-            quotas: [WireQuota {
+    let bad_bp = pack_body(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 1 },
+        usage: viz.contract.UsageSnapshot {
+            quotas: [viz.contract.QuotaView {
                 provider: "p",
-                windows: [WireQuotaWindow { name: "5h", used_basis_points: 10001, resets_at: 1, ahead_of_pace: true }],
-                checked_at: .None, last_error: .None,
+                windows: [viz.contract.QuotaWindowView { name: "5h", used_basis_points: 10001, resets_at: viz.contract.Timestamp { value: 1 }, ahead_of_pace: true }],
             }],
         },
-    }))
+    })))
     assert((try decode(bad_bp.view_of())) is .Err(.Malformed))
 }

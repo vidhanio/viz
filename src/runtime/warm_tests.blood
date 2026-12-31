@@ -112,12 +112,12 @@ test "bound-warm-sessions" {
 test "warm pool output is strictly bounded on UTF-8 boundaries" {
     let t = warm_target(1, 1)
     let pool = WarmPool.new(WarmLimits.from_durations(std.time.seconds(30), 2, 2))
-    let chunk = std.text.repeat("a", viz.contract.MAX_OUTPUT - 1)
+    let chunk = std.text.repeat("a", MAX_BG_OUTPUT - 1)
     pool.push_warm_output(t, chunk)
     pool.push_warm_output(t, "☃☃")
     let out = pool.take_warm_output(t)
-    assert out.len() <= viz.contract.MAX_OUTPUT
-    assert out.len() == viz.contract.MAX_OUTPUT - 1
+    assert out.len() <= MAX_BG_OUTPUT
+    assert out.len() == MAX_BG_OUTPUT - 1
     assert out.is_char_boundary(out.len())
 }
 

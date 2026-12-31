@@ -42,10 +42,10 @@ Enforced by Blood manifests and [tools/check-boundaries.py](tools/check-boundari
 
 | Path & Package | Allowed App Deps | Caps | Owns |
 | --- | --- | --- | --- |
-| `src/contract` (`viz.contract`) | None | `[]` | Pure domain newtypes and shared values (serialization-free) |
+| `src/contract` (`viz.contract`) | None | `[]` | Pure domain newtypes and shared `@derive(bind.Pack)` values |
 | `src/server` (`viz.server`) | Contract | `[]` | Pure decisions, `Plan`/`DeliveryPlan`, queue/steering/lifecycle rules |
 | `src/client` (`viz.client`) | Contract | `[]` | Public client API, pure projection, reconciliation, resync/retry policy |
-| `src/transport` (`viz.transport`) | Contract | `[]` | Private `bind.Pack` wire DTOs, framing, limits, Unix socket & SSH streams |
+| `src/transport` (`viz.transport`) | Contract | `[]` | Framing, limits, `bind.Pack` over `viz.contract`, Unix socket & SSH streams |
 | `src/runtime` (`viz.runtime`) | Server, Contract, Transport, `acp` | Host subset | Persistent SQLite (`sql.Db`), locks, ACP workers, Git, blobs, timers, connectors |
 | `src/connection` (`viz.connection`) | Client, Contract, Transport | `[]` | Client connection driver delivering replies and ordered events |
 | `src/cli` (`viz.cli`) | Client, Connection | `[]` | Unified `@derive(cli.Command)` tree, `cli.Value` parsers, formatting, exit codes |

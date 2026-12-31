@@ -1,60 +1,65 @@
 namespace viz.contract
 
-pub const MAX_OUTPUT: u64 = 1024
-pub const MAX_DIAGNOSTIC: u64 = 384
+pub const MAX_DIAGNOSTIC: u64 = 4096
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Machine { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct StoreId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Project { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Thread { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct SessionId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Revision { pub value: u64 }
 
 pub fn Revision.next(r: Revision) -> Revision {
     Revision { value: r.value + 1 }
 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct EntryPos { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Cursor { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Timestamp { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash)
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Target {
     pub project: Project
     pub thread: Thread
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, bind.Pack)
 pub struct Operation {
     pub session: SessionId
     pub sequence: u64
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub enum Intent {
-    Create
-    Edit(Edit)
+    NewProject(str, str)
+    StartThread(str, Option<Thread>)
+    Rename(str)
+    Move(str)
+    Archive
+    Restore
+    Delete(Revision)
+    Select(AgentSelection)
     Send(str)
     Stop(Operation)
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Command {
     pub id: Operation
     pub machine: Machine
@@ -62,7 +67,7 @@ pub struct Command {
     pub intent: Intent
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Refusal {
     WrongMachine
     AlreadyCreated
@@ -76,23 +81,34 @@ pub enum Refusal {
     Capacity
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 pub enum Decision {
     Accepted(Revision)
     Refused(Refusal)
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Reply {
     pub allocated: Option<Target> = .None
     pub command: Command
     pub result: Decision
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Status { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
 
-@derive(Eq)
+pub fn Status.as_str(s: Status) -> str {
+    match s {
+        .Accepted => "accepted"
+        .Running => "running"
+        .Stopping => "stopping"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+    }
+}
+
+@derive(Eq, bind.Pack)
 pub struct Turn {
     pub target: Target
     pub status: Status = .Accepted
@@ -104,18 +120,17 @@ pub struct Turn {
     pub accepted_at: Timestamp
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub agents: AgentCatalog = AgentCatalog {}
     pub usage: UsageSnapshot = UsageSnapshot {}
     pub machine: Machine
     pub revision: Revision = Revision { value: 0 }
-    pub targets: Vec<Target> = []
     pub turns: Vec<Turn> = []
 }
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub struct Update {
     pub evicted: Option<Operation> = .None
     pub catalog: Option<Catalog> = .None

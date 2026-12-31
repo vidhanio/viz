@@ -287,13 +287,13 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
         id: viz.contract.Operation { session: sid, sequence: 1 }
         machine
         target: t1
-        intent: .Edit(.Start("Parent", .None))
+        intent: .StartThread("Parent", .None)
     }).is_some())
     assert(commit_cmd(mut s, viz.contract.Command {
         id: viz.contract.Operation { session: sid, sequence: 2 }
         machine
         target: t2
-        intent: .Edit(.Start("Child", .Some(t1.thread)))
+        intent: .StartThread("Child", .Some(t1.thread))
     }).is_some())
 
     let usd = Currency.parse("USD")?
@@ -330,7 +330,7 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
         id: viz.contract.Operation { session: sid, sequence: 3 }
         machine
         target: t2
-        intent: .Edit(.Delete(del_rev))
+        intent: .Delete(del_rev)
     }).is_some())
 
     assert(s.snapshot().usage.threads.len() == 1)

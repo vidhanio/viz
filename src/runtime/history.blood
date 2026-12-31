@@ -38,19 +38,15 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
     let project = "${resolved.project.value}"
     let thread = "${resolved.thread.value}"
     match cmd.intent {
-        .Create => {
-            let title = "Thread $thread"
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $title, NULL, NULL, 0, 0)")?
-        }
-        .Edit(.NewProject(name, cwd)) => {
+        .NewProject(name, cwd) => {
             let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, deleted) VALUES($project, $name, $cwd, 0)")?
         }
-        .Edit(.Start(title, parent)) => {
+        .StartThread(title, parent) => {
             let resolved_title = if title.is_empty() { "Thread $thread" } else { title.clone() }
             let parent_id: Option<str> = if parent is .Some(p) { .Some("${p.value}") } else { .None }
             let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 0, 0)")?
         }
-        .Edit(.Rename(name)) => {
+        .Rename(name) => {
             let n = if resolved.thread.value == 0 {
                 tx.exec(sql"UPDATE projects SET name=$name WHERE id=$project AND deleted=0")?
             } else {
@@ -58,7 +54,7 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
             }
             if n != 1 { fail .Decode }
         }
-        .Edit(.Move(cwd)) => {
+        .Move(cwd) => {
             let n = if resolved.thread.value == 0 {
                 tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$project AND deleted=0")?
             } else {
@@ -67,7 +63,7 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
             }
             if n != 1 { fail .Decode }
         }
-        .Edit(.Select(_)) => {
+        .Select(_) => {
             let .Some(sel) = resolved_sel else { fail .Decode }
             let h: Option<str> = if sel.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
             let m: Option<str> = if sel.model is .Some(v) { .Some(v.value.clone()) } else { .None }
@@ -75,15 +71,15 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
             let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$thread AND project_id=$project AND deleted=0")?
             if n != 1 { fail .Decode }
         }
-        .Edit(.Archive) => {
+        .Archive => {
             let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
             if n != 1 { fail .Decode }
         }
-        .Edit(.Restore) => {
+        .Restore => {
             let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$thread AND project_id=$project AND deleted=0")?
             if n != 1 { fail .Decode }
         }
-        .Edit(.Delete(_)) => {
+        .Delete(_) => {
             if resolved.thread.value == 0 {
                 let n = tx.exec(sql"UPDATE projects SET deleted=1 WHERE id=$project AND deleted=0")?
                 if n != 1 { fail .Decode }
@@ -123,7 +119,7 @@ fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<vi
             let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
         }
         .Stop(id) => set_entry_kind(mut tx, id, .Stopping, "")?
-        .Edit(.Delete(_)) => {
+        .Delete(_) => {
             let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
             let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
             let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?

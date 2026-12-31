@@ -3,7 +3,7 @@ namespace viz.cli
 priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
     match prompt {
         .Stdin => {
-            let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
+            let value: Option<str> = try std.sys.Stdio.read_all_bytes(viz.client.MAX_PROMPT_BYTES)?.to_str()
             let .Some(read) = value else { fail .Refused }
             if read.is_empty() { fail .Refused }
             read

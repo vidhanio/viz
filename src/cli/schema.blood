@@ -82,7 +82,7 @@ pub enum Action {
         at: Option<PositiveId>
         @cli.Command(value_name: "TURN", conflicts: "before after at", help: "Read entries for acceptance revision TURN")
         turn: Option<PositiveId>
-        @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-48)")
+        @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-200)")
         limit: Option<PageLimit>
         @cli.Command(help: "Emit entries as a JSON array")
         json: bool
@@ -97,7 +97,7 @@ pub enum Action {
         project: Option<TargetRef>
         @cli.Command(value_name: "CURSOR", help: "Continue strictly before global search CURSOR (0 starts fresh)")
         before: Option<CursorArg>
-        @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-48, default 24)")
+        @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-200, default 24)")
         limit: Option<PageLimit>
         @cli.Command(help: "Emit matches as a JSON array")
         json: bool

@@ -90,7 +90,7 @@ priv fn Run.history(r: Run, snapshot: viz.contract.Snapshot, revision: u64, slot
     for i in 0..slots.len() {
         let cmd = r.commands.get(slots[i])?
         let turn = snapshot.turns[i]
-        expect("history target", true, snapshot.targets.contains(cmd.target))?
+        expect("history target", true, snapshot.catalog.has_thread(cmd.target))?
         expect("history session", cmd.id.session.value, turn.id.session.value)?
         expect("history sequence", cmd.id.sequence, turn.id.sequence)?
         let .Send(prompt) = cmd.intent else {
@@ -181,7 +181,7 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         .ExpectServer(revision, slots) => {
             expect("viz.server.commit updates", revision, r.updates.len())?
             let snapshot = r.state.snapshot()
-            expect("viz.server.commit target", true, snapshot.targets.contains(target))?
+            expect("viz.server.commit target", true, snapshot.catalog.has_thread(target))?
             r.history(snapshot, revision, slots)?
         }
         .ExpectAcceptances(slot, count) => {

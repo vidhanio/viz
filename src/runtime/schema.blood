@@ -5,7 +5,6 @@ namespace viz.runtime
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
 priv const SCHEMA_FORMAT: u64 = 3
 priv const MIGRATION_NAME: str = "viz_relational_v3"
-priv const MAX_RECEIPTS: u64 = 4096
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -53,7 +52,7 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('create','send','stop','new-project','start','rename','move','select','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('send','stop','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
@@ -98,7 +97,6 @@ CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_row
 
 @derive(Copy, Eq)
 priv enum ReceiptIntent {
-    Create
     Send
     Stop
     NewProject
@@ -113,7 +111,6 @@ priv enum ReceiptIntent {
 
 fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
     match i {
-        .Create => "create"
         .Send => "send"
         .Stop => "stop"
         .NewProject => "new-project"
@@ -129,7 +126,6 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
 
 fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
     match text {
-        "create" => .Create
         "send" => .Send
         "stop" => .Stop
         "new-project" => .NewProject
