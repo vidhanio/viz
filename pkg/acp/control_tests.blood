@@ -225,3 +225,23 @@ test "v2 control operations use modern methods, type tags, tool/terminal cancel,
     let req_id = RequestId { value: request.id.as_i64() ?? 0 }
     assert (try c2.receive(err_resp(req_id, -32022, "unsupported")?)) is .Err(.Unsupported)
 }
+
+test "resume session-loss errors surface as SessionLost and keep client Ready" {
+    let c = Client.new()
+    let _ = init_with_caps(mut c, .V2, "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}")?
+    let resume = c.open("/work", .Some(SessionId { value: "missing" }))?
+    assert req_method(resume)? == "session/resume"
+    assert (try c.receive(err_resp(RequestId { value: 2 }, -32002, "resource not found")?)) is .Err(.SessionLost)
+    // Client remains Ready so a fresh session/new can be opened on the same stream.
+    let fresh = c.open("/work")?
+    assert req_method(fresh)? == "session/new"
+    assert c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s-new\"}")?)? == .Opened(SessionId { value: "s-new" })
+
+    // Session-specific -32602 also maps to SessionLost, while generic -32602 stays Refused.
+    let c2 = Client.new()
+    let _ = init_with_caps(mut c2, .V1, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}")?
+    let _ = c2.open("/work", .Some(SessionId { value: "expired" }))?
+    assert (try c2.receive(err_resp(RequestId { value: 2 }, -32602, "Unknown session id")?)) is .Err(.SessionLost)
+    let _ = c2.open("/work", .Some(SessionId { value: "bad" }))?
+    assert (try c2.receive(err_resp(RequestId { value: 3 }, -32602, "invalid cwd")?)) is .Err(.Refused)
+}

@@ -255,7 +255,11 @@ def exercise(root, version):
         cli("thread", "restore", "5")
         cli("send", "Child", "continue")
         assert last_directory() == new
-        assert cli("show", "Child") == before + "> continue\nstarted continue\n[completed]\n"
+        child_after = cli("show", "Child")
+        assert child_after.startswith(before + "> continue\nstarted ")
+        assert "Atlas child %_" in child_after[len(before):]
+        assert "## Original Goal" in child_after[len(before):]
+        assert "## Next Request\ncontinue\n[completed]\n" in child_after[len(before):]
         # CLI rejects --limit 49 at parse time via PageLimit (exit 2).
         cli("show", "Child", "--limit", "49", status=2)
         # VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
@@ -279,10 +283,11 @@ def exercise(root, version):
         # Check auto-assigned IDs continue cleanly after deleting temp VIZ_THREAD children.
         next_auto_after_env = env_root["thread"] + 1
         hits = data("search", "%_", "--project", "Atlas", "--json")
-        assert [h["kind"] for h in hits] == ["assistant", "prompt"]
+        # Turn 2 after project move also echoed the handoff containing "Atlas child %_".
+        assert [h["kind"] for h in hits] == ["assistant", "assistant", "prompt"]
         assert data("search", "%_", "--before", "0", "--limit", "1", "--json") == hits[:1]
         assert all(h["title"] == "Child" and h["name"] == "Atlas" for h in hits)
-        assert data("search", "%_", "--before", str(hits[0]["cursor"]), "--limit", "1", "--json") == hits[1:]
+        assert data("search", "%_", "--before", str(hits[0]["cursor"]), "--limit", "1", "--json") == hits[1:2]
         assert not data("search", "%_", "--thread", "Parent", "--json")
         assert not data("search", "' OR 1=1 --", "--json")
         # delete-with-clear-consequences. Human preview includes confirm command.
@@ -444,9 +449,18 @@ def exercise_multi_harness(root):
         assert launches()[-1][0] == "alpha"
 
         # Change model mid-turn: active stays on m1 while next updates to m2 and keeps effort high.
-        # Also confirm unpinned alpha auto-negotiated ACP v2 and recorded it via discovery.
+        # Also confirm unpinned alpha auto-negotiated ACP v2 and merged advertised configOptions.
         after_start = data("harnesses", "--json")
         assert [(h["name"], h["acp_version"]) for h in after_start["harnesses"]] == [("alpha", 2), ("beta", 1)]
+        alpha_info = next(h for h in after_start["harnesses"] if h["name"] == "alpha")
+        assert "medium" in alpha_info["efforts"], alpha_info
+        discovered_models = data("models", "--harness", "alpha", "--json")
+        assert [(m["model"], m["default"]) for m in discovered_models] == [
+            ("m1", True),
+            ("m2", False),
+            ("script-default", False),
+            ("script-fast", False),
+        ], discovered_models
         updated = data("thread", "set", tid, "--model", "m2", "--json")
         assert updated["active"] == {"harness": "alpha", "model": "m1", "effort": "high"}
         assert updated["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}
@@ -465,10 +479,30 @@ def exercise_multi_harness(root):
         assert switched["next"] == {"harness": "beta", "model": None, "effort": "high"}
         until(lambda: not alive(alpha_pid), "alpha worker survived harness switch")
 
-        # Next turn launches beta and speaks ACP v1.
-        assert cli("send", tid, "protocol") == "started v1 new\n"
+        # First turn on beta receives structured handoff context over the ACP wire,
+        # while the persisted transcript prompt remains clean.
+        beta_first = cli("send", tid, "protocol")
+        assert "Reason: harness switch" in beta_first and "From: alpha" in beta_first and "To: beta" in beta_first, beta_first
+        assert "## Original Goal" in beta_first and "hold" in beta_first and "## Next Request\nprotocol" in beta_first, beta_first
         assert launches()[-1][0] == "beta"
         assert launches()[-1][1] != alpha_pid
+        assert "> protocol\n" in cli("show", tid) and "> ## Handoff" not in cli("show", tid)
+
+        # Second turn on beta reuses its warm v1 session without duplicating handoff.
+        assert cli("send", tid, "protocol") == "started v1 new\n"
+
+        # Switch back to alpha: resumes alpha's saved v2 session cleanly without duplicating handoff.
+        cli("thread", "set", tid, "--harness", "alpha")
+        assert cli("send", tid, "protocol") == "started v2 resume\n"
+        assert launches()[-1][0] == "alpha"
+
+        # Switch back to beta again: cold-loads beta's saved v1 session cleanly without handoff.
+        cli("thread", "set", tid, "--harness", "beta")
+        assert cli("send", tid, "protocol") == "started v1 load\n"
+        assert launches()[-1][0] == "beta"
+
+        # Return to alpha before simulating session loss on alpha.
+        cli("thread", "set", tid, "--harness", "alpha")
 
         # viz run accepts --harness/--model/--effort flags.
         run_beta = data("run", "protocol", "--harness", "beta", "--model", "b1", "--json")
@@ -486,6 +520,86 @@ def exercise_multi_harness(root):
             if alive(pid):
                 raise AssertionError(f"child {pid} survived shutdown")
 
+    # Simulate session loss for alpha in SQLite, restart, and verify SessionLost recovery
+    # clears the stale row, opens a fresh session, and sends structured handoff context.
+    db = state / "viz.db"
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE sessions SET session_id='missing-session' WHERE thread_id=? AND program=?", (tid, str(alpha)))
+    con.close()
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "multi-harness restart socket")
+        recovered = cli("send", tid, "after loss")
+        assert "Reason: session lost" in recovered and "## Original Goal" in recovered and "hold" in recovered, recovered
+        assert "## Next Request\nafter loss" in recovered, recovered
+        with sqlite3.connect(db) as con:
+            row = con.execute("SELECT session_id FROM sessions WHERE thread_id=? AND program=?", (tid, str(alpha))).fetchone()
+        con.close()
+        assert row == ("s",), row
+        # Subsequent turn reuses the freshly opened warm session cleanly.
+        assert cli("send", tid, "protocol") == "started v2 new\n"
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+        for _, pid in launches():
+            if alive(pid):
+                raise AssertionError(f"child {pid} survived shutdown")
+
+
+def exercise_warm_lru(root):
+    viz = Path("target/bin/viz").resolve(strict=True)
+    agent = viz.with_name("scripted-agent").resolve(strict=True)
+    state = root / "private"
+    config = root / "config.toml"
+    sock = state / "viz.sock"
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], VIZ_STATE=str(state),
+               VIZ_CONFIG=str(config), XDG_STATE_HOME=str(root / "state"),
+               XDG_CONFIG_HOME=str(root / "config"))
+    harness = root / "agent"
+    harness.write_text(f'#!{shutil.which("bash")}\necho "$$" >> "$HOME/pids"\nexec "{agent}"\n')
+    harness.chmod(0o700)
+    config.write_text(
+        "harness = " + json.dumps(str(harness)) + "\n"
+        "[warm]\nidle_ttl_ms = 300000\nmax_idle = 1\nmax_background = 1\n"
+    )
+
+    def cli(*args):
+        result = sp.run([viz, *args], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert result.returncode == 0, (args, result)
+        assert not result.stderr, (args, result)
+        return result.stdout
+
+    def pids():
+        f = root / "pids"
+        return [int(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "warm lru server socket")
+        t1 = cli("thread", "create").strip()
+        t2 = cli("thread", "create").strip()
+        assert cli("send", t1, "first") == "started first\n"
+        pid1 = pids()[-1]
+        assert alive(pid1)
+        # Running a turn on thread 2 exceeds max_idle=1 and evicts thread 1's idle worker.
+        assert cli("send", t2, "second") == "started second\n"
+        pid2 = pids()[-1]
+        assert pid2 != pid1
+        until(lambda: not alive(pid1), "evicted idle worker A survived LRU eviction")
+        assert alive(pid2)
+        # Returning to thread 1 launches a new worker and evicts thread 2's idle worker.
+        assert cli("send", t1, "protocol") == "started v2 resume\n"
+        pid3 = pids()[-1]
+        assert pid3 != pid1 and pid3 != pid2
+        until(lambda: not alive(pid2), "evicted idle worker B survived LRU eviction")
+        assert alive(pid3)
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+        for pid in pids():
+            if alive(pid):
+                raise AssertionError(f"child {pid} survived shutdown")
+
 
 for version in (1, 2):
     with tempfile.TemporaryDirectory(prefix="viz-") as directory:
@@ -494,4 +608,8 @@ for version in (1, 2):
 
 with tempfile.TemporaryDirectory(prefix="viz-multi-") as directory:
     exercise_multi_harness(Path(directory))
-print("Multi-harness and mid-turn selection process checks passed")
+print("Multi-harness, handoff, session recovery, and configOptions process checks passed")
+
+with tempfile.TemporaryDirectory(prefix="viz-warm-") as directory:
+    exercise_warm_lru(Path(directory))
+print("Warm-session LRU eviction process checks passed")

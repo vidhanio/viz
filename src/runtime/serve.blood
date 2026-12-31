@@ -22,24 +22,127 @@ priv fn Runtime.recover(mut r: Runtime) needs { sql.Db } fails { Error } {
 priv struct DispatchJob {
     priv target: viz.contract.Target
     priv id: viz.contract.Operation
+    priv revision: viz.contract.Revision
     priv cwd: str
     priv program: str
+    priv harness_name: str
     priv pinned: Option<acp.Version>
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Settings, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
+priv fn harness_name_for_program(settings: Settings, program: str) -> Option<str> {
+    for name in settings.endpoints.keys_view() {
+        if settings.endpoints.get_view(name) is .Some(ep) && ep.program == program {
+            return .Some(name.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn close_retired(mut workers: Vec<Worker>, retired: [Retired]) needs { std.sys.Process } {
+    for r in retired {
+        let found = workers.len_linear()
+        for i in 0..workers.len_linear() {
+            if workers[i].target == r.target { found = i }
+        }
+        if found < workers.len_linear() {
+            if (try workers.swap_remove(found)) is .Ok(stale) {
+                Worker.close(move stale)
+            }
+        }
+    }
+}
+
+priv const MAX_HANDOFF_TURNS: u64 = 4
+priv const MAX_DIGEST_FIELD_BYTES: u64 = 72
+
+priv fn compact_field(text: str, limit: u64) -> str {
+    let single = text.replace("\r", " ").replace("\n", " ")
+    let trimmed = single.trim()
+    if trimmed.len() <= limit { return trimmed.clone() }
+    let marker = "..."
+    if limit <= marker.len() {
+        return trimmed[0..trimmed.floor_char_boundary(limit)].clone()
+    }
+    let body = trimmed[0..trimmed.floor_char_boundary(limit - marker.len())].clone()
+    "$body$marker"
+}
+
+priv fn compact_turns(turns: [TurnDigest]) -> Vec<TurnDigest> {
+    let start = if turns.len() > MAX_HANDOFF_TURNS { turns.len() - MAX_HANDOFF_TURNS } else { 0u64 }
+    let out: Vec<TurnDigest> = []
+    for i in start..turns.len() {
+        let t = turns[i]
+        out.push(TurnDigest {
+            revision: t.revision,
+            prompt: compact_field(t.prompt, MAX_DIGEST_FIELD_BYTES),
+            reply: compact_field(t.reply, MAX_DIGEST_FIELD_BYTES),
+            status: t.status,
+        })
+    }
+    out
+}
+
+priv fn build_wire_prompt(
+    target: viz.contract.Target,
+    revision: viz.contract.Revision,
+    prompt: str,
+    reason: HandoffReason,
+    from_harness: Option<str>,
+    to_harness: str,
+) -> str needs { sql.Db } {
+    let overhead: u64 = 18
+    if prompt.starts_with("/") || prompt.len() + overhead >= acp.MAX_INPUT {
+        return prompt.clone()
+    }
+    let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision) else {
+        return prompt.clone()
+    }
+    if recent_turns.is_empty() { return prompt.clone() }
+    let max_bytes = std.num.min(4096u64, acp.MAX_INPUT - prompt.len() - overhead)
+    let summary = build_handoff(HandoffInput {
+        reason,
+        from_harness: from_harness.clone(),
+        to_harness: to_harness.clone(),
+        original_goal,
+        recent_turns: compact_turns(recent_turns.view_of()),
+        changed_files: [],
+        command_outcomes: [],
+        max_bytes,
+    })
+    let composed = compose_prompt(.Some(summary), prompt)
+    if composed.len() > acp.MAX_INPUT { return prompt.clone() }
+    composed
+}
+
+priv fn build_warm_wire_prompt(warm_out: str, wire_prompt: str) -> str {
+    if warm_out.is_empty() || wire_prompt.starts_with("/") { return wire_prompt.clone() }
+    let combined = "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
+    if combined.len() > acp.MAX_INPUT { return wire_prompt.clone() }
+    combined
+}
+
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
         for target in s.targets {
             let .Some(id) = r.store.state.next_work(target) else { continue }
+            let revision = for t in s.turns {
+                if t.id == id { break t.revision }
+            } else {
+                viz.contract.Revision { value: 0 }
+            }
             let sel = for t in s.catalog.threads {
                 if t.target == target { break t.next_selection.clone() }
             } else {
                 viz.contract.AgentSelection {}
             }
             let ep = settings.resolve_endpoint(sel)?
-            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target), program: ep.program, pinned: ep.version })
+            let harness_name = match s.agents.effective_harness(sel) {
+                .Some(h) => h.value.clone()
+                .None => ep.program.clone()
+            }
+            ready.push(DispatchJob { target, id, revision, cwd: s.catalog.directory(target), program: ep.program, harness_name, pinned: ep.version })
         }
     }
     for item in ready {
@@ -53,42 +156,64 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Set
         if index < workers.len_linear() {
             let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
             if workers[index].program != item.program || version_mismatch {
+                let _ = pool.retire(item.target, .Stopped)
                 let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
                 Worker.close(move stale)
                 index = workers.len_linear()
             }
         }
+        let warm_out = pool.take_warm_output(item.target)
+        let wire_prompt = prompt.clone()
         if index == workers.len_linear() {
             let offer = item.pinned ?? acp.Version.V2
             let .Ok(saved) = try previous(item.target, item.program, item.cwd) else { fail .Storage }
+            if saved.is_none() {
+                let other_prog: Option<str> = match try latest_session_program(item.target, item.program) {
+                    .Ok(p) => p
+                    .Err(_) => .None
+                }
+                let from_harness: Option<str> = match other_prog {
+                    .Some(prog) => .Some(harness_name_for_program(settings, prog) ?? prog)
+                    .None => .None
+                }
+                let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
+                wire_prompt = build_wire_prompt(item.target, item.revision, prompt, reason, from_harness, item.harness_name)
+            }
             let .Ok(worker) = try Worker.launch(item.target, item.program, item.cwd, offer, move saved) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
                 continue
             }
             workers.push_linear(move worker)
         }
-        if (try Worker.begin(mut workers[index], job, prompt, now)).is_err() {
+        wire_prompt = build_warm_wire_prompt(warm_out, wire_prompt)
+        if (try Worker.begin(mut workers[index], job, wire_prompt, now)).is_err() {
             r.progress(job, .Interrupted("cannot begin prompt"))?
+            let _ = pool.retire(item.target, .Stopped)
             let .Ok(failed) = try workers.swap_remove(index) else { fail .Unavailable }
             Worker.close(move failed)
+        } else {
+            pool.mark_active(item.target, now)
         }
     }
 }
 
-priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settings, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
+priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
+    let to_close: Vec<Retired> = []
     let count = workers.len_linear()
     for n in 0..count {
         // Visit each original slot in reverse, including when one is retired.
         let index = count - 1 - n
         let active = workers[index].active
         let dest = workers[index].target
-        let retire = false
+        let retire_reason: Option<RetireReason> = .None
         let turn: Option<viz.contract.Turn> = .None
         {
             let s = r.snapshot_view()
             if active.is_none() {
-                if !s.targets.contains(dest) || s.catalog.directory(dest) != workers[index].cwd {
-                    retire = true
+                if !s.targets.contains(dest) {
+                    retire_reason = .Some(.Deleted)
+                } else if s.catalog.directory(dest) != workers[index].cwd {
+                    retire_reason = .Some(.Moved)
                 } else {
                     let sel = for t in s.catalog.threads {
                         if t.target == dest { break t.next_selection.clone() }
@@ -98,7 +223,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
                     if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
                         let version_mismatch = if ep.version is .Some(pv) { pv != workers[index].version } else { false }
                         if ep.program != workers[index].program || version_mismatch {
-                            retire = true
+                            retire_reason = .Some(.Stopped)
                         }
                     }
                 }
@@ -108,7 +233,8 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
                 }
             }
         }
-        if retire {
+        if retire_reason is .Some(reason) {
+            let _ = pool.retire(dest, reason)
             let .Ok(retired) = try workers.swap_remove(index) else { fail .Unavailable }
             Worker.close(move retired)
             continue
@@ -127,6 +253,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
             }
         }
         if !failure.is_empty() {
+            let _ = pool.retire(dest, .Stopped)
             let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
             defer Worker.close(move dead)
             if active is .Some(job) {
@@ -134,20 +261,140 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
                 let end = message.floor_char_boundary(std.num.min(message.len(), viz.contract.MAX_DIAGNOSTIC))
                 r.progress(job, .Interrupted(message[0..end].clone()))?
             }
-        } else if event is .Some(change) {
+            continue
+        }
+        if Worker.take_config(mut workers[index]) is .Some(opts) {
+            r.record_discovered_version(dest, protocol_number(workers[index].version), opts.view_of())
+        }
+        let bg = Worker.take_bg(mut workers[index])
+        if !bg.is_empty() {
+            pool.push_warm_output(dest, bg)
+            if active.is_none() {
+                for retired in pool.mark_background(dest, now) { to_close.push(retired) }
+            }
+        }
+        if Worker.take_session_lost(mut workers[index]) {
+            let .Some(job) = active else { fail .Unavailable }
+            let .Some(t) = turn else { fail .Unavailable }
+            let .Ok(_) = try delete_session(dest, workers[index].program) else { fail .Storage }
+            let to_harness = harness_name_for_program(settings, workers[index].program) ?? workers[index].program.clone()
+            let wire_prompt = build_wire_prompt(dest, t.revision, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
+            if (try Worker.reopen_fresh(mut workers[index], wire_prompt, now)).is_err() {
+                let _ = pool.retire(dest, .Stopped)
+                let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
+                defer Worker.close(move dead)
+                r.progress(job, .Interrupted("session recovery failed"))?
+            }
+            continue
+        }
+        if event is .Some(change) {
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
                 r.record_progress(job, change, .Some(binding.clone()))?
-                r.record_discovered_version(dest, discovered_ver)
+                r.record_discovered_version(dest, discovered_ver, workers[index].protocol.offers.config_options.view_of())
             } else { r.progress(job, change)? }
-            if change is .Completed | .Cancelled { workers[index].active = .None }
+            if change is .Completed | .Cancelled {
+                workers[index].active = .None
+                for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
+            }
+        }
+    }
+    if !to_close.is_empty() {
+        close_retired(mut workers, to_close.view_of())
+    }
+}
+
+priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>, limit: u64) {
+    if !opts_val.is_array() { return }
+    for i in 0..opts_val.len() {
+        if out.len() >= limit { return }
+        let .Some(entry) = opts_val.at_view(i) else { continue }
+        if !entry.is_object() { continue }
+        if entry.get_view("options") is .Some(nested) && nested.is_array() {
+            push_option_values(nested, mut out, limit)
+            continue
+        }
+        let raw: Option<str> = match entry.get_view("value") {
+            .Some(v) => v.as_str()
+            .None => match entry.get_view("id") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+        }
+        let .Some(text) = raw else { continue }
+        if text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+            continue
+        }
+        if !out.contains(text) {
+            out.push(text)
         }
     }
 }
 
-priv fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64) {
+priv fn valid_discovered_name(text: str) -> bool {
+    !text.trim().is_empty() && text.len() <= viz.contract.MAX_AGENT_NAME && !text.contains("\0")
+}
+
+priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value]) -> Option<viz.contract.HarnessSpec> {
+    let next = spec.clone()
+    let changed = false
+    if next.acp_version != .Some(version) {
+        next.acp_version = .Some(version)
+        changed = true
+    }
+    for opt in options {
+        if !opt.is_object() { continue }
+        let category = if opt.get_view("category") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let id = if opt.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let is_model = category == "model" || id == "model"
+        let is_effort = category == "thought_level" || category == "effort" || id == "effort"
+        if !is_model && !is_effort { continue }
+        let values: Vec<str> = []
+        let limit = if is_model { viz.contract.MAX_MODELS } else { viz.contract.MAX_EFFORTS }
+        if opt.get_view("options") is .Some(arr) {
+            push_option_values(arr, mut values, limit)
+        }
+        let current: Option<str> = if opt.get_view("currentValue") is .Some(v) { v.as_str() } else { .None }
+        if is_model {
+            for val in values {
+                let mn = viz.contract.ModelName { value: val.clone() }
+                if !next.models.contains(mn) && next.models.len() < viz.contract.MAX_MODELS {
+                    next.models.push(mn)
+                    changed = true
+                }
+            }
+            if next.default_model.is_none() && current is .Some(cur) && valid_discovered_name(cur) {
+                let mn = viz.contract.ModelName { value: cur }
+                if next.models.contains(mn) {
+                    next.default_model = .Some(mn)
+                    changed = true
+                }
+            }
+        } else {
+            for val in values {
+                let en = viz.contract.EffortLevel { value: val.clone() }
+                if !next.efforts.contains(en) && next.efforts.len() < viz.contract.MAX_EFFORTS {
+                    next.efforts.push(en)
+                    changed = true
+                }
+            }
+            if next.default_effort.is_none() && current is .Some(cur) && valid_discovered_name(cur) {
+                let en = viz.contract.EffortLevel { value: cur }
+                if next.efforts.contains(en) {
+                    next.default_effort = .Some(en)
+                    changed = true
+                }
+            }
+        }
+    }
+    if !changed { return .None }
+    next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
+    .Some(next)
+}
+
+priv fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64, options: [std.json.Value]) {
     let updated: Option<viz.contract.HarnessSpec> = {
         let s = r.snapshot_view()
         let sel = for t in s.catalog.threads {
@@ -157,14 +404,7 @@ priv fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.T
         }
         if s.agents.effective_harness(sel) is .Some(name) {
             if s.agents.find_harness(name) is .Some(spec) {
-                if spec.acp_version != .Some(version) {
-                    let next = spec.clone()
-                    next.acp_version = .Some(version)
-                    next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
-                    .Some(next)
-                } else {
-                    .None
-                }
+                merge_discovered_harness(spec, version, options)
             } else {
                 .None
             }
@@ -188,9 +428,38 @@ struct HarnessEndpoint {
     priv version: Option<acp.Version>
 }
 
+priv const DEFAULT_WARM_IDLE_TTL_MS: u64 = 300_000u64
+priv const DEFAULT_WARM_MAX_IDLE: u64 = 8u64
+priv const DEFAULT_WARM_MAX_BACKGROUND: u64 = 4u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+priv fn default_warm_limits() -> WarmLimits {
+    WarmLimits {
+        idle_ttl_ns: DEFAULT_WARM_IDLE_TTL_MS * NS_PER_MS
+        max_idle: DEFAULT_WARM_MAX_IDLE
+        max_background: DEFAULT_WARM_MAX_BACKGROUND
+    }
+}
+
+priv fn parse_warm_limits(snap: config.Snapshot) -> WarmLimits fails { Error } {
+    let .Ok(ttl_opt) = try snap.get<u64>("warm.idle_ttl_ms") else { fail .Unavailable }
+    let .Ok(idle_opt) = try snap.get<u64>("warm.max_idle") else { fail .Unavailable }
+    let .Ok(bg_opt) = try snap.get<u64>("warm.max_background") else { fail .Unavailable }
+    let ttl_ms = ttl_opt ?? DEFAULT_WARM_IDLE_TTL_MS
+    if ttl_ms > std.u64.MAX / NS_PER_MS { fail .Unavailable }
+    let limits = WarmLimits {
+        idle_ttl_ns: ttl_ms * NS_PER_MS
+        max_idle: idle_opt ?? DEFAULT_WARM_MAX_IDLE
+        max_background: bg_opt ?? DEFAULT_WARM_MAX_BACKGROUND
+    }
+    let .Ok(_) = try limits.validate() else { fail .Unavailable }
+    limits
+}
+
 struct Settings {
     priv program: str
     priv version: Option<acp.Version>
+    priv warm: WarmLimits = default_warm_limits()
     priv agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}
     priv endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
 }
@@ -346,12 +615,15 @@ fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
 fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
     if text.len() > 65536 { fail .Unavailable }
     let .Ok(snap) = try config.Loader.new().with_toml_str(text, source_name).finish() else { fail .Unavailable }
+    let warm = parse_warm_limits(snap)?
     let harness_names = collect_toml_names(text, "harnesses", viz.contract.MAX_HARNESSES)?
     let preset_names = collect_toml_names(text, "presets", viz.contract.MAX_PRESETS)?
     if harness_names.is_empty() {
         if !preset_names.is_empty() { fail .Unavailable }
         let .Ok(cfg) = try snap.decode<ServerConfig>() else { fail .Unavailable }
-        return cfg.validate()?
+        let s = cfg.validate()?
+        s.warm = warm
+        return s
     }
     if snap.contains("harness") { fail .Unavailable }
 
@@ -443,7 +715,7 @@ fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
     }
 
     let .Some(default_ep) = endpoints.lookup(default_harness) else { fail .Unavailable }
-    Settings { program: default_ep.program, version: default_ep.version, agents, endpoints }
+    Settings { program: default_ep.program, version: default_ep.version, warm, agents, endpoints }
 }
 
 fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
@@ -458,6 +730,7 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
     r.listener.polling()?
     r.recover()?
     let workers = Vec.new_linear<Worker>()
+    let pool = WarmPool.new(settings.warm)
     defer close_workers(move workers)
     while std.sys.Signals.try_recv(watch)?.is_none() {
         let admitted = try {
@@ -472,11 +745,15 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
             if r.stopped { fail .Storage }
         }
         let now = std.sys.Clock.now()
+        let swept = pool.sweep(now)
+        if !swept.is_empty() {
+            close_retired(mut workers, swept.view_of())
+        }
         if !workers.is_empty_linear() {
-            r.drive(mut workers, settings, now)?
+            r.drive(mut workers, mut pool, settings, now)?
         }
         if r.pending_count() > 0 {
-            r.dispatch(mut workers, settings, now)?
+            r.dispatch(mut workers, mut pool, settings, now)?
         }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
     }

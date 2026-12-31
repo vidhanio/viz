@@ -143,3 +143,111 @@ test "legacy single-harness config populates default AgentCatalog entry" {
     let pinned = load_settings_str("harness = \"/bin/single\"\nacp_version = 2\n", "config.toml")?
     assert pinned.agents.harnesses[0].acp_version == .Some(2)
 }
+
+test "warm TOML table parses defaults, overrides, and rejects invalid values" {
+    let defaults = load_settings_str("harness = \"/bin/single\"\n", "config.toml")?
+    assert defaults.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 8, max_background: 4 }
+
+    let legacy_warm = """
+harness = "/bin/single"
+[warm]
+idle_ttl_ms = 5000
+max_idle = 1
+max_background = 2
+"""
+    let lw = load_settings_str(legacy_warm, "config.toml")?
+    assert lw.warm == WarmLimits { idle_ttl_ns: 5_000_000_000u64, max_idle: 1, max_background: 2 }
+
+    let multi_warm = """
+[harnesses.alpha]
+program = "/bin/alpha"
+[warm]
+idle_ttl_ms = 0
+max_idle = 0
+max_background = 0
+"""
+    let mw = load_settings_str(multi_warm, "config.toml")?
+    assert mw.warm == WarmLimits { idle_ttl_ns: 0, max_idle: 0, max_background: 0 }
+
+    let too_many_idle = """
+harness = "/bin/single"
+[warm]
+max_idle = ${cache.MAX_ENTRIES + 1}
+"""
+    assert (try load_settings_str(too_many_idle, "config.toml")).is_err()
+
+    let too_many_bg = """
+harness = "/bin/single"
+[warm]
+max_background = ${cache.MAX_ENTRIES + 1}
+"""
+    assert (try load_settings_str(too_many_bg, "config.toml")).is_err()
+
+    let overflow_ttl = """
+harness = "/bin/single"
+[warm]
+idle_ttl_ms = 18446744073709551615
+"""
+    assert (try load_settings_str(overflow_ttl, "config.toml")).is_err()
+
+    let bad_type = """
+harness = "/bin/single"
+[warm]
+max_idle = "lots"
+"""
+    assert (try load_settings_str(bad_type, "config.toml")).is_err()
+}
+
+test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
+    let base = viz.contract.HarnessSpec {
+        name: viz.contract.HarnessName { value: "alpha" }
+        models: [viz.contract.ModelName { value: "m1" }]
+        default_model: .Some(viz.contract.ModelName { value: "m1" })
+        generation: viz.contract.ProbeGen { value: 2 }
+    }
+    let arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>("""
+[
+  {
+    "id": "model",
+    "category": "model",
+    "currentValue": "m-new",
+    "options": [
+      {"value": "m1"},
+      {"group": "Fast", "options": [{"value": "m-new"}, {"id": "m-alt"}, {"value": "  "}]}
+    ]
+  },
+  {
+    "id": "effort",
+    "category": "thought_level",
+    "currentValue": "medium",
+    "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]
+  },
+  {
+    "id": "unrelated",
+    "category": "other",
+    "options": [{"value": "ignored"}]
+  }
+]
+""")?
+    let .Some(merged) = merge_discovered_harness(base, 2, arr.view_of()) else {
+        assert false
+        return
+    }
+    assert merged.acp_version == .Some(2)
+    assert merged.generation == viz.contract.ProbeGen { value: 3 }
+    assert merged.models == [
+        viz.contract.ModelName { value: "m1" },
+        viz.contract.ModelName { value: "m-new" },
+        viz.contract.ModelName { value: "m-alt" },
+    ]
+    assert merged.default_model == .Some(viz.contract.ModelName { value: "m1" })
+    assert merged.efforts == [
+        viz.contract.EffortLevel { value: "low" },
+        viz.contract.EffortLevel { value: "medium" },
+        viz.contract.EffortLevel { value: "high" },
+    ]
+    assert merged.default_effort == .Some(viz.contract.EffortLevel { value: "medium" })
+
+    // Re-applying identical options produces no update and does not bump generation.
+    assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()
+}

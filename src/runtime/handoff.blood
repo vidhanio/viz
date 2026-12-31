@@ -311,3 +311,68 @@ pub fn dedup_replay_turns(turns: [TurnDigest], already_seen_rev: viz.contract.Re
     }
     out
 }
+
+@derive(sql.Row)
+priv struct TurnEntryRow {
+    priv turn: u64
+    priv kind: str
+    priv body: str
+}
+
+// Reads prior turns for `target` strictly before `exclude_rev` from the relational
+// `entries` table, returning `(original_goal, recent_turns)` in chronological order.
+fn load_turn_digests(target: viz.contract.Target, exclude_rev: viz.contract.Revision) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
+    let project = "${target.project.value}"
+    let thread = "${target.thread.value}"
+    let exclude = exclude_rev.value
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE project=$project AND thread=$thread AND turn < $exclude ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    let digests: Vec<TurnDigest> = []
+    let original_goal = ""
+    let has_cur = false
+    let cur_rev: u64 = 0
+    let cur_prompt = ""
+    let cur_reply = ""
+    let cur_status: viz.contract.Status = .Accepted
+    for row in rows {
+        if !has_cur || row.turn != cur_rev {
+            if has_cur {
+                if original_goal.is_empty() && !cur_prompt.is_empty() {
+                    original_goal = cur_prompt.clone()
+                }
+                digests.push(TurnDigest {
+                    revision: viz.contract.Revision { value: cur_rev },
+                    prompt: cur_prompt.clone(),
+                    reply: cur_reply.clone(),
+                    status: cur_status,
+                })
+            }
+            has_cur = true
+            cur_rev = row.turn
+            cur_prompt = ""
+            cur_reply = ""
+            cur_status = .Accepted
+        }
+        match EntryKind.from_str(row.kind)? {
+            .Prompt => cur_prompt = row.body.clone()
+            .Assistant => cur_reply = row.body.clone()
+            .Accepted => cur_status = .Accepted
+            .Started => cur_status = .Running
+            .Stopping => cur_status = .Stopping
+            .Done => cur_status = .Completed
+            .Cancelled => cur_status = .Cancelled
+            .Interrupted => cur_status = .Interrupted
+        }
+    }
+    if has_cur {
+        if original_goal.is_empty() && !cur_prompt.is_empty() {
+            original_goal = cur_prompt.clone()
+        }
+        digests.push(TurnDigest {
+            revision: viz.contract.Revision { value: cur_rev },
+            prompt: cur_prompt.clone(),
+            reply: cur_reply.clone(),
+            status: cur_status,
+        })
+    }
+    (original_goal, digests)
+}

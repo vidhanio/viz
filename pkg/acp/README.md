@@ -21,10 +21,14 @@ test "cancel a streaming prompt" {
 
 - `initialize(.V2)` offers v2 and accepts v1. Check the negotiated `Capabilities`
   in `Ready`. Pass an optional `SessionId` to `open` to load or resume when supported.
+  Missing or unresumable sessions (`-32002`, or session-specific `-32602`) fail
+  with `Error.SessionLost` and leave the client `Ready` so a fresh `open` can retry.
 - `prompt` returns a `Call` with a request ID. Only one prompt can be outstanding.
   V1 ends with a stop reason. V2 reports `Inserted` first and ends on idle.
   Cancellation targets the current call and waits for a terminal event.
-- `Script.reply` returns at most four ordered frames. The prompt `hold` streams
+- `Script.reply` returns at most four ordered frames. `session/new` advertises
+  sample `model` and `thought_level` `configOptions`; missing session IDs on
+  `session/load` or `session/resume` return `-32002`. The prompt `hold` streams
   `started` and waits. Other prompts stream `started`, a space and the prompt, then finish.
 - `Asked` distinguishes permission, form and extension requests. Use `decline` to
   return a method error. Approval, form submission and vendor methods are outside

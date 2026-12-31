@@ -73,6 +73,10 @@ priv linear struct Worker {
     priv protocol: acp.Client
     priv active: Option<viz.server.Finished> = .None
     priv request: Option<acp.RequestId> = .None
+    priv wire_prompt: str = ""
+    priv lost_session: bool = false
+    priv pending_bg: str = ""
+    priv pending_config: Option<Vec<std.json.Value>> = .None
     priv stopping: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
@@ -171,9 +175,53 @@ fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     w.queue(call.frame)?
 }
 
+fn Worker.take_session_lost(mut w: Worker) -> bool {
+    let lost = w.lost_session
+    w.lost_session = false
+    lost
+}
+
+fn Worker.take_bg(mut w: Worker) -> str {
+    std.mem.replace(mut w.pending_bg, "")
+}
+
+fn Worker.take_config(mut w: Worker) -> Option<Vec<std.json.Value>> {
+    std.mem.replace(mut w.pending_config, .None)
+}
+
+fn Worker.reopen_fresh(mut w: Worker, prompt: str, now: u64) fails { acp.Error } {
+    w.wire_prompt = prompt.clone()
+    w.binding = .None
+    w.deadline = now + std.time.seconds(10).ns.to_u64()
+    let frame = w.protocol.open(w.cwd, .None)?
+    w.queue(frame)?
+}
+
+priv fn push_bg_text(mut w: Worker, text: str) {
+    if text.is_empty() { return }
+    w.pending_bg.push(text)
+    if w.pending_bg.len() > viz.contract.MAX_OUTPUT {
+        let end = w.pending_bg.floor_char_boundary(viz.contract.MAX_OUTPUT)
+        w.pending_bg = w.pending_bg[0..end].clone()
+    }
+}
+
+priv fn extract_background_text(update: acp.Update) -> Option<str> {
+    match update {
+        .Chunk(.Agent, _, block) if block.kind == "text" => {
+            if block.text is .Some(t) && !t.is_empty() { .Some(t.clone()) } else { .None }
+        }
+        .Output(_, data) => if !data.is_empty() { .Some(data.clone()) } else { .None }
+        .Notice(_, title) => if !title.is_empty() { .Some(title.clone()) } else { .None }
+        _ => .None
+    }
+}
+
 fn Worker.begin(mut w: Worker, owner: viz.server.Finished, prompt: str, now: u64) fails { acp.Error } {
     w.active = .Some(owner)
     w.request = .None
+    w.wire_prompt = prompt.clone()
+    w.lost_session = false
     w.stopping = false
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     if w.ready {
@@ -205,7 +253,17 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
     }
     if w.offset != w.output.len() { return .None }
     let .Some(line) = w.line()? else { return .None }
-    match w.protocol.receive(line)? {
+    let received = try {
+        w.protocol.receive(line)?
+    } catch {
+        acp.Error.SessionLost => {
+            w.binding = .None
+            w.lost_session = true
+            return .None
+        }
+        _ => ?
+    }
+    match received {
         .Ready(caps) => {
             w.version = caps.version
             let old: Option<acp.SessionId> = .None
@@ -220,9 +278,10 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 program: w.program.clone(), cwd: w.cwd.clone(),
                 version: protocol_number(w.version), session: session.clone(),
             })
-            let .Some(t) = turn else { fail acp.Error.Mismatch }
+            if turn.is_none() { fail acp.Error.Mismatch }
             w.ready = true
-            w.prompt(t.prompt)?
+            let text = w.wire_prompt.clone()
+            w.prompt(text)?
         }
         .Text(text) => {
             let .Some(t) = turn else { fail acp.Error.Mismatch }
@@ -239,8 +298,20 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             let reply = w.protocol.respond(q.ticket, .Decline)?
             w.queue(reply)?
         }
+        .Stream(change) => {
+            if change.update is .Config(opts) {
+                w.pending_config = .Some(opts.clone())
+            }
+        }
+        .Background(change) => {
+            if change.update is .Config(opts) {
+                w.pending_config = .Some(opts.clone())
+            } else if extract_background_text(change.update) is .Some(text) {
+                push_bg_text(mut w, text)
+            }
+        }
         .Controlled(_, _) | .AuthChanged(_) | .Withdrawn(_) | .ElicitationComplete(_) => {}
-        .Stream(_) | .Background(_) | .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
+        .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     .None
 }

@@ -48,6 +48,24 @@ fn previous(target: viz.contract.Target, program: str, cwd: str) -> Option<Bindi
     })
 }
 
+fn delete_session(target: viz.contract.Target, program: str) needs { sql.Db } fails { sql.Error } {
+    let project = "${target.project.value}"
+    let thread = "${target.thread.value}"
+    let _ = sql"DELETE FROM sessions WHERE project_id=$project AND thread_id=$thread AND program=$program".exec()?
+}
+
+@derive(sql.Row)
+priv struct SessionProgramRow {
+    priv program: str
+}
+
+fn latest_session_program(target: viz.contract.Target, exclude_program: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let project = "${target.project.value}"
+    let thread = "${target.thread.value}"
+    let .Some(row) = sql"SELECT program FROM sessions WHERE project_id=$project AND thread_id=$thread AND program<>$exclude_program ORDER BY updated_ordinal DESC LIMIT 1".query_opt<SessionProgramRow>()? else { return .None }
+    .Some(row.program.clone())
+}
+
 fn protocol_number(version: acp.Version) -> u64 {
     match version { .V1 => 1, .V2 => 2 }
 }

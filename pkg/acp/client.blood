@@ -4,7 +4,7 @@ pub const MAX_FRAME: u64 = 65536
 pub const MAX_INPUT: u64 = 8192
 
 @derive(Copy, Eq, Show)
-pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, Transport, Cancelled, Unsupported }
+pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, SessionLost, Transport, Cancelled, Unsupported }
 
 @derive(Copy, Eq)
 pub enum Version { V1, V2 }
@@ -319,6 +319,17 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
     }
 }
 
+priv fn is_session_lost(code: i32, message: str) -> bool {
+    if code == -32002 { return true }
+    if code == -32602 {
+        let lower = std.text.ascii_lower_str(message)
+        if lower.contains("session") && (lower.contains("not found") || lower.contains("unknown") || lower.contains("missing") || lower.contains("lost") || lower.contains("expired") || lower.contains("no such")) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {
     match msg {
         .Response { response } => {
@@ -336,12 +347,23 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
             let .Some(id) = c.outstanding() else { fail .Mismatch }
             if response.id.as_i64() != .Some(id.value) { fail .Mismatch }
             let .Result { raw } = response.outcome else {
+                let opening_saved = c.phase is .Opening(.Some(_))
                 c.pending.clear()
-                c.phase = .Closed
                 if response.error() is .Some(err) {
-                    if err.code == -32800 { fail .Cancelled }
-                    if err.code == -32022 { fail .Unsupported }
+                    if err.code == -32800 {
+                        c.phase = .Closed
+                        fail .Cancelled
+                    }
+                    if err.code == -32022 {
+                        c.phase = .Closed
+                        fail .Unsupported
+                    }
+                    if opening_saved && is_session_lost(err.code, err.message) {
+                        c.phase = .Ready
+                        fail .SessionLost
+                    }
                 }
+                c.phase = .Closed
                 fail .Refused
             }
             c.result(std.json.Cursor.new(raw))?
