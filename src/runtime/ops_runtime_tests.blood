@@ -115,8 +115,21 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
         }
         if !ok { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
     }
-    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let slice = tx.view_of()
+        if from >= slice.len() { return 0u64 }
+        let raw = fd.borrow().raw_fd()
+        let count = slice.len() - from
+        let ok = state.with_mutex { mut s =>
+            let .Some(peer) = s.peers.lookup(raw) else { return false }
+            if s.closed.contains(peer) { return false }
+            let buf = s.inbox.remove(peer) ?? []
+            for i in from..slice.len() { buf.push(slice[i]) }
+            s.inbox.insert(peer, move buf)
+            true
+        }
+        if !ok { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        count
     }
     fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
