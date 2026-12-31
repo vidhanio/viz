@@ -256,7 +256,7 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                     if response.error() is .Some(err) && err.code == -32800 { fail .Cancelled }
                     fail .Refused
                 }
-                let result = p.action.decode(std.json.Cursor.new(raw))?
+                let result = Action.decode(p.action, std.json.Cursor.new(raw))?
                 let id = p.id
                 c.side = .None
                 return .Controlled(id, result)
