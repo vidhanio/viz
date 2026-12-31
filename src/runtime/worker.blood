@@ -151,14 +151,15 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         .Ended(reason) => match reason {
             .Complete => return .Some(.Completed)
             .Cancelled => return .Some(.Cancelled)
-            .Other(_) => fail acp.Error.Unsupported
+            .Refusal | .Failed => fail acp.Error.Refused
+            .MaxTokens | .MaxTurnRequests | .Other(_) => fail acp.Error.Unsupported
         }
         .Asked(q) => {
             let reply = w.protocol.respond(q.ticket, .Decline)?
             w.queue(reply)?
         }
         .Withdrawn(_) | .ElicitationComplete(_) => {}
-        .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
+        .Stream(_) | .Background(_) | .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     .None
 }

@@ -1,0 +1,184 @@
+namespace acp
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct MessageId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct ToolId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct TerminalId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct PlanId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    pub tool_call_id: ToolId
+    pub title: Option<str>
+    pub name: Option<str>
+    pub kind: Option<str>
+    pub status: Option<str>
+    pub content: Option<Vec<std.json.Value>>
+    pub raw_input: Option<std.json.Value>
+    pub raw_output: Option<std.json.Value>
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Terminal {
+    pub terminal_id: TerminalId
+    pub command: Option<str>
+    pub cwd: Option<str>
+    pub output: Option<std.json.Value>
+    pub exit_status: Option<std.json.Value>
+}
+
+@derive(Eq, std.Json)
+pub struct Step { pub content: str, pub status: str, pub priority: Option<str> }
+
+@derive(Eq)
+pub enum Plan { Items(Option<PlanId>, Vec<Step>), Markdown(PlanId, str), Removed(PlanId), Other(str) }
+
+@derive(Eq, std.Json)
+pub struct Command {
+    @std.Json(rename: "type") pub kind: str = "command"
+    pub name: str
+    pub description: str
+    pub input: Option<std.json.Value>
+}
+
+@derive(Eq, std.Json)
+pub struct Cost { pub currency: str, pub amount: f64 }
+
+@derive(Eq, std.Json)
+pub struct Usage { pub used: Option<u64>, pub size: Option<u64>, pub cost: Option<Cost> }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tokens {
+    pub total_tokens: u64
+    pub input_tokens: Option<u64>
+    pub output_tokens: Option<u64>
+    pub thought_tokens: Option<u64>
+    pub cached_read_tokens: Option<u64>
+    pub cached_write_tokens: Option<u64>
+}
+
+@derive(Eq)
+pub enum State { Running, RequiresAction, Idle, Unknown, Other(str) }
+
+@derive(Copy, Eq)
+pub enum Author { User, Agent, Thought, Session }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Block {
+    @std.Json(rename: "type") pub kind: str
+    pub text: Option<str>
+    pub data: Option<str>
+    pub mime_type: Option<str>
+    pub uri: Option<str>
+    pub resource: Option<std.json.Value>
+}
+
+@derive(Eq)
+pub enum Update {
+    Chunk(Author, Option<MessageId>, Block)
+    Message(Author, MessageId, Option<Vec<Block>>)
+    Tool(Tool)
+    ToolChunk(ToolId, std.json.Value)
+    Terminal(Terminal)
+    Output(TerminalId, str)
+    Plan(Plan)
+    Commands(Vec<Command>)
+    Usage(Usage)
+    Tokens(Tokens, Option<str>)
+    State(State)
+    Mode(str)
+    Config(Vec<std.json.Value>)
+    Info(Option<str>, Option<str>)
+    Notice(str, str)
+    Compaction(str, Option<str>)
+    Summary(str, Block)
+    Subagent(SessionId)
+    Cursor(str)
+    ReplayComplete
+    Other(str)
+}
+
+/// Keep the original params alongside the projection, including absent vs null
+/// fields on entity patches and metadata added by future agents.
+@derive(Eq)
+pub struct Change { pub update: Update, pub params: str }
+
+priv fn author(kind: str) -> Author {
+    if kind.starts_with("agent_message") { return .Agent }
+    if kind.starts_with("agent_thought") { return .Thought }
+    if kind.starts_with("session_message") { return .Session }
+    .User
+}
+
+priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Error, std.json.Bad } {
+    let kind = u.field("sessionUpdate")?.as_str()?
+    match kind {
+        "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk" | "session_message_chunk" => {
+            let message: Option<MessageId> = .None
+            if u.opt_str("messageId")? is .Some(id) {
+                if id.is_empty() || id.len() > 512 { fail .Malformed }
+                message = .Some(MessageId { value: id.clone() })
+            } else if version == .V2 || kind == "session_message_chunk" { fail .Malformed }
+            let content = u.field("content")?.decode<Block>()?
+            if content.kind == "text" && content.text.is_none() { fail .Malformed }
+            .Chunk(author(kind), message, content)
+        }
+        "user_message" | "agent_message" | "agent_thought" | "session_message" => {
+            let content: Option<Vec<Block>> = .None
+            if u.opt_field("content")? is .Some(items) { content = .Some(items.decode<Vec<Block>>()?) }
+            .Message(author(kind), u.field("messageId")?.decode<MessageId>()?, content)
+        }
+        "tool_call" | "tool_call_update" => .Tool(u.decode<Tool>()?)
+        "tool_call_content_chunk" => .ToolChunk(u.field("toolCallId")?.decode<ToolId>()?, u.field("content")?.decode<std.json.Value>()?)
+        "terminal_update" => .Terminal(u.decode<Terminal>()?)
+        "terminal_output_chunk" => .Output(u.field("terminalId")?.decode<TerminalId>()?, u.field("data")?.as_str()?)
+        "plan" => .Plan(.Items(.None, u.field("entries")?.decode<Vec<Step>>()?))
+        "plan_removed" => .Plan(.Removed(u.field("planId")?.decode<PlanId>()?))
+        "plan_update" => {
+            let plan = u.field("plan")?
+            match plan.field("type")?.as_str()? {
+                "items" => .Plan(.Items(.Some(plan.field("planId")?.decode<PlanId>()?), plan.field("entries")?.decode<Vec<Step>>()?))
+                "markdown" => .Plan(.Markdown(plan.field("planId")?.decode<PlanId>()?, plan.field("content")?.as_str()?))
+                other => .Plan(.Other(other.clone()))
+            }
+        }
+        "available_commands_update" => .Commands(u.field("availableCommands")?.decode<Vec<Command>>()?)
+        "usage_update" => {
+            let usage = u.decode<Usage>()?
+            if version == .V1 && (usage.size.is_none() || usage.used.is_none()) { fail .Malformed }
+            .Usage(usage)
+        }
+        "token_usage" => .Tokens(u.field("usage")?.decode<Tokens>()?, u.opt_str("model")?)
+        "state_update" if version == .V2 => .State(match u.field("state")?.as_str()? {
+            "idle" => .Idle
+            "running" => .Running
+            "requires_action" => .RequiresAction
+            "unknown" => .Unknown
+            other => .Other(other.clone())
+        })
+        "current_mode_update" => .Mode(u.field("currentModeId")?.as_str()?)
+        "config_option_update" => .Config(u.field("configOptions")?.decode<Vec<std.json.Value>>()?)
+        "session_info_update" => .Info(u.opt_str("title")?, u.opt_str("updatedAt")?)
+        "notice" => .Notice(u.field("severity")?.as_str()?, u.field("title")?.as_str()?)
+        "compaction_update" => .Compaction(u.field("compactionId")?.as_str()?, u.opt_str("status")?)
+        "compaction_summary_chunk" => .Summary(u.field("compactionId")?.as_str()?, u.field("content")?.decode<Block>()?)
+        "subagent_update" => .Subagent(u.field("sessionId")?.decode<SessionId>()?)
+        "cursor_update" => .Cursor(u.field("cursorId")?.as_str()?)
+        "replay_complete" => .ReplayComplete
+        other => .Other(other.clone())
+    }
+}

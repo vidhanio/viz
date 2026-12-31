@@ -18,7 +18,7 @@ pub struct RequestId { pub value: i64 }
 
 
 @derive(Eq)
-pub enum Stop { Complete, Cancelled, Other(str) }
+pub enum Stop { Complete, Cancelled, MaxTokens, MaxTurnRequests, Refusal, Failed, Other(str) }
 
 
 @derive(Eq)
@@ -27,9 +27,11 @@ pub enum Event {
     Listed(Page)
     Closed
     Deleted
-    Replay(str)
+    Replay(Change)
+    Stream(Change)
+    Background(Change)
     Opened(SessionId)
-    Inserted(str)
+    Inserted(MessageId)
     Text(str)
     Ended(Stop)
     Asked(Inquiry)
@@ -60,6 +62,8 @@ pub struct Client {
     priv sequence: u64 = 0
     priv serial: i64 = 0
     priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
+    pub last_message: Option<MessageId> = .None
+    pub tokens: Option<Tokens> = .None
     pub info: Option<Identity> = .None
     priv session: str = ""
     priv cancelling: bool = false
@@ -109,6 +113,8 @@ pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
     let id = std.json.encode(c.session)
     let body = std.json.encode(text)
     let frame = c.request("session/prompt", "{\"sessionId\":$id,\"prompt\":[{\"type\":\"text\",\"text\":$body}]}", .Working)?
+    c.last_message = .None
+    c.tokens = .None
     c.cancelling = false
     Call { id: RequestId { value: c.serial }, frame }
 }
@@ -141,6 +147,10 @@ priv fn Client.end(mut c: Client, reason: str) -> Event {
     .Ended(match reason {
         "end_turn" => .Complete
         "cancelled" => .Cancelled
+        "max_tokens" => .MaxTokens
+        "max_turn_requests" => .MaxTurnRequests
+        "refusal" => .Refusal
+        "error" => .Failed
         other => .Other(other.clone())
     })
 }
@@ -182,10 +192,14 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             .Opened(session)
         }
         .Working => {
-            if c.capabilities.version == .V1 { return c.end(value.field("stopReason")?.as_str()?) }
+            if c.capabilities.version == .V1 {
+                if value.opt_field("usage")? is .Some(usage) { c.tokens = .Some(usage.decode<Tokens>()?) }
+                return c.end(value.field("stopReason")?.as_str()?)
+            }
             let message = value.field("messageId")?.as_str()?
+            if message.is_empty() || message.len() > 512 { fail .Malformed }
             c.phase = .Inserted
-            .Inserted(message)
+            .Inserted(MessageId { value: message })
         }
         _ => fail .Mismatch
     }
@@ -193,22 +207,28 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
 
 priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
     let params = std.json.Cursor.new(raw)
+    let id = params.field("sessionId")?.as_str()?
+    let u = params.field("update")?
+    let change = Change { update: decode_update(u, c.capabilities.version)?, params: raw.clone() }
     if c.phase is .Opening(.Some(old)) {
-        if params.field("sessionId")?.as_str()? != old.value { fail .Mismatch }
-        return .Replay(raw.clone())
+        if id != old.value { fail .Mismatch }
+        return .Replay(change)
     }
-    if params.field("sessionId")?.as_str()? != c.session || !(c.phase is .Working | .Inserted) { fail .Mismatch }
-    let update = params.field("update")?
-    let kind = update.field("sessionUpdate")?.as_str()?
-    if kind == "agent_message_chunk" {
-        let block = update.field("content")?
-        if block.field("type")?.as_str()? == "text" { return .Text(block.field("text")?.as_str()?) }
+    if id != c.session || id.is_empty() { fail .Mismatch }
+    if c.phase is .Idle | .Closing { return .Background(change) }
+    if !(c.phase is .Working | .Inserted) { fail .Mismatch }
+    match change.update {
+        .Chunk(.Agent, message, block) if block.kind == "text" => {
+            c.last_message = message.clone()
+            .Text(block.text.clone() ?? "")
+        }
+        .State(.Idle) if c.phase is .Inserted => {
+            if u.opt_field("error")?.is_some() { fail .Refused }
+            c.end(u.str_or("stopReason", "end_turn")?)
+        }
+        .Other(kind) => .Unknown(kind.clone(), raw.clone())
+        _ => .Stream(change)
     }
-    if kind == "state_update" && c.phase is .Inserted && update.field("state")?.as_str()? == "idle" {
-        if update.opt_field("error")?.is_some() { fail .Refused }
-        return c.end(update.str_or("stopReason", "end_turn")?)
-    }
-    .Unknown(kind, raw.clone())
 }
 
 priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {

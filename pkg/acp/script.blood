@@ -4,6 +4,7 @@ namespace acp
 pub struct Script {
     priv asking: str = ""
     priv held: Option<jsonrpc.Id> = .None
+    priv opened: str = ""
     priv v2: bool = false
 }
 
@@ -63,18 +64,39 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "session/close" => [answer(id, "{}")?]
         "session/load" => {
             if a.v2 || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            a.opened = "load"
             [chunk("history")?, answer(id, "{}")?]
         }
         "session/resume" => {
             if params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            a.opened = "resume"
+            if params.opt_field("replayFrom")?.is_some() {
+                return [chunk("history")?, update("{\"sessionUpdate\":\"replay_complete\"}")?, answer(id, "{}")?]
+            }
             [answer(id, "{}")?]
         }
-        "session/new" => [answer(id, "{\"sessionId\":\"s\"}")?]
+        "session/new" => {
+            a.opened = "new"
+            [answer(id, "{\"sessionId\":\"s\"}")?]
+        }
         "session/prompt" => {
             if a.held.is_some() || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
             let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?
+            if text.len() > MAX_INPUT || text.is_empty() { fail NotFound {} }
+            if text == "refuse" {
+                return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.invalid_params("secret")))?]
+            }
             let frames: Vec<str> = []
-            if a.v2 { frames.push(answer(id, "{\"messageId\":\"m\"}")?) }
+            if a.v2 { frames.push(answer(id, "{\"messageId\":\"user\"}")?) }
+            if text == "events" {
+                if a.v2 { frames.push(update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?) }
+                frames.push(update("{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":\"idea\",\"content\":{\"type\":\"text\",\"text\":\"private\"}}")?)
+                frames.push(update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool\",\"status\":\"completed\"}")?)
+                frames.push(update("{\"sessionUpdate\":\"plan_update\",\"plan\":{\"type\":\"items\",\"planId\":\"p\",\"entries\":[]}}")?)
+                frames.push(update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"help\",\"description\":\"Help\"}]}")?)
+                frames.push(update("{\"sessionUpdate\":\"usage_update\",\"used\":3,\"size\":10,\"cost\":{\"amount\":0.2,\"currency\":\"USD\"}}")?)
+                frames.push(update("{\"sessionUpdate\":\"future\",\"value\":42}")?)
+            }
             frames.push(chunk("started")?)
             if text == "permission" || text == "form" || text == "url" {
                 a.asking = text.clone()
@@ -92,7 +114,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             } else if text == "hold" {
                 a.held = .Some(id)
             } else {
-                frames.push(chunk(" $text")?)
+                let version = if a.v2 { "v2" } else { "v1" }
+                let opened = a.opened.clone()
+                if text == "protocol" { frames.push(chunk(" $version $opened")?) } else { frames.push(chunk(" $text")?) }
                 frames.push(a.stop(id, "end_turn")?)
             }
             frames

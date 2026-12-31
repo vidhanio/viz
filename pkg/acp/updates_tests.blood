@@ -1,0 +1,44 @@
+namespace acp
+
+test "stream projections preserve versions, open values and separate message IDs" {
+    for version in [Version.V1, .V2] {
+        let c = Client.new()
+        let a = Script.new()
+        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
+        let _ = c.receive(a.reply(c.open("/")?)?[0])?
+        let frames = a.reply(c.prompt("events")?.frame)?
+        let i: u64 = 0
+        if version == .V2 {
+            assert(c.receive(frames[0])? == .Inserted(MessageId { value: "user" }))
+            assert(c.receive(frames[1])? is .Stream(Change { update: .State(.Running), .. }))
+            i = 2
+        }
+        assert(c.receive(frames[i])? is .Stream(Change { update: .Chunk(.Thought, _, _), .. }))
+        assert(c.receive(frames[i+1])? is .Stream(Change { update: .Tool(_), .. }))
+        assert(c.receive(frames[i+2])? is .Stream(Change { update: .Plan(.Items(_, _)), .. }))
+        assert(c.receive(frames[i+3])? is .Stream(Change { update: .Commands(_), .. }))
+        assert(c.receive(frames[i+4])? is .Stream(Change { update: .Usage(Usage { used: .Some(3), .. }), .. }))
+        assert(c.receive(frames[i+5])? is .Unknown("future", _))
+        assert(c.receive(frames[i+6])? == .Text("started"))
+        assert(c.last_message == .Some(MessageId { value: "m" }))
+        assert(c.receive(frames[i+7])? == .Text(" events"))
+        assert(c.receive(frames[i+8])? == .Ended(.Complete))
+        assert(c.receive(frames[i+6])? is .Background(_))
+    }
+}
+
+test "cancellation crossing a normal end does not cancel the next prompt" {
+    for version in [Version.V1, .V2] {
+        let c = Client.new()
+        let a = Script.new()
+        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
+        let _ = c.receive(a.reply(c.open("/")?)?[0])?
+        let call = c.prompt("finish")?
+        let frames = a.reply(call.frame)?
+        let cancel = c.cancel(call.id)?
+        for line in frames { let _ = c.receive(line)? }
+        assert(a.reply(cancel)?.is_empty())
+        let _ = c.prompt("next")?
+        assert((try c.cancel(call.id)) is .Err(.Mismatch))
+    }
+}
