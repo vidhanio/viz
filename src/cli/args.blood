@@ -1,0 +1,319 @@
+namespace viz.cli
+
+/// Source of prompt text for run and send.
+@derive(Eq)
+pub enum PromptSource {
+    Text(str)
+    Stdin
+}
+
+/// Optional target scope for search.
+@derive(Eq)
+pub enum SearchScope {
+    All
+    Thread(TargetRef)
+    Project(TargetRef)
+}
+
+/// Selected paging mode for show.
+@derive(Copy, Eq)
+pub enum ShowMode {
+    Full
+    Latest
+    Before(PositiveId)
+    After(PositiveId)
+    At(PositiveId)
+    Turn(PositiveId)
+}
+
+/// Validated show request.
+@derive(Eq)
+pub struct ShowArgs {
+    pub thread: TargetRef
+    pub mode: ShowMode
+    pub limit: Option<PageLimit>
+}
+
+/// Validated search request.
+@derive(Eq)
+pub struct SearchArgs {
+    pub term: str
+    pub scope: SearchScope
+    pub before: Option<CursorArg>
+    pub limit: Option<PageLimit>
+}
+
+/// Validated thread list request.
+@derive(Eq)
+pub struct ListArgs {
+    pub project: Option<TargetRef>
+    pub tree: bool
+    pub include_archived: bool
+}
+
+/// Optional harness/model/effort/preset selection flags.
+@derive(Eq)
+pub struct SelectionArgs {
+    pub harness: Option<AgentNameArg> = .None
+    pub model: Option<AgentNameArg> = .None
+    pub effort: Option<AgentNameArg> = .None
+    pub preset: Option<AgentNameArg> = .None
+}
+
+pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
+    s.harness.is_none() && s.model.is_none() && s.effort.is_none() && s.preset.is_none()
+}
+
+/// Validated run request.
+@derive(Eq)
+pub struct RunArgs {
+    pub prompt: PromptSource
+    pub project: Option<TargetRef>
+    pub title: Option<str>
+    pub parent: Option<TargetRef>
+    pub cwd: Option<DirArg> = .None
+    pub selection: SelectionArgs = SelectionArgs {}
+    pub attachments: Vec<PathArg> = []
+    pub force_agent: bool = false
+    pub root: bool
+    pub detach: bool
+}
+
+/// Validated questions list or next-blocked-thread request.
+@derive(Eq)
+pub struct QuestionsArgs {
+    pub thread: Option<TargetRef>
+    pub next: bool
+}
+
+/// Validated answer submission payload.
+@derive(Eq)
+pub enum AnswerChoice {
+    Choose(str)
+    Fields(Vec<(str, str)>)
+    Accept
+    Decline
+}
+
+/// Validated answer request.
+@derive(Eq)
+pub struct AnswerArgs {
+    pub thread: TargetRef
+    pub question: PositiveId
+    pub choice: AnswerChoice
+}
+
+/// Validated background tasks/notices/commands request.
+@derive(Eq)
+pub struct TasksArgs {
+    pub thread: Option<TargetRef>
+    pub cancel: Option<str>
+}
+
+/// Optional target scope for usage reporting.
+@derive(Eq)
+pub enum UsageScope {
+    All
+    Thread(TargetRef)
+    Project(TargetRef)
+}
+
+/// Validated usage request.
+@derive(Eq)
+pub struct UsageArgs {
+    pub scope: UsageScope
+}
+
+/// Target fire time for a one-shot reminder (`--at` vs `--in`).
+@derive(Copy, Eq)
+pub enum TimerWhen {
+    At(u64)
+    In(u64)
+}
+
+/// Target selector for cancelling a timer (`--id` vs `--name`).
+@derive(Eq)
+pub enum TimerCancelBy {
+    Id(PositiveId)
+    Name(TimerNameArg)
+}
+
+/// Validated timer subcommand.
+@derive(Eq)
+pub enum TimerCommand {
+    Add { thread: TargetRef, prompt: str, when: TimerWhen }
+    Set { thread: TargetRef, name: TimerNameArg, prompt: str, cron: str, tz: str }
+    List { thread: Option<TargetRef> }
+    Cancel { thread: TargetRef, selector: TimerCancelBy }
+}
+
+/// Validated blob store subcommand.
+@derive(Eq)
+pub enum BlobCommand {
+    Get { digest: BlobDigestArg, out: Option<PathArg> }
+    Gc { retention_ns: u64 }
+}
+
+/// Condition mode for `viz watch` and `viz wait`.
+@derive(Copy, Eq)
+pub enum WaitMode { All, Any }
+
+/// Validated bot subcommand.
+@derive(Eq)
+pub enum BotCommand {
+    Create { title: str, dir: Option<DirArg>, instructions: str, project: Option<TargetRef> }
+    Pause { thread: TargetRef }
+    Resume { thread: TargetRef }
+    Wipe { thread: TargetRef }
+}
+
+/// Validated watch subcommand.
+@derive(Eq)
+pub enum WatchCommand {
+    Add { from: TargetRef, mode: WaitMode, targets: Vec<TargetRef> }
+    List
+    Cancel { id: PositiveId }
+}
+
+/// Validated blocking wait request.
+@derive(Eq)
+pub struct WaitArgs {
+    pub targets: Vec<TargetRef>
+    pub mode: WaitMode
+    pub brief: bool
+    pub timeout_ns: Option<u64>
+}
+
+/// Validated attributed inter-thread message request.
+@derive(Eq)
+pub struct MessageArgs {
+    pub from: TargetRef
+    pub to: TargetRef
+    pub text: str
+}
+
+/// Validated client command dispatched against the server socket.
+pub enum ClientCommand {
+    Run(RunArgs)
+    Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, force_agent: bool, detach: bool }
+    Queue(QueueAction)
+    Questions(QuestionsArgs)
+    Answer(AnswerArgs)
+    Tasks(TasksArgs)
+    Stop { thread: TargetRef, tree: bool }
+    Show(ShowArgs)
+    Search(SearchArgs)
+    List(ListArgs)
+    Models { harness: Option<AgentNameArg> }
+    Usage(UsageArgs)
+    Project(ProjectAction)
+    Thread(ThreadAction)
+    Timer(TimerCommand)
+    Bot(BotCommand)
+    Watch(WatchCommand)
+    Wait(WaitArgs)
+    Message(MessageArgs)
+    Blob(BlobCommand)
+}
+
+/// Validated diff scope for `viz git diff`.
+@derive(Eq)
+pub enum GitDiffScope {
+    WorkingTree
+    Staged
+    Unstaged
+    Commit(GitRefArg)
+    BranchRange { base: GitRefArg, head: GitRefArg }
+}
+
+/// Validated local Git inspection command.
+@derive(Eq)
+pub enum GitCommand {
+    Status { dir: DirArg }
+    Branches { dir: DirArg }
+    Files { dir: DirArg }
+    Diff { dir: DirArg, scope: GitDiffScope }
+    Quote { dir: DirArg, file: PathArg, start: PositiveId, end: PositiveId }
+}
+
+/// Validated local Git worktree command.
+@derive(Eq)
+pub enum WorktreeCommand {
+    Create {
+        path: DirArg
+        branch: BranchNameArg
+        repo: DirArg
+        base: Option<GitRefArg>
+        setup: Option<str>
+        timeout_ms: Option<u64>
+    }
+    Copy { src: DirArg, dst: DirArg }
+    Preview { path: DirArg }
+    Remove { path: DirArg, force: bool }
+}
+
+/// Validated `viz run --worktree` request.
+@derive(Eq)
+pub struct RunWorktreeArgs {
+    pub repo: DirArg
+    pub branch: Option<BranchNameArg>
+    pub run: RunArgs
+}
+
+/// Default number of recent diagnostic log records shown by `viz server logs`.
+pub const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
+
+/// Validated offline server or thread diagnostic log inspection request.
+@derive(Copy, Eq)
+pub struct ServerLogsArgs {
+    pub thread: Option<PositiveId>
+    pub limit: u64
+}
+
+/// Validated offline server configuration validation request.
+@derive(Eq)
+pub struct ServerValidateArgs {
+    pub config: Option<PathArg>
+}
+
+/// Raw or pre-parsed `VIZ_THREAD` caller context supplied to the CLI parser.
+@derive(Eq)
+pub enum CallerEnv {
+    Absent
+    Valid(PositiveId)
+    Invalid { text: str, reason: str }
+}
+
+pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
+    let .Some(text) = raw else { return .Absent }
+    if text.is_empty() { return .Absent }
+    match (try PositiveId.parse(text)) {
+        .Ok(id) => .Valid(id)
+        .Err(err) => {
+            let reason = if err.detail.is_empty() { err.expected } else { err.detail }
+            .Invalid { text: err.text, reason }
+        }
+    }
+}
+
+/// Outcome of parsing a command line.
+pub enum Parsed {
+    /// Run the server process (`viz server run`).
+    Serve
+    /// Serve framed transport requests over stdin/stdout (`viz server stdio`).
+    ServerStdio
+    /// Read offline structured diagnostic logs (`viz server logs`).
+    ServerLogs { args: ServerLogsArgs, json: bool }
+    /// Validate server configuration offline (`viz server validate`).
+    ServerValidate { args: ServerValidateArgs, json: bool }
+    /// Run a client command against the server socket.
+    Run { command: ClientCommand, json: bool }
+    /// Run a local Git inspection command.
+    Git { command: GitCommand, json: bool }
+    /// Run a local Git worktree lifecycle command.
+    Worktree { command: WorktreeCommand, json: bool }
+    /// Create a fresh linked worktree and run a thread inside it.
+    RunWorktree { args: RunWorktreeArgs, json: bool }
+    /// Already produced output (help, completions, or usage error) and exit code.
+    Output { code: u8, stdout: str, stderr: str }
+}

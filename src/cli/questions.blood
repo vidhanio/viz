@@ -176,7 +176,32 @@ priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fai
     out.finish()?
 }
 
-fn questions_command(args: QuestionsArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+@derive(std.Json)
+priv struct AnswerResultJson {
+    priv project: u64
+    priv thread: u64
+    priv question: u64
+    priv answered: bool
+    priv kind: str
+}
+
+priv fn format_answer_json(project_id: u64, thread_id: u64, question_id: u64, choice: AnswerChoice) -> str {
+    let kind = match choice {
+        .Choose(_) => "choose"
+        .Fields(_) => "form"
+        .Accept => "accept"
+        .Decline => "decline"
+    }
+    std.json.encode(AnswerResultJson {
+        project: project_id,
+        thread: thread_id,
+        question: question_id,
+        answered: true,
+        kind,
+    })
+}
+
+fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     if args.next {
         let blocked = match args.thread {
             .Some(key) => {
@@ -186,11 +211,11 @@ fn questions_command(args: QuestionsArgs, mut c: viz.client.Client) needs { std.
             .None => c.next_blocked_thread(.None)
         }
         let .Some(target) = blocked else {
-            if args.json { std.sys.Stdio.write_out("null\n")? }
+            if json { std.sys.Stdio.write_out("null\n")? }
             return
         }
         let qs = collect_questions(c, target.project.value, target.thread.value, true)
-        if args.json {
+        if json {
             let (title, _) = thread_meta(c, target.project.value, target.thread.value)
             let body = std.json.encode(NextBlockedJson {
                 project: target.project.value,
@@ -211,14 +236,14 @@ fn questions_command(args: QuestionsArgs, mut c: viz.client.Client) needs { std.
         }
         .None => collect_questions(c, 0, 0, false)
     }
-    if args.json {
+    if json {
         std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
         return
     }
     write_questions_human(items.view_of())?
 }
 
-fn answer_command(args: AnswerArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
+fn answer_command(args: AnswerArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(args.thread.as_key())?
     let pid = t.project.value
     let tid = t.thread.value
@@ -231,6 +256,9 @@ fn answer_command(args: AnswerArgs, mut link: viz.connection.Connection, mut c: 
     }
     let .Some(cmd) = submitted else { fail .Refused }
     link.perform(mut c, cmd)?
+    if json {
+        std.sys.Stdio.write_out("${format_answer_json(pid, tid, qid, args.choice)}\n")?
+    }
 }
 
 priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> TasksOutputJson {
@@ -322,14 +350,14 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(args: TasksArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     if args.cancel is .Some(task_id) {
         let .Some(thread_ref) = args.thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
         let cmd = c.cancel_task(t, task_id)
         link.perform(mut c, cmd)?
         let _ = link.refresh(mut c)?
-        if args.json {
+        if json {
             let out = collect_tasks_output(c, t.project.value, t.thread.value, true)
             std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
         }
@@ -342,7 +370,7 @@ fn tasks_command(args: TasksArgs, mut link: viz.connection.Connection, mut c: vi
         }
         .None => collect_tasks_output(c, 0, 0, false)
     }
-    if args.json {
+    if json {
         std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
         return
     }
@@ -395,13 +423,13 @@ fn resolve_cli_slash(
     project_id: u64,
     thread_id: u64,
     raw: str,
-    force_agent: bool,
+    options: FollowOptions,
     mut link: viz.connection.Connection,
     mut c: viz.client.Client,
 ) -> SlashAction needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let target = viz.client.destination(project_id, thread_id)
     let agent_cmds = c.agent_commands_for(target)
-    match decide_cli_slash(raw, agent_cmds.view_of(), force_agent) {
+    match decide_cli_slash(raw, agent_cmds.view_of(), options.force_agent) {
         .SendText(text) => .SendText(text)
         .Unknown(name) => {
             std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
@@ -412,19 +440,23 @@ fn resolve_cli_slash(
             match name {
                 "help" => std.sys.Stdio.write_out(help_text(.Short))?
                 "stop" => {
-                    if args == "tree" {
+                    let tree = args == "tree"
+                    if tree {
                         let cmd = c.stop_tree(target)
                         link.perform(mut c, cmd)?
                     } else {
                         let .Ok(cmd) = try c.stop(target) else { fail .Refused }
                         link.perform(mut c, cmd)?
                     }
+                    if options.json {
+                        std.sys.Stdio.write_out("${format_stop_json(project_id, thread_id, tree)}\n")?
+                    }
                 }
-                "queue" => queue_command(.List { json: false, thread: .Some(thread_ref) }, mut link, mut c)?
-                "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false, json: false }, mut c)?
-                "tasks" => tasks_command(TasksArgs { thread: .Some(thread_ref), cancel: .None, json: false }, mut link, mut c)?
-                "models" => models_command(.None, false, mut c)?
-                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref), json: false }, mut c)?
+                "queue" => queue_command(.List { thread: .Some(thread_ref) }, options.json, mut link, mut c)?
+                "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false }, options.json, mut c)?
+                "tasks" => tasks_command(TasksArgs { thread: .Some(thread_ref), cancel: .None }, options.json, mut link, mut c)?
+                "models" => models_command(.None, options.json, mut c)?
+                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref) }, options.json, mut c)?
                 _ => {
                     std.sys.Stdio.eprintln("unknown viz slash command '/$name'")
                     return .Handled(2)

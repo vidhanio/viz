@@ -369,21 +369,21 @@ impl cli.Value for TzArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty local file path argument for `--attach` or `--out`.
+/// Non-empty file path argument (e.g. `--attach`, `--out`, `--config`, `viz git quote`).
 @derive(Eq)
-pub struct AttachPathArg { pub value: str }
+pub struct PathArg { pub value: str }
 
-pub fn AttachPathArg.parse(text: str) -> AttachPathArg fails { cli.ValueError } {
+pub fn PathArg.parse(text: str) -> PathArg fails { cli.ValueError } {
     if text.trim().is_empty() || text.contains("\0") {
         fail cli.ValueError { text: text.clone(), expected: "a non-empty file path", detail: "" }
     }
-    AttachPathArg { value: text.clone() }
+    PathArg { value: text.clone() }
 }
 
-impl cli.Value for AttachPathArg {
+impl cli.Value for PathArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        AttachPathArg.parse(last_text(move texts, "a non-empty file path")?)?
+        PathArg.parse(last_text(move texts, "a non-empty file path")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -507,25 +507,6 @@ impl cli.Value for GitRefArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
         GitRefArg.parse(last_text(move texts, "a valid Git revision or ref")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// Non-empty repository file path argument for `viz git quote`.
-@derive(Eq)
-pub struct GitPathArg { pub value: str }
-
-pub fn GitPathArg.parse(text: str) -> GitPathArg fails { cli.ValueError } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty file path", detail: "" }
-    }
-    GitPathArg { value: text.clone() }
-}
-
-impl cli.Value for GitPathArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        GitPathArg.parse(last_text(move texts, "a non-empty file path")?)?
     }
     fn choices() -> Vec<str> { [] }
 }

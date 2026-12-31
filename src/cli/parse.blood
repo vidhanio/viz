@@ -1,314 +1,6 @@
 namespace viz.cli
 
-/// Source of prompt text for run and send.
-@derive(Eq)
-pub enum PromptSource {
-    Text(str)
-    Stdin
-}
-
-/// Optional target scope for search.
-@derive(Eq)
-pub enum SearchScope {
-    All
-    Thread(TargetRef)
-    Project(TargetRef)
-}
-
-/// Selected paging mode for show.
-@derive(Copy, Eq)
-pub enum ShowMode {
-    Full
-    Latest
-    Before(PositiveId)
-    After(PositiveId)
-    At(PositiveId)
-    Turn(PositiveId)
-}
-
-/// Validated show request.
-@derive(Eq)
-pub struct ShowArgs {
-    pub thread: TargetRef
-    pub mode: ShowMode
-    pub limit: Option<PageLimit>
-    pub json: bool
-}
-
-/// Validated search request.
-@derive(Eq)
-pub struct SearchArgs {
-    pub term: str
-    pub scope: SearchScope
-    pub before: Option<CursorArg>
-    pub limit: Option<PageLimit>
-    pub json: bool
-}
-
-/// Validated thread list request.
-@derive(Eq)
-pub struct ListArgs {
-    pub project: Option<TargetRef>
-    pub tree: bool
-    pub include_archived: bool
-    pub json: bool
-}
-
-/// Optional harness/model/effort/preset selection flags.
-@derive(Eq)
-pub struct SelectionArgs {
-    pub harness: Option<AgentNameArg> = .None
-    pub model: Option<AgentNameArg> = .None
-    pub effort: Option<AgentNameArg> = .None
-    pub preset: Option<AgentNameArg> = .None
-}
-
-pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
-    s.harness.is_none() && s.model.is_none() && s.effort.is_none() && s.preset.is_none()
-}
-
-/// Validated run request.
-@derive(Eq)
-pub struct RunArgs {
-    pub prompt: PromptSource
-    pub project: Option<TargetRef>
-    pub title: Option<str>
-    pub parent: Option<TargetRef>
-    pub cwd: Option<DirArg> = .None
-    pub selection: SelectionArgs = SelectionArgs {}
-    pub attachments: Vec<AttachPathArg> = []
-    pub force_agent: bool = false
-    pub root: bool
-    pub detach: bool
-    pub json: bool
-}
-
-/// Validated questions list or next-blocked-thread request.
-@derive(Eq)
-pub struct QuestionsArgs {
-    pub thread: Option<TargetRef>
-    pub next: bool
-    pub json: bool
-}
-
-/// Validated answer submission payload.
-@derive(Eq)
-pub enum AnswerChoice {
-    Choose(str)
-    Fields(Vec<(str, str)>)
-    Accept
-    Decline
-}
-
-/// Validated answer request.
-@derive(Eq)
-pub struct AnswerArgs {
-    pub thread: TargetRef
-    pub question: PositiveId
-    pub choice: AnswerChoice
-}
-
-/// Validated background tasks/notices/commands request.
-@derive(Eq)
-pub struct TasksArgs {
-    pub thread: Option<TargetRef>
-    pub cancel: Option<str>
-    pub json: bool
-}
-
-/// Optional target scope for usage reporting.
-@derive(Eq)
-pub enum UsageScope {
-    All
-    Thread(TargetRef)
-    Project(TargetRef)
-}
-
-/// Validated usage request.
-@derive(Eq)
-pub struct UsageArgs {
-    pub scope: UsageScope
-    pub json: bool
-}
-
-/// Target fire time for a one-shot reminder (`--at` vs `--in`).
-@derive(Copy, Eq)
-pub enum TimerWhen {
-    At(u64)
-    In(u64)
-}
-
-/// Target selector for cancelling a timer (`--id` vs `--name`).
-@derive(Eq)
-pub enum TimerCancelBy {
-    Id(PositiveId)
-    Name(TimerNameArg)
-}
-
-/// Validated timer subcommand.
-@derive(Eq)
-pub enum TimerCommand {
-    Add { thread: TargetRef, prompt: str, when: TimerWhen, json: bool }
-    Set { thread: TargetRef, name: TimerNameArg, prompt: str, cron: str, tz: str, json: bool }
-    List { thread: Option<TargetRef>, json: bool }
-    Cancel { thread: TargetRef, selector: TimerCancelBy, json: bool }
-}
-
-/// Validated blob store subcommand.
-@derive(Eq)
-pub enum BlobCommand {
-    Get { digest: BlobDigestArg, out: Option<AttachPathArg>, json: bool }
-    Gc { retention_ns: u64, json: bool }
-}
-
-/// Condition mode for `viz watch` and `viz wait`.
-@derive(Copy, Eq)
-pub enum WaitMode { All, Any }
-
-/// Validated bot subcommand.
-@derive(Eq)
-pub enum BotCommand {
-    Create { title: str, cwd: Option<DirArg>, instructions: str, project: Option<TargetRef>, json: bool }
-    Pause { thread: TargetRef, json: bool }
-    Resume { thread: TargetRef, json: bool }
-    Wipe { thread: TargetRef, json: bool }
-}
-
-/// Validated watch subcommand.
-@derive(Eq)
-pub enum WatchCommand {
-    Add { from: TargetRef, mode: WaitMode, targets: Vec<TargetRef>, json: bool }
-    List { json: bool }
-    Cancel { id: PositiveId, json: bool }
-}
-
-/// Validated blocking wait request.
-@derive(Eq)
-pub struct WaitArgs {
-    pub targets: Vec<TargetRef>
-    pub mode: WaitMode
-    pub brief: bool
-    pub timeout_ns: Option<u64>
-    pub json: bool
-}
-
-/// Validated attributed inter-thread message request.
-@derive(Eq)
-pub struct MessageArgs {
-    pub from: TargetRef
-    pub to: TargetRef
-    pub text: str
-    pub json: bool
-}
-
 priv const DEFAULT_GC_RETENTION_NS: u64 = 86_400_000_000_000u64
-
-/// Validated client command dispatched against the server socket.
-pub enum ClientCommand {
-    Run(RunArgs)
-    Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<AttachPathArg>, queue: bool, force_agent: bool, detach: bool }
-    Queue(QueueAction)
-    Questions(QuestionsArgs)
-    Answer(AnswerArgs)
-    Tasks(TasksArgs)
-    Stop { thread: TargetRef, tree: bool }
-    Show(ShowArgs)
-    Search(SearchArgs)
-    List(ListArgs)
-    Models { harness: Option<AgentNameArg>, json: bool }
-    Usage(UsageArgs)
-    Project(ProjectAction)
-    Thread(ThreadAction)
-    Timer(TimerCommand)
-    Bot(BotCommand)
-    Watch(WatchCommand)
-    Wait(WaitArgs)
-    Message(MessageArgs)
-    Blob(BlobCommand)
-}
-
-/// Validated diff scope for `viz git diff`.
-@derive(Eq)
-pub enum GitDiffScope {
-    WorkingTree
-    Staged
-    Unstaged
-    Commit(GitRefArg)
-    BranchRange { base: GitRefArg, head: GitRefArg }
-}
-
-/// Validated local Git inspection command.
-@derive(Eq)
-pub enum GitCommand {
-    Status { dir: DirArg, json: bool }
-    Branches { dir: DirArg, json: bool }
-    Files { dir: DirArg, json: bool }
-    Diff { dir: DirArg, scope: GitDiffScope, json: bool }
-    Quote { dir: DirArg, file: GitPathArg, start: PositiveId, end: PositiveId, json: bool }
-}
-
-/// Validated local Git worktree command.
-@derive(Eq)
-pub enum WorktreeCommand {
-    Create {
-        path: DirArg
-        branch: BranchNameArg
-        repo: DirArg
-        base: Option<GitRefArg>
-        setup: Option<str>
-        timeout_ms: Option<u64>
-        json: bool
-    }
-    Copy { src: DirArg, dst: DirArg, json: bool }
-    Preview { path: DirArg, json: bool }
-    Remove { path: DirArg, force: bool, json: bool }
-}
-
-/// Validated `viz run --worktree` request.
-@derive(Eq)
-pub struct RunWorktreeArgs {
-    pub repo: DirArg
-    pub branch: Option<BranchNameArg>
-    pub run: RunArgs
-}
-
-/// Default number of recent diagnostic log records shown by `viz server logs`.
-pub const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
-
-/// Validated offline server or thread diagnostic log inspection request.
-@derive(Copy, Eq)
-pub struct ServerLogsArgs {
-    pub thread: Option<PositiveId>
-    pub limit: u64
-    pub json: bool
-}
-
-/// Validated offline server configuration validation request.
-@derive(Eq)
-pub struct ServerValidateArgs {
-    pub config: Option<AttachPathArg>
-    pub json: bool
-}
-
-/// Outcome of parsing a command line.
-pub enum Parsed {
-    /// Run the server process (`viz server run`).
-    Serve
-    /// Read offline structured diagnostic logs (`viz server logs`).
-    ServerLogs(ServerLogsArgs)
-    /// Validate server configuration offline (`viz server validate`).
-    ServerValidate(ServerValidateArgs)
-    /// Run a client command against the server socket.
-    Run(ClientCommand)
-    /// Run a local Git inspection command.
-    Git(GitCommand)
-    /// Run a local Git worktree lifecycle command.
-    Worktree(WorktreeCommand)
-    /// Create a fresh linked worktree and run a thread inside it.
-    RunWorktree(RunWorktreeArgs)
-    /// Already produced output (help, completions, or usage error) and exit code.
-    Output { code: u8, stdout: str, stderr: str }
-}
 
 /// Build the canonical CLI specification.
 pub fn spec() -> cli.Spec {
@@ -354,7 +46,6 @@ priv fn parse_show(
     move at: Option<PositiveId>,
     move turn: Option<PositiveId>,
     move limit: Option<PageLimit>,
-    json: bool,
 ) -> ShowArgs {
     let mode: ShowMode = if before is .Some(entry) {
         .Before(entry)
@@ -364,32 +55,12 @@ priv fn parse_show(
         .At(entry)
     } else if turn is .Some(rev) {
         .Turn(rev)
-    } else if limit.is_some() || json {
+    } else if limit.is_some() {
         .Latest
     } else {
         .Full
     }
-    ShowArgs { thread, mode, limit, json }
-}
-
-/// Raw or pre-parsed `VIZ_THREAD` caller context supplied to the CLI parser.
-@derive(Eq)
-pub enum CallerEnv {
-    Absent
-    Valid(PositiveId)
-    Invalid { text: str, reason: str }
-}
-
-pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
-    let .Some(text) = raw else { return .Absent }
-    if text.is_empty() { return .Absent }
-    match (try PositiveId.parse(text)) {
-        .Ok(id) => .Valid(id)
-        .Err(err) => {
-            let reason = if err.detail.is_empty() { err.expected } else { err.detail }
-            .Invalid { text: err.text, reason }
-        }
-    }
+    ShowArgs { thread, mode, limit }
 }
 
 priv enum CallerResolve {
@@ -441,6 +112,185 @@ priv fn resolve_local_dir(move dir: Option<DirArg>, cwd: Option<str>) -> DirArg 
     }
 }
 
+priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction, cwd: Option<str>, json: bool) -> Parsed {
+    match move action {
+        .Create { dir, name } => {
+            if is_blank_or_nul(name) {
+                return refuse_cmd(s, cmd, "NAME must be non-empty")
+            }
+            let resolved_dir: DirArg = match dir {
+                .Some(d) => d
+                .None => match cwd {
+                    .Some(path) => match (try DirArg.parse(path)) {
+                        .Ok(d) => d
+                        .Err(_) => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                    }
+                    .None => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                }
+            }
+            if !is_abs_dir(resolved_dir) {
+                return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
+            }
+            .Run { command: .Project(.Create { dir: .Some(resolved_dir), name }), json }
+        }
+        .Rename { project, name } => {
+            if is_blank_or_nul(name) {
+                return refuse_cmd(s, cmd, "NAME must be non-empty")
+            }
+            .Run { command: .Project(.Rename { project, name }), json }
+        }
+        .Move { dir, project } => {
+            if !is_abs_dir(dir) {
+                return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
+            }
+            .Run { command: .Project(.Move { dir, project }), json }
+        }
+        other => .Run { command: .Project(move other), json }
+    }
+}
+
+priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, caller: CallerEnv, json: bool) -> Parsed {
+    match move action {
+        .Move { dir: .None, inherit: false, .. } => {
+            refuse_cmd(s, cmd, "expected either --dir PATH or --inherit")
+        }
+        .Move { dir: .Some(d), inherit: false, thread } => {
+            if !is_abs_dir(d) {
+                return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
+            }
+            .Run { command: .Thread(.Move { dir: .Some(d), inherit: false, thread }), json }
+        }
+        .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
+            refuse_cmd(s, cmd, "expected at least one of --harness, --model, --effort, or --as")
+        }
+        .Create { project, parent, root, harness, model, effort, preset, title } => {
+            if title is .Some(t) && is_blank_or_nul(t) {
+                return refuse_cmd(s, cmd, "TITLE must be non-empty")
+            }
+            let effective_parent = match apply_caller_parent(project.clone(), move parent, root, caller) {
+                .Resolved(p) => p
+                .Invalid(out) => return out
+            }
+            .Run { command: .Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, title }), json }
+        }
+        .Rename { thread, title } => {
+            if is_blank_or_nul(title) {
+                return refuse_cmd(s, cmd, "TITLE must be non-empty")
+            }
+            .Run { command: .Thread(.Rename { thread, title }), json }
+        }
+        .Show { thread } => {
+            let resolved_opt = match resolve_thread_target(move thread, caller) {
+                .Resolved(t) => t
+                .Invalid(out) => return out
+            }
+            let .Some(resolved_thread) = resolved_opt else {
+                return refuse_cmd(s, cmd, "missing THREAD (or set VIZ_THREAD)")
+            }
+            .Run { command: .Thread(.Show { thread: .Some(resolved_thread) }), json }
+        }
+        other => .Run { command: .Thread(move other), json }
+    }
+}
+
+priv fn validate_timer(s: cli.Spec, cmd: cli.CmdId, move action: TimerAction, json: bool) -> Parsed {
+    match move action {
+        .Add { at, after, thread, prompt } => {
+            if prompt.trim().is_empty() {
+                return refuse_cmd(s, cmd, "PROMPT must be non-empty")
+            }
+            let when: TimerWhen = match (at, after) {
+                (.Some(ts), .None) => .At(ts.nanos)
+                (.None, .Some(dur)) => .In(dur.nanos)
+                (.Some(_), .Some(_)) => return refuse_cmd(s, cmd, "cannot combine --at and --in")
+                (.None, .None) => return refuse_cmd(s, cmd, "expected either --at WHEN or --in DURATION")
+            }
+            .Run { command: .Timer(.Add { thread, prompt, when }), json }
+        }
+        .Set { cron, tz, thread, name, prompt } => {
+            if prompt.trim().is_empty() {
+                return refuse_cmd(s, cmd, "PROMPT must be non-empty")
+            }
+            let tz_name = match tz {
+                .Some(z) => z.value
+                .None => "UTC"
+            }
+            .Run { command: .Timer(.Set { thread, name, prompt, cron: cron.value, tz: tz_name }), json }
+        }
+        .List { thread } => .Run { command: .Timer(.List { thread }), json }
+        .Cancel { id, name, thread } => {
+            let selector: TimerCancelBy = match (id, name) {
+                (.Some(tid), .None) => .Id(tid)
+                (.None, .Some(tname)) => .Name(tname)
+                (.Some(_), .Some(_)) => return refuse_cmd(s, cmd, "cannot combine --id and --name")
+                (.None, .None) => return refuse_cmd(s, cmd, "expected either --id ID or --name NAME")
+            }
+            .Run { command: .Timer(.Cancel { thread, selector }), json }
+        }
+    }
+}
+
+priv fn validate_git(s: cli.Spec, cmd: cli.CmdId, move action: GitAction, cwd: Option<str>, json: bool) -> Parsed {
+    match move action {
+        .Status { dir } => .Git { command: .Status { dir: resolve_local_dir(move dir, cwd) }, json }
+        .Branches { dir } => .Git { command: .Branches { dir: resolve_local_dir(move dir, cwd) }, json }
+        .Files { dir } => .Git { command: .Files { dir: resolve_local_dir(move dir, cwd) }, json }
+        .Diff { dir, staged, unstaged, commit, base, head } => {
+            let scope: GitDiffScope = if staged {
+                .Staged
+            } else if unstaged {
+                .Unstaged
+            } else if commit is .Some(rev) {
+                .Commit(rev)
+            } else {
+                match (move base, move head) {
+                    (.Some(b), .Some(h)) => .BranchRange { base: b, head: h }
+                    (.Some(_), .None) => return refuse_cmd(s, cmd, "--base requires --head")
+                    (.None, .Some(_)) => return refuse_cmd(s, cmd, "--head requires --base")
+                    (.None, .None) => .WorkingTree
+                }
+            }
+            .Git { command: .Diff { dir: resolve_local_dir(move dir, cwd), scope }, json }
+        }
+        .Quote { start, end, dir, file } => {
+            if end.value < start.value {
+                return refuse_cmd(s, cmd, "--end LINE must be greater than or equal to --start LINE")
+            }
+            .Git { command: .Quote { dir: resolve_local_dir(move dir, cwd), file, start, end }, json }
+        }
+    }
+}
+
+priv fn validate_worktree(s: cli.Spec, cmd: cli.CmdId, move action: WorktreeAction, cwd: Option<str>, json: bool) -> Parsed {
+    match move action {
+        .Create { branch, repo, base, setup, timeout, path } => {
+            if setup is .Some(cmd_text) {
+                if cmd_text.trim().is_empty() {
+                    return refuse_cmd(s, cmd, "--setup CMD must be non-empty")
+                }
+            }
+            let timeout_ms: Option<u64> = timeout.map { move d =>
+                let ms = d.nanos / 1_000_000u64
+                if ms == 0u64 { 1u64 } else { ms }
+            }
+            .Worktree {
+                command: .Create {
+                    path,
+                    branch,
+                    repo: resolve_local_dir(move repo, cwd),
+                    base,
+                    setup,
+                    timeout_ms,
+                },
+                json,
+            }
+        }
+        .Copy { src, dst } => .Worktree { command: .Copy { src, dst }, json }
+        .Preview { path } => .Worktree { command: .Preview { path }, json }
+        .Remove { force, path } => .Worktree { command: .Remove { path, force }, json }
+    }
+}
+
 /// Parse and validate command-line arguments without performing I/O.
 pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> Parsed {
     let env: CallerEnv = match caller {
@@ -462,22 +312,24 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
         .Err(u) => return usage_output(move u)
     }
     let active_cmd = cli.chosen(matched, cli.ROOT_CMD)
+    let json = decoded.json
     match decoded.action {
         .Server { action } => match move action {
             .Run => .Serve
-            .Logs { limit, json, thread } => {
+            .Stdio => .ServerStdio
+            .Logs { limit, thread } => {
                 let effective_limit = match limit {
                     .Some(n) => n.value
                     .None => DEFAULT_SERVER_LOG_LIMIT
                 }
-                .ServerLogs(ServerLogsArgs { thread, limit: effective_limit, json })
+                .ServerLogs { args: ServerLogsArgs { thread, limit: effective_limit }, json }
             }
-            .Validate { config, json } => .ServerValidate(ServerValidateArgs { config, json })
+            .Validate { config } => .ServerValidate { args: ServerValidateArgs { config }, json }
         }
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, json, prompt } => {
+        .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
             if !worktree && branch.is_some() {
                 return refuse_cmd(matched.spec, active_cmd, "--branch requires --worktree")
             }
@@ -496,15 +348,14 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
                 .Invalid(out) => return out
             }
             let selection = SelectionArgs { harness, model, effort, preset }
-            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach, json }
+            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach }
             if worktree {
-                .RunWorktree(RunWorktreeArgs {
-                    repo: resolve_local_dir(.None, cwd),
-                    branch,
-                    run: run_args,
-                })
+                .RunWorktree {
+                    args: RunWorktreeArgs { repo: resolve_local_dir(.None, cwd), branch, run: run_args },
+                    json,
+                }
             } else {
-                .Run(.Run(run_args))
+                .Run { command: .Run(run_args), json }
             }
         }
         .Send { queue, attach, command, detach, thread, prompt } => {
@@ -515,10 +366,10 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
                 return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
             }
             let source = resolve_prompt(move prompt)
-            .Run(.Send { thread, prompt: source, attachments: attach, queue, force_agent: command, detach })
+            .Run { command: .Send { thread, prompt: source, attachments: attach, queue, force_agent: command, detach }, json }
         }
-        .Queue { action } => .Run(.Queue(action))
-        .Questions { next, json, thread } => .Run(.Questions(QuestionsArgs { thread, next, json }))
+        .Queue { action } => .Run { command: .Queue(action), json }
+        .Questions { next, thread } => .Run { command: .Questions(QuestionsArgs { thread, next }), json }
         .Answer { choose, field, accept, decline, thread, question } => {
             let choice: AnswerChoice = if choose is .Some(opt) {
                 if opt.trim().is_empty() {
@@ -536,9 +387,9 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             } else {
                 return refuse_cmd(matched.spec, active_cmd, "expected one of --choose OPTION, --field K=V, --accept, or --decline")
             }
-            .Run(.Answer(AnswerArgs { thread, question, choice }))
+            .Run { command: .Answer(AnswerArgs { thread, question, choice }), json }
         }
-        .Tasks { cancel, json, thread } => {
+        .Tasks { cancel, thread } => {
             if cancel is .Some(id) {
                 if id.trim().is_empty() {
                     return refuse_cmd(matched.spec, active_cmd, "--cancel ID must be non-empty")
@@ -547,10 +398,10 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
                     return refuse_cmd(matched.spec, active_cmd, "--cancel requires an explicit THREAD")
                 }
             }
-            .Run(.Tasks(TasksArgs { thread, cancel, json }))
+            .Run { command: .Tasks(TasksArgs { thread, cancel }), json }
         }
-        .Stop { tree, thread } => .Run(.Stop { thread, tree })
-        .Show { before, after, at, turn, limit, json, thread } => {
+        .Stop { tree, thread } => .Run { command: .Stop { thread, tree }, json }
+        .Show { before, after, at, turn, limit, thread } => {
             let resolved_opt = match resolve_thread_target(move thread, caller) {
                 .Resolved(t) => t
                 .Invalid(out) => return out
@@ -558,9 +409,9 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             let .Some(resolved_thread) = resolved_opt else {
                 return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
             }
-            .Run(.Show(parse_show(move resolved_thread, move before, move after, move at, move turn, move limit, json)))
+            .Run { command: .Show(parse_show(move resolved_thread, move before, move after, move at, move turn, move limit)), json }
         }
-        .Search { thread, project, before, limit, json, term } => {
+        .Search { thread, project, before, limit, term } => {
             if term.is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "TERM must be non-empty")
             }
@@ -571,13 +422,11 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             } else {
                 .All
             }
-            .Run(.Search(SearchArgs { term, scope, before, limit, json }))
+            .Run { command: .Search(SearchArgs { term, scope, before, limit }), json }
         }
-        .List { project, tree, archived, json } => {
-            .Run(.List(ListArgs { project, tree, include_archived: archived, json }))
-        }
-        .Models { harness, json } => .Run(.Models { harness, json })
-        .Usage { thread, project, json } => {
+        .List { project, tree, archived } => .Run { command: .List(ListArgs { project, tree, include_archived: archived }), json }
+        .Models { harness } => .Run { command: .Models { harness }, json }
+        .Usage { thread, project } => {
             let scope: UsageScope = if thread is .Some(key) {
                 .Thread(key)
             } else if project is .Some(key) {
@@ -585,175 +434,59 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             } else {
                 .All
             }
-            .Run(.Usage(UsageArgs { scope, json }))
+            .Run { command: .Usage(UsageArgs { scope }), json }
         }
-        .Project { action } => {
-            match move action {
-                .Create { dir, json, name } => {
-                    if is_blank_or_nul(name) {
-                        return refuse_cmd(matched.spec, active_cmd, "NAME must be non-empty")
-                    }
-                    let resolved_dir: DirArg = match dir {
-                        .Some(d) => d
-                        .None => match cwd {
-                            .Some(path) => match (try DirArg.parse(path)) {
-                                .Ok(d) => d
-                                .Err(_) => return refuse_cmd(matched.spec, active_cmd, "missing --dir PATH (current directory is unavailable)")
-                            }
-                            .None => return refuse_cmd(matched.spec, active_cmd, "missing --dir PATH (current directory is unavailable)")
-                        }
-                    }
-                    if !is_abs_dir(resolved_dir) {
-                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
-                    }
-                    .Run(.Project(.Create { dir: .Some(resolved_dir), json, name }))
+        .Project { action } => validate_project(matched.spec, active_cmd, move action, cwd, json)
+        .Thread { action } => validate_thread(matched.spec, active_cmd, move action, caller, json)
+        .Timer { action } => validate_timer(matched.spec, active_cmd, move action, json)
+        .Bot { action } => match move action {
+            .Create { dir, instructions, project, title } => {
+                if is_blank_or_nul(title) {
+                    return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
                 }
-                .Rename { project, name } => {
-                    if is_blank_or_nul(name) {
-                        return refuse_cmd(matched.spec, active_cmd, "NAME must be non-empty")
-                    }
-                    .Run(.Project(.Rename { project, name }))
+                if dir is .Some(d) && !is_abs_dir(d) {
+                    return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
                 }
-                .Move { dir, project } => {
-                    if !is_abs_dir(dir) {
-                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
-                    }
-                    .Run(.Project(.Move { dir, project }))
+                let instr = instructions ?? ""
+                if instr.len() > viz.client.MAX_INSTRUCTIONS {
+                    return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length")
                 }
-                other => .Run(.Project(move other))
+                .Run { command: .Bot(.Create { title, dir, instructions: instr, project }), json }
             }
+            .Pause { thread } => .Run { command: .Bot(.Pause { thread }), json }
+            .Resume { thread } => .Run { command: .Bot(.Resume { thread }), json }
+            .Wipe { thread } => .Run { command: .Bot(.Wipe { thread }), json }
         }
-        .Thread { action } => {
-            match move action {
-                .Move { dir: .None, inherit: false, .. } => {
-                    refuse_cmd(matched.spec, active_cmd, "expected either --dir PATH or --inherit")
+        .Watch { action } => match move action {
+            .Add { any, from, targets, .. } => {
+                if targets.is_empty() {
+                    return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to watch")
                 }
-                .Move { dir: .Some(d), inherit: false, thread } => {
-                    if !is_abs_dir(d) {
-                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
-                    }
-                    .Run(.Thread(.Move { dir: .Some(d), inherit: false, thread }))
+                if targets.len() > viz.client.MAX_WATCH_TARGETS {
+                    return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_WATCH_TARGETS} target threads are allowed")
                 }
-                .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
-                    refuse_cmd(matched.spec, active_cmd, "expected at least one of --harness, --model, --effort, or --as")
+                let resolved_opt = match resolve_thread_target(move from, caller) {
+                    .Resolved(t) => t
+                    .Invalid(out) => return out
                 }
-                .Create { project, parent, root, harness, model, effort, preset, json, title } => {
-                    if title is .Some(t) && is_blank_or_nul(t) {
-                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
-                    }
-                    let effective_parent = match apply_caller_parent(project.clone(), move parent, root, caller) {
-                        .Resolved(p) => p
-                        .Invalid(out) => return out
-                    }
-                    .Run(.Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, json, title }))
+                let .Some(resolved_from) = resolved_opt else {
+                    return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
                 }
-                .Rename { thread, title } => {
-                    if is_blank_or_nul(title) {
-                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
-                    }
-                    .Run(.Thread(.Rename { thread, title }))
-                }
-                .Show { json, thread } => {
-                    let resolved_opt = match resolve_thread_target(move thread, caller) {
-                        .Resolved(t) => t
-                        .Invalid(out) => return out
-                    }
-                    let .Some(resolved_thread) = resolved_opt else {
-                        return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
-                    }
-                    .Run(.Thread(.Show { json, thread: .Some(resolved_thread) }))
-                }
-                other => .Run(.Thread(move other))
+                let mode: WaitMode = if any { .Any } else { .All }
+                .Run { command: .Watch(.Add { from: resolved_from, mode, targets }), json }
             }
+            .List => .Run { command: .Watch(.List), json }
+            .Cancel { id } => .Run { command: .Watch(.Cancel { id }), json }
         }
-        .Timer { action } => {
-            match move action {
-                .Add { at, after, json, thread, prompt } => {
-                    if prompt.trim().is_empty() {
-                        return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
-                    }
-                    let when: TimerWhen = match (at, after) {
-                        (.Some(ts), .None) => .At(ts.nanos)
-                        (.None, .Some(dur)) => .In(dur.nanos)
-                        (.Some(_), .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "cannot combine --at and --in")
-                        (.None, .None) => return refuse_cmd(matched.spec, active_cmd, "expected either --at WHEN or --in DURATION")
-                    }
-                    .Run(.Timer(.Add { thread, prompt, when, json }))
-                }
-                .Set { cron, tz, json, thread, name, prompt } => {
-                    if prompt.trim().is_empty() {
-                        return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
-                    }
-                    let tz_name = match tz {
-                        .Some(z) => z.value
-                        .None => "UTC"
-                    }
-                    .Run(.Timer(.Set { thread, name, prompt, cron: cron.value, tz: tz_name, json }))
-                }
-                .List { json, thread } => .Run(.Timer(.List { thread, json }))
-                .Cancel { id, name, json, thread } => {
-                    let selector: TimerCancelBy = match (id, name) {
-                        (.Some(tid), .None) => .Id(tid)
-                        (.None, .Some(tname)) => .Name(tname)
-                        (.Some(_), .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "cannot combine --id and --name")
-                        (.None, .None) => return refuse_cmd(matched.spec, active_cmd, "expected either --id ID or --name NAME")
-                    }
-                    .Run(.Timer(.Cancel { thread, selector, json }))
-                }
-            }
-        }
-        .Bot { action } => {
-            match move action {
-                .Create { cwd: bot_cwd, instructions, project, json, title } => {
-                    if is_blank_or_nul(title) {
-                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
-                    }
-                    if bot_cwd is .Some(d) && !is_abs_dir(d) {
-                        return refuse_cmd(matched.spec, active_cmd, "--cwd DIR must be an absolute directory path")
-                    }
-                    let instr = instructions ?? ""
-                    if instr.len() > viz.client.MAX_INSTRUCTIONS {
-                        return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length")
-                    }
-                    .Run(.Bot(.Create { title, cwd: bot_cwd, instructions: instr, project, json }))
-                }
-                .Pause { json, thread } => .Run(.Bot(.Pause { thread, json }))
-                .Resume { json, thread } => .Run(.Bot(.Resume { thread, json }))
-                .Wipe { json, thread } => .Run(.Bot(.Wipe { thread, json }))
-            }
-        }
-        .Watch { action } => {
-            match move action {
-                .Add { any, from, json, targets, .. } => {
-                    if targets.is_empty() {
-                        return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to watch")
-                    }
-                    if targets.len() > viz.client.MAX_WATCH_TARGETS {
-                        return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_WATCH_TARGETS} target threads are allowed")
-                    }
-                    let resolved_opt = match resolve_thread_target(move from, caller) {
-                        .Resolved(t) => t
-                        .Invalid(out) => return out
-                    }
-                    let .Some(resolved_from) = resolved_opt else {
-                        return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
-                    }
-                    let mode: WaitMode = if any { .Any } else { .All }
-                    .Run(.Watch(.Add { from: resolved_from, mode, targets, json }))
-                }
-                .List { json } => .Run(.Watch(.List { json }))
-                .Cancel { json, id } => .Run(.Watch(.Cancel { id, json }))
-            }
-        }
-        .Wait { any, brief, timeout, json, targets, .. } => {
+        .Wait { any, brief, timeout, targets, .. } => {
             if targets.is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to wait for")
             }
             let mode: WaitMode = if any { .Any } else { .All }
             let timeout_ns: Option<u64> = timeout.map { move d => d.nanos }
-            .Run(.Wait(WaitArgs { targets, mode, brief, timeout_ns, json }))
+            .Run { command: .Wait(WaitArgs { targets, mode, brief, timeout_ns }), json }
         }
-        .Message { from, json, to, text } => {
+        .Message { from, to, text } => {
             if text.trim().is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "TEXT must be non-empty")
             }
@@ -767,76 +500,19 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             let .Some(resolved_from) = resolved_opt else {
                 return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
             }
-            .Run(.Message(MessageArgs { from: resolved_from, to, text, json }))
+            .Run { command: .Message(MessageArgs { from: resolved_from, to, text }), json }
         }
-        .Blob { action } => {
-            match move action {
-                .Get { out, json, digest } => .Run(.Blob(.Get { digest, out, json }))
-                .Gc { retention, json } => {
-                    let retention_ns = match retention {
-                        .Some(r) => r.nanos
-                        .None => DEFAULT_GC_RETENTION_NS
-                    }
-                    .Run(.Blob(.Gc { retention_ns, json }))
+        .Blob { action } => match move action {
+            .Get { out, digest } => .Run { command: .Blob(.Get { digest, out }), json }
+            .Gc { retention } => {
+                let retention_ns = match retention {
+                    .Some(r) => r.nanos
+                    .None => DEFAULT_GC_RETENTION_NS
                 }
+                .Run { command: .Blob(.Gc { retention_ns }), json }
             }
         }
-        .Git { action } => {
-            match move action {
-                .Status { dir, json } => .Git(.Status { dir: resolve_local_dir(move dir, cwd), json })
-                .Branches { dir, json } => .Git(.Branches { dir: resolve_local_dir(move dir, cwd), json })
-                .Files { dir, json } => .Git(.Files { dir: resolve_local_dir(move dir, cwd), json })
-                .Diff { dir, staged, unstaged, commit, base, head, json } => {
-                    let scope: GitDiffScope = if staged {
-                        .Staged
-                    } else if unstaged {
-                        .Unstaged
-                    } else if commit is .Some(rev) {
-                        .Commit(rev)
-                    } else {
-                        match (move base, move head) {
-                            (.Some(b), .Some(h)) => .BranchRange { base: b, head: h }
-                            (.Some(_), .None) => return refuse_cmd(matched.spec, active_cmd, "--base requires --head")
-                            (.None, .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "--head requires --base")
-                            (.None, .None) => .WorkingTree
-                        }
-                    }
-                    .Git(.Diff { dir: resolve_local_dir(move dir, cwd), scope, json })
-                }
-                .Quote { start, end, dir, json, file } => {
-                    if end.value < start.value {
-                        return refuse_cmd(matched.spec, active_cmd, "--end LINE must be greater than or equal to --start LINE")
-                    }
-                    .Git(.Quote { dir: resolve_local_dir(move dir, cwd), file, start, end, json })
-                }
-            }
-        }
-        .Worktree { action } => {
-            match move action {
-                .Create { branch, repo, base, setup, timeout, json, path } => {
-                    if setup is .Some(cmd_text) {
-                        if cmd_text.trim().is_empty() {
-                            return refuse_cmd(matched.spec, active_cmd, "--setup CMD must be non-empty")
-                        }
-                    }
-                    let timeout_ms: Option<u64> = timeout.map { move d =>
-                        let ms = d.nanos / 1_000_000u64
-                        if ms == 0u64 { 1u64 } else { ms }
-                    }
-                    .Worktree(.Create {
-                        path,
-                        branch,
-                        repo: resolve_local_dir(move repo, cwd),
-                        base,
-                        setup,
-                        timeout_ms,
-                        json,
-                    })
-                }
-                .Copy { json, src, dst } => .Worktree(.Copy { src, dst, json })
-                .Preview { json, path } => .Worktree(.Preview { path, json })
-                .Remove { force, json, path } => .Worktree(.Remove { path, force, json })
-            }
-        }
+        .Git { action } => validate_git(matched.spec, active_cmd, move action, cwd, json)
+        .Worktree { action } => validate_worktree(matched.spec, active_cmd, move action, cwd, json)
     }
 }

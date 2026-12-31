@@ -1,6 +1,6 @@
 namespace viz
 
-// Local Git inspection, quoting, and safe worktree lifecycle dispatch for the viz CLI.
+// Local Git repository inspection and quoting dispatch for the viz CLI.
 // Keeps viz.cli decoupled from viz.runtime by composing both at the app/ root.
 
 @derive(std.Json)
@@ -65,87 +65,6 @@ priv struct QuotedChangeJson {
     priv prompt: str
 }
 
-@derive(std.Json)
-priv struct CreatedWorktreeJson {
-    priv repo_root: str
-    priv path: str
-    priv branch: str
-    priv setup_ran: bool
-    priv setup_stdout: str
-}
-
-@derive(std.Json)
-priv struct CopyUncommittedJson {
-    priv copied_files: Vec<str>
-    priv deleted_files: Vec<str>
-}
-
-@derive(std.Json)
-priv struct RemovalPreviewJson {
-    priv worktree: str
-    priv branch: Option<str>
-    priv uncommitted_files: Vec<str>
-    priv untracked_files: Vec<str>
-    priv unmerged_commits: Vec<str>
-    priv safe: bool
-    priv reasons: Vec<str>
-}
-
-@derive(std.Json)
-priv struct RemovalResultJson {
-    priv removed: bool
-    priv forced: bool
-    priv preview: RemovalPreviewJson
-}
-
-priv fn index_state_str(s: str) -> str {
-    match s {
-        "Unchanged" => "unchanged"
-        "Added" => "added"
-        "Modified" => "modified"
-        "Deleted" => "deleted"
-        "TypeChanged" => "type_changed"
-        _ => std.text.ascii_lower_str(s)
-    }
-}
-
-priv fn worktree_state_str(s: str) -> str {
-    match s {
-        "Unchanged" => "unchanged"
-        "Added" => "added"
-        "Modified" => "modified"
-        "Deleted" => "deleted"
-        "TypeChanged" => "type_changed"
-        "Untracked" => "untracked"
-        "Ignored" => "ignored"
-        _ => std.text.ascii_lower_str(s)
-    }
-}
-
-priv fn conflict_state_str(s: str) -> str {
-    match s {
-        "None" => "none"
-        "BothDeleted" => "both_deleted"
-        "AddedByUs" => "added_by_us"
-        "DeletedByThem" => "deleted_by_them"
-        "AddedByThem" => "added_by_them"
-        "DeletedByUs" => "deleted_by_us"
-        "BothAdded" => "both_added"
-        "BothModified" => "both_modified"
-        _ => std.text.ascii_lower_str(s)
-    }
-}
-
-priv fn delta_kind_str(s: str) -> str {
-    match s {
-        "Added" => "added"
-        "Deleted" => "deleted"
-        "Modified" => "modified"
-        "TypeChanged" => "type_changed"
-        _ => std.text.ascii_lower_str(s)
-    }
-}
-
 priv fn diff_scope_label(scope: viz.cli.GitDiffScope) -> str {
     match scope {
         .WorkingTree => "working_tree"
@@ -166,35 +85,21 @@ priv fn to_runtime_scope(scope: viz.cli.GitDiffScope) -> viz.runtime.DiffScope {
     }
 }
 
-priv fn opt_branch_str(b: Option<viz.runtime.BranchName>) -> Option<str> {
+fn opt_branch_str(b: Option<viz.runtime.BranchName>) -> Option<str> {
     match b {
         .Some(v) => .Some(v.value.clone())
         .None => .None
     }
 }
 
-priv fn opt_oid_str(o: Option<viz.runtime.CommitOid>) -> Option<str> {
+fn opt_oid_str(o: Option<viz.runtime.CommitOid>) -> Option<str> {
     match o {
         .Some(v) => .Some(v.value.clone())
         .None => .None
     }
 }
 
-priv fn preview_to_json(p: viz.runtime.RemovalPreview) -> RemovalPreviewJson {
-    let commits: Vec<str> = []
-    for c in p.unmerged_commits { commits.push(c.value.clone()) }
-    RemovalPreviewJson {
-        worktree: p.worktree.path.clone(),
-        branch: opt_branch_str(p.branch),
-        uncommitted_files: p.uncommitted_files.clone(),
-        untracked_files: p.untracked_files.clone(),
-        unmerged_commits: move commits,
-        safe: p.safe,
-        reasons: p.reasons.clone(),
-    }
-}
-
-priv fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
+fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
     match err {
         .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); 1 }
         .BareRepo { path } => { std.sys.Stdio.eprintln("bare git repository is not supported: $path"); 1 }
@@ -213,72 +118,6 @@ priv fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio 
     }
 }
 
-priv fn report_worktree_error(err: viz.runtime.WorktreeError) -> u8 needs { std.sys.Stdio } {
-    match err {
-        .InvalidPath { path, detail } => {
-            std.sys.Stdio.eprintln("invalid worktree path '$path': $detail")
-            2
-        }
-        .AlreadyExists { path } => {
-            std.sys.Stdio.eprintln("refused: destination path already exists: $path")
-            3
-        }
-        .NotALinkedWorktree { path } => {
-            std.sys.Stdio.eprintln("refused: '$path' is the main repository, not a linked worktree")
-            3
-        }
-        .Conflict { paths } => {
-            let joined = std.text.join(paths, ", ")
-            std.sys.Stdio.eprintln("refused to copy uncommitted work due to conflicting path(s): $joined")
-            3
-        }
-        .UnsafeRemoval { preview } => {
-            let joined = std.text.join(preview.reasons, "; ")
-            std.sys.Stdio.eprintln("refused to remove worktree '${preview.worktree.path}': $joined (pass --force to override)")
-            3
-        }
-        .Git { error } => report_git_error(error)
-        .Io { kind, path } => {
-            std.sys.Stdio.eprintln("I/O error ($kind): $path")
-            1
-        }
-        .GitCommandFailed { command, code, stderr } => {
-            std.sys.Stdio.eprintln("$command failed (exit $code): $stderr")
-            1
-        }
-        .SetupFailed { path, code, stderr, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup failed for '$path' (exit $code, cleaned_up=$cleaned_up): $stderr")
-            1
-        }
-        .SetupTimedOut { path, timeout_ms, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup timed out for '$path' after ${timeout_ms}ms (cleaned_up=$cleaned_up)")
-            124
-        }
-        .SetupInterrupted { path, detail, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup interrupted for '$path' (cleaned_up=$cleaned_up): $detail")
-            6
-        }
-        .CleanupIncomplete { path, cause, cleanup_error, manual_steps } => {
-            std.sys.Stdio.eprintln("worktree cleanup incomplete for '$path': $cause; cleanup error: $cleanup_error")
-            for step in manual_steps {
-                std.sys.Stdio.eprintln("  manual step: $step")
-            }
-            1
-        }
-    }
-}
-
-priv fn abs_target_path(raw: str) -> str needs { std.sys.Fs } {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() || trimmed.starts_with("/") {
-        return std.path.normalize(trimmed)
-    }
-    match (try std.sys.Fs.resolve(".")) {
-        .Ok(cwd) => std.path.normalize(std.path.join(cwd, trimmed))
-        .Err(_) => std.path.normalize(trimmed)
-    }
-}
-
 priv fn resolve_repo_rel_file(repo_root: str, file_arg: str) -> Option<str> {
     let raw = file_arg.trim()
     if raw.is_empty() { return .None }
@@ -293,41 +132,14 @@ priv fn resolve_repo_rel_file(repo_root: str, file_arg: str) -> Option<str> {
     .Some(move rel)
 }
 
-priv fn sanitize_branch_dir(branch: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let bytes: [u8] = branch
-    let prev_dash = false
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        let is_safe = is_alnum || b == '_' || b == '.'
-        if is_safe {
-            if b == '.' && out.is_empty() { continue }
-            out.push_byte(b)
-            prev_dash = false
-        } else if !out.is_empty() && !prev_dash {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    let text = std.text.from_utf8_lossy(out.view_of())
-    let trimmed = text.trim()
-    let cleaned = if trimmed.ends_with("-") {
-        trimmed[0u64..(trimmed.len() - 1u64)].clone()
-    } else {
-        trimmed
-    }
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "worktree" } else { cleaned }
-}
-
-priv fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
 }
 
 /// Dispatch local `viz git` inspection subcommands.
-fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_git_command(cmd: viz.cli.GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     match cmd {
-        .Status { dir, json } => {
+        .Status { dir } => {
             let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
@@ -339,12 +151,38 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             if json {
                 let entries: Vec<StatusEntryJson> = []
                 for e in st.entries {
+                    let index_str = match e.index {
+                        .Unchanged => "unchanged"
+                        .Added => "added"
+                        .Modified => "modified"
+                        .Deleted => "deleted"
+                        .TypeChanged => "type_changed"
+                    }
+                    let worktree_str = match e.worktree {
+                        .Unchanged => "unchanged"
+                        .Added => "added"
+                        .Modified => "modified"
+                        .Deleted => "deleted"
+                        .TypeChanged => "type_changed"
+                        .Untracked => "untracked"
+                        .Ignored => "ignored"
+                    }
+                    let conflict_str = match e.conflict {
+                        .None => "none"
+                        .BothDeleted => "both_deleted"
+                        .AddedByUs => "added_by_us"
+                        .DeletedByThem => "deleted_by_them"
+                        .AddedByThem => "added_by_them"
+                        .DeletedByUs => "deleted_by_us"
+                        .BothAdded => "both_added"
+                        .BothModified => "both_modified"
+                    }
                     entries.push(StatusEntryJson {
                         path: e.path.clone(),
                         xy: e.xy.clone(),
-                        index: index_state_str(std.text.show(e.index)),
-                        worktree: worktree_state_str(std.text.show(e.worktree)),
-                        conflict: conflict_state_str(std.text.show(e.conflict)),
+                        index: index_str,
+                        worktree: worktree_str,
+                        conflict: conflict_str,
                     })
                 }
                 write_json_line(GitStatusJson {
@@ -380,7 +218,7 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             out.finish()?
             0
         }
-        .Branches { dir, json } => {
+        .Branches { dir } => {
             let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
@@ -413,7 +251,7 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             out.finish()?
             0
         }
-        .Files { dir, json } => {
+        .Files { dir } => {
             let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
@@ -440,7 +278,7 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             out.finish()?
             0
         }
-        .Diff { dir, scope, json } => {
+        .Diff { dir, scope } => {
             let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
@@ -453,9 +291,15 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             if json {
                 let files: Vec<FilePatchJson> = []
                 for f in diff.files {
+                    let kind_str = match f.kind {
+                        .Added => "added"
+                        .Deleted => "deleted"
+                        .Modified => "modified"
+                        .TypeChanged => "type_changed"
+                    }
                     files.push(FilePatchJson {
                         path: f.path.clone(),
-                        kind: delta_kind_str(std.text.show(f.kind)),
+                        kind: kind_str,
                         binary: f.is_binary,
                         added_lines: f.added_lines,
                         deleted_lines: f.deleted_lines,
@@ -474,7 +318,7 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             }
             0
         }
-        .Quote { dir, file, start, end, json } => {
+        .Quote { dir, file, start, end } => {
             let (repo_root, _) = match (try viz.runtime.open_repo(dir.value)) {
                 .Ok(pair) => pair
                 .Err(e) => return report_git_error(e)
@@ -516,173 +360,4 @@ fn run_git_command(cmd: viz.cli.GitCommand) -> u8 needs { std.sys.Fs, std.sys.St
             0
         }
     }
-}
-
-/// Dispatch local `viz worktree` lifecycle subcommands.
-fn run_worktree_command(move cmd: viz.cli.WorktreeCommand) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    match move cmd {
-        .Create { path, branch, repo, base, setup, timeout_ms, json } => {
-            let (repo_root, _) = match (try viz.runtime.open_repo(repo.value)) {
-                .Ok(pair) => pair
-                .Err(e) => return report_git_error(e)
-            }
-            let branch_name = match (try viz.runtime.BranchName.parse(branch.value)) {
-                .Ok(b) => b
-                .Err(e) => return report_git_error(e)
-            }
-            let target_path = abs_target_path(path.value)
-            let start_point: Option<str> = match move base {
-                .Some(r) => .Some(r.value)
-                .None => .None
-            }
-            let setup_cmd: Option<Vec<str>> = match move setup {
-                .Some(shell_cmd) => {
-                    let sh = std.sys.which("sh", .BinaryOnly) ?? "/bin/sh"
-                    .Some([sh, "-c", shell_cmd])
-                }
-                .None => .None
-            }
-            let cfg = viz.runtime.WorktreeConfig {
-                setup_cmd,
-                setup_timeout_ms: timeout_ms ?? viz.runtime.DEFAULT_SETUP_TIMEOUT_MS,
-            }
-            let created = match (try viz.runtime.create_worktree(repo_root, target_path, branch_name, start_point, cfg)) {
-                .Ok(c) => c
-                .Err(e) => return report_worktree_error(e)
-            }
-            if json {
-                write_json_line(CreatedWorktreeJson {
-                    repo_root: created.repo_root.path,
-                    path: created.path.path,
-                    branch: created.branch.value,
-                    setup_ran: created.setup_ran,
-                    setup_stdout: created.setup_stdout,
-                })?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            out.write_str("path: ${created.path.path}\nbranch: ${created.branch.value}\nrepo: ${created.repo_root.path}\n")?
-            if created.setup_ran { out.write_str("setup: ok\n")? }
-            out.finish()?
-            0
-        }
-        .Copy { src, dst, json } => {
-            let src_root = match (try viz.runtime.RepoRoot.parse(src.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let dst_root = match (try viz.runtime.RepoRoot.parse(dst.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let res = match (try viz.runtime.copy_uncommitted_work(src_root, dst_root)) {
-                .Ok(r) => r
-                .Err(e) => return report_worktree_error(e)
-            }
-            if json {
-                write_json_line(CopyUncommittedJson {
-                    copied_files: res.copied_files,
-                    deleted_files: res.deleted_files,
-                })?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            if res.copied_files.is_empty() && res.deleted_files.is_empty() {
-                out.write_str("nothing to copy\n")?
-            } else {
-                for p in res.copied_files { out.write_str("copied  $p\n")? }
-                for p in res.deleted_files { out.write_str("deleted $p\n")? }
-            }
-            out.finish()?
-            0
-        }
-        .Preview { path, json } => {
-            let wt_root = match (try viz.runtime.RepoRoot.parse(path.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let preview = match (try viz.runtime.preview_worktree_removal(wt_root)) {
-                .Ok(p) => p
-                .Err(e) => return report_worktree_error(e)
-            }
-            if json {
-                write_json_line(preview_to_json(preview))?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            let branch_label = match preview.branch {
-                .Some(b) => b.value
-                .None => "(detached)"
-            }
-            out.write_str("worktree: ${preview.worktree.path}\nbranch: ${branch_label}\nsafe: ${preview.safe}\n")?
-            for r in preview.reasons { out.write_str("reason: $r\n")? }
-            for p in preview.uncommitted_files { out.write_str("uncommitted: $p\n")? }
-            for p in preview.untracked_files { out.write_str("untracked: $p\n")? }
-            for c in preview.unmerged_commits { out.write_str("unmerged: ${c.short()}\n")? }
-            out.finish()?
-            0
-        }
-        .Remove { path, force, json } => {
-            let wt_root = match (try viz.runtime.RepoRoot.parse(path.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let preview = match (try viz.runtime.remove_worktree(wt_root, force)) {
-                .Ok(p) => p
-                .Err(e) => return report_worktree_error(e)
-            }
-            if json {
-                write_json_line(RemovalResultJson {
-                    removed: true,
-                    forced: force && !preview.safe,
-                    preview: preview_to_json(preview),
-                })?
-                return 0
-            }
-            let suffix = if force && !preview.safe { " (forced)" } else { "" }
-            std.sys.Stdio.write_out("removed ${preview.worktree.path}${suffix}\n")?
-            0
-        }
-    }
-}
-
-/// Create a fresh linked worktree under `<VIZ_STATE>/worktrees/<sanitized-branch>` and run a thread in it.
-fn run_in_worktree(
-    move args: viz.cli.RunWorktreeArgs,
-    state_dir: str,
-    socket: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let viz.cli.RunWorktreeArgs { repo, branch: branch_opt, run: run_args } = move args
-    let (repo_root, _) = match (try viz.runtime.open_repo(repo.value)) {
-        .Ok(pair) => pair
-        .Err(e) => return report_git_error(e)
-    }
-    let branch_str = match move branch_opt {
-        .Some(b) => b.value
-        .None => {
-            let .Ok(seed) = try std.sys.Random.bytes(4) else {
-                std.sys.Stdio.eprintln("failed to generate branch name")
-                return 1
-            }
-            "viz/wt-${std.enc.hex_str(seed.view_of())}"
-        }
-    }
-    let branch = match (try viz.runtime.BranchName.parse(branch_str)) {
-        .Ok(b) => b
-        .Err(e) => return report_git_error(e)
-    }
-    let wt_base = std.path.join(state_dir, "worktrees")
-    std.sys.Fs.make_dir_all(wt_base) catch {
-        std.sys.IoError { kind, path, .. } => return report_worktree_error(.Io { kind, path })
-    }
-    let abs_base = std.sys.Fs.resolve(wt_base) catch {
-        std.sys.IoError { kind, path, .. } => return report_worktree_error(.Io { kind, path })
-    }
-    let target_path = std.path.join(abs_base, sanitize_branch_dir(branch.value))
-    let created = match (try viz.runtime.create_worktree(repo_root, target_path, branch, .None, viz.runtime.WorktreeConfig.default())) {
-        .Ok(c) => c
-        .Err(e) => return report_worktree_error(e)
-    }
-    run_args.cwd = .Some(viz.cli.DirArg { value: created.path.path })
-    viz.cli.run_action(.Run(run_args), socket)?
 }

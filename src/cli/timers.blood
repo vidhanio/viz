@@ -95,11 +95,12 @@ priv fn write_single_timer(item: TimerJson, json: bool) needs { std.sys.Stdio } 
 
 fn timer_command(
     command: TimerCommand,
+    json: bool,
     mut link: viz.connection.Connection,
     mut c: viz.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match command {
-        .Add { thread, prompt, when, json } => {
+        .Add { thread, prompt, when } => {
             let t = c.locate(thread.as_key())?
             let due_ns: u64 = match when {
                 .At(ns) => ns
@@ -131,7 +132,7 @@ fn timer_command(
                 std.sys.Stdio.write_out("null\n")?
             }
         }
-        .Set { thread, name, prompt, cron, tz, json } => {
+        .Set { thread, name, prompt, cron, tz } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.set_repeating_timer(t, viz.client.RepeatingTimerSpec {
                 name: name.value.clone(),
@@ -154,7 +155,7 @@ fn timer_command(
                 std.sys.Stdio.write_out("null\n")?
             }
         }
-        .List { thread, json } => {
+        .List { thread } => {
             let items = match thread {
                 .Some(key) => {
                     let t = c.locate(key.as_key())?
@@ -164,7 +165,7 @@ fn timer_command(
             }
             write_timers_list(items.view_of(), json)?
         }
-        .Cancel { thread, selector, json } => {
+        .Cancel { thread, selector } => {
             let t = c.locate(thread.as_key())?
             let cmd = match selector {
                 .Id(tid) => c.cancel_timer(t, viz.client.timer_id(tid.value))

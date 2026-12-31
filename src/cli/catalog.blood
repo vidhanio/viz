@@ -299,15 +299,27 @@ priv fn commit_thread_target(
     (created.project.value, created.thread.value)
 }
 
-fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+priv fn write_project_json(c: viz.client.Client, project_id: u64) needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+    let items = project_records(c, project_id)
+    if items.is_empty() { fail .Lost }
+    std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+}
+
+priv fn write_thread_json(c: viz.client.Client, project_id: u64, thread_id: u64) needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+    let items = thread_records(c, project_id, thread_id)
+    if items.is_empty() { fail .Lost }
+    std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+}
+
+fn list_command(args: ListArgs, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let project_id: u64 = match args.project {
         .Some(key) => c.locate(key.as_key(), true)?.project.value
         .None => 0
     }
-    write_threads(c, project_id, 0, args.tree, args.include_archived, args.json)?
+    write_threads(c, project_id, 0, args.tree, args.include_archived, json)?
 }
 
-fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let raw_prompt = read_prompt(args.prompt)?
     let prompt = match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if args.force_agent { .ForceAgent } else { .Auto }) {
         .LiteralText(text) => text
@@ -342,7 +354,7 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
     let cmd = c.send_batch(created, prompt, batch)
     link.perform(mut c, cmd)?
     if args.detach {
-        if args.json {
+        if json {
             let encoded = std.json.encode(CreatedRef { project: project_id, thread: thread_id })
             std.sys.Stdio.write_out("$encoded\n")?
         } else {
@@ -351,13 +363,13 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
         return 0
     }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
-    follow_sent(project_id, thread_id, turn.value, args.json, mut link, mut c)?
+    follow_sent(project_id, thread_id, turn.value, json, mut link, mut c)?
 }
 
-fn project_command(action: ProjectAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List { json } => write_projects(c, 0, json)?
-        .Show { project, json } => {
+        .List => write_projects(c, 0, json)?
+        .Show { project } => {
             let scope = c.locate(project.as_key(), true)?
             if json {
                 let items = project_records(c, scope.project.value)
@@ -367,7 +379,7 @@ fn project_command(action: ProjectAction, mut link: viz.connection.Connection, m
                 write_projects(c, scope.project.value, false)?
             }
         }
-        .Create { dir, json, name } => {
+        .Create { dir, name } => {
             let .Some(resolved_dir) = dir else { fail .Refused }
             let cmd = c.new_project(0, name, resolved_dir.value)
             link.perform(mut c, cmd)?
@@ -384,19 +396,27 @@ fn project_command(action: ProjectAction, mut link: viz.connection.Connection, m
             let t = c.locate(project.as_key(), true)?
             let cmd = c.rename(t, name)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_project_json(c, t.project.value)?
+            }
         }
         .Move { dir, project } => {
             let t = c.locate(project.as_key(), true)?
             let cmd = c.relocate(t, dir.value)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_project_json(c, t.project.value)?
+            }
         }
-        .Delete { project, confirm, json } => delete_target(project, confirm, true, json, mut link, mut c)?
+        .Delete { project, confirm } => delete_target(project, confirm, true, json, mut link, mut c)?
     }
 }
 
-fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .Show { thread, json } => {
+        .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }
             let scope = c.locate(target_ref.as_key(), false)?
             if json {
@@ -407,50 +427,62 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
                 write_threads(c, scope.project.value, scope.thread.value, false, true, false)?
             }
         }
-        .Create { project, parent, harness, model, effort, preset, json, title, .. } => {
+        .Create { project, parent, harness, model, effort, preset, title, .. } => {
             let planned = plan_thread_target(c, project, title, parent)?
             let sel_args = SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }
             validate_selection(c, sel_args)?
             let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
             apply_selection(project_id, thread_id, sel_args, mut link, mut c)?
             if json {
-                let items = thread_records(c, project_id, thread_id)
-                if items.is_empty() { fail .Lost }
-                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+                write_thread_json(c, project_id, thread_id)?
             } else {
                 std.sys.Stdio.write_out("$thread_id\n")?
             }
         }
-        .Set { harness, model, effort, preset, json, thread } => {
+        .Set { harness, model, effort, preset, thread } => {
             let t = c.locate(thread.as_key())?
             apply_selection(t.project.value, t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
             if json {
-                let items = thread_records(c, t.project.value, t.thread.value)
-                if items.is_empty() { fail .Lost }
-                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+                write_thread_json(c, t.project.value, t.thread.value)?
             }
         }
         .Rename { thread, title } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.rename(t, title)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_thread_json(c, t.project.value, t.thread.value)?
+            }
         }
         .Move { dir, inherit, thread } => {
             let t = c.locate(thread.as_key())?
             let cwd = if inherit { "" } else { if dir is .Some(d) { d.value } else { "" } }
             let cmd = c.relocate(t, cwd)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_thread_json(c, t.project.value, t.thread.value)?
+            }
         }
         .Archive { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.archive(t)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_thread_json(c, t.project.value, t.thread.value)?
+            }
         }
         .Restore { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.restore(t)
             link.perform(mut c, cmd)?
+            if json {
+                let _ = link.refresh(mut c)?
+                write_thread_json(c, t.project.value, t.thread.value)?
+            }
         }
-        .Delete { thread, confirm, json } => delete_target(thread, confirm, false, json, mut link, mut c)?
+        .Delete { thread, confirm } => delete_target(thread, confirm, false, json, mut link, mut c)?
     }
 }

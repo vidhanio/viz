@@ -8,17 +8,18 @@ Examples:
   viz run "Review screenshot" --attach screen.png --attach log.txt
   viz run - --detach --json < prompt.txt
   viz send 1 "Follow up" --attach patch.diff
-  viz send 1 "Write docs" --queue
+  viz send 1 "Write docs" --queue --json
   viz blob get <sha256> --out copy.png
   viz blob gc --retention 24h --json
   viz queue list --json
   viz questions --next --json
-  viz answer 1 1 --choose yes
+  viz answer 1 1 --choose yes --json
   viz tasks 1 --json
-  viz stop 1 --tree
+  viz stop 1 --tree --json
   viz show 1 --limit 12
   viz search "timeout" --project local --json
   viz list --tree
+  viz --json list
   viz models --json
   viz models --harness alpha
   viz usage --thread 1 --json
@@ -27,7 +28,7 @@ Examples:
   viz timer set 1 standup "Summarize status" --cron "0 9 * * 1-5" --tz America/New_York
   viz timer list --json
   viz timer cancel 1 --name standup
-  viz bot create "Docs Bot" --cwd /work/docs --instructions "Keep docs current" --json
+  viz bot create "Docs Bot" --dir /work/docs --instructions "Keep docs current" --json
   viz bot pause 2 --json
   viz bot resume 2 --json
   viz bot wipe 2 --json
@@ -43,6 +44,7 @@ Examples:
   viz run "Implement feature" --worktree --branch feat/demo
   viz server logs 1 --limit 50 --json
   viz server validate --json
+  viz server stdio
 
 Exit codes:
   0    ok
@@ -55,6 +57,8 @@ Exit codes:
   124  timeout
 """)
 pub struct Cli {
+    @cli.Command(help: "Emit structured JSON output")
+    pub json: bool
     pub action: Action
 }
 
@@ -86,13 +90,11 @@ pub enum Action {
         @cli.Command(value_name: "NAME", help: "Branch name for --worktree (auto-generated if omitted; requires --worktree)")
         branch: Option<BranchNameArg>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
-        attach: Vec<AttachPathArg>
+        attach: Vec<PathArg>
         @cli.Command(help: "Route a colliding /command to the agent instead of viz")
         command: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
         detach: bool
-        @cli.Command(help: "Emit structured JSON output")
-        json: bool
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
@@ -101,7 +103,7 @@ pub enum Action {
         @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
         queue: bool
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
-        attach: Vec<AttachPathArg>
+        attach: Vec<PathArg>
         @cli.Command(help: "Route a colliding /command to the agent instead of viz")
         command: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
@@ -117,8 +119,6 @@ pub enum Action {
     Questions {
         @cli.Command(help: "Return the next thread with a pending question")
         next: bool
-        @cli.Command(help: "Emit pending questions as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
@@ -141,8 +141,6 @@ pub enum Action {
     Tasks {
         @cli.Command(value_name: "ID", help: "Cancel a running tool or terminal task by ID (requires THREAD)")
         cancel: Option<str>
-        @cli.Command(help: "Emit tasks, notices, and commands as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
@@ -165,8 +163,6 @@ pub enum Action {
         turn: Option<PositiveId>
         @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-200)")
         limit: Option<PageLimit>
-        @cli.Command(help: "Emit entries as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
         thread: Option<TargetRef>
     }
@@ -180,8 +176,6 @@ pub enum Action {
         before: Option<CursorArg>
         @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-200, default 24)")
         limit: Option<PageLimit>
-        @cli.Command(help: "Emit matches as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
         term: str
     }
@@ -193,15 +187,11 @@ pub enum Action {
         tree: bool
         @cli.Command(help: "Include archived threads in human-readable output")
         archived: bool
-        @cli.Command(help: "Emit all threads in scope as a JSON array")
-        json: bool
     }
     /// List configured harnesses, models, supported efforts, and presets.
     Models {
         @cli.Command(value_name: "NAME", help: "Filter harnesses and presets to one harness")
         harness: Option<AgentNameArg>
-        @cli.Command(help: "Emit harnesses, models, efforts, and presets as JSON")
-        json: bool
     }
     /// Show token totals, per-currency costs, and subscription quota windows.
     Usage {
@@ -209,8 +199,6 @@ pub enum Action {
         thread: Option<TargetRef>
         @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit cost totals to one project")
         project: Option<TargetRef>
-        @cli.Command(help: "Emit usage totals and visible quotas as JSON")
-        json: bool
     }
     /// Manage projects and their leads.
     Project { action: ProjectAction }
@@ -232,8 +220,6 @@ pub enum Action {
         brief: bool
         @cli.Command(value_name: "DURATION", help: "Maximum wait duration before exiting 124 (e.g. 30s, 5m)")
         timeout: Option<DurationArg>
-        @cli.Command(help: "Emit wait results as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "One or more thread IDs or unique exact titles")
         targets: Vec<TargetRef>
     }
@@ -241,8 +227,6 @@ pub enum Action {
     Message {
         @cli.Command(value_name: "THREAD", help: "Sender thread ID or title (defaults to VIZ_THREAD)")
         from: Option<TargetRef>
-        @cli.Command(help: "Emit the delivered message metadata as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "TO_THREAD", help: "Recipient thread ID or unique exact title")
         to: TargetRef
         @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Message text")
@@ -272,21 +256,19 @@ pub enum Action {
 pub enum ServerAction {
     /// Run the local viz server.
     Run
+    /// Serve framed transport requests over stdin/stdout (for SSH federation).
+    Stdio
     /// Read offline structured diagnostic logs for the server or one thread.
     Logs {
         @cli.Command(value_name: "N", help: "Maximum number of recent log records to display (default: 100)")
         limit: Option<PositiveId>
-        @cli.Command(help: "Emit log records as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional numeric thread ID (defaults to server logs)")
         thread: Option<PositiveId>
     }
     /// Validate a server configuration file offline without contacting the server.
     Validate {
         @cli.Command(value_name: "PATH", help: "Path to config.toml (defaults to VIZ_CONFIG)")
-        config: Option<AttachPathArg>
-        @cli.Command(help: "Emit validation result as JSON")
-        json: bool
+        config: Option<PathArg>
     }
 }
 
@@ -295,15 +277,11 @@ pub enum ServerAction {
 pub enum QueueAction {
     /// List waiting, steering, halted, or uncertain queued prompts.
     List {
-        @cli.Command(help: "Emit queued prompts as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
     /// Take back one waiting/halted prompt by ID or all prompts on a thread in order.
     Take {
-        @cli.Command(help: "Emit recovered prompts as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (omit to take back all)")
@@ -311,8 +289,6 @@ pub enum QueueAction {
     }
     /// Promote one waiting prompt (or the oldest by default) without cancelling a running turn.
     Promote {
-        @cli.Command(help: "Emit updated thread queue as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (defaults to oldest waiting)")
@@ -327,20 +303,13 @@ pub enum ProjectAction {
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory (defaults to current directory)")
         dir: Option<DirArg>
-        @cli.Command(help: "Emit the created project as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "NAME", help: "Project name")
         name: str
     }
     /// List projects.
-    List {
-        @cli.Command(help: "Emit projects as a JSON array")
-        json: bool
-    }
+    List
     /// Show one project.
     Show {
-        @cli.Command(help: "Emit the project as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
     }
@@ -362,8 +331,6 @@ pub enum ProjectAction {
     Delete {
         @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
         confirm: Option<ConfirmKey>
-        @cli.Command(help: "Emit the delete preview as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
     }
@@ -388,15 +355,11 @@ pub enum ThreadAction {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
-        @cli.Command(help: "Emit the created thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
     }
     /// Show one thread.
     Show {
-        @cli.Command(help: "Emit the thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
         thread: Option<TargetRef>
     }
@@ -426,8 +389,6 @@ pub enum ThreadAction {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
-        @cli.Command(help: "Emit the updated thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -445,8 +406,6 @@ pub enum ThreadAction {
     Delete {
         @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
         confirm: Option<ConfirmKey>
-        @cli.Command(help: "Emit the delete preview as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -461,8 +420,6 @@ pub enum TimerAction {
         at: Option<TimestampArg>
         @cli.Command(long: "in", value_name: "DURATION", conflicts: "at", help: "Fire after a relative duration (e.g. 30s, 5m, 2h, 1d)")
         after: Option<DurationArg>
-        @cli.Command(help: "Emit the scheduled timer as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text to enqueue when due")
@@ -474,8 +431,6 @@ pub enum TimerAction {
         cron: CronArg
         @cli.Command(value_name: "TZ", help: "IANA timezone name (defaults to UTC)")
         tz: Option<TzArg>
-        @cli.Command(help: "Emit the scheduled timer as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "NAME", help: "Schedule name (replaces an existing schedule of the same name on this thread)")
@@ -485,8 +440,6 @@ pub enum TimerAction {
     }
     /// List scheduled timers across all threads or for one thread.
     List {
-        @cli.Command(help: "Emit scheduled timers as a JSON array")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
@@ -496,8 +449,6 @@ pub enum TimerAction {
         id: Option<PositiveId>
         @cli.Command(value_name: "NAME", conflicts: "id", help: "Cancel a repeating schedule by name")
         name: Option<TimerNameArg>
-        @cli.Command(help: "Emit remaining thread timers as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -509,9 +460,7 @@ pub enum BlobAction {
     /// Fetch a stored blob by its 64-character SHA-256 hex digest.
     Get {
         @cli.Command(value_name: "PATH", help: "Write raw blob bytes to PATH instead of stdout")
-        out: Option<AttachPathArg>
-        @cli.Command(help: "Emit blob metadata (and base64 data unless --out is set) as JSON")
-        json: bool
+        out: Option<PathArg>
         @cli.Command(positional: true, value_name: "DIGEST", help: "64-character lowercase SHA-256 hex digest")
         digest: BlobDigestArg
     }
@@ -519,8 +468,6 @@ pub enum BlobAction {
     Gc {
         @cli.Command(value_name: "DURATION", help: "Minimum unreferenced age before deletion (default: 24h; 0s deletes all unreferenced)")
         retention: Option<RetentionArg>
-        @cli.Command(help: "Emit cleanup counts as JSON")
-        json: bool
     }
 }
 
@@ -529,35 +476,27 @@ pub enum BlobAction {
 pub enum BotAction {
     /// Create a persistent bot thread with its own working directory and instructions.
     Create {
-        @cli.Command(value_name: "DIR", help: "Optional working directory override for this bot")
-        cwd: Option<DirArg>
+        @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this bot")
+        dir: Option<DirArg>
         @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
         instructions: Option<str>
         @cli.Command(value_name: "ID", help: "Project ID or unique exact name (defaults to local)")
         project: Option<TargetRef>
-        @cli.Command(help: "Emit the created bot thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
         title: str
     }
     /// Pause automatic timers and wakeups on a bot or thread (survives restart).
     Pause {
-        @cli.Command(help: "Emit the updated thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
     /// Resume automatic timers and wakeups on a paused bot or thread.
     Resume {
-        @cli.Command(help: "Emit the updated thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
     /// Wipe active context on a bot or thread while preserving searchable history.
     Wipe {
-        @cli.Command(help: "Emit the updated thread as a JSON object")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -575,20 +514,13 @@ pub enum WatchAction {
         any: bool
         @cli.Command(value_name: "THREAD", help: "Subscriber thread ID or title (defaults to VIZ_THREAD)")
         from: Option<TargetRef>
-        @cli.Command(help: "Emit the registered watch as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "One or more thread IDs or unique exact titles to watch")
         targets: Vec<TargetRef>
     }
     /// List active and fired watch subscriptions.
-    List {
-        @cli.Command(help: "Emit watch subscriptions as a JSON array")
-        json: bool
-    }
+    List
     /// Cancel a watch subscription by numeric ID.
     Cancel {
-        @cli.Command(help: "Emit remaining watch subscriptions as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "ID", help: "Watch subscription ID")
         id: PositiveId
     }
@@ -601,22 +533,16 @@ pub enum GitAction {
     Status {
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
         dir: Option<DirArg>
-        @cli.Command(help: "Emit repository status as JSON")
-        json: bool
     }
     /// List local branches and their HEAD commits.
     Branches {
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
         dir: Option<DirArg>
-        @cli.Command(help: "Emit branches as a JSON array")
-        json: bool
     }
     /// List tracked, modified, and untracked repository files.
     Files {
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
         dir: Option<DirArg>
-        @cli.Command(help: "Emit file lists as JSON")
-        json: bool
     }
     /// Compute a unified diff for the working tree, index, commit, or branch range.
     Diff {
@@ -632,8 +558,6 @@ pub enum GitAction {
         base: Option<GitRefArg>
         @cli.Command(value_name: "REF", conflicts: "staged unstaged commit", help: "Head revision for a two-ref range diff (requires --base)")
         head: Option<GitRefArg>
-        @cli.Command(help: "Emit diff files and unified patch as JSON")
-        json: bool
     }
     /// Quote a 1-indexed line range from a file in the repository.
     Quote {
@@ -643,10 +567,8 @@ pub enum GitAction {
         end: PositiveId
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
         dir: Option<DirArg>
-        @cli.Command(help: "Emit quoted excerpt and formatted prompt block as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "FILE", help: "File path relative to repository root (or inside it)")
-        file: GitPathArg
+        file: PathArg
     }
 }
 
@@ -665,15 +587,11 @@ pub enum WorktreeAction {
         setup: Option<str>
         @cli.Command(value_name: "DURATION", help: "Setup command timeout (e.g. 30s, 2m; defaults to 60s)")
         timeout: Option<DurationArg>
-        @cli.Command(help: "Emit created worktree metadata as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "PATH", help: "Destination path for the new linked worktree")
         path: DirArg
     }
     /// Copy uncommitted and untracked working-tree files between worktrees without touching index or stash.
     Copy {
-        @cli.Command(help: "Emit copied and deleted file lists as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "SRC", help: "Source repository or worktree directory")
         src: DirArg
         @cli.Command(positional: true, value_name: "DST", help: "Destination worktree directory")
@@ -681,8 +599,6 @@ pub enum WorktreeAction {
     }
     /// Preview uncommitted files, untracked files, and unmerged commits before removing a worktree.
     Preview {
-        @cli.Command(help: "Emit worktree removal safety preview as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to inspect")
         path: DirArg
     }
@@ -690,8 +606,6 @@ pub enum WorktreeAction {
     Remove {
         @cli.Command(help: "Force removal even if uncommitted, untracked, or unmerged work exists")
         force: bool
-        @cli.Command(help: "Emit removal preview and status as JSON")
-        json: bool
         @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to remove")
         path: DirArg
     }

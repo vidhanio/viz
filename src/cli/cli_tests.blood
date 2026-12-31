@@ -14,6 +14,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(code == 0)
     assert(stderr.is_empty())
     assert(stdout.contains("Usage:"))
+    assert(stdout.contains("--json"))
     assert(stdout.contains("server"))
     assert(stdout.contains("run"))
     assert(stdout.contains("send"))
@@ -49,11 +50,11 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(ac == 0 && ae.is_empty() && ao.contains("tui") && ao.contains("desktop"))
 }
 
-test "subcommand help prints usage for each command" {
+test "subcommand help prints usage and inherited Global Options --json for each command" {
     for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer", "blob", "git", "worktree"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
-        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub") && stdout.contains("--json"))
     }
 }
 
@@ -91,28 +92,35 @@ test "bare viz, tui, desktop, old commands, and unknown commands exit 2 with emp
     assert(dc == 2 && do_.is_empty() && de == "viz desktop is unavailable in this build\n")
 }
 
-test "server run, logs, and validate parse offline options and help" {
+test "server run, stdio, logs, and validate parse offline options and help" {
     assert(parse(["server", "run"]) is .Serve)
-    assert(parse(["server", "logs"]) is .ServerLogs(ServerLogsArgs {
-        thread: .None, limit: DEFAULT_SERVER_LOG_LIMIT, json: false,
-    }))
-    assert(parse(["server", "logs", "7", "--limit", "25", "--json"]) is .ServerLogs(ServerLogsArgs {
-        thread: .Some(PositiveId { value: 7 }), limit: 25, json: true,
-    }))
-    assert(parse(["server", "logs", "--limit", "500"]) is .ServerLogs(ServerLogsArgs {
-        thread: .None, limit: 500, json: false,
-    }))
-    assert(parse(["server", "validate"]) is .ServerValidate(ServerValidateArgs {
-        config: .None, json: false,
-    }))
-    assert(parse(["server", "validate", "--config", "/tmp/viz.toml", "--json"]) is .ServerValidate(ServerValidateArgs {
-        config: .Some(AttachPathArg { value: "/tmp/viz.toml" }), json: true,
-    }))
+    assert(parse(["server", "stdio"]) is .ServerStdio)
+    assert(parse(["server", "logs"]) is .ServerLogs {
+        args: ServerLogsArgs { thread: .None, limit: DEFAULT_SERVER_LOG_LIMIT }, json: false,
+    })
+    assert(parse(["server", "logs", "7", "--limit", "25", "--json"]) is .ServerLogs {
+        args: ServerLogsArgs { thread: .Some(PositiveId { value: 7 }), limit: 25 }, json: true,
+    })
+    assert(parse(["--json", "server", "logs", "7", "--limit", "25"]) is .ServerLogs {
+        args: ServerLogsArgs { thread: .Some(PositiveId { value: 7 }), limit: 25 }, json: true,
+    })
+    assert(parse(["server", "logs", "--limit", "500"]) is .ServerLogs {
+        args: ServerLogsArgs { thread: .None, limit: 500 }, json: false,
+    })
+    assert(parse(["server", "validate"]) is .ServerValidate {
+        args: ServerValidateArgs { config: .None }, json: false,
+    })
+    assert(parse(["server", "validate", "--config", "/tmp/viz.toml", "--json"]) is .ServerValidate {
+        args: ServerValidateArgs { config: .Some(PathArg { value: "/tmp/viz.toml" }) }, json: true,
+    })
+    assert(parse(["--json", "server", "validate", "--config", "/tmp/viz.toml"]) is .ServerValidate {
+        args: ServerValidateArgs { config: .Some(PathArg { value: "/tmp/viz.toml" }) }, json: true,
+    })
 
-    // Help text includes logs and validate subcommands and their flags.
+    // Help text includes run, stdio, logs, and validate subcommands and their flags.
     let srv_help = parse(["server", "--help"])
     let .Output { code: hc, stdout: ho, stderr: he } = srv_help else { assert(false); return }
-    assert(hc == 0 && he.is_empty() && ho.contains("run") && ho.contains("logs") && ho.contains("validate"))
+    assert(hc == 0 && he.is_empty() && ho.contains("run") && ho.contains("stdio") && ho.contains("logs") && ho.contains("validate"))
 
     let logs_help = parse(["server", "logs", "--help"])
     let .Output { code: lc, stdout: lo, stderr: le } = logs_help else { assert(false); return }
@@ -134,42 +142,49 @@ test "server run, logs, and validate parse offline options and help" {
 
     // Server subcommands do not fail on invalid VIZ_THREAD.
     let bad = CallerEnv.from_raw(.Some("invalid"))
-    assert(parse_env(["server", "logs"], bad) is .ServerLogs(ServerLogsArgs { thread: .None, .. }))
-    assert(parse_env(["server", "logs", "3"], bad) is .ServerLogs(ServerLogsArgs { thread: .Some(PositiveId { value: 3 }), .. }))
-    assert(parse_env(["server", "validate"], bad) is .ServerValidate(ServerValidateArgs { config: .None, json: false }))
+    assert(parse_env(["server", "stdio"], bad) is .ServerStdio)
+    assert(parse_env(["server", "logs"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .None, .. }, json: false })
+    assert(parse_env(["server", "logs", "3"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .Some(PositiveId { value: 3 }), .. }, json: false })
+    assert(parse_env(["server", "validate"], bad) is .ServerValidate { args: ServerValidateArgs { config: .None }, json: false })
 }
 
 test "run supports prompt, stdin dash, flags, --detach, --json, and rejects removed --id/--stdin" {
-    assert(parse(["run", "hello"]) is .Run(.Run(RunArgs {
-        prompt: .Text("hello")
-        project: .None
-        title: .None
-        parent: .None
-        selection: SelectionArgs {}
-        root: false
-        detach: false
-        json: false
-    })))
+    assert(parse(["run", "hello"]) is .Run {
+        command: .Run(RunArgs {
+            prompt: .Text("hello")
+            project: .None
+            title: .None
+            parent: .None
+            selection: SelectionArgs {}
+            root: false
+            detach: false
+            ..
+        }),
+        json: false,
+    })
 
-    assert(parse(["run", "explain", "--project", "Atlas", "--title", "Ask", "--parent", "Root", "--harness", "alpha", "--model", "m1", "--effort", "high", "--as", "fast", "--detach", "--json"]) is .Run(.Run(RunArgs {
-        prompt: .Text("explain")
-        project: .Some(.Name("Atlas"))
-        title: .Some("Ask")
-        parent: .Some(.Name("Root"))
-        selection: SelectionArgs {
-            harness: .Some(AgentNameArg { value: "alpha" })
-            model: .Some(AgentNameArg { value: "m1" })
-            effort: .Some(AgentNameArg { value: "high" })
-            preset: .Some(AgentNameArg { value: "fast" })
-        }
-        root: false
-        detach: true
-        json: true
-    })))
+    assert(parse(["run", "explain", "--project", "Atlas", "--title", "Ask", "--parent", "Root", "--harness", "alpha", "--model", "m1", "--effort", "high", "--as", "fast", "--detach", "--json"]) is .Run {
+        command: .Run(RunArgs {
+            prompt: .Text("explain")
+            project: .Some(.Name("Atlas"))
+            title: .Some("Ask")
+            parent: .Some(.Name("Root"))
+            selection: SelectionArgs {
+                harness: .Some(AgentNameArg { value: "alpha" })
+                model: .Some(AgentNameArg { value: "m1" })
+                effort: .Some(AgentNameArg { value: "high" })
+                preset: .Some(AgentNameArg { value: "fast" })
+            }
+            root: false
+            detach: true
+            ..
+        }),
+        json: true,
+    })
 
-    assert(parse(["run", "-"]) is .Run(.Run(RunArgs { prompt: .Stdin, .. })))
-    assert(parse(["run", "-", "--detach"]) is .Run(.Run(RunArgs { prompt: .Stdin, detach: true, .. })))
-    assert(parse(["run", "-leading-dash"]) is .Run(.Run(RunArgs { prompt: .Text("-leading-dash"), .. })))
+    assert(parse(["run", "-"]) is .Run { command: .Run(RunArgs { prompt: .Stdin, .. }), json: false })
+    assert(parse(["run", "-", "--detach"]) is .Run { command: .Run(RunArgs { prompt: .Stdin, detach: true, .. }), json: false })
+    assert(parse(["run", "-leading-dash"]) is .Run { command: .Run(RunArgs { prompt: .Text("-leading-dash"), .. }), json: false })
 
     assert_usage_error(["run"])
     assert_usage_error(["run", "--stdin"])
@@ -178,12 +193,14 @@ test "run supports prompt, stdin dash, flags, --detach, --json, and rejects remo
     assert_usage_error(["run", "hello", "--parent", "1", "--root"])
 }
 
-test "send supports positional prompts, hyphen values, dash stdin, and --detach" {
-    assert(parse(["send", "1", "hello"]) is .Run(.Send { thread: .Id(1), prompt: .Text("hello"), detach: false }))
-    assert(parse(["send", "2", "detached", "--detach"]) is .Run(.Send { thread: .Id(2), prompt: .Text("detached"), detach: true }))
-    assert(parse(["send", "1", "-leading-dash"]) is .Run(.Send { thread: .Id(1), prompt: .Text("-leading-dash"), detach: false }))
-    assert(parse(["send", "Child", "-"]) is .Run(.Send { thread: .Name("Child"), prompt: .Stdin, detach: false }))
-    assert(parse(["send", "Child", "-", "--detach"]) is .Run(.Send { thread: .Name("Child"), prompt: .Stdin, detach: true }))
+test "send supports positional prompts, hyphen values, dash stdin, --detach, and --json" {
+    assert(parse(["send", "1", "hello"]) is .Run { command: .Send { thread: .Id(1), prompt: .Text("hello"), detach: false, .. }, json: false })
+    assert(parse(["send", "2", "detached", "--detach"]) is .Run { command: .Send { thread: .Id(2), prompt: .Text("detached"), detach: true, .. }, json: false })
+    assert(parse(["send", "2", "detached", "--detach", "--json"]) is .Run { command: .Send { thread: .Id(2), prompt: .Text("detached"), detach: true, .. }, json: true })
+    assert(parse(["--json", "send", "2", "hello"]) is .Run { command: .Send { thread: .Id(2), prompt: .Text("hello"), detach: false, .. }, json: true })
+    assert(parse(["send", "1", "-leading-dash"]) is .Run { command: .Send { thread: .Id(1), prompt: .Text("-leading-dash"), detach: false, .. }, json: false })
+    assert(parse(["send", "Child", "-"]) is .Run { command: .Send { thread: .Name("Child"), prompt: .Stdin, detach: false, .. }, json: false })
+    assert(parse(["send", "Child", "-", "--detach"]) is .Run { command: .Send { thread: .Name("Child"), prompt: .Stdin, detach: true, .. }, json: false })
 
     assert_usage_error(["send", "Child"])
     assert_usage_error(["send", "Child", "--stdin"])
@@ -191,14 +208,16 @@ test "send supports positional prompts, hyphen values, dash stdin, and --detach"
     assert_usage_error(["send", "0", "hello"])
 }
 
-test "show replaces history and page with mutually exclusive cursor flags" {
-    assert(parse(["show", "1"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .Full, limit: .None, json: false })))
-    assert(parse(["show", "1", "--json"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .Latest, limit: .None, json: true })))
-    assert(parse(["show", "1", "--limit", "5"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 5 }), json: false })))
-    assert(parse(["show", "1", "--before", "9", "--limit", "3", "--json"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .Before(PositiveId { value: 9 }), limit: .Some(PageLimit { value: 3 }), json: true })))
-    assert(parse(["show", "1", "--after", "9"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .After(PositiveId { value: 9 }), limit: .None, json: false })))
-    assert(parse(["show", "1", "--at", "5", "--limit", "1"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .At(PositiveId { value: 5 }), limit: .Some(PageLimit { value: 1 }), json: false })))
-    assert(parse(["show", "1", "--turn", "2", "--json"]) is .Run(.Show(ShowArgs { thread: .Id(1), mode: .Turn(PositiveId { value: 2 }), limit: .None, json: true })))
+test "show uses ShowMode.Full for both plain and --json, and supports mutually exclusive cursor flags" {
+    assert(parse(["show", "1"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Full, limit: .None }), json: false })
+    assert(parse(["show", "1", "--json"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Full, limit: .None }), json: true })
+    assert(parse(["--json", "show", "1"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Full, limit: .None }), json: true })
+    assert(parse(["show", "1", "--limit", "5"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 5 }) }), json: false })
+    assert(parse(["show", "1", "--limit", "5", "--json"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 5 }) }), json: true })
+    assert(parse(["show", "1", "--before", "9", "--limit", "3", "--json"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Before(PositiveId { value: 9 }), limit: .Some(PageLimit { value: 3 }) }), json: true })
+    assert(parse(["show", "1", "--after", "9"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .After(PositiveId { value: 9 }), limit: .None }), json: false })
+    assert(parse(["show", "1", "--at", "5", "--limit", "1"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .At(PositiveId { value: 5 }), limit: .Some(PageLimit { value: 1 }) }), json: false })
+    assert(parse(["show", "1", "--turn", "2", "--json"]) is .Run { command: .Show(ShowArgs { thread: .Id(1), mode: .Turn(PositiveId { value: 2 }), limit: .None }), json: true })
 
     assert_usage_error(["show", "1", "--before", "9", "--after", "1"])
     assert_usage_error(["show", "1", "--before", "9", "--at", "1"])
@@ -210,86 +229,109 @@ test "show replaces history and page with mutually exclusive cursor flags" {
 }
 
 test "search parses scope, pagination, json, and rejects --thread with --project" {
-    assert(parse(["search", "ambiguous"]) is .Run(.Search(SearchArgs { term: "ambiguous", scope: .All, before: .None, limit: .None, json: false })))
-    assert(parse(["search", "' OR 1=1 --"]) is .Run(.Search(SearchArgs { term: "' OR 1=1 --", scope: .All, before: .None, limit: .None, json: false })))
-    assert(parse(["search", "%_", "--project", "Atlas", "--json"]) is .Run(.Search(SearchArgs { term: "%_", scope: .Project(.Name("Atlas")), before: .None, limit: .None, json: true })))
-    assert(parse(["search", "%_", "--thread", "Parent"]) is .Run(.Search(SearchArgs { term: "%_", scope: .Thread(.Name("Parent")), before: .None, limit: .None, json: false })))
-    assert(parse(["search", "again", "--thread", "1", "--before", "12", "--limit", "5", "--json"]) is .Run(.Search(SearchArgs {
-        term: "again"
-        scope: .Thread(.Id(1))
-        before: .Some(CursorArg { value: 12 })
-        limit: .Some(PageLimit { value: 5 })
-        json: true
-    })))
-    assert(parse(["search", "again", "--before", "0"]) is .Run(.Search(SearchArgs {
-        term: "again"
-        scope: .All
-        before: .Some(CursorArg { value: 0 })
-        limit: .None
-        json: false
-    })))
+    assert(parse(["search", "ambiguous"]) is .Run { command: .Search(SearchArgs { term: "ambiguous", scope: .All, before: .None, limit: .None }), json: false })
+    assert(parse(["search", "' OR 1=1 --"]) is .Run { command: .Search(SearchArgs { term: "' OR 1=1 --", scope: .All, before: .None, limit: .None }), json: false })
+    assert(parse(["search", "%_", "--project", "Atlas", "--json"]) is .Run { command: .Search(SearchArgs { term: "%_", scope: .Project(.Name("Atlas")), before: .None, limit: .None }), json: true })
+    assert(parse(["search", "%_", "--thread", "Parent"]) is .Run { command: .Search(SearchArgs { term: "%_", scope: .Thread(.Name("Parent")), before: .None, limit: .None }), json: false })
+    assert(parse(["search", "again", "--thread", "1", "--before", "12", "--limit", "5", "--json"]) is .Run {
+        command: .Search(SearchArgs {
+            term: "again"
+            scope: .Thread(.Id(1))
+            before: .Some(CursorArg { value: 12 })
+            limit: .Some(PageLimit { value: 5 })
+        }),
+        json: true,
+    })
+    assert(parse(["search", "again", "--before", "0"]) is .Run {
+        command: .Search(SearchArgs {
+            term: "again"
+            scope: .All
+            before: .Some(CursorArg { value: 0 })
+            limit: .None
+        }),
+        json: false,
+    })
 
     assert_usage_error(["search", "x", "--thread", "1", "--project", "Atlas"])
     assert_usage_error(["search", "x", "--limit", "201"])
     assert_usage_error(["search", "x", "--before", "-1"])
 }
 
-test "list supports --project, --tree, --archived, and --json" {
-    assert(parse(["list"]) is .Run(.List(ListArgs { project: .None, tree: false, include_archived: false, json: false })))
-    assert(parse(["list", "--project", "Atlas", "--tree", "--archived", "--json"]) is .Run(.List(ListArgs {
-        project: .Some(.Name("Atlas"))
-        tree: true
-        include_archived: true
-        json: true
-    })))
+test "list supports --project, --tree, --archived, and root or trailing --json" {
+    assert(parse(["list"]) is .Run { command: .List(ListArgs { project: .None, tree: false, include_archived: false }), json: false })
+    assert(parse(["--json", "list"]) is .Run { command: .List(ListArgs { project: .None, tree: false, include_archived: false }), json: true })
+    assert(parse(["list", "--json"]) is .Run { command: .List(ListArgs { project: .None, tree: false, include_archived: false }), json: true })
+    assert(parse(["list", "--project", "Atlas", "--tree", "--archived", "--json"]) is .Run {
+        command: .List(ListArgs {
+            project: .Some(.Name("Atlas"))
+            tree: true
+            include_archived: true
+        }),
+        json: true,
+    })
 }
 
-test "project and thread catalog subcommands use flags, cwd default, and enforce conflicts" {
-    assert(parse(["project", "create", "draft", "--dir", "/tmp"]) is .Run(.Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }), json: false })))
-    assert(parse(["project", "create", "draft", "--dir", "/tmp", "--json"]) is .Run(.Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }), json: true })))
-    assert(parse(["project", "create", "draft"], .None, .Some("/work/repo")) is .Run(.Project(.Create { name: "draft", dir: .Some(DirArg { value: "/work/repo" }), json: false })))
-    assert(parse(["project", "create", "draft", "--dir", "/tmp"], .None, .Some("/work/repo")) is .Run(.Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }), json: false })))
+test "project and thread catalog subcommands use flags, cwd default, universal --json, and enforce conflicts" {
+    assert(parse(["project", "create", "draft", "--dir", "/tmp"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: false })
+    assert(parse(["project", "create", "draft", "--dir", "/tmp", "--json"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: true })
+    assert(parse(["--json", "project", "create", "draft", "--dir", "/tmp"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: true })
+    assert(parse(["project", "create", "draft"], .None, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/work/repo" }) }), json: false })
+    assert(parse(["project", "create", "draft", "--dir", "/tmp"], .None, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: false })
     assert_usage_error(["project", "create", "draft"])
     assert_usage_error(["project", "create", "draft"], .None, .Some(""))
     assert_usage_error(["project", "create", "draft", "--dir", ""])
     assert_usage_error(["project", "create", "draft", "--dir", "/tmp", "--id", "2"])
 
-    assert(parse(["project", "list"]) is .Run(.Project(.List { json: false })))
-    assert(parse(["project", "list", "--json"]) is .Run(.Project(.List { json: true })))
-    assert(parse(["project", "show", "Atlas", "--json"]) is .Run(.Project(.Show { project: .Name("Atlas"), json: true })))
-    assert(parse(["project", "rename", "draft", "Atlas"]) is .Run(.Project(.Rename { project: .Name("draft"), name: "Atlas" })))
-    assert(parse(["project", "move", "Atlas", "--dir", "/tmp/new"]) is .Run(.Project(.Move { project: .Name("Atlas"), dir: DirArg { value: "/tmp/new" } })))
+    assert(parse(["project", "list"]) is .Run { command: .Project(.List), json: false })
+    assert(parse(["project", "list", "--json"]) is .Run { command: .Project(.List), json: true })
+    assert(parse(["project", "show", "Atlas", "--json"]) is .Run { command: .Project(.Show { project: .Name("Atlas") }), json: true })
+    assert(parse(["project", "rename", "draft", "Atlas"]) is .Run { command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: false })
+    assert(parse(["project", "rename", "draft", "Atlas", "--json"]) is .Run { command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: true })
+    assert(parse(["--json", "project", "rename", "draft", "Atlas"]) is .Run { command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: true })
+    assert(parse(["project", "move", "Atlas", "--dir", "/tmp/new"]) is .Run { command: .Project(.Move { project: .Name("Atlas"), dir: DirArg { value: "/tmp/new" } }), json: false })
+    assert(parse(["project", "move", "Atlas", "--dir", "/tmp/new", "--json"]) is .Run { command: .Project(.Move { project: .Name("Atlas"), dir: DirArg { value: "/tmp/new" } }), json: true })
+    assert(parse(["--json", "project", "move", "Atlas", "--dir", "/tmp/new"]) is .Run { command: .Project(.Move { project: .Name("Atlas"), dir: DirArg { value: "/tmp/new" } }), json: true })
     assert_usage_error(["project", "move", "Atlas"])
 
-    assert(parse(["project", "delete", "2"]) is .Run(.Project(.Delete { project: .Id(2), confirm: .None, json: false })))
-    assert(parse(["project", "delete", "2", "--json"]) is .Run(.Project(.Delete { project: .Id(2), confirm: .None, json: true })))
-    assert(parse(["project", "delete", "2", "--confirm", "abc"]) is .Run(.Project(.Delete { project: .Id(2), confirm: .Some(ConfirmKey { value: "abc" }), json: false })))
+    assert(parse(["project", "delete", "2"]) is .Run { command: .Project(.Delete { project: .Id(2), confirm: .None }), json: false })
+    assert(parse(["project", "delete", "2", "--json"]) is .Run { command: .Project(.Delete { project: .Id(2), confirm: .None }), json: true })
+    assert(parse(["project", "delete", "2", "--confirm", "abc"]) is .Run { command: .Project(.Delete { project: .Id(2), confirm: .Some(ConfirmKey { value: "abc" }) }), json: false })
     assert_usage_error(["project", "delete", "2", "--confirm"])
     assert_usage_error(["project", "delete", "2", "--confirm", ""])
 
-    assert(parse(["thread", "create"]) is .Run(.Thread(.Create { title: .None, project: .None, parent: .None, root: false, harness: .None, model: .None, effort: .None, preset: .None, json: false })))
-    assert(parse(["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--as", "fast", "--json"]) is .Run(.Thread(.Create {
-        title: .Some("Child")
-        project: .Some(.Name("Atlas"))
-        parent: .Some(.Name("Parent"))
-        root: false
-        harness: .None
-        model: .None
-        effort: .None
-        preset: .Some(AgentNameArg { value: "fast" })
-        json: true
-    })))
+    assert(parse(["thread", "create"]) is .Run { command: .Thread(.Create { title: .None, project: .None, parent: .None, root: false, harness: .None, model: .None, effort: .None, preset: .None }), json: false })
+    assert(parse(["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--as", "fast", "--json"]) is .Run {
+        command: .Thread(.Create {
+            title: .Some("Child")
+            project: .Some(.Name("Atlas"))
+            parent: .Some(.Name("Parent"))
+            root: false
+            harness: .None
+            model: .None
+            effort: .None
+            preset: .Some(AgentNameArg { value: "fast" })
+        }),
+        json: true,
+    })
     assert_usage_error(["thread", "create", "Child", "--id", "5"])
     assert_usage_error(["thread", "list", "--project", "Atlas"])
-    assert(parse(["thread", "show", "Parent", "--json"]) is .Run(.Thread(.Show { thread: .Some(.Name("Parent")), json: true })))
-    assert(parse(["thread", "rename", "4", "Parent"]) is .Run(.Thread(.Rename { thread: .Id(4), title: "Parent" })))
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run(.Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false })))
-    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run(.Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true })))
+    assert(parse(["thread", "show", "Parent", "--json"]) is .Run { command: .Thread(.Show { thread: .Some(.Name("Parent")) }), json: true })
+    assert(parse(["thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: false })
+    assert(parse(["thread", "rename", "4", "Parent", "--json"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
+    assert(parse(["--json", "thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: false })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
+    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: false })
+    assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: true })
     assert_usage_error(["thread", "move", "Parent"])
     assert_usage_error(["thread", "move", "Parent", "--dir", "/tmp/old", "--inherit"])
-    assert(parse(["thread", "archive", "Child"]) is .Run(.Thread(.Archive { thread: .Name("Child") })))
-    assert(parse(["thread", "restore", "5"]) is .Run(.Thread(.Restore { thread: .Id(5) })))
-    assert(parse(["thread", "delete", "5", "--confirm", "xyz"]) is .Run(.Thread(.Delete { thread: .Id(5), confirm: .Some(ConfirmKey { value: "xyz" }), json: false })))
+    assert(parse(["thread", "archive", "Child"]) is .Run { command: .Thread(.Archive { thread: .Name("Child") }), json: false })
+    assert(parse(["thread", "archive", "Child", "--json"]) is .Run { command: .Thread(.Archive { thread: .Name("Child") }), json: true })
+    assert(parse(["--json", "thread", "archive", "Child"]) is .Run { command: .Thread(.Archive { thread: .Name("Child") }), json: true })
+    assert(parse(["thread", "restore", "5"]) is .Run { command: .Thread(.Restore { thread: .Id(5) }), json: false })
+    assert(parse(["thread", "restore", "5", "--json"]) is .Run { command: .Thread(.Restore { thread: .Id(5) }), json: true })
+    assert(parse(["--json", "thread", "restore", "5"]) is .Run { command: .Thread(.Restore { thread: .Id(5) }), json: true })
+    assert(parse(["thread", "delete", "5", "--confirm", "xyz"]) is .Run { command: .Thread(.Delete { thread: .Id(5), confirm: .Some(ConfirmKey { value: "xyz" }) }), json: false })
     assert_usage_error(["thread", "delete", "2", "--other", "key"])
 }
 
@@ -324,35 +366,41 @@ test "cli.Value parsers validate domain constraints" {
 
     assert(DirArg.parse("/tmp")? == DirArg { value: "/tmp" })
     assert((try DirArg.parse("")).is_err())
+
+    assert(PathArg.parse("src/a.blood")? == PathArg { value: "src/a.blood" })
+    assert((try PathArg.parse("")).is_err())
+    assert((try PathArg.parse("   ")).is_err())
+    assert((try PathArg.parse("bad\0path")).is_err())
 }
 
 test "VIZ_THREAD sets safe defaults on run, thread create, and show while requiring explicit target on mutations" {
     let caller = Option.Some(PositiveId { value: 42 })
 
     // run defaults parent to caller when neither --parent, --project, nor --root is set.
-    assert(parse(["run", "child"], caller) is .Run(.Run(RunArgs { prompt: .Text("child"), project: .None, parent: .Some(.Id(42)), root: false, .. })))
+    assert(parse(["run", "child"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("child"), project: .None, parent: .Some(.Id(42)), root: false, .. }), json: false })
     // --root overrides VIZ_THREAD so parent stays None.
-    assert(parse(["run", "root", "--root"], caller) is .Run(.Run(RunArgs { prompt: .Text("root"), project: .None, parent: .None, root: true, .. })))
+    assert(parse(["run", "root", "--root"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("root"), project: .None, parent: .None, root: true, .. }), json: false })
     // Explicit --project without --parent creates a root thread in that project.
-    assert(parse(["run", "other", "--project", "Atlas"], caller) is .Run(.Run(RunArgs { prompt: .Text("other"), project: .Some(.Name("Atlas")), parent: .None, root: false, .. })))
+    assert(parse(["run", "other", "--project", "Atlas"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("other"), project: .Some(.Name("Atlas")), parent: .None, root: false, .. }), json: false })
     // Explicit --parent overrides VIZ_THREAD.
-    assert(parse(["run", "sib", "--parent", "7"], caller) is .Run(.Run(RunArgs { prompt: .Text("sib"), project: .None, parent: .Some(.Id(7)), root: false, .. })))
+    assert(parse(["run", "sib", "--parent", "7"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("sib"), project: .None, parent: .Some(.Id(7)), root: false, .. }), json: false })
     assert_usage_error(["run", "bad", "--parent", "7", "--root"], caller)
 
     // thread create follows the same rules.
-    assert(parse(["thread", "create"], caller) is .Run(.Thread(.Create { project: .None, parent: .Some(.Id(42)), root: false, .. })))
-    assert(parse(["thread", "create", "--root"], caller) is .Run(.Thread(.Create { project: .None, parent: .None, root: true, .. })))
-    assert(parse(["thread", "create", "--project", "Atlas"], caller) is .Run(.Thread(.Create { project: .Some(.Name("Atlas")), parent: .None, root: false, .. })))
-    assert(parse(["thread", "create", "--parent", "7"], caller) is .Run(.Thread(.Create { project: .None, parent: .Some(.Id(7)), root: false, .. })))
+    assert(parse(["thread", "create"], caller) is .Run { command: .Thread(.Create { project: .None, parent: .Some(.Id(42)), root: false, .. }), json: false })
+    assert(parse(["thread", "create", "--root"], caller) is .Run { command: .Thread(.Create { project: .None, parent: .None, root: true, .. }), json: false })
+    assert(parse(["thread", "create", "--project", "Atlas"], caller) is .Run { command: .Thread(.Create { project: .Some(.Name("Atlas")), parent: .None, root: false, .. }), json: false })
+    assert(parse(["thread", "create", "--parent", "7"], caller) is .Run { command: .Thread(.Create { project: .None, parent: .Some(.Id(7)), root: false, .. }), json: false })
 
     // Read-only show and thread show default THREAD to VIZ_THREAD, and fail without either.
-    assert(parse(["show"], caller) is .Run(.Show(ShowArgs { thread: .Id(42), mode: .Full, .. })))
-    assert(parse(["show", "--limit", "5"], caller) is .Run(.Show(ShowArgs { thread: .Id(42), mode: .Latest, limit: .Some(PageLimit { value: 5 }), .. })))
-    assert(parse(["show", "7"], caller) is .Run(.Show(ShowArgs { thread: .Id(7), mode: .Full, .. })))
+    assert(parse(["show"], caller) is .Run { command: .Show(ShowArgs { thread: .Id(42), mode: .Full, .. }), json: false })
+    assert(parse(["show", "--json"], caller) is .Run { command: .Show(ShowArgs { thread: .Id(42), mode: .Full, .. }), json: true })
+    assert(parse(["show", "--limit", "5"], caller) is .Run { command: .Show(ShowArgs { thread: .Id(42), mode: .Latest, limit: .Some(PageLimit { value: 5 }) }), json: false })
+    assert(parse(["show", "7"], caller) is .Run { command: .Show(ShowArgs { thread: .Id(7), mode: .Full, .. }), json: false })
     assert_usage_error(["show"])
 
-    assert(parse(["thread", "show"], caller) is .Run(.Thread(.Show { thread: .Some(.Id(42)), json: false })))
-    assert(parse(["thread", "show", "--json"], caller) is .Run(.Thread(.Show { thread: .Some(.Id(42)), json: true })))
+    assert(parse(["thread", "show"], caller) is .Run { command: .Thread(.Show { thread: .Some(.Id(42)) }), json: false })
+    assert(parse(["thread", "show", "--json"], caller) is .Run { command: .Thread(.Show { thread: .Some(.Id(42)) }), json: true })
     assert_usage_error(["thread", "show"])
 
     // Mutating and destructive commands strictly require explicit THREAD even with VIZ_THREAD set.
@@ -367,26 +415,30 @@ test "VIZ_THREAD sets safe defaults on run, thread create, and show while requir
 }
 
 test "models and thread set parse flags and enforce validation" {
-    assert(parse(["models"]) is .Run(.Models { harness: .None, json: false }))
-    assert(parse(["models", "--json"]) is .Run(.Models { harness: .None, json: true }))
-    assert(parse(["models", "--harness", "alpha", "--json"]) is .Run(.Models { harness: .Some(AgentNameArg { value: "alpha" }), json: true }))
+    assert(parse(["models"]) is .Run { command: .Models { harness: .None }, json: false })
+    assert(parse(["models", "--json"]) is .Run { command: .Models { harness: .None }, json: true })
+    assert(parse(["--json", "models", "--harness", "alpha"]) is .Run { command: .Models { harness: .Some(AgentNameArg { value: "alpha" }) }, json: true })
 
-    assert(parse(["thread", "set", "1", "--harness", "alpha", "--model", "m2", "--effort", "high", "--as", "fast", "--json"]) is .Run(.Thread(.Set {
-        thread: .Id(1)
-        harness: .Some(AgentNameArg { value: "alpha" })
-        model: .Some(AgentNameArg { value: "m2" })
-        effort: .Some(AgentNameArg { value: "high" })
-        preset: .Some(AgentNameArg { value: "fast" })
-        json: true
-    })))
-    assert(parse(["thread", "set", "Main", "--model", "m2"]) is .Run(.Thread(.Set {
-        thread: .Name("Main")
-        harness: .None
-        model: .Some(AgentNameArg { value: "m2" })
-        effort: .None
-        preset: .None
-        json: false
-    })))
+    assert(parse(["thread", "set", "1", "--harness", "alpha", "--model", "m2", "--effort", "high", "--as", "fast", "--json"]) is .Run {
+        command: .Thread(.Set {
+            thread: .Id(1)
+            harness: .Some(AgentNameArg { value: "alpha" })
+            model: .Some(AgentNameArg { value: "m2" })
+            effort: .Some(AgentNameArg { value: "high" })
+            preset: .Some(AgentNameArg { value: "fast" })
+        }),
+        json: true,
+    })
+    assert(parse(["thread", "set", "Main", "--model", "m2"]) is .Run {
+        command: .Thread(.Set {
+            thread: .Name("Main")
+            harness: .None
+            model: .Some(AgentNameArg { value: "m2" })
+            effort: .None
+            preset: .None
+        }),
+        json: false,
+    })
 
     assert_usage_error(["thread", "set", "1"])
     assert_usage_error(["thread", "set", "1", "--model", ""])
@@ -395,11 +447,11 @@ test "models and thread set parse flags and enforce validation" {
 }
 
 test "usage parses scope flags, enforces conflicts, and formats human and json output" {
-    assert(parse(["usage"]) is .Run(.Usage(UsageArgs { scope: .All, json: false })))
-    assert(parse(["usage", "--json"]) is .Run(.Usage(UsageArgs { scope: .All, json: true })))
-    assert(parse(["usage", "--thread", "1"]) is .Run(.Usage(UsageArgs { scope: .Thread(.Id(1)), json: false })))
-    assert(parse(["usage", "--thread", "Parent", "--json"]) is .Run(.Usage(UsageArgs { scope: .Thread(.Name("Parent")), json: true })))
-    assert(parse(["usage", "--project", "Atlas", "--json"]) is .Run(.Usage(UsageArgs { scope: .Project(.Name("Atlas")), json: true })))
+    assert(parse(["usage"]) is .Run { command: .Usage(UsageArgs { scope: .All }), json: false })
+    assert(parse(["usage", "--json"]) is .Run { command: .Usage(UsageArgs { scope: .All }), json: true })
+    assert(parse(["usage", "--thread", "1"]) is .Run { command: .Usage(UsageArgs { scope: .Thread(.Id(1)) }), json: false })
+    assert(parse(["usage", "--thread", "Parent", "--json"]) is .Run { command: .Usage(UsageArgs { scope: .Thread(.Name("Parent")) }), json: true })
+    assert(parse(["usage", "--project", "Atlas", "--json"]) is .Run { command: .Usage(UsageArgs { scope: .Project(.Name("Atlas")) }), json: true })
 
     assert_usage_error(["usage", "--thread", "1", "--project", "Atlas"])
     assert_usage_error(["usage", "--thread", "0"])
@@ -464,23 +516,25 @@ test "usage parses scope flags, enforces conflicts, and formats human and json o
     assert(json.contains("\"total\":\"0.30\""))
 }
 
-test "send --queue, queue list/take/promote, and stop --tree parse flags and require explicit targets" {
-    assert(parse(["send", "1", "hi"]) is .Run(.Send { thread: .Id(1), prompt: .Text("hi"), queue: false, detach: false }))
-    assert(parse(["send", "1", "later", "--queue"]) is .Run(.Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: false }))
-    assert(parse(["send", "1", "later", "--queue", "--detach"]) is .Run(.Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: true }))
+test "send --queue, queue list/take/promote, and stop --tree parse flags, universal --json, and require explicit targets" {
+    assert(parse(["send", "1", "hi"]) is .Run { command: .Send { thread: .Id(1), prompt: .Text("hi"), queue: false, detach: false, .. }, json: false })
+    assert(parse(["send", "1", "later", "--queue"]) is .Run { command: .Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: false, .. }, json: false })
+    assert(parse(["send", "1", "later", "--queue", "--detach", "--json"]) is .Run { command: .Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: true, .. }, json: true })
 
-    assert(parse(["stop", "1"]) is .Run(.Stop { thread: .Id(1), tree: false }))
-    assert(parse(["stop", "1", "--tree"]) is .Run(.Stop { thread: .Id(1), tree: true }))
+    assert(parse(["stop", "1"]) is .Run { command: .Stop { thread: .Id(1), tree: false }, json: false })
+    assert(parse(["stop", "1", "--json"]) is .Run { command: .Stop { thread: .Id(1), tree: false }, json: true })
+    assert(parse(["--json", "stop", "1", "--tree"]) is .Run { command: .Stop { thread: .Id(1), tree: true }, json: true })
+    assert(parse(["stop", "1", "--tree"]) is .Run { command: .Stop { thread: .Id(1), tree: true }, json: false })
 
-    assert(parse(["queue", "list"]) is .Run(.Queue(.List { json: false, thread: .None })))
-    assert(parse(["queue", "list", "--json"]) is .Run(.Queue(.List { json: true, thread: .None })))
-    assert(parse(["queue", "list", "1", "--json"]) is .Run(.Queue(.List { json: true, thread: .Some(.Id(1)) })))
+    assert(parse(["queue", "list"]) is .Run { command: .Queue(.List { thread: .None }), json: false })
+    assert(parse(["queue", "list", "--json"]) is .Run { command: .Queue(.List { thread: .None }), json: true })
+    assert(parse(["queue", "list", "1", "--json"]) is .Run { command: .Queue(.List { thread: .Some(.Id(1)) }), json: true })
 
-    assert(parse(["queue", "take", "1"]) is .Run(.Queue(.Take { json: false, thread: .Id(1), id: .None })))
-    assert(parse(["queue", "take", "1", "5", "--json"]) is .Run(.Queue(.Take { json: true, thread: .Id(1), id: .Some(PositiveId { value: 5 }) })))
+    assert(parse(["queue", "take", "1"]) is .Run { command: .Queue(.Take { thread: .Id(1), id: .None }), json: false })
+    assert(parse(["queue", "take", "1", "5", "--json"]) is .Run { command: .Queue(.Take { thread: .Id(1), id: .Some(PositiveId { value: 5 }) }), json: true })
 
-    assert(parse(["queue", "promote", "1"]) is .Run(.Queue(.Promote { json: false, thread: .Id(1), id: .None })))
-    assert(parse(["queue", "promote", "1", "7", "--json"]) is .Run(.Queue(.Promote { json: true, thread: .Id(1), id: .Some(PositiveId { value: 7 }) })))
+    assert(parse(["queue", "promote", "1"]) is .Run { command: .Queue(.Promote { thread: .Id(1), id: .None }), json: false })
+    assert(parse(["queue", "promote", "1", "7", "--json"]) is .Run { command: .Queue(.Promote { thread: .Id(1), id: .Some(PositiveId { value: 7 }) }), json: true })
 
     let caller = Option.Some(PositiveId { value: 42 })
     assert_usage_error(["stop", "--tree"], caller)
@@ -490,27 +544,41 @@ test "send --queue, queue list/take/promote, and stop --tree parse flags and req
     assert_usage_error(["queue", "promote", "1", "0"])
 }
 
-test "questions, answer, tasks, and --command parse flags and enforce validation" {
-    assert(parse(["questions"]) is .Run(.Questions(QuestionsArgs { thread: .None, next: false, json: false })))
-    assert(parse(["questions", "--next", "--json"]) is .Run(.Questions(QuestionsArgs { thread: .None, next: true, json: true })))
-    assert(parse(["questions", "2", "--next"]) is .Run(.Questions(QuestionsArgs { thread: .Some(.Id(2)), next: true, json: false })))
+test "questions, answer, tasks, and --command parse flags, universal --json, and enforce validation" {
+    assert(parse(["questions"]) is .Run { command: .Questions(QuestionsArgs { thread: .None, next: false }), json: false })
+    assert(parse(["questions", "--next", "--json"]) is .Run { command: .Questions(QuestionsArgs { thread: .None, next: true }), json: true })
+    assert(parse(["questions", "2", "--next"]) is .Run { command: .Questions(QuestionsArgs { thread: .Some(.Id(2)), next: true }), json: false })
 
-    assert(parse(["answer", "2", "1", "--choose", "yes"]) is .Run(.Answer(AnswerArgs {
-        thread: .Id(2), question: PositiveId { value: 1 }, choice: .Choose("yes"),
-    })))
-    let .Run(.Answer(AnswerArgs {
-        thread: .Id(2), question: PositiveId { value: 3 }, choice: .Fields(fields),
-    })) = parse(["answer", "2", "3", "--field", "env=prod", "--field", "tag=v1"]) else {
+    assert(parse(["answer", "2", "1", "--choose", "yes"]) is .Run {
+        command: .Answer(AnswerArgs { thread: .Id(2), question: PositiveId { value: 1 }, choice: .Choose("yes") }),
+        json: false,
+    })
+    assert(parse(["answer", "2", "1", "--choose", "yes", "--json"]) is .Run {
+        command: .Answer(AnswerArgs { thread: .Id(2), question: PositiveId { value: 1 }, choice: .Choose("yes") }),
+        json: true,
+    })
+    assert(parse(["--json", "answer", "2", "5", "--decline"]) is .Run {
+        command: .Answer(AnswerArgs { thread: .Id(2), question: PositiveId { value: 5 }, choice: .Decline }),
+        json: true,
+    })
+    let .Run {
+        command: .Answer(AnswerArgs {
+            thread: .Id(2), question: PositiveId { value: 3 }, choice: .Fields(fields),
+        }),
+        json: false,
+    } = parse(["answer", "2", "3", "--field", "env=prod", "--field", "tag=v1"]) else {
         assert(false)
         return
     }
     assert(fields == [("env", "prod"), ("tag", "v1")])
-    assert(parse(["answer", "2", "4", "--accept"]) is .Run(.Answer(AnswerArgs {
-        thread: .Id(2), question: PositiveId { value: 4 }, choice: .Accept,
-    })))
-    assert(parse(["answer", "2", "5", "--decline"]) is .Run(.Answer(AnswerArgs {
-        thread: .Id(2), question: PositiveId { value: 5 }, choice: .Decline,
-    })))
+    assert(parse(["answer", "2", "4", "--accept"]) is .Run {
+        command: .Answer(AnswerArgs { thread: .Id(2), question: PositiveId { value: 4 }, choice: .Accept }),
+        json: false,
+    })
+    assert(parse(["answer", "2", "5", "--decline"]) is .Run {
+        command: .Answer(AnswerArgs { thread: .Id(2), question: PositiveId { value: 5 }, choice: .Decline }),
+        json: false,
+    })
 
     assert_usage_error(["answer", "2", "1"])
     assert_usage_error(["answer", "2", "1", "--choose", ""])
@@ -520,20 +588,23 @@ test "questions, answer, tasks, and --command parse flags and enforce validation
     assert_usage_error(["answer", "2", "1", "--field", "=empty-key"])
     assert_usage_error(["answer", "2", "0", "--decline"])
 
-    assert(parse(["tasks"]) is .Run(.Tasks(TasksArgs { thread: .None, cancel: .None, json: false })))
-    assert(parse(["tasks", "2", "--json"]) is .Run(.Tasks(TasksArgs { thread: .Some(.Id(2)), cancel: .None, json: true })))
-    assert(parse(["tasks", "2", "--cancel", "tool-1", "--json"]) is .Run(.Tasks(TasksArgs {
-        thread: .Some(.Id(2)), cancel: .Some("tool-1"), json: true,
-    })))
+    assert(parse(["tasks"]) is .Run { command: .Tasks(TasksArgs { thread: .None, cancel: .None }), json: false })
+    assert(parse(["tasks", "2", "--json"]) is .Run { command: .Tasks(TasksArgs { thread: .Some(.Id(2)), cancel: .None }), json: true })
+    assert(parse(["tasks", "2", "--cancel", "tool-1", "--json"]) is .Run {
+        command: .Tasks(TasksArgs { thread: .Some(.Id(2)), cancel: .Some("tool-1") }),
+        json: true,
+    })
     assert_usage_error(["tasks", "--cancel", "tool-1"])
     assert_usage_error(["tasks", "2", "--cancel", "   "])
 
-    assert(parse(["send", "2", "/help", "--command"]) is .Run(.Send {
-        thread: .Id(2), prompt: .Text("/help"), queue: false, force_agent: true, detach: false,
-    }))
-    assert(parse(["run", "/review", "--command"]) is .Run(.Run(RunArgs {
-        prompt: .Text("/review"), force_agent: true, ..
-    })))
+    assert(parse(["send", "2", "/help", "--command"]) is .Run {
+        command: .Send { thread: .Id(2), prompt: .Text("/help"), queue: false, force_agent: true, detach: false, .. },
+        json: false,
+    })
+    assert(parse(["run", "/review", "--command"]) is .Run {
+        command: .Run(RunArgs { prompt: .Text("/review"), force_agent: true, .. }),
+        json: false,
+    })
 }
 
 test "timer add, set, list, and cancel parse flags, durations, timestamps, and enforce validation" {
@@ -544,27 +615,34 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     }
 
     // One-shot reminders with --at (epoch seconds and RFC 3339) and --in (durations).
-    assert(parse(["timer", "add", "1", "Check deploy", "--at", "1772953200"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64), json: false,
-    })))
-    assert(parse(["timer", "add", "Main", "Check deploy", "--at", "2026-03-08T07:00:00Z", "--json"]) is .Run(.Timer(.Add {
-        thread: .Name("Main"), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64), json: true,
-    })))
-    assert(parse(["timer", "add", "1", "Remind", "--in", "5m"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "Remind", when: .In(300_000_000_000u64), json: false,
-    })))
-    assert(parse(["timer", "add", "1", "Remind", "--in", "30s", "--json"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "Remind", when: .In(30_000_000_000u64), json: true,
-    })))
-    assert(parse(["timer", "add", "1", "Remind", "--in", "2h"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "Remind", when: .In(7_200_000_000_000u64), json: false,
-    })))
-    assert(parse(["timer", "add", "1", "Remind", "--in", "1h30m"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "Remind", when: .In(5_400_000_000_000u64), json: false,
-    })))
-    assert(parse(["timer", "add", "1", "-leading-dash", "--in", "10s"]) is .Run(.Timer(.Add {
-        thread: .Id(1), prompt: "-leading-dash", when: .In(10_000_000_000u64), json: false,
-    })))
+    assert(parse(["timer", "add", "1", "Check deploy", "--at", "1772953200"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64) }),
+        json: false,
+    })
+    assert(parse(["timer", "add", "Main", "Check deploy", "--at", "2026-03-08T07:00:00Z", "--json"]) is .Run {
+        command: .Timer(.Add { thread: .Name("Main"), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64) }),
+        json: true,
+    })
+    assert(parse(["timer", "add", "1", "Remind", "--in", "5m"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "Remind", when: .In(300_000_000_000u64) }),
+        json: false,
+    })
+    assert(parse(["timer", "add", "1", "Remind", "--in", "30s", "--json"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "Remind", when: .In(30_000_000_000u64) }),
+        json: true,
+    })
+    assert(parse(["timer", "add", "1", "Remind", "--in", "2h"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "Remind", when: .In(7_200_000_000_000u64) }),
+        json: false,
+    })
+    assert(parse(["timer", "add", "1", "Remind", "--in", "1h30m"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "Remind", when: .In(5_400_000_000_000u64) }),
+        json: false,
+    })
+    assert(parse(["timer", "add", "1", "-leading-dash", "--in", "10s"]) is .Run {
+        command: .Timer(.Add { thread: .Id(1), prompt: "-leading-dash", when: .In(10_000_000_000u64) }),
+        json: false,
+    })
 
     assert_usage_error(["timer", "add", "1", "hi"])
     assert_usage_error(["timer", "add", "1", "hi", "--at", "100", "--in", "5m"])
@@ -575,12 +653,14 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     assert_usage_error(["timer", "add", "0", "hi", "--in", "5m"])
 
     // Repeating named cron schedules with default UTC and explicit --tz.
-    assert(parse(["timer", "set", "1", "standup", "Daily update", "--cron", "0 9 * * 1-5"]) is .Run(.Timer(.Set {
-        thread: .Id(1), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "UTC", json: false,
-    })))
-    assert(parse(["timer", "set", "Main", "standup", "Daily update", "--cron", "0 9 * * 1-5", "--tz", "America/New_York", "--json"]) is .Run(.Timer(.Set {
-        thread: .Name("Main"), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "America/New_York", json: true,
-    })))
+    assert(parse(["timer", "set", "1", "standup", "Daily update", "--cron", "0 9 * * 1-5"]) is .Run {
+        command: .Timer(.Set { thread: .Id(1), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "UTC" }),
+        json: false,
+    })
+    assert(parse(["timer", "set", "Main", "standup", "Daily update", "--cron", "0 9 * * 1-5", "--tz", "America/New_York", "--json"]) is .Run {
+        command: .Timer(.Set { thread: .Name("Main"), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "America/New_York" }),
+        json: true,
+    })
 
     assert_usage_error(["timer", "set", "1", "standup", "Daily"])
     assert_usage_error(["timer", "set", "1", "standup", "   ", "--cron", "0 * * * *"])
@@ -589,17 +669,19 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     assert_usage_error(["timer", "set", "1", "standup", "Daily", "--cron", "0 * * * *", "--tz", "bad zone"])
 
     // List all or by thread.
-    assert(parse(["timer", "list"]) is .Run(.Timer(.List { thread: .None, json: false })))
-    assert(parse(["timer", "list", "--json"]) is .Run(.Timer(.List { thread: .None, json: true })))
-    assert(parse(["timer", "list", "2", "--json"]) is .Run(.Timer(.List { thread: .Some(.Id(2)), json: true })))
+    assert(parse(["timer", "list"]) is .Run { command: .Timer(.List { thread: .None }), json: false })
+    assert(parse(["timer", "list", "--json"]) is .Run { command: .Timer(.List { thread: .None }), json: true })
+    assert(parse(["timer", "list", "2", "--json"]) is .Run { command: .Timer(.List { thread: .Some(.Id(2)) }), json: true })
 
     // Cancel by --id or --name; enforce mutual exclusion and explicit THREAD even with VIZ_THREAD.
-    assert(parse(["timer", "cancel", "1", "--id", "4"]) is .Run(.Timer(.Cancel {
-        thread: .Id(1), selector: .Id(PositiveId { value: 4 }), json: false,
-    })))
-    assert(parse(["timer", "cancel", "Main", "--name", "standup", "--json"]) is .Run(.Timer(.Cancel {
-        thread: .Name("Main"), selector: .Name(TimerNameArg { value: "standup" }), json: true,
-    })))
+    assert(parse(["timer", "cancel", "1", "--id", "4"]) is .Run {
+        command: .Timer(.Cancel { thread: .Id(1), selector: .Id(PositiveId { value: 4 }) }),
+        json: false,
+    })
+    assert(parse(["timer", "cancel", "Main", "--name", "standup", "--json"]) is .Run {
+        command: .Timer(.Cancel { thread: .Name("Main"), selector: .Name(TimerNameArg { value: "standup" }) }),
+        json: true,
+    })
 
     let caller = Option.Some(PositiveId { value: 42 })
     assert_usage_error(["timer", "cancel", "1"])
@@ -616,15 +698,15 @@ test "run and send support repeatable --attach preserving order, and blob get/gc
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz blob $sub"))
     }
 
-    let .Run(.Run(run_args)) = parse(["run", "review these", "--attach", "/tmp/a.png", "--attach", "/tmp/b.txt", "--detach"]) else {
+    let .Run { command: .Run(run_args), json: false } = parse(["run", "review these", "--attach", "/tmp/a.png", "--attach", "/tmp/b.txt", "--detach"]) else {
         assert(false)
         return
     }
     assert(run_args.prompt == .Text("review these"))
     assert(run_args.detach)
-    assert(run_args.attachments == [AttachPathArg { value: "/tmp/a.png" }, AttachPathArg { value: "/tmp/b.txt" }])
+    assert(run_args.attachments == [PathArg { value: "/tmp/a.png" }, PathArg { value: "/tmp/b.txt" }])
 
-    let .Run(.Send { thread: send_t, prompt: send_p, attachments: send_atts, queue: send_q, .. }) = parse(["send", "3", "compare", "--attach", "first.png", "--attach", "second.log", "--attach", "first.png", "--queue"]) else {
+    let .Run { command: .Send { thread: send_t, prompt: send_p, attachments: send_atts, queue: send_q, .. }, json: false } = parse(["send", "3", "compare", "--attach", "first.png", "--attach", "second.log", "--attach", "first.png", "--queue"]) else {
         assert(false)
         return
     }
@@ -632,32 +714,34 @@ test "run and send support repeatable --attach preserving order, and blob get/gc
     assert(send_p == .Text("compare"))
     assert(send_q)
     assert(send_atts == [
-        AttachPathArg { value: "first.png" },
-        AttachPathArg { value: "second.log" },
-        AttachPathArg { value: "first.png" },
+        PathArg { value: "first.png" },
+        PathArg { value: "second.log" },
+        PathArg { value: "first.png" },
     ])
 
     assert_usage_error(["run", "hi", "--attach", ""])
     assert_usage_error(["send", "1", "hi", "--attach", "   "])
 
     let valid_digest = std.text.repeat("a", 64)
-    assert(parse(["blob", "get", valid_digest.clone()]) is .Run(.Blob(.Get {
-        digest: BlobDigestArg { value: d }, out: .None, json: false,
-    })) && d == valid_digest)
-    assert(parse(["blob", "get", valid_digest.clone(), "--out", "/tmp/out.png", "--json"]) is .Run(.Blob(.Get {
-        digest: BlobDigestArg { value: d2 }, out: .Some(AttachPathArg { value: "/tmp/out.png" }), json: true,
-    })) && d2 == valid_digest)
+    assert(parse(["blob", "get", valid_digest.clone()]) is .Run {
+        command: .Blob(.Get { digest: BlobDigestArg { value: d }, out: .None }),
+        json: false,
+    } && d == valid_digest)
+    assert(parse(["blob", "get", valid_digest.clone(), "--out", "/tmp/out.png", "--json"]) is .Run {
+        command: .Blob(.Get { digest: BlobDigestArg { value: d2 }, out: .Some(PathArg { value: "/tmp/out.png" }) }),
+        json: true,
+    } && d2 == valid_digest)
 
     assert_usage_error(["blob", "get"])
     assert_usage_error(["blob", "get", "not-a-digest"])
     assert_usage_error(["blob", "get", std.text.repeat("A", 64)])
     assert_usage_error(["blob", "get", valid_digest.clone(), "--out", ""])
 
-    assert(parse(["blob", "gc"]) is .Run(.Blob(.Gc { retention_ns: 86_400_000_000_000u64, json: false })))
-    assert(parse(["blob", "gc", "--json"]) is .Run(.Blob(.Gc { retention_ns: 86_400_000_000_000u64, json: true })))
-    assert(parse(["blob", "gc", "--retention", "0s", "--json"]) is .Run(.Blob(.Gc { retention_ns: 0u64, json: true })))
-    assert(parse(["blob", "gc", "--retention", "7d"]) is .Run(.Blob(.Gc { retention_ns: 604_800_000_000_000u64, json: false })))
-    assert(parse(["blob", "gc", "--retention", "1h30m"]) is .Run(.Blob(.Gc { retention_ns: 5_400_000_000_000u64, json: false })))
+    assert(parse(["blob", "gc"]) is .Run { command: .Blob(.Gc { retention_ns: 86_400_000_000_000u64 }), json: false })
+    assert(parse(["blob", "gc", "--json"]) is .Run { command: .Blob(.Gc { retention_ns: 86_400_000_000_000u64 }), json: true })
+    assert(parse(["blob", "gc", "--retention", "0s", "--json"]) is .Run { command: .Blob(.Gc { retention_ns: 0u64 }), json: true })
+    assert(parse(["blob", "gc", "--retention", "7d"]) is .Run { command: .Blob(.Gc { retention_ns: 604_800_000_000_000u64 }), json: false })
+    assert(parse(["blob", "gc", "--retention", "1h30m"]) is .Run { command: .Blob(.Gc { retention_ns: 5_400_000_000_000u64 }), json: false })
 
     assert_usage_error(["blob", "gc", "--retention", "bad"])
     assert_usage_error(["blob", "gc", "--retention", ""])
@@ -681,24 +765,29 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz watch $sub"))
     }
 
-    // bot create/pause/resume/wipe
-    assert(parse(["bot", "create", "Docs Bot", "--cwd", "/work/docs", "--instructions", "Keep docs fresh", "--project", "2", "--json"]) is .Run(.Bot(.Create {
-        title: "Docs Bot",
-        cwd: .Some(DirArg { value: "/work/docs" }),
-        instructions: "Keep docs fresh",
-        project: .Some(.Id(2)),
+    // bot create uses --dir (unified with project/thread/git) and rejects removed --cwd
+    assert(parse(["bot", "create", "Docs Bot", "--dir", "/work/docs", "--instructions", "Keep docs fresh", "--project", "2", "--json"]) is .Run {
+        command: .Bot(.Create {
+            title: "Docs Bot",
+            dir: .Some(DirArg { value: "/work/docs" }),
+            instructions: "Keep docs fresh",
+            project: .Some(.Id(2)),
+        }),
         json: true,
-    })))
-    assert(parse(["bot", "create", "Ops"]) is .Run(.Bot(.Create {
-        title: "Ops",
-        cwd: .None,
-        instructions: "",
-        project: .None,
+    })
+    assert(parse(["bot", "create", "Ops"]) is .Run {
+        command: .Bot(.Create {
+            title: "Ops",
+            dir: .None,
+            instructions: "",
+            project: .None,
+        }),
         json: false,
-    })))
-    assert(parse(["bot", "pause", "2", "--json"]) is .Run(.Bot(.Pause { thread: .Id(2), json: true })))
-    assert(parse(["bot", "resume", "Ops"]) is .Run(.Bot(.Resume { thread: .Name("Ops"), json: false })))
-    assert(parse(["bot", "wipe", "2", "--json"]) is .Run(.Bot(.Wipe { thread: .Id(2), json: true })))
+    })
+    assert_usage_error(["bot", "create", "Docs Bot", "--cwd", "/work/docs"])
+    assert(parse(["bot", "pause", "2", "--json"]) is .Run { command: .Bot(.Pause { thread: .Id(2) }), json: true })
+    assert(parse(["bot", "resume", "Ops"]) is .Run { command: .Bot(.Resume { thread: .Name("Ops") }), json: false })
+    assert(parse(["bot", "wipe", "2", "--json"]) is .Run { command: .Bot(.Wipe { thread: .Id(2) }), json: true })
     assert_usage_error(["bot", "create", "   "])
     assert_usage_error(["bot", "pause"])
     assert_usage_error(["bot", "resume"])
@@ -706,21 +795,21 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
 
     // watch default action (THREAD...), watch list, watch cancel ID
     let caller = Option.Some(PositiveId { value: 11 })
-    let .Run(.Watch(.Add { from: wf1, mode: wm1, targets: wt1, json: wj1 })) = parse(["watch", "3", "4", "--json"], caller) else {
+    let .Run { command: .Watch(.Add { from: wf1, mode: wm1, targets: wt1 }), json: wj1 } = parse(["watch", "3", "4", "--json"], caller) else {
         assert(false)
         return
     }
     assert(wf1 == .Id(11) && wm1 == .All && wt1 == [.Id(3), .Id(4)] && wj1)
 
-    let .Run(.Watch(.Add { from: wf2, mode: wm2, targets: wt2, json: wj2 })) = parse(["watch", "Worker", "--any", "--from", "2"]) else {
+    let .Run { command: .Watch(.Add { from: wf2, mode: wm2, targets: wt2 }), json: wj2 } = parse(["watch", "Worker", "--any", "--from", "2"]) else {
         assert(false)
         return
     }
     assert(wf2 == .Id(2) && wm2 == .Any && wt2 == [.Name("Worker")] && !wj2)
 
-    assert(parse(["watch", "list"]) is .Run(.Watch(.List { json: false })))
-    assert(parse(["watch", "list", "--json"]) is .Run(.Watch(.List { json: true })))
-    assert(parse(["watch", "cancel", "5", "--json"]) is .Run(.Watch(.Cancel { id: PositiveId { value: 5 }, json: true })))
+    assert(parse(["watch", "list"]) is .Run { command: .Watch(.List), json: false })
+    assert(parse(["watch", "list", "--json"]) is .Run { command: .Watch(.List), json: true })
+    assert(parse(["watch", "cancel", "5", "--json"]) is .Run { command: .Watch(.Cancel { id: PositiveId { value: 5 } }), json: true })
 
     assert_usage_error(["watch", "3"])
     assert_usage_error(["watch", "--from", "2"])
@@ -728,29 +817,31 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
     assert_usage_error(["watch", "cancel", "0"])
 
     // wait THREAD... [--all | --any] [--brief] [--timeout 5m] [--json]
-    let .Run(.Wait(wait_all)) = parse(["wait", "3", "4", "--brief", "--timeout", "5m", "--json"]) else {
+    let .Run { command: .Wait(wait_all), json: wait_all_json } = parse(["wait", "3", "4", "--brief", "--timeout", "5m", "--json"]) else {
         assert(false)
         return
     }
-    assert(wait_all.targets == [.Id(3), .Id(4)] && wait_all.mode == .All && wait_all.brief && wait_all.timeout_ns == .Some(300_000_000_000u64) && wait_all.json)
+    assert(wait_all.targets == [.Id(3), .Id(4)] && wait_all.mode == .All && wait_all.brief && wait_all.timeout_ns == .Some(300_000_000_000u64) && wait_all_json)
 
-    let .Run(.Wait(wait_any)) = parse(["wait", "Worker", "--any"]) else {
+    let .Run { command: .Wait(wait_any), json: wait_any_json } = parse(["wait", "Worker", "--any"]) else {
         assert(false)
         return
     }
-    assert(wait_any.targets == [.Name("Worker")] && wait_any.mode == .Any && !wait_any.brief && wait_any.timeout_ns.is_none() && !wait_any.json)
+    assert(wait_any.targets == [.Name("Worker")] && wait_any.mode == .Any && !wait_any.brief && wait_any.timeout_ns.is_none() && !wait_any_json)
 
     assert_usage_error(["wait"])
     assert_usage_error(["wait", "3", "--all", "--any"])
     assert_usage_error(["wait", "3", "--timeout", "0s"])
 
     // message TO_THREAD TEXT [--from THREAD] [--json]
-    assert(parse(["message", "2", "Check metrics"], caller) is .Run(.Message(MessageArgs {
-        from: .Id(11), to: .Id(2), text: "Check metrics", json: false,
-    })))
-    assert(parse(["message", "Ops", "-leading-dash", "--from", "1", "--json"]) is .Run(.Message(MessageArgs {
-        from: .Id(1), to: .Name("Ops"), text: "-leading-dash", json: true,
-    })))
+    assert(parse(["message", "2", "Check metrics"], caller) is .Run {
+        command: .Message(MessageArgs { from: .Id(11), to: .Id(2), text: "Check metrics" }),
+        json: false,
+    })
+    assert(parse(["message", "Ops", "-leading-dash", "--from", "1", "--json"]) is .Run {
+        command: .Message(MessageArgs { from: .Id(1), to: .Name("Ops"), text: "-leading-dash" }),
+        json: true,
+    })
     assert_usage_error(["message", "2", "hi"])
     assert_usage_error(["message", "2", "   "], caller)
 }
@@ -762,46 +853,48 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz git $sub"))
     }
 
-    assert(parse(["git", "status"]) is .Git(.Status { dir: DirArg { value: "." }, json: false }))
-    assert(parse(["git", "status", "--json"], .None, .Some("/work/repo")) is .Git(.Status {
-        dir: DirArg { value: "/work/repo" }, json: true,
-    }))
-    assert(parse(["git", "status", "--dir", "/other", "--json"], .None, .Some("/work/repo")) is .Git(.Status {
-        dir: DirArg { value: "/other" }, json: true,
-    }))
+    assert(parse(["git", "status"]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
+    assert(parse(["git", "status", "--json"], .None, .Some("/work/repo")) is .Git {
+        command: .Status { dir: DirArg { value: "/work/repo" } }, json: true,
+    })
+    assert(parse(["--json", "git", "status", "--dir", "/other"], .None, .Some("/work/repo")) is .Git {
+        command: .Status { dir: DirArg { value: "/other" } }, json: true,
+    })
 
-    assert(parse(["git", "branches"], .None, .Some("/work/repo")) is .Git(.Branches {
-        dir: DirArg { value: "/work/repo" }, json: false,
-    }))
-    assert(parse(["git", "branches", "--dir", "/r", "--json"]) is .Git(.Branches {
-        dir: DirArg { value: "/r" }, json: true,
-    }))
+    assert(parse(["git", "branches"], .None, .Some("/work/repo")) is .Git {
+        command: .Branches { dir: DirArg { value: "/work/repo" } }, json: false,
+    })
+    assert(parse(["git", "branches", "--dir", "/r", "--json"]) is .Git {
+        command: .Branches { dir: DirArg { value: "/r" } }, json: true,
+    })
 
-    assert(parse(["git", "files"], .None, .Some("/work/repo")) is .Git(.Files {
-        dir: DirArg { value: "/work/repo" }, json: false,
-    }))
-    assert(parse(["git", "files", "--dir", "/r", "--json"]) is .Git(.Files {
-        dir: DirArg { value: "/r" }, json: true,
-    }))
+    assert(parse(["git", "files"], .None, .Some("/work/repo")) is .Git {
+        command: .Files { dir: DirArg { value: "/work/repo" } }, json: false,
+    })
+    assert(parse(["git", "files", "--dir", "/r", "--json"]) is .Git {
+        command: .Files { dir: DirArg { value: "/r" } }, json: true,
+    })
 
     // git diff scopes
-    assert(parse(["git", "diff"], .None, .Some("/work/repo")) is .Git(.Diff {
-        dir: DirArg { value: "/work/repo" }, scope: .WorkingTree, json: false,
-    }))
-    assert(parse(["git", "diff", "--staged", "--json"], .None, .Some("/work/repo")) is .Git(.Diff {
-        dir: DirArg { value: "/work/repo" }, scope: .Staged, json: true,
-    }))
-    assert(parse(["git", "diff", "--unstaged", "--dir", "/r"]) is .Git(.Diff {
-        dir: DirArg { value: "/r" }, scope: .Unstaged, json: false,
-    }))
-    assert(parse(["git", "diff", "--commit", "HEAD~1", "--json"]) is .Git(.Diff {
-        dir: DirArg { value: "." }, scope: .Commit(GitRefArg { value: "HEAD~1" }), json: true,
-    }))
-    assert(parse(["git", "diff", "--base", "main", "--head", "feat/x", "--dir", "/r"]) is .Git(.Diff {
-        dir: DirArg { value: "/r" },
-        scope: .BranchRange { base: GitRefArg { value: "main" }, head: GitRefArg { value: "feat/x" } },
+    assert(parse(["git", "diff"], .None, .Some("/work/repo")) is .Git {
+        command: .Diff { dir: DirArg { value: "/work/repo" }, scope: .WorkingTree }, json: false,
+    })
+    assert(parse(["git", "diff", "--staged", "--json"], .None, .Some("/work/repo")) is .Git {
+        command: .Diff { dir: DirArg { value: "/work/repo" }, scope: .Staged }, json: true,
+    })
+    assert(parse(["git", "diff", "--unstaged", "--dir", "/r"]) is .Git {
+        command: .Diff { dir: DirArg { value: "/r" }, scope: .Unstaged }, json: false,
+    })
+    assert(parse(["git", "diff", "--commit", "HEAD~1", "--json"]) is .Git {
+        command: .Diff { dir: DirArg { value: "." }, scope: .Commit(GitRefArg { value: "HEAD~1" }) }, json: true,
+    })
+    assert(parse(["git", "diff", "--base", "main", "--head", "feat/x", "--dir", "/r"]) is .Git {
+        command: .Diff {
+            dir: DirArg { value: "/r" },
+            scope: .BranchRange { base: GitRefArg { value: "main" }, head: GitRefArg { value: "feat/x" } },
+        },
         json: false,
-    }))
+    })
 
     // git diff conflicts and incomplete ranges
     assert_usage_error(["git", "diff", "--staged", "--unstaged"])
@@ -813,20 +906,24 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
     assert_usage_error(["git", "diff", "--commit", "bad ref"])
 
     // git quote
-    assert(parse(["git", "quote", "src/a.blood", "--start", "2", "--end", "5", "--dir", "/r", "--json"]) is .Git(.Quote {
-        dir: DirArg { value: "/r" },
-        file: GitPathArg { value: "src/a.blood" },
-        start: PositiveId { value: 2 },
-        end: PositiveId { value: 5 },
+    assert(parse(["git", "quote", "src/a.blood", "--start", "2", "--end", "5", "--dir", "/r", "--json"]) is .Git {
+        command: .Quote {
+            dir: DirArg { value: "/r" },
+            file: PathArg { value: "src/a.blood" },
+            start: PositiveId { value: 2 },
+            end: PositiveId { value: 5 },
+        },
         json: true,
-    }))
-    assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .None, .Some("/work/repo")) is .Git(.Quote {
-        dir: DirArg { value: "/work/repo" },
-        file: GitPathArg { value: "a.txt" },
-        start: PositiveId { value: 3 },
-        end: PositiveId { value: 3 },
+    })
+    assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .None, .Some("/work/repo")) is .Git {
+        command: .Quote {
+            dir: DirArg { value: "/work/repo" },
+            file: PathArg { value: "a.txt" },
+            start: PositiveId { value: 3 },
+            end: PositiveId { value: 3 },
+        },
         json: false,
-    }))
+    })
     assert_usage_error(["git", "quote", "a.txt", "--start", "0", "--end", "2"])
     assert_usage_error(["git", "quote", "a.txt", "--start", "5", "--end", "2"])
     assert_usage_error(["git", "quote", "a.txt", "--start", "1"])
@@ -841,27 +938,31 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     }
 
     // worktree create
-    assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .None, .Some("/work/repo")) is .Worktree(.Create {
-        path: DirArg { value: "/tmp/wt1" },
-        branch: BranchNameArg { value: "feat/demo" },
-        repo: DirArg { value: "/work/repo" },
-        base: .None,
-        setup: .None,
-        timeout_ms: .None,
+    assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .None, .Some("/work/repo")) is .Worktree {
+        command: .Create {
+            path: DirArg { value: "/tmp/wt1" },
+            branch: BranchNameArg { value: "feat/demo" },
+            repo: DirArg { value: "/work/repo" },
+            base: .None,
+            setup: .None,
+            timeout_ms: .None,
+        },
         json: false,
-    }))
+    })
     assert(parse([
         "worktree", "create", "/tmp/wt2", "--branch", "feat/setup",
         "--repo", "/src/repo", "--base", "main", "--setup", "echo ok", "--timeout", "30s", "--json",
-    ]) is .Worktree(.Create {
-        path: DirArg { value: "/tmp/wt2" },
-        branch: BranchNameArg { value: "feat/setup" },
-        repo: DirArg { value: "/src/repo" },
-        base: .Some(GitRefArg { value: "main" }),
-        setup: .Some("echo ok"),
-        timeout_ms: .Some(30_000u64),
+    ]) is .Worktree {
+        command: .Create {
+            path: DirArg { value: "/tmp/wt2" },
+            branch: BranchNameArg { value: "feat/setup" },
+            repo: DirArg { value: "/src/repo" },
+            base: .Some(GitRefArg { value: "main" }),
+            setup: .Some("echo ok"),
+            timeout_ms: .Some(30_000u64),
+        },
         json: true,
-    }))
+    })
     assert_usage_error(["worktree", "create", "/tmp/wt1"])
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad..name"])
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad name"])
@@ -870,40 +971,49 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "feat/x", "--timeout", "0s"])
 
     // worktree copy, preview, remove
-    assert(parse(["worktree", "copy", "/src", "/dst", "--json"]) is .Worktree(.Copy {
-        src: DirArg { value: "/src" }, dst: DirArg { value: "/dst" }, json: true,
-    }))
-    assert(parse(["worktree", "preview", "/dst", "--json"]) is .Worktree(.Preview {
-        path: DirArg { value: "/dst" }, json: true,
-    }))
-    assert(parse(["worktree", "remove", "/dst"]) is .Worktree(.Remove {
-        path: DirArg { value: "/dst" }, force: false, json: false,
-    }))
-    assert(parse(["worktree", "remove", "/dst", "--force", "--json"]) is .Worktree(.Remove {
-        path: DirArg { value: "/dst" }, force: true, json: true,
-    }))
+    assert(parse(["worktree", "copy", "/src", "/dst", "--json"]) is .Worktree {
+        command: .Copy { src: DirArg { value: "/src" }, dst: DirArg { value: "/dst" } },
+        json: true,
+    })
+    assert(parse(["worktree", "preview", "/dst", "--json"]) is .Worktree {
+        command: .Preview { path: DirArg { value: "/dst" } },
+        json: true,
+    })
+    assert(parse(["worktree", "remove", "/dst"]) is .Worktree {
+        command: .Remove { path: DirArg { value: "/dst" }, force: false },
+        json: false,
+    })
+    assert(parse(["worktree", "remove", "/dst", "--force", "--json"]) is .Worktree {
+        command: .Remove { path: DirArg { value: "/dst" }, force: true },
+        json: true,
+    })
     assert_usage_error(["worktree", "copy", "/src"])
     assert_usage_error(["worktree", "preview"])
     assert_usage_error(["worktree", "remove"])
 
     // viz run --worktree [--branch NAME]
     let caller = Option.Some(PositiveId { value: 9 })
-    assert(parse(["run", "do work", "--worktree", "--branch", "feat/x", "--detach", "--json"], caller, .Some("/work/repo")) is .RunWorktree(RunWorktreeArgs {
-        repo: DirArg { value: "/work/repo" },
-        branch: .Some(BranchNameArg { value: "feat/x" }),
-        run: RunArgs {
-            prompt: .Text("do work"),
-            parent: .Some(.Id(9)),
-            detach: true,
-            json: true,
-            ..
+    assert(parse(["run", "do work", "--worktree", "--branch", "feat/x", "--detach", "--json"], caller, .Some("/work/repo")) is .RunWorktree {
+        args: RunWorktreeArgs {
+            repo: DirArg { value: "/work/repo" },
+            branch: .Some(BranchNameArg { value: "feat/x" }),
+            run: RunArgs {
+                prompt: .Text("do work"),
+                parent: .Some(.Id(9)),
+                detach: true,
+                ..
+            },
         },
-    }))
-    assert(parse(["run", "auto branch", "--worktree"], .None, .Some("/work/repo")) is .RunWorktree(RunWorktreeArgs {
-        repo: DirArg { value: "/work/repo" },
-        branch: .None,
-        run: RunArgs { prompt: .Text("auto branch"), .. },
-    }))
+        json: true,
+    })
+    assert(parse(["run", "auto branch", "--worktree"], .None, .Some("/work/repo")) is .RunWorktree {
+        args: RunWorktreeArgs {
+            repo: DirArg { value: "/work/repo" },
+            branch: .None,
+            run: RunArgs { prompt: .Text("auto branch"), .. },
+        },
+        json: false,
+    })
     assert_usage_error(["run", "missing flag", "--branch", "feat/x"])
     assert_usage_error(["run", "bad branch", "--worktree", "--branch", "bad..branch"])
 }
@@ -914,6 +1024,55 @@ test "P0-19: follow helpers never emit steered for --queue and match turns by op
     assert(format_follow_queue_result(client, 7, 1, .Queue) == "queued\n")
     assert(!format_follow_queue_result(client, 7, 1, .Queue).contains("steered"))
     assert(format_follow_queue_result(client, 7, 1, .Steer) == "steered\n")
+}
+
+test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for send, answer, and stop" {
+    let client = viz.client.local(viz.client.session(7))
+
+    // send queued / steered / detached JSON
+    let queued_json = format_follow_queue_json(client, 1, 2, 7, 1, .Queue)
+    assert(!queued_json.contains("\n"))
+    let qc = std.json.Cursor.new(queued_json)
+    assert(qc.field("project")?.as_u64()? == 1)
+    assert(qc.field("thread")?.as_u64()? == 2)
+    assert(qc.field("status")?.as_str()? == "queued")
+
+    let steered_json = format_follow_queue_json(client, 1, 2, 7, 1, .Steer)
+    let sc = std.json.Cursor.new(steered_json)
+    assert(sc.field("status")?.as_str()? == "steered")
+
+    let det_json = format_send_detached_json(1, 3, .Queue)
+    let dc = std.json.Cursor.new(det_json)
+    assert(dc.field("project")?.as_u64()? == 1)
+    assert(dc.field("thread")?.as_u64()? == 3)
+    assert(dc.field("status")?.as_str()? == "accepted")
+    assert(dc.field("mode")?.as_str()? == "queue")
+
+    // answer JSON across all 4 choice variants
+    let ans_choose = format_answer_json(1, 2, 9, .Choose("allow"))
+    let ac = std.json.Cursor.new(ans_choose)
+    assert(ac.field("project")?.as_u64()? == 1)
+    assert(ac.field("thread")?.as_u64()? == 2)
+    assert(ac.field("question")?.as_u64()? == 9)
+    assert(ac.field("answered")?.as_bool()?)
+    assert(ac.field("kind")?.as_str()? == "choose")
+
+    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Fields([("k", "v")]))).field("kind")?.as_str()? == "form")
+    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Accept)).field("kind")?.as_str()? == "accept")
+    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Decline)).field("kind")?.as_str()? == "decline")
+
+    // stop JSON (single thread and --tree)
+    let stop_single = format_stop_json(1, 4, false)
+    let st1 = std.json.Cursor.new(stop_single)
+    assert(st1.field("project")?.as_u64()? == 1)
+    assert(st1.field("thread")?.as_u64()? == 4)
+    assert(!st1.field("tree")?.as_bool()?)
+    assert(st1.field("stopped")?.as_bool()?)
+
+    let stop_tree = format_stop_json(1, 4, true)
+    let st2 = std.json.Cursor.new(stop_tree)
+    assert(st2.field("tree")?.as_bool()?)
+    assert(st2.field("stopped")?.as_bool()?)
 }
 
 test "P0-20: resolve_cli_slash honors --command for colliding viz slash commands like /stop" {
@@ -940,12 +1099,14 @@ test "P1-8: confirmed delete --json emits valid structured JSON for project and 
     assert(tc.field("project")?.as_u64()? == 3)
     assert(tc.field("thread")?.as_u64()? == 6)
 
-    assert(parse(["project", "delete", "3", "--confirm", "tok", "--json"]) is .Run(.Project(.Delete {
-        project: .Id(3), confirm: .Some(ConfirmKey { value: "tok" }), json: true,
-    })))
-    assert(parse(["thread", "delete", "6", "--confirm", "tok", "--json"]) is .Run(.Thread(.Delete {
-        thread: .Id(6), confirm: .Some(ConfirmKey { value: "tok" }), json: true,
-    })))
+    assert(parse(["project", "delete", "3", "--confirm", "tok", "--json"]) is .Run {
+        command: .Project(.Delete { project: .Id(3), confirm: .Some(ConfirmKey { value: "tok" }) }),
+        json: true,
+    })
+    assert(parse(["thread", "delete", "6", "--confirm", "tok", "--json"]) is .Run {
+        command: .Thread(.Delete { thread: .Id(6), confirm: .Some(ConfirmKey { value: "tok" }) }),
+        json: true,
+    })
 }
 
 test "P1-9: plan_thread_target and validate_selection reject invalid targets and selections before mutation" {
@@ -986,17 +1147,18 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
     assert(cc == 0 && ce.is_empty() && co.contains("viz"))
 
     assert(parse_env(["server", "run"], bad) is .Serve)
-    assert(parse_env(["git", "status"], bad, .Some("/work/repo")) is .Git(.Status { .. }))
-    assert(parse_env(["worktree", "preview", "/tmp/wt"], bad) is .Worktree(.Preview { .. }))
-    assert(parse_env(["list"], bad) is .Run(.List(_)))
-    assert(parse_env(["show", "6"], bad) is .Run(.Show(ShowArgs { thread: .Id(6), .. })))
-    assert(parse_env(["thread", "show", "6"], bad) is .Run(.Thread(.Show { thread: .Some(.Id(6)), .. })))
-    assert(parse_env(["run", "hi", "--root"], bad) is .Run(.Run(RunArgs { parent: .None, root: true, .. })))
-    assert(parse_env(["run", "hi", "--project", "Atlas"], bad) is .Run(.Run(RunArgs { parent: .None, .. })))
-    assert(parse_env(["run", "hi", "--parent", "7"], bad) is .Run(.Run(RunArgs { parent: .Some(.Id(7)), .. })))
-    assert(parse_env(["thread", "create", "--root"], bad) is .Run(.Thread(.Create { parent: .None, root: true, .. })))
-    assert(parse_env(["watch", "3", "--from", "2"], bad) is .Run(.Watch(.Add { from: .Id(2), .. })))
-    assert(parse_env(["message", "2", "hi", "--from", "1"], bad) is .Run(.Message(MessageArgs { from: .Id(1), .. })))
+    assert(parse_env(["server", "stdio"], bad) is .ServerStdio)
+    assert(parse_env(["git", "status"], bad, .Some("/work/repo")) is .Git { command: .Status { .. }, .. })
+    assert(parse_env(["worktree", "preview", "/tmp/wt"], bad) is .Worktree { command: .Preview { .. }, .. })
+    assert(parse_env(["list"], bad) is .Run { command: .List(_), .. })
+    assert(parse_env(["show", "6"], bad) is .Run { command: .Show(ShowArgs { thread: .Id(6), .. }), .. })
+    assert(parse_env(["thread", "show", "6"], bad) is .Run { command: .Thread(.Show { thread: .Some(.Id(6)) }), .. })
+    assert(parse_env(["run", "hi", "--root"], bad) is .Run { command: .Run(RunArgs { parent: .None, root: true, .. }), .. })
+    assert(parse_env(["run", "hi", "--project", "Atlas"], bad) is .Run { command: .Run(RunArgs { parent: .None, .. }), .. })
+    assert(parse_env(["run", "hi", "--parent", "7"], bad) is .Run { command: .Run(RunArgs { parent: .Some(.Id(7)), .. }), .. })
+    assert(parse_env(["thread", "create", "--root"], bad) is .Run { command: .Thread(.Create { parent: .None, root: true, .. }), .. })
+    assert(parse_env(["watch", "3", "--from", "2"], bad) is .Run { command: .Watch(.Add { from: .Id(2), .. }), .. })
+    assert(parse_env(["message", "2", "hi", "--from", "1"], bad) is .Run { command: .Message(MessageArgs { from: .Id(1), .. }), .. })
 
     // Commands that actually consult caller thread context fail cleanly with exit 2.
     let caller_cmds: Vec<Vec<str>> = [
@@ -1054,12 +1216,13 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert_usage_error(["thread", "rename", "1", ""])
     assert_usage_error(["thread", "rename", "1", "   "])
 
-    // NUL bytes in FieldArg, DirArg, and TargetRef.
+    // NUL bytes in FieldArg, DirArg, PathArg, and TargetRef.
     assert((try FieldArg.parse("k=v\0bad")).is_err())
     assert((try FieldArg.parse("k\0bad=v")).is_err())
     assert(FieldArg.parse("k=v")? == FieldArg { key: "k", value: "v" })
     assert((try DirArg.parse("/tmp/\0bad")).is_err())
     assert((try DirArg.parse("   ")).is_err())
+    assert((try PathArg.parse("/tmp/\0bad")).is_err())
     assert((try TargetRef.parse("bad\0name")).is_err())
     assert_usage_error(["answer", "1", "1", "--field", "k=v\0bad"])
     assert_usage_error(["project", "create", "ok", "--dir", "/tmp/\0bad"])
@@ -1070,13 +1233,15 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert_usage_error(["project", "create", "demo"], .None, .Some("relative/cwd"))
     assert_usage_error(["project", "move", "1", "--dir", "relative/dir"])
     assert_usage_error(["thread", "move", "1", "--dir", "relative/dir"])
-    assert_usage_error(["bot", "create", "Ops", "--cwd", "relative/dir"])
+    assert_usage_error(["bot", "create", "Ops", "--dir", "relative/dir"])
+    assert_usage_error(["bot", "create", "Ops", "--cwd", "/tmp"])
 
     // Relative paths remain valid for local git and worktree commands.
-    assert(parse(["git", "status", "--dir", "."]) is .Git(.Status { dir: DirArg { value: "." }, json: false }))
-    assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .None, .Some("/work/repo")) is .Worktree(.Create {
-        path: DirArg { value: "../wt-rel" }, ..
-    }))
+    assert(parse(["git", "status", "--dir", "."]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
+    assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .None, .Some("/work/repo")) is .Worktree {
+        command: .Create { path: DirArg { value: "../wt-rel" }, .. },
+        json: false,
+    })
 
     // Stdin UTF-8 and empty prompt decoding.
     let ok_bytes: Vec<u8> = ['h', 'e', 'l', 'l', 'o']

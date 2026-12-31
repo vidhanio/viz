@@ -91,9 +91,9 @@ priv fn write_queue_list(c: viz.client.Client, entries: Vec<QueueEntryJson>, jso
     out.finish()?
 }
 
-fn queue_command(action: QueueAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List { json, thread } => {
+        .List { thread } => {
             let entries = match thread {
                 .Some(key) => {
                     let t = c.locate(key.as_key())?
@@ -103,7 +103,7 @@ fn queue_command(action: QueueAction, mut link: viz.connection.Connection, mut c
             }
             write_queue_list(c, entries, json)?
         }
-        .Take { json, thread, id } => {
+        .Take { thread, id } => {
             let t = c.locate(thread.as_key())?
             let qid = id.map { move p => viz.client.queue_id(p.value) }
             let cmd = c.take_back(t, qid)
@@ -129,7 +129,7 @@ fn queue_command(action: QueueAction, mut link: viz.connection.Connection, mut c
             }
             out.finish()?
         }
-        .Promote { json, thread, id } => {
+        .Promote { thread, id } => {
             let t = c.locate(thread.as_key())?
             let qid = id.map { move p => viz.client.queue_id(p.value) }
             let cmd = c.promote(t, qid)

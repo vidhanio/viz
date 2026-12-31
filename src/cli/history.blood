@@ -25,6 +25,23 @@ priv struct RunResult {
     priv diagnostic: str
 }
 
+@derive(std.Json)
+priv struct SendQueuedJson {
+    priv project: u64
+    priv thread: u64
+    priv status: str
+    priv queue_id: Option<u64>
+    priv note: str
+}
+
+@derive(std.Json)
+priv struct SendDetachedJson {
+    priv project: u64
+    priv thread: u64
+    priv status: str
+    priv mode: str
+}
+
 priv fn entries(c: viz.client.Client) -> Vec<Entry> {
     let result: Vec<Entry> = []
     for e in c.reading().entries {
@@ -50,10 +67,10 @@ priv fn write_transcript(c: viz.client.Client, mut out: std.io.StdoutWriter) -> 
     last
 }
 
-fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn show_command(args: ShowArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let key = args.thread.as_key()
     if args.mode is .Full {
-        history(key, mut link, mut c)?
+        history(key, json, mut link, mut c)?
         return
     }
     let t = c.locate(key)?
@@ -67,7 +84,7 @@ fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.
         .Turn(rev) => viz.client.page(t, .Turn, rev.value, limit)
     }
     link.read(mut c, query)?
-    if args.json {
+    if json {
         std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
         return
     }
@@ -76,7 +93,7 @@ fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.
     out.finish()?
 }
 
-fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn search_command(args: SearchArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let scope = match args.scope {
         .All => viz.client.destination(0, 0)
         .Thread(key) => c.locate(key.as_key())?
@@ -86,7 +103,7 @@ fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: 
     let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.client.search(scope, args.term, cursor, limit)?
     link.read(mut c, query)?
-    if args.json {
+    if json {
         std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
         return
     }
@@ -99,17 +116,40 @@ fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: 
 
 // Fix the final entry before walking forward so a busy conversation cannot
 // extend a history invocation indefinitely.
-fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn history(key: str, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     link.read(mut c, viz.client.page(t, .Before, 0, 1))?
-    if c.reading().entries.is_empty() { return }
+    if c.reading().entries.is_empty() {
+        if json { std.sys.Stdio.write_out("[]\n")? }
+        return
+    }
     let last = c.reading().entries[0].entry.value
+    if json {
+        let all: Vec<Entry> = []
+        let cursor: u64 = 0
+        while cursor < last {
+            link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
+            let page_entries = entries(c)
+            if page_entries.is_empty() { fail .Lost }
+            let next_cursor = cursor
+            for e in page_entries {
+                next_cursor = e.entry
+                all.push(e.clone())
+            }
+            if next_cursor <= cursor { fail .Lost }
+            cursor = next_cursor
+        }
+        std.sys.Stdio.write_out("${std.json.encode(all)}\n")?
+        return
+    }
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
         link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
         if c.reading().entries.is_empty() { fail .Lost }
-        cursor = write_transcript(c, mut out)?
+        let next_cursor = write_transcript(c, mut out)?
+        if next_cursor <= cursor { fail .Lost }
+        cursor = next_cursor
     }
     out.finish()?
 }
@@ -167,6 +207,52 @@ priv fn format_follow_queue_result(c: viz.client.Client, session_id: u64, sequen
         .Steer => "steered\n"
         .Queue => "queued\n"
     }
+}
+
+priv fn format_follow_queue_json(
+    c: viz.client.Client,
+    project_id: u64,
+    thread_id: u64,
+    session_id: u64,
+    sequence: u64,
+    mode: SubmitMode,
+) -> str {
+    for item in c.snapshot().queue {
+        if item.operation.session.value == session_id && item.operation.sequence == sequence {
+            let status = if item.state == .Steering && mode != .Queue { "steered" } else { "queued" }
+            return std.json.encode(SendQueuedJson {
+                project: project_id,
+                thread: thread_id,
+                status,
+                queue_id: .Some(item.id.value),
+                note: item.note.clone(),
+            })
+        }
+    }
+    let fallback_status = match mode {
+        .Steer => "steered"
+        .Queue => "queued"
+    }
+    std.json.encode(SendQueuedJson {
+        project: project_id,
+        thread: thread_id,
+        status: fallback_status,
+        queue_id: .None,
+        note: "",
+    })
+}
+
+priv fn format_send_detached_json(project_id: u64, thread_id: u64, mode: SubmitMode) -> str {
+    let mode_str = match mode {
+        .Steer => "steer"
+        .Queue => "queue"
+    }
+    std.json.encode(SendDetachedJson {
+        project: project_id,
+        thread: thread_id,
+        status: "accepted",
+        mode: mode_str,
+    })
 }
 
 fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
@@ -240,11 +326,12 @@ struct FollowOptions {
     mode: SubmitMode
     force_agent: bool
     detach: bool
+    json: bool
 }
 
-fn follow(key: str, prompt: str, attachments: [AttachPathArg], options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
-    let text = match resolve_cli_slash(t.project.value, t.thread.value, prompt, options.force_agent, mut link, mut c)? {
+    let text = match resolve_cli_slash(t.project.value, t.thread.value, prompt, options, mut link, mut c)? {
         .SendText(resolved) => resolved
         .Handled(code) => return code
     }
@@ -254,12 +341,22 @@ fn follow(key: str, prompt: str, attachments: [AttachPathArg], options: FollowOp
         .Queue => c.queue_batch(t, text, batch)
     }
     link.perform(mut c, cmd)?
-    if options.detach { return 0 }
+    if options.detach {
+        if options.json {
+            std.sys.Stdio.write_out("${format_send_detached_json(t.project.value, t.thread.value, options.mode)}\n")?
+        }
+        return 0
+    }
     let .Accepted(_) = c.outcome(cmd.id) else { fail .Lost }
     let _ = link.refresh(mut c)?
     if match_started_turn(c, cmd.id.session.value, cmd.id.sequence) is .Some(turn_rev) {
-        return follow_sent(t.project.value, t.thread.value, turn_rev, false, mut link, mut c)?
+        return follow_sent(t.project.value, t.thread.value, turn_rev, options.json, mut link, mut c)?
     }
-    std.sys.Stdio.write_out(format_follow_queue_result(c, cmd.id.session.value, cmd.id.sequence, options.mode))?
+    if options.json {
+        let encoded = format_follow_queue_json(c, t.project.value, t.thread.value, cmd.id.session.value, cmd.id.sequence, options.mode)
+        std.sys.Stdio.write_out("$encoded\n")?
+    } else {
+        std.sys.Stdio.write_out(format_follow_queue_result(c, cmd.id.session.value, cmd.id.sequence, options.mode))?
+    }
     0
 }

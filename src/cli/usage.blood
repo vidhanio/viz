@@ -152,7 +152,7 @@ priv fn render_usage_human(out: UsageOutputJson) -> str {
     text
 }
 
-fn usage_command(args: UsageArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+fn usage_command(args: UsageArgs, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let summary = match args.scope {
         .All => c.usage_view()
         .Thread(key) => {
@@ -165,7 +165,7 @@ fn usage_command(args: UsageArgs, mut c: viz.client.Client) needs { std.sys.Stdi
         }
     }
     let output = build_usage_output(summary)
-    if args.json {
+    if json {
         std.sys.Stdio.write_out(render_usage_json(output))?
     } else {
         std.sys.Stdio.write_out(render_usage_human(output))?
