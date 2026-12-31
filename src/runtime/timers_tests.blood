@@ -1,0 +1,477 @@
+namespace viz.runtime
+
+priv fn timer_target(project: u64, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project },
+        thread: viz.contract.Thread { value: thread },
+    }
+}
+
+priv fn utc_ts(rfc3339: str) -> viz.contract.Timestamp fails { std.Malformed } {
+    let t = std.time.parse_rfc3339(rfc3339)?
+    viz.contract.Timestamp { value: t.ns.to_u64() }
+}
+
+@derive(Copy)
+priv struct TestTtInfo {
+    priv utoff: i32
+    priv is_dst: bool
+    priv desig_idx: u8
+}
+
+priv fn push_tzif_header(
+    mut w: Vec<u8>,
+    ver: u8,
+    timecnt: u32,
+    typecnt: u32,
+    charcnt: u32,
+) {
+    w.push_bytes("TZif")
+    w.push(ver)
+    for _ in 0u64..15u64 { w.push(0u8) }
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(0u32)
+    w.push_u32_be(timecnt)
+    w.push_u32_be(typecnt)
+    w.push_u32_be(charcnt)
+}
+
+priv fn build_us_eastern_tzif() -> time.TimeZone fails { time.TzError } {
+    // Real RFC 8536 TZif v2 binary for America/New_York covering 2026 DST
+    // transitions plus trailing POSIX TZ footer (zero host zoneinfo needed):
+    // - 2026-03-08T07:00:00Z (1_772_953_200): 02:00 EST -> 03:00 EDT (gap)
+    // - 2026-11-01T06:00:00Z (1_793_512_800): 02:00 EDT -> 01:00 EST (fold)
+    let trans: [i64; 2] = [1_772_953_200i64, 1_793_512_800i64]
+    let tidxs: [u8; 2] = [1u8, 0u8]
+    let types: [TestTtInfo; 2] = [
+        TestTtInfo { utoff: -18_000i32, is_dst: false, desig_idx: 0u8 },
+        TestTtInfo { utoff: -14_400i32, is_dst: true, desig_idx: 4u8 },
+    ]
+    let chars: [u8; 8] = ['E', 'S', 'T', 0u8, 'E', 'D', 'T', 0u8]
+    let footer = "EST5EDT,M3.2.0,M11.1.0"
+
+    let w = Vec.new<u8>()
+    // Minimal v1 header + 1-type stub skipped by v2 readers.
+    push_tzif_header(mut w, '2', 0u32, 1u32, 1u32)
+    w.push_u32_be(0u32)
+    w.push(0u8)
+    w.push(0u8)
+    w.push(0u8)
+
+    // v2 64-bit transition block + POSIX footer.
+    push_tzif_header(mut w, '2', 2u32, 2u32, 8u32)
+    for t in trans { w.push_u64_be(t.to_u64()) }
+    for idx in tidxs { w.push(idx) }
+    for tt in types {
+        w.push_u32_be(tt.utoff.to_u32())
+        w.push(if tt.is_dst { 1u8 } else { 0u8 })
+        w.push(tt.desig_idx)
+    }
+    w.push_bytes(chars)
+    w.push('\n')
+    w.push_bytes(footer)
+    w.push('\n')
+    time.TimeZone.parse(w.view_of())?
+}
+
+priv fn eastern_zones() -> Map<str, time.TimeZone> fails { time.TzError } {
+    let zones = Map.new<str, time.TimeZone>()
+    zones.insert("UTC", time.TimeZone.utc())
+    zones.insert("America/New_York", build_us_eastern_tzif()?)
+    zones
+}
+
+test "replace-a-schedule" {
+    let target = timer_target(1, 7)
+    let book = TimerBook.new()
+    let zones = Map.new<str, time.TimeZone>()
+    zones.insert("UTC", time.TimeZone.utc())
+
+    let start = utc_ts("2026-06-01T10:00:00Z")?
+    let once_due = utc_ts("2026-06-01T10:15:00Z")?
+    let once_id = book.add_once(target, once_due, "Check deploy")?
+
+    let standup = ScheduleName.parse("standup")?
+    let old_id = book.set_repeating(
+        target,
+        standup,
+        "0 * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "Old hourly summary",
+        start,
+    )?
+    // A different thread using the same schedule name stays completely independent.
+    let other_target = timer_target(1, 8)
+    let other_id = book.set_repeating(
+        other_target,
+        standup,
+        "0 * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "Other thread standup",
+        start,
+    )?
+    assert book.len() == 3u64
+    assert book.find_named(target, standup) == .Some(old_id)
+    assert book.find_named(other_target, standup) == .Some(other_id)
+    assert book.get(old_id)?.next_due == utc_ts("2026-06-01T11:00:00Z")?
+
+    // Invalid replacement leaves the active schedule completely untouched.
+    let bad = try book.set_repeating(
+        target,
+        standup,
+        "99 * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "Broken cron",
+        start,
+    )
+    assert bad == .Err(.InvalidCron)
+    assert book.find_named(target, standup) == .Some(old_id)
+    assert book.get(old_id)?.prompt == "Old hourly summary"
+
+    // Replace the named repeating schedule with a new cron and prompt.
+    let new_id = book.set_repeating(
+        target,
+        standup,
+        "30 * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "New half-past summary",
+        start,
+    )?
+    assert new_id.value > old_id.value
+    assert book.len() == 3u64
+    assert book.find_named(target, standup) == .Some(new_id)
+    assert book.find_named(other_target, standup) == .Some(other_id)
+    assert (try book.get(old_id)) == .Err(.UnknownTimer)
+    assert !book.cancel(old_id)
+    assert book.cancel(other_id)
+    assert book.len() == 2u64
+
+    // Tick at 10:15Z -> only the one-shot reminder fires and removes itself.
+    let fired_1015 = book.tick(once_due, zones)
+    assert fired_1015 == [
+        DueOccurrence {
+            key: OccurrenceKey { timer: once_id, scheduled_at: once_due },
+            target,
+            prompt: "Check deploy",
+            missed_count: 0u64,
+        },
+    ]
+    assert !book.cancel(once_id)
+    assert book.len() == 1u64
+
+    // Tick at 10:30Z -> replacement schedule fires and advances to 11:30Z.
+    let t_1030 = utc_ts("2026-06-01T10:30:00Z")?
+    let fired_1030 = book.tick(t_1030, zones)
+    assert fired_1030 == [
+        DueOccurrence {
+            key: OccurrenceKey { timer: new_id, scheduled_at: t_1030 },
+            target,
+            prompt: "New half-past summary",
+            missed_count: 0u64,
+        },
+    ]
+
+    // Tick at 11:00Z (the old schedule's slot) -> nothing fires; only replacement remains.
+    assert book.tick(utc_ts("2026-06-01T11:00:00Z")?, zones).is_empty()
+    assert book.get(new_id)?.next_due == utc_ts("2026-06-01T11:30:00Z")?
+}
+
+test "cross-a-deadline" {
+    let ny = build_us_eastern_tzif()?
+    let zones = eastern_zones()?
+    assert ny.version() == .Some(2u8)
+    assert ny.transition_count() == 2u64
+
+    // Confirm real TZif gap (2026-03-08 02:30) and fold (2026-11-01 01:30).
+    let gap_dt = std.time.DateTime {
+        date: std.time.Date { year: 2026, month: std.time.Month(3), day: std.time.Day(8) },
+        time: std.time.TimeOfDay { hour: std.time.Hour(2), minute: std.time.Minute(30), second: std.time.Second(0), nano: std.time.Nano(0) },
+    }
+    assert ny.resolve_civil(gap_dt) is .Gap { .. }
+    let fold_dt = std.time.DateTime {
+        date: std.time.Date { year: 2026, month: std.time.Month(11), day: std.time.Day(1) },
+        time: std.time.TimeOfDay { hour: std.time.Hour(1), minute: std.time.Minute(30), second: std.time.Second(0), nano: std.time.Nano(0) },
+    }
+    assert ny.resolve_civil(fold_dt) is .Ambiguous { .. }
+
+    let seen = Set.new<OccurrenceKey>()
+    let t1 = timer_target(1, 10)
+    let t2 = timer_target(1, 11)
+    let book = TimerBook.new()
+
+    // 1. Spring-forward gap: 02:30 America/New_York on 2026-03-08 shifts to 03:00 EDT (07:00Z).
+    let spring_id = book.set_repeating(
+        t1,
+        ScheduleName.parse("spring-job")?,
+        "30 2 * * *",
+        "America/New_York",
+        ny,
+        "Run spring job",
+        utc_ts("2026-03-07T12:00:00Z")?,
+    )?
+    assert book.get(spring_id)?.next_due == utc_ts("2026-03-08T07:00:00Z")?
+
+    // Jump wall time forward across 03-08T07:00Z, 03-09T06:30Z, and 03-10T06:30Z (3 due -> 2 missed).
+    let spring_due = book.tick(utc_ts("2026-03-10T12:00:00Z")?, zones)
+    assert spring_due.len() == 1u64
+    assert spring_due[0].key == OccurrenceKey { timer: spring_id, scheduled_at: utc_ts("2026-03-10T06:30:00Z")? }
+    assert spring_due[0].missed_count == 2u64
+    assert !seen.contains(spring_due[0].key)
+    let _ = seen.insert(spring_due[0].key)
+    assert book.get(spring_id)?.next_due == utc_ts("2026-03-11T06:30:00Z")?
+
+    // 2. Fall-back ambiguity: 01:30 America/New_York on 2026-11-01 fires once at first 01:30 EDT (05:30Z).
+    let fall_id = book.set_repeating(
+        t2,
+        ScheduleName.parse("fall-job")?,
+        "30 1 * * *",
+        "America/New_York",
+        ny,
+        "Run fall job",
+        utc_ts("2026-11-01T04:00:00Z")?,
+    )?
+    assert book.get(fall_id)?.next_due == utc_ts("2026-11-01T05:30:00Z")?
+    let _ = book.cancel(spring_id)
+
+    let fall_due = book.tick(utc_ts("2026-11-01T05:30:00Z")?, zones)
+    assert fall_due.len() == 1u64
+    assert fall_due[0].key == OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-01T05:30:00Z")? }
+    assert fall_due[0].missed_count == 0u64
+    assert !seen.contains(fall_due[0].key)
+    let _ = seen.insert(fall_due[0].key)
+    // Next due skips the repeated 01:30 EST (06:30Z) and lands on 2026-11-02 01:30 EST (06:30Z).
+    assert book.get(fall_id)?.next_due == utc_ts("2026-11-02T06:30:00Z")?
+    assert book.tick(utc_ts("2026-11-01T06:30:00Z")?, zones).is_empty()
+
+    // 3. Jump wall time backward: never re-fires and never corrupts next_due.
+    let saved_next = book.get(fall_id)?.next_due
+    assert book.tick(utc_ts("2026-11-01T04:00:00Z")?, zones).is_empty()
+    assert book.tick(utc_ts("2026-11-01T05:30:00Z")?, zones).is_empty()
+    assert book.tick(utc_ts("2026-03-08T07:00:00Z")?, zones).is_empty()
+    assert book.get(fall_id)?.next_due == saved_next
+
+    // 4. Restart after missed deadlines: hydrate_timers + tick reports exact missed_count and fires once.
+    // Even without an explicit fired list, hydrate_timers seeds dedup state from entry.last_fired.
+    let saved_entries = book.list()
+    let saved_fired = book.fired_keys()
+    let hydrated_from_entries = hydrate_timers(saved_entries)?
+    assert hydrated_from_entries.has_fired(OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-01T05:30:00Z")? })
+    let restarted = hydrate_timers(saved_entries, saved_fired)?
+    // Missed 2026-11-02, 2026-11-03, 2026-11-04; fires 2026-11-05T06:30Z with missed_count == 3.
+    let restart_due = restarted.tick(utc_ts("2026-11-05T07:00:00Z")?, zones)
+    assert restart_due.len() == 1u64
+    assert restart_due[0].key == OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-05T06:30:00Z")? }
+    assert restart_due[0].missed_count == 3u64
+    assert !seen.contains(restart_due[0].key)
+    let _ = seen.insert(restart_due[0].key)
+    assert restarted.get(fall_id)?.next_due == utc_ts("2026-11-06T06:30:00Z")?
+
+    // SkipMissed policy advances past missed deadlines without emitting catch-up.
+    let skipped = restarted.tick(utc_ts("2026-11-08T12:00:00Z")?, zones, .SkipMissed)
+    assert skipped.is_empty()
+    assert restarted.get(fall_id)?.next_due == utc_ts("2026-11-09T06:30:00Z")?
+
+    // 5. Cancel vs fire race (chronological order: fall_id at 06:30Z, then race_b at 08:00Z; race_a cancelled).
+    let race_a = restarted.add_once(t1, utc_ts("2026-11-09T08:00:00Z")?, "Cancel before tick")?
+    let race_b = restarted.add_once(t1, utc_ts("2026-11-09T08:00:00Z")?, "Fire before cancel")?
+    assert restarted.cancel(race_a)
+    assert !restarted.cancel(race_a)
+    let raced = restarted.tick(utc_ts("2026-11-09T08:00:00Z")?, zones)
+    assert raced.len() == 2u64
+    assert raced[0].key == OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-09T06:30:00Z")? }
+    assert raced[1].key == OccurrenceKey { timer: race_b, scheduled_at: utc_ts("2026-11-09T08:00:00Z")? }
+    for occ in raced {
+        assert !seen.contains(occ.key)
+        let _ = seen.insert(occ.key)
+    }
+    // Cancelling after tick already fired returns false cleanly.
+    assert !restarted.cancel(race_b)
+
+    // cancel_named and cancel_thread clean up remaining schedules cleanly.
+    let extra = restarted.add_once(t2, utc_ts("2026-11-10T00:00:00Z")?, "Thread cleanup")?
+    assert restarted.cancel_named(t2, ScheduleName.parse("fall-job")?)
+    assert !restarted.cancel_named(t2, ScheduleName.parse("fall-job")?)
+    restarted.cancel_thread(t2)
+    assert !restarted.cancel(extra)
+    assert restarted.is_empty()
+}
+
+test "dst gap Skip and fold Second/Both policies match pkg/schedule" {
+    let ny = build_us_eastern_tzif()?
+    let t = timer_target(1, 1)
+
+    let skip_book = TimerBook.with_dst_policy(.Skip, .First)
+    let skip_id = skip_book.set_repeating(
+        t,
+        ScheduleName.parse("skip-gap")?,
+        "30 2 * * *",
+        "America/New_York",
+        ny,
+        "Skip spring gap",
+        utc_ts("2026-03-07T12:00:00Z")?,
+    )?
+    // 2026-03-08 02:30 is nonexistent, so .Skip jumps to 2026-03-09 02:30 EDT (06:30Z).
+    assert skip_book.get(skip_id)?.next_due == utc_ts("2026-03-09T06:30:00Z")?
+
+    let second_book = TimerBook.with_dst_policy(.ShiftForward, .Second)
+    let second_id = second_book.set_repeating(
+        t,
+        ScheduleName.parse("second-fold")?,
+        "30 1 * * *",
+        "America/New_York",
+        ny,
+        "Second fold",
+        utc_ts("2026-11-01T04:00:00Z")?,
+    )?
+    // .Second skips 05:30Z (EDT) and fires at 06:30Z (EST).
+    assert second_book.get(second_id)?.next_due == utc_ts("2026-11-01T06:30:00Z")?
+}
+
+test "validation rejects invalid cron, timezone, name, prompt, and unknown id" {
+    let book = TimerBook.new()
+    let t = timer_target(1, 1)
+    let now = utc_ts("2026-06-01T00:00:00Z")?
+    let utc = time.TimeZone.utc()
+
+    assert (try ScheduleName.parse("")) == .Err(.InvalidName)
+    assert (try ScheduleName.parse("  padded ")) == .Err(.InvalidName)
+    assert (try ScheduleName.parse("bad\nname")) == .Err(.InvalidName)
+    assert (try book.add_once(t, now, "   ")) == .Err(.EmptyPrompt)
+    assert (try book.get(TimerId { value: 42u64 })) == .Err(.UnknownTimer)
+
+    let ok_name = ScheduleName.parse("nightly")?
+    assert (try book.set_repeating(t, ScheduleName { value: "" }, "0 * * * *", "UTC", utc, "hi", now)) == .Err(.InvalidName)
+    assert (try book.set_repeating(t, ok_name, "0 * * * *", "../UTC", utc, "hi", now)) == .Err(.InvalidTimezone)
+    assert (try book.set_repeating(t, ok_name, "0 * * * *", "", utc, "hi", now)) == .Err(.InvalidTimezone)
+    assert (try book.set_repeating(t, ok_name, "0 * * * *", "UTC", utc, "", now)) == .Err(.EmptyPrompt)
+    assert (try book.set_repeating(t, ok_name, "0 0 30 2 *", "UTC", utc, "hi", now)) == .Err(.InvalidCron)
+    assert (try book.set_repeating(t, ok_name, "not a cron", "UTC", utc, "hi", now)) == .Err(.InvalidCron)
+}
+
+test "huge forward wall-clock jump terminates cleanly and advances past now" {
+    let book = TimerBook.new()
+    let zones = Map.new<str, time.TimeZone>()
+    zones.insert("UTC", time.TimeZone.utc())
+    let t = timer_target(1, 1)
+    let id = book.set_repeating(
+        t,
+        ScheduleName.parse("every-minute")?,
+        "* * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "Heartbeat",
+        utc_ts("2026-01-01T00:00:00Z")?,
+    )?
+
+    // Jump 2 full years forward (> 1,000,000 minutes) in one tick.
+    let jump_now = utc_ts("2028-01-01T00:00:30Z")?
+    let due = book.tick(jump_now, zones)
+    assert due.len() == 1u64
+    assert due[0].missed_count > 0u64
+    assert book.get(id)?.next_due == utc_ts("2028-01-01T00:01:00Z")?
+}
+
+@overflow(wrap)
+priv fn sim_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+test "deterministic simulation guarantees globally unique OccurrenceKeys across clock jumps and restarts" {
+    let ny = build_us_eastern_tzif()?
+    let zones = eastern_zones()?
+    let book = TimerBook.new()
+    let all_emitted = Set.new<OccurrenceKey>()
+    let prev_next_due = Map.new<TimerId, viz.contract.Timestamp>()
+
+    let seed: u64 = 0x51a7_2f00_dead_beefu64
+    let min_ns = utc_ts("2026-03-07T00:00:00Z")?.value
+    let now_ns = utc_ts("2026-03-08T05:00:00Z")?.value
+    let last_allocated_id: u64 = 0u64
+    let total_fired: u64 = 0u64
+
+    let crons: [str; 4] = ["*/15 * * * *", "30 2 * * *", "30 1 * * *", "0 */4 * * *"]
+    let names: [str; 3] = ["alpha", "beta", "gamma"]
+
+    for step in 0u64..220u64 {
+        let r = sim_next(mut seed)
+        let action = r % 10u64
+        let t = timer_target(1u64, (r >> 8u64) % 3u64 + 1u64)
+        let now = viz.contract.Timestamp { value: now_ns }
+
+        if action < 2u64 {
+            // Add one-shot reminder slightly ahead or behind now.
+            let offset_min = ((r >> 16u64) % 120u64)
+            let due_at = viz.contract.Timestamp { value: now_ns + offset_min * 60_000_000_000u64 }
+            let id = book.add_once(t, due_at, "once")?
+            assert id.value > last_allocated_id
+            last_allocated_id = id.value
+        } else if action < 4u64 {
+            // Add or replace a named repeating schedule in UTC or America/New_York.
+            let use_ny = ((r >> 12u64) & 1u64) == 1u64
+            let tz = if use_ny { "America/New_York" } else { "UTC" }
+            let cron_expr = crons[(r >> 16u64) % 4u64]
+            let sched_name = ScheduleName.parse(names[(r >> 20u64) % 3u64])?
+            let id = if use_ny {
+                book.set_repeating(t, sched_name, cron_expr, tz, ny, "rep", now)?
+            } else {
+                book.set_repeating(t, sched_name, cron_expr, tz, time.TimeZone.utc(), "rep", now)?
+            }
+            assert id.value > last_allocated_id
+            last_allocated_id = id.value
+            prev_next_due.insert(id, book.get(id)?.next_due)
+        } else if action == 4u64 {
+            // Cancel by name.
+            let sched_name = ScheduleName.parse(names[(r >> 20u64) % 3u64])?
+            let _ = book.cancel_named(t, sched_name)
+        } else if action == 5u64 && step % 15u64 == 0u64 {
+            // Simulate daemon restart via hydrate_timers.
+            let saved = book.list()
+            let saved_fired = book.fired_keys()
+            book = hydrate_timers(saved, saved_fired)?
+        } else if action == 6u64 {
+            // Jump wall clock BACKWARD by up to 6 hours (clamped at min_ns).
+            let back_ns = (((r >> 16u64) % 360u64) + 1u64) * 60_000_000_000u64
+            now_ns = if now_ns > min_ns + back_ns { now_ns - back_ns } else { min_ns }
+        } else {
+            // Jump wall clock FORWARD by 15 minutes up to 18 hours (crossing DST boundaries).
+            let fwd_ns = (((r >> 16u64) % 1080u64) + 15u64) * 60_000_000_000u64
+            now_ns += fwd_ns
+        }
+
+        // Jump cleanly into November fall-back window midway through simulation.
+        if step == 110u64 {
+            now_ns = utc_ts("2026-11-01T04:00:00Z")?.value
+        }
+
+        let tick_now = viz.contract.Timestamp { value: now_ns }
+        let policy = if (r >> 24u64) % 5u64 == 0u64 { MissedPolicy.SkipMissed } else { MissedPolicy.CatchUpOnce }
+        let due = book.tick(tick_now, zones, policy)
+
+        for occ in due {
+            // Global uniqueness invariant: no OccurrenceKey may EVER enqueue twice!
+            assert !all_emitted.contains(occ.key)
+            let _ = all_emitted.insert(occ.key)
+            assert occ.key.scheduled_at.value <= tick_now.value
+            total_fired += 1u64
+        }
+
+        // Invariant: active repeating next_due never moves backward.
+        for entry in book.list() {
+            if entry.kind is .Repeating { .. } {
+                if prev_next_due.lookup(entry.id) is .Some(prev_due) {
+                    assert entry.next_due.value >= prev_due.value
+                }
+                prev_next_due.insert(entry.id, entry.next_due)
+            }
+        }
+    }
+
+    assert total_fired > 20u64
+    assert all_emitted.len() == total_fired
+}
