@@ -157,9 +157,6 @@ pub fn Listener.next(l: Listener, id: u64, s: viz.contract.Snapshot) -> Response
         let .Some(cursor) = p.cursor else { fail .OutOfOrder }
         if cursor == s.revision { return .Idle }
         if cursor > s.revision || s.revision - cursor > MAX_LAG { return .Snapshot(s.clone()) }
-        if cursor == 0 && !s.targets.is_empty() {
-            return .Event(viz.contract.Update { machine: s.machine, revision: 1, target: s.targets[0], turn: .None })
-        }
         for turn in s.turns {
             if turn.revision == cursor + 1 && turn.status == .Accepted {
                 return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })

@@ -95,7 +95,7 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
         .Subscribe => .Snapshot(r.snapshot())
         .Next => r.listener.next(id, r.snapshot())?
         .Submit(cmd) => {
-            let .Ok(proposal) = try prepare(r.store, cmd, now) else {
+            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd)) else {
                 r.listener.write(id, .Limit)?
                 return true
             }
@@ -127,4 +127,16 @@ fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.serv
         .Interrupted(reason) => ("interrupted", reason.clone())
     }
     r.delivery(owner.id, stage, body, move next)?
+}
+
+priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {
+    let path = match cmd.intent {
+        .Edit(.NewProject(_, cwd)) => cwd.clone()
+        .Edit(.Move(cwd)) => cwd.clone()
+        _ => return true
+    }
+    if path.is_empty() { return true }
+    if !path.starts_with("/") || path.contains("\0") { return false }
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
+    info.kind == .Dir
 }

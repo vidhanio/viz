@@ -26,7 +26,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             let config = path(.Config)
             let ran: Option<()> = try viz.runtime.serve(state, config)
             if ran.is_none() {
-                std.sys.Stdio.eprintln("server failed, check harness in $config and store or socket in $state")
+                std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
                 return 1
             }
             return 0

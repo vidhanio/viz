@@ -1,9 +1,9 @@
 namespace viz.transport
 
-pub const VERSION: u64 = 2
+pub const VERSION: u64 = 3
 pub const MAX_PROMPT: u64 = 1024
 pub const MAX_THREADS: u64 = 8
-pub const MAX_TURNS: u64 = 64
+pub const MAX_TURNS: u64 = 48
 priv const MAX_FRAME: u64 = 170000
 pub const MAX_STREAMS: u64 = 8
 pub const MAX_LAG: u64 = 4

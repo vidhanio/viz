@@ -22,6 +22,32 @@ priv fn put_command(mut b: std.bytes.Bytes, cmd: viz.contract.Command) fails { E
     put_target(mut b, cmd.target)
     match cmd.intent {
         .Create => b.push_byte(0)
+        .Edit(edit) => match edit {
+            .NewProject(name, cwd) => {
+                b.push_byte(3)
+                put_text(mut b, name)?
+                put_text(mut b, cwd)?
+            }
+            .Start(title, parent) => {
+                b.push_byte(4)
+                put_text(mut b, title)?
+                b.push_u64_be(parent)
+            }
+            .Rename(name) => {
+                b.push_byte(5)
+                put_text(mut b, name)?
+            }
+            .Move(cwd) => {
+                b.push_byte(6)
+                put_text(mut b, cwd)?
+            }
+            .Archive => b.push_byte(7)
+            .Restore => b.push_byte(8)
+            .Delete(revision) => {
+                b.push_byte(9)
+                b.push_u64_be(revision)
+            }
+        }
         .Stop(id) => {
             b.push_byte(2)
             put_id(mut b, id)
@@ -91,6 +117,10 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                         .UnknownThread => 3
                         .OperationConflict => 4
                         .NotRunning => 5
+                        .HasChildren => 9
+                        .Archived => 8
+                        .Busy => 7
+                        .Invalid => 6
                     })
                 }
             }
@@ -102,6 +132,7 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 if s.targets.len() > MAX_THREADS { fail .Limit }
                 b.push_u64_be(s.targets.len())
                 for dest in s.targets { put_target(mut b, dest) }
+                put_catalog(mut b, s.catalog)?
                 b.push_u64_be(s.turns.len())
                 for turn in s.turns { put_turn(mut b, turn)? }
             }
@@ -110,7 +141,10 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 b.push_u64_be(e.machine.value)
                 b.push_u64_be(e.revision)
                 put_target(mut b, e.target)
-                if e.turn is .Some(turn) {
+                if e.catalog is .Some(c) {
+                    b.push_byte(2)
+                    put_catalog(mut b, c)?
+                } else if e.turn is .Some(turn) {
                     b.push_byte(1)
                     put_turn(mut b, turn)?
                 } else { b.push_byte(0) }
@@ -158,6 +192,19 @@ priv fn command(mut r: std.bytes.Reader) -> viz.contract.Command fails { Error }
     let dest = target(mut r)?
     let intent: viz.contract.Intent = match tag(mut r)? {
         0 => .Create
+        3 => {
+            let name = read_text(mut r)?
+            .Edit(.NewProject(name, read_text(mut r)?))
+        }
+        4 => {
+            let title = read_text(mut r)?
+            .Edit(.Start(title, number(mut r)?))
+        }
+        5 => .Edit(.Rename(read_text(mut r)?))
+        6 => .Edit(.Move(read_text(mut r)?))
+        7 => .Edit(.Archive)
+        8 => .Edit(.Restore)
+        9 => .Edit(.Delete(number(mut r)?))
         2 => .Stop(operation(mut r)?)
         1 => .Send(read_text(mut r)?)
         _ => fail .Malformed
@@ -208,6 +255,10 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
                 3 => .Refused(.UnknownThread)
                 4 => .Refused(.OperationConflict)
                 5 => .Refused(.NotRunning)
+                9 => .Refused(.HasChildren)
+                8 => .Refused(.Archived)
+                7 => .Refused(.Busy)
+                6 => .Refused(.Invalid)
                 _ => fail .Malformed
             }
             .Answer(.Reply(viz.contract.Reply { command: cmd, result }))
@@ -219,6 +270,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
             let threads = number(mut r)?
             if threads > MAX_THREADS { fail .Limit }
             for _ in 0..threads { s.targets.push(target(mut r)?) }
+            s.catalog = read_catalog(mut r)?
             let count = number(mut r)?
             if count > MAX_TURNS { fail .Limit }
             for _ in 0..count { s.turns.push(turn(mut r)?) }
@@ -229,15 +281,61 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
             let revision = number(mut r)?
             if revision == 0 { fail .Malformed }
             let dest = target(mut r)?
+            let catalog: Option<viz.contract.Catalog> = .None
             let item: Option<viz.contract.Turn> = match tag(mut r)? {
                 0 => .None
                 1 => .Some(turn(mut r)?)
+                2 => {
+                    catalog = .Some(read_catalog(mut r)?)
+                    .None
+                }
                 _ => fail .Malformed
             }
-            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item }))
+            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item, catalog }))
         }
         _ => fail .Malformed
     }
     if !r.is_empty() { fail .Malformed }
     msg
+}
+
+priv fn put_catalog(mut b: std.bytes.Bytes, c: viz.contract.Catalog) fails { Error } {
+    if c.projects.len() > MAX_THREADS || c.threads.len() > MAX_THREADS { fail .Limit }
+    b.push_u64_be(c.projects.len())
+    for p in c.projects {
+        b.push_u64_be(p.id.value)
+        put_text(mut b, p.name, 128)?
+        put_text(mut b, p.cwd)?
+    }
+    b.push_u64_be(c.threads.len())
+    for t in c.threads {
+        put_target(mut b, t.target)
+        put_text(mut b, t.title, 128)?
+        put_text(mut b, t.cwd)?
+        b.push_u64_be(t.parent)
+        b.push_byte(if t.archived { 1 } else { 0 })
+    }
+}
+
+priv fn read_catalog(mut r: std.bytes.Reader) -> viz.contract.Catalog fails { Error } {
+    let c = viz.contract.Catalog {}
+    let projects = number(mut r)?
+    if projects > MAX_THREADS { fail .Limit }
+    for _ in 0..projects {
+        let id = viz.contract.Project { value: number(mut r)? }
+        let name = read_text(mut r, 128)?
+        c.projects.push(viz.contract.Workspace { id, name, cwd: read_text(mut r)? })
+    }
+    let threads = number(mut r)?
+    if threads > MAX_THREADS { fail .Limit }
+    for _ in 0..threads {
+        let dest = target(mut r)?
+        let title = read_text(mut r, 128)?
+        let cwd = read_text(mut r)?
+        let parent = number(mut r)?
+        let flag = tag(mut r)?
+        if flag > 1 { fail .Malformed }
+        c.threads.push(viz.contract.Conversation { target: dest, title, cwd, parent, archived: flag == 1 })
+    }
+    c
 }

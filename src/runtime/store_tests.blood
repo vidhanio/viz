@@ -62,3 +62,17 @@ test "a stale create must be decided again against the durable winner" {
         assert(restored.state.snapshot().revision == 1)
     }
 }
+
+test "never initialize over an unversioned SQLite database" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("old.db")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            sql.exec_script("CREATE TABLE head(singleton INTEGER PRIMARY KEY); INSERT INTO head VALUES(1);")?
+        }
+        let before = std.sys.Fs.read(path)?
+        assert((try open_store(path, viz.contract.Machine { value: 1 })).is_err())
+        assert(before == std.sys.Fs.read(path)?)
+    }
+}

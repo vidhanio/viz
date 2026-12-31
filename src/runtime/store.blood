@@ -3,17 +3,17 @@ namespace viz.runtime
 // One receipt row per intent, including refusals. The accepted rows in
 // revision order are the transcript. A send also owns its delivery state.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const MAX_RECEIPTS: u64 = 256
+priv const MAX_RECEIPTS: u64 = 4096
 
 priv const SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS head (
-    singleton INTEGER PRIMARY KEY, machine TEXT NOT NULL, instance TEXT NOT NULL, version INTEGER NOT NULL
+    singleton INTEGER PRIMARY KEY, format INTEGER NOT NULL, cwd TEXT NOT NULL, machine TEXT NOT NULL, instance TEXT NOT NULL, version INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS receipts (
     ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
     machine TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL,
     prompt TEXT, accepted_at TEXT NOT NULL, revision INTEGER, refusal TEXT,
-    stop_session TEXT, stop_sequence TEXT, UNIQUE(session,sequence)
+    stop_session TEXT, stop_sequence TEXT, edit TEXT, UNIQUE(session,sequence)
 );
 CREATE TABLE IF NOT EXISTS deliveries (
     ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 priv struct Head {
     priv machine: str
     priv instance: str
+    priv cwd: str
     priv version: u64
 }
 
@@ -42,6 +43,7 @@ priv struct Receipt {
     priv ordinal: u64
     priv stop_session: Option<str>
     priv stop_sequence: Option<str>
+    priv edit: Option<str>
 }
 
 priv fn unsigned(text: str) -> u64 fails { sql.Error } {
@@ -52,6 +54,10 @@ priv fn unsigned(text: str) -> u64 fails { sql.Error } {
 
 priv fn refusal_name(reason: viz.contract.Refusal) -> str {
     match reason {
+        .Busy => "busy"
+        .Invalid => "invalid"
+        .HasChildren => "children"
+        .Archived => "archived"
         .WrongMachine => "wrong-machine"
         .UnknownThread => "unknown-thread"
         .AlreadyCreated => "already-created"
@@ -67,13 +73,16 @@ priv fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.E
         thread: viz.contract.Thread { value: unsigned(row.thread)? },
     }
     if row.ordinal != state.version() + 1 { fail .Decode }
-    let intent: viz.contract.Intent = if row.stop_session is .Some(session) {
+    let intent: viz.contract.Intent = if row.edit is .Some(text) {
+        let .Ok(saved) = try std.json.decode<SavedEdit>(text) else { fail .Decode }
+        .Edit(saved.restore())
+    } else if row.stop_session is .Some(session) {
         let .Some(sequence) = row.stop_sequence else { fail .Decode }
         .Stop(viz.contract.Operation { session: unsigned(session)?, sequence: unsigned(sequence)? })
     } else if row.prompt is .Some(text) { .Send(text.clone()) } else { .Create }
     let machine = viz.contract.Machine { value: unsigned(row.machine)? }
     let cmd = viz.contract.Command { id, machine, target, intent }
-    let plan = state.decide(cmd, unsigned(row.accepted_at)?)
+    let plan = state.decide(cmd, unsigned(row.accepted_at)?, row.refusal != .Some("invalid"))
     let .Some(commit) = state.commit(move plan) else { fail .Decode }
     match commit.reply.result {
         .Accepted(rev) => {
@@ -125,15 +134,15 @@ priv struct Store {
 }
 
 priv fn open_store(path: str, machine: viz.contract.Machine) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let .Ok(exists) = try std.sys.Fs.exists(path) else { fail .Usage }
     provide { sql.sqlite.Open(path, .{}) } {
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-        sql.exec_script(SCHEMA)?
-        let existing = sql"SELECT machine, instance, version FROM head WHERE singleton=1".query_opt<Head>()?
-        let state = viz.server.State.new(machine)
-        if existing is .Some(head) {
+        if exists {
+            let .Some(head) = sql"SELECT machine, instance, version, cwd FROM head WHERE singleton=1 AND format=1".query_opt<Head>()? else { fail .Decode }
+            let state = viz.server.State.new(machine, head.cwd)
             if unsigned(head.machine)? != machine.value { fail .Usage }
             if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
-            if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > viz.transport.MAX_TURNS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
+            if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > MAX_RECEIPTS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
             let events = sql"SELECT * FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
             let i: u64 = 0
             for row in (sql"SELECT * FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
@@ -150,11 +159,14 @@ priv fn open_store(path: str, machine: viz.contract.Machine) -> Store needs { st
             if state.version() != head.version { fail .Decode }
             return Store { path: path.clone(), instance: unsigned(head.instance)?, state }
         }
+        let .Ok(cwd) = try std.sys.Fs.resolve(".") else { fail .Usage }
+        let state = viz.server.State.new(machine, cwd)
+        sql.exec_script(SCHEMA)?
         let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
         let instance = std.bytes.load_u64_be(bytes, 0)
         let owner = "${machine.value}"
         let token = "$instance"
-        let _ = sql"INSERT INTO head VALUES(1,$owner,$token,0)".exec()?
+        let _ = sql"INSERT INTO head VALUES(1,1,$cwd,$owner,$token,0)".exec()?
         Store { path: path.clone(), instance, state }
     }
 }
@@ -179,7 +191,12 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
             let thread = "${cmd.target.thread.value}"
             let stop_session: Option<str> = .None
             let stop_sequence: Option<str> = .None
+            let edit: Option<str> = .None
             let prompt: Option<str> = match cmd.intent {
+                .Edit(change) => {
+                    edit = .Some(std.json.encode(save_edit(change)))
+                    .None
+                }
                 .Send(text) => .Some(text.clone())
                 .Create => .None
                 .Stop(id) => {
@@ -197,7 +214,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                 }
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
-            let _ = tx.exec(sql"INSERT INTO receipts VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$stop_session,$stop_sequence)")?
+            let _ = tx.exec(sql"INSERT INTO receipts VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$stop_session,$stop_sequence,$edit)")?
         }
         .Delivery(id, stage, body) => {
             let session = "${id.session}"
@@ -221,22 +238,24 @@ priv fn write_store(s: Store, write: Write, version: u64, fault: Fault) -> bool 
 priv struct Proposal {
     priv plan: viz.server.Plan
     priv now: u64
+    priv directory_ok: bool
 }
 
-priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64) -> Proposal fails { viz.transport.Error } {
-    let plan = s.state.decide(cmd, now)
+priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64, directory_ok: bool = true) -> Proposal fails { viz.transport.Error } {
+    let plan = s.state.decide(cmd, now, directory_ok)
     if plan.records() {
         if s.state.receipt_count() >= MAX_RECEIPTS { fail .Limit }
         if plan.reply().result is .Accepted(_) {
             let snapshot = s.state.snapshot()
             match cmd.intent {
-                .Create => if snapshot.targets.len() >= viz.transport.MAX_THREADS { fail .Limit }
+                .Edit(.NewProject(_, _)) => if snapshot.catalog.projects.len() >= viz.transport.MAX_THREADS { fail .Limit }
+                .Create | .Edit(.Start(_, _)) => if snapshot.targets.len() >= viz.transport.MAX_THREADS { fail .Limit }
                 .Send(_) => if snapshot.turns.len() >= viz.transport.MAX_TURNS { fail .Limit }
-                .Stop(_) => {}
+                .Stop(_) | .Edit(_) => {}
             }
         }
     }
-    Proposal { plan, now }
+    Proposal { plan, now, directory_ok }
 }
 
 priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error, viz.transport.Error } {
@@ -256,6 +275,42 @@ priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract
         // The exclusive writer owns the current committed projection.
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
-        proposal = prepare(s, reply.command, proposal.now)?
+        proposal = prepare(s, reply.command, proposal.now, proposal.directory_ok)?
+    }
+}
+
+// Storage representation independent of the socket codec.
+@derive(std.Json)
+priv enum SavedEdit {
+    NewProject(str, str)
+    Start(str, u64)
+    Rename(str)
+    Move(str)
+    Archive
+    Restore
+    Delete(u64)
+}
+
+priv fn save_edit(edit: viz.contract.Edit) -> SavedEdit {
+    match edit {
+        .NewProject(name, path) => .NewProject(name.clone(), path.clone())
+        .Start(title, parent) => .Start(title.clone(), parent)
+        .Rename(name) => .Rename(name.clone())
+        .Move(path) => .Move(path.clone())
+        .Archive => .Archive
+        .Restore => .Restore
+        .Delete(revision) => .Delete(revision)
+    }
+}
+
+priv fn SavedEdit.restore(edit: SavedEdit) -> viz.contract.Edit {
+    match edit {
+        .NewProject(name, path) => .NewProject(name.clone(), path.clone())
+        .Start(title, parent) => .Start(title.clone(), parent)
+        .Rename(name) => .Rename(name.clone())
+        .Move(path) => .Move(path.clone())
+        .Archive => .Archive
+        .Restore => .Restore
+        .Delete(revision) => .Delete(revision)
     }
 }

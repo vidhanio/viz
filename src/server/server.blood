@@ -88,7 +88,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
             return Plan { version, record: true, reply }
         }
-        }
+    }
     let revision = s.snapshot.revision + 1
     let turn: Option<viz.contract.Turn> = match command.intent {
         .Create | .Edit(_) => .None

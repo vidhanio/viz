@@ -3,6 +3,7 @@ namespace viz.runtime
 // One child per thread. No task or descriptor belongs to the submitting peer.
 priv linear struct Worker {
     priv target: viz.contract.Target
+    priv cwd: str
     priv child: std.sys.IoChild
     priv protocol: acp.Client
     priv active: Option<viz.server.Finished> = .None
@@ -16,11 +17,13 @@ priv linear struct Worker {
     priv deadline: u64 = 0
 }
 
-fn Worker.launch(target: viz.contract.Target, program: str) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
-    let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
+fn Worker.launch(target: viz.contract.Target, program: str, cwd: str) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.cwd = cwd.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
-    Worker { target, child, protocol: acp.Client.new(), input: std.bytes.Bytes.new() }
+    Worker { target, cwd: cwd.clone(), child, protocol: acp.Client.new(), input: std.bytes.Bytes.new() }
 }
 
 fn Worker.close(move w: Worker) needs { std.sys.Process } {
@@ -110,7 +113,7 @@ fn Worker.begin(mut w: Worker, owner: viz.server.Finished, prompt: str, now: u64
     }
 }
 
-fn Worker.poll(mut w: Worker, cwd: str, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
+fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
     // Reading one pipe can buffer bytes from its sibling. Consume already
     // framed stdout before asking the process service for more input.
     if std.bytes.find_byte_opt(w.input.view_of(), 10).is_none() { w.drain_errors()? }
@@ -132,7 +135,7 @@ fn Worker.poll(mut w: Worker, cwd: str, turn: Option<viz.contract.Turn>, now: u6
     let .Some(line) = w.line()? else { return .None }
     match w.protocol.receive(line)? {
         .Ready(_) => {
-            let frame = w.protocol.open(cwd)?
+            let frame = w.protocol.open(w.cwd)?
             w.queue(frame)?
         }
         .Opened(_) => {
