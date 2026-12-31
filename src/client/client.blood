@@ -93,7 +93,15 @@ pub fn Client.receive(mut c: Client, reply: viz.contract.Reply) {
 
 priv fn Client.confirm(mut c: Client, target: viz.contract.Target, turn: viz.contract.Turn) {
     let .Some(command) = c.outstanding.lookup(turn.id) else { return }
-    if command.target == target && (command.intent == .Send(turn.prompt.clone()) || command.intent == .Queue(turn.prompt.clone())) {
+    if command.target != target { return }
+    let matched = match command.intent {
+        .Send(p) => p == turn.prompt && turn.attachments.is_empty()
+        .Queue(p) => p == turn.prompt && turn.attachments.is_empty()
+        .SendAttached { prompt: p, attachments: atts } => p == turn.prompt && atts == turn.attachments
+        .QueueAttached { prompt: p, attachments: atts } => p == turn.prompt && atts == turn.attachments
+        _ => false
+    }
+    if matched {
         c.resolve(turn.id, .Accepted(turn.revision))
     }
 }

@@ -9,6 +9,24 @@ priv fn check_len(text: str, limit: u64) fails { Error } {
     if text.len() > limit { fail .Limit }
 }
 
+priv fn validate_blob_digest(digest: viz.contract.BlobDigest) fails { Error } {
+    if !digest.is_valid() { fail .Malformed }
+}
+
+priv fn validate_blob_ref(info: viz.contract.BlobRef) fails { Error } {
+    validate_blob_digest(info.digest)?
+    if info.size_bytes == 0 || info.size_bytes > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Limit }
+    check_len(info.mime, viz.contract.MAX_BLOB_MIME)?
+    check_len(info.filename, viz.contract.MAX_BLOB_FILENAME)?
+}
+
+priv fn validate_attachments(items: [viz.contract.AttachmentSlot]) fails { Error } {
+    if items.len > viz.contract.MAX_ATTACHMENTS { fail .Limit }
+    for slot in items {
+        validate_blob_ref(slot.blob)?
+    }
+}
+
 priv fn validate_selection(sel: viz.contract.AgentSelection) fails { Error } {
     if sel.harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
     if sel.model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
@@ -152,6 +170,9 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             if name.is_empty() { fail .Malformed }
             check_len(name, viz.contract.MAX_TIMER_NAME)?
         }
+        .SendAttached { attachments, .. } | .QueueAttached { attachments, .. } => {
+            validate_attachments(attachments.view_of())?
+        }
         .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
     }
 }
@@ -161,6 +182,7 @@ priv fn validate_queue(items: [viz.contract.QueueItem]) fails { Error } {
     for item in items {
         if item.id.value == 0 { fail .Malformed }
         check_len(item.note, viz.contract.MAX_QUEUE_NOTE)?
+        validate_attachments(item.attachments.view_of())?
     }
 }
 
@@ -168,11 +190,13 @@ priv fn validate_recovered(items: [viz.contract.RecoveredPrompt]) fails { Error 
     if items.len > viz.contract.MAX_RECOVERED { fail .Limit }
     for item in items {
         if item.id.value == 0 { fail .Malformed }
+        validate_attachments(item.attachments.view_of())?
     }
 }
 
 priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
     check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
+    validate_attachments(t.attachments.view_of())?
 }
 
 priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
@@ -208,10 +232,24 @@ priv fn validate(msg: Message) fails { Error } {
     match msg {
         .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
         .Ask(.Submit(cmd)) => validate_command(cmd)?
+        .Ask(.PutBlob { filename, mime, .. }) => {
+            check_len(filename, viz.contract.MAX_BLOB_FILENAME)?
+            if mime is .Some(m) { check_len(m, viz.contract.MAX_BLOB_MIME)? }
+        }
+        .Ask(.GetBlob(digest)) => validate_blob_digest(digest)?
         .Answer(.Reply(reply)) => validate_command(reply.command)?
+        .Answer(.BlobStored(info)) => validate_blob_ref(info)?
+        .Answer(.BlobData { info, bytes }) => {
+            validate_blob_ref(info)?
+            if bytes.len() != info.size_bytes { fail .Malformed }
+        }
         .Answer(.Page(page)) => {
             if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
-            for e in page.entries { check_len(e.project_name, MAX_NAME)?; check_len(e.title, MAX_NAME)? }
+            for e in page.entries {
+                check_len(e.project_name, MAX_NAME)?
+                check_len(e.title, MAX_NAME)?
+                validate_attachments(e.attachments.view_of())?
+            }
         }
         .Answer(.Snapshot(s)) => {
             if s.turns.len() > MAX_TURNS { fail .Limit }

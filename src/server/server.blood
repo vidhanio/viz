@@ -189,7 +189,7 @@ priv struct Validated {
     priv noop: bool = false
 }
 
-priv fn validate(state: State, command: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp, valid: bool, repeating_next_due: Option<viz.contract.Timestamp>) -> Validated fails { viz.contract.Refusal } {
+priv fn validate(state: State, command: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp, valid: bool, repeating_next_due: Option<viz.contract.Timestamp>, blobs_ok: bool) -> Validated fails { viz.contract.Refusal } {
     let s = state.snapshot
     if command.machine != s.machine {
         fail .WrongMachine
@@ -214,11 +214,19 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             return Validated { target: command.target, catalog: .Some(c) }
         }
         .Send(prompt) => {
-            let dec = decide_send(state, command, prompt, revision, now)?
+            let dec = decide_send(state, command, prompt, [], revision, now, true)?
+            return Validated { target: command.target, queue_decision: .Some(dec) }
+        }
+        .SendAttached { prompt, attachments } => {
+            let dec = decide_send(state, command, prompt, attachments, revision, now, blobs_ok)?
             return Validated { target: command.target, queue_decision: .Some(dec) }
         }
         .Queue(prompt) => {
-            let dec = decide_queue(state, command, prompt, revision, now)?
+            let dec = decide_queue(state, command, prompt, [], revision, now, true)?
+            return Validated { target: command.target, queue_decision: .Some(dec) }
+        }
+        .QueueAttached { prompt, attachments } => {
+            let dec = decide_queue(state, command, prompt, attachments, revision, now, blobs_ok)?
             return Validated { target: command.target, queue_decision: .Some(dec) }
         }
         .TakeBack(chosen) => {
@@ -291,12 +299,20 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
     }
 }
 
+/// Availability check for blobs referenced by `SendAttached` / `QueueAttached`.
+@derive(Copy, Eq)
+pub enum BlobCheck {
+    Available
+    Missing
+}
+
 pub fn State.decide(
     s: State,
     command: viz.contract.Command,
     now: viz.contract.Timestamp,
     directory_ok: bool = true,
     repeating_next_due: Option<viz.contract.Timestamp> = .None,
+    blobs: BlobCheck = .Available,
 ) -> Plan {
     let version = read_version(s)
     if s.receipts.lookup(command.id) is .Some(original) {
@@ -307,7 +323,7 @@ pub fn State.decide(
         return Plan { version, record: false, reply, next_queue: s.next_queue, next_timer: s.next_timer }
     }
     let revision = s.snapshot.revision.next()
-    let checked = try { validate(s, command, revision, now, directory_ok, repeating_next_due)? } catch {
+    let checked = try { validate(s, command, revision, now, directory_ok, repeating_next_due, blobs == .Available)? } catch {
         reason => {
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
             return Plan { version, record: reason != .Capacity, reply, next_queue: s.next_queue, next_timer: s.next_timer }
@@ -452,11 +468,16 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             }
         }
         if plan.new_turn is .Some(turn) {
+            let work_intent: viz.contract.Intent = if turn.attachments.is_empty() {
+                .Send(turn.prompt.clone())
+            } else {
+                .SendAttached { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() }
+            }
             let work_cmd = viz.contract.Command {
                 id: turn.id,
                 machine: plan.reply.command.machine,
                 target: turn.target,
-                intent: .Send(turn.prompt.clone()),
+                intent: work_intent,
             }
             s.pending.insert(turn.id, work_cmd)
             if change.evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
@@ -489,6 +510,37 @@ pub struct Finished {
 pub fn State.finish(mut s: State, done: Finished) {
     let .Ok(plan) = try s.plan_finish(done) else { return }
     let _ = s.commit_delivery(move plan)
+}
+
+/// Return every unique blob digest currently referenced by live turns, queued prompts,
+/// recovered prompts, or pending work commands so runtime GC never deletes live references.
+pub fn State.referenced_blobs(s: State) -> Set<viz.contract.BlobDigest> {
+    let refs = Set.new<viz.contract.BlobDigest>()
+    for turn in s.snapshot.turns {
+        for slot in turn.attachments {
+            let _ = refs.insert(slot.blob.digest.clone())
+        }
+    }
+    for item in s.snapshot.queue {
+        for slot in item.attachments {
+            let _ = refs.insert(slot.blob.digest.clone())
+        }
+    }
+    for rec in s.snapshot.recovered {
+        for slot in rec.attachments {
+            let _ = refs.insert(slot.blob.digest.clone())
+        }
+    }
+    for key in s.pending.keys_view() {
+        if s.pending.get_view(key) is .Some(cmd) {
+            if cmd.intent is .SendAttached { attachments, .. } | .QueueAttached { attachments, .. } {
+                for slot in attachments {
+                    let _ = refs.insert(slot.blob.digest.clone())
+                }
+            }
+        }
+    }
+    move refs
 }
 
 pub fn State.version(s: State) -> u64 {

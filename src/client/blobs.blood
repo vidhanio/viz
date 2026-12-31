@@ -1,0 +1,81 @@
+namespace viz.client
+
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES
+pub const DEFAULT_BLOB_RETENTION_NS: u64 = viz.contract.DEFAULT_BLOB_RETENTION_NS
+pub const MAX_ATTACHMENTS: u64 = viz.contract.MAX_ATTACHMENTS
+
+pub fn parse_blob_digest(raw: str) -> viz.contract.BlobDigest fails { viz.contract.BlobError } {
+    viz.contract.BlobDigest.parse(raw)?
+}
+
+pub fn is_valid_blob_digest(raw: str) -> bool {
+    (try viz.contract.BlobDigest.parse(raw)).is_ok()
+}
+
+pub fn attachment_slot(position: u64, blob: viz.contract.BlobRef) -> viz.contract.AttachmentSlot {
+    viz.contract.AttachmentSlot { position, blob: blob.clone() }
+}
+
+/// Ordered collection of uploaded attachments ready to submit with a prompt.
+@derive(Eq)
+pub struct AttachmentBatch {
+    priv slots: Vec<viz.contract.AttachmentSlot> = []
+}
+
+pub fn AttachmentBatch.new() -> AttachmentBatch {
+    AttachmentBatch {}
+}
+
+pub fn AttachmentBatch.is_empty(b: AttachmentBatch) -> bool {
+    b.slots.is_empty()
+}
+
+pub fn AttachmentBatch.len(b: AttachmentBatch) -> u64 {
+    b.slots.len()
+}
+
+pub fn AttachmentBatch.push(mut b: AttachmentBatch, position: u64, blob: viz.contract.BlobRef) {
+    b.slots.push(viz.contract.AttachmentSlot { position, blob: blob.clone() })
+}
+
+pub fn Client.send_batch(
+    mut c: Client,
+    target: viz.contract.Target,
+    prompt: str,
+    batch: AttachmentBatch,
+) -> viz.contract.Command {
+    c.send_with_attachments(target, prompt, batch.slots)
+}
+
+pub fn Client.queue_batch(
+    mut c: Client,
+    target: viz.contract.Target,
+    prompt: str,
+    batch: AttachmentBatch,
+) -> viz.contract.Command {
+    c.queue_with_attachments(target, prompt, batch.slots)
+}
+
+pub fn Client.send_with_attachments(
+    mut c: Client,
+    target: viz.contract.Target,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+) -> viz.contract.Command {
+    if attachments.is_empty() {
+        return c.issue(target, .Send(prompt.clone()))
+    }
+    c.issue(target, .SendAttached { prompt: prompt.clone(), attachments: attachments.clone() })
+}
+
+pub fn Client.queue_with_attachments(
+    mut c: Client,
+    target: viz.contract.Target,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+) -> viz.contract.Command {
+    if attachments.is_empty() {
+        return c.issue(target, .Queue(prompt.clone()))
+    }
+    c.issue(target, .QueueAttached { prompt: prompt.clone(), attachments: attachments.clone() })
+}

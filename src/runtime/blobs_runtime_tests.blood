@@ -1,0 +1,323 @@
+namespace viz.runtime
+
+priv fn rt_blob_ts(seconds: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: seconds * 1_000_000_000u64 }
+}
+
+priv fn make_runtime_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
+    for _ in 0..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    image.png_encode(img)?
+}
+
+priv fn rt_blob_submit(
+    mut store: Store,
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+    let blobs_ok = blobs_exist_in_db(cmd)
+    let proposal = prepare(store, cmd, now, true, .None, blobs_ok)?
+    submit(mut store, move proposal, .None)?
+}
+
+@tag("host")
+test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and restart survival" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blobs-rt-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let db_path = dir.join("viz.db")?
+        let blob_dir = dir.join("blobs")?
+        let src_png_path = dir.join("diagram.png")?
+
+        let png_bytes = make_runtime_png(5u32, 4u32, 20u8, 140u8, 230u8)?
+        let old_unref_bytes = make_runtime_png(2u32, 2u32, 200u8, 40u8, 40u8)?
+        let doc_bytes = std.bytes.of_str("build log: all green\n")
+        std.sys.Fs.write(src_png_path, png_bytes)?
+
+        let machine = viz.contract.Machine { value: 1 }
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let limits = viz.contract.BlobLimits {
+            max_blob_bytes: 4096u64,
+            retention_ns: 60u64 * 1_000_000_000u64,
+        }
+
+        let png_ref_opt: Option<viz.contract.BlobRef> = .None
+        let doc_ref_opt: Option<viz.contract.BlobRef> = .None
+        let unref_digest_opt: Option<viz.contract.BlobDigest> = .None
+        let send_cmd_opt: Option<viz.contract.Command> = .None
+        let send_reply_opt: Option<viz.contract.Reply> = .None
+
+        // Boot 1: ingest PNG, delete source file, verify GetBlob, reject oversized/empty,
+        // reference in turn + entry + recovered queue, run CleanupBlobs GC.
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "/work")?
+                let blobs = BlobStore.new(blob_dir, limits)
+
+                // 1. Read real PNG from disk and ingest via PutBlob handler.
+                let raw_from_disk = std.sys.Fs.read(src_png_path)?
+                let .BlobStored(png_ref) = handle_put_blob(
+                    blobs, raw_from_disk.view_of(), "diagram.png", .None, rt_blob_ts(10),
+                )? else {
+                    assert(false)
+                    return
+                }
+                assert(png_ref.mime == "image/png")
+                assert(png_ref.filename == "diagram.png")
+                assert(png_ref.size_bytes == png_bytes.len())
+                assert(png_ref.digest == viz.contract.BlobDigest.from_bytes(png_bytes))
+                png_ref_opt = .Some(png_ref.clone())
+
+                // 2. Delete original source file, then fetch back exact bytes via GetBlob handler.
+                std.sys.Fs.remove(src_png_path)?
+                assert(!(std.sys.Fs.exists(src_png_path)?))
+
+                let .BlobData { info: got_info, bytes: got_bytes } = handle_get_blob(
+                    blobs, png_ref.digest,
+                )? else {
+                    assert(false)
+                    return
+                }
+                assert(got_info == png_ref)
+                assert(got_bytes == png_bytes)
+
+                // 3. Reject oversized and empty PutBlob inputs cleanly with Refused.
+                let huge = Vec.filled<u8>(limits.max_blob_bytes + 1, 9u8)
+                assert(handle_put_blob(blobs, huge.view_of(), "huge.bin", .None, rt_blob_ts(12))? == .Refused(.TooLarge))
+                let empty: Vec<u8> = []
+                assert(handle_put_blob(blobs, empty.view_of(), "empty.txt", .None, rt_blob_ts(12))? == .Refused(.EmptyInput))
+
+                // 4. Upload a text doc (to be referenced) and an unreferenced old PNG (to be GC'd).
+                let .BlobStored(doc_ref) = handle_put_blob(
+                    blobs, doc_bytes.view_of(), "build.txt", .None, rt_blob_ts(10),
+                )? else {
+                    assert(false)
+                    return
+                }
+                doc_ref_opt = .Some(doc_ref.clone())
+
+                let .BlobStored(unref_ref) = handle_put_blob(
+                    blobs, old_unref_bytes.view_of(), "orphan.png", .None, rt_blob_ts(10),
+                )? else {
+                    assert(false)
+                    return
+                }
+                unref_digest_opt = .Some(unref_ref.digest.clone())
+                assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 3)
+
+                // 5. Create thread t1 and submit SendAttached with mixed ordered & repeated attachments.
+                let start_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 1 },
+                    machine, target: t1, intent: .StartThread("BlobThread", .None),
+                }
+                assert(rt_blob_submit(mut store, start_cmd, rt_blob_ts(15))?.result is .Accepted(_))
+
+                // Unknown blob digest (not in SQLite blobs) is refused cleanly with .Invalid.
+                let ghost_ref = viz.contract.BlobRef {
+                    digest: viz.contract.BlobDigest.from_bytes(std.bytes.of_str("ghost")),
+                    size_bytes: 5, mime: "text/plain", filename: "ghost.txt",
+                }
+                let ghost_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 2 },
+                    machine, target: t1,
+                    intent: .SendAttached {
+                        prompt: "missing",
+                        attachments: [viz.contract.AttachmentSlot { position: 0, blob: ghost_ref }],
+                    },
+                }
+                assert(rt_blob_submit(mut store, ghost_cmd, rt_blob_ts(16))?.result == .Refused(.Invalid))
+
+                let turn_slots: Vec<viz.contract.AttachmentSlot> = [
+                    viz.contract.AttachmentSlot { position: 0, blob: png_ref.clone() },
+                    viz.contract.AttachmentSlot { position: 4, blob: doc_ref.clone() },
+                    viz.contract.AttachmentSlot { position: 9, blob: png_ref.clone() },
+                ]
+                let send_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 3 },
+                    machine, target: t1,
+                    intent: .SendAttached { prompt: "Inspect these", attachments: turn_slots.clone() },
+                }
+                let send_reply = rt_blob_submit(mut store, send_cmd, rt_blob_ts(17))?
+                assert(send_reply.result is .Accepted(_))
+                send_cmd_opt = .Some(send_cmd)
+                send_reply_opt = .Some(send_reply)
+
+                // Verify STRICT SQLite attachment_refs rows for turn and entry.
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='turn'".scalar<u64>()? == 3)
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='entry'".scalar<u64>()? == 3)
+
+                // Queue an attached prompt while turn 1 is pending, then TakeBack -> recovered preserves order!
+                let q_slots: Vec<viz.contract.AttachmentSlot> = [
+                    viz.contract.AttachmentSlot { position: 2, blob: doc_ref.clone() },
+                    viz.contract.AttachmentSlot { position: 5, blob: png_ref.clone() },
+                ]
+                let q_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 4 },
+                    machine, target: t1,
+                    intent: .QueueAttached { prompt: "Queued follow-up", attachments: q_slots.clone() },
+                }
+                assert(rt_blob_submit(mut store, q_cmd, rt_blob_ts(18))?.result is .Accepted(_))
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)
+
+                let tb_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 5 },
+                    machine, target: t1, intent: .TakeBack(.None),
+                }
+                assert(rt_blob_submit(mut store, tb_cmd, rt_blob_ts(19))?.result is .Accepted(_))
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 0)
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='recovered'".scalar<u64>()? == 2)
+                assert(store.state.snapshot_view().recovered.len() == 1)
+                assert(store.state.snapshot_view().recovered[0].attachments == q_slots)
+
+                // Read transcript history and verify prompt entry preserves ordered attachments.
+                let page = read_history(store.state.snapshot_view(), viz.contract.Query { scope: t1, limit: 10 })?
+                assert(page.entries.len() == 3)
+                assert(page.entries[0].kind == .Prompt)
+                assert(page.entries[0].attachments == turn_slots)
+
+                // 6. Run CleanupBlobs at t=100s with retention=60s:
+                // - unref_ref (created t=10s, unreferenced) MUST be removed from disk and SQLite!
+                // - png_ref & doc_ref (created t=10s, referenced by turn/entry/recovered) MUST survive!
+                let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(
+                    store, blobs, 60u64 * 1_000_000_000u64, rt_blob_ts(100),
+                )? else {
+                    assert(false)
+                    return
+                }
+                assert(removed == 1)
+                assert(retained == 2)
+                assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 2)
+                assert(handle_get_blob(blobs, unref_ref.digest)? == .Refused(.NotFound))
+                assert(!(blobs.contains(unref_ref.digest)?))
+            }
+        }
+
+        let .Some(png_ref) = png_ref_opt else { assert(false); return }
+        let .Some(doc_ref) = doc_ref_opt else { assert(false); return }
+        let .Some(unref_digest) = unref_digest_opt else { assert(false); return }
+        let .Some(send_cmd) = send_cmd_opt else { assert(false); return }
+        let .Some(send_reply) = send_reply_opt else { assert(false); return }
+
+        // Boot 2: restart Store/SQLite and BlobStore from disk; verify referenced blobs,
+        // attachments, recovered prompts, and idempotent receipt replay all survive restart!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "")?
+                let blobs = BlobStore.new(blob_dir, limits)
+
+                // Hydrated snapshot retains ordered turn and recovered attachments.
+                let snap = store.state.snapshot_view()
+                assert(snap.turns.len() == 1)
+                assert(snap.turns[0].attachments.len() == 3)
+                assert(snap.turns[0].attachments[0].position == 0 && snap.turns[0].attachments[0].blob == png_ref)
+                assert(snap.turns[0].attachments[1].position == 4 && snap.turns[0].attachments[1].blob == doc_ref)
+                assert(snap.turns[0].attachments[2].position == 9 && snap.turns[0].attachments[2].blob == png_ref)
+                assert(snap.recovered.len() == 1)
+                assert(snap.recovered[0].attachments.len() == 2)
+                assert(snap.recovered[0].attachments[0].blob == doc_ref)
+                assert(snap.recovered[0].attachments[1].blob == png_ref)
+
+                // Referenced blobs fetch back exact bytes after restart; GC'd blob stays gone.
+                let .BlobData { info: info_after, bytes: bytes_after } = handle_get_blob(blobs, png_ref.digest)? else {
+                    assert(false)
+                    return
+                }
+                assert(info_after == png_ref)
+                assert(bytes_after == png_bytes)
+                assert(handle_get_blob(blobs, unref_digest)? == .Refused(.NotFound))
+
+                // Replaying original SendAttached receipt after restart returns identical Reply idempotently.
+                let replayed = rt_blob_submit(mut store, send_cmd, rt_blob_ts(203))?
+                assert(replayed == send_reply)
+            }
+        }
+    }
+}
+
+@tag("host")
+test "mixed attachment order, ACP image block encoding, and fallback notices" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("viz-acp-img-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let store = BlobStore.with_defaults(dir.join("blobs")?)
+        let png_bytes = make_runtime_png(4u32, 3u32, 10u8, 200u8, 90u8)?
+        let txt_bytes = std.bytes.of_str("error at line 42\n")
+        let corrupt_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8]
+
+        let img_ref = store.put_bytes(png_bytes, "screen.png", .None, rt_blob_ts(1))?
+        let txt_ref = store.put_bytes(txt_bytes, "trace.txt", .None, rt_blob_ts(2))?
+        let bad_ref = store.put_bytes(corrupt_bytes, "broken.png", .Some("image/png"), rt_blob_ts(3))?
+
+        let slots: Vec<viz.contract.AttachmentSlot> = [
+            viz.contract.AttachmentSlot { position: 0, blob: img_ref.clone() },
+            viz.contract.AttachmentSlot { position: 1, blob: txt_ref.clone() },
+            viz.contract.AttachmentSlot { position: 2, blob: img_ref.clone() },
+        ]
+        let bytes_map = load_attachment_bytes(store, slots.view_of())
+
+        // 1. Image-capable ACP harness receives ordered Text + Image + Text(file ref) + Image blocks.
+        let (img_blocks, img_notices) = render_acp_prompt("Check @src/app.blood", slots.view_of(), bytes_map, true)
+        assert(img_notices.is_empty())
+        assert(img_blocks.len() == 4)
+        let expected_b64 = std.enc.base64_str(png_bytes.view_of(), .Standard)
+        assert(img_blocks[0] == .Text("Check @src/app.blood"))
+        assert(img_blocks[1] == .Image { data: expected_b64.clone(), mime_type: "image/png" })
+        let .Text(mid_text) = img_blocks[2] else { assert(false); return }
+        assert(mid_text.contains("trace.txt"))
+        assert(img_blocks[3] == .Image { data: expected_b64.clone(), mime_type: "image/png" })
+
+        // Verify ACP client encodes mixed text + image blocks cleanly when capabilities.image is true.
+        let client = acp.Client.new()
+        let _ = client.initialize(.V2)?
+        let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"img-agent\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{\"image\":{}}}}}}")?
+        assert(client.supports_image())
+        let _ = client.open("/work", .None)?
+        let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+        let call = client.prompt_blocks(img_blocks.view_of())?
+        assert(call.frame.contains("\"type\":\"image\""))
+        assert(call.frame.contains("\"mimeType\":\"image/png\""))
+        assert(call.frame.contains(expected_b64))
+
+        // 2. Non-image harness prepends clear fallback notices BEFORE prompt text & preserves order.
+        let (fb_blocks, fb_notices) = render_acp_prompt("Check @src/app.blood", slots.view_of(), bytes_map, false)
+        assert(fb_notices.len() == 2)
+        assert(fb_notices[0].contains("screen.png"))
+        assert(fb_notices[0].contains(IMAGE_UNSUPPORTED_FALLBACK))
+        assert(fb_blocks.len() == 1)
+        let .Text(fb_text) = fb_blocks[0] else { assert(false); return }
+        assert(fb_text.starts_with("[Attachment notices]\n"))
+        assert(fb_text.contains(IMAGE_UNSUPPORTED_FALLBACK))
+        let pos_notice = fb_text.find(IMAGE_UNSUPPORTED_FALLBACK)?
+        let pos_prompt = fb_text.find("Check @src/app.blood")?
+        let pos_first_img = fb_text.find("[Attachment: screen.png")?
+        let pos_doc = fb_text.find("[Attachment: trace.txt")?
+        assert(pos_notice < pos_prompt)
+        assert(pos_prompt < pos_first_img)
+        assert(pos_first_img < pos_doc)
+
+        // 3. Unreadable / corrupt image produces IMAGE_UNREADABLE_FALLBACK notice even on image-capable harness.
+        let bad_slots: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 0, blob: bad_ref }]
+        let bad_map = load_attachment_bytes(store, bad_slots.view_of())
+        let (bad_blocks, bad_notices) = render_acp_prompt("Inspect broken", bad_slots.view_of(), bad_map, true)
+        assert(bad_notices.len() == 1)
+        assert(bad_notices[0].contains("broken.png"))
+        assert(bad_notices[0].contains(IMAGE_UNREADABLE_FALLBACK))
+        assert(bad_blocks.len() == 1)
+        let .Text(bad_text) = bad_blocks[0] else { assert(false); return }
+        assert(bad_text.starts_with("[Attachment notices]\n"))
+        assert(bad_text.contains(IMAGE_UNREADABLE_FALLBACK))
+    }
+}

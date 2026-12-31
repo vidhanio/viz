@@ -23,7 +23,7 @@ test "retrieve-a-saved-image" {
         let old_png_bytes = make_test_png(2u32, 2u32, 240u8, 50u8, 20u8)?
         let fresh_unreferenced_bytes = make_test_png(1u32, 1u32, 10u8, 200u8, 10u8)?
 
-        let limits = BlobLimits {
+        let limits = viz.contract.BlobLimits {
             max_blob_bytes: 4096u64,
             retention_ns: 60u64 * 1_000_000_000u64,
         }
@@ -39,7 +39,7 @@ test "retrieve-a-saved-image" {
         assert saved.mime == "image/png"
         assert saved.size_bytes == png_bytes.len()
         assert saved.digest.is_valid()
-        assert saved.digest == BlobDigest.from_bytes(png_bytes)
+        assert saved.digest == viz.contract.BlobDigest.from_bytes(png_bytes)
 
         // Delete the original source file and confirm the blob remains retrievable.
         std.sys.Fs.remove(src_path)?
@@ -62,10 +62,10 @@ test "retrieve-a-saved-image" {
         let expired_unreferenced = store.put_bytes(old_png_bytes, "old.png", .None, blob_ts(10))?
         let fresh_unreferenced = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None, blob_ts(95))?
 
-        let referenced: Set<BlobDigest> = Set.new<BlobDigest>()
+        let referenced: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
         let _ = referenced.insert(saved.digest.clone())
 
-        let created: Map<BlobDigest, viz.contract.Timestamp> = Map.new<BlobDigest, viz.contract.Timestamp>()
+        let created: Map<viz.contract.BlobDigest, viz.contract.Timestamp> = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
         created.insert(saved.digest.clone(), blob_ts(10))
         created.insert(expired_unreferenced.digest.clone(), blob_ts(10))
         created.insert(fresh_unreferenced.digest.clone(), blob_ts(95))
@@ -98,7 +98,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
         let png_bytes = make_test_png(3u32, 2u32, 90u8, 180u8, 45u8)?
         std.sys.Fs.write(src_path, png_bytes)?
 
-        let limits = BlobLimits {
+        let limits = viz.contract.BlobLimits {
             max_blob_bytes: 1_048_576u64,
             retention_ns: 30u64 * 1_000_000_000u64,
         }
@@ -120,9 +120,9 @@ test "blob store persists across real TempDir restart and enforces validation" {
         let empty: Vec<u8> = []
         assert (try store2.put_bytes(empty, "empty.txt", .None, blob_ts(101))) == .Err(.EmptyInput)
         assert (try store2.ingest_file(dir.join("missing.png")?, blob_ts(101))) == .Err(.NotFound)
-        assert (try BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
-        assert (try BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
-        assert (try store2.get_bytes(BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
+        assert (try viz.contract.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
+        assert (try viz.contract.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
+        assert (try store2.get_bytes(viz.contract.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
     }
 }
 
@@ -149,9 +149,9 @@ test "blob store detects MIME via explicit override, content sniff, and extensio
 
 test "blob cleanup handles empty root, clock skew, and missing creation timestamps conservatively" {
     provide { std.sys.MemFs } {
-        let store = BlobStore.new("/empty-blobs", BlobLimits { max_blob_bytes: 1024u64, retention_ns: 10u64 })
-        let no_refs: Set<BlobDigest> = Set.new<BlobDigest>()
-        let created: Map<BlobDigest, viz.contract.Timestamp> = Map.new<BlobDigest, viz.contract.Timestamp>()
+        let store = BlobStore.new("/empty-blobs", viz.contract.BlobLimits { max_blob_bytes: 1024u64, retention_ns: 10u64 })
+        let no_refs: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
+        let created: Map<viz.contract.BlobDigest, viz.contract.Timestamp> = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
 
         // Non-existent root cleans up cleanly with zero removals.
         assert store.cleanup_unreferenced(no_refs, created, blob_ts(100))?.is_empty()

@@ -21,8 +21,8 @@ pub struct ImageInfo {
 @derive(Eq, Show)
 pub enum DeliveryPart {
     Text(str)
-    ImageBlob { blob: BlobRef, info: ImageInfo }
-    FileFallback { blob: BlobRef, reason: str }
+    ImageBlob { blob: viz.contract.BlobRef, info: ImageInfo }
+    FileFallback { blob: viz.contract.BlobRef, reason: str }
 }
 
 /// Ordered input segment preserving interleaved text, `@file` mentions, and repeated attachments.
@@ -30,7 +30,7 @@ pub enum DeliveryPart {
 pub enum PromptPart {
     Text(str)
     Mention { path: str }
-    Attachment(BlobRef)
+    Attachment(viz.contract.BlobRef)
 }
 
 /// Editable ordered mixed prompt preserving exact positions of text, mentions, and attachments.
@@ -76,7 +76,7 @@ pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
 }
 
 /// Decide whether an attachment delivers as a validated image or a file reference with explanation.
-pub fn prepare_attachment(blob: BlobRef, bytes: [u8], target_supports_image: bool) -> DeliveryPart {
+pub fn prepare_attachment(blob: viz.contract.BlobRef, bytes: [u8], target_supports_image: bool) -> DeliveryPart {
     if !is_image_mime(blob.mime) {
         return .FileFallback { blob: blob.clone(), reason: "" }
     }
@@ -173,7 +173,7 @@ pub fn MixedPrompt.len(p: MixedPrompt) -> u64 { p.parts.len() }
 pub fn MixedPrompt.is_empty(p: MixedPrompt) -> bool { p.parts.is_empty() }
 pub fn MixedPrompt.push_part(mut p: MixedPrompt, move part: PromptPart) { p.parts.push(move part) }
 pub fn MixedPrompt.push_mention(mut p: MixedPrompt, path: str) { p.parts.push(.Mention { path: path.clone() }) }
-pub fn MixedPrompt.push_attachment(mut p: MixedPrompt, blob: BlobRef) { p.parts.push(.Attachment(blob.clone())) }
+pub fn MixedPrompt.push_attachment(mut p: MixedPrompt, blob: viz.contract.BlobRef) { p.parts.push(.Attachment(blob.clone())) }
 
 pub fn MixedPrompt.push_text(mut p: MixedPrompt, text: str) {
     if !text.is_empty() { p.parts.push(.Text(text.clone())) }
@@ -227,7 +227,7 @@ pub fn MixedPrompt.remove_part(mut p: MixedPrompt, index: u64) -> Option<PromptP
 }
 
 /// Return every distinct 0-based position at which `digest` is attached in this prompt.
-pub fn MixedPrompt.attachment_positions(p: MixedPrompt, digest: BlobDigest) -> Vec<u64> {
+pub fn MixedPrompt.attachment_positions(p: MixedPrompt, digest: viz.contract.BlobDigest) -> Vec<u64> {
     let positions: Vec<u64> = []
     for i in 0..p.parts.len() {
         if p.parts[i] is .Attachment(blob) && blob.digest == digest {
@@ -238,8 +238,8 @@ pub fn MixedPrompt.attachment_positions(p: MixedPrompt, digest: BlobDigest) -> V
 }
 
 /// Collect the set of unique blob digests referenced by this prompt (for GC retention).
-pub fn MixedPrompt.referenced_digests(p: MixedPrompt) -> Set<BlobDigest> {
-    let refs: Set<BlobDigest> = Set.new<BlobDigest>()
+pub fn MixedPrompt.referenced_digests(p: MixedPrompt) -> Set<viz.contract.BlobDigest> {
+    let refs: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
     for part in p.parts {
         if part is .Attachment(blob) {
             let _ = refs.insert(blob.digest.clone())
@@ -248,7 +248,7 @@ pub fn MixedPrompt.referenced_digests(p: MixedPrompt) -> Set<BlobDigest> {
     move refs
 }
 
-priv fn blob_label(blob: BlobRef) -> str {
+priv fn blob_label(blob: viz.contract.BlobRef) -> str {
     if blob.filename.trim().is_empty() {
         blob.digest.value.clone()
     } else {
@@ -259,7 +259,7 @@ priv fn blob_label(blob: BlobRef) -> str {
 /// Render ordered `PromptPart`s into `DeliveryPart`s plus human-readable fallback notices.
 pub fn render_for_delivery(
     parts: [PromptPart],
-    blob_bytes: Map<BlobDigest, Vec<u8>>,
+    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
     target_supports_image: bool,
 ) -> (Vec<DeliveryPart>, Vec<str>) {
     let delivery: Vec<DeliveryPart> = Vec.with_capacity<DeliveryPart>(parts.len())
@@ -291,4 +291,106 @@ pub fn render_for_delivery(
     }
 
     (move delivery, move notices)
+}
+
+priv fn format_file_fallback_line(blob: viz.contract.BlobRef, reason: str) -> str {
+    let label = blob_label(blob)
+    if reason.is_empty() {
+        "[Attachment: $label (${blob.mime}, ${blob.size_bytes} bytes, sha256:${blob.digest.value})]"
+    } else {
+        "[Attachment: $label (${blob.mime}, ${blob.size_bytes} bytes, sha256:${blob.digest.value}) — $reason]"
+    }
+}
+
+priv fn format_fallback_notice_header(notices: [str]) -> str {
+    let out = "[Attachment notices]\n"
+    for n in notices {
+        out.push("- ")
+        out.push(n)
+        out.push("\n")
+    }
+    out.push("\n")
+    move out
+}
+
+/// Convert a prompt and its ordered attachments into ACP prompt blocks plus fallback notices.
+/// Image attachments are passed as base64 ACP image blocks when `target_supports_image` is true
+/// and the image decodes cleanly; otherwise clear fallback notices are prepended before delivery.
+pub fn render_acp_prompt(
+    prompt: str,
+    attachments: [viz.contract.AttachmentSlot],
+    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
+    target_supports_image: bool,
+) -> (Vec<acp.PromptBlock>, Vec<str>) {
+    if attachments.is_empty() {
+        return ([.Text(prompt.clone())], [])
+    }
+    let parts = parse_mentions(prompt)
+    for slot in attachments {
+        parts.push(.Attachment(slot.blob.clone()))
+    }
+    let (delivery, notices) = render_for_delivery(parts.view_of(), blob_bytes, target_supports_image)
+
+    let blocks: Vec<acp.PromptBlock> = []
+    let text_buf = ""
+    if !notices.is_empty() {
+        text_buf.push(format_fallback_notice_header(notices.view_of()))
+    }
+
+    let approx_frame: u64 = text_buf.len() + 512
+    for part in delivery {
+        match part {
+            .Text(s) => {
+                text_buf.push(s)
+                approx_frame += s.len()
+            }
+            .ImageBlob { blob, .. } => {
+                let b64_opt: Option<str> = match blob_bytes.get_view(blob.digest) {
+                    .Some(raw) => .Some(std.enc.base64_str(raw.view_of(), .Standard))
+                    .None => .None
+                }
+                match b64_opt {
+                    .Some(data) if approx_frame + data.len() + 256 <= acp.MAX_FRAME => {
+                        if !text_buf.is_empty() {
+                            blocks.push(.Text(std.mem.replace(mut text_buf, "")))
+                        }
+                        approx_frame += data.len() + 128
+                        blocks.push(.Image { data, mime_type: blob.mime.clone() })
+                    }
+                    _ => {
+                        let reason = "image exceeds ACP frame limit; sent as file reference"
+                        notices.push("${blob_label(blob)}: $reason")
+                        if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
+                        text_buf.push(format_file_fallback_line(blob, reason))
+                    }
+                }
+            }
+            .FileFallback { blob, reason } => {
+                if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
+                text_buf.push(format_file_fallback_line(blob, reason))
+            }
+        }
+    }
+
+    if !text_buf.is_empty() {
+        blocks.push(.Text(move text_buf))
+    }
+    if blocks.is_empty() {
+        blocks.push(.Text(prompt.clone()))
+    }
+    (move blocks, move notices)
+}
+
+/// Render a prompt with attachments to plain text for steering calls (which only accept text).
+pub fn render_plain_prompt_with_attachments(
+    prompt: str,
+    attachments: [viz.contract.AttachmentSlot],
+    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
+) -> (str, Vec<str>) {
+    let (blocks, notices) = render_acp_prompt(prompt, attachments, blob_bytes, false)
+    let out = ""
+    for blk in blocks {
+        if blk is .Text(t) { out.push(t) }
+    }
+    (move out, move notices)
 }

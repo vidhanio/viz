@@ -1,12 +1,12 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v7. Projects, threads, turns, queue,
-// recovered, questions, timers, timer_firings, sessions, receipts (idempotency
-// only), and FTS5 entries are single-source tables with no chunk-replay log and
-// no JSON blobs.
+// Direct relational STRICT SQLite schema v8. Projects, threads, turns, queue,
+// recovered, questions, timers, timer_firings, blobs, attachment_refs, sessions,
+// receipts (idempotency only), and FTS5 entries are single-source tables with
+// no chunk-replay log and no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 7
-priv const MIGRATION_NAME: str = "viz_relational_v7"
+priv const SCHEMA_FORMAT: u64 = 8
+priv const MIGRATION_NAME: str = "viz_relational_v8"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -150,7 +150,7 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('send','queue','take-back','promote','stop','stop-tree','answer','cancel-task','add-timer-once','set-repeating-timer','cancel-timer','cancel-named-timer','new-project','start','rename','move','select','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('send','queue','send-attached','queue-attached','take-back','promote','stop','stop-tree','answer','cancel-task','add-timer-once','set-repeating-timer','cancel-timer','cancel-named-timer','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
@@ -183,6 +183,33 @@ CREATE TABLE receipt_answer_fields (
     field_key TEXT NOT NULL,
     field_value TEXT NOT NULL,
     PRIMARY KEY (receipt_session, receipt_sequence, position)
+) STRICT;
+CREATE TABLE blobs (
+    digest TEXT PRIMARY KEY,
+    size INTEGER NOT NULL CHECK (size > 0),
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE attachment_refs (
+    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue','recovered')),
+    owner_id INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    digest TEXT NOT NULL REFERENCES blobs(digest),
+    PRIMARY KEY (scope, owner_id, ord)
+) STRICT;
+CREATE INDEX attachment_refs_by_digest ON attachment_refs(digest);
+CREATE TABLE receipt_attachments (
+    receipt_session TEXT NOT NULL,
+    receipt_sequence TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    PRIMARY KEY (receipt_session, receipt_sequence, ord)
 ) STRICT;
 CREATE TABLE entries (
     cursor INTEGER PRIMARY KEY,
@@ -258,6 +285,8 @@ fn answer_kind_name(val: viz.contract.AnswerValue) -> str {
 priv enum ReceiptIntent {
     Send
     Queue
+    SendAttached
+    QueueAttached
     TakeBack
     Promote
     Stop
@@ -282,6 +311,8 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
     match i {
         .Send => "send"
         .Queue => "queue"
+        .SendAttached => "send-attached"
+        .QueueAttached => "queue-attached"
         .TakeBack => "take-back"
         .Promote => "promote"
         .Stop => "stop"
@@ -307,6 +338,8 @@ fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
     match text {
         "send" => .Send
         "queue" => .Queue
+        "send-attached" => .SendAttached
+        "queue-attached" => .QueueAttached
         "take-back" => .TakeBack
         "promote" => .Promote
         "stop" => .Stop

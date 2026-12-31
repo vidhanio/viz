@@ -85,6 +85,7 @@ pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -
             if !(req is .Next) { fail .OutOfOrder }
             .Idle
         }
+        .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -127,4 +128,90 @@ pub fn Connection.read(mut link: Connection, mut client: viz.client.Client, q: v
         _ => fail .Lost
     }
     let _ = link.exchange(mut client)?
+}
+
+@derive(Eq)
+pub struct BlobPayload {
+    pub info: viz.contract.BlobRef
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct BlobCleanupResult {
+    pub removed: u64
+    pub retained: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlobFailure {
+    Lost
+    Capacity
+    TooLarge
+    NotFound
+    DigestMismatch
+    InvalidDigest
+    EmptyInput
+    UnsupportedImage
+    Io
+}
+
+priv fn map_blob_error(err: viz.contract.BlobError) -> BlobFailure {
+    match err {
+        .TooLarge => .TooLarge
+        .NotFound => .NotFound
+        .DigestMismatch => .DigestMismatch
+        .InvalidDigest => .InvalidDigest
+        .EmptyInput => .EmptyInput
+        .UnsupportedImage => .UnsupportedImage
+        .Io => .Io
+    }
+}
+
+priv fn Connection.blob_roundtrip(mut link: Connection, move req: viz.transport.Request) -> viz.transport.Response needs { std.sys.Net } fails { BlobFailure } {
+    if !link.ready || link.waiting.is_some() { fail .Lost }
+    try {
+        link.stream.send(move req)?
+        link.stream.receive()?
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn Connection.put_blob(
+    mut link: Connection,
+    move bytes: Vec<u8>,
+    filename: str,
+    mime: Option<str> = .None,
+) -> viz.contract.BlobRef needs { std.sys.Net } fails { BlobFailure } {
+    match link.blob_roundtrip(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })? {
+        .BlobStored(info) => info
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn Connection.get_blob(
+    mut link: Connection,
+    digest: viz.contract.BlobDigest,
+) -> BlobPayload needs { std.sys.Net } fails { BlobFailure } {
+    match link.blob_roundtrip(.GetBlob(digest.clone()))? {
+        .BlobData { info, bytes } => BlobPayload { info, bytes }
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn Connection.cleanup_blobs(
+    mut link: Connection,
+    retention_ns: u64,
+) -> BlobCleanupResult needs { std.sys.Net } fails { BlobFailure } {
+    match link.blob_roundtrip(.CleanupBlobs { retention_ns })? {
+        .BlobsCleaned { removed, retained } => BlobCleanupResult { removed, retained }
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
 }

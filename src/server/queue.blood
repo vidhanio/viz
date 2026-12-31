@@ -162,16 +162,27 @@ fn oldest_evictable_turn(s: State) -> Option<viz.contract.Operation> {
     .None
 }
 
+priv fn validate_attachments(attachments: [viz.contract.AttachmentSlot], blobs_ok: bool) fails { viz.contract.Refusal } {
+    if attachments.is_empty() { return }
+    if !blobs_ok || attachments.len > viz.contract.MAX_ATTACHMENTS { fail .Invalid }
+    for slot in attachments {
+        if !slot.blob.digest.is_valid() { fail .Invalid }
+        if slot.blob.size_bytes == 0 || slot.blob.size_bytes > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Invalid }
+        if slot.blob.mime.len() > viz.contract.MAX_BLOB_MIME || slot.blob.filename.len() > viz.contract.MAX_BLOB_FILENAME { fail .Invalid }
+    }
+}
+
 priv fn start_turn_decision(
     s: State,
     target: viz.contract.Target,
     op: viz.contract.Operation,
     prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
     revision: viz.contract.Revision,
     accepted_at: viz.contract.Timestamp,
 ) -> QueueDecision fails { viz.contract.Refusal } {
     if s.pending_count() >= viz.contract.LIVE_TURNS { fail .Capacity }
-    let turn = viz.contract.Turn { target, id: op, prompt: prompt.clone(), revision, accepted_at }
+    let turn = viz.contract.Turn { target, id: op, prompt: prompt.clone(), attachments: attachments.clone(), revision, accepted_at }
     let evicted = oldest_evictable_turn(s)
     let catalog = set_halted_on_catalog(s.snapshot.catalog, target, false)
     let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(target, false)] } else { [] }
@@ -190,6 +201,7 @@ priv fn append_queue_decision(
     target: viz.contract.Target,
     op: viz.contract.Operation,
     prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
     mode: viz.contract.QueueIntent,
     state: viz.contract.DeliveryState,
     note: str,
@@ -203,6 +215,7 @@ priv fn append_queue_decision(
         target,
         operation: op,
         prompt: prompt.clone(),
+        attachments: attachments.clone(),
         mode,
         state,
         note: note.clone(),
@@ -214,35 +227,53 @@ priv fn append_queue_decision(
     }
 }
 
-fn decide_send(s: State, cmd: viz.contract.Command, prompt: str, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
+fn decide_send(
+    s: State,
+    cmd: viz.contract.Command,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+    revision: viz.contract.Revision,
+    now: viz.contract.Timestamp,
+    blobs_ok: bool,
+) -> QueueDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
+    validate_attachments(attachments.view_of(), blobs_ok)?
     if s.questions.has_pending(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Queue, .Waiting, NOTE_QUESTION_PENDING, now)?
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, now)?
     }
     if s.has_running_turn(cmd.target) {
         if s.harness_supports_steering(cmd.target) {
             if !s.has_steering_in_flight(cmd.target) {
-                return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Steering, "", now)?
+                return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Steering, "", now)?
             }
-            return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STEERING_BUSY, now)?
+            return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, now)?
         }
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, now)?
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, now)?
     }
     if s.has_stopping_turn(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STOPPING, now)?
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, now)?
     }
     if s.has_waiting_queue(cmd.target) && !s.thread_halted(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, "", now)?
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, "", now)?
     }
-    start_turn_decision(s, cmd.target, cmd.id, prompt, revision, now)?
+    start_turn_decision(s, cmd.target, cmd.id, prompt, attachments, revision, now)?
 }
 
-fn decide_queue(s: State, cmd: viz.contract.Command, prompt: str, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
+fn decide_queue(
+    s: State,
+    cmd: viz.contract.Command,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+    revision: viz.contract.Revision,
+    now: viz.contract.Timestamp,
+    blobs_ok: bool,
+) -> QueueDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
+    validate_attachments(attachments.view_of(), blobs_ok)?
     if !s.has_active_or_pending_turn(cmd.target) && !s.has_waiting_queue(cmd.target) {
-        return start_turn_decision(s, cmd.target, cmd.id, prompt, revision, now)?
+        return start_turn_decision(s, cmd.target, cmd.id, prompt, attachments, revision, now)?
     }
-    append_queue_decision(s, cmd.target, cmd.id, prompt, .Queue, .Waiting, "", now)?
+    append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Queue, .Waiting, "", now)?
 }
 
 fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>) -> QueueDecision fails { viz.contract.Refusal } {
@@ -261,6 +292,7 @@ fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.cont
                         target: item.target,
                         operation: cmd.id,
                         prompt: item.prompt.clone(),
+                        attachments: item.attachments.clone(),
                         accepted_at: item.accepted_at,
                     })
                 } else {
@@ -280,6 +312,7 @@ fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.cont
                         target: item.target,
                         operation: cmd.id,
                         prompt: item.prompt.clone(),
+                        attachments: item.attachments.clone(),
                         accepted_at: item.accepted_at,
                     })
                 } else {
@@ -345,7 +378,7 @@ fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contra
     let .Some(item) = picked else { fail .Invalid }
 
     if !s.has_active_or_pending_turn(cmd.target) && !s.thread_halted(cmd.target) {
-        let mut_dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, revision, item.accepted_at)?
+        let mut_dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, item.attachments, revision, item.accepted_at)?
         mut_dec.queue = .Some(others)
         mut_dec.confirmed_queue = .Some(item.id)
         return mut_dec
@@ -528,6 +561,7 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.contract.Target, id: viz
         target,
         id: item.operation,
         prompt: item.prompt.clone(),
+        attachments: item.attachments.clone(),
         revision,
         accepted_at: item.accepted_at,
     }

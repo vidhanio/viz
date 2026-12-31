@@ -97,6 +97,8 @@ priv linear struct Worker {
     priv active: Option<viz.server.Finished> = .None
     priv request: Option<acp.RequestId> = .None
     priv wire_prompt: str = ""
+    priv wire_attachments: Vec<viz.contract.AttachmentSlot> = []
+    priv wire_blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new()
     priv lost_session: bool = false
     priv session_opened: bool = false
     priv pending_bg: str = ""
@@ -110,6 +112,7 @@ priv linear struct Worker {
     priv pending_commands: Option<Vec<(str, str)>> = .None
     priv cancelling_task: Option<(str, viz.contract.TaskKind, acp.RequestId)> = .None
     priv caps_steering: bool = false
+    priv caps_image: bool = false
     priv discovered_caps: bool = false
     priv steering: Option<(viz.contract.QueueId, acp.RequestId)> = .None
     priv steer_deadline: u64 = 0
@@ -249,6 +252,31 @@ fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error 
 
 fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     let call = w.protocol.prompt(text)?
+    w.request = .Some(call.id)
+    w.queue(call.frame)?
+}
+
+fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
+    if w.wire_attachments.is_empty() {
+        let text = w.wire_prompt.clone()
+        w.prompt(text)?
+        return
+    }
+    let (blocks, notices) = render_acp_prompt(
+        w.wire_prompt,
+        w.wire_attachments.view_of(),
+        w.wire_blob_bytes,
+        w.caps_image,
+    )
+    for notice in notices {
+        w.pending_notices.push(PendingNoticeEvent {
+            severity: "warning",
+            title: notice.clone(),
+            background: false,
+        })
+    }
+    let call = w.protocol.prompt_blocks(blocks.view_of())?
+    w.wire_blob_bytes.clear()
     w.request = .Some(call.id)
     w.queue(call.frame)?
 }
@@ -437,8 +465,16 @@ priv fn record_tokens_update(mut w: Worker, tok: acp.Tokens) {
     w.pending_usage = .Some(cur)
 }
 
-fn Worker.reopen_fresh(mut w: Worker, prompt: str, now: u64) fails { acp.Error } {
+fn Worker.reopen_fresh(
+    mut w: Worker,
+    prompt: str,
+    now: u64,
+    attachments: Vec<viz.contract.AttachmentSlot> = [],
+    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new(),
+) fails { acp.Error } {
     w.wire_prompt = prompt.clone()
+    w.wire_attachments = attachments.clone()
+    w.wire_blob_bytes = blob_bytes.clone()
     w.binding = .None
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     let frame = w.protocol.open(w.cwd, .None)?
@@ -454,15 +490,24 @@ priv fn push_bg_text(mut w: Worker, text: str) {
     }
 }
 
-fn Worker.begin(mut w: Worker, owner: viz.server.Finished, prompt: str, now: u64) fails { acp.Error } {
+fn Worker.begin(
+    mut w: Worker,
+    owner: viz.server.Finished,
+    prompt: str,
+    now: u64,
+    attachments: Vec<viz.contract.AttachmentSlot> = [],
+    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new(),
+) fails { acp.Error } {
     w.active = .Some(owner)
     w.request = .None
     w.wire_prompt = prompt.clone()
+    w.wire_attachments = attachments.clone()
+    w.wire_blob_bytes = blob_bytes.clone()
     w.lost_session = false
     w.stopping = false
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     if w.ready {
-        w.prompt(prompt)?
+        w.send_wire_prompt()?
     } else {
         let frame = w.protocol.initialize(w.version)?
         w.queue(frame)?
@@ -522,6 +567,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         .Ready(caps) => {
             w.version = caps.version
             w.caps_steering = caps.steering
+            w.caps_image = caps.image
             w.discovered_caps = true
             let old: Option<acp.SessionId> = .None
             if w.binding is .Some(saved) && saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
@@ -545,8 +591,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 }
                 w.pending_commands = .Some(list)
             }
-            let text = w.wire_prompt.clone()
-            w.prompt(text)?
+            w.send_wire_prompt()?
         }
         .Text(text) => {
             if turn.is_none() { fail acp.Error.Mismatch }

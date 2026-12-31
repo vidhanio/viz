@@ -79,7 +79,7 @@ test "preserve-mixed-input" {
         assert refs.contains(img_ref.digest)
         assert refs.contains(doc_ref.digest)
 
-        let bytes_map: Map<BlobDigest, Vec<u8>> = Map.new<BlobDigest, Vec<u8>>()
+        let bytes_map: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new<viz.contract.BlobDigest, Vec<u8>>()
         bytes_map.insert(img_ref.digest.clone(), store.get_bytes(img_ref.digest)?)
         bytes_map.insert(doc_ref.digest.clone(), store.get_bytes(doc_ref.digest)?)
 
@@ -151,8 +151,8 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, and non
     let corrupt: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8]
     assert inspect_image(corrupt, "image/png") is .None
 
-    let corrupt_ref = BlobRef {
-        digest: BlobDigest.from_bytes(corrupt),
+    let corrupt_ref = viz.contract.BlobRef {
+        digest: viz.contract.BlobDigest.from_bytes(corrupt),
         size_bytes: corrupt.len(),
         mime: "image/png",
         filename: "broken.png",
@@ -161,7 +161,7 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, and non
     assert part == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNREADABLE_FALLBACK }
 
     // Missing blob bytes in render_for_delivery produce a safe fallback + notice.
-    let empty_map: Map<BlobDigest, Vec<u8>> = Map.new<BlobDigest, Vec<u8>>()
+    let empty_map: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new<viz.contract.BlobDigest, Vec<u8>>()
     let (rendered, notices) = render_for_delivery([.Attachment(corrupt_ref.clone())], empty_map, true)
     assert rendered == [.FileFallback { blob: corrupt_ref, reason: BLOB_MISSING_FALLBACK }]
     assert notices.len() == 1

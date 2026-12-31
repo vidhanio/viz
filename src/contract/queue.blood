@@ -37,6 +37,7 @@ pub struct QueueItem {
     pub target: Target
     pub operation: Operation
     pub prompt: str
+    pub attachments: Vec<AttachmentSlot> = []
     pub mode: QueueIntent
     pub state: DeliveryState = .Waiting
     pub note: str = ""
@@ -49,5 +50,6 @@ pub struct RecoveredPrompt {
     pub target: Target
     pub operation: Operation
     pub prompt: str
+    pub attachments: Vec<AttachmentSlot> = []
     pub accepted_at: Timestamp
 }

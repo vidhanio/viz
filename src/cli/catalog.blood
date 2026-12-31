@@ -242,7 +242,7 @@ fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio 
     write_threads(c, project_id, 0, args.tree, args.include_archived, args.json)?
 }
 
-fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let raw_prompt = read_prompt(args.prompt)?
     let prompt = match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if args.force_agent { .ForceAgent } else { .Auto }) {
         .LiteralText(text) => text
@@ -264,10 +264,11 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
             }
         }
     }
+    let batch = ingest_attachments(args.attachments.view_of(), mut link)?
     let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, mut link, mut c)?
     apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)
-    let cmd = c.send(created, prompt)
+    let cmd = c.send_batch(created, prompt, batch)
     link.perform(mut c, cmd)?
     if args.detach {
         if args.json {

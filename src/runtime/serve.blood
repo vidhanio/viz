@@ -156,7 +156,18 @@ priv fn build_warm_wire_prompt(warm_out: str, wire_prompt: str) -> str {
     combined
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64, mut next_session_gen: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
+priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.contract.AttachmentSlot]) -> Map<viz.contract.BlobDigest, Vec<u8>> needs { std.sys.Fs } {
+    let loaded = Map.new<viz.contract.BlobDigest, Vec<u8>>()
+    for slot in attachments {
+        if loaded.contains(slot.blob.digest) { continue }
+        if (try blobs.get_bytes(slot.blob.digest)) is .Ok(raw) {
+            loaded.insert(slot.blob.digest.clone(), move raw)
+        }
+    }
+    loaded
+}
+
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64, mut next_session_gen: u64) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
@@ -185,7 +196,16 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: War
     }
     for item in ready {
         let work = r.attempt(item.id)?
-        let .Send(prompt) = work.intent else { fail .Unavailable }
+        let (prompt, attachments): (str, Vec<viz.contract.AttachmentSlot>) = match work.intent {
+            .Send(p) => (p, [])
+            .SendAttached { prompt: p, attachments: atts } => (p, atts)
+            _ => fail .Unavailable
+        }
+        let blob_bytes = if attachments.is_empty() {
+            Map.new<viz.contract.BlobDigest, Vec<u8>>()
+        } else {
+            load_attachment_bytes(r.blobs, attachments.view_of())
+        }
         let job = viz.server.Finished { machine: work.machine, target: item.target, id: item.id }
         let index = workers.len_linear()
         for i in 0..workers.len_linear() {
@@ -232,7 +252,7 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: War
         if !session_switched {
             wire_prompt = build_warm_wire_prompt(warm_out, wire_prompt)
         }
-        if (try Worker.begin(mut workers[index], job, wire_prompt, now)).is_err() {
+        if (try Worker.begin(mut workers[index], job, wire_prompt, now, attachments, blob_bytes)).is_err() {
             r.progress(job, .Interrupted("cannot begin prompt"))?
             let _ = pool.retire(item.target, .Stopped)
             let .Ok(failed) = try workers.swap_remove(index) else { fail .Unavailable }
@@ -295,7 +315,7 @@ priv fn Runtime.drop_pending_controls_for(mut r: Runtime, target: viz.contract.T
     r.pending_cancels = r.pending_cancels.filter { p => p.0 != target }
 }
 
-priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64, wall_now: viz.contract.Timestamp) needs { sql.Db, std.sys.Process } fails { Error } {
+priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64, wall_now: viz.contract.Timestamp) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error } {
     let to_close: Vec<Retired> = []
     let count = workers.len_linear()
     for n in 0..count {
@@ -463,7 +483,26 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
         if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].offset == workers[index].output.len() && workers[index].ready {
             if r.store.state.next_steering_work(dest) is .Some(item) {
                 if workers[index].caps_steering {
-                    if (try Worker.steer(mut workers[index], item.id, item.prompt, now)).is_err() {
+                    let steer_text = if item.attachments.is_empty() {
+                        item.prompt.clone()
+                    } else {
+                        let bmap = load_attachment_bytes(r.blobs, item.attachments.view_of())
+                        let (plain, notices) = render_plain_prompt_with_attachments(item.prompt, item.attachments.view_of(), bmap)
+                        for notice in notices {
+                            r.store.state.record_notice(viz.contract.NoticeEntry {
+                                target: dest,
+                                severity: "warning",
+                                title: notice.clone(),
+                                harness: workers[index].harness_name.clone(),
+                                model: workers[index].model_name.clone(),
+                                session_gen: workers[index].session_gen,
+                                background: false,
+                                created_at: wall_now,
+                            })
+                        }
+                        plain
+                    }
+                    if (try Worker.steer(mut workers[index], item.id, steer_text, now)).is_err() {
                         r.resolve_steering(dest, item.id, .Uncertain, "cannot send steering request; outcome unknown")?
                     }
                 } else {
@@ -499,7 +538,12 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
             let .Ok(_) = try delete_session(dest, workers[index].program) else { fail .Storage }
             let to_harness = harness_name_for_program(settings, workers[index].program) ?? workers[index].program.clone()
             let wire_prompt = build_wire_prompt(dest, t.revision, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
-            if (try Worker.reopen_fresh(mut workers[index], wire_prompt, now)).is_err() {
+            let blob_bytes = if t.attachments.is_empty() {
+                Map.new<viz.contract.BlobDigest, Vec<u8>>()
+            } else {
+                load_attachment_bytes(r.blobs, t.attachments.view_of())
+            }
+            if (try Worker.reopen_fresh(mut workers[index], wire_prompt, now, t.attachments, blob_bytes)).is_err() {
                 let _ = pool.retire(dest, .Stopped)
                 let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
                 defer Worker.close(move dead)
@@ -524,8 +568,8 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
     if !to_close.is_empty() { close_retired(mut workers, to_close.view_of()) }
 }
 
-priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, settings: Settings) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, settings.agents)?
+priv fn serve_loop(lock: StoreLock, sock_path: str, blob_dir: str, watch: std.sys.SignalWatcher, settings: Settings) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, settings.agents, .Some(blob_dir.clone()))?
     defer Runtime.close(move r)?
     r.listener.polling()?
     r.recover()?
@@ -573,11 +617,12 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sy
     }
     let db_path = std.path.join(state, "viz.db")
     let sock_path = std.path.join(state, "viz.sock")
+    let blob_dir = std.path.join(state, "blobs")
     let lock = StoreLock.acquire(db_path)?
     defer StoreLock.release(move lock)
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            serve_loop(lock, sock_path, watch, settings)?
+            serve_loop(lock, sock_path, blob_dir, watch, settings)?
         }
     } catch {
         Error.Locked => fail .Locked

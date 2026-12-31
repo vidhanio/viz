@@ -112,6 +112,7 @@ fn index_new_turn(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fail
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p1, '')")?
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
+    insert_attachment_refs(mut tx, "entry", pos, turn.attachments.view_of())?
 }
 
 // Keeps the FTS5-backed transcript query index synchronized with relational
@@ -138,6 +139,7 @@ fn index_command(
         set_entry_kind(mut tx, op, .Cancelled, "")?
     }
     if cmd.intent is .Delete(_) {
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread))")?
         let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
         let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
         let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
@@ -195,14 +197,19 @@ priv struct Hit {
     priv body: str
 }
 
-priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry fails { sql.Error } {
+priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry needs { sql.Db } fails { sql.Error } {
     let kind = EntryKind.to_contract(EntryKind.from_str(h.kind)?)
+    let attachments: Vec<viz.contract.AttachmentSlot> = if kind == .Prompt {
+        load_attachments("entry", h.cursor)?
+    } else {
+        []
+    }
     for t in c.threads {
         if "${t.target.thread.value}" != h.thread { continue }
         for p in c.projects {
             if p.id == t.target.project && "${p.id.value}" == h.project {
                 return viz.contract.Entry { target: t.target, title: t.title.clone(), project_name: p.name.clone(),
-                    turn: viz.contract.Revision { value: h.turn }, entry: viz.contract.EntryPos { value: h.entry }, cursor: viz.contract.Cursor { value: h.cursor }, kind, text: h.body.clone() }
+                    turn: viz.contract.Revision { value: h.turn }, entry: viz.contract.EntryPos { value: h.entry }, cursor: viz.contract.Cursor { value: h.cursor }, kind, text: h.body.clone(), attachments }
             }
         }
     }

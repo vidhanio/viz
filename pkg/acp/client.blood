@@ -136,6 +136,28 @@ priv struct OpenSessionParams {
     @std.Json(omit_empty) priv session_id: Option<str> = .None
 }
 
+@derive(Eq)
+pub enum PromptBlock {
+    Text(str)
+    Image { data: str, mime_type: str }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WirePromptBlock {
+    @std.Json(rename: "type") priv kind: str
+    @std.Json(omit_empty) priv text: Option<str> = .None
+    @std.Json(omit_empty) priv data: Option<str> = .None
+    @std.Json(omit_empty) priv mime_type: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptBlocksParams {
+    priv session_id: str
+    priv prompt: Vec<WirePromptBlock>
+}
+
 @derive(std.Json)
 priv struct TextBlock {
     @std.Json(rename: "type") priv kind: str = "text"
@@ -193,10 +215,47 @@ pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, r
     c.request("session/new", OpenSessionParams { cwd: cwd.clone() }, .Opening(.None))?
 }
 
+pub fn Client.supports_image(c: Client) -> bool {
+    c.capabilities.image
+}
+
 pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
     if text.is_empty() || text.len() > MAX_INPUT { fail .Limit }
     let params = PromptParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
+    let frame = c.request("session/prompt", params, .Working)?
+    c.last_message = .None
+    c.tokens = .None
+    c.cancelling = false
+    Call { id: RequestId { value: c.serial }, frame }
+}
+
+pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails { Error } {
+    if !(c.phase is .Idle) { fail .Busy }
+    if blocks.is_empty() { fail .Limit }
+    let wire: Vec<WirePromptBlock> = Vec.with_capacity<WirePromptBlock>(blocks.len)
+    let total_text: u64 = 0
+    for blk in blocks {
+        match blk {
+            .Text(text) => {
+                if text.is_empty() { continue }
+                if text.len() > MAX_INPUT || total_text > MAX_INPUT - text.len() { fail .Limit }
+                total_text += text.len()
+                wire.push(WirePromptBlock { kind: "text", text: .Some(text.clone()) })
+            }
+            .Image { data, mime_type } => {
+                if !c.capabilities.image { fail .Unsupported }
+                if data.is_empty() || mime_type.is_empty() { fail .Malformed }
+                wire.push(WirePromptBlock {
+                    kind: "image",
+                    data: .Some(data.clone()),
+                    mime_type: .Some(mime_type.clone()),
+                })
+            }
+        }
+    }
+    if wire.is_empty() { fail .Limit }
+    let params = PromptBlocksParams { session_id: c.session.clone(), prompt: move wire }
     let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
     c.tokens = .None

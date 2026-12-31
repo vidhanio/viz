@@ -5,9 +5,12 @@ namespace viz.cli
 @cli.Command(name: "viz", after_help: """
 Examples:
   viz run "Explain this repo" --project local
+  viz run "Review screenshot" --attach screen.png --attach log.txt
   viz run - --detach --json < prompt.txt
-  viz send 1 "Follow up"
+  viz send 1 "Follow up" --attach patch.diff
   viz send 1 "Write docs" --queue
+  viz blob get <sha256> --out copy.png
+  viz blob gc --retention 24h --json
   viz queue list --json
   viz questions --next --json
   viz answer 1 1 --choose yes
@@ -61,6 +64,8 @@ pub enum Action {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
+        attach: Vec<AttachPathArg>
         @cli.Command(help: "Route a colliding /command to the agent instead of viz")
         command: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
@@ -74,6 +79,8 @@ pub enum Action {
     Send {
         @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
         queue: bool
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
+        attach: Vec<AttachPathArg>
         @cli.Command(help: "Route a colliding /command to the agent instead of viz")
         command: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
@@ -190,6 +197,8 @@ pub enum Action {
     Thread { action: ThreadAction }
     /// Manage one-shot reminders and named repeating cron schedules.
     Timer { action: TimerAction }
+    /// Inspect and maintain content-addressed blob storage.
+    Blob { action: BlobAction }
     /// Print a shell completion script.
     Completions {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
@@ -420,6 +429,27 @@ pub enum TimerAction {
         json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
+    }
+}
+
+/// Blob store subcommands.
+@derive(cli.Command)
+pub enum BlobAction {
+    /// Fetch a stored blob by its 64-character SHA-256 hex digest.
+    Get {
+        @cli.Command(value_name: "PATH", help: "Write raw blob bytes to PATH instead of stdout")
+        out: Option<AttachPathArg>
+        @cli.Command(help: "Emit blob metadata (and base64 data unless --out is set) as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "DIGEST", help: "64-character lowercase SHA-256 hex digest")
+        digest: BlobDigestArg
+    }
+    /// Delete expired unreferenced blobs while retaining all referenced blobs.
+    Gc {
+        @cli.Command(value_name: "DURATION", help: "Minimum unreferenced age before deletion (default: 24h; 0s deletes all unreferenced)")
+        retention: Option<RetentionArg>
+        @cli.Command(help: "Emit cleanup counts as JSON")
+        json: bool
     }
 }
 

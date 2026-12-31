@@ -26,6 +26,7 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
 
 pub linear struct Runtime {
     priv store: Store
+    priv blobs: BlobStore
     priv listener: viz.transport.Listener
     priv zones: Map<str, time.TimeZone>
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
@@ -36,7 +37,14 @@ pub linear struct Runtime {
 // No socket operation until this process owns the store lock and has opened
 // the persistent SQLite connection under it. Teardown order must be:
 // Runtime.close, exit the sql.sqlite.Open provide block, then StoreLock.release.
-pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Runtime.open(
+    lock: StoreLock,
+    socket: str,
+    machine: viz.contract.Machine,
+    agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
+    blob_dir: Option<str> = .None,
+    blob_limits: viz.contract.BlobLimits = viz.contract.BlobLimits {},
+) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let cwd = if lock.existed {
         ""
     } else {
@@ -44,6 +52,11 @@ pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine,
         resolved
     }
     let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
+    let resolved_blob_dir = match blob_dir {
+        .Some(dir) => dir.clone()
+        .None => std.path.join(std.path.parent(socket) ?? ".", "blobs")
+    }
+    let blobs = BlobStore.new(resolved_blob_dir, blob_limits)
     let zones = Map.new<str, time.TimeZone>()
     let init_tzs: Vec<str> = []
     for timer in store.state.snapshot_view().timers {
@@ -55,7 +68,11 @@ pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine,
         let _ = load_timezone(mut zones, tz)
     }
     let listener = viz.transport.Listener.bind(socket)?
-    Runtime { store, listener, zones }
+    Runtime { store, blobs, listener, zones }
+}
+
+pub fn Runtime.blob_store(r: Runtime) -> BlobStore {
+    r.blobs.clone()
 }
 
 pub fn Runtime.register_zone(mut r: Runtime, name: str, zone: time.TimeZone) {
@@ -218,6 +235,65 @@ pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { sql.Db 
     r.delivery(done.target, done.id, .Completed, "", .None, move plan)?
 }
 
+priv fn handle_put_blob(
+    blobs: BlobStore,
+    bytes: [u8],
+    filename: str,
+    mime: Option<str>,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    match try blobs.put_bytes(bytes, filename, mime, now) {
+        .Err(err) => .Refused(err)
+        .Ok(stored) => {
+            let .Ok(canonical) = try save_blob_metadata(stored, now) else { fail .Storage }
+            .BlobStored(canonical)
+        }
+    }
+}
+
+priv fn handle_get_blob(
+    blobs: BlobStore,
+    digest: viz.contract.BlobDigest,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    if !digest.is_valid() {
+        return .Refused(.InvalidDigest)
+    }
+    let .Ok(meta_opt) = try load_blob_metadata(digest) else { fail .Storage }
+    match meta_opt {
+        .None => .Refused(.NotFound)
+        .Some(info) => match try blobs.get_bytes(digest) {
+            .Ok(bytes) => .BlobData { info, bytes }
+            .Err(err) => .Refused(err)
+        }
+    }
+}
+
+priv fn handle_cleanup_blobs(
+    store: Store,
+    blobs: BlobStore,
+    retention_ns: u64,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    let referenced = store.state.referenced_blobs()
+    let .Ok(db_refs) = try load_referenced_digests_from_db() else { fail .Storage }
+    for d in db_refs.items_view() {
+        let _ = referenced.insert(d.clone())
+    }
+    let .Ok(created_times) = try load_all_blob_created_times() else { fail .Storage }
+    let gc_store = BlobStore.new(blobs.root, viz.contract.BlobLimits {
+        max_blob_bytes: blobs.limits.max_blob_bytes,
+        retention_ns,
+    })
+    match try gc_store.cleanup_unreferenced(referenced, created_times, now) {
+        .Err(err) => .Refused(err)
+        .Ok(removed_digests) => {
+            let removed = removed_digests.len()
+            let .Ok(retained) = try delete_blob_metadata_rows(removed_digests.view_of()) else { fail .Storage }
+            .BlobsCleaned { removed, retained }
+        }
+    }
+}
+
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
 pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
@@ -244,9 +320,13 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
         }
         .Subscribe => .Snapshot(r.snapshot())
         .Next => r.listener.next(id, r.snapshot_view())?
+        .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
+        .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
+        .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
         .Submit(cmd) => {
             let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
-            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd), repeating_due) else {
+            let blobs_ok = blobs_exist_in_db(cmd)
+            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd), repeating_due, blobs_ok) else {
                 r.listener.write(id, .Limit)?
                 return true
             }

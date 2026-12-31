@@ -75,6 +75,7 @@ pub struct RunArgs {
     pub title: Option<str>
     pub parent: Option<TargetRef>
     pub selection: SelectionArgs = SelectionArgs {}
+    pub attachments: Vec<AttachPathArg> = []
     pub force_agent: bool = false
     pub root: bool
     pub detach: bool
@@ -152,10 +153,19 @@ pub enum TimerCommand {
     Cancel { thread: TargetRef, selector: TimerCancelBy, json: bool }
 }
 
+/// Validated blob store subcommand.
+@derive(Eq)
+pub enum BlobCommand {
+    Get { digest: BlobDigestArg, out: Option<AttachPathArg>, json: bool }
+    Gc { retention_ns: u64, json: bool }
+}
+
+priv const DEFAULT_GC_RETENTION_NS: u64 = 86_400_000_000_000u64
+
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
-    Send { thread: TargetRef, prompt: PromptSource, queue: bool, force_agent: bool, detach: bool }
+    Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<AttachPathArg>, queue: bool, force_agent: bool, detach: bool }
     Queue(QueueAction)
     Questions(QuestionsArgs)
     Answer(AnswerArgs)
@@ -169,6 +179,7 @@ pub enum ClientCommand {
     Project(ProjectAction)
     Thread(ThreadAction)
     Timer(TimerCommand)
+    Blob(BlobCommand)
 }
 
 /// Outcome of parsing a command line.
@@ -276,15 +287,21 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, harness, model, effort, preset, command, detach, json, prompt } => {
+        .Run { project, title, parent, root, harness, model, effort, preset, attach, command, detach, json, prompt } => {
+            if attach.len() > viz.client.MAX_ATTACHMENTS {
+                return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
+            }
             let source = resolve_prompt(move prompt)
             let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
             let selection = SelectionArgs { harness, model, effort, preset }
-            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, force_agent: command, root, detach, json }))
+            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach, json }))
         }
-        .Send { queue, command, detach, thread, prompt } => {
+        .Send { queue, attach, command, detach, thread, prompt } => {
+            if attach.len() > viz.client.MAX_ATTACHMENTS {
+                return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
+            }
             let source = resolve_prompt(move prompt)
-            .Run(.Send { thread, prompt: source, queue, force_agent: command, detach })
+            .Run(.Send { thread, prompt: source, attachments: attach, queue, force_agent: command, detach })
         }
         .Queue { action } => .Run(.Queue(action))
         .Questions { next, json, thread } => .Run(.Questions(QuestionsArgs { thread, next, json }))
@@ -421,6 +438,18 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                         (.None, .None) => return refuse_cmd(matched.spec, active_cmd, "expected either --id ID or --name NAME")
                     }
                     .Run(.Timer(.Cancel { thread, selector, json }))
+                }
+            }
+        }
+        .Blob { action } => {
+            match move action {
+                .Get { out, json, digest } => .Run(.Blob(.Get { digest, out, json }))
+                .Gc { retention, json } => {
+                    let retention_ns = match retention {
+                        .Some(r) => r.nanos
+                        .None => DEFAULT_GC_RETENTION_NS
+                    }
+                    .Run(.Blob(.Gc { retention_ns, json }))
                 }
             }
         }

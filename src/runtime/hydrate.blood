@@ -106,6 +106,24 @@ priv struct FieldPairRow {
 }
 
 @derive(sql.Row)
+priv struct AttachmentRefRow {
+    priv position: u64
+    priv digest: str
+    priv size: u64
+    priv mime: str
+    priv filename: str
+}
+
+@derive(sql.Row)
+priv struct ReceiptAttachmentRow {
+    priv position: u64
+    priv digest: str
+    priv size_bytes: u64
+    priv mime: str
+    priv filename: str
+}
+
+@derive(sql.Row)
 priv struct TimerRow {
     priv id: u64
     priv project_id: u64
@@ -209,6 +227,39 @@ priv fn decode_answer_value(kind: str, option: Option<str>, move fields: Vec<(st
     }
 }
 
+priv fn load_attachments(scope: str, owner_id: u64) -> Vec<viz.contract.AttachmentSlot> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<viz.contract.AttachmentSlot> = []
+    for row in (sql"SELECT r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope=$scope AND r.owner_id=$owner_id ORDER BY r.ord ASC".query_as<AttachmentRefRow>()?) {
+        let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
+        out.push(viz.contract.AttachmentSlot {
+            position: row.position,
+            blob: viz.contract.BlobRef {
+                digest,
+                size_bytes: row.size,
+                mime: row.mime.clone(),
+                filename: row.filename.clone(),
+            },
+        })
+    }
+    out
+}
+
+priv fn load_receipt_attachments(session: str, sequence: str) -> Vec<viz.contract.AttachmentSlot> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<viz.contract.AttachmentSlot> = []
+    for row in (sql"SELECT position, digest, size_bytes, mime, filename FROM receipt_attachments WHERE receipt_session=$session AND receipt_sequence=$sequence ORDER BY ord ASC".query_as<ReceiptAttachmentRow>()?) {
+        out.push(viz.contract.AttachmentSlot {
+            position: row.position,
+            blob: viz.contract.BlobRef {
+                digest: viz.contract.BlobDigest { value: row.digest.clone() },
+                size_bytes: row.size_bytes,
+                mime: row.mime.clone(),
+                filename: row.filename.clone(),
+            },
+        })
+    }
+    out
+}
+
 priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply needs { sql.Db } fails { sql.Error } {
     let id = viz.contract.Operation {
         session: viz.contract.SessionId { value: unsigned(row.session)? },
@@ -227,6 +278,16 @@ priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply needs { sql.Db } f
         .Queue => {
             let .Some(text) = row.prompt else { fail .Decode }
             .Queue(text.clone())
+        }
+        .SendAttached => {
+            let .Some(text) = row.prompt else { fail .Decode }
+            let attachments = load_receipt_attachments(row.session, row.sequence)?
+            .SendAttached { prompt: text.clone(), attachments }
+        }
+        .QueueAttached => {
+            let .Some(text) = row.prompt else { fail .Decode }
+            let attachments = load_receipt_attachments(row.session, row.sequence)?
+            .QueueAttached { prompt: text.clone(), attachments }
         }
         .TakeBack => {
             let qid: Option<viz.contract.QueueId> = match row.queue_id {
@@ -342,7 +403,7 @@ priv fn push_turn(
     mut turns: Vec<viz.contract.Turn>,
     mut pending: Vec<(viz.contract.Operation, viz.contract.Command)>,
     mut attempted: Vec<viz.contract.Operation>,
-) fails { sql.Error } {
+) needs { sql.Db } fails { sql.Error } {
     let target = viz.contract.Target {
         project: viz.contract.Project { value: unsigned(row.project_id)? },
         thread: viz.contract.Thread { value: unsigned(row.thread_id)? },
@@ -354,8 +415,14 @@ priv fn push_turn(
     let status = status_from_str(row.status)?
     let accepted_at = viz.contract.Timestamp { value: unsigned(row.accepted_at)? }
     let revision = viz.contract.Revision { value: row.revision }
+    let attachments = load_attachments("turn", row.revision)?
     if row.pending == 1 {
-        let cmd = viz.contract.Command { id, machine, target, intent: .Send(row.prompt.clone()) }
+        let intent: viz.contract.Intent = if attachments.is_empty() {
+            .Send(row.prompt.clone())
+        } else {
+            .SendAttached { prompt: row.prompt.clone(), attachments: attachments.clone() }
+        }
+        let cmd = viz.contract.Command { id, machine, target, intent }
         pending.push((id, cmd))
     }
     if row.attempted == 1 {
@@ -368,6 +435,7 @@ priv fn push_turn(
         diagnostic: row.diagnostic.clone(),
         id,
         prompt: row.prompt.clone(),
+        attachments,
         revision,
         accepted_at,
     })
@@ -468,11 +536,13 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
                 session: viz.contract.SessionId { value: unsigned(row.session)? },
                 sequence: unsigned(row.sequence)?,
             }
+            let attachments = load_attachments("queue", row.id)?
             queue.push(viz.contract.QueueItem {
                 id: qid,
                 target,
                 operation,
                 prompt: row.prompt.clone(),
+                attachments,
                 mode: queue_intent_from_str(row.mode)?,
                 state,
                 note: row.note.clone(),
@@ -491,11 +561,13 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             session: viz.contract.SessionId { value: unsigned(row.takeback_session)? },
             sequence: unsigned(row.takeback_sequence)?,
         }
+        let attachments = load_attachments("recovered", row.id)?
         recovered.push(viz.contract.RecoveredPrompt {
             id: viz.contract.QueueId { value: row.id },
             target,
             operation,
             prompt: row.prompt.clone(),
+            attachments,
             accepted_at: viz.contract.Timestamp { value: unsigned(row.accepted_at)? },
         })
     }

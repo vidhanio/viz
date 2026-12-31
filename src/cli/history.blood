@@ -206,15 +206,16 @@ struct FollowOptions {
     detach: bool
 }
 
-fn follow(key: str, prompt: str, options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn follow(key: str, prompt: str, attachments: [AttachPathArg], options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     let text = match resolve_cli_slash(t.project.value, t.thread.value, prompt, options.force_agent, mut link, mut c)? {
         .SendText(resolved) => resolved
         .Handled(code) => return code
     }
+    let batch = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
-        .Steer => c.send(t, text)
-        .Queue => c.queue(t, text)
+        .Steer => c.send_batch(t, text, batch)
+        .Queue => c.queue_batch(t, text, batch)
     }
     link.perform(mut c, cmd)?
     if options.detach { return 0 }

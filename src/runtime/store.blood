@@ -62,6 +62,107 @@ priv enum Write {
     FireTimer(viz.server.FireTimerEffect)
 }
 
+@derive(sql.Row)
+priv struct BlobMetaRow {
+    priv digest: str
+    priv size: u64
+    priv mime: str
+    priv filename: str
+    priv created_at: u64
+}
+
+@derive(sql.Row)
+priv struct DigestRow {
+    priv digest: str
+}
+
+priv fn save_blob_metadata(info: viz.contract.BlobRef, created_at: viz.contract.Timestamp) -> viz.contract.BlobRef needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> viz.contract.BlobRef {
+        let d = info.digest.value
+        let sz = info.size_bytes
+        let m = info.mime
+        let fn_name = info.filename
+        let ts = created_at.value
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO blobs(digest, size, mime, filename, created_at) VALUES($d,$sz,$m,$fn_name,$ts)")?
+        let .Some(row) = tx.query_opt<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d")? else { fail .Decode }
+        let .Ok(parsed) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
+        viz.contract.BlobRef {
+            digest: parsed,
+            size_bytes: row.size,
+            mime: row.mime.clone(),
+            filename: row.filename.clone(),
+        }
+    })?
+}
+
+priv fn load_blob_metadata(digest: viz.contract.BlobDigest) -> Option<viz.contract.BlobRef> needs { sql.Db } fails { sql.Error } {
+    let d = digest.value
+    let .Some(row) = sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d".query_opt<BlobMetaRow>()? else {
+        return .None
+    }
+    let .Ok(parsed) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
+    .Some(viz.contract.BlobRef {
+        digest: parsed,
+        size_bytes: row.size,
+        mime: row.mime.clone(),
+        filename: row.filename.clone(),
+    })
+}
+
+priv fn blobs_exist_in_db(cmd: viz.contract.Command) -> bool needs { sql.Db } {
+    let attachments: Vec<viz.contract.AttachmentSlot> = match cmd.intent {
+        .SendAttached { attachments: atts, .. } => atts
+        .QueueAttached { attachments: atts, .. } => atts
+        _ => return true
+    }
+    for slot in attachments {
+        if !slot.blob.digest.is_valid() { return false }
+        let d = slot.blob.digest.value
+        let .Ok(count) = try sql"SELECT COUNT(*) FROM blobs WHERE digest=$d".scalar<u64>() else { return false }
+        if count == 0 { return false }
+    }
+    true
+}
+
+priv fn load_all_blob_created_times() -> Map<viz.contract.BlobDigest, viz.contract.Timestamp> needs { sql.Db } fails { sql.Error } {
+    let times = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
+    for row in (sql"SELECT digest, size, mime, filename, created_at FROM blobs".query_as<BlobMetaRow>()?) {
+        if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
+            times.insert(move d, viz.contract.Timestamp { value: row.created_at })
+        }
+    }
+    times
+}
+
+priv fn load_referenced_digests_from_db() -> Set<viz.contract.BlobDigest> needs { sql.Db } fails { sql.Error } {
+    let refs = Set.new<viz.contract.BlobDigest>()
+    for row in (sql"SELECT DISTINCT digest FROM attachment_refs".query_as<DigestRow>()?) {
+        if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
+            let _ = refs.insert(move d)
+        }
+    }
+    refs
+}
+
+priv fn delete_blob_metadata_rows(digests: [viz.contract.BlobDigest]) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        for d in digests {
+            let dv = d.value
+            let _ = tx.exec(sql"DELETE FROM blobs WHERE digest=$dv AND NOT EXISTS (SELECT 1 FROM attachment_refs WHERE digest=$dv)")?
+        }
+        tx.scalar<u64>(sql"SELECT COUNT(*) FROM blobs")?
+    })?
+}
+
+fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments: [viz.contract.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..attachments.len {
+        let slot = attachments[i]
+        let pos = slot.position
+        let d = slot.blob.digest.value
+        let _ = tx.exec(sql"INSERT INTO attachment_refs(scope, owner_id, ord, position, digest) VALUES($scope,$owner_id,$i,$pos,$d)")?
+    }
+}
+
 priv fn insert_turn_row(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
     let rev = turn.revision.value
     let project = "${turn.target.project.value}"
@@ -71,6 +172,7 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db 
     let prompt = turn.prompt
     let stamp = "${turn.accepted_at.value}"
     let _ = tx.exec(sql"INSERT INTO turns(revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$project,$thread,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
+    insert_attachment_refs(mut tx, "turn", rev, turn.attachments.view_of())?
 }
 
 priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirmed: Option<viz.contract.QueueId>) needs { sql.Db } fails { sql.Error } {
@@ -78,6 +180,7 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
         let id = qid.value
         let _ = tx.exec(sql"UPDATE queue SET state='confirmed', note='' WHERE id=$id")?
     }
+    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue'")?
     let _ = tx.exec(sql"DELETE FROM queue WHERE state <> 'confirmed'")?
     for i in 0..items.len {
         let item = items[i]
@@ -92,6 +195,7 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
         let note = item.note
         let stamp = "${item.accepted_at.value}"
         let _ = tx.exec(sql"INSERT INTO queue(id, project_id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$project,$thread,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
+        insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
     }
 }
 
@@ -109,10 +213,12 @@ priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredProm
         let stamp = "${item.accepted_at.value}"
         let pos = base + i + 1
         let _ = tx.exec(sql"INSERT INTO recovered(id, project_id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at, position) VALUES($id,$project,$thread,$session,$sequence,$prompt,$stamp,$pos)")?
+        insert_attachment_refs(mut tx, "recovered", id, item.attachments.view_of())?
     }
     let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM recovered")?
     if count > viz.contract.MAX_RECOVERED {
         let drop = count - viz.contract.MAX_RECOVERED
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered ORDER BY position ASC, id ASC LIMIT $drop)")?
         let _ = tx.exec(sql"DELETE FROM recovered WHERE id IN (SELECT id FROM recovered ORDER BY position ASC, id ASC LIMIT $drop)")?
     }
 }
@@ -218,6 +324,9 @@ priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db 
         insert_timer_row(mut tx, timer)?
     }
     if cmd.intent is .Delete(_) {
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
         let _ = tx.exec(sql"DELETE FROM turns WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
         let _ = tx.exec(sql"DELETE FROM question_choices WHERE question_id IN (SELECT id FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
         let _ = tx.exec(sql"DELETE FROM question_answer_fields WHERE question_id IN (SELECT id FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
@@ -297,6 +406,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             let timer_cron: Option<str> = .None
             let timer_tz: Option<str> = .None
             let answer_fields: Vec<(str, str)> = []
+            let receipt_atts: Vec<viz.contract.AttachmentSlot> = []
             let intent_kind: ReceiptIntent = match cmd.intent {
                 .Send(text) => {
                     prompt = .Some(text.clone())
@@ -305,6 +415,16 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
                 .Queue(text) => {
                     prompt = .Some(text.clone())
                     .Queue
+                }
+                .SendAttached { prompt: text, attachments } => {
+                    prompt = .Some(text.clone())
+                    receipt_atts = attachments.clone()
+                    .SendAttached
+                }
+                .QueueAttached { prompt: text, attachments } => {
+                    prompt = .Some(text.clone())
+                    receipt_atts = attachments.clone()
+                    .QueueAttached
                 }
                 .TakeBack(qid) => {
                     if qid is .Some(q) { queue_id = .Some("${q.value}") }
@@ -398,6 +518,15 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             for i in 0..answer_fields.len() {
                 let (fk, fv) = answer_fields[i]
                 let _ = tx.exec(sql"INSERT INTO receipt_answer_fields(receipt_session, receipt_sequence, position, field_key, field_value) VALUES($session,$sequence,$i,$fk,$fv)")?
+            }
+            for i in 0..receipt_atts.len() {
+                let slot = receipt_atts[i]
+                let pos = slot.position
+                let dg = slot.blob.digest.value
+                let sz = slot.blob.size_bytes
+                let mm = slot.blob.mime
+                let fn_name = slot.blob.filename
+                let _ = tx.exec(sql"INSERT INTO receipt_attachments(receipt_session, receipt_sequence, ord, position, digest, size_bytes, mime, filename) VALUES($session,$sequence,$i,$pos,$dg,$sz,$mm,$fn_name)")?
             }
             if reply.result is .Accepted(_) {
                 record_turn_command(mut tx, rec)?
@@ -507,6 +636,7 @@ priv struct Proposal {
     priv now: viz.contract.Timestamp
     priv directory_ok: bool
     priv repeating_next_due: Option<viz.contract.Timestamp> = .None
+    priv blobs_ok: bool = true
 }
 
 priv fn prepare(
@@ -515,10 +645,12 @@ priv fn prepare(
     now: viz.contract.Timestamp,
     directory_ok: bool = true,
     repeating_next_due: Option<viz.contract.Timestamp> = .None,
+    blobs_ok: bool = true,
 ) -> Proposal fails { viz.transport.Error } {
-    let plan = s.state.decide(cmd, now, directory_ok, repeating_next_due)
+    let blob_check: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+    let plan = s.state.decide(cmd, now, directory_ok, repeating_next_due, blob_check)
     if plan.reply().result == .Refused(.Capacity) { fail .Limit }
-    Proposal { plan, now, directory_ok, repeating_next_due }
+    Proposal { plan, now, directory_ok, repeating_next_due, blobs_ok }
 }
 
 priv fn build_command_persist(plan: viz.server.Plan) -> CommandPersist {
@@ -583,7 +715,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
         // The exclusive writer owns the current committed projection.
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
-        proposal = prepare(s, reply.command, proposal.now, proposal.directory_ok, proposal.repeating_next_due)?
+        proposal = prepare(s, reply.command, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs_ok)?
     }
 }
 

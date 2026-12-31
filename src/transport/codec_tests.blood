@@ -498,3 +498,98 @@ test "usage snapshot round-trips and enforces bounds" {
     })))
     assert((try decode(bad_bp.view_of())) is .Err(.Malformed))
 }
+
+test "blob RPCs and ordered attachments round-trip and reject invalid digests or bounds" {
+    let machine = viz.contract.Machine { value: 1 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 7 }
+
+    let sample_bytes = std.bytes.of_str("hello blob payload")
+    let digest = viz.contract.BlobDigest.from_bytes(sample_bytes)
+    let blob_ref = viz.contract.BlobRef {
+        digest: digest.clone(),
+        size_bytes: sample_bytes.len(),
+        mime: "text/plain",
+        filename: "note.txt",
+    }
+    let slots: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 0, blob: blob_ref.clone() },
+        viz.contract.AttachmentSlot { position: 3, blob: blob_ref.clone() },
+    ]
+
+    round_trip(.Ask(.PutBlob { bytes: sample_bytes.clone(), filename: "note.txt", mime: .Some("text/plain") }))?
+    round_trip(.Ask(.PutBlob { bytes: sample_bytes.clone(), filename: "note.txt", mime: .None }))?
+    round_trip(.Ask(.GetBlob(digest.clone())))?
+    round_trip(.Ask(.CleanupBlobs { retention_ns: 86_400_000_000_000u64 }))?
+    round_trip(.Answer(.BlobStored(blob_ref.clone())))?
+    round_trip(.Answer(.BlobData { info: blob_ref.clone(), bytes: sample_bytes.clone() }))?
+    round_trip(.Answer(.BlobsCleaned { removed: 3, retained: 5 }))?
+    round_trip(.Answer(.Refused(.TooLarge)))?
+    round_trip(.Answer(.Refused(.EmptyInput)))?
+    round_trip(.Answer(.Refused(.NotFound)))?
+
+    round_trip(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .SendAttached { prompt: "check these", attachments: slots.clone() },
+    })))?
+    round_trip(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .QueueAttached { prompt: "later", attachments: slots.clone() },
+    })))?
+
+    let turn = viz.contract.Turn {
+        target: dest, status: .Accepted, id, prompt: "check these",
+        attachments: slots.clone(),
+        revision: viz.contract.Revision { value: 2 }, accepted_at: viz.contract.Timestamp { value: 10 },
+    }
+    let q_item = viz.contract.QueueItem {
+        id: viz.contract.QueueId { value: 1 }, target: dest, operation: id,
+        prompt: "later", attachments: slots.clone(), mode: .Queue, state: .Waiting,
+        accepted_at: viz.contract.Timestamp { value: 11 },
+    }
+    let rec_item = viz.contract.RecoveredPrompt {
+        id: viz.contract.QueueId { value: 2 }, target: dest, operation: id,
+        prompt: "taken", attachments: slots.clone(), accepted_at: viz.contract.Timestamp { value: 12 },
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 3 },
+        turns: [turn], queue: [q_item], recovered: [rec_item],
+    })))?
+
+    // Invalid digests (wrong length, uppercase hex, path traversal) fail encode and decode.
+    let bad_digests: Vec<str> = [
+        "not-a-digest",
+        std.text.repeat("A", 64),
+        std.text.repeat("0", 63),
+        "../escape",
+    ]
+    for bad in bad_digests {
+        let bad_d = viz.contract.BlobDigest { value: bad.clone() }
+        assert((try encode(.Ask(.GetBlob(bad_d.clone())))) is .Err(.Malformed))
+        let raw_get = pack_body(.Ask(.GetBlob(bad_d.clone())))
+        assert((try decode(raw_get.view_of())) is .Err(.Malformed))
+
+        let bad_ref = viz.contract.BlobRef { digest: bad_d, size_bytes: 4, mime: "text/plain", filename: "a.txt" }
+        assert((try encode(.Answer(.BlobStored(bad_ref.clone())))) is .Err(.Malformed))
+        let raw_send = pack_body(.Ask(.Submit(viz.contract.Command {
+            machine, target: dest, id,
+            intent: .SendAttached { prompt: "hi", attachments: [viz.contract.AttachmentSlot { position: 0, blob: bad_ref }] },
+        })))
+        assert((try decode(raw_send.view_of())) is .Err(.Malformed))
+    }
+
+    // Mismatched BlobData size fails validation.
+    assert((try encode(.Answer(.BlobData { info: blob_ref.clone(), bytes: [1u8, 2u8] }))) is .Err(.Malformed))
+
+    // Zero-size BlobRef and oversized filename/mime/attachment count fail limits.
+    let zero_ref = viz.contract.BlobRef { digest: digest.clone(), size_bytes: 0, mime: "text/plain", filename: "a.txt" }
+    assert((try encode(.Answer(.BlobStored(zero_ref)))) is .Err(.Limit))
+    assert((try encode(.Ask(.PutBlob { bytes: [1u8], filename: std.text.repeat("f", viz.contract.MAX_BLOB_FILENAME + 1), mime: .None }))) is .Err(.Limit))
+    assert((try encode(.Ask(.PutBlob { bytes: [1u8], filename: "a.txt", mime: .Some(std.text.repeat("m", viz.contract.MAX_BLOB_MIME + 1)) }))) is .Err(.Limit))
+
+    let too_many_slots = Vec.filled(viz.contract.MAX_ATTACHMENTS + 1, viz.contract.AttachmentSlot { position: 0, blob: blob_ref })
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .SendAttached { prompt: "many", attachments: too_many_slots },
+    })))) is .Err(.Limit))
+}

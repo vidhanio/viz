@@ -1,0 +1,130 @@
+namespace viz.server
+
+priv fn sample_blob(tag: str, filename: str, mime: str) -> viz.contract.BlobRef {
+    let raw = std.bytes.of_str(tag)
+    viz.contract.BlobRef {
+        digest: viz.contract.BlobDigest.from_bytes(raw),
+        size_bytes: raw.len(),
+        mime: mime.clone(),
+        filename: filename.clone(),
+    }
+}
+
+test "ordered attachments survive send, queue, promote, dispatch, takeback, and referenced_blobs" {
+    let machine = viz.contract.Machine { value: 1 }
+    let t = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let s = State.new(machine, "/work")
+
+    let start_plan = s.decide(viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 },
+        machine, target: t, intent: .StartThread("Blobs", .None),
+    }, viz.contract.Timestamp { value: 1 })
+    assert(s.commit(move start_plan).is_some())
+
+    let b1 = sample_blob("img-one", "one.png", "image/png")
+    let b2 = sample_blob("doc-two", "notes.txt", "text/plain")
+    let b3 = sample_blob("img-three", "three.png", "image/png")
+
+    // 1. SendAttached on idle thread starts turn with ordered & repeated attachment positions.
+    let slots1: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 0, blob: b1.clone() },
+        viz.contract.AttachmentSlot { position: 4, blob: b2.clone() },
+        viz.contract.AttachmentSlot { position: 9, blob: b1.clone() },
+    ]
+    let op1 = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
+    let send_plan = s.decide(viz.contract.Command {
+        id: op1, machine, target: t,
+        intent: .SendAttached { prompt: "inspect", attachments: slots1.clone() },
+    }, viz.contract.Timestamp { value: 2 })
+    assert(send_plan.reply().result is .Accepted(_))
+    assert(s.commit(move send_plan).is_some())
+    assert(s.snapshot_view().turns.len() == 1)
+    assert(s.snapshot_view().turns[0].attachments == slots1)
+
+    let claimed = s.attempt(op1)?
+    assert(claimed.intent == .SendAttached { prompt: "inspect", attachments: slots1.clone() })
+    s.advance(Finished { machine, target: t, id: op1 }, .Started)?
+
+    // 2. Queue two attached prompts while running.
+    let slots2: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 2, blob: b3.clone() },
+        viz.contract.AttachmentSlot { position: 5, blob: b2.clone() },
+    ]
+    let slots3: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 1, blob: b2.clone() },
+        viz.contract.AttachmentSlot { position: 7, blob: b3.clone() },
+    ]
+    let op2 = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }
+    let op3 = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 4 }
+    let q1_plan = s.decide(viz.contract.Command {
+        id: op2, machine, target: t,
+        intent: .QueueAttached { prompt: "first-q", attachments: slots2.clone() },
+    }, viz.contract.Timestamp { value: 3 })
+    assert(s.commit(move q1_plan).is_some())
+    let q2_plan = s.decide(viz.contract.Command {
+        id: op3, machine, target: t,
+        intent: .QueueAttached { prompt: "second-q", attachments: slots3.clone() },
+    }, viz.contract.Timestamp { value: 4 })
+    assert(s.commit(move q2_plan).is_some())
+
+    assert(s.snapshot_view().queue.len() == 2)
+    assert(s.snapshot_view().queue[0].attachments == slots2)
+    assert(s.snapshot_view().queue[1].attachments == slots3)
+
+    // 3. Promote second queued item to front -> order & attachment positions preserved!
+    let q2_id = s.snapshot_view().queue[1].id
+    let q1_id = s.snapshot_view().queue[0].id
+    let prom_plan = s.decide(viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 },
+        machine, target: t, intent: .Promote(.Some(q2_id)),
+    }, viz.contract.Timestamp { value: 5 })
+    assert(s.commit(move prom_plan).is_some())
+    assert(s.snapshot_view().queue[0].id == q2_id)
+    assert(s.snapshot_view().queue[0].attachments == slots3)
+
+    // 4. TakeBack q1 -> RecoveredPrompt preserves exact attachments and positions!
+    let tb_plan = s.decide(viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 6 },
+        machine, target: t, intent: .TakeBack(.Some(q1_id)),
+    }, viz.contract.Timestamp { value: 6 })
+    assert(s.commit(move tb_plan).is_some())
+    assert(s.snapshot_view().recovered.len() == 1)
+    assert(s.snapshot_view().recovered[0].attachments == slots2)
+
+    // 5. Complete active turn and dispatch promoted q2 -> new Turn and pending work preserve slots3!
+    s.advance(Finished { machine, target: t, id: op1 }, .Completed)?
+    assert(s.next_queued_work(t) == .Some(q2_id))
+    let dispatched = s.dispatch_queued(t, q2_id, viz.contract.Timestamp { value: 7 })?
+    assert(dispatched.attachments == slots3)
+    let work2 = s.work(dispatched.id)?
+    assert(work2.intent == .SendAttached { prompt: "second-q", attachments: slots3.clone() })
+
+    // 6. Referenced digests include b1, b2, and b3 across live turns + recovered.
+    let refs = s.referenced_blobs()
+    assert(refs.len() == 3)
+    assert(refs.contains(b1.digest))
+    assert(refs.contains(b2.digest))
+    assert(refs.contains(b3.digest))
+
+    // 7. Unknown blob (blobs_ok = false) or invalid digest is refused with .Invalid.
+    let missing_plan = s.decide(viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 7 },
+        machine, target: t,
+        intent: .QueueAttached { prompt: "missing", attachments: slots1.clone() },
+    }, viz.contract.Timestamp { value: 8 }, true, .None, .Missing)
+    assert(missing_plan.reply().result == .Refused(.Invalid))
+
+    let bad_slot = viz.contract.AttachmentSlot {
+        position: 0,
+        blob: viz.contract.BlobRef {
+            digest: viz.contract.BlobDigest { value: "bad" },
+            size_bytes: 3, mime: "text/plain", filename: "bad.txt",
+        },
+    }
+    let bad_plan = s.decide(viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 8 },
+        machine, target: t,
+        intent: .QueueAttached { prompt: "bad", attachments: [bad_slot] },
+    }, viz.contract.Timestamp { value: 9 })
+    assert(bad_plan.reply().result == .Refused(.Invalid))
+}

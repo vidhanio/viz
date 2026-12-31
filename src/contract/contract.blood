@@ -57,6 +57,8 @@ pub enum Intent {
     Select(AgentSelection)
     Send(str)
     Queue(str)
+    SendAttached { prompt: str, attachments: Vec<AttachmentSlot> }
+    QueueAttached { prompt: str, attachments: Vec<AttachmentSlot> }
     TakeBack(Option<QueueId>)
     Promote(Option<QueueId>)
     Stop(Operation)
@@ -126,6 +128,7 @@ pub struct Turn {
     pub diagnostic: str = ""
     pub id: Operation
     pub prompt: str
+    pub attachments: Vec<AttachmentSlot> = []
     pub revision: Revision
     pub accepted_at: Timestamp
 }

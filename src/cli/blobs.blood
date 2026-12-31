@@ -1,0 +1,177 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct BlobGetJson {
+    priv digest: str
+    priv size_bytes: u64
+    priv mime: str
+    priv filename: str
+    @std.Json(omit_empty) priv out: Option<str> = .None
+    @std.Json(omit_empty) priv data_base64: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct BlobGcJson {
+    priv removed: u64
+    priv retained: u64
+}
+
+@derive(Copy, Eq)
+priv struct Exit {
+    priv code: u8
+}
+
+priv fn report_blob_failure(err: viz.connection.BlobFailure, context: str) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .TooLarge => {
+            std.sys.Stdio.eprintln("$context: blob exceeds maximum size limit (${viz.client.DEFAULT_MAX_BLOB_BYTES} bytes)")
+            3
+        }
+        .EmptyInput => {
+            std.sys.Stdio.eprintln("$context: file is empty")
+            3
+        }
+        .NotFound => {
+            std.sys.Stdio.eprintln("$context: blob not found")
+            1
+        }
+        .DigestMismatch => {
+            std.sys.Stdio.eprintln("$context: stored blob digest verification failed")
+            1
+        }
+        .InvalidDigest => {
+            std.sys.Stdio.eprintln("$context: invalid SHA-256 digest")
+            2
+        }
+        .UnsupportedImage => {
+            std.sys.Stdio.eprintln("$context: unsupported image format")
+            3
+        }
+        .Io => {
+            std.sys.Stdio.eprintln("$context: server blob storage I/O error")
+            1
+        }
+        .Capacity => {
+            std.sys.Stdio.eprintln("$context: server busy or frame size limit exceeded")
+            3
+        }
+        .Lost => {
+            std.sys.Stdio.eprintln("connection lost while transferring blob")
+            4
+        }
+    }
+}
+
+/// Ingest each `--attach PATH` file into the server blob store in exact order.
+fn ingest_attachments(
+    paths: [AttachPathArg],
+    mut link: viz.connection.Connection,
+) -> viz.client.AttachmentBatch needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { Exit } {
+    let batch = viz.client.AttachmentBatch.new()
+    for i in 0..paths.len {
+        let path = paths[i].value
+        let info = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Stdio.eprintln("cannot attach '$path': file not found")
+                fail Exit { code: 1 }
+            }
+            _ => {
+                std.sys.Stdio.eprintln("cannot attach '$path': failed to stat file")
+                fail Exit { code: 1 }
+            }
+        }
+        if info.kind != .File {
+            std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
+            fail Exit { code: 1 }
+        }
+        if info.len == 0 {
+            std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
+            fail Exit { code: 3 }
+        }
+        if info.len > viz.client.DEFAULT_MAX_BLOB_BYTES {
+            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.client.DEFAULT_MAX_BLOB_BYTES} byte limit)")
+            fail Exit { code: 3 }
+        }
+        let bytes = std.sys.Fs.read(path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("cannot attach '$path': failed to read file")
+                fail Exit { code: 1 }
+            }
+        }
+        let name = std.path.file_name(path) catch { NotFound => path.clone() }
+        let stored = link.put_blob(move bytes, name, .None) catch {
+            err => {
+                let code = report_blob_failure(err, "cannot attach '$path'")
+                fail Exit { code }
+            }
+        }
+        batch.push(i, stored)
+    }
+    batch
+}
+
+fn blob_command(
+    command: BlobCommand,
+    mut link: viz.connection.Connection,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    match command {
+        .Get { digest, out, json } => {
+            let .Ok(parsed) = try viz.client.parse_blob_digest(digest.value) else {
+                std.sys.Stdio.eprintln("invalid blob digest '${digest.value}'")
+                return 2
+            }
+            let payload = link.get_blob(parsed) catch {
+                err => return report_blob_failure(err, "blob ${digest.value}")
+            }
+            match out {
+                .Some(dest) => {
+                    let wrote: Option<()> = try std.sys.Fs.write(dest.value, payload.bytes)
+                    if wrote.is_none() {
+                        std.sys.Stdio.eprintln("failed to write blob to '${dest.value}'")
+                        return 1
+                    }
+                    if json {
+                        let body = std.json.encode(BlobGetJson {
+                            digest: payload.info.digest.value.clone(),
+                            size_bytes: payload.info.size_bytes,
+                            mime: payload.info.mime.clone(),
+                            filename: payload.info.filename.clone(),
+                            out: .Some(dest.value.clone()),
+                        })
+                        std.sys.Stdio.write_out("$body\n")?
+                    } else {
+                        std.sys.Stdio.write_out("${payload.info.digest.value}  ${payload.info.size_bytes}  ${payload.info.mime}  ${dest.value}\n")?
+                    }
+                }
+                .None => {
+                    if json {
+                        let b64 = std.enc.base64_str(payload.bytes.view_of(), .Standard)
+                        let body = std.json.encode(BlobGetJson {
+                            digest: payload.info.digest.value.clone(),
+                            size_bytes: payload.info.size_bytes,
+                            mime: payload.info.mime.clone(),
+                            filename: payload.info.filename.clone(),
+                            data_base64: .Some(b64),
+                        })
+                        std.sys.Stdio.write_out("$body\n")?
+                    } else {
+                        std.sys.Stdio.write_out(payload.bytes.view_of())?
+                    }
+                }
+            }
+            0
+        }
+        .Gc { retention_ns, json } => {
+            let res = link.cleanup_blobs(retention_ns) catch {
+                err => return report_blob_failure(err, "blob gc")
+            }
+            if json {
+                let body = std.json.encode(BlobGcJson { removed: res.removed, retained: res.retained })
+                std.sys.Stdio.write_out("$body\n")?
+            } else {
+                std.sys.Stdio.write_out("removed ${res.removed}, retained ${res.retained}\n")?
+            }
+            0
+        }
+    }
+}

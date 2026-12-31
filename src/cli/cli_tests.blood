@@ -30,6 +30,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(stdout.contains("project"))
     assert(stdout.contains("thread"))
     assert(stdout.contains("timer"))
+    assert(stdout.contains("blob"))
     assert(stdout.contains("completions"))
     assert(stdout.contains("Examples:"))
     assert(stdout.contains("Exit codes:"))
@@ -47,7 +48,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer"] {
+    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer", "blob"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -561,4 +562,58 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     assert_usage_error(["timer", "cancel", "1", "--id", "0"])
     assert_usage_error(["timer", "cancel", "--id", "4"], caller)
     assert_usage_error(["timer", "add", "Check", "--in", "5m"], caller)
+}
+
+test "run and send support repeatable --attach preserving order, and blob get/gc parse and validate" {
+    for sub in ["get", "gc"] {
+        let res = parse(["blob", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz blob $sub"))
+    }
+
+    let .Run(.Run(run_args)) = parse(["run", "review these", "--attach", "/tmp/a.png", "--attach", "/tmp/b.txt", "--detach"]) else {
+        assert(false)
+        return
+    }
+    assert(run_args.prompt == .Text("review these"))
+    assert(run_args.detach)
+    assert(run_args.attachments == [AttachPathArg { value: "/tmp/a.png" }, AttachPathArg { value: "/tmp/b.txt" }])
+
+    let .Run(.Send { thread: send_t, prompt: send_p, attachments: send_atts, queue: send_q, .. }) = parse(["send", "3", "compare", "--attach", "first.png", "--attach", "second.log", "--attach", "first.png", "--queue"]) else {
+        assert(false)
+        return
+    }
+    assert(send_t == .Id(3))
+    assert(send_p == .Text("compare"))
+    assert(send_q)
+    assert(send_atts == [
+        AttachPathArg { value: "first.png" },
+        AttachPathArg { value: "second.log" },
+        AttachPathArg { value: "first.png" },
+    ])
+
+    assert_usage_error(["run", "hi", "--attach", ""])
+    assert_usage_error(["send", "1", "hi", "--attach", "   "])
+
+    let valid_digest = std.text.repeat("a", 64)
+    assert(parse(["blob", "get", valid_digest.clone()]) is .Run(.Blob(.Get {
+        digest: BlobDigestArg { value: d }, out: .None, json: false,
+    })) && d == valid_digest)
+    assert(parse(["blob", "get", valid_digest.clone(), "--out", "/tmp/out.png", "--json"]) is .Run(.Blob(.Get {
+        digest: BlobDigestArg { value: d2 }, out: .Some(AttachPathArg { value: "/tmp/out.png" }), json: true,
+    })) && d2 == valid_digest)
+
+    assert_usage_error(["blob", "get"])
+    assert_usage_error(["blob", "get", "not-a-digest"])
+    assert_usage_error(["blob", "get", std.text.repeat("A", 64)])
+    assert_usage_error(["blob", "get", valid_digest.clone(), "--out", ""])
+
+    assert(parse(["blob", "gc"]) is .Run(.Blob(.Gc { retention_ns: 86_400_000_000_000u64, json: false })))
+    assert(parse(["blob", "gc", "--json"]) is .Run(.Blob(.Gc { retention_ns: 86_400_000_000_000u64, json: true })))
+    assert(parse(["blob", "gc", "--retention", "0s", "--json"]) is .Run(.Blob(.Gc { retention_ns: 0u64, json: true })))
+    assert(parse(["blob", "gc", "--retention", "7d"]) is .Run(.Blob(.Gc { retention_ns: 604_800_000_000_000u64, json: false })))
+    assert(parse(["blob", "gc", "--retention", "1h30m"]) is .Run(.Blob(.Gc { retention_ns: 5_400_000_000_000u64, json: false })))
+
+    assert_usage_error(["blob", "gc", "--retention", "bad"])
+    assert_usage_error(["blob", "gc", "--retention", ""])
 }

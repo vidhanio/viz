@@ -273,11 +273,16 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .DispatchQueued(target, qid, turn, evicted, next_queue) => {
+            let work_intent: viz.contract.Intent = if turn.attachments.is_empty() {
+                .Send(turn.prompt.clone())
+            } else {
+                .SendAttached { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() }
+            }
             let work_cmd = viz.contract.Command {
                 id: turn.id,
                 machine: s.snapshot.machine,
                 target,
-                intent: .Send(turn.prompt.clone()),
+                intent: work_intent,
             }
             s.pending.insert(turn.id, work_cmd)
             let _ = s.started_queue.insert(qid)

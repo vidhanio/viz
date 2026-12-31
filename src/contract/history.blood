@@ -36,6 +36,7 @@ pub struct Entry {
     pub cursor: Cursor
     pub kind: Kind
     pub text: str
+    pub attachments: Vec<AttachmentSlot> = []
 }
 
 @derive(Eq, bind.Pack)

@@ -362,3 +362,71 @@ impl cli.Value for TzArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Non-empty local file path argument for `--attach` or `--out`.
+@derive(Eq)
+pub struct AttachPathArg { pub value: str }
+
+pub fn AttachPathArg.parse(text: str) -> AttachPathArg fails { cli.ValueError } {
+    if text.trim().is_empty() || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty file path", detail: "" }
+    }
+    AttachPathArg { value: text.clone() }
+}
+
+impl cli.Value for AttachPathArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        AttachPathArg.parse(last_text(move texts, "a non-empty file path")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Validated 64-character lowercase SHA-256 hex digest argument.
+@derive(Eq)
+pub struct BlobDigestArg { pub value: str }
+
+pub fn BlobDigestArg.parse(text: str) -> BlobDigestArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if !viz.client.is_valid_blob_digest(trimmed) {
+        fail cli.ValueError {
+            text: text.clone(),
+            expected: "a 64-character lowercase SHA-256 hex digest",
+            detail: "",
+        }
+    }
+    BlobDigestArg { value: trimmed }
+}
+
+impl cli.Value for BlobDigestArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        BlobDigestArg.parse(last_text(move texts, "a 64-character lowercase SHA-256 hex digest")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-negative retention duration argument (e.g. `0s`, `30m`, `24h`, `7d`).
+@derive(Copy, Eq)
+pub struct RetentionArg { pub nanos: u64 }
+
+pub fn RetentionArg.parse(text: str) -> RetentionArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    let expected = "a non-negative duration (e.g. 0s, 30m, 24h, 7d)"
+    if trimmed.is_empty() {
+        fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    if trimmed == "0" || trimmed == "0ms" || trimmed == "0s" || trimmed == "0m" || trimmed == "0h" || trimmed == "0d" {
+        return RetentionArg { nanos: 0u64 }
+    }
+    let dur = DurationArg.parse(trimmed)?
+    RetentionArg { nanos: dur.nanos }
+}
+
+impl cli.Value for RetentionArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        RetentionArg.parse(last_text(move texts, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
