@@ -5,7 +5,7 @@
 **Current status** — Phase 0, Phase 1 (1a–1d), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and Phase 2 rows **2a** and **2b** (ACP v1/v2 auto-negotiation & dynamic `configOptions`, multi-harness config/presets, discovery generation fencing, mid-turn model/effort selection, bounded warm-session LRU via `pkg/cache`, structured context handoff & lost-session recovery, exact `pkg/decimal` tree cost totals, subscription quota/pace tracking with `std.Redacted`, and `viz usage`/`harnesses`/`models`) are complete.
 Next: **Phase 2c** (steer by default & queue on request, stop a tree, background tools/notices/commands, permissions/forms/URL questions) through **2k**.
 
-See [AGENTS.md](AGENTS.md) for coding standards, [stories.md](stories.md) for named acceptance stories, and [plan-evidence.md](plan-evidence.md) for benchmarks and prior investigations.
+See [AGENTS.md](AGENTS.md) for coding standards and [plan-evidence.md](plan-evidence.md) for benchmarks and prior investigations.
 
 ---
 
@@ -89,7 +89,7 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
 
 ### Phase 2 · Remaining Headless Server, Client & CLI
 
-Ship each row as small verified commits (failing case → pure decision → adapter → client projection → CLI → isolated process test). Every row stays open until all its stories in [stories.md](stories.md) pass.
+Ship each row as small verified commits (failing case → pure decision → adapter → client projection → CLI → isolated process test) guided by architectural judgment and invariant proofs.
 
 | Row | Deliverable | Stdlib / Packages to Use | Required Demonstration |
 | --- | --- | --- | --- |

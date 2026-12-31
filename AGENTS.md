@@ -1,7 +1,7 @@
 # viz
 
 Never touch `~/.local/state/viz` or a running viz. Use isolated test data and private temporary paths (`VIZ_STATE`, `VIZ_CONFIG`).
-Do not write to `README.md` during the rebuild; keep [plan.md](plan.md) and [stories.md](stories.md) as the source of truth.
+Do not write to `README.md` during the rebuild; keep [plan.md](plan.md) as the source of truth.
 
 ## Blood Workflow
 
@@ -28,5 +28,5 @@ Follow conventional Blood (Rust-like type safety, Switchblade/Bloodshot modulari
 2. **Sans-I/O two-phase core.** `viz.contract`, `viz.server`, `viz.client`, and `pkg/acp` stay `caps: []` with zero FFI and zero host services (enforced by [tools/check-boundaries.py](tools/check-boundaries.py)). All state transitions follow `decide`/`plan` (pure, version-checked, zero `State.clone()`) → persist → `commit`. Expose `view` borrows (`snapshot_view`) on read paths; never block pure decisions or transactions behind subprocess, Git, ACP, or network I/O.
 3. **Strict relational SQLite.** Keep one persistent `sql.sqlite.Open` layer per locked runtime lifetime (`StoreLock` → `sql.sqlite.Open` → socket; teardown in reverse), `needs { sql.Db }`, `sql.migrate`, `STRICT` tables with `CHECK` constraints and partial unique indexes, FTS5 search, and real normalized columns—no JSON blobs for structured domain data.
 4. **Small, cohesive modules.** Keep files focused (~100–250 lines) with one clear responsibility per file (`schema`/`parse`/`cli`, `transport`/`codec`, `journal`/`store`/`history`/`session`). Prefer borrowing (`view`, `get_view`, `view_of`) and `move` over `.clone()`.
-5. **Agent-native CLI.** Primary target/prompt positional; all modifiers/scopes/pagination as `--flags`; universal `--json`; stdout strictly data, stderr strictly diagnostics; auto-assigned IDs with optional `--id`; `VIZ_THREAD` injected into ACP workers and parsed once at `app/main.blood` (auto-parent on `run`/`thread create`, default target on read-only `show`, explicit `THREAD` required on mutating/destructive commands).
+5. **Agent-native CLI.** Primary target/prompt positional; all modifiers/scopes/pagination as `--flags`; universal `--json`; stdout strictly data, stderr strictly diagnostics; server-assigned IDs only (no `--id`); `VIZ_THREAD` injected into ACP workers and parsed once at `app/main.blood` (auto-parent on `run`/`thread create`, default target on read-only `show`, explicit `THREAD` required on mutating/destructive commands).
 6. **Prove invariants.** Use `verify.Model`/`Sut`/`ReachTracker`/`breaks` and `verify.property` for pure rules, deterministic replay in `tools/lab`, `sql.sqlite.Memory` + `std.sys.{MemFs,Clock.Fixed,Random.Fixed}` for fast adapter tests, and isolated real-process checks in `tools/process-tests.py`.
