@@ -8,38 +8,123 @@ pub enum Progress {
     Interrupted(str)
 }
 
-// A send can be claimed only once. Its operation ID is also its generation.
-pub fn State.advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
-    let cmd = s.work(owner.id)?
-    if !s.attempted(owner.id) || cmd.target != owner.target || cmd.machine != owner.machine { fail NotFound {} }
-    let terminal = false
-    for turn in mut s.snapshot.turns {
+priv enum DeliveryAction {
+    Attempt(viz.contract.Operation, viz.contract.Command)
+    Finish(Finished)
+    Advance(Finished, Progress)
+}
+
+pub struct DeliveryPlan {
+    priv version: Version
+    priv action: DeliveryAction
+}
+
+pub fn DeliveryPlan.version(p: DeliveryPlan) -> u64 {
+    p.version.number
+}
+
+pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.contract.Command> {
+    match p.action {
+        .Attempt(_, cmd) => .Some(cmd.clone())
+        .Finish(_) | .Advance(_, _) => .None
+    }
+}
+
+priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
+    if !s.attempted.contains(owner.id) { fail NotFound {} }
+    let .Some(work) = s.pending.get_view(owner.id) else { fail NotFound {} }
+    if work.machine != owner.machine || work.target != owner.target { fail NotFound {} }
+}
+
+pub fn State.plan_attempt(s: State, id: viz.contract.Operation) -> DeliveryPlan fails { NotFound } {
+    let cmd = s.work(id)?
+    if s.attempted.contains(id) { fail NotFound {} }
+    DeliveryPlan { version: read_version(s), action: .Attempt(id, cmd) }
+}
+
+pub fn State.plan_finish(s: State, done: Finished) -> DeliveryPlan fails { NotFound } {
+    s.check_owner(done)?
+    DeliveryPlan { version: read_version(s), action: .Finish(done) }
+}
+
+pub fn State.plan_advance(s: State, owner: Finished, change: Progress) -> DeliveryPlan fails { NotFound } {
+    s.check_owner(owner)?
+    for turn in s.snapshot.turns {
         if turn.id != owner.id { continue }
         match change {
             .Started => {
                 if turn.status != .Accepted { fail NotFound {} }
-                turn.status = .Running
             }
             .Chunk(text) => {
-                if !(turn.status is .Running | .Stopping) || text.is_empty() || turn.output.len() + text.len() > viz.contract.MAX_OUTPUT { fail NotFound {} }
-                turn.output.push(text)
+                if !(turn.status is .Running | .Stopping) || text.is_empty() { fail NotFound {} }
+                if turn.output.len() > viz.contract.MAX_OUTPUT || text.len() > viz.contract.MAX_OUTPUT - turn.output.len() {
+                    fail NotFound {}
+                }
             }
             .Completed | .Cancelled => {
                 if !(turn.status is .Running | .Stopping) { fail NotFound {} }
-                turn.status = if change is .Completed { .Completed } else { .Cancelled }
-                terminal = true
             }
             .Interrupted(reason) => {
                 if reason.len() > viz.contract.MAX_DIAGNOSTIC { fail NotFound {} }
-                turn.status = .Interrupted
-                turn.diagnostic = reason.clone()
-                terminal = true
             }
         }
         break
+    } else {
+        fail NotFound {}
     }
-    s.snapshot.revision += 1
-    if terminal { s.finish(owner) } else { s.version += 1 }
+    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone()) }
+}
+
+// A stale delivery plan mutates nothing. Re-read the current state and plan again.
+pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
+    if read_version(s) != plan.version { return false }
+    let DeliveryPlan { action, .. } = move plan
+    match move action {
+        .Attempt(id, _) => {
+            let _ = s.attempted.insert(id)
+            s.version += 1
+        }
+        .Finish(done) => {
+            let _ = s.pending.remove(done.id)
+            s.version += 1
+        }
+        .Advance(owner, change) => {
+            let terminal = false
+            for turn in mut s.snapshot.turns {
+                if turn.id != owner.id { continue }
+                match move change {
+                    .Started => turn.status = .Running
+                    .Chunk(text) => turn.output.push(text)
+                    .Completed => {
+                        turn.status = .Completed
+                        terminal = true
+                    }
+                    .Cancelled => {
+                        turn.status = .Cancelled
+                        terminal = true
+                    }
+                    .Interrupted(reason) => {
+                        turn.status = .Interrupted
+                        turn.diagnostic = move reason
+                        terminal = true
+                    }
+                }
+                break
+            }
+            s.snapshot.revision += 1
+            if terminal {
+                let _ = s.pending.remove(owner.id)
+            }
+            s.version += 1
+        }
+    }
+    true
+}
+
+// A send can be claimed only once. Its operation ID is also its generation.
+pub fn State.advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
 }
 
 pub fn State.next_work(s: State, target: viz.contract.Target) -> Option<viz.contract.Operation> {

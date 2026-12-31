@@ -1,0 +1,137 @@
+namespace viz.transport
+
+priv const MAGIC: [u8; 3] = b"VIZ"
+priv const MAX_NAME: u64 = 128
+priv const MAX_TERM: u64 = 256
+
+@derive(Copy, bind.Pack)
+priv struct WireTarget { project: u64, thread: u64 }
+
+@derive(Copy, bind.Pack)
+priv struct WireOp { session: u64, sequence: u64 }
+
+@derive(Copy, bind.Pack)
+priv enum WireStatus { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
+
+@derive(Copy, bind.Pack)
+priv enum WireDirection { Before, After, At, Turn }
+
+@derive(Copy, bind.Pack)
+priv enum WireKind { Prompt, Assistant, State(WireStatus) }
+
+@derive(Copy, bind.Pack)
+priv enum WireRefusal {
+    WrongMachine, AlreadyCreated, UnknownThread, OperationConflict, NotRunning,
+    Invalid, Busy, Archived, HasChildren, Capacity,
+}
+
+@derive(Copy, bind.Pack)
+priv enum WireDecision { Accepted(u64), Refused(WireRefusal) }
+
+@derive(bind.Pack)
+priv enum WireEdit {
+    NewProject(str, str), Start(str, u64), Rename(str), Move(str), Archive, Restore, Delete(u64),
+}
+
+@derive(bind.Pack)
+priv enum WireIntent { Create, Send(str), Stop(WireOp), Edit(WireEdit) }
+
+@derive(bind.Pack)
+priv struct WireCommand { id: WireOp, machine: u64, target: WireTarget, intent: WireIntent }
+
+@derive(bind.Pack)
+priv struct WireTurn {
+    target: WireTarget, revision: u64, status: WireStatus, output: str, diagnostic: str,
+    id: WireOp, accepted_at: u64, prompt: str,
+}
+
+@derive(bind.Pack)
+priv struct WireWorkspace { id: u64, name: str, cwd: str }
+
+@derive(bind.Pack)
+priv struct WireConversation { target: WireTarget, title: str, cwd: str, parent: u64, archived: bool }
+
+@derive(bind.Pack)
+priv struct WireCatalog { projects: Vec<WireWorkspace>, threads: Vec<WireConversation> }
+
+@derive(bind.Pack)
+priv struct WireQuery { scope: WireTarget, term: str, direction: WireDirection, cursor: u64, limit: u64 }
+
+@derive(bind.Pack)
+priv struct WireEntry {
+    target: WireTarget, project_name: str, title: str, turn: u64, entry: u64,
+    cursor: u64, kind: WireKind, text: str,
+}
+
+@derive(bind.Pack)
+priv struct WirePage { revision: u64, entries: Vec<WireEntry> }
+
+@derive(bind.Pack)
+priv struct WireReply { command: WireCommand, result: WireDecision }
+
+@derive(bind.Pack)
+priv struct WireSnapshot { machine: u64, revision: u64, catalog: WireCatalog, turns: Vec<WireTurn> }
+
+@derive(bind.Pack)
+priv struct WireUpdate {
+    machine: u64, revision: u64, target: WireTarget,
+    evicted: Option<WireOp>, turn: Option<WireTurn>, catalog: Option<WireCatalog>,
+}
+
+@derive(bind.Pack)
+priv enum WireMessage {
+    Hello(u64), Subscribe, Next, Read(WireQuery), Submit(WireCommand),
+    Welcome(u64, u64), Incompatible, Busy, Limit, Idle,
+    Page(WirePage), Reply(WireReply), Snapshot(WireSnapshot), Event(WireUpdate),
+}
+
+priv fn check_len(text: str, limit: u64 = MAX_PROMPT) fails { Error } {
+    if text.len() > limit { fail .Limit }
+}
+
+priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
+    match cmd.intent {
+        .Create | .Stop(_) => {}
+        .Send(text) => check_len(text)?
+        .Edit(.NewProject(name, cwd)) => { check_len(name)?; check_len(cwd)? }
+        .Edit(.Start(title, _)) => check_len(title)?
+        .Edit(.Rename(name)) => check_len(name)?
+        .Edit(.Move(cwd)) => check_len(cwd)?
+        .Edit(.Archive | .Restore | .Delete(_)) => {}
+    }
+}
+
+priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
+    check_len(t.output, viz.contract.MAX_OUTPUT)?
+    check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
+    check_len(t.prompt)?
+}
+
+priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
+    if c.projects.len() > MAX_THREADS || c.threads.len() > MAX_THREADS { fail .Limit }
+    for p in c.projects { check_len(p.name, MAX_NAME)?; check_len(p.cwd)? }
+    for t in c.threads { check_len(t.title, MAX_NAME)?; check_len(t.cwd)? }
+}
+
+priv fn validate(msg: Message) fails { Error } {
+    match msg {
+        .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
+        .Ask(.Submit(cmd)) => validate_command(cmd)?
+        .Answer(.Reply(reply)) => validate_command(reply.command)?
+        .Answer(.Page(page)) => {
+            if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
+            for e in page.entries { check_len(e.project_name, MAX_NAME)?; check_len(e.title, MAX_NAME)?; check_len(e.text)? }
+        }
+        .Answer(.Snapshot(s)) => {
+            if s.turns.len() > MAX_TURNS { fail .Limit }
+            validate_catalog(s.catalog)?
+            for t in s.turns { validate_turn(t)? }
+        }
+        .Answer(.Event(e)) => {
+            if e.revision == 0 { fail .Malformed }
+            if e.catalog is .Some(c) { validate_catalog(c)? }
+            if e.turn is .Some(t) { validate_turn(t)? }
+        }
+        _ => {}
+    }
+}

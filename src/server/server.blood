@@ -22,6 +22,10 @@ pub fn State.snapshot(s: State) -> viz.contract.Snapshot {
     s.snapshot.clone()
 }
 
+pub fn State.snapshot_view(s: State) -> view viz.contract.Snapshot from { s } {
+    s.snapshot
+}
+
 pub fn State.pending_count(s: State) -> u64 {
     s.pending.len()
 }
@@ -36,7 +40,7 @@ priv struct Version {
     priv number: u64
 }
 
-priv fn State.read_version(s: State) -> Version {
+priv fn read_version(s: State) -> Version {
     Version { machine: s.snapshot.machine, number: s.version }
 }
 
@@ -76,7 +80,7 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Op
 }
 
 pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory_ok: bool = true) -> Plan {
-    let version = s.read_version()
+    let version = read_version(s)
     if s.receipts.lookup(command.id) is .Some(original) {
         if original.command == command {
             return Plan { version, record: false, reply: original }
@@ -122,7 +126,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
 
 // A stale plan publishes nothing. Read the current facts and decide again.
 pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
-    if s.read_version() != plan.version { return .None }
+    if read_version(s) != plan.version { return .None }
     if plan.record {
         s.version += 1
         s.receipts.insert(plan.reply.command.id, plan.reply.clone())
@@ -157,11 +161,8 @@ pub struct Finished {
 }
 
 pub fn State.finish(mut s: State, done: Finished) {
-    if !s.attempted.contains(done.id) { return }
-    let .Some(work) = s.pending.lookup(done.id) else { return }
-    if work.machine != done.machine || work.target != done.target { return }
-    let _ = s.pending.remove(done.id)
-    s.version += 1
+    let .Ok(plan) = try s.plan_finish(done) else { return }
+    let _ = s.commit_delivery(move plan)
 }
 
 pub fn State.version(s: State) -> u64 {
@@ -171,9 +172,9 @@ pub fn State.version(s: State) -> u64 {
 // Claim before leaving the server. A crash after this point needs
 // reconciliation with the external system, never an automatic redelivery.
 pub fn State.attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
-    let cmd = s.work(id)?
-    if !s.attempted.insert(id) { fail NotFound {} }
-    s.version += 1
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
     cmd
 }
 

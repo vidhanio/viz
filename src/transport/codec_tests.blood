@@ -6,14 +6,6 @@ priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
     assert(decode(frame.view_of()[4..frame.len()])? == msg)
 }
 
-priv fn pack_body(wire: WireMessage) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(MAGIC)
-    b.push_byte(VERSION.to_u8())
-    b.with_vec { mut v => bind.Pack.pack(wire, mut v.items) }
-    b
-}
-
 test "bad header, tags, incomplete fields and trailing bytes are malformed" {
     assert((try decode([])) is .Err(.Malformed))
     assert((try decode([0, 0, 0, 0])) is .Err(.Malformed))
