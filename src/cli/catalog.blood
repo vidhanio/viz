@@ -17,6 +17,8 @@ priv struct Thread {
     priv archived: bool
     priv cwd: str
     priv inherits: bool
+    priv next: SelectionJson
+    priv active: Option<SelectionJson>
 }
 
 @derive(std.Json)
@@ -49,8 +51,22 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
     for t in catalog.threads {
         if project_id != 0 && !scope.includes(t.target) { continue }
         let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0 }
+        let next = SelectionJson {
+            harness: if t.next_selection.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+            model: if t.next_selection.model is .Some(m) { .Some(m.value.clone()) } else { .None },
+            effort: if t.next_selection.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+        }
+        let active: Option<SelectionJson> = if t.active_selection is .Some(s) {
+            .Some(SelectionJson {
+                harness: if s.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+                model: if s.model is .Some(m) { .Some(m.value.clone()) } else { .None },
+                effort: if s.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+            })
+        } else {
+            .None
+        }
         threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
-            parent: parent_num, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+            parent: parent_num, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty(), next, active })
     }
     threads
 }
@@ -90,7 +106,18 @@ priv fn write_thread_row(mut out: std.io.StdoutWriter, c: viz.client.Client, t: 
     for _ in 0..depth { out.write_str("  ")? }
     let proj = project_name_of(c, t.project)
     let state = if t.archived { " [archived]" } else { "" }
-    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$state\n")?
+    let active_tag = if t.active is .Some(a) {
+        let label = format_selection(a)
+        if label.is_empty() { "" } else { " [active: $label]" }
+    } else {
+        ""
+    }
+    let next_tag = if selection_is_empty(t.next) {
+        ""
+    } else {
+        " [next: ${format_selection(t.next)}]"
+    }
+    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$active_tag$next_tag$state\n")?
 }
 
 priv fn write_tree_branch(mut out: std.io.StdoutWriter, c: viz.client.Client, threads: Vec<Thread>, parent_id: u64, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -220,6 +247,7 @@ fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio 
 fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let prompt = read_prompt(args.prompt)?
     let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, args.id, mut link, mut c)?
+    apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)
     let cmd = c.send(created, prompt)
     link.perform(mut c, cmd)?
@@ -284,14 +312,24 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
             let scope = c.locate(target_ref.as_key(), false)?
             write_threads(c, scope.project.value, scope.thread.value, false, true, json)?
         }
-        .Create { project, parent, id, json, title, .. } => {
+        .Create { project, parent, id, harness, model, effort, preset, json, title, .. } => {
             let (project_id, thread_id) = create_thread_target(project, title, parent, id, mut link, mut c)?
+            apply_selection(project_id, thread_id, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
             if json {
                 let items = thread_records(c, project_id, thread_id)
                 if items.is_empty() { fail .Lost }
                 std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
             } else {
                 std.sys.Stdio.write_out("$thread_id\n")?
+            }
+        }
+        .Set { harness, model, effort, preset, json, thread } => {
+            let t = c.locate(thread.as_key())?
+            apply_selection(t.project.value, t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
+            if json {
+                let items = thread_records(c, t.project.value, t.thread.value)
+                if items.is_empty() { fail .Lost }
+                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
             }
         }
         .Rename { thread, title } => {

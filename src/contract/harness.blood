@@ -1,0 +1,108 @@
+namespace viz.contract
+
+pub const MAX_HARNESSES: u64 = 32
+pub const MAX_PRESETS: u64 = 32
+pub const MAX_MODELS: u64 = 32
+pub const MAX_EFFORTS: u64 = 32
+pub const MAX_AGENT_NAME: u64 = 128
+
+@derive(Eq, Ord, Hash)
+pub struct HarnessName { pub value: str }
+
+@derive(Eq, Ord, Hash)
+pub struct PresetName { pub value: str }
+
+@derive(Eq, Ord, Hash)
+pub struct ModelName { pub value: str }
+
+@derive(Eq, Ord, Hash)
+pub struct EffortLevel { pub value: str }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ProbeGen { pub value: u64 }
+
+@derive(Eq)
+pub struct AgentSelection {
+    pub harness: Option<HarnessName> = .None
+    pub model: Option<ModelName> = .None
+    pub effort: Option<EffortLevel> = .None
+}
+
+pub fn AgentSelection.is_empty(sel: AgentSelection) -> bool {
+    sel.harness.is_none() && sel.model.is_none() && sel.effort.is_none()
+}
+
+/// Overlay `over` fields onto `base`; fields set in `over` replace `base`.
+pub fn AgentSelection.merge(base: AgentSelection, over: AgentSelection) -> AgentSelection {
+    AgentSelection {
+        harness: if over.harness.is_some() { over.harness.clone() } else { base.harness.clone() },
+        model: if over.model.is_some() { over.model.clone() } else { base.model.clone() },
+        effort: if over.effort.is_some() { over.effort.clone() } else { base.effort.clone() },
+    }
+}
+
+@derive(Eq)
+pub struct HarnessSpec {
+    pub name: HarnessName
+    pub acp_version: u64 = 1
+    pub models: Vec<ModelName> = []
+    pub efforts: Vec<EffortLevel> = []
+    pub default_model: Option<ModelName> = .None
+    pub default_effort: Option<EffortLevel> = .None
+    pub available: bool = true
+    pub generation: ProbeGen = ProbeGen { value: 0 }
+}
+
+@derive(Eq)
+pub struct PresetSpec {
+    pub name: PresetName
+    pub selection: AgentSelection
+}
+
+@derive(Eq)
+pub struct AgentCatalog {
+    pub default_harness: Option<HarnessName> = .None
+    pub harnesses: Vec<HarnessSpec> = []
+    pub presets: Vec<PresetSpec> = []
+}
+
+pub fn AgentCatalog.find_harness(c: AgentCatalog, name: HarnessName) -> Option<HarnessSpec> {
+    for h in c.harnesses {
+        if h.name == name { return .Some(h.clone()) }
+    }
+    .None
+}
+
+pub fn AgentCatalog.find_preset(c: AgentCatalog, name: PresetName) -> Option<PresetSpec> {
+    for p in c.presets {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn AgentCatalog.effective_harness(c: AgentCatalog, sel: AgentSelection) -> Option<HarnessName> {
+    if sel.harness is .Some(h) { return .Some(h.clone()) }
+    if c.default_harness is .Some(h) { return .Some(h.clone()) }
+    if !c.harnesses.is_empty() { return .Some(c.harnesses[0].name.clone()) }
+    .None
+}
+
+pub fn AgentCatalog.effective_selection(c: AgentCatalog, sel: AgentSelection) -> AgentSelection {
+    let harness = c.effective_harness(sel)
+    let spec: Option<HarnessSpec> = if harness is .Some(h) { c.find_harness(h) } else { .None }
+    let model: Option<ModelName> = if sel.model.is_some() {
+        sel.model.clone()
+    } else if spec is .Some(h) {
+        h.default_model.clone()
+    } else {
+        .None
+    }
+    let effort: Option<EffortLevel> = if sel.effort.is_some() {
+        sel.effort.clone()
+    } else if spec is .Some(h) {
+        h.default_effort.clone()
+    } else {
+        .None
+    }
+    AgentSelection { harness, model, effort }
+}

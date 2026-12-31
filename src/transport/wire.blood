@@ -29,8 +29,40 @@ priv enum WireRefusal {
 priv enum WireDecision { Accepted(u64), Refused(WireRefusal) }
 
 @derive(bind.Pack)
+priv struct WireSelection {
+    harness: Option<str>,
+    model: Option<str>,
+    effort: Option<str>,
+}
+
+@derive(bind.Pack)
+priv struct WireHarness {
+    name: str,
+    acp_version: u64,
+    models: Vec<str>,
+    efforts: Vec<str>,
+    default_model: Option<str>,
+    default_effort: Option<str>,
+    available: bool,
+    generation: u64,
+}
+
+@derive(bind.Pack)
+priv struct WirePreset {
+    name: str,
+    selection: WireSelection,
+}
+
+@derive(bind.Pack)
+priv struct WireAgentCatalog {
+    default_harness: Option<str>,
+    harnesses: Vec<WireHarness>,
+    presets: Vec<WirePreset>,
+}
+
+@derive(bind.Pack)
 priv enum WireEdit {
-    NewProject(str, str), Start(str, u64), Rename(str), Move(str), Archive, Restore, Delete(u64),
+    NewProject(str, str), Start(str, u64), Rename(str), Move(str), Select(WireSelection), Archive, Restore, Delete(u64),
 }
 
 @derive(bind.Pack)
@@ -49,7 +81,15 @@ priv struct WireTurn {
 priv struct WireWorkspace { id: u64, name: str, cwd: str }
 
 @derive(bind.Pack)
-priv struct WireConversation { target: WireTarget, title: str, cwd: str, parent: u64, archived: bool }
+priv struct WireConversation {
+    target: WireTarget,
+    title: str,
+    cwd: str,
+    parent: u64,
+    archived: bool,
+    next_selection: WireSelection,
+    active_selection: Option<WireSelection>,
+}
 
 @derive(bind.Pack)
 priv struct WireCatalog { projects: Vec<WireWorkspace>, threads: Vec<WireConversation> }
@@ -70,12 +110,19 @@ priv struct WirePage { revision: u64, entries: Vec<WireEntry> }
 priv struct WireReply { command: WireCommand, result: WireDecision, allocated: Option<WireTarget> }
 
 @derive(bind.Pack)
-priv struct WireSnapshot { machine: u64, revision: u64, catalog: WireCatalog, turns: Vec<WireTurn> }
+priv struct WireSnapshot {
+    machine: u64,
+    revision: u64,
+    catalog: WireCatalog,
+    agents: WireAgentCatalog,
+    turns: Vec<WireTurn>,
+}
 
 @derive(bind.Pack)
 priv struct WireUpdate {
     machine: u64, revision: u64, target: WireTarget,
     evicted: Option<WireOp>, turn: Option<WireTurn>, catalog: Option<WireCatalog>,
+    agents: Option<WireAgentCatalog>,
 }
 
 @derive(bind.Pack)
@@ -89,6 +136,33 @@ priv fn check_len(text: str, limit: u64 = MAX_PROMPT) fails { Error } {
     if text.len() > limit { fail .Limit }
 }
 
+priv fn validate_selection(sel: viz.contract.AgentSelection) fails { Error } {
+    if sel.harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
+    if sel.model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+    if sel.effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
+}
+
+priv fn validate_agents(agents: viz.contract.AgentCatalog) fails { Error } {
+    if agents.default_harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
+    if agents.harnesses.len() > viz.contract.MAX_HARNESSES || agents.presets.len() > viz.contract.MAX_PRESETS {
+        fail .Limit
+    }
+    for h in agents.harnesses {
+        check_len(h.name.value, viz.contract.MAX_AGENT_NAME)?
+        if h.models.len() > viz.contract.MAX_MODELS || h.efforts.len() > viz.contract.MAX_EFFORTS {
+            fail .Limit
+        }
+        for m in h.models { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+        for e in h.efforts { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
+        if h.default_model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
+        if h.default_effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
+    }
+    for p in agents.presets {
+        check_len(p.name.value, viz.contract.MAX_AGENT_NAME)?
+        validate_selection(p.selection)?
+    }
+}
+
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     match cmd.intent {
         .Create | .Stop(_) => {}
@@ -97,6 +171,7 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
         .Edit(.Start(title, _)) => check_len(title)?
         .Edit(.Rename(name)) => check_len(name)?
         .Edit(.Move(cwd)) => check_len(cwd)?
+        .Edit(.Select(sel)) => validate_selection(sel)?
         .Edit(.Archive | .Restore | .Delete(_)) => {}
     }
 }
@@ -110,7 +185,12 @@ priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
 priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
     if c.projects.len() > MAX_THREADS || c.threads.len() > MAX_THREADS { fail .Limit }
     for p in c.projects { check_len(p.name, MAX_NAME)?; check_len(p.cwd)? }
-    for t in c.threads { check_len(t.title, MAX_NAME)?; check_len(t.cwd)? }
+    for t in c.threads {
+        check_len(t.title, MAX_NAME)?
+        check_len(t.cwd)?
+        validate_selection(t.next_selection)?
+        if t.active_selection is .Some(sel) { validate_selection(sel)? }
+    }
 }
 
 priv fn validate(msg: Message) fails { Error } {
@@ -125,11 +205,13 @@ priv fn validate(msg: Message) fails { Error } {
         .Answer(.Snapshot(s)) => {
             if s.turns.len() > MAX_TURNS { fail .Limit }
             validate_catalog(s.catalog)?
+            validate_agents(s.agents)?
             for t in s.turns { validate_turn(t)? }
         }
         .Answer(.Event(e)) => {
             if e.revision.value == 0 { fail .Malformed }
             if e.catalog is .Some(c) { validate_catalog(c)? }
+            if e.agents is .Some(a) { validate_agents(a)? }
             if e.turn is .Some(t) { validate_turn(t)? }
         }
         _ => {}

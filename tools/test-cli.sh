@@ -11,7 +11,7 @@ target/bin/viz --help >"$out" 2>"$err"
 grep -Fq 'Usage: viz' "$out"
 grep -Fq 'Examples:' "$out"
 grep -Fq 'Exit codes:' "$out"
-for cmd in run send stop show search list project thread completions; do
+for cmd in run send stop show search list harnesses models project thread completions; do
     grep -Fq "$cmd" "$out"
 done
 test ! -s "$err"

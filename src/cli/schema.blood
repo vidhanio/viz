@@ -10,6 +10,9 @@ Examples:
   viz show 1 --limit 12
   viz search "timeout" --project local --json
   viz list --tree
+  viz harnesses --json
+  viz models --harness alpha
+  viz thread set 1 --model m2 --effort high
 
 Exit codes:
   0  ok
@@ -41,6 +44,14 @@ pub enum Action {
         root: bool
         @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
         id: Option<PositiveId>
+        @cli.Command(value_name: "NAME", help: "Harness name for this thread")
+        harness: Option<AgentNameArg>
+        @cli.Command(value_name: "MODEL", help: "Model name for this thread")
+        model: Option<AgentNameArg>
+        @cli.Command(value_name: "EFFORT", help: "Effort level for this thread")
+        effort: Option<AgentNameArg>
+        @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
+        preset: Option<AgentNameArg>
         @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
         stdin: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
@@ -107,6 +118,18 @@ pub enum Action {
         @cli.Command(help: "Include archived threads in human-readable output")
         archived: bool
         @cli.Command(help: "Emit all threads in scope as a JSON array")
+        json: bool
+    }
+    /// List configured harnesses and presets.
+    Harnesses {
+        @cli.Command(help: "Emit harnesses and presets as JSON")
+        json: bool
+    }
+    /// List available models and supported efforts.
+    Models {
+        @cli.Command(value_name: "NAME", help: "Filter models to one harness")
+        harness: Option<AgentNameArg>
+        @cli.Command(help: "Emit models and efforts as JSON")
         json: bool
     }
     /// Manage projects and their leads.
@@ -197,6 +220,14 @@ pub enum ThreadAction {
         root: bool
         @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
         id: Option<PositiveId>
+        @cli.Command(value_name: "NAME", help: "Harness name for this thread")
+        harness: Option<AgentNameArg>
+        @cli.Command(value_name: "MODEL", help: "Model name for this thread")
+        model: Option<AgentNameArg>
+        @cli.Command(value_name: "EFFORT", help: "Effort level for this thread")
+        effort: Option<AgentNameArg>
+        @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
+        preset: Option<AgentNameArg>
         @cli.Command(help: "Emit the created thread as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
@@ -231,6 +262,21 @@ pub enum ThreadAction {
         dir: Option<DirArg>
         @cli.Command(conflicts: "dir", help: "Inherit the project's working directory")
         inherit: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+    /// Update a thread's next-turn harness, model, or effort.
+    Set {
+        @cli.Command(value_name: "NAME", help: "Harness name for the next turn")
+        harness: Option<AgentNameArg>
+        @cli.Command(value_name: "MODEL", help: "Model name for the next turn")
+        model: Option<AgentNameArg>
+        @cli.Command(value_name: "EFFORT", help: "Effort level for the next turn")
+        effort: Option<AgentNameArg>
+        @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
+        preset: Option<AgentNameArg>
+        @cli.Command(help: "Emit the updated thread as a JSON object")
+        json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }

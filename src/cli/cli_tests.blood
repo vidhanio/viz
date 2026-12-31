@@ -88,17 +88,24 @@ test "run supports prompt, stdin dash, --stdin, flags, --detach, --json, and con
         title: .None
         parent: .None
         id: .None
+        selection: SelectionArgs {}
         root: false
         detach: false
         json: false
     })))
 
-    assert(parse(["run", "explain", "--project", "Atlas", "--title", "Ask", "--parent", "Root", "--id", "12", "--detach", "--json"]) is .Run(.Run(RunArgs {
+    assert(parse(["run", "explain", "--project", "Atlas", "--title", "Ask", "--parent", "Root", "--id", "12", "--harness", "alpha", "--model", "m1", "--effort", "high", "--as", "fast", "--detach", "--json"]) is .Run(.Run(RunArgs {
         prompt: .Text("explain")
         project: .Some(.Name("Atlas"))
         title: .Some("Ask")
         parent: .Some(.Name("Root"))
         id: .Some(PositiveId { value: 12 })
+        selection: SelectionArgs {
+            harness: .Some(AgentNameArg { value: "alpha" })
+            model: .Some(AgentNameArg { value: "m1" })
+            effort: .Some(AgentNameArg { value: "high" })
+            preset: .Some(AgentNameArg { value: "fast" })
+        }
         root: false
         detach: true
         json: true
@@ -201,13 +208,17 @@ test "project and thread catalog subcommands use flags and enforce conflicts" {
     assert_usage_error(["project", "delete", "2", "--confirm"])
     assert_usage_error(["project", "delete", "2", "--confirm", ""])
 
-    assert(parse(["thread", "create"]) is .Run(.Thread(.Create { title: .None, project: .None, parent: .None, root: false, id: .None, json: false })))
-    assert(parse(["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--id", "5", "--json"]) is .Run(.Thread(.Create {
+    assert(parse(["thread", "create"]) is .Run(.Thread(.Create { title: .None, project: .None, parent: .None, root: false, id: .None, harness: .None, model: .None, effort: .None, preset: .None, json: false })))
+    assert(parse(["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--id", "5", "--as", "fast", "--json"]) is .Run(.Thread(.Create {
         title: .Some("Child")
         project: .Some(.Name("Atlas"))
         parent: .Some(.Name("Parent"))
         root: false
         id: .Some(PositiveId { value: 5 })
+        harness: .None
+        model: .None
+        effort: .None
+        preset: .Some(AgentNameArg { value: "fast" })
         json: true
     })))
     assert(parse(["thread", "list", "--project", "Atlas", "--tree", "--json"]) is .Run(.Thread(.List { project: .Some(.Name("Atlas")), tree: true, json: true })))
@@ -288,9 +299,39 @@ test "VIZ_THREAD sets safe defaults on run, thread create, and show while requir
     // Mutating and destructive commands strictly require explicit THREAD even with VIZ_THREAD set.
     assert_usage_error(["send", "--stdin"], caller)
     assert_usage_error(["stop"], caller)
+    assert_usage_error(["thread", "set", "--model", "m1"], caller)
     assert_usage_error(["thread", "delete"], caller)
     assert_usage_error(["thread", "archive"], caller)
     assert_usage_error(["thread", "restore"], caller)
     assert_usage_error(["thread", "move", "--inherit"], caller)
     assert_usage_error(["thread", "rename"], caller)
+}
+
+test "harnesses, models, and thread set parse flags and enforce validation" {
+    assert(parse(["harnesses"]) is .Run(.Harnesses { json: false }))
+    assert(parse(["harnesses", "--json"]) is .Run(.Harnesses { json: true }))
+    assert(parse(["models"]) is .Run(.Models { harness: .None, json: false }))
+    assert(parse(["models", "--harness", "alpha", "--json"]) is .Run(.Models { harness: .Some(AgentNameArg { value: "alpha" }), json: true }))
+
+    assert(parse(["thread", "set", "1", "--harness", "alpha", "--model", "m2", "--effort", "high", "--as", "fast", "--json"]) is .Run(.Thread(.Set {
+        thread: .Id(1)
+        harness: .Some(AgentNameArg { value: "alpha" })
+        model: .Some(AgentNameArg { value: "m2" })
+        effort: .Some(AgentNameArg { value: "high" })
+        preset: .Some(AgentNameArg { value: "fast" })
+        json: true
+    })))
+    assert(parse(["thread", "set", "Main", "--model", "m2"]) is .Run(.Thread(.Set {
+        thread: .Name("Main")
+        harness: .None
+        model: .Some(AgentNameArg { value: "m2" })
+        effort: .None
+        preset: .None
+        json: false
+    })))
+
+    assert_usage_error(["thread", "set", "1"])
+    assert_usage_error(["thread", "set", "1", "--model", ""])
+    assert_usage_error(["models", "--harness", "   "])
+    assert((try AgentNameArg.parse(std.text.repeat("a", 129))).is_err())
 }

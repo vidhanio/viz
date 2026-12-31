@@ -56,6 +56,12 @@ test "every request and response variant round-trips" {
         .Edit(.Start("Child", .Some(viz.contract.Thread { value: 10 }))),
         .Edit(.Rename("Renamed")),
         .Edit(.Move("/tmp/moved")),
+        .Edit(.Select(viz.contract.AgentSelection {
+            harness: .Some(viz.contract.HarnessName { value: "alpha" })
+            model: .Some(viz.contract.ModelName { value: "m1" })
+            effort: .Some(viz.contract.EffortLevel { value: "high" })
+        })),
+        .Edit(.Select(viz.contract.AgentSelection {})),
         .Edit(.Archive),
         .Edit(.Restore),
         .Edit(.Delete(viz.contract.Revision { value: 55 })),
@@ -89,10 +95,43 @@ test "every request and response variant round-trips" {
     round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 2 }, target: dest, turn: .Some(turn), evicted: .Some(id) })))?
     let catalog = viz.contract.Catalog {}
     catalog.projects.push(viz.contract.Workspace { id: dest.project, name: "Atlas", cwd: "/work" })
-    catalog.threads.push(viz.contract.Conversation { target: dest, title: "Main", parent: .None, cwd: "/sub", archived: true })
-    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 3 }, target: dest, turn: .None, catalog: .Some(catalog) })))?
+    catalog.threads.push(viz.contract.Conversation {
+        target: dest, title: "Main", parent: .None, cwd: "/sub", archived: true,
+        next_selection: viz.contract.AgentSelection {
+            harness: .Some(viz.contract.HarnessName { value: "alpha" })
+            model: .Some(viz.contract.ModelName { value: "m2" })
+            effort: .Some(viz.contract.EffortLevel { value: "high" })
+        },
+        active_selection: .Some(viz.contract.AgentSelection {
+            harness: .Some(viz.contract.HarnessName { value: "alpha" })
+            model: .Some(viz.contract.ModelName { value: "m1" })
+            effort: .Some(viz.contract.EffortLevel { value: "high" })
+        }),
+    })
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(viz.contract.HarnessName { value: "alpha" })
+        harnesses: [viz.contract.HarnessSpec {
+            name: viz.contract.HarnessName { value: "alpha" }
+            acp_version: 2
+            models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
+            efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }]
+            default_model: .Some(viz.contract.ModelName { value: "m1" })
+            default_effort: .Some(viz.contract.EffortLevel { value: "low" })
+            available: true
+            generation: viz.contract.ProbeGen { value: 7 }
+        }]
+        presets: [viz.contract.PresetSpec {
+            name: viz.contract.PresetName { value: "fast" }
+            selection: viz.contract.AgentSelection {
+                harness: .Some(viz.contract.HarnessName { value: "alpha" })
+                model: .Some(viz.contract.ModelName { value: "m1" })
+                effort: .Some(viz.contract.EffortLevel { value: "low" })
+            }
+        }]
+    }
+    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 3 }, target: dest, turn: .None, catalog: .Some(catalog), agents: .Some(agents) })))?
     assert((try encode(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 0 }, target: dest, turn: .None })))) is .Err(.Malformed))
-    let zero_rev = pack_body(.Event(WireUpdate { machine: 1, revision: 0, target: WireTarget { project: 1, thread: 2 }, evicted: .None, turn: .None, catalog: .None }))
+    let zero_rev = pack_body(.Event(WireUpdate { machine: 1, revision: 0, target: WireTarget { project: 1, thread: 2 }, evicted: .None, turn: .None, catalog: .None, agents: .None }))
     assert((try decode(zero_rev.view_of())) is .Err(.Malformed))
 }
 
@@ -132,17 +171,30 @@ test "maximum snapshot fits and domain limits fail on encode and decode" {
 
     let bad_cat = wire_catalog(catalog)
     bad_cat.projects.push(WireWorkspace { id: 99, name: "x", cwd: "/" })
-    let raw_cat = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: bad_cat, turns: [] }))
+    let empty_agents = WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }
+    let raw_cat = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: bad_cat, agents: empty_agents, turns: [] }))
     assert((try decode(raw_cat.view_of())) is .Err(.Limit))
 
-    let raw_cat_name = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: WireCatalog { projects: [WireWorkspace { id: 1, name: std.text.repeat("n", 129), cwd: "/" }], threads: [] }, turns: [] }))
+    let raw_cat_name = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: WireCatalog { projects: [WireWorkspace { id: 1, name: std.text.repeat("n", 129), cwd: "/" }], threads: [] }, agents: WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }, turns: [] }))
     assert((try decode(raw_cat_name.view_of())) is .Err(.Limit))
 
-    let raw_diag = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None,
+    let too_many_harnesses: Vec<WireHarness> = []
+    for i in 0..(viz.contract.MAX_HARNESSES + 1) {
+        too_many_harnesses.push(WireHarness { name: "h$i", acp_version: 1, models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 })
+    }
+    let raw_harnesses = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 1, thread: 1 }, evicted: .None, turn: .None, catalog: .None,
+        agents: .Some(WireAgentCatalog { default_harness: .None, harnesses: too_many_harnesses, presets: [] }) }))
+    assert((try decode(raw_harnesses.view_of())) is .Err(.Limit))
+
+    let raw_bad_sel = pack_body(.Submit(WireCommand { id: WireOp { session: 1, sequence: 2 }, machine: 4, target: WireTarget { project: 5, thread: 6 },
+        intent: .Edit(.Select(WireSelection { harness: .Some(std.text.repeat("h", viz.contract.MAX_AGENT_NAME + 1)), model: .None, effort: .None })) }))
+    assert((try decode(raw_bad_sel.view_of())) is .Err(.Limit))
+
+    let raw_diag = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None, agents: .None,
         turn: .Some(WireTurn { target: WireTarget { project: 5, thread: 6 }, revision: 1, status: .Interrupted, output: "", diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC + 1), id: WireOp { session: 1, sequence: 1 }, accepted_at: 1, prompt: "" }) }))
     assert((try decode(raw_diag.view_of())) is .Err(.Limit))
 
-    let raw_out = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None,
+    let raw_out = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 5, thread: 6 }, evicted: .None, catalog: .None, agents: .None,
         turn: .Some(WireTurn { target: WireTarget { project: 5, thread: 6 }, revision: 1, status: .Completed, output: std.text.repeat("o", viz.contract.MAX_OUTPUT + 1), diagnostic: "", id: WireOp { session: 1, sequence: 1 }, accepted_at: 1, prompt: "" }) }))
     assert((try decode(raw_out.view_of())) is .Err(.Limit))
 }

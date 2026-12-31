@@ -19,6 +19,9 @@ priv struct ThreadRow {
     priv title: str
     priv parent_id: Option<str>
     priv cwd: Option<str>
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
     priv archived: u64
 }
 
@@ -32,7 +35,7 @@ priv fn verify_catalog(catalog: view viz.contract.Catalog) needs { sql.Db } fail
         } else { false }
         if !matched { fail .Decode }
     }
-    let threads = sql"SELECT id, project_id, title, parent_id, cwd, archived FROM threads WHERE deleted=0".query_as<ThreadRow>()?
+    let threads = sql"SELECT id, project_id, title, parent_id, cwd, harness, model, effort, archived FROM threads WHERE deleted=0".query_as<ThreadRow>()?
     if threads.len() != catalog.threads.len() { fail .Decode }
     for row in threads {
         let target = viz.contract.Target {
@@ -44,9 +47,14 @@ priv fn verify_catalog(catalog: view viz.contract.Catalog) needs { sql.Db } fail
             .None => .None
         }
         let cwd = row.cwd ?? ""
+        let next_selection = viz.contract.AgentSelection {
+            harness: if row.harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
+            model: if row.model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
+            effort: if row.effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
+        }
         let archived = row.archived == 1
         let matched = for t in catalog.threads {
-            if t.target == target && t.title == row.title && t.parent == parent && t.cwd == cwd && t.archived == archived { break true }
+            if t.target == target && t.title == row.title && t.parent == parent && t.cwd == cwd && t.next_selection == next_selection && t.archived == archived { break true }
         } else { false }
         if !matched { fail .Decode }
     }
@@ -58,7 +66,7 @@ priv fn migrations() -> Vec<sql.Migration> {
     [sql.Migration { version: 1, name: "viz_relational_v3", up: SCHEMA }]
 }
 
-priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     if existed {
         // Check head format and machine BEFORE calling sql.migrate so we never
@@ -67,11 +75,12 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> St
         if unsigned(head.machine)? != machine.value { fail .Usage }
         let _ = sql.migrate(migrations().view_of())?
         let state = viz.server.State.new(machine, head.cwd)
+        state.set_agent_catalog(agents)
         if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
         if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > MAX_RECEIPTS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
         let events = sql"SELECT ordinal, session, sequence, stage, body FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
         let i: u64 = 0
-        for row in (sql"SELECT ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
+        for row in (sql"SELECT ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, harness, model, effort, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
             while i < events.len() && events[i].ordinal < row.ordinal {
                 Delivery.restore(events[i], mut state)?
                 i += 1
@@ -88,6 +97,7 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> St
     }
     if cwd.len() > 1024 { fail .Usage }
     let state = viz.server.State.new(machine, cwd)
+    state.set_agent_catalog(agents)
     let _ = sql.migrate(migrations().view_of())?
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
     let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
@@ -99,7 +109,7 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> St
 }
 
 priv enum Write {
-    Record(viz.contract.Reply, viz.contract.Timestamp, bool)
+    Record(viz.contract.Reply, viz.contract.Timestamp, bool, Option<viz.contract.AgentSelection>)
     Delivery(viz.contract.Target, viz.contract.Operation, DeliveryStage, str, Option<Binding>)
 }
 
@@ -109,7 +119,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
     if changed == 0 { return false }
     let ordinal = version + 1
     match write {
-        .Record(reply, now, valid) => {
+        .Record(reply, now, valid, resolved_sel) => {
             let directory_ok: u64 = if valid { 1 } else { 0 }
             let cmd = reply.command
             let session = "${cmd.id.session.value}"
@@ -121,6 +131,9 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             let name: Option<str> = .None
             let cwd: Option<str> = .None
             let parent_id: Option<str> = .None
+            let harness: Option<str> = .None
+            let model: Option<str> = .None
+            let effort: Option<str> = .None
             let delete_revision: Option<u64> = .None
             let stop_session: Option<str> = .None
             let stop_sequence: Option<str> = .None
@@ -153,6 +166,12 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
                     if !path.is_empty() { cwd = .Some(path.clone()) }
                     .Move
                 }
+                .Edit(.Select(sel)) => {
+                    if sel.harness is .Some(h) { harness = .Some(h.value.clone()) }
+                    if sel.model is .Some(m) { model = .Some(m.value.clone()) }
+                    if sel.effort is .Some(e) { effort = .Some(e.value.clone()) }
+                    .Select
+                }
                 .Edit(.Archive) => .Archive
                 .Edit(.Restore) => .Restore
                 .Edit(.Delete(rev)) => {
@@ -170,8 +189,8 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
                 }
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
-            let _ = tx.exec(sql"INSERT INTO receipts(ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok) VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$stamp,$rev,$reason,$directory_ok)")?
-            if reply.result is .Accepted(revision) { index_command(mut tx, cmd, reply.allocated, revision)? }
+            let _ = tx.exec(sql"INSERT INTO receipts(ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, harness, model, effort, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok) VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$harness,$model,$effort,$delete_revision,$stop_session,$stop_sequence,$stamp,$rev,$reason,$directory_ok)")?
+            if reply.result is .Accepted(revision) { index_command(mut tx, cmd, reply.allocated, revision, resolved_sel)? }
         }
         .Delivery(target, id, stage, body, binding) => {
             let session = "${id.session.value}"
@@ -214,7 +233,8 @@ priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract
         let version = proposal.plan.version()
         let reply = proposal.plan.reply()
         if proposal.plan.records() {
-            if write_store(s, .Record(reply.clone(), proposal.now, proposal.directory_ok), version, fault)? {
+            let resolved_sel = proposal.plan.selected()
+            if write_store(s, .Record(reply.clone(), proposal.now, proposal.directory_ok, resolved_sel), version, fault)? {
                 if fault == .AfterCommit { fail .Interrupted }
                 let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
                 return commit.reply

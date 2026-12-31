@@ -89,11 +89,15 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .Advance(owner, change) => {
+            let started = false
             let terminal = false
             for turn in mut s.snapshot.turns {
                 if turn.id != owner.id { continue }
                 match move change {
-                    .Started => turn.status = .Running
+                    .Started => {
+                        turn.status = .Running
+                        started = true
+                    }
                     .Chunk(text) => turn.output.push(text)
                     .Completed => {
                         turn.status = .Completed
@@ -111,8 +115,12 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 }
                 break
             }
+            if started {
+                s.set_active_selection(owner.target, true)
+            }
             s.snapshot.revision = s.snapshot.revision.next()
             if terminal {
+                s.set_active_selection(owner.target, false)
                 let _ = s.pending.remove(owner.id)
             }
             s.version += 1

@@ -154,3 +154,22 @@ impl cli.Value for DirArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Non-empty harness, preset, model, or effort identifier (1..=128 bytes).
+@derive(Eq)
+pub struct AgentNameArg { pub value: str }
+
+pub fn AgentNameArg.parse(text: str) -> AgentNameArg fails { cli.ValueError } {
+    if text.trim().is_empty() || text.len() > 128 || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty name (at most 128 bytes)", detail: "" }
+    }
+    AgentNameArg { value: text.clone() }
+}
+
+impl cli.Value for AgentNameArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        AgentNameArg.parse(last_text(move texts, "a non-empty name (at most 128 bytes)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

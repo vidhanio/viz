@@ -53,3 +53,90 @@ test "config loader rejects missing harness, bad acp_version, and invalid TOML w
     let toml_text = std.text.show(toml_err)
     assert !toml_text.contains(bad_toml_secret)
 }
+
+test "multi-harness TOML loads harnesses, models, efforts, defaults, and presets" {
+    let toml = """
+default_harness = "alpha"
+
+[harnesses.alpha]
+program = "/bin/alpha"
+acp_version = 2
+models = ["m1", "m2"]
+efforts = ["low", "high"]
+default_model = "m1"
+default_effort = "low"
+
+[harnesses.beta]
+program = "/bin/beta"
+acp_version = 1
+models = ["b1"]
+efforts = ["low"]
+
+[presets.fast]
+harness = "alpha"
+model = "m1"
+effort = "low"
+
+[presets.legacy]
+harness = "beta"
+model = "b1"
+"""
+    let s = load_settings_str(toml, "config.toml")?
+    assert s.program == "/bin/alpha"
+    assert s.version == .V2
+    assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "alpha" })
+    assert s.agents.harnesses.len() == 2
+    assert s.agents.presets.len() == 2
+    let beta_ep = s.resolve_endpoint(viz.contract.AgentSelection {
+        harness: .Some(viz.contract.HarnessName { value: "beta" })
+    })?
+    assert beta_ep.program == "/bin/beta"
+    assert beta_ep.version == .V1
+    let .Some(fast) = s.agents.find_preset(viz.contract.PresetName { value: "fast" }) else {
+        assert false
+        return
+    }
+    assert fast.selection.model == .Some(viz.contract.ModelName { value: "m1" })
+    assert fast.selection.effort == .Some(viz.contract.EffortLevel { value: "low" })
+
+    // Invalid references and mixing legacy + multi-harness keys are rejected.
+    let mixed = "harness = \"/bin/a\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
+    assert (try load_settings_str(mixed, "config.toml")).is_err()
+
+    let bad_default = "default_harness = \"missing\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
+    assert (try load_settings_str(bad_default, "config.toml")).is_err()
+
+    let bad_preset_model = """
+[harnesses.alpha]
+program = "/bin/a"
+models = ["m1"]
+[presets.bad]
+harness = "alpha"
+model = "nope"
+"""
+    assert (try load_settings_str(bad_preset_model, "config.toml")).is_err()
+
+    let bad_default_effort = """
+[harnesses.alpha]
+program = "/bin/a"
+efforts = ["low"]
+default_effort = "max"
+"""
+    assert (try load_settings_str(bad_default_effort, "config.toml")).is_err()
+
+    let empty_preset = """
+[harnesses.alpha]
+program = "/bin/a"
+[presets.empty]
+"""
+    assert (try load_settings_str(empty_preset, "config.toml")).is_err()
+}
+
+test "legacy single-harness config populates default AgentCatalog entry" {
+    let s = load_settings_str("harness = \"/bin/single\"\nacp_version = 2\n", "config.toml")?
+    assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
+    assert s.agents.harnesses.len() == 1
+    assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "default" }
+    assert s.agents.harnesses[0].acp_version == 2
+    assert s.agents.presets.is_empty()
+}

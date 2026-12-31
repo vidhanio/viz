@@ -113,6 +113,9 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     c.latest = std.num.max(c.latest, change.revision)
     if change.revision != c.view.revision.next() { return }
     c.view.revision = change.revision
+    if change.agents is .Some(agents) {
+        c.view.agents = agents.clone()
+    }
     if change.turn is .Some(turn) {
         c.confirm(change.target, turn)
         let replaced = false
@@ -133,7 +136,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
         if change.catalog is .Some(catalog) {
             c.view.replace_catalog(catalog)
             c.refresh_reading()
-        } else { c.resync = true }
+        } else if change.agents.is_none() { c.resync = true }
     }
 }
 

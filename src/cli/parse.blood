@@ -54,6 +54,19 @@ pub struct ListArgs {
     pub json: bool
 }
 
+/// Optional harness/model/effort/preset selection flags.
+@derive(Eq)
+pub struct SelectionArgs {
+    pub harness: Option<AgentNameArg> = .None
+    pub model: Option<AgentNameArg> = .None
+    pub effort: Option<AgentNameArg> = .None
+    pub preset: Option<AgentNameArg> = .None
+}
+
+pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
+    s.harness.is_none() && s.model.is_none() && s.effort.is_none() && s.preset.is_none()
+}
+
 /// Validated run request.
 @derive(Eq)
 pub struct RunArgs {
@@ -62,6 +75,7 @@ pub struct RunArgs {
     pub title: Option<str>
     pub parent: Option<TargetRef>
     pub id: Option<PositiveId>
+    pub selection: SelectionArgs = SelectionArgs {}
     pub root: bool
     pub detach: bool
     pub json: bool
@@ -75,6 +89,8 @@ pub enum ClientCommand {
     Show(ShowArgs)
     Search(SearchArgs)
     List(ListArgs)
+    Harnesses { json: bool }
+    Models { harness: Option<AgentNameArg>, json: bool }
     Project(ProjectAction)
     Thread(ThreadAction)
 }
@@ -184,13 +200,14 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, id, stdin, detach, json, prompt } => {
+        .Run { project, title, parent, root, id, harness, model, effort, preset, stdin, detach, json, prompt } => {
             let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
                 .Ok(p) => p
                 .Err(err) => return err
             }
             let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
-            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, id, root, detach, json }))
+            let selection = SelectionArgs { harness, model, effort, preset }
+            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, id, selection, root, detach, json }))
         }
         .Send { stdin, detach, thread, prompt } => {
             let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
@@ -223,15 +240,20 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
         .List { project, tree, archived, json } => {
             .Run(.List(ListArgs { project, tree, include_archived: archived, json }))
         }
+        .Harnesses { json } => .Run(.Harnesses { json })
+        .Models { harness, json } => .Run(.Models { harness, json })
         .Project { action } => .Run(.Project(action))
         .Thread { action } => {
             match move action {
                 .Move { dir: .None, inherit: false, .. } => {
                     refuse_cmd(matched.spec, active_cmd, "expected either --dir PATH or --inherit")
                 }
-                .Create { project, parent, root, id, json, title } => {
+                .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
+                    refuse_cmd(matched.spec, active_cmd, "expected at least one of --harness, --model, --effort, or --as")
+                }
+                .Create { project, parent, root, id, harness, model, effort, preset, json, title } => {
                     let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
-                    .Run(.Thread(.Create { project, parent: effective_parent, root, id, json, title }))
+                    .Run(.Thread(.Create { project, parent: effective_parent, root, id, harness, model, effort, preset, json, title }))
                 }
                 .Show { json, thread } => {
                     let resolved_thread: TargetRef = match thread {

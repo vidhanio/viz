@@ -27,6 +27,9 @@ CREATE TABLE threads (
     title TEXT NOT NULL CHECK (title <> ''),
     parent_id TEXT,
     cwd TEXT,
+    harness TEXT,
+    model TEXT,
+    effort TEXT,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
 ) STRICT;
@@ -49,11 +52,14 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('create','send','stop','new-project','start','rename','move','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('create','send','stop','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
     parent_id TEXT,
+    harness TEXT,
+    model TEXT,
+    effort TEXT,
     delete_revision INTEGER,
     stop_session TEXT,
     stop_sequence TEXT,
@@ -98,6 +104,7 @@ priv enum ReceiptIntent {
     Start
     Rename
     Move
+    Select
     Archive
     Restore
     Delete
@@ -112,6 +119,7 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
         .Start => "start"
         .Rename => "rename"
         .Move => "move"
+        .Select => "select"
         .Archive => "archive"
         .Restore => "restore"
         .Delete => "delete"
@@ -127,6 +135,7 @@ fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
         "start" => .Start
         "rename" => .Rename
         "move" => .Move
+        "select" => .Select
         "archive" => .Archive
         "restore" => .Restore
         "delete" => .Delete
@@ -253,6 +262,9 @@ priv struct Receipt {
     priv name: Option<str>
     priv cwd: Option<str>
     priv parent_id: Option<str>
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
     priv delete_revision: Option<u64>
     priv stop_session: Option<str>
     priv stop_sequence: Option<str>
@@ -324,6 +336,21 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
                 .None => ""
             }
             .Edit(.Move(path))
+        }
+        .Select => {
+            let harness: Option<viz.contract.HarnessName> = match row.harness {
+                .Some(h) => .Some(viz.contract.HarnessName { value: h.clone() })
+                .None => .None
+            }
+            let model: Option<viz.contract.ModelName> = match row.model {
+                .Some(m) => .Some(viz.contract.ModelName { value: m.clone() })
+                .None => .None
+            }
+            let effort: Option<viz.contract.EffortLevel> = match row.effort {
+                .Some(e) => .Some(viz.contract.EffortLevel { value: e.clone() })
+                .None => .None
+            }
+            .Edit(.Select(viz.contract.AgentSelection { harness, model, effort }))
         }
         .Archive => .Edit(.Archive)
         .Restore => .Edit(.Restore)

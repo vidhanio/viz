@@ -62,6 +62,7 @@ priv struct Validated {
     priv target: viz.contract.Target
     priv allocated: Option<viz.contract.Target> = .None
     priv catalog: Option<viz.contract.Catalog> = .None
+    priv noop: bool = false
 }
 
 priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Validated fails { viz.contract.Refusal } {
@@ -73,6 +74,24 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
         .Create => {
             let (resolved, catalog) = state.edit(command.target, .Start("", .None), valid)?
             return Validated { target: resolved, allocated: .Some(resolved), catalog: .Some(catalog) }
+        }
+        .Edit(.Select(sel)) => {
+            if command.target.thread.value == 0 { fail .Invalid }
+            if !s.targets.contains(command.target) { fail .UnknownThread }
+            let existing: viz.contract.AgentSelection = for t in s.catalog.threads {
+                if t.target == command.target { break t.next_selection.clone() }
+            } else {
+                fail .UnknownThread
+            }
+            let resolved = resolve_selection(s.agents, existing, sel)?
+            if resolved == existing {
+                return Validated { target: command.target, noop: true }
+            }
+            let c = s.catalog.clone()
+            for t in mut c.threads {
+                if t.target == command.target { t.next_selection = resolved.clone() }
+            }
+            return Validated { target: command.target, catalog: .Some(c) }
         }
         .Edit(edit) => {
             let (resolved, catalog) = state.edit(command.target, edit, valid)?
@@ -110,6 +129,10 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
             return Plan { version, record: reason != .Capacity, reply }
         }
+    }
+    if checked.noop {
+        let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(s.snapshot.revision) }
+        return Plan { version, record: false, reply, update: .None }
     }
     let revision = s.snapshot.revision.next()
     let turn: Option<viz.contract.Turn> = match command.intent {
@@ -221,4 +244,13 @@ pub fn Plan.records(p: Plan) -> bool {
 
 pub fn Plan.reply(p: Plan) -> viz.contract.Reply {
     p.reply.clone()
+}
+
+pub fn Plan.selected(p: Plan) -> Option<viz.contract.AgentSelection> {
+    let .Some(change) = p.update else { return .None }
+    let .Some(catalog) = change.catalog else { return .None }
+    for t in catalog.threads {
+        if t.target == change.target { return .Some(t.next_selection.clone()) }
+    }
+    .None
 }

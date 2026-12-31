@@ -359,7 +359,135 @@ def exercise(root, version):
     assert not sock.exists() and db.read_bytes() == original
 
 
+def exercise_multi_harness(root):
+    viz = Path("target/bin/viz").resolve(strict=True)
+    agent = viz.with_name("scripted-agent").resolve(strict=True)
+    state = root / "private"
+    config = root / "config.toml"
+    sock = state / "viz.sock"
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], VIZ_STATE=str(state),
+               VIZ_CONFIG=str(config), XDG_STATE_HOME=str(root / "state"),
+               XDG_CONFIG_HOME=str(root / "config"))
+    alpha = root / "alpha"
+    beta = root / "beta"
+    for h, label in ((alpha, "alpha"), (beta, "beta")):
+        h.write_text(f'#!{shutil.which("bash")}\necho "{label} $$" >> "$HOME/launches"\nexec "{agent}"\n')
+        h.chmod(0o700)
+    config.write_text(
+        'default_harness = "alpha"\n\n'
+        f'[harnesses.alpha]\nprogram = {json.dumps(str(alpha))}\nacp_version = 2\n'
+        'models = ["m1", "m2"]\nefforts = ["low", "high", "max"]\n'
+        'default_model = "m1"\ndefault_effort = "low"\n\n'
+        f'[harnesses.beta]\nprogram = {json.dumps(str(beta))}\nacp_version = 1\n'
+        'models = ["b1"]\nefforts = ["low", "high"]\n'
+        'default_model = "b1"\ndefault_effort = "low"\n\n'
+        '[presets.fast]\nharness = "alpha"\nmodel = "m1"\neffort = "low"\n'
+    )
+    clients = []
+
+    def cli(*args, status=0):
+        result = sp.run([viz, *args], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert result.returncode == status, (args, result)
+        if status:
+            assert not result.stdout and result.stderr, (args, result)
+        else:
+            assert not result.stderr, (args, result)
+        return result.stdout
+
+    def data(*args):
+        return json.loads(cli(*args))
+
+    def launches():
+        f = root / "launches"
+        return [(line.split()[0], int(line.split()[1])) for line in f.read_text().splitlines()] if f.exists() else []
+
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "multi-harness server socket")
+        info = data("harnesses", "--json")
+        assert info["default_harness"] == "alpha"
+        assert [(h["name"], h["acp_version"], h["default"]) for h in info["harnesses"]] == [
+            ("alpha", 2, True),
+            ("beta", 1, False),
+        ]
+        assert info["presets"] == [{"name": "fast", "harness": "alpha", "model": "m1", "effort": "low"}]
+        assert "alpha *" in cli("harnesses") and "fast" in cli("harnesses")
+
+        all_models = data("models", "--json")
+        assert [(m["harness"], m["model"], m["default"]) for m in all_models] == [
+            ("alpha", "m1", True),
+            ("alpha", "m2", False),
+            ("beta", "b1", True),
+        ]
+        alpha_models = data("models", "--harness", "alpha", "--json")
+        assert [m["model"] for m in alpha_models] == ["m1", "m2"]
+        cli("models", "--harness", "missing", status=3)
+
+        # Create a thread using preset + effort override (flags override preset).
+        t = data("thread", "create", "Switch", "--as", "fast", "--effort", "high", "--json")
+        tid = str(t["thread"])
+        assert t["next"] == {"harness": "alpha", "model": "m1", "effort": "high"}
+        assert t["active"] is None
+
+        # Invalid model/effort rejected cleanly.
+        cli("thread", "set", tid, "--model", "nope", status=3)
+        cli("thread", "set", tid, "--effort", "extreme", status=3)
+
+        # Start a holding turn on alpha (v2).
+        holder = sp.Popen([viz, "send", tid, "hold"], cwd=root, env=env,
+                          stdout=sp.PIPE, stderr=sp.PIPE)
+        clients.append(holder)
+        assert select.select([holder.stdout], [], [], 5)[0], "no incremental output"
+        assert os.read(holder.stdout.fileno(), 64) == b"started"
+        alpha_pid = launches()[-1][1]
+        assert launches()[-1][0] == "alpha"
+
+        # Change model mid-turn: active stays on m1 while next updates to m2 and keeps effort high.
+        updated = data("thread", "set", tid, "--model", "m2", "--json")
+        assert updated["active"] == {"harness": "alpha", "model": "m1", "effort": "high"}
+        assert updated["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}
+        shown_human = cli("thread", "show", tid)
+        assert "[active: alpha/m1/high]" in shown_human and "[next: alpha/m2/high]" in shown_human
+
+        # Stop turn -> active clears, next stays m2/high.
+        cli("stop", tid)
+        assert holder.wait(timeout=5) == 5
+        after_stop, = data("thread", "show", tid, "--json")
+        assert after_stop["active"] is None
+        assert after_stop["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}
+
+        # Switch harness to beta (v1): incompatible model m2 clears, supported effort high preserved.
+        switched = data("thread", "set", tid, "--harness", "beta", "--json")
+        assert switched["next"] == {"harness": "beta", "model": None, "effort": "high"}
+        until(lambda: not alive(alpha_pid), "alpha worker survived harness switch")
+
+        # Next turn launches beta and speaks ACP v1.
+        assert cli("send", tid, "protocol") == "started v1 new\n"
+        assert launches()[-1][0] == "beta"
+        assert launches()[-1][1] != alpha_pid
+
+        # viz run accepts --harness/--model/--effort flags.
+        run_beta = data("run", "protocol", "--harness", "beta", "--model", "b1", "--json")
+        assert run_beta["output"] == "started v1 new"
+        run_beta_row, = data("thread", "show", str(run_beta["thread"]), "--json")
+        assert run_beta_row["next"] == {"harness": "beta", "model": "b1", "effort": None}
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+        for _, pid in launches():
+            if alive(pid):
+                raise AssertionError(f"child {pid} survived shutdown")
+
+
 for version in (1, 2):
     with tempfile.TemporaryDirectory(prefix="viz-") as directory:
         exercise(Path(directory), version)
     print(f"CLI and ACP v{version} process checks passed")
+
+with tempfile.TemporaryDirectory(prefix="viz-multi-") as directory:
+    exercise_multi_harness(Path(directory))
+print("Multi-harness and mid-turn selection process checks passed")

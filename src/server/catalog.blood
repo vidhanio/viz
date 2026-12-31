@@ -61,7 +61,7 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
         }
     }
     match edit {
-        .NewProject(_, _) | .Start(_, _) => fail .Invalid
+        .NewProject(_, _) | .Start(_, _) | .Select(_) => fail .Invalid
         .Rename(name) => {
             check_name(name)?
             if project {

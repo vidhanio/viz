@@ -107,6 +107,7 @@ pub struct Turn {
 @derive(Eq)
 pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
+    pub agents: AgentCatalog = AgentCatalog {}
     pub machine: Machine
     pub revision: Revision = Revision { value: 0 }
     pub targets: Vec<Target> = []
@@ -117,6 +118,7 @@ pub struct Snapshot {
 pub struct Update {
     pub evicted: Option<Operation> = .None
     pub catalog: Option<Catalog> = .None
+    pub agents: Option<AgentCatalog> = .None
     pub machine: Machine
     pub revision: Revision
     pub target: Target

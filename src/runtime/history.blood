@@ -33,7 +33,7 @@ priv fn fts_query(term: str) -> Option<str> {
     if out.is_empty() { .None } else { .Some(out) }
 }
 
-priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>) needs { sql.Db } fails { sql.Error } {
+priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, resolved_sel: Option<viz.contract.AgentSelection>) needs { sql.Db } fails { sql.Error } {
     let resolved = allocated ?? cmd.target
     let project = "${resolved.project.value}"
     let thread = "${resolved.thread.value}"
@@ -67,6 +67,14 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
             }
             if n != 1 { fail .Decode }
         }
+        .Edit(.Select(_)) => {
+            let .Some(sel) = resolved_sel else { fail .Decode }
+            let h: Option<str> = if sel.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
+            let m: Option<str> = if sel.model is .Some(v) { .Some(v.value.clone()) } else { .None }
+            let e: Option<str> = if sel.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
+            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
         .Edit(.Archive) => {
             let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
             if n != 1 { fail .Decode }
@@ -92,8 +100,8 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
 // The append-only receipt journal remains authoritative on retry. Its query
 // index has three stable slots per turn, including during partial delivery,
 // and keeps `entries_fts` synced atomically inside the same transaction.
-fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: viz.contract.Revision) needs { sql.Db } fails { sql.Error } {
-    sync_catalog(mut tx, cmd, allocated)?
+fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: viz.contract.Revision, resolved_sel: Option<viz.contract.AgentSelection>) needs { sql.Db } fails { sql.Error } {
+    sync_catalog(mut tx, cmd, allocated, resolved_sel)?
     let rev = revision.value
     let session = "${cmd.id.session.value}"
     let sequence = "${cmd.id.sequence}"

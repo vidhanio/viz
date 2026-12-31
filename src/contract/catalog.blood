@@ -16,6 +16,8 @@ pub struct Conversation {
     pub parent: Option<Thread> = .None
     pub cwd: str = ""
     pub archived: bool = false
+    pub next_selection: AgentSelection = AgentSelection {}
+    pub active_selection: Option<AgentSelection> = .None
 }
 
 @derive(Eq)
@@ -44,6 +46,7 @@ pub enum Edit {
     Start(str, Option<Thread>)
     Rename(str)
     Move(str)
+    Select(AgentSelection)
     Archive
     Restore
     Delete(Revision)

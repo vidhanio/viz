@@ -20,6 +20,35 @@ pub fn Client.relocate(mut c: Client, target: viz.contract.Target, cwd: str) -> 
     c.issue(target, .Edit(.Move(cwd.clone())))
 }
 
+pub fn Client.select(mut c: Client, target: viz.contract.Target, selection: viz.contract.AgentSelection) -> viz.contract.Command {
+    c.issue(target, .Edit(.Select(selection.clone())))
+}
+
+/// Build an `AgentSelection` by resolving an optional preset name against the
+/// observed catalog and applying explicit harness/model/effort overrides.
+pub fn Client.resolve_selection(
+    c: Client,
+    preset: Option<str>,
+    harness: Option<str>,
+    model: Option<str>,
+    effort: Option<str>,
+) -> viz.contract.AgentSelection fails { NotFound } {
+    let base: viz.contract.AgentSelection = if preset is .Some(name) {
+        let .Some(found) = c.view.agents.find_preset(viz.contract.PresetName { value: name.clone() }) else {
+            fail NotFound {}
+        }
+        found.selection
+    } else {
+        viz.contract.AgentSelection {}
+    }
+    let over = viz.contract.AgentSelection {
+        harness: if harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
+        model: if model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
+        effort: if effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
+    }
+    viz.contract.AgentSelection.merge(base, over)
+}
+
 pub fn Client.archive(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
     c.issue(target, .Edit(.Archive))
 }

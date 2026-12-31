@@ -23,15 +23,23 @@ priv struct DispatchJob {
     priv target: viz.contract.Target
     priv id: viz.contract.Operation
     priv cwd: str
+    priv program: str
+    priv version: acp.Version
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Settings, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
         for target in s.targets {
             let .Some(id) = r.store.state.next_work(target) else { continue }
-            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target) })
+            let sel = for t in s.catalog.threads {
+                if t.target == target { break t.next_selection.clone() }
+            } else {
+                viz.contract.AgentSelection {}
+            }
+            let ep = settings.resolve_endpoint(sel)?
+            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target), program: ep.program, version: ep.version })
         }
     }
     for item in ready {
@@ -42,9 +50,14 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str,
         for i in 0..workers.len_linear() {
             if workers[i].target == item.target { index = i }
         }
+        if index < workers.len_linear() && (workers[index].program != item.program || workers[index].version != item.version) {
+            let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
+            Worker.close(move stale)
+            index = workers.len_linear()
+        }
         if index == workers.len_linear() {
-            let .Ok(saved) = try previous(item.target, program, item.cwd) else { fail .Storage }
-            let .Ok(worker) = try Worker.launch(item.target, program, item.cwd, version, move saved) else {
+            let .Ok(saved) = try previous(item.target, item.program, item.cwd) else { fail .Storage }
+            let .Ok(worker) = try Worker.launch(item.target, item.program, item.cwd, item.version, move saved) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
                 continue
             }
@@ -58,7 +71,7 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str,
     }
 }
 
-priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
+priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settings, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
     let count = workers.len_linear()
     for n in 0..count {
         // Visit each original slot in reverse, including when one is retired.
@@ -69,8 +82,21 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs 
         let turn: Option<viz.contract.Turn> = .None
         {
             let s = r.snapshot_view()
-            if active.is_none() && (!s.targets.contains(dest) || s.catalog.directory(dest) != workers[index].cwd) {
-                retire = true
+            if active.is_none() {
+                if !s.targets.contains(dest) || s.catalog.directory(dest) != workers[index].cwd {
+                    retire = true
+                } else {
+                    let sel = for t in s.catalog.threads {
+                        if t.target == dest { break t.next_selection.clone() }
+                    } else {
+                        viz.contract.AgentSelection {}
+                    }
+                    if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
+                        if ep.program != workers[index].program || ep.version != workers[index].version {
+                            retire = true
+                        }
+                    }
+                }
             } else if active is .Some(job) {
                 for item in s.turns {
                     if item.id == job.id { turn = .Some(item.clone()) }
@@ -120,28 +146,270 @@ struct ServerConfig {
     priv acp_version: u64 = 1
 }
 
-struct Settings {
+struct HarnessEndpoint {
     priv program: str
     priv version: acp.Version
 }
 
-fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
-    if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
-    let version: acp.Version = match config.acp_version {
+struct Settings {
+    priv program: str
+    priv version: acp.Version
+    priv agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}
+    priv endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+}
+
+fn Settings.resolve_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> HarnessEndpoint fails { Error } {
+    if s.agents.effective_harness(sel) is .Some(name) {
+        if s.endpoints.lookup(name) is .Some(ep) { return ep }
+    }
+    if !s.program.is_empty() {
+        return HarnessEndpoint { program: s.program.clone(), version: s.version }
+    }
+    fail .Unavailable
+}
+
+priv fn parse_acp_version(raw: u64) -> acp.Version fails { Error } {
+    match raw {
         1 => .V1
         2 => .V2
         _ => fail .Unavailable
     }
-    Settings { program: config.harness.clone(), version }
+}
+
+priv fn check_config_name(raw: str) -> str fails { Error } {
+    let name = raw.trim()
+    if (name.starts_with("\"") && name.ends_with("\"")) || (name.starts_with("'") && name.ends_with("'")) {
+        if name.len() < 2 { fail .Unavailable }
+        name = name[1..(name.len() - 1)].clone()
+    }
+    if name.trim().is_empty() || name.len() > viz.contract.MAX_AGENT_NAME || name.contains("\0") || name.contains(".") {
+        fail .Unavailable
+    }
+    name.clone()
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_quote: u8 = 0
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_quote != 0 {
+            if in_quote == '"' && b == '\\' { escaped = true }
+            else if b == in_quote { in_quote = 0 }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+        } else if b == '#' {
+            return line[0..i].trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+// Discover `[prefix.<name>]` table names and `prefix.<name>.*` dotted keys so
+// `pkg/config`'s typed Snapshot (which does not expose key iteration) can read
+// every field without adding a direct `toml` dependency to `viz.runtime`.
+priv fn collect_toml_names(text: str, prefix: str, limit: u64) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    let key_prefix = "$prefix."
+    let in_multiline: u8 = 0
+    for raw in text.lines() {
+        if in_multiline != 0 {
+            let delim = if in_multiline == '"' { "\"\"\"" } else { "'''" }
+            if raw.contains(delim) { in_multiline = 0 }
+            continue
+        }
+        let line = strip_toml_comment(raw)
+        if line.is_empty() { continue }
+        let candidate: Option<str> = if line.starts_with("[") && line.ends_with("]") && !line.starts_with("[[") {
+            let inner = line[1..(line.len() - 1)].trim()
+            if (try std.text.strip_prefix(inner, key_prefix)) is .Ok(rest) {
+                if rest.contains(".") { .None } else { .Some(rest.clone()) }
+            } else {
+                .None
+            }
+        } else if (try std.text.strip_prefix(line, key_prefix)) is .Ok(rest) {
+            if (try rest.find(".")) is .Ok(dot) {
+                .Some(rest[0..dot].clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if candidate is .Some(seg) {
+            let name = check_config_name(seg)?
+            if !names.contains(name) {
+                if names.len() >= limit { fail .Unavailable }
+                names.push(name)
+            }
+        }
+        if line.contains("\"\"\"") && (try line.find("\"\"\"")) is .Ok(pos) {
+            let tail = line[(pos + 3)..line.len()]
+            if !tail.contains("\"\"\"") { in_multiline = '"' }
+        } else if line.contains("'''") && (try line.find("'''")) is .Ok(pos) {
+            let tail = line[(pos + 3)..line.len()]
+            if !tail.contains("'''") { in_multiline = '\'' }
+        }
+    }
+    names
+}
+
+priv fn read_name_list(snap: config.Snapshot, prefix: str, limit: u64) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..(limit + 1) {
+        let key = "$prefix.$i"
+        let .Ok(val) = try snap.get<str>(key) else { fail .Unavailable }
+        let .Some(text) = val else { break }
+        if i == limit { fail .Unavailable }
+        if text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+            fail .Unavailable
+        }
+        out.push(text)
+    }
+    out
+}
+
+priv fn parse_agent_string(snap: config.Snapshot, key: str) -> Option<str> fails { Error } {
+    let .Ok(val) = try snap.get<str>(key) else { fail .Unavailable }
+    let .Some(text) = val else { return .None }
+    if text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+        fail .Unavailable
+    }
+    .Some(text)
+}
+
+fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
+    if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
+    let version = parse_acp_version(config.acp_version)?
+    let default_name = viz.contract.HarnessName { value: "default" }
+    let spec = viz.contract.HarnessSpec {
+        name: default_name.clone()
+        acp_version: config.acp_version
+        available: true
+        generation: viz.contract.ProbeGen { value: 0 }
+    }
+    let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    endpoints.insert(default_name.clone(), HarnessEndpoint { program: config.harness.clone(), version })
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(default_name)
+        harnesses: [spec]
+        presets: []
+    }
+    Settings { program: config.harness.clone(), version, agents, endpoints }
+}
+
+fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
+    if text.len() > 65536 { fail .Unavailable }
+    let .Ok(snap) = try config.Loader.new().with_toml_str(text, source_name).finish() else { fail .Unavailable }
+    let harness_names = collect_toml_names(text, "harnesses", viz.contract.MAX_HARNESSES)?
+    let preset_names = collect_toml_names(text, "presets", viz.contract.MAX_PRESETS)?
+    if harness_names.is_empty() {
+        if !preset_names.is_empty() { fail .Unavailable }
+        let .Ok(cfg) = try snap.decode<ServerConfig>() else { fail .Unavailable }
+        return cfg.validate()?
+    }
+    if snap.contains("harness") { fail .Unavailable }
+
+    let harnesses: Vec<viz.contract.HarnessSpec> = []
+    let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    for raw_name in harness_names {
+        let name = viz.contract.HarnessName { value: raw_name.clone() }
+        let .Ok(prog_opt) = try snap.get<str>("harnesses.$raw_name.program") else { fail .Unavailable }
+        let .Some(program) = prog_opt else { fail .Unavailable }
+        if program.is_empty() || program.len() > 4096 { fail .Unavailable }
+        let .Ok(ver_opt) = try snap.get<u64>("harnesses.$raw_name.acp_version") else { fail .Unavailable }
+        let acp_ver_num = ver_opt ?? 1
+        let version = parse_acp_version(acp_ver_num)?
+        let model_strs = read_name_list(snap, "harnesses.$raw_name.models", viz.contract.MAX_MODELS)?
+        let effort_strs = read_name_list(snap, "harnesses.$raw_name.efforts", viz.contract.MAX_EFFORTS)?
+        let models: Vec<viz.contract.ModelName> = []
+        for m in model_strs { models.push(viz.contract.ModelName { value: m.clone() }) }
+        let efforts: Vec<viz.contract.EffortLevel> = []
+        for e in effort_strs { efforts.push(viz.contract.EffortLevel { value: e.clone() }) }
+        let default_model: Option<viz.contract.ModelName> = match parse_agent_string(snap, "harnesses.$raw_name.default_model")? {
+            .Some(m) => {
+                let mn = viz.contract.ModelName { value: m }
+                if !models.is_empty() && !models.contains(mn) { fail .Unavailable }
+                .Some(mn)
+            }
+            .None => .None
+        }
+        let default_effort: Option<viz.contract.EffortLevel> = match parse_agent_string(snap, "harnesses.$raw_name.default_effort")? {
+            .Some(e) => {
+                let en = viz.contract.EffortLevel { value: e }
+                if !efforts.is_empty() && !efforts.contains(en) { fail .Unavailable }
+                .Some(en)
+            }
+            .None => .None
+        }
+        let .Ok(avail_opt) = try snap.get<bool>("harnesses.$raw_name.available") else { fail .Unavailable }
+        let available = avail_opt ?? true
+        harnesses.push(viz.contract.HarnessSpec {
+            name: name.clone()
+            acp_version: acp_ver_num
+            models
+            efforts
+            default_model
+            default_effort
+            available
+            generation: viz.contract.ProbeGen { value: 0 }
+        })
+        endpoints.insert(name, HarnessEndpoint { program, version })
+    }
+
+    let default_harness = match parse_agent_string(snap, "default_harness")? {
+        .Some(dh) => {
+            let name = viz.contract.HarnessName { value: dh }
+            if !endpoints.contains(name) { fail .Unavailable }
+            name
+        }
+        .None => harnesses[0].name.clone()
+    }
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(default_harness.clone())
+        harnesses
+        presets: []
+    }
+
+    for raw_preset in preset_names {
+        let h_opt = parse_agent_string(snap, "presets.$raw_preset.harness")?
+        let m_opt = parse_agent_string(snap, "presets.$raw_preset.model")?
+        let e_opt = parse_agent_string(snap, "presets.$raw_preset.effort")?
+        if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() { fail .Unavailable }
+        let sel = viz.contract.AgentSelection {
+            harness: if h_opt is .Some(h) { .Some(viz.contract.HarnessName { value: h }) } else { .None }
+            model: if m_opt is .Some(m) { .Some(viz.contract.ModelName { value: m }) } else { .None }
+            effort: if e_opt is .Some(e) { .Some(viz.contract.EffortLevel { value: e }) } else { .None }
+        }
+        if sel.harness is .Some(h) && agents.find_harness(h).is_none() { fail .Unavailable }
+        let target_h = agents.effective_harness(sel)
+        let spec: Option<viz.contract.HarnessSpec> = if target_h is .Some(h) { agents.find_harness(h) } else { .None }
+        if spec is .Some(hs) {
+            if sel.model is .Some(m) && !hs.models.is_empty() && !hs.models.contains(m) { fail .Unavailable }
+            if sel.effort is .Some(e) && !hs.efforts.is_empty() && !hs.efforts.contains(e) { fail .Unavailable }
+        }
+        agents.presets.push(viz.contract.PresetSpec {
+            name: viz.contract.PresetName { value: raw_preset.clone() }
+            selection: sel
+        })
+    }
+
+    let .Some(default_ep) = endpoints.lookup(default_harness) else { fail .Unavailable }
+    Settings { program: default_ep.program, version: default_ep.version, agents, endpoints }
 }
 
 fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
-    let .Ok(cfg) = try config.Loader.new().with_toml_file(path).decode<ServerConfig>() else { fail .Unavailable }
-    cfg.validate()?
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { fail .Unavailable }
+    load_settings_str(text, path)?
 }
 
-priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, program: str, version: acp.Version) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 })?
+priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, settings: Settings) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, settings.agents)?
     defer Runtime.close(move r)?
     r.listener.polling()?
     r.recover()?
@@ -161,10 +429,10 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
         }
         let now = std.sys.Clock.now()
         if !workers.is_empty_linear() {
-            r.drive(mut workers, now)?
+            r.drive(mut workers, settings, now)?
         }
         if r.pending_count() > 0 {
-            r.dispatch(mut workers, program, version, now)?
+            r.dispatch(mut workers, settings, now)?
         }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
     }
@@ -172,8 +440,6 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
 
 pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     let settings = load_settings(config)?
-    let program = settings.program
-    let version = settings.version
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
     if !std.sys.Fs.exists(state)? {
@@ -186,7 +452,7 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sy
     defer StoreLock.release(move lock)
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            serve_loop(lock, sock_path, watch, program, version)?
+            serve_loop(lock, sock_path, watch, settings)?
         }
     } catch {
         Error.Locked => fail .Locked

@@ -33,14 +33,14 @@ pub linear struct Runtime {
 // No socket operation until this process owns the store lock and has opened
 // the persistent SQLite connection under it. Teardown order must be:
 // Runtime.close, exit the sql.sqlite.Open provide block, then StoreLock.release.
-pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let cwd = if lock.existed {
         ""
     } else {
         let .Ok(resolved) = try std.sys.Fs.resolve(".") else { fail .Storage }
         resolved
     }
-    let .Ok(store) = try open_store(lock.existed, machine, cwd) else { fail .Storage }
+    let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
     let listener = viz.transport.Listener.bind(socket)?
     Runtime { store, listener }
 }

@@ -157,7 +157,7 @@ test "in-memory store persists deliveries, history, and private session bindings
 }
 
 test "ReceiptIntent round-trips exhaustively and rejects unknown strings" {
-    let intents: Vec<ReceiptIntent> = [.Create, .Send, .Stop, .NewProject, .Start, .Rename, .Move, .Archive, .Restore, .Delete]
+    let intents: Vec<ReceiptIntent> = [.Create, .Send, .Stop, .NewProject, .Start, .Rename, .Move, .Select, .Archive, .Restore, .Delete]
     for intent in intents {
         assert(ReceiptIntent.from_str(ReceiptIntent.as_str(intent))? == intent)
     }
@@ -363,4 +363,60 @@ test "Delivery.restore rejects unknown stage and out-of-order ordinal" {
 
     let bad_stage = Delivery { ordinal: 3, session: "1", sequence: "2", stage: "nope", body: "" }
     assert((try Delivery.restore(bad_stage, mut state)) is .Err(.Decode))
+}
+
+test "Edit.Select persists in relational columns on threads and receipts and replays across reopen" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 6 }
+        let agents = viz.contract.AgentCatalog {
+            default_harness: .Some(viz.contract.HarnessName { value: "alpha" })
+            harnesses: [
+                viz.contract.HarnessSpec {
+                    name: viz.contract.HarnessName { value: "alpha" }
+                    acp_version: 2
+                    models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
+                    efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }, viz.contract.EffortLevel { value: "max" }]
+                },
+                viz.contract.HarnessSpec {
+                    name: viz.contract.HarnessName { value: "beta" }
+                    acp_version: 1
+                    models: [viz.contract.ModelName { value: "b1" }]
+                    efforts: [viz.contract.EffortLevel { value: "low" }]
+                },
+            ]
+        }
+        let store = open_store(false, machine, "/work", agents.clone())?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, 1, 1, .Create)?.result is .Accepted(_))
+
+        let sel1 = viz.contract.AgentSelection {
+            harness: .Some(viz.contract.HarnessName { value: "alpha" })
+            model: .Some(viz.contract.ModelName { value: "m1" })
+            effort: .Some(viz.contract.EffortLevel { value: "max" })
+        }
+        assert(send_test_cmd(mut store, machine, 2, 1, 1, .Edit(.Select(sel1.clone())))?.result is .Accepted(_))
+        assert(sql"SELECT harness FROM threads WHERE id='1'".scalar<str>()? == "alpha")
+        assert(sql"SELECT model FROM threads WHERE id='1'".scalar<str>()? == "m1")
+        assert(sql"SELECT effort FROM threads WHERE id='1'".scalar<str>()? == "max")
+        assert(sql"SELECT intent FROM receipts WHERE sequence='2'".scalar<str>()? == "select")
+
+        // No-op repeat writes no receipt row and leaves version unchanged.
+        let v_before = store.state.version()
+        let count_before = sql"SELECT COUNT(*) FROM receipts".scalar<u64>()?
+        assert(send_test_cmd(mut store, machine, 3, 1, 1, .Edit(.Select(sel1)))?.result is .Accepted(_))
+        assert(store.state.version() == v_before)
+        assert(sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? == count_before)
+
+        // Switching to beta clears incompatible model/effort in threads while keeping raw receipt.
+        let sel_beta = viz.contract.AgentSelection {
+            harness: .Some(viz.contract.HarnessName { value: "beta" })
+        }
+        assert(send_test_cmd(mut store, machine, 4, 1, 1, .Edit(.Select(sel_beta)))?.result is .Accepted(_))
+        assert(sql"SELECT harness FROM threads WHERE id='1'".scalar<str>()? == "beta")
+        assert(sql"SELECT COUNT(*) FROM threads WHERE id='1' AND model IS NULL AND effort IS NULL".scalar<u64>()? == 1)
+        let _ = t1
+
+        let reopened = open_store(true, machine, "", agents)?
+        assert(reopened.state.snapshot_view() == store.state.snapshot_view())
+    }
 }

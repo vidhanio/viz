@@ -57,6 +57,83 @@ priv fn from_decision(d: WireDecision) -> viz.contract.Decision {
     }
 }
 
+priv fn wire_selection(sel: viz.contract.AgentSelection) -> WireSelection {
+    WireSelection {
+        harness: if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+        model: if sel.model is .Some(m) { .Some(m.value.clone()) } else { .None },
+        effort: if sel.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+    }
+}
+
+priv fn from_selection(sel: WireSelection) -> viz.contract.AgentSelection {
+    viz.contract.AgentSelection {
+        harness: if sel.harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
+        model: if sel.model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
+        effort: if sel.effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
+    }
+}
+
+priv fn wire_agents(a: viz.contract.AgentCatalog) -> WireAgentCatalog {
+    let harnesses: Vec<WireHarness> = []
+    for h in a.harnesses {
+        let models: Vec<str> = []
+        for m in h.models { models.push(m.value.clone()) }
+        let efforts: Vec<str> = []
+        for e in h.efforts { efforts.push(e.value.clone()) }
+        harnesses.push(WireHarness {
+            name: h.name.value.clone(),
+            acp_version: h.acp_version,
+            models,
+            efforts,
+            default_model: if h.default_model is .Some(m) { .Some(m.value.clone()) } else { .None },
+            default_effort: if h.default_effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+            available: h.available,
+            generation: h.generation.value,
+        })
+    }
+    let presets: Vec<WirePreset> = []
+    for p in a.presets {
+        presets.push(WirePreset { name: p.name.value.clone(), selection: wire_selection(p.selection) })
+    }
+    WireAgentCatalog {
+        default_harness: if a.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+        harnesses,
+        presets,
+    }
+}
+
+priv fn from_agents(a: WireAgentCatalog) -> viz.contract.AgentCatalog {
+    let harnesses: Vec<viz.contract.HarnessSpec> = []
+    for h in a.harnesses {
+        let models: Vec<viz.contract.ModelName> = []
+        for m in h.models { models.push(viz.contract.ModelName { value: m.clone() }) }
+        let efforts: Vec<viz.contract.EffortLevel> = []
+        for e in h.efforts { efforts.push(viz.contract.EffortLevel { value: e.clone() }) }
+        harnesses.push(viz.contract.HarnessSpec {
+            name: viz.contract.HarnessName { value: h.name.clone() },
+            acp_version: h.acp_version,
+            models,
+            efforts,
+            default_model: if h.default_model is .Some(m) { .Some(viz.contract.ModelName { value: m.clone() }) } else { .None },
+            default_effort: if h.default_effort is .Some(e) { .Some(viz.contract.EffortLevel { value: e.clone() }) } else { .None },
+            available: h.available,
+            generation: viz.contract.ProbeGen { value: h.generation },
+        })
+    }
+    let presets: Vec<viz.contract.PresetSpec> = []
+    for p in a.presets {
+        presets.push(viz.contract.PresetSpec {
+            name: viz.contract.PresetName { value: p.name.clone() },
+            selection: from_selection(p.selection),
+        })
+    }
+    viz.contract.AgentCatalog {
+        default_harness: if a.default_harness is .Some(h) { .Some(viz.contract.HarnessName { value: h.clone() }) } else { .None },
+        harnesses,
+        presets,
+    }
+}
+
 priv fn wire_command(cmd: viz.contract.Command) -> WireCommand {
     let intent: WireIntent = match cmd.intent {
         .Create => .Create
@@ -69,6 +146,7 @@ priv fn wire_command(cmd: viz.contract.Command) -> WireCommand {
         }
         .Edit(.Rename(name)) => .Edit(.Rename(name.clone()))
         .Edit(.Move(cwd)) => .Edit(.Move(cwd.clone()))
+        .Edit(.Select(sel)) => .Edit(.Select(wire_selection(sel)))
         .Edit(.Archive) => .Edit(.Archive)
         .Edit(.Restore) => .Edit(.Restore)
         .Edit(.Delete(rev)) => .Edit(.Delete(rev.value))
@@ -89,6 +167,7 @@ priv fn from_command(move cmd: WireCommand) -> viz.contract.Command {
         }
         .Edit(.Rename(name)) => .Edit(.Rename(move name))
         .Edit(.Move(cwd)) => .Edit(.Move(move cwd))
+        .Edit(.Select(sel)) => .Edit(.Select(from_selection(sel)))
         .Edit(.Archive) => .Edit(.Archive)
         .Edit(.Restore) => .Edit(.Restore)
         .Edit(.Delete(rev)) => .Edit(.Delete(viz.contract.Revision { value: rev }))
@@ -117,7 +196,11 @@ priv fn wire_catalog(c: viz.contract.Catalog) -> WireCatalog {
     let threads: Vec<WireConversation> = []
     for t in c.threads {
         let parent: u64 = if t.parent is .Some(p) { p.value } else { 0 }
-        threads.push(WireConversation { target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived })
+        let active: Option<WireSelection> = if t.active_selection is .Some(sel) { .Some(wire_selection(sel)) } else { .None }
+        threads.push(WireConversation {
+            target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived,
+            next_selection: wire_selection(t.next_selection), active_selection: active,
+        })
     }
     WireCatalog { projects, threads }
 }
@@ -126,7 +209,11 @@ priv fn from_catalog(c: WireCatalog) -> viz.contract.Catalog {
     for p in c.projects { out.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: p.id }, name: p.name.clone(), cwd: p.cwd.clone() }) }
     for t in c.threads {
         let parent: Option<viz.contract.Thread> = if t.parent == 0 { .None } else { .Some(viz.contract.Thread { value: t.parent }) }
-        out.threads.push(viz.contract.Conversation { target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived })
+        let active: Option<viz.contract.AgentSelection> = if t.active_selection is .Some(sel) { .Some(from_selection(sel)) } else { .None }
+        out.threads.push(viz.contract.Conversation {
+            target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived,
+            next_selection: from_selection(t.next_selection), active_selection: active,
+        })
     }
     out
 }
@@ -161,13 +248,14 @@ priv fn to_wire(msg: Message) -> WireMessage {
         .Answer(.Snapshot(s)) => {
             let turns: Vec<WireTurn> = []
             for t in s.turns { turns.push(wire_turn(t)) }
-            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), turns })
+            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), agents: wire_agents(s.agents), turns })
         }
         .Answer(.Event(e)) => .Event(WireUpdate {
             machine: e.machine.value, revision: e.revision.value, target: wire_target(e.target),
             evicted: if e.evicted is .Some(id) { .Some(wire_op(id)) } else { .None },
             turn: if e.turn is .Some(t) { .Some(wire_turn(t)) } else { .None },
             catalog: if e.catalog is .Some(c) { .Some(wire_catalog(c)) } else { .None },
+            agents: if e.agents is .Some(a) { .Some(wire_agents(a)) } else { .None },
         })
     }
 }
@@ -200,7 +288,7 @@ priv fn from_wire(move wire: WireMessage) -> Message {
             .Answer(.Reply(viz.contract.Reply { allocated: resolved, command: from_command(move command), result: from_decision(result) }))
         }
         .Snapshot(s) => {
-            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision } }
+            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision }, agents: from_agents(s.agents) }
             snap.replace_catalog(from_catalog(s.catalog))
             for t in s.turns { snap.turns.push(from_turn(t)) }
             .Answer(.Snapshot(snap))
@@ -210,6 +298,7 @@ priv fn from_wire(move wire: WireMessage) -> Message {
             evicted: if e.evicted is .Some(id) { .Some(from_op(id)) } else { .None },
             turn: if e.turn is .Some(t) { .Some(from_turn(t)) } else { .None },
             catalog: if e.catalog is .Some(c) { .Some(from_catalog(c)) } else { .None },
+            agents: if e.agents is .Some(a) { .Some(from_agents(a)) } else { .None },
         }))
     }
 }
