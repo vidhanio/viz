@@ -74,18 +74,93 @@ pub struct Client {
     priv cancelling: bool = false
 }
 
-fn Client.request(mut c: Client, method: str, params: str, move phase: Phase) -> str fails { Error } {
+@derive(Copy, std.Json)
+priv struct Empty {}
+
+@derive(Copy, std.Json)
+priv struct ElicitationCaps {
+    priv form: Empty = Empty {}
+    priv url: Empty = Empty {}
+}
+
+@derive(Copy, std.Json)
+priv struct ClientCapsV1 {
+    priv plan: Empty = Empty {}
+    priv elicitation: ElicitationCaps = ElicitationCaps {}
+}
+
+@derive(Copy, std.Json)
+priv struct ClientCapsV2 {
+    priv elicitation: ElicitationCaps = ElicitationCaps {}
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitV1 {
+    priv protocol_version: u64 = 1
+    priv client_capabilities: ClientCapsV1 = ClientCapsV1 {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InitV2 {
+    priv protocol_version: u64 = 2
+    priv info: Identity
+    priv capabilities: ClientCapsV2 = ClientCapsV2 {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SessionParams {
+    priv session_id: str
+}
+
+@derive(std.Json)
+priv struct ReplayFrom {
+    @std.Json(rename: "type") priv kind: str = "start"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ResumeReplayParams {
+    priv cwd: str
+    priv session_id: str
+    priv replay_from: ReplayFrom = ReplayFrom {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OpenSessionParams {
+    priv cwd: str
+    priv mcp_servers: Vec<Empty> = []
+    @std.Json(omit_empty) priv session_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TextBlock {
+    @std.Json(rename: "type") priv kind: str = "text"
+    priv text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PromptParams {
+    priv session_id: str
+    priv prompt: Vec<TextBlock>
+}
+
+fn Client.request<P: std.Json>(mut c: Client, method: str, params: P, move phase: Phase) -> str fails { Error } {
     if c.side.is_some() { fail .Busy }
-    let frame = c.encode(method, params)?
+    let frame = c.encode<P>(method, params)?
     c.primary = c.serial
     c.phase = move phase
     frame
 }
 
-fn Client.encode(mut c: Client, method: str, params: str) -> str fails { Error } {
+fn Client.encode<P: std.Json>(mut c: Client, method: str, params: P) -> str fails { Error } {
     if c.serial >= 9007199254740991 { fail .Limit }
     let id = jsonrpc.Id.int(c.serial + 1)
-    let .Ok(req) = try jsonrpc.Request.with_params_raw(move id, method.clone(), params.clone()) else { fail .Malformed }
+    let .Ok(req) = try jsonrpc.Request.with_params<P>(move id, method.clone(), params) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_request(req) else { fail .Malformed }
     if frame.len() > MAX_FRAME { fail .Limit }
     c.serial += 1
@@ -94,37 +169,35 @@ fn Client.encode(mut c: Client, method: str, params: str) -> str fails { Error }
 
 pub fn Client.initialize(mut c: Client, version: Version) -> str fails { Error } {
     if !(c.phase is .Fresh) { fail .Busy }
-    let params = match version {
-        .V1 => "{\"protocolVersion\":1,\"clientCapabilities\":{\"plan\":{},\"elicitation\":{\"form\":{},\"url\":{}}}}"
-        .V2 => "{\"protocolVersion\":2,\"info\":{\"name\":\"acp\",\"version\":\"0.1\"},\"capabilities\":{\"elicitation\":{\"form\":{},\"url\":{}}}}"
+    match version {
+        .V1 => c.request("initialize", InitV1 {}, .Negotiating(version))?
+        .V2 => c.request("initialize", InitV2 { info: Identity { name: "acp", version: "0.1" } }, .Negotiating(version))?
     }
-    c.request("initialize", params, .Negotiating(version))?
 }
 
 pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, replay: bool = false) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
-    if cwd.len() > 4096 || !cwd.starts_with("/") { fail .Malformed }
-    let path = std.json.encode(cwd)
+    if cwd.len() > 4096 || !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
     if resume is .Some(session) {
         if !c.capabilities.resume && !c.capabilities.load { fail .Unsupported }
         if session.value.is_empty() || session.value.len() > 512 { fail .Limit }
-        let id = std.json.encode(session.value)
         if replay && c.capabilities.version == .V2 {
-            return c.request("session/resume", "{\"cwd\":$path,\"sessionId\":$id,\"replayFrom\":{\"type\":\"start\"}}", .Opening(resume.clone()))?
+            let params = ResumeReplayParams { cwd: cwd.clone(), session_id: session.value.clone() }
+            return c.request("session/resume", params, .Opening(resume.clone()))?
         }
         if replay && !c.capabilities.load { fail .Unsupported }
         let method = if replay || !c.capabilities.resume { "session/load" } else { "session/resume" }
-        return c.request(method, "{\"cwd\":$path,\"mcpServers\":[],\"sessionId\":$id}", .Opening(resume.clone()))?
+        let params = OpenSessionParams { cwd: cwd.clone(), session_id: .Some(session.value.clone()) }
+        return c.request(method, params, .Opening(resume.clone()))?
     }
-    c.request("session/new", "{\"cwd\":$path,\"mcpServers\":[]}", .Opening(.None))?
+    c.request("session/new", OpenSessionParams { cwd: cwd.clone() }, .Opening(.None))?
 }
 
 pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
     if text.is_empty() || text.len() > MAX_INPUT { fail .Limit }
-    let id = std.json.encode(c.session)
-    let body = std.json.encode(text)
-    let frame = c.request("session/prompt", "{\"sessionId\":$id,\"prompt\":[{\"type\":\"text\",\"text\":$body}]}", .Working)?
+    let params = PromptParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
+    let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
     c.tokens = .None
     c.cancelling = false
@@ -134,8 +207,7 @@ pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
 pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     if request.value != c.primary || !(c.phase is .Working | .Inserted) { fail .Mismatch }
     if c.cancelling { fail .Busy }
-    let id = std.json.encode(c.session)
-    let .Ok(note) = try jsonrpc.Notification.with_params_raw("session/cancel", "{\"sessionId\":$id}") else { fail .Malformed }
+    let .Ok(note) = try jsonrpc.Notification.with_params("session/cancel", SessionParams { session_id: c.session.clone() }) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
     c.pending.clear()
     c.cancelling = true

@@ -1,0 +1,227 @@
+namespace acp
+
+priv fn init_with_caps(mut c: Client, offered: Version, result_json: str) -> Capabilities fails { Error } {
+    let req = c.initialize(offered)?
+    let .Ok(msg) = try jsonrpc.parse_message(req) else { fail .Malformed }
+    let .Request { request } = msg else { fail .Malformed }
+    let .Ok(ok) = try jsonrpc.Response.ok_raw(request.id, result_json.clone()) else { fail .Malformed }
+    let .Ok(resp) = try jsonrpc.encode_response(ok) else { fail .Malformed }
+    let .Ready(caps) = c.receive(resp)? else { fail .Mismatch }
+    caps
+}
+
+priv fn ok_resp(id: RequestId, result_json: str) -> str fails { Error } {
+    let .Ok(ok) = try jsonrpc.Response.ok_raw(jsonrpc.Id.int(id.value), result_json.clone()) else { fail .Malformed }
+    let .Ok(frame) = try jsonrpc.encode_response(ok) else { fail .Malformed }
+    frame
+}
+
+priv fn err_resp(id: RequestId, code: i32, msg: str) -> str fails { Error } {
+    let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(jsonrpc.Id.int(id.value), jsonrpc.RpcError.new(code, msg.clone()))) else { fail .Malformed }
+    frame
+}
+
+priv fn req_params_json(frame: str) -> str fails { Error } {
+    let .Ok(msg) = try jsonrpc.parse_message(frame) else { fail .Malformed }
+    let .Request { request } = msg else { fail .Malformed }
+    request.params.clone() ?? "{}"
+}
+
+priv fn req_method(frame: str) -> str fails { Error } {
+    let .Ok(msg) = try jsonrpc.parse_message(frame) else { fail .Malformed }
+    let .Request { request } = msg else { fail .Malformed }
+    request.method
+}
+
+test "v1 control operations negotiate capabilities, encode typed params, and reject bad inputs" {
+    let c = Client.new()
+    let caps = init_with_caps(
+        mut c,
+        .V1,
+        "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true,\"sse\":true},\"auth\":{\"status\":{},\"logout\":{}},\"sessionCapabilities\":{\"options\":{},\"title\":{},\"delete\":{},\"additionalDirectories\":{},\"systemPrompt\":{}}}}",
+    )?
+    assert caps.auth_status && caps.logout && caps.options && caps.title && caps.delete
+    assert caps.additional_directories && caps.system_prompt && caps.mcp_http && caps.mcp_sse && caps.steering
+
+    // Options before session open omits sessionId and rejects relative paths.
+    assert (try c.control(.Options("relative"))) is .Err(.Malformed)
+    let opts = c.control(.Options("/work"))?
+    assert req_method(opts.frame)? == "session/options"
+    let op_json = req_params_json(opts.frame)?
+    let op = std.json.Cursor.new(op_json)
+    assert op.field("cwd")?.as_str()? == "/work"
+    assert op.opt_field("sessionId")?.is_none()
+    // Only one side call at a time; primary requests are blocked while side call is pending.
+    assert (try c.control(.AuthStatus)) is .Err(.Busy)
+    assert (try c.open("/work")) is .Err(.Busy)
+    let cancel_note = c.cancel_request(opts.id)?
+    assert cancel_note.contains("\"$$/cancel_request\"")
+    assert cancel_note.contains("\"requestId\":${opts.id.value}")
+    assert (try c.cancel_request(RequestId { value: 999 })) is .Err(.Mismatch)
+    // Advisory cancel leaves the side call pending so its eventual response matches.
+    let .Controlled(got_id, .Options(offers)) = c.receive(ok_resp(opts.id, "{\"configOptions\":[],\"availableCommands\":[]}")?)? else { assert false; return }
+    assert got_id == opts.id && offers.config_options.is_empty()
+
+    // Open session with offers and test auth, title, mode, config, and v2-only refusals.
+    assert (try c.open("relative/dir")) is .Err(.Malformed)
+    let _ = c.open("/work")?
+    let .Opened(sid) = c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s1\"}")?)? else { assert false; return }
+    assert sid == SessionId { value: "s1" }
+
+    // Options after session open includes sessionId.
+    let opts2 = c.control(.Options("/work"))?
+    assert std.json.Cursor.new(req_params_json(opts2.frame)?).field("sessionId")?.as_str()? == "s1"
+    let _ = c.receive(ok_resp(opts2.id, "{}")?)?
+
+    // Title encodes special characters safely via std.Json.
+    let title = c.control(.Title("a \"quoted\"\nline"))?
+    assert req_method(title.frame)? == "session/set_title"
+    assert std.json.Cursor.new(req_params_json(title.frame)?).field("title")?.as_str()? == "a \"quoted\"\nline"
+    assert c.receive(ok_resp(title.id, "{\"title\":\"a \\\"quoted\\\"\\nline\"}")?)? == .Controlled(title.id, .TitleSet("a \"quoted\"\nline"))
+
+    // Mode works in v1.
+    let mode = c.control(.Mode("fast"))?
+    assert req_method(mode.frame)? == "session/set_mode"
+    assert std.json.Cursor.new(req_params_json(mode.frame)?).field("modeId")?.as_str()? == "fast"
+    assert c.receive(ok_resp(mode.id, "{}")?)? == .Controlled(mode.id, .ModeSet)
+
+    // Config option: v1 id omits "type", boolean includes "type":"boolean".
+    let set_id = c.control(.Set(ConfigId { value: "model" }, .Id("m1")))?
+    let sip_json = req_params_json(set_id.frame)?
+    let sip = std.json.Cursor.new(sip_json)
+    assert sip.opt_field("type")?.is_none()
+    assert sip.field("value")?.as_str()? == "m1"
+    assert c.receive(ok_resp(set_id.id, "{\"configOptions\":[]}")?)? == .Controlled(set_id.id, .Configured([]))
+
+    let set_bool = c.control(.Set(ConfigId { value: "verbose" }, .Boolean(true)))?
+    let sbp_json = req_params_json(set_bool.frame)?
+    let sbp = std.json.Cursor.new(sbp_json)
+    assert sbp.field("type")?.as_str()? == "boolean"
+    assert sbp.field("value")?.as_bool()? == true
+    let _ = c.receive(ok_resp(set_bool.id, "{\"configOptions\":[]}")?)?
+
+    // v2-only tool/terminal cancel rejected on v1.
+    assert (try c.control(.CancelTool(ToolId { value: "t1" }))) is .Err(.Unsupported)
+    assert (try c.control(.CancelTerminal(TerminalId { value: "term1" }))) is .Err(.Unsupported)
+
+    // Auth operations on v1.
+    let login = c.control(.Login(MethodId { value: "oauth" }))?
+    assert req_method(login.frame)? == "authenticate"
+    assert std.json.Cursor.new(req_params_json(login.frame)?).field("methodId")?.as_str()? == "oauth"
+    assert c.receive(ok_resp(login.id, "{}")?)? == .Controlled(login.id, .LoggedIn)
+
+    let status = c.control(.AuthStatus)?
+    assert req_method(status.frame)? == "auth/status"
+    assert c.receive(ok_resp(status.id, "{\"state\":\"signed_in\"}")?)? == .Controlled(status.id, .Status(AuthStatus { state: "signed_in" }))
+
+    let logout = c.control(.Logout)?
+    assert req_method(logout.frame)? == "logout"
+    assert c.receive(ok_resp(logout.id, "{}")?)? == .Controlled(logout.id, .LoggedOut)
+
+    // auth/status_update notification surfaces as AuthChanged.
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"auth/status_update\",\"params\":{\"state\":\"signed_out\"}}"
+    assert c.receive(note)? == .AuthChanged(AuthStatus { state: "signed_out" })
+
+    // Side call error (-32800) clears side slot without closing session.
+    let cancelled = c.control(.AuthStatus)?
+    assert (try c.receive(err_resp(cancelled.id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    let after = c.control(.AuthStatus)?
+    assert c.receive(ok_resp(after.id, "{\"state\":\"ok\"}")?)? is .Controlled(_, .Status(_))
+}
+
+test "v1 steering encodes extension metadata, decodes outcomes, and checks phase guards" {
+    let c = Client.new()
+    let _ = init_with_caps(mut c, .V1, "{\"protocolVersion\":1,\"agentCapabilities\":{}}")?
+    let _ = c.open("/work")?
+    let _ = c.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\"}")?)?
+    // Not advertised -> Unsupported.
+    assert (try c.steer("adjust")) is .Err(.Unsupported)
+
+    let sc = Client.new()
+    let _ = init_with_caps(mut sc, .V1, "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{}}")?
+    let _ = sc.open("/work")?
+    let _ = sc.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\"}")?)?
+    // Idle -> Busy.
+    assert (try sc.steer("adjust")) is .Err(.Busy)
+    let turn = sc.prompt("work")?
+    // Bounds checked.
+    assert (try sc.steer("")) is .Err(.Limit)
+    assert (try sc.steer(std.text.repeat("a", MAX_INPUT + 1))) is .Err(.Limit)
+
+    // Valid steering call while working.
+    let steer1 = sc.steer("use \"typed\" json")?
+    assert req_method(steer1.frame)? == "_session/steering"
+    let sp_json = req_params_json(steer1.frame)?
+    let sp = std.json.Cursor.new(sp_json)
+    assert sp.field("sessionId")?.as_str()? == "s1"
+    assert sp.field("prompt")?.index(0)?.field("text")?.as_str()? == "use \"typed\" json"
+    assert sp.field("_meta")?.field("steering")?.field("idleBehavior")?.as_str()? == "promptRequired"
+    assert sc.receive(ok_resp(steer1.id, "{\"outcome\":\"injected\"}")?)? == .Controlled(steer1.id, .Steered(.Injected))
+
+    let steer2 = sc.steer("next")?
+    assert sc.receive(ok_resp(steer2.id, "{\"outcome\":\"startedNewTurn\"}")?)? == .Controlled(steer2.id, .Steered(.Started))
+
+    // Cancel request blocks steering.
+    let _ = sc.cancel(turn.id)?
+    assert (try sc.steer("too late")) is .Err(.Busy)
+}
+
+test "v2 control operations use modern methods, type tags, tool/terminal cancel, and request-scoped elicitations" {
+    let c = Client.new()
+    let caps = init_with_caps(
+        mut c,
+        .V2,
+        "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"delete\":{},\"options\":{},\"mcp\":{\"http\":{}}}}}",
+    )?
+    assert caps.auth_status && caps.logout && caps.delete && caps.options && caps.mcp_http && !caps.mcp_sse
+    assert (try c.list(.Some("relative"))) is .Err(.Malformed)
+
+    let del = c.delete(SessionId { value: "old" })?
+    assert req_method(del)? == "session/delete"
+    assert std.json.Cursor.new(req_params_json(del)?).field("sessionId")?.as_str()? == "old"
+    assert c.receive(ok_resp(RequestId { value: 2 }, "{}")?)? == .Deleted
+
+    let _ = c.open("/work")?
+    let _ = c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s2\"}")?)?
+
+    // v2 rejects v1-only set_mode.
+    assert (try c.control(.Mode("fast"))) is .Err(.Unsupported)
+
+    // v2 login/logout use auth/* names and id config option includes "type":"id".
+    let login = c.control(.Login(MethodId { value: "key" }))?
+    assert req_method(login.frame)? == "auth/login"
+    // Request-scoped elicitation targeting the active side call is accepted.
+    let elicit = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login.id.value},\"mode\":\"url\",\"message\":\"Login\",\"elicitationId\":\"e1\",\"url\":\"https://example.invalid\"}}"
+    let .Asked(inquiry) = c.receive(elicit)? else { assert false; return }
+    assert inquiry.scope == .Some(.Request(login.id))
+    let _ = c.respond(inquiry.ticket, .AcceptUrl)?
+    assert c.receive(ok_resp(login.id, "{}")?)? == .Controlled(login.id, .LoggedIn)
+
+    let logout = c.control(.Logout)?
+    assert req_method(logout.frame)? == "auth/logout"
+    assert c.receive(ok_resp(logout.id, "{}")?)? == .Controlled(logout.id, .LoggedOut)
+
+    let set_id = c.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+    let sip_json = req_params_json(set_id.frame)?
+    let sip = std.json.Cursor.new(sip_json)
+    assert sip.field("type")?.as_str()? == "id"
+    assert sip.field("value")?.as_str()? == "m2"
+    let _ = c.receive(ok_resp(set_id.id, "{\"configOptions\":[]}")?)?
+
+    let tool = c.control(.CancelTool(ToolId { value: "t1" }))?
+    assert req_method(tool.frame)? == "tool_call/cancel"
+    assert std.json.Cursor.new(req_params_json(tool.frame)?).field("toolCallId")?.as_str()? == "t1"
+    assert c.receive(ok_resp(tool.id, "{}")?)? == .Controlled(tool.id, .ToolCancelled)
+
+    let term = c.control(.CancelTerminal(TerminalId { value: "term1" }))?
+    assert req_method(term.frame)? == "terminal/cancel"
+    assert std.json.Cursor.new(req_params_json(term.frame)?).field("terminalId")?.as_str()? == "term1"
+    assert c.receive(ok_resp(term.id, "{}")?)? == .Controlled(term.id, .TerminalCancelled)
+
+    // Primary request error -32022 surfaces as Unsupported.
+    let c2 = Client.new()
+    let init_frame = c2.initialize(.V2)?
+    let .Ok(.Request { request }) = try jsonrpc.parse_message(init_frame) else { assert false; return }
+    let req_id = RequestId { value: request.id.as_i64() ?? 0 }
+    assert (try c2.receive(err_resp(req_id, -32022, "unsupported")?)) is .Err(.Unsupported)
+}

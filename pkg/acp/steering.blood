@@ -3,12 +3,29 @@ namespace acp
 @derive(Eq)
 pub enum SteeringResult { Injected, Started, Other(str) }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SteeringMeta {
+    priv idle_behavior: str = "promptRequired"
+}
+
+@derive(std.Json)
+priv struct SteeringExt {
+    priv steering: SteeringMeta = SteeringMeta {}
+}
+
+@derive(std.Json)
+priv struct SteeringParams {
+    @std.Json(rename: "sessionId") priv session_id: str
+    priv prompt: Vec<TextBlock>
+    @std.Json(rename: "_meta") priv meta: SteeringExt = SteeringExt {}
+}
+
 /// Explicit opt-in to the advertised v1 extension. Never retry an unknown outcome.
 pub fn Client.steer(mut c: Client, text: str) -> Call fails { Error } {
     if !c.capabilities.steering { fail .Unsupported }
     if !(c.phase is .Working) || c.cancelling { fail .Busy }
     if text.is_empty() || text.len() > MAX_INPUT { fail .Limit }
-    let id = std.json.encode(c.session)
-    let body = std.json.encode(text)
-    c.side_call("_session/steering", "{\"sessionId\":$id,\"prompt\":[{\"type\":\"text\",\"text\":$body}],\"_meta\":{\"steering\":{\"idleBehavior\":\"promptRequired\"}}}", .Steering)?
+    let params = SteeringParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
+    c.side_call("_session/steering", params, .Steering)?
 }

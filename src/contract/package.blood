@@ -1,5 +1,4 @@
 Package {
     name: "viz.contract"
     caps: []
-    test_deps: [Dep { name: "verify" }]
 }

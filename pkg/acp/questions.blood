@@ -110,8 +110,28 @@ fn Client.withdraw(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad
     fail .Mismatch
 }
 
-priv fn selected(options: Vec<Choice>, reply: Reply) -> str fails { Error } {
-    if reply is .Cancel | .Decline { return "{\"outcome\":{\"outcome\":\"cancelled\"}}" }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PermissionOutcome {
+    priv outcome: str
+    @std.Json(omit_empty) priv option_id: Option<ChoiceId> = .None
+}
+
+@derive(std.Json)
+priv struct PermissionReply {
+    priv outcome: PermissionOutcome
+}
+
+@derive(std.Json)
+priv struct ActionReply {
+    priv action: str
+    @std.Json(omit_empty) priv content: Option<std.json.Value> = .None
+}
+
+priv fn selected(options: Vec<Choice>, reply: Reply) -> PermissionReply fails { Error } {
+    if reply is .Cancel | .Decline {
+        return PermissionReply { outcome: PermissionOutcome { outcome: "cancelled" } }
+    }
     let found: Option<ChoiceId> = .None
     for opt in options {
         let matches = match reply {
@@ -126,25 +146,29 @@ priv fn selected(options: Vec<Choice>, reply: Reply) -> str fails { Error } {
         }
     }
     let .Some(choice) = found else { fail .Mismatch }
-    let key = std.json.encode(choice)
-    "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":$key}}"
+    PermissionReply { outcome: PermissionOutcome { outcome: "selected", option_id: .Some(choice) } }
 }
 
-priv fn response_body(question: Question, reply: Reply) -> str fails { Error } {
-    if question is .Permission(_, options) { return selected(options, reply)? }
-    match reply {
-        .Decline => "{\"action\":\"decline\"}"
-        .Cancel => "{\"action\":\"cancel\"}"
-        .AcceptUrl if question is .Url(_, _, _) => "{\"action\":\"accept\"}"
-        .Submit(json) if question is .Form(_, _) => {
-            if json.len() > MAX_INPUT { fail .Limit }
-            let .Ok(value) = try std.json.decode<std.json.Value>(json) else { fail .Malformed }
-            if !(value is .Object { .. }) { fail .Malformed }
-            let content = std.json.encode(value)
-            "{\"action\":\"accept\",\"content\":$content}"
+priv fn response_frame(id: jsonrpc.Id, question: Question, reply: Reply) -> str fails { Error } {
+    let resp = if question is .Permission(_, options) {
+        jsonrpc.Response.ok(id.clone(), selected(options, reply)?)
+    } else {
+        let body = match reply {
+            .Decline => ActionReply { action: "decline" }
+            .Cancel => ActionReply { action: "cancel" }
+            .AcceptUrl if question is .Url(_, _, _) => ActionReply { action: "accept" }
+            .Submit(json) if question is .Form(_, _) => {
+                if json.len() > MAX_INPUT { fail .Limit }
+                let .Ok(value) = try std.json.decode<std.json.Value>(json) else { fail .Malformed }
+                if !(value is .Object { .. }) { fail .Malformed }
+                ActionReply { action: "accept", content: .Some(value) }
+            }
+            _ => fail .Mismatch
         }
-        _ => fail .Mismatch
+        jsonrpc.Response.ok(id.clone(), body)
     }
+    let .Ok(frame) = try jsonrpc.encode_response(resp) else { fail .Malformed }
+    frame
 }
 
 pub fn Client.respond(mut c: Client, ticket: Ticket, reply: Reply) -> str fails { Error } {
@@ -156,9 +180,7 @@ pub fn Client.respond(mut c: Client, ticket: Ticket, reply: Reply) -> str fails 
             if !(reply is .Decline) { fail .Unsupported }
             decline(ticket.id)?
         } else {
-            let body = response_body(q.question, reply)?
-            let .Ok(frame) = try answer(ticket.id, body) else { fail .Malformed }
-            frame
+            response_frame(ticket.id, q.question, reply)?
         }
         if frame.len() > MAX_FRAME { fail .Limit }
         let .Ok(_) = try c.pending.swap_remove(i) else { fail .Mismatch }

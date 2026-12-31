@@ -98,22 +98,20 @@ priv struct Filter {
 pub fn Client.list(mut c: Client, cwd: Option<str> = .None, cursor: Option<str> = .None) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
     if !c.capabilities.list { fail .Unsupported }
-    if cwd is .Some(path) && (!path.starts_with("/") || path.len() > 4096) { fail .Malformed }
+    if cwd is .Some(path) && (!std.path.is_abs_in(.Posix, path) || path.len() > 4096) { fail .Malformed }
     if cursor is .Some(token) && token.len() > MAX_INPUT { fail .Limit }
-    c.request("session/list", std.json.encode(Filter { cwd: cwd.clone(), cursor: cursor.clone() }), .Listing)?
+    c.request("session/list", Filter { cwd: cwd.clone(), cursor: cursor.clone() }, .Listing)?
 }
 
 pub fn Client.close(mut c: Client) -> str fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
     if !c.capabilities.close { fail .Unsupported }
-    let id = std.json.encode(c.session)
-    c.request("session/close", "{\"sessionId\":$id}", .Closing)?
+    c.request("session/close", SessionParams { session_id: c.session.clone() }, .Closing)?
 }
 
 pub fn Client.delete(mut c: Client, session: SessionId) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
     if !c.capabilities.delete { fail .Unsupported }
     if session.value.is_empty() || session.value.len() > 512 { fail .Limit }
-    let id = std.json.encode(session.value)
-    c.request("session/delete", "{\"sessionId\":$id}", .Deleting)?
+    c.request("session/delete", SessionParams { session_id: session.value.clone() }, .Deleting)?
 }

@@ -51,11 +51,77 @@ pub enum Outcome {
 @derive(Copy)
 priv enum Action { Options, Config, Mode, Title, Tool, Terminal, Login, Logout, Status, Steering }
 
+@derive(Copy)
 priv struct Pending { priv id: RequestId, priv action: Action }
 
-fn Client.side_call(mut c: Client, method: str, params: str, action: Action) -> Call fails { Error } {
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LoginParams {
+    priv method_id: MethodId
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OptionsParams {
+    priv cwd: str
+    @std.Json(omit_empty) priv session_id: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TitleParams {
+    priv session_id: str
+    priv title: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ModeParams {
+    priv session_id: str
+    priv mode_id: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetBoolParams {
+    priv session_id: str
+    priv config_id: ConfigId
+    @std.Json(rename: "type") priv kind: str = "boolean"
+    priv value: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetIdParams {
+    priv session_id: str
+    priv config_id: ConfigId
+    @std.Json(rename: "type", omit_empty) priv kind: Option<str>
+    priv value: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CancelToolParams {
+    priv session_id: str
+    priv tool_call_id: ToolId
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CancelTerminalParams {
+    priv session_id: str
+    priv terminal_id: TerminalId
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CancelRequestParams {
+    priv request_id: i64
+}
+
+fn Client.side_call<P: std.Json>(mut c: Client, method: str, params: P, action: Action) -> Call fails { Error } {
     if c.side.is_some() { fail .Busy }
-    let frame = c.encode(method, params)?
+    let frame = c.encode<P>(method, params)?
     let id = RequestId { value: c.serial }
     c.side = .Some(Pending { id, action })
     Call { id, frame }
@@ -64,64 +130,60 @@ fn Client.side_call(mut c: Client, method: str, params: str, action: Action) -> 
 pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error } {
     if !(c.phase is .Ready | .Idle | .Inserted | .Working) { fail .Busy }
     let modern = c.capabilities.version == .V2
-    let session = std.json.encode(c.session)
     match operation {
         .Login(method) => {
             if method.value.len() > 512 { fail .Limit }
-            let id = std.json.encode(method)
-            c.side_call(if modern { "auth/login" } else { "authenticate" }, "{\"methodId\":$id}", .Login)?
+            c.side_call(if modern { "auth/login" } else { "authenticate" }, LoginParams { method_id: method.clone() }, .Login)?
         }
         .Logout => {
             if !c.capabilities.logout { fail .Unsupported }
-            c.side_call(if modern { "auth/logout" } else { "logout" }, "{}", .Logout)?
+            c.side_call(if modern { "auth/logout" } else { "logout" }, Empty {}, .Logout)?
         }
         .AuthStatus => {
             if !c.capabilities.auth_status { fail .Unsupported }
-            c.side_call("auth/status", "{}", .Status)?
+            c.side_call("auth/status", Empty {}, .Status)?
         }
         .Options(cwd) => {
             if !c.capabilities.options { fail .Unsupported }
-            if cwd.len() > 4096 || !cwd.starts_with("/") { fail .Malformed }
-            let path = std.json.encode(cwd)
-            let params = if c.session.is_empty() { "{\"cwd\":$path}" } else { "{\"cwd\":$path,\"sessionId\":$session}" }
-            c.side_call("session/options", params, .Options)?
+            if cwd.len() > 4096 || !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
+            let session_id: Option<str> = if c.session.is_empty() { .None } else { .Some(c.session.clone()) }
+            c.side_call("session/options", OptionsParams { cwd: cwd.clone(), session_id }, .Options)?
         }
         _ if c.session.is_empty() => fail .Busy
         .Title(text) => {
             if !c.capabilities.title { fail .Unsupported }
             if text.len() > MAX_INPUT { fail .Limit }
-            let title = std.json.encode(text)
-            c.side_call("session/set_title", "{\"sessionId\":$session,\"title\":$title}", .Title)?
+            c.side_call("session/set_title", TitleParams { session_id: c.session.clone(), title: text.clone() }, .Title)?
         }
         .Mode(mode) => {
             if modern { fail .Unsupported }
             if mode.len() > 512 { fail .Limit }
-            let id = std.json.encode(mode)
-            c.side_call("session/set_mode", "{\"sessionId\":$session,\"modeId\":$id}", .Mode)?
+            c.side_call("session/set_mode", ModeParams { session_id: c.session.clone(), mode_id: mode.clone() }, .Mode)?
         }
         .Set(key, setting) => {
             if key.value.len() > 512 { fail .Limit }
-            let id = std.json.encode(key)
-            let (tag, value) = match setting {
-                .Boolean(on) => ("\"type\":\"boolean\",", "$on")
+            match setting {
+                .Boolean(on) => {
+                    let params = SetBoolParams { session_id: c.session.clone(), config_id: key.clone(), value: on }
+                    c.side_call("session/set_config_option", params, .Config)?
+                }
                 .Id(choice) => {
                     if choice.len() > MAX_INPUT { fail .Limit }
-                    (if modern { "\"type\":\"id\"," } else { "" }, std.json.encode(choice))
+                    let kind: Option<str> = if modern { .Some("id") } else { .None }
+                    let params = SetIdParams { session_id: c.session.clone(), config_id: key.clone(), kind, value: choice.clone() }
+                    c.side_call("session/set_config_option", params, .Config)?
                 }
             }
-            c.side_call("session/set_config_option", "{\"sessionId\":$session,\"configId\":$id,$tag\"value\":$value}", .Config)?
         }
         .CancelTool(tool) => {
             if !modern { fail .Unsupported }
             if tool.value.len() > 512 { fail .Limit }
-            let id = std.json.encode(tool)
-            c.side_call("tool_call/cancel", "{\"sessionId\":$session,\"toolCallId\":$id}", .Tool)?
+            c.side_call("tool_call/cancel", CancelToolParams { session_id: c.session.clone(), tool_call_id: tool.clone() }, .Tool)?
         }
         .CancelTerminal(terminal) => {
             if !modern { fail .Unsupported }
             if terminal.value.len() > 512 { fail .Limit }
-            let id = std.json.encode(terminal)
-            c.side_call("terminal/cancel", "{\"sessionId\":$session,\"terminalId\":$id}", .Terminal)?
+            c.side_call("terminal/cancel", CancelTerminalParams { session_id: c.session.clone(), terminal_id: terminal.clone() }, .Terminal)?
         }
     }
 }
@@ -157,8 +219,7 @@ pub fn Client.outstanding(c: Client) -> Option<RequestId> {
 pub fn Client.cancel_request(c: Client, id: RequestId) -> str fails { Error } {
     let side = c.side is .Some(p) && p.id == id
     if !side && c.outstanding() != .Some(id) { fail .Mismatch }
-    let key = id.value
-    let .Ok(note) = try jsonrpc.Notification.with_params_raw("$$/cancel_request", "{\"requestId\":$key}") else { fail .Malformed }
+    let .Ok(note) = try jsonrpc.Notification.with_params("$$/cancel_request", CancelRequestParams { request_id: id.value }) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
     frame
 }
