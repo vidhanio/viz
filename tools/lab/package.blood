@@ -1,7 +1,7 @@
 Package {
     name: "lab"
     entry: "lab.main"
-    caps: []
+    caps: [.Env, .Stdio, .Fs]
     deps: [
         Dep { name: "viz.server" }
         Dep { name: "viz.client" }

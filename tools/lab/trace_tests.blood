@@ -1,0 +1,43 @@
+namespace lab
+
+priv fn atlas(name: str, move steps: Vec<Step>) -> Trace {
+    Trace {
+        name: name.clone(), seed: 42, start: 9, machine: 1, alice: 11, bob: 22,
+        project: 7, thread: 1, steps,
+    }
+}
+
+priv fn check(t: Trace) needs { std.r#test.Asserts, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if simulate(t, false) is .Some(problem) {
+        let file = "target/lab/${t.name}.json"
+        let json = std.json.encode(t)
+        let revision = std.sys.Env.var("LAB_REVISION") ?? "unknown"
+        let message = "$problem\nbuild=$revision\n$json"
+        let saved = try {
+            std.sys.Fs.make_dir_all("target/lab")?
+            std.sys.write_text(file, json)?
+        }
+        if saved.is_err() {
+            std.r#test.fail_msg("$message\ncould not write $file")
+        } else {
+            std.r#test.fail_msg("$message\njust replay $file")
+        }
+    }
+}
+
+test "replay preserves prompts and stops at the first failed expectation" {
+    provide { std.sys.Stdio.Null } {
+        let t = atlas("replay", [
+            .Create(.Alice), .Submit(0, .Reply),
+            .Send(.Bob, "Go\n\"☃\""), .Submit(1, .DropAfterCommit),
+            .Advance(1), .ExpectWork([1], 1, 0), .ExpectServer(7, []),
+        ])
+        let decoded = std.json.decode<Trace>(std.json.encode(t))?
+        assert(t == decoded)
+        let problem = simulate(decoded, true) ?? ""
+        assert(problem.contains("first divergence at step 6"))
+        assert(problem.contains("expected=1 actual=0"))
+        assert(problem.contains("t=10 revision=2 pending=[1]"))
+        assert(simulate(t, false) == .Some(problem))
+    }
+}

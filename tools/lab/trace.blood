@@ -1,0 +1,89 @@
+namespace lab
+
+// Only Lab's inputs and expectations have a file representation.
+@derive(std.Json, Copy, Eq)
+priv enum Actor { Alice, Bob }
+
+@derive(std.Json, Copy, Eq)
+priv enum Link { Reply, DropAfterCommit, HoldReply }
+
+@derive(std.Json, Copy, Eq)
+priv enum Status {
+    Unknown
+    Accepted(u64)
+    WrongMachine
+    AlreadyCreated
+    UnknownThread
+    OperationConflict
+}
+
+// Commands and replies have separate zero-based slots in issue/commit order.
+// Updates and snapshots are addressed by revision, including the empty snapshot at 0.
+@derive(std.Json, Eq)
+priv enum Step {
+    Advance(u64)
+    Create(Actor)
+    Send(Actor, str)
+    Submit(u64, Link)
+    Retry(u64)
+    ChangePrompt(u64, str)
+    Reconnect(Actor)
+    Receive(Actor, u64)
+    Observe(Actor, u64)
+    Update(Actor, u64)
+    Attempt(u64)
+    Finish(u64, u64, u64)
+    Plan(u64)
+    RejectStale
+    RejectForeign(u64, u64)
+
+    ExpectOutcome(u64, Status)
+    ExpectReply(u64, Status)
+    ExpectSameReply(u64, u64)
+    ExpectResync(Actor, bool)
+    ExpectView(Actor, u64, Vec<u64>)
+    ExpectServer(u64, Vec<u64>)
+    ExpectAcceptances(u64, u64)
+    ExpectTime(u64, u64)
+    ExpectWork(Vec<u64>, u64, u64)
+}
+
+@derive(std.Json, Eq)
+priv struct Trace {
+    priv name: str
+    priv seed: u64
+    priv start: u64
+    priv machine: u64
+    priv alice: u64
+    priv bob: u64
+    priv project: u64
+    priv thread: u64
+    priv steps: Vec<Step>
+}
+
+priv fn thread_target(t: Trace, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: t.project },
+        thread: viz.contract.Thread { value: thread },
+    }
+}
+
+priv fn status(result: viz.client.Outcome) -> Status {
+    match result {
+        .Unknown => .Unknown
+        .Accepted(revision) => .Accepted(revision)
+        .Refused(reason) => match reason {
+            .WrongMachine => .WrongMachine
+            .AlreadyCreated => .AlreadyCreated
+            .UnknownThread => .UnknownThread
+            .OperationConflict => .OperationConflict
+        }
+    }
+}
+
+priv fn reply_status(reply: viz.contract.Reply) -> Status {
+    match reply.result {
+        .Accepted(revision) => .Accepted(revision)
+        .Refused(reason) => status(.Refused(reason))
+    }
+}

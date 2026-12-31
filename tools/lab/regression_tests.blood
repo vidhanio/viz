@@ -1,0 +1,91 @@
+namespace lab
+
+test "conflicting payload preserves both histories and the original receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("conflicting-payload", [
+            .Create(.Alice), .Submit(0, .Reply),
+            .Send(.Alice, "Go"), .Submit(1, .HoldReply),
+            .Observe(.Alice, 2), .Observe(.Bob, 2),
+            .ChangePrompt(1, "Stop"), .ExpectReply(2, .OperationConflict),
+            .Submit(1, .HoldReply), .ExpectSameReply(1, 3),
+            .ExpectServer(2, [1]), .ExpectWork([1], 0, 0),
+            .Observe(.Alice, 2), .Observe(.Bob, 2),
+            .ExpectView(.Alice, 2, [1]), .ExpectView(.Bob, 2, [1]),
+        ]))
+    }
+}
+
+test "unknown thread refusal survives creation and retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("unknown-thread", [
+            .Send(.Alice, "Go"), .Submit(0, .DropAfterCommit),
+            .Reconnect(.Alice), .Create(.Alice), .Submit(1, .Reply),
+            .Retry(0), .ExpectOutcome(0, .UnknownThread),
+            .ExpectServer(1, []), .ExpectWork([], 0, 0),
+        ]))
+    }
+}
+
+test "gap requires resync and stale deliveries cannot settle an identical prompt" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("stale-deliveries", [
+            .Create(.Alice), .Submit(0, .Reply),
+            .Observe(.Alice, 1), .Observe(.Bob, 1),
+            .Send(.Alice, "Go"), .Submit(1, .HoldReply),
+            .Update(.Alice, 2), .ExpectOutcome(1, .Accepted(2)),
+            .Send(.Alice, "Go"), .Receive(.Alice, 1), .Observe(.Alice, 2),
+            .Update(.Alice, 2), .Observe(.Alice, 1),
+            .ExpectOutcome(2, .Unknown), .ExpectView(.Alice, 2, [1]),
+            .Submit(2, .HoldReply), .Update(.Bob, 3),
+            .ExpectResync(.Bob, true), .ExpectView(.Bob, 1, []),
+            .Observe(.Bob, 3), .ExpectResync(.Bob, false),
+            .Update(.Bob, 2), .Update(.Bob, 3), .ExpectView(.Bob, 3, [1, 2]),
+            .Observe(.Alice, 3), .ExpectOutcome(2, .Accepted(3)),
+            .Receive(.Alice, 2), .ExpectView(.Alice, 3, [1, 2]),
+        ]))
+    }
+}
+
+test "stale commit rechecks the receipt before publishing" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("stale-commit", [
+            .Create(.Alice), .Submit(0, .Reply),
+            .Send(.Alice, "Go"), .Plan(1), .Advance(1),
+            .Submit(1, .HoldReply), .RejectStale,
+            .Attempt(1), .Finish(1, 1, 1), .Submit(1, .HoldReply),
+            .ExpectSameReply(1, 2), .ExpectServer(2, [1]),
+            .ExpectTime(1, 10), .ExpectWork([], 1, 1),
+        ]))
+    }
+}
+
+test "work finishes while disconnected and a retry cannot restart it" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("finish-disconnected", [
+            .Create(.Alice), .RejectForeign(0, 2), .Submit(0, .Reply),
+            .Observe(.Bob, 1), .Send(.Bob, "Go"), .Submit(1, .DropAfterCommit),
+            .Update(.Bob, 2), .ExpectOutcome(1, .Unknown),
+            .Attempt(1), .Finish(1, 2, 1), .ExpectWork([1], 1, 0),
+            .Finish(1, 1, 2), .ExpectWork([1], 1, 0),
+            .Finish(1, 1, 1), .Observe(.Alice, 2), .ExpectView(.Alice, 2, [1]),
+            .Reconnect(.Bob), .Retry(1), .Observe(.Bob, 2),
+            .ExpectView(.Bob, 2, [1]), .ExpectOutcome(1, .Accepted(2)),
+            .ExpectWork([], 1, 1),
+        ]))
+    }
+}
+
+test "external completion order is independent of acceptance order" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        check(atlas("completion-order", [
+            .Create(.Alice), .Submit(0, .Reply),
+            .Send(.Bob, "First"), .Submit(1, .Reply),
+            .Send(.Alice, "Second"), .Submit(2, .Reply),
+            .ExpectWork([1, 2], 0, 0), .Attempt(1), .Attempt(2),
+            .Finish(2, 1, 1), .ExpectWork([1], 2, 1),
+            .Finish(2, 1, 1), .ExpectWork([1], 2, 1),
+            .Finish(1, 1, 1), .ExpectWork([], 2, 2),
+            .ExpectServer(3, [1, 2]),
+        ]))
+    }
+}

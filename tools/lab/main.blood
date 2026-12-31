@@ -1,3 +1,22 @@
 namespace lab
 
-pub fn main() {}
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: lab FILE")
+            return 2
+        }
+        let json = std.sys.Fs.read_text(args[0])?
+        let .Ok(t) = try std.json.decode<Trace>(json) else {
+            std.sys.Stdio.eprintln("invalid Lab trace")
+            return 2
+        }
+        std.sys.Stdio.eprintln("replay ${t.name} seed=${t.seed} start=${t.start}")
+        if simulate(t, true) is .Some(problem) {
+            std.sys.Stdio.eprintln("$problem\n$json\njust replay ${args[0]}")
+            return 1
+        }
+        0
+    }
+}
