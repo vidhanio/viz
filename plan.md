@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — 0a is complete. Start at **0b**. Every command named
+**Current status** — 0a and 0b are complete. Start at **1a**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
@@ -40,7 +40,7 @@ The rebuild must never reset data on startup or during development. [Installatio
   seeing a result, reconnects and retries. Both clients see one turn. Sending the same words again on purpose
   creates a second turn. Write these expectations before choosing any message types, encoding or storage.
   Use the Phase 2 rows as the remaining scope. Give each new story a stable name as it becomes executable.
-- [ ] **0b · Make a clean build root.** Replace the old build graph on that branch with the packages below.
+- [x] **0b · Make a clean build root.** Replace the old build graph on that branch with the packages below.
   Remove the old server, client, CLI, both interfaces, Stage runners, associated stale tests, build recipes and
   packaging references from the new tree. Keep history in Git. Avoid renaming the discarded clients or temporarily
   wiring them to the new server. Keep the pinned Blood toolchain. Audit independent libraries such as ACP against
