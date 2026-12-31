@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — 0a, 0b and 1a–1b are complete. Start at **1c**. Every command named
+**Current status** — 0a, 0b and 1a–1c are complete. Start at **1d**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
@@ -167,7 +167,7 @@ bounded queues at that edge. Preserve ordered user input under pressure and repo
 - [x] **1b · Deterministic loop.** Run both pure packages with typed steps, a virtual clock and an explicit
   pending-delivery queue. Share the production transition functions. Print a replay on failure. Prove a broken
   deduplication rule fails the intended check. Add `just test PATH`, `just test changed` and `just replay FILE`.
-- [ ] **1c · Durable local transport.** Connect the same client to a temporary Unix socket and file-backed SQLite
+- [x] **1c · Durable local transport.** Connect the same client to a temporary Unix socket and file-backed SQLite
   server. Exercise version refusal, limits, lagging subscribers and crash points before commit, after commit
   and before reply. Restart, resolve receipts and compare with a fresh client. Verify the store lock excludes a
   second writer without touching any existing socket.
