@@ -18,6 +18,7 @@ priv struct MemberPolicy {
 priv struct PinnedPolicy {
     priv name: str
     priv pure: bool
+    priv allow_ffi: bool = false
     priv deps: Vec<str>
 }
 
@@ -367,7 +368,7 @@ priv fn b_member_policies() -> Vec<MemberPolicy> {
             pure: false,
             check_sources: false,
             local_sources_only: false,
-            allowed_deps: ["acp", "cache", "config", "image", "schedule", "time", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
+            allowed_deps: ["acp", "cache", "config", "discord", "git", "image", "schedule", "time", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
         },
         MemberPolicy { name: "viz.connection", path: "src/connection", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.contract", "viz.transport"] },
         MemberPolicy { name: "viz.cli", path: "src/cli", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.connection"] },
@@ -390,6 +391,9 @@ priv fn b_pinned_policies() -> Vec<PinnedPolicy> {
         PinnedPolicy { name: "cache", pure: true, deps: [] },
         PinnedPolicy { name: "config", pure: false, deps: ["toml"] },
         PinnedPolicy { name: "decimal", pure: true, deps: [] },
+        PinnedPolicy { name: "diff", pure: true, allow_ffi: true, deps: [] },
+        PinnedPolicy { name: "git", pure: false, deps: ["diff", "git.config", "walk"] },
+        PinnedPolicy { name: "git.config", pure: true, deps: [] },
         PinnedPolicy { name: "image", pure: true, deps: [] },
         PinnedPolicy { name: "jsonrpc", pure: true, deps: [] },
         PinnedPolicy { name: "ratelimit", pure: true, deps: [] },
@@ -398,6 +402,7 @@ priv fn b_pinned_policies() -> Vec<PinnedPolicy> {
         PinnedPolicy { name: "sql.sqlite", pure: false, deps: ["sql", "bsqlite"] },
         PinnedPolicy { name: "time", pure: false, deps: [] },
         PinnedPolicy { name: "toml", pure: true, deps: [] },
+        PinnedPolicy { name: "walk", pure: false, allow_ffi: true, deps: ["git.config"] },
     ]
 }
 
@@ -523,7 +528,7 @@ test "workspace package boundaries and pure core invariants" {
                 found = true
                 assert(b_str_field(blk, "url")? == .Some(BLOOD_REPO_URL))
                 assert(b_str_field(blk, "commit")? == .Some(BLOOD_REPO_COMMIT))
-                assert(!b_has_bool_true(blk, "allow_ffi"))
+                assert(b_has_bool_true(blk, "allow_ffi") == pol.allow_ffi)
                 if pol.pure {
                     assert(b_find_field_value(blk, "caps") is .None)
                 }

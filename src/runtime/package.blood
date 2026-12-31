@@ -5,6 +5,8 @@ Package {
         Dep { name: "acp" }
         Dep { name: "cache", source: .Blood }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "discord" }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "image", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
