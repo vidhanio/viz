@@ -1,423 +1,369 @@
 namespace viz.transport
 
-priv fn put_target(mut b: std.bytes.Bytes, t: viz.contract.Target) {
-    b.push_u64_be(t.project.value)
-    b.push_u64_be(t.thread.value)
+priv const MAGIC: [u8; 3] = b"VIZ"
+priv const MAX_NAME: u64 = 128
+priv const MAX_TERM: u64 = 256
+
+@derive(Copy, bind.Pack)
+priv struct WireTarget { project: u64, thread: u64 }
+
+@derive(Copy, bind.Pack)
+priv struct WireOp { session: u64, sequence: u64 }
+
+@derive(Copy, bind.Pack)
+priv enum WireStatus { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
+
+@derive(Copy, bind.Pack)
+priv enum WireDirection { Before, After, At, Turn }
+
+@derive(Copy, bind.Pack)
+priv enum WireKind { Prompt, Assistant, State(WireStatus) }
+
+@derive(Copy, bind.Pack)
+priv enum WireRefusal {
+    WrongMachine, AlreadyCreated, UnknownThread, OperationConflict, NotRunning,
+    Invalid, Busy, Archived, HasChildren, Capacity,
 }
 
-priv fn put_id(mut b: std.bytes.Bytes, id: viz.contract.Operation) {
-    b.push_u64_be(id.session)
-    b.push_u64_be(id.sequence)
+@derive(Copy, bind.Pack)
+priv enum WireDecision { Accepted(u64), Refused(WireRefusal) }
+
+@derive(bind.Pack)
+priv enum WireEdit {
+    NewProject(str, str), Start(str, u64), Rename(str), Move(str), Archive, Restore, Delete(u64),
 }
 
-priv fn put_text(mut b: std.bytes.Bytes, text: str, limit: u64 = MAX_PROMPT) fails { Error } {
+@derive(bind.Pack)
+priv enum WireIntent { Create, Send(str), Stop(WireOp), Edit(WireEdit) }
+
+@derive(bind.Pack)
+priv struct WireCommand { id: WireOp, machine: u64, target: WireTarget, intent: WireIntent }
+
+@derive(bind.Pack)
+priv struct WireTurn {
+    target: WireTarget, revision: u64, status: WireStatus, output: str, diagnostic: str,
+    id: WireOp, accepted_at: u64, prompt: str,
+}
+
+@derive(bind.Pack)
+priv struct WireWorkspace { id: u64, name: str, cwd: str }
+
+@derive(bind.Pack)
+priv struct WireConversation { target: WireTarget, title: str, cwd: str, parent: u64, archived: bool }
+
+@derive(bind.Pack)
+priv struct WireCatalog { projects: Vec<WireWorkspace>, threads: Vec<WireConversation> }
+
+@derive(bind.Pack)
+priv struct WireQuery { scope: WireTarget, term: str, direction: WireDirection, cursor: u64, limit: u64 }
+
+@derive(bind.Pack)
+priv struct WireEntry {
+    target: WireTarget, project_name: str, title: str, turn: u64, entry: u64,
+    cursor: u64, kind: WireKind, text: str,
+}
+
+@derive(bind.Pack)
+priv struct WirePage { revision: u64, entries: Vec<WireEntry> }
+
+@derive(bind.Pack)
+priv struct WireReply { command: WireCommand, result: WireDecision }
+
+@derive(bind.Pack)
+priv struct WireSnapshot { machine: u64, revision: u64, catalog: WireCatalog, turns: Vec<WireTurn> }
+
+@derive(bind.Pack)
+priv struct WireUpdate {
+    machine: u64, revision: u64, target: WireTarget,
+    evicted: Option<WireOp>, turn: Option<WireTurn>, catalog: Option<WireCatalog>,
+}
+
+@derive(bind.Pack)
+priv enum WireMessage {
+    Hello(u64), Subscribe, Next, Read(WireQuery), Submit(WireCommand),
+    Welcome(u64, u64), Incompatible, Busy, Limit, Idle,
+    Page(WirePage), Reply(WireReply), Snapshot(WireSnapshot), Event(WireUpdate),
+}
+
+priv fn check_len(text: str, limit: u64 = MAX_PROMPT) fails { Error } {
     if text.len() > limit { fail .Limit }
-    b.push_u64_be(text.len())
-    b.push_str(text)
 }
 
-priv fn put_command(mut b: std.bytes.Bytes, cmd: viz.contract.Command) fails { Error } {
-    put_id(mut b, cmd.id)
-    b.push_u64_be(cmd.machine.value)
-    put_target(mut b, cmd.target)
+priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     match cmd.intent {
-        .Create => b.push_byte(0)
-        .Edit(edit) => match edit {
-            .NewProject(name, cwd) => {
-                b.push_byte(3)
-                put_text(mut b, name)?
-                put_text(mut b, cwd)?
-            }
-            .Start(title, parent) => {
-                b.push_byte(4)
-                put_text(mut b, title)?
-                b.push_u64_be(parent)
-            }
-            .Rename(name) => {
-                b.push_byte(5)
-                put_text(mut b, name)?
-            }
-            .Move(cwd) => {
-                b.push_byte(6)
-                put_text(mut b, cwd)?
-            }
-            .Archive => b.push_byte(7)
-            .Restore => b.push_byte(8)
-            .Delete(revision) => {
-                b.push_byte(9)
-                b.push_u64_be(revision)
-            }
-        }
-        .Stop(id) => {
-            b.push_byte(2)
-            put_id(mut b, id)
-        }
-        .Send(text) => {
-            b.push_byte(1)
-            put_text(mut b, text)?
-        }
+        .Create | .Stop(_) => {}
+        .Send(text) => check_len(text)?
+        .Edit(.NewProject(name, cwd)) => { check_len(name)?; check_len(cwd)? }
+        .Edit(.Start(title, _)) => check_len(title)?
+        .Edit(.Rename(name)) => check_len(name)?
+        .Edit(.Move(cwd)) => check_len(cwd)?
+        .Edit(.Archive | .Restore | .Delete(_)) => {}
     }
 }
 
-priv fn put_turn(mut b: std.bytes.Bytes, t: viz.contract.Turn) fails { Error } {
-    put_target(mut b, t.target)
-    b.push_u64_be(t.revision)
-    b.push_byte(match t.status {
-        .Accepted => 0
-        .Running => 1
-        .Stopping => 2
-        .Completed => 3
-        .Cancelled => 4
-        .Interrupted => 5
-    })
-    put_text(mut b, t.output, viz.contract.MAX_OUTPUT)?
-    put_text(mut b, t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
-    put_id(mut b, t.id)
-    b.push_u64_be(t.accepted_at)
-    put_text(mut b, t.prompt)?
+priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
+    check_len(t.output, viz.contract.MAX_OUTPUT)?
+    check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
+    check_len(t.prompt)?
+}
+
+priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
+    if c.projects.len() > MAX_THREADS || c.threads.len() > MAX_THREADS { fail .Limit }
+    for p in c.projects { check_len(p.name, MAX_NAME)?; check_len(p.cwd)? }
+    for t in c.threads { check_len(t.title, MAX_NAME)?; check_len(t.cwd)? }
+}
+
+priv fn validate(msg: Message) fails { Error } {
+    match msg {
+        .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
+        .Ask(.Submit(cmd)) => validate_command(cmd)?
+        .Answer(.Reply(reply)) => validate_command(reply.command)?
+        .Answer(.Page(page)) => {
+            if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
+            for e in page.entries { check_len(e.project_name, MAX_NAME)?; check_len(e.title, MAX_NAME)?; check_len(e.text)? }
+        }
+        .Answer(.Snapshot(s)) => {
+            if s.turns.len() > MAX_TURNS { fail .Limit }
+            validate_catalog(s.catalog)?
+            for t in s.turns { validate_turn(t)? }
+        }
+        .Answer(.Event(e)) => {
+            if e.revision == 0 { fail .Malformed }
+            if e.catalog is .Some(c) { validate_catalog(c)? }
+            if e.turn is .Some(t) { validate_turn(t)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn wire_target(t: viz.contract.Target) -> WireTarget { WireTarget { project: t.project.value, thread: t.thread.value } }
+priv fn from_target(t: WireTarget) -> viz.contract.Target {
+    viz.contract.Target { project: viz.contract.Project { value: t.project }, thread: viz.contract.Thread { value: t.thread } }
+}
+priv fn wire_op(id: viz.contract.Operation) -> WireOp { WireOp { session: id.session, sequence: id.sequence } }
+priv fn from_op(id: WireOp) -> viz.contract.Operation { viz.contract.Operation { session: id.session, sequence: id.sequence } }
+
+priv fn wire_status(s: viz.contract.Status) -> WireStatus {
+    match s { .Accepted => .Accepted, .Running => .Running, .Stopping => .Stopping, .Completed => .Completed, .Cancelled => .Cancelled, .Interrupted => .Interrupted }
+}
+priv fn from_status(s: WireStatus) -> viz.contract.Status {
+    match s { .Accepted => .Accepted, .Running => .Running, .Stopping => .Stopping, .Completed => .Completed, .Cancelled => .Cancelled, .Interrupted => .Interrupted }
+}
+priv fn wire_direction(d: viz.contract.Direction) -> WireDirection {
+    match d { .Before => .Before, .After => .After, .At => .At, .Turn => .Turn }
+}
+priv fn from_direction(d: WireDirection) -> viz.contract.Direction {
+    match d { .Before => .Before, .After => .After, .At => .At, .Turn => .Turn }
+}
+priv fn wire_kind(k: viz.contract.Kind) -> WireKind {
+    match k { .Prompt => .Prompt, .Assistant => .Assistant, .State(s) => .State(wire_status(s)) }
+}
+priv fn from_kind(k: WireKind) -> viz.contract.Kind {
+    match k { .Prompt => .Prompt, .Assistant => .Assistant, .State(s) => .State(from_status(s)) }
+}
+
+priv fn wire_decision(d: viz.contract.Decision) -> WireDecision {
+    match d {
+        .Accepted(rev) => .Accepted(rev)
+        .Refused(.WrongMachine) => .Refused(.WrongMachine)
+        .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
+        .Refused(.UnknownThread) => .Refused(.UnknownThread)
+        .Refused(.OperationConflict) => .Refused(.OperationConflict)
+        .Refused(.NotRunning) => .Refused(.NotRunning)
+        .Refused(.Invalid) => .Refused(.Invalid)
+        .Refused(.Busy) => .Refused(.Busy)
+        .Refused(.Archived) => .Refused(.Archived)
+        .Refused(.HasChildren) => .Refused(.HasChildren)
+        .Refused(.Capacity) => .Refused(.Capacity)
+    }
+}
+priv fn from_decision(d: WireDecision) -> viz.contract.Decision {
+    match d {
+        .Accepted(rev) => .Accepted(rev)
+        .Refused(.WrongMachine) => .Refused(.WrongMachine)
+        .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
+        .Refused(.UnknownThread) => .Refused(.UnknownThread)
+        .Refused(.OperationConflict) => .Refused(.OperationConflict)
+        .Refused(.NotRunning) => .Refused(.NotRunning)
+        .Refused(.Invalid) => .Refused(.Invalid)
+        .Refused(.Busy) => .Refused(.Busy)
+        .Refused(.Archived) => .Refused(.Archived)
+        .Refused(.HasChildren) => .Refused(.HasChildren)
+        .Refused(.Capacity) => .Refused(.Capacity)
+    }
+}
+
+priv fn wire_command(cmd: viz.contract.Command) -> WireCommand {
+    let intent: WireIntent = match cmd.intent {
+        .Create => .Create
+        .Send(text) => .Send(text.clone())
+        .Stop(id) => .Stop(wire_op(id))
+        .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(name.clone(), cwd.clone()))
+        .Edit(.Start(title, parent)) => .Edit(.Start(title.clone(), parent))
+        .Edit(.Rename(name)) => .Edit(.Rename(name.clone()))
+        .Edit(.Move(cwd)) => .Edit(.Move(cwd.clone()))
+        .Edit(.Archive) => .Edit(.Archive)
+        .Edit(.Restore) => .Edit(.Restore)
+        .Edit(.Delete(rev)) => .Edit(.Delete(rev))
+    }
+    WireCommand { id: wire_op(cmd.id), machine: cmd.machine.value, target: wire_target(cmd.target), intent }
+}
+
+priv fn from_command(move cmd: WireCommand) -> viz.contract.Command {
+    let WireCommand { id, machine, target, intent } = move cmd
+    let out: viz.contract.Intent = match move intent {
+        .Create => .Create
+        .Send(text) => .Send(move text)
+        .Stop(op) => .Stop(from_op(op))
+        .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(move name, move cwd))
+        .Edit(.Start(title, parent)) => .Edit(.Start(move title, parent))
+        .Edit(.Rename(name)) => .Edit(.Rename(move name))
+        .Edit(.Move(cwd)) => .Edit(.Move(move cwd))
+        .Edit(.Archive) => .Edit(.Archive)
+        .Edit(.Restore) => .Edit(.Restore)
+        .Edit(.Delete(rev)) => .Edit(.Delete(rev))
+    }
+    viz.contract.Command { id: from_op(id), machine: viz.contract.Machine { value: machine }, target: from_target(target), intent: move out }
+}
+
+priv fn wire_turn(t: viz.contract.Turn) -> WireTurn {
+    WireTurn {
+        target: wire_target(t.target), revision: t.revision, status: wire_status(t.status),
+        output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: wire_op(t.id),
+        accepted_at: t.accepted_at, prompt: t.prompt.clone(),
+    }
+}
+priv fn from_turn(t: WireTurn) -> viz.contract.Turn {
+    viz.contract.Turn {
+        target: from_target(t.target), revision: t.revision, status: from_status(t.status),
+        output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: from_op(t.id),
+        accepted_at: t.accepted_at, prompt: t.prompt.clone(),
+    }
+}
+
+priv fn wire_catalog(c: viz.contract.Catalog) -> WireCatalog {
+    let projects: Vec<WireWorkspace> = []
+    for p in c.projects { projects.push(WireWorkspace { id: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() }) }
+    let threads: Vec<WireConversation> = []
+    for t in c.threads {
+        threads.push(WireConversation { target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent: t.parent, archived: t.archived })
+    }
+    WireCatalog { projects, threads }
+}
+priv fn from_catalog(c: WireCatalog) -> viz.contract.Catalog {
+    let out = viz.contract.Catalog {}
+    for p in c.projects { out.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: p.id }, name: p.name.clone(), cwd: p.cwd.clone() }) }
+    for t in c.threads {
+        out.threads.push(viz.contract.Conversation { target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent: t.parent, archived: t.archived })
+    }
+    out
+}
+
+priv fn to_wire(msg: Message) -> WireMessage {
+    match msg {
+        .Ask(.Hello(version)) => .Hello(version)
+        .Ask(.Subscribe) => .Subscribe
+        .Ask(.Next) => .Next
+        .Ask(.Read(q)) => .Read(WireQuery { scope: wire_target(q.scope), term: q.term.clone(), direction: wire_direction(q.direction), cursor: q.cursor, limit: q.limit })
+        .Ask(.Submit(cmd)) => .Submit(wire_command(cmd))
+        .Answer(.Welcome(machine, store)) => .Welcome(machine.value, store)
+        .Answer(.Incompatible) => .Incompatible
+        .Answer(.Busy) => .Busy
+        .Answer(.Limit) => .Limit
+        .Answer(.Idle) => .Idle
+        .Answer(.Page(page)) => {
+            let entries: Vec<WireEntry> = []
+            for e in page.entries {
+                entries.push(WireEntry {
+                    target: wire_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
+                    turn: e.turn, entry: e.entry, cursor: e.cursor, kind: wire_kind(e.kind), text: e.text.clone(),
+                })
+            }
+            .Page(WirePage { revision: page.revision, entries })
+        }
+        .Answer(.Reply(reply)) => .Reply(WireReply { command: wire_command(reply.command), result: wire_decision(reply.result) })
+        .Answer(.Snapshot(s)) => {
+            let turns: Vec<WireTurn> = []
+            for t in s.turns { turns.push(wire_turn(t)) }
+            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision, catalog: wire_catalog(s.catalog), turns })
+        }
+        .Answer(.Event(e)) => .Event(WireUpdate {
+            machine: e.machine.value, revision: e.revision, target: wire_target(e.target),
+            evicted: if e.evicted is .Some(id) { .Some(wire_op(id)) } else { .None },
+            turn: if e.turn is .Some(t) { .Some(wire_turn(t)) } else { .None },
+            catalog: if e.catalog is .Some(c) { .Some(wire_catalog(c)) } else { .None },
+        })
+    }
+}
+
+priv fn from_wire(move wire: WireMessage) -> Message {
+    match move wire {
+        .Hello(version) => .Ask(.Hello(version))
+        .Subscribe => .Ask(.Subscribe)
+        .Next => .Ask(.Next)
+        .Read(q) => .Ask(.Read(viz.contract.Query { scope: from_target(q.scope), term: q.term.clone(), direction: from_direction(q.direction), cursor: q.cursor, limit: q.limit }))
+        .Submit(cmd) => .Ask(.Submit(from_command(move cmd)))
+        .Welcome(machine, store) => .Answer(.Welcome(viz.contract.Machine { value: machine }, store))
+        .Incompatible => .Answer(.Incompatible)
+        .Busy => .Answer(.Busy)
+        .Limit => .Answer(.Limit)
+        .Idle => .Answer(.Idle)
+        .Page(page) => {
+            let out = viz.contract.Page { revision: page.revision }
+            for e in page.entries {
+                out.entries.push(viz.contract.Entry {
+                    target: from_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
+                    turn: e.turn, entry: e.entry, cursor: e.cursor, kind: from_kind(e.kind), text: e.text.clone(),
+                })
+            }
+            .Answer(.Page(out))
+        }
+        .Reply(reply) => {
+            let WireReply { command, result } = move reply
+            .Answer(.Reply(viz.contract.Reply { command: from_command(move command), result: from_decision(result) }))
+        }
+        .Snapshot(s) => {
+            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: s.revision }
+            snap.replace_catalog(from_catalog(s.catalog))
+            for t in s.turns { snap.turns.push(from_turn(t)) }
+            .Answer(.Snapshot(snap))
+        }
+        .Event(e) => .Answer(.Event(viz.contract.Update {
+            machine: viz.contract.Machine { value: e.machine }, revision: e.revision, target: from_target(e.target),
+            evicted: if e.evicted is .Some(id) { .Some(from_op(id)) } else { .None },
+            turn: if e.turn is .Some(t) { .Some(from_turn(t)) } else { .None },
+            catalog: if e.catalog is .Some(c) { .Some(from_catalog(c)) } else { .None },
+        }))
+    }
 }
 
 priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
+    validate(msg)?
+    let wire = to_wire(msg)
     let b = std.bytes.Bytes.new()
     b.push_u32_be(0)
-    match msg {
-        .Ask(req) => match req {
-            .Hello(version) => {
-                b.push_byte(1)
-                b.push_u64_be(version)
-            }
-            .Subscribe => b.push_byte(2)
-            .Next => b.push_byte(3)
-            .Read(q) => {
-                b.push_byte(13)
-                put_target(mut b, q.scope)
-                put_text(mut b, q.term, 256)?
-                b.push_byte(match q.direction {
-                    .Before => 0
-                    .After => 1
-                    .At => 2
-                    .Turn => 3
-                })
-                b.push_u64_be(q.cursor)
-                b.push_u64_be(q.limit)
-            }
-            .Submit(cmd) => {
-                b.push_byte(4)
-                put_command(mut b, cmd)?
-            }
-        }
-        .Answer(res) => match res {
-            .Welcome(machine, store) => {
-                b.push_byte(5)
-                b.push_u64_be(machine.value)
-                b.push_u64_be(store)
-            }
-            .Incompatible => b.push_byte(6)
-            .Busy => b.push_byte(7)
-            .Limit => b.push_byte(8)
-            .Idle => b.push_byte(9)
-            .Page(page) => {
-                if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
-                b.push_byte(14)
-                b.push_u64_be(page.revision)
-                b.push_u64_be(page.entries.len())
-                for e in page.entries {
-                    put_target(mut b, e.target)
-                    put_text(mut b, e.project_name, 128)?
-                    put_text(mut b, e.title, 128)?
-                    b.push_u64_be(e.turn)
-                    b.push_u64_be(e.entry)
-                    b.push_u64_be(e.cursor)
-                    b.push_byte(match e.kind {
-                        .Prompt => 0
-                        .Assistant => 1
-                        .State(.Accepted) => 2
-                        .State(.Running) => 3
-                        .State(.Stopping) => 4
-                        .State(.Completed) => 5
-                        .State(.Cancelled) => 6
-                        .State(.Interrupted) => 7
-                    })
-                    put_text(mut b, e.text)?
-                }
-            }
-            .Reply(reply) => {
-                b.push_byte(10)
-                put_command(mut b, reply.command)?
-                match reply.result {
-                    .Accepted(rev) => {
-                        b.push_byte(0)
-                        b.push_u64_be(rev)
-                    }
-                    .Refused(reason) => b.push_byte(match reason {
-                        .WrongMachine => 1
-                        .AlreadyCreated => 2
-                        .UnknownThread => 3
-                        .OperationConflict => 4
-                        .NotRunning => 5
-                        .Invalid => 6
-                        .Busy => 7
-                        .Archived => 8
-                        .HasChildren => 9
-                        .Capacity => 10
-                    })
-                }
-            }
-            .Snapshot(s) => {
-                if s.turns.len() > MAX_TURNS { fail .Limit }
-                b.push_byte(11)
-                b.push_u64_be(s.machine.value)
-                b.push_u64_be(s.revision)
-                put_catalog(mut b, s.catalog)?
-                b.push_u64_be(s.turns.len())
-                for turn in s.turns { put_turn(mut b, turn)? }
-            }
-            .Event(e) => {
-                b.push_byte(12)
-                b.push_u64_be(e.machine.value)
-                b.push_u64_be(e.revision)
-                put_target(mut b, e.target)
-                if e.evicted is .Some(id) {
-                    b.push_byte(1)
-                    put_id(mut b, id)
-                } else { b.push_byte(0) }
-                if e.catalog is .Some(c) {
-                    b.push_byte(2)
-                    put_catalog(mut b, c)?
-                } else if e.turn is .Some(turn) {
-                    b.push_byte(1)
-                    put_turn(mut b, turn)?
-                } else { b.push_byte(0) }
-            }
-        }
-    }
+    b.push_bytes(MAGIC)
+    b.push_byte(VERSION.to_u8())
+    b.with_vec { mut v => bind.Pack.pack(wire, mut v.items) }
     let len = b.len() - 4
     if len > MAX_FRAME { fail .Limit }
     b.put_u32_be(0, len.to_u32())
     b
 }
 
-priv fn number(mut r: std.bytes.Reader) -> u64 fails { Error } {
-    let .Some(n) = r.u64_be() else { fail .Malformed }
-    n
-}
-
-priv fn tag(mut r: std.bytes.Reader) -> u8 fails { Error } {
-    let .Some(n) = r.u8() else { fail .Malformed }
-    n
-}
-
-priv fn target(mut r: std.bytes.Reader) -> viz.contract.Target fails { Error } {
-    let project = viz.contract.Project { value: number(mut r)? }
-    let thread = viz.contract.Thread { value: number(mut r)? }
-    viz.contract.Target { project, thread }
-}
-
-priv fn operation(mut r: std.bytes.Reader) -> viz.contract.Operation fails { Error } {
-    let session = number(mut r)?
-    viz.contract.Operation { session, sequence: number(mut r)? }
-}
-
-priv fn read_text(mut r: std.bytes.Reader, limit: u64 = MAX_PROMPT) -> str fails { Error } {
-    let n = number(mut r)?
-    if n > limit { fail .Limit }
-    let .Some(bytes) = r.take(n) else { fail .Malformed }
-    let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail .Malformed }
-    s
-}
-
-priv fn command(mut r: std.bytes.Reader) -> viz.contract.Command fails { Error } {
-    let id = operation(mut r)?
-    let machine = viz.contract.Machine { value: number(mut r)? }
-    let dest = target(mut r)?
-    let intent: viz.contract.Intent = match tag(mut r)? {
-        0 => .Create
-        3 => {
-            let name = read_text(mut r)?
-            .Edit(.NewProject(name, read_text(mut r)?))
-        }
-        4 => {
-            let title = read_text(mut r)?
-            .Edit(.Start(title, number(mut r)?))
-        }
-        5 => .Edit(.Rename(read_text(mut r)?))
-        6 => .Edit(.Move(read_text(mut r)?))
-        7 => .Edit(.Archive)
-        8 => .Edit(.Restore)
-        9 => .Edit(.Delete(number(mut r)?))
-        2 => .Stop(operation(mut r)?)
-        1 => .Send(read_text(mut r)?)
-        _ => fail .Malformed
-    }
-    viz.contract.Command { id, machine, target: dest, intent }
-}
-
-priv fn turn(mut r: std.bytes.Reader) -> viz.contract.Turn fails { Error } {
-    let dest = target(mut r)?
-    let revision = number(mut r)?
-    let status: viz.contract.Status = match tag(mut r)? {
-        0 => .Accepted
-        1 => .Running
-        2 => .Stopping
-        3 => .Completed
-        4 => .Cancelled
-        5 => .Interrupted
-        _ => fail .Malformed
-    }
-    let output = read_text(mut r, viz.contract.MAX_OUTPUT)?
-    let diagnostic = read_text(mut r, viz.contract.MAX_DIAGNOSTIC)?
-    let id = operation(mut r)?
-    let accepted_at = number(mut r)?
-    viz.contract.Turn { target: dest, status, output, diagnostic, id, accepted_at, revision, prompt: read_text(mut r)? }
-}
-
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
-    let r = std.bytes.Reader.new(bytes)
-    let msg: Message = match tag(mut r)? {
-        13 => {
-            let scope = target(mut r)?
-            let term = read_text(mut r, 256)?
-            let direction: viz.contract.Direction = match tag(mut r)? {
-                0 => .Before
-                1 => .After
-                2 => .At
-                3 => .Turn
-                _ => fail .Malformed
-            }
-            let cursor = number(mut r)?
-            .Ask(.Read(viz.contract.Query { scope, term, direction, cursor, limit: number(mut r)? }))
-        }
-        14 => {
-            let page = viz.contract.Page { revision: number(mut r)? }
-            let count = number(mut r)?
-            if count > viz.contract.PAGE_SIZE { fail .Limit }
-            for _ in 0..count {
-                let dest = target(mut r)?
-                let project_name = read_text(mut r, 128)?
-                let title = read_text(mut r, 128)?
-                let revision = number(mut r)?
-                let entry = number(mut r)?
-                let cursor = number(mut r)?
-                let kind: viz.contract.Kind = match tag(mut r)? {
-                    0 => .Prompt
-                    1 => .Assistant
-                    2 => .State(.Accepted)
-                    3 => .State(.Running)
-                    4 => .State(.Stopping)
-                    5 => .State(.Completed)
-                    6 => .State(.Cancelled)
-                    7 => .State(.Interrupted)
-                    _ => fail .Malformed
-                }
-                page.entries.push(viz.contract.Entry { target: dest, project_name, title, turn: revision, entry, cursor, kind, text: read_text(mut r)? })
-            }
-            .Answer(.Page(page))
-        }
-        1 => .Ask(.Hello(number(mut r)?))
-        2 => .Ask(.Subscribe)
-        3 => .Ask(.Next)
-        4 => .Ask(.Submit(command(mut r)?))
-        5 => {
-            let machine = viz.contract.Machine { value: number(mut r)? }
-            .Answer(.Welcome(machine, number(mut r)?))
-        }
-        6 => .Answer(.Incompatible)
-        7 => .Answer(.Busy)
-        8 => .Answer(.Limit)
-        9 => .Answer(.Idle)
-        10 => {
-            let cmd = command(mut r)?
-            let result: viz.contract.Decision = match tag(mut r)? {
-                0 => .Accepted(number(mut r)?)
-                1 => .Refused(.WrongMachine)
-                2 => .Refused(.AlreadyCreated)
-                3 => .Refused(.UnknownThread)
-                4 => .Refused(.OperationConflict)
-                5 => .Refused(.NotRunning)
-                6 => .Refused(.Invalid)
-                7 => .Refused(.Busy)
-                8 => .Refused(.Archived)
-                9 => .Refused(.HasChildren)
-                10 => .Refused(.Capacity)
-                _ => fail .Malformed
-            }
-            .Answer(.Reply(viz.contract.Reply { command: cmd, result }))
-        }
-        11 => {
-            let machine = viz.contract.Machine { value: number(mut r)? }
-            let revision = number(mut r)?
-            let s = viz.contract.Snapshot { machine, revision }
-            s.replace_catalog(read_catalog(mut r)?)
-            let count = number(mut r)?
-            if count > MAX_TURNS { fail .Limit }
-            for _ in 0..count { s.turns.push(turn(mut r)?) }
-            .Answer(.Snapshot(s))
-        }
-        12 => {
-            let machine = viz.contract.Machine { value: number(mut r)? }
-            let revision = number(mut r)?
-            if revision == 0 { fail .Malformed }
-            let dest = target(mut r)?
-            let evicted: Option<viz.contract.Operation> = match tag(mut r)? {
-                0 => .None
-                1 => .Some(operation(mut r)?)
-                _ => fail .Malformed
-            }
-            let catalog: Option<viz.contract.Catalog> = .None
-            let item: Option<viz.contract.Turn> = match tag(mut r)? {
-                0 => .None
-                1 => .Some(turn(mut r)?)
-                2 => {
-                    catalog = .Some(read_catalog(mut r)?)
-                    .None
-                }
-                _ => fail .Malformed
-            }
-            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item, catalog, evicted }))
-        }
-        _ => fail .Malformed
+    let r = try { bind.reader_with_limit(bytes, MAX_FRAME)? } catch {
+        bind.TooLarge { .. } => fail .Limit
     }
-    if !r.is_empty() { fail .Malformed }
+    let wire = try {
+        bind.expect_header(bytes, mut r, MAGIC, VERSION.to_u8())?
+        let msg: WireMessage = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        msg
+    } catch {
+        std.Malformed { .. } => fail .Malformed
+    }
+    let msg = from_wire(move wire)
+    validate(msg)?
     msg
-}
-
-priv fn put_catalog(mut b: std.bytes.Bytes, c: viz.contract.Catalog) fails { Error } {
-    if c.projects.len() > MAX_THREADS || c.threads.len() > MAX_THREADS { fail .Limit }
-    b.push_u64_be(c.projects.len())
-    for p in c.projects {
-        b.push_u64_be(p.id.value)
-        put_text(mut b, p.name, 128)?
-        put_text(mut b, p.cwd)?
-    }
-    b.push_u64_be(c.threads.len())
-    for t in c.threads {
-        put_target(mut b, t.target)
-        put_text(mut b, t.title, 128)?
-        put_text(mut b, t.cwd)?
-        b.push_u64_be(t.parent)
-        b.push_byte(if t.archived { 1 } else { 0 })
-    }
-}
-
-priv fn read_catalog(mut r: std.bytes.Reader) -> viz.contract.Catalog fails { Error } {
-    let c = viz.contract.Catalog {}
-    let projects = number(mut r)?
-    if projects > MAX_THREADS { fail .Limit }
-    for _ in 0..projects {
-        let id = viz.contract.Project { value: number(mut r)? }
-        let name = read_text(mut r, 128)?
-        c.projects.push(viz.contract.Workspace { id, name, cwd: read_text(mut r)? })
-    }
-    let threads = number(mut r)?
-    if threads > MAX_THREADS { fail .Limit }
-    for _ in 0..threads {
-        let dest = target(mut r)?
-        let title = read_text(mut r, 128)?
-        let cwd = read_text(mut r)?
-        let parent = number(mut r)?
-        let flag = tag(mut r)?
-        if flag > 1 { fail .Malformed }
-        c.threads.push(viz.contract.Conversation { target: dest, title, cwd, parent, archived: flag == 1 })
-    }
-    c
 }

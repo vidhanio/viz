@@ -206,8 +206,8 @@ Compare the [pure lifecycle stories](tools/lab/projects_tests.blood),
 and [process checks](tools/process-tests.py). The latter run under `just test-cli`
 and `just gate` and use the same [ACP double](pkg/acp/README.md) as the pure SDK tests.
 
-The [private v3 codec](src/transport/codec.blood) uses a big-endian u32 body
-length, one-byte tags, big-endian u64 numbers and length-prefixed UTF-8. Hello
+The [private v3 codec](src/transport/codec.blood) frames a big-endian u32 body
+length before a `VIZ` + version header and derived `bind.Pack` payload. Hello
 negotiates the version. Welcome identifies the machine and durable store.
 Submit and reply carry the complete intent and operation ID. Stop names
 the send being stopped. Subscribe establishes a snapshot cursor over the

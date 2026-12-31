@@ -6,12 +6,16 @@ test "partial reads wait for the body and coalesced frames stay ordered" {
         defer std.sys.Net.close_quiet(move a)
         defer std.sys.Net.close_quiet(move b)
         let input = std.bytes.Bytes.new()
-        std.sys.Net.send(a, [0,0])?
+        let first = encode(.Ask(.Subscribe))?
+        let second = encode(.Ask(.Next))?
+        let combined = first.view_of().to_vec()
+        for byte in second.view_of() { combined.push(byte) }
+        std.sys.Net.send(a, combined[0..2])?
         assert(read_frame(b, mut input)?.is_none())
         assert(input.len() == 2)
-        std.sys.Net.send(a, [0,1])?
+        std.sys.Net.send(a, combined[2..4])?
         assert(read_frame(b, mut input)?.is_none())
-        std.sys.Net.send(a, [2,0,0,0,1,3])?
+        std.sys.Net.send(a, combined[4..combined.len()])?
         assert(read_frame(b, mut input)? == .Some(.Ask(.Subscribe)))
         assert(read_frame(b, mut input)? == .Some(.Ask(.Next)))
         assert(input.is_empty())
