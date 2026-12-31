@@ -1,0 +1,387 @@
+namespace viz.transport
+
+priv const SSH_MAX_HOST: u64 = 255
+priv const SSH_MAX_USER: u64 = 128
+priv const SSH_MAX_OPTION_LEN: u64 = 512
+priv const SSH_MAX_REMOTE_ARG: u64 = 4096
+
+/// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
+@derive(Eq)
+pub enum SshError {
+    InvalidHost
+    InvalidUser
+    InvalidPort
+    InvalidOption
+    InvalidRemoteCommand
+    SpawnFailed(str)
+    Closed
+    Transport(Error)
+    Io(std.sys.IoError)
+}
+
+/// Validated non-empty SSH hostname, IPv4, or IPv6 literal that can never be parsed as an option.
+@derive(Eq, Ord, Hash)
+pub struct SshHost { pub value: str }
+
+/// Validated non-empty SSH username that can never be parsed as an option.
+@derive(Eq, Ord, Hash)
+pub struct SshUser { pub value: str }
+
+/// Validated TCP port in `1..=65535`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct SshPort { pub value: u16 }
+
+/// Validated SSH connection target and remote stdio server command configuration.
+@derive(Eq)
+pub struct SshTarget {
+    pub user: Option<SshUser> = .None
+    pub host: SshHost
+    pub port: Option<SshPort> = .None
+    pub identity_file: Option<str> = .None
+    pub remote_bin: str = "viz"
+    pub remote_args: Vec<str> = ["server", "stdio"]
+    pub extra_options: Vec<(str, str)> = []
+}
+
+priv fn ssh_is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn ssh_is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn ssh_is_ascii_alnum(b: u8) -> bool { ssh_is_ascii_alpha(b) || ssh_is_ascii_digit(b) }
+priv fn ssh_is_ascii_hex(b: u8) -> bool { ssh_is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+priv fn ssh_is_ctrl(b: u8) -> bool { b < 0x20 || b == 0x7f }
+priv fn ssh_is_ipv6_char(b: u8) -> bool { ssh_is_ascii_hex(b) || b == ':' || b == '.' }
+
+priv fn ssh_is_unquoted_shell_byte(b: u8) -> bool {
+    ssh_is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == '+' || b == '@' || b == '-'
+}
+
+priv fn ssh_shell_token(arg: str) -> str {
+    if !arg.is_empty() {
+        let plain = for i in 0u64..arg.len() {
+            if !ssh_is_unquoted_shell_byte(arg.byte(i)) { break false }
+        } else {
+            true
+        }
+        if plain { return arg.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2)
+    out.push_byte('\'')
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "''"
+}
+
+/// Parses and validates an ASCII hostname, IPv4, or IPv6 literal, rejecting leading `-`, whitespace, and control bytes.
+pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
+    let n = raw.len()
+    if n == 0 || n > SSH_MAX_HOST { fail .InvalidHost }
+    let first = raw.byte(0)
+    if first == '-' || first == '.' { fail .InvalidHost }
+    let colons: u64 = 0
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x21 || b >= 0x7f { fail .InvalidHost }
+        if b == ':' { colons += 1 }
+    }
+    if first == '[' {
+        if n < 4 || raw.byte(n - 1) != ']' || colons < 2 { fail .InvalidHost }
+        for i in 1u64..(n - 1) {
+            if !ssh_is_ipv6_char(raw.byte(i)) { fail .InvalidHost }
+        }
+        return SshHost { value: raw.clone() }
+    }
+    if colons > 0 {
+        if colons < 2 { fail .InvalidHost }
+        for i in 0u64..n {
+            if !ssh_is_ipv6_char(raw.byte(i)) { fail .InvalidHost }
+        }
+        return SshHost { value: raw.clone() }
+    }
+    if !ssh_is_ascii_alnum(first) { fail .InvalidHost }
+    let prev: u8 = 0
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidHost }
+        if b == '.' && prev == '.' { fail .InvalidHost }
+        prev = b
+    }
+    if raw.byte(n - 1) == '-' { fail .InvalidHost }
+    SshHost { value: raw.clone() }
+}
+
+/// Parses and validates an SSH username, rejecting leading `-`, whitespace, control bytes, and shell characters.
+pub fn SshUser.parse(raw: str) -> SshUser fails { SshError } {
+    let n = raw.len()
+    if n == 0 || n > SSH_MAX_USER { fail .InvalidUser }
+    let first = raw.byte(0)
+    if !(ssh_is_ascii_alnum(first) || first == '_') { fail .InvalidUser }
+    for i in 1u64..n {
+        let b = raw.byte(i)
+        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidUser }
+    }
+    SshUser { value: raw.clone() }
+}
+
+/// Validates a non-zero TCP port (`1..=65535`).
+pub fn SshPort.new(value: u16) -> SshPort fails { SshError } {
+    if value == 0 { fail .InvalidPort }
+    SshPort { value }
+}
+
+/// Parses and validates a decimal TCP port string in `1..=65535`.
+pub fn SshPort.parse(raw: str) -> SshPort fails { SshError } {
+    let n = raw.len()
+    if n == 0 || n > 5 { fail .InvalidPort }
+    for i in 0u64..n {
+        if !ssh_is_ascii_digit(raw.byte(i)) { fail .InvalidPort }
+    }
+    let parsed = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail .InvalidPort
+        std.Overflow { .. } => fail .InvalidPort
+    }
+    if parsed == 0 || parsed > 65535 { fail .InvalidPort }
+    SshPort { value: parsed.to_u16() }
+}
+
+/// Formats `[user@]host` for the destination operand after `--`.
+pub fn SshTarget.destination(target: SshTarget) -> str {
+    match target.user {
+        .Some(u) => "${u.value}@${target.host.value}"
+        .None => target.host.value.clone()
+    }
+}
+
+priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
+    if key.is_empty() || key.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
+    if !ssh_is_ascii_alpha(key.byte(0)) { fail .InvalidOption }
+    for i in 1u64..key.len() {
+        if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
+    }
+    if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
+    if value.byte(0) == '-' { fail .InvalidOption }
+    for i in 0u64..value.len() {
+        if ssh_is_ctrl(value.byte(i)) { fail .InvalidOption }
+    }
+}
+
+priv fn ssh_validate_identity(path: str) fails { SshError } {
+    if path.is_empty() || path.len() > SSH_MAX_REMOTE_ARG { fail .InvalidOption }
+    if path.byte(0) == '-' { fail .InvalidOption }
+    for i in 0u64..path.len() {
+        if ssh_is_ctrl(path.byte(i)) { fail .InvalidOption }
+    }
+}
+
+priv fn ssh_validate_remote_bin(bin: str) fails { SshError } {
+    if bin.is_empty() || bin.len() > SSH_MAX_REMOTE_ARG { fail .InvalidRemoteCommand }
+    if bin.byte(0) == '-' { fail .InvalidRemoteCommand }
+    for i in 0u64..bin.len() {
+        let b = bin.byte(i)
+        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '+' || b == '-') {
+            fail .InvalidRemoteCommand
+        }
+    }
+}
+
+priv fn ssh_validate_remote_arg(arg: str) fails { SshError } {
+    if arg.len() > SSH_MAX_REMOTE_ARG { fail .InvalidRemoteCommand }
+    for i in 0u64..arg.len() {
+        if ssh_is_ctrl(arg.byte(i)) { fail .InvalidRemoteCommand }
+    }
+}
+
+/// Builds an injection-safe `ssh` command configured for non-interactive binary stdio framing.
+pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { SshError } {
+    let _ = SshHost.parse(target.host.value)?
+    if target.user is .Some(u) { let _ = SshUser.parse(u.value)? }
+
+    let cmd = std.sys.command("ssh")
+    cmd.args.push("-T")
+    cmd.args.push("-o")
+    cmd.args.push("BatchMode=yes")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveInterval=15")
+    cmd.args.push("-o")
+    cmd.args.push("ServerAliveCountMax=3")
+    cmd.args.push("-o")
+    cmd.args.push("ExitOnForwardFailure=yes")
+
+    if target.port is .Some(p) {
+        if p.value == 0 { fail .InvalidPort }
+        cmd.args.push("-p")
+        cmd.args.push("${p.value}")
+    }
+    if target.identity_file is .Some(path) {
+        ssh_validate_identity(path)?
+        cmd.args.push("-i")
+        cmd.args.push(path.clone())
+    }
+    for (key, value) in target.extra_options {
+        ssh_validate_option(key, value)?
+        cmd.args.push("-o")
+        cmd.args.push("$key=$value")
+    }
+
+    cmd.args.push("--")
+    cmd.args.push(target.destination())
+
+    ssh_validate_remote_bin(target.remote_bin)?
+    cmd.args.push(target.remote_bin.clone())
+    for arg in target.remote_args {
+        ssh_validate_remote_arg(arg)?
+        cmd.args.push(ssh_shell_token(arg))
+    }
+    cmd
+}
+
+/// Pure incremental byte-stream framer matching `viz.transport` Unix socket length-prefixed frames.
+pub struct StreamFramer {
+    priv buf: std.bytes.Bytes
+    priv eof: bool = false
+}
+
+pub fn StreamFramer.new() -> StreamFramer { StreamFramer { buf: std.bytes.Bytes.new() } }
+pub fn StreamFramer.push_bytes(mut f: StreamFramer, chunk: [u8]) { f.buf.push_bytes(chunk) }
+pub fn StreamFramer.mark_eof(mut f: StreamFramer) { f.eof = true }
+pub fn StreamFramer.is_eof(f: StreamFramer) -> bool { f.eof }
+pub fn StreamFramer.buffered_len(f: StreamFramer) -> u64 { f.buf.len() }
+
+/// Decodes and consumes the next complete wire frame from buffered bytes.
+fn StreamFramer.next_frame(mut f: StreamFramer) -> Option<Message> fails { Error } {
+    if f.buf.len() < 4 {
+        if f.eof && !f.buf.is_empty() { fail .Truncated }
+        return .None
+    }
+    let n = std.bytes.load_u32_be(f.buf.view_of(), 0).to_u64()
+    if n > MAX_FRAME { fail .Limit }
+    let total = 4 + n
+    if f.buf.len() < total {
+        if f.eof { fail .Truncated }
+        return .None
+    }
+    let msg = decode(f.buf.view_of()[4..total])?
+    f.buf.consume(total)
+    .Some(msg)
+}
+
+pub fn StreamFramer.next_request(mut f: StreamFramer) -> Option<Request> fails { Error } {
+    let .Some(msg) = f.next_frame()? else { return .None }
+    let .Ask(req) = msg else { fail .Malformed }
+    .Some(req)
+}
+
+pub fn StreamFramer.next_response(mut f: StreamFramer) -> Option<Response> fails { Error } {
+    let .Some(msg) = f.next_frame()? else { return .None }
+    let .Answer(res) = msg else { fail .Malformed }
+    .Some(res)
+}
+
+/// Validates a peer's `Hello` request against this binary's `VERSION`.
+pub fn check_hello(req: Request) fails { Error } {
+    match req {
+        .Hello(ver) => if ver != VERSION { fail .Incompatible }
+        _ => fail .OutOfOrder
+    }
+}
+
+/// Validates a peer's `Welcome` response against an optional expected `StoreId`.
+pub fn check_welcome(res: Response, expected_store: Option<viz.contract.StoreId>) -> (viz.contract.Machine, viz.contract.StoreId) fails { Error } {
+    match res {
+        .Welcome(machine, store_id) => {
+            if expected_store is .Some(want) && want != store_id { fail .Incompatible }
+            (machine, store_id)
+        }
+        .Incompatible => fail .Incompatible
+        .Busy => fail .Busy
+        .Limit => fail .Limit
+        _ => fail .OutOfOrder
+    }
+}
+
+/// Framed binary `viz.transport` stream running over an SSH child process's stdio pipes.
+pub linear struct SshStream {
+    priv child: std.sys.IoChild
+    priv framer: StreamFramer
+}
+
+pub fn SshStream.open(target: SshTarget) -> SshStream needs { std.sys.Process } fails { SshError } {
+    let cmd = build_ssh_command(target)?
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: true
+            reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { kind, path } => fail .SpawnFailed("${kind.message()}: $path")
+    }
+    SshStream { child, framer: StreamFramer.new() }
+}
+
+priv fn ssh_pop_framed(mut framer: StreamFramer) -> Option<Message> fails { SshError } {
+    try { framer.next_frame()? } catch {
+        err => fail .Transport(err)
+    }
+}
+
+fn SshStream.write_message(mut s: SshStream, msg: Message) fails { SshError } {
+    let frame = try { encode(msg)? } catch {
+        err => fail .Transport(err)
+    }
+    try { s.child.write_all(frame.view_of())? } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail .Closed
+        err => fail .Io(err)
+    }
+}
+
+fn SshStream.poll_message(mut s: SshStream) -> Option<Message> fails { SshError } {
+    if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
+    if s.framer.is_eof() { fail .Closed }
+
+    let chunk = std.bytes.Bytes.new()
+    let count = try { s.child.read_stdout_within(mut chunk, 0)? } catch {
+        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None
+        std.sys.IoError { kind: .BrokenPipe, .. } => {
+            s.framer.mark_eof()
+            if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
+            fail .Closed
+        }
+        err => fail .Io(err)
+    }
+    if count == 0 {
+        s.framer.mark_eof()
+        if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
+        fail .Closed
+    }
+    s.framer.push_bytes(chunk.view_of())
+    ssh_pop_framed(mut s.framer)?
+}
+
+pub fn SshStream.send_request(mut s: SshStream, move req: Request) fails { SshError } {
+    s.write_message(.Ask(move req))?
+}
+
+pub fn SshStream.poll_response(mut s: SshStream) -> Option<Response> fails { SshError } {
+    let .Some(msg) = s.poll_message()? else { return .None }
+    let .Answer(res) = msg else { fail .Transport(.Malformed) }
+    .Some(res)
+}
+
+pub fn SshStream.send_response(mut s: SshStream, move res: Response) fails { SshError } {
+    s.write_message(.Answer(move res))?
+}
+
+pub fn SshStream.poll_request(mut s: SshStream) -> Option<Request> fails { SshError } {
+    let .Some(msg) = s.poll_message()? else { return .None }
+    let .Ask(req) = msg else { fail .Transport(.Malformed) }
+    .Some(req)
+}
+
+pub fn SshStream.close(move s: SshStream) needs { std.sys.Process } {
+    let SshStream { child, .. } = move s
+    child.abort()
+}
