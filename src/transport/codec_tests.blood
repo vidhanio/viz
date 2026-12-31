@@ -690,3 +690,43 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     let too_many_watches = Vec.filled(viz.contract.MAX_WATCHES + 1, watch)
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: too_many_watches })))) is .Err(.Limit))
 }
+
+test "P0-7: codec rejects commands with zero session or zero sequence while allowing Stop(0,0) and synthetic turns" {
+    let machine = viz.contract.Machine { value: 1 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+
+    let zero_session_cmd = viz.contract.Command {
+        machine, target: dest,
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 1 },
+        intent: .Send("forged"),
+    }
+    assert((try encode(.Ask(.Submit(zero_session_cmd.clone())))) is .Err(.Malformed))
+    let raw_zs = pack_body(.Ask(.Submit(zero_session_cmd.clone())))
+    assert((try decode(raw_zs.view_of())) is .Err(.Malformed))
+    assert((try encode(.Answer(.Reply(viz.contract.Reply { command: zero_session_cmd, result: .Refused(.Invalid) })))) is .Err(.Malformed))
+
+    let zero_seq_cmd = viz.contract.Command {
+        machine, target: dest,
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 0 },
+        intent: .Send("bad-seq"),
+    }
+    assert((try encode(.Ask(.Submit(zero_seq_cmd.clone())))) is .Err(.Malformed))
+    let raw_zq = pack_body(.Ask(.Submit(zero_seq_cmd)))
+    assert((try decode(raw_zq.view_of())) is .Err(.Malformed))
+
+    // Valid client op with Stop(0, 0) intent sentinel and synthetic Turn with session 0 still round-trip cleanly.
+    let stop_any = viz.contract.Command {
+        machine, target: dest,
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 1 },
+        intent: .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }),
+    }
+    round_trip(.Ask(.Submit(stop_any)))?
+    let synth_turn = viz.contract.Turn {
+        target: dest,
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 7 },
+        prompt: "[Wakeup] child completed",
+        revision: viz.contract.Revision { value: 7 },
+        accepted_at: viz.contract.Timestamp { value: 10 },
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 7 }, turns: [synth_turn] })))?
+}

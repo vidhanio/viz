@@ -299,3 +299,29 @@ test "State wires quota configuration, secret hiding, pace evaluation, and failu
     s.set_secret_presence(ant_secret, .Missing, ts(63 * sec))
     assert(s.snapshot().usage.quotas.is_empty())
 }
+
+test "QuotaTracker.accepts_gen rejects zero and forged future probe generations" {
+    let sec: u64 = 1000000000
+    let hour: u64 = 3600 * sec
+    let ant = ProviderId.parse("anthropic")?
+    let tracker = QuotaTracker.new()
+    tracker.set_provider(ProviderConfig { id: ant.clone(), enabled: true, secret: .None, interval_ns: 60 * sec })
+
+    let w = UsageWindow.new("5h", .Rolling, 2500, 5 * hour, ts(5 * hour))?
+    let r = ProviderReading { windows: [w], checked_at: ts(1 * sec) }
+
+    // Before begin_probe, latest_gen is 0: both gen 0 and forged gen 5 must be rejected.
+    assert(!tracker.record_success(ant, viz.contract.ProbeGen { value: 0 }, r.clone()))
+    assert(!tracker.record_failure(ant, viz.contract.ProbeGen { value: 0 }, ts(2 * sec), "forged-0"))
+    assert(!tracker.record_success(ant, viz.contract.ProbeGen { value: 5 }, r.clone()))
+    assert(!tracker.record_failure(ant, viz.contract.ProbeGen { value: 5 }, ts(2 * sec), "forged-5"))
+
+    // After begin_probe issues gen 1, only gen 1 is accepted (not 0 or forged 2).
+    let .Some(g1) = tracker.begin_probe(ant, ts(3 * sec)) else { assert false; return }
+    assert(g1 == viz.contract.ProbeGen { value: 1 })
+    assert(!tracker.record_success(ant, viz.contract.ProbeGen { value: 0 }, r.clone()))
+    assert(!tracker.record_success(ant, viz.contract.ProbeGen { value: 2 }, r.clone()))
+    assert(tracker.record_success(ant, g1, r.clone()))
+    // Once settled, gen 1 is rejected on replay.
+    assert(!tracker.record_success(ant, g1, r))
+}

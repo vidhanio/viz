@@ -190,13 +190,14 @@ pub fn State.plan_fire_timer(
     let revision = s.snapshot.revision.next()
     let writable = (try s.check_thread_writable(existing.target)).is_ok()
     let paused = s.thread_paused(existing.target)
+    let halted = s.thread_halted(existing.target)
     let new_turn: Option<viz.contract.Turn> = .None
     let evicted: Option<viz.contract.Operation> = .None
     let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
     let next_queue_id = s.next_queue
     let clears_halted = false
 
-    if enqueue && writable && !paused {
+    if enqueue && writable && !paused && !halted {
         let op = viz.contract.Operation {
             session: viz.contract.SessionId { value: 0 },
             sequence: revision.value,

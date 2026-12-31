@@ -321,3 +321,85 @@ test "peer incompatibility handshake detection over StreamFramer catches wrong W
     assert(check_welcome(welcome_res, .Some(s1))? == (m, s1))
     assert((try check_welcome(welcome_res, .Some(s2))) == .Err(.Incompatible))
 }
+
+test "P1-9: ssh_validate_option blocks command-executing SSH options case-insensitively" {
+    let blocked: Vec<(str, str)> = [
+        ("ProxyCommand", "nc %h %p"),
+        ("proxycommand", "nc %h %p"),
+        ("PROXYCOMMAND", "nc %h %p"),
+        ("LocalCommand", "id"),
+        ("localcommand", "id"),
+        ("PermitLocalCommand", "yes"),
+        ("permitlocalcommand", "yes"),
+        ("RemoteCommand", "sh"),
+        ("remotecommand", "sh"),
+        ("Match", "all"),
+        ("match", "all"),
+        ("Include", "/etc/ssh/ssh_config"),
+        ("include", "/tmp/evil"),
+    ]
+    for opt in move blocked {
+        let t = SshTarget { host: SshHost.parse("box.local")?, extra_options: [move opt] }
+        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
+    }
+    // Benign options remain allowed.
+    let ok_t = SshTarget {
+        host: SshHost.parse("box.local")?
+        extra_options: [("ConnectTimeout", "5"), ("ServerAliveInterval", "10")]
+    }
+    assert((try build_ssh_command(ok_t)).is_ok())
+}
+
+test "P0-6: StderrRing bounds retained bytes to trailing window" {
+    let ring = StderrRing.new(16)
+    ring.push(b"0123456789")
+    assert(ring.len() == 10 && ring.text() == "0123456789")
+    ring.push(b"abcdefghij")
+    assert(ring.len() == 16 && ring.text() == "456789abcdefghij")
+    ring.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    assert(ring.len() == 16 && ring.text() == "KLMNOPQRSTUVWXYZ")
+}
+
+@tag("host")
+test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfaces recent stderr on close" {
+    provide { std.sys.SystemProcess } {
+        let m = viz.contract.Machine { value: 7 }
+        let store = viz.contract.StoreId { value: 42 }
+        let expected = Response.Welcome(m, store)
+        let frame = encode(.Answer(expected.clone()))?
+        let n = frame.len()
+
+        // Child writes 128 KiB (> 64 KiB OS pipe cap) to stderr BEFORE echoing the frame on stdout,
+        // then writes a distinct sentinel diagnostic to stderr and exits.
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'e' >&2; head -c $n; printf 'sentinel-ssh-err\\n' >&2"]
+        let stream = SshStream.open_command(cmd)?
+        defer SshStream.close(move stream)
+
+        stream.send_response(expected.clone())?
+
+        let received: Option<Response> = .None
+        for _ in 0u64..1000 {
+            if stream.poll_response(5_000_000u64)? is .Some(res) {
+                received = .Some(move res)
+                break
+            }
+        }
+        assert(received == .Some(expected))
+
+        // Subsequent poll hits EOF and surfaces the recent bounded stderr diagnostic.
+        let closed_diag = ""
+        for _ in 0u64..1000 {
+            let step = try stream.poll_response(5_000_000u64)
+            match step {
+                .Ok(.None) => {}
+                .Ok(.Some(_)) => { assert(false); break }
+                .Err(.ClosedWithStderr(diag)) => { closed_diag = diag; break }
+                .Err(_) => { assert(false); break }
+            }
+        }
+        assert(closed_diag.contains("sentinel-ssh-err"))
+        assert(closed_diag.len() <= SSH_STDERR_RING_CAP)
+        assert(stream.recent_stderr().contains("sentinel-ssh-err"))
+    }
+}

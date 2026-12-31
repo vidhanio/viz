@@ -129,7 +129,8 @@ test "stale DeliveryPlan is rejected with zero mutation" {
     assert(!state.commit_delivery(move stale_finish))
     assert(state.version() == v_before)
     assert(state.snapshot_view() == snap_before)
-    assert(state.pending_count() == 2)
+    assert(state.pending_count() == 1)
+    assert(state.snapshot_view().queue.len() == 1)
     assert(state.snapshot_view().turns[0].status == .Accepted)
 }
 

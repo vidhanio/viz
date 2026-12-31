@@ -231,6 +231,7 @@ pub struct Plan {
     priv created_lead: Option<viz.contract.Conversation> = .None
     priv created_bot: Option<viz.contract.Conversation> = .None
     priv wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)> = .None
+    priv resolved_selection: Option<viz.contract.AgentSelection> = .None
     priv event_at: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }
 }
 
@@ -257,6 +258,7 @@ priv struct Validated {
     priv created_lead: Option<viz.contract.Conversation> = .None
     priv created_bot: Option<viz.contract.Conversation> = .None
     priv wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)> = .None
+    priv resolved_selection: Option<viz.contract.AgentSelection> = .None
     priv noop: bool = false
 }
 
@@ -274,13 +276,19 @@ priv fn pruned_watches_for_delete(watches: [viz.contract.WatchInfo], scope: viz.
             changed = true
         }
         if !next_targets.is_empty() {
+            let next_active = if w.active && w.mode == .All && next_observed.len() == next_targets.len() {
+                changed = true
+                false
+            } else {
+                w.active
+            }
             out.push(viz.contract.WatchInfo {
                 id: w.id,
                 subscriber: w.subscriber,
                 mode: w.mode,
                 targets: next_targets,
                 observed: next_observed,
-                active: w.active,
+                active: next_active,
             })
         } else {
             changed = true
@@ -305,7 +313,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             }
             let resolved = resolve_selection(s.agents, existing, sel)?
             if resolved == existing {
-                return Validated { target: command.target, noop: true }
+                return Validated { target: command.target, resolved_selection: .Some(resolved), noop: true }
             }
             let c = s.catalog.clone()
             for t in mut c.threads {
@@ -386,11 +394,13 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             return Validated { target: command.target, timer_decision: .Some(dec), next_watch: state.next_watch_id() }
         }
         .AddWatch { mode, targets } => {
-            if command.target.thread.value == 0 || !s.catalog.has_thread(command.target) { fail .UnknownThread }
+            if command.target.thread.value == 0 { fail .UnknownThread }
+            state.check_thread_writable(command.target)?
             if targets.is_empty() || targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Invalid }
             let unique: Vec<viz.contract.Target> = []
             for t in targets {
                 if t.thread.value == 0 || !s.catalog.has_thread(t) { fail .UnknownThread }
+                if t == command.target { fail .Invalid }
                 if !unique.contains(t) { unique.push(t) }
             }
             unique.sort()
@@ -418,7 +428,11 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         .CancelWatch(sid) => {
             if sid.value == 0 { fail .Invalid }
             let .Some(existing) = state.subscriptions.watch_view(sid) else { fail .Invalid }
-            if command.target.thread.value != 0 && existing.subscriber != command.target { fail .Invalid }
+            if command.target.thread.value != 0 {
+                if existing.subscriber != command.target { fail .Invalid }
+            } else if existing.subscriber.project != command.target.project {
+                fail .Invalid
+            }
             let next_watches = s.watches.filter { w => w.id != sid }
             return Validated {
                 target: existing.subscriber,
@@ -428,8 +442,10 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             }
         }
         .RelayMessage { to, body } => {
-            if command.target.thread.value == 0 || !s.catalog.has_thread(command.target) { fail .UnknownThread }
-            if to.thread.value == 0 || !s.catalog.has_thread(to) { fail .UnknownThread }
+            if command.target.thread.value == 0 { fail .UnknownThread }
+            state.check_thread_writable(command.target)?
+            if to.thread.value == 0 { fail .UnknownThread }
+            state.check_thread_writable(to)?
             if body.trim().is_empty() || body.len() > viz.contract.MAX_MESSAGE_BODY || body.contains("\0") { fail .Invalid }
             return Validated {
                 target: to,
@@ -508,6 +524,10 @@ pub fn State.decide(
 ) -> Plan {
     let version = read_version(s)
     let nw = s.next_watch_id()
+    if command.id.session.value == 0 || command.id.sequence == 0 {
+        let reply = viz.contract.Reply { command: command.clone(), result: .Refused(.Invalid) }
+        return Plan { version, record: false, reply, next_queue: s.next_queue, next_timer: s.next_timer, next_watch: nw }
+    }
     if s.receipts.lookup(command.id) is .Some(original) {
         if original.command == command {
             return Plan { version, record: false, reply: original, next_queue: s.next_queue, next_timer: s.next_timer, next_watch: nw }
@@ -524,7 +544,16 @@ pub fn State.decide(
     }
     if checked.noop {
         let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(s.snapshot.revision) }
-        return Plan { version, record: false, reply, update: .None, next_queue: s.next_queue, next_timer: s.next_timer, next_watch: nw }
+        return Plan {
+            version,
+            record: true,
+            reply,
+            update: .None,
+            resolved_selection: checked.resolved_selection,
+            next_queue: s.next_queue,
+            next_timer: s.next_timer,
+            next_watch: nw,
+        }
     }
     let reply = viz.contract.Reply { allocated: checked.allocated, command: command.clone(), result: .Accepted(revision) }
     if checked.queue_decision is .Some(dec) {
@@ -536,6 +565,8 @@ pub fn State.decide(
             catalog: dec.catalog,
             queue: dec.queue,
             recovered: dec.recovered,
+            questions: dec.updated_questions,
+            watches: dec.updated_watches,
             evicted: dec.evicted,
         }
         return Plan {
@@ -907,6 +938,7 @@ pub fn Plan.reply(p: Plan) -> viz.contract.Reply {
 }
 
 pub fn Plan.selected(p: Plan) -> Option<viz.contract.AgentSelection> {
+    if p.resolved_selection is .Some(sel) { return .Some(sel.clone()) }
     let .Some(change) = p.update else { return .None }
     let .Some(catalog) = change.catalog else { return .None }
     for t in catalog.threads {

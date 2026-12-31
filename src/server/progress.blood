@@ -211,7 +211,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
         if turn.id != owner.id { continue }
         match change {
             .Started => {
-                if turn.status != .Accepted { fail NotFound {} }
+                if !(turn.status is .Accepted | .Stopping) { fail NotFound {} }
             }
             .Chunk(text) => {
                 if !(turn.status is .Running | .Stopping) || text.is_empty() { fail NotFound {} }
@@ -358,7 +358,9 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 if turn.id != owner.id { continue }
                 match move change {
                     .Started => {
-                        turn.status = .Running
+                        if turn.status == .Accepted {
+                            turn.status = .Running
+                        }
                         started = true
                     }
                     .Chunk(text) => turn.output.push(text)

@@ -82,3 +82,27 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     assert(all.currencies[0].total == "5.50")
     assert(all.currencies[1].total == "9.30")
 }
+
+test "P1-7: client usage summary saturates u64 token totals without overflow" {
+    let machine = viz.contract.Machine { value: 1 }
+    let t1 = destination(1, 1)
+    let t2 = destination(1, 2)
+    let catalog = viz.contract.Catalog {
+        projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "main", cwd: "/main" }]
+        threads: [
+            viz.contract.Conversation { target: t1, title: "t1" }
+            viz.contract.Conversation { target: t2, title: "t2" }
+        ]
+    }
+    let usage = viz.contract.UsageSnapshot {
+        threads: [
+            viz.contract.ThreadUsageView { target: t1, revision: viz.contract.Revision { value: 1 }, input_tokens: std.u64.MAX - 5, output_tokens: std.u64.MAX - 10 }
+            viz.contract.ThreadUsageView { target: t2, revision: viz.contract.Revision { value: 2 }, input_tokens: 100, output_tokens: 50 }
+        ]
+    }
+    let c = local(session(1))
+    c.observe(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 2 }, catalog, usage })
+    let summary = c.usage_view()
+    assert(summary.input_tokens == std.u64.MAX)
+    assert(summary.output_tokens == std.u64.MAX)
+}

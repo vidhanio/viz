@@ -109,3 +109,79 @@ test "shutdown leaves a replacement socket at the same path alone" {
         let _ = current.accept()?
     }
 }
+
+@tag("host")
+test "P0-5: Listener.write buffers large frames and drains across ticks via send_from without WouldBlock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("large")?
+        let listener = Listener.bind(path)?
+        defer Listener.close(move listener)?
+
+        let client_fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        std.sys.Net.set_nonblocking(client_fd, true)?
+        let peer_id = listener.accept()?
+
+        // Construct a 2 MiB BlobData response (much larger than typical Unix socket send buffer).
+        let payload = Vec.filled(2 * 1024 * 1024, 0x5au8)
+        let info = viz.contract.BlobRef {
+            digest: viz.contract.BlobDigest.from_bytes(payload)
+            size_bytes: payload.len()
+            mime: "application/octet-stream"
+            filename: "large.bin"
+        }
+        let big_res = Response.BlobData { info: info.clone(), bytes: payload.clone() }
+
+        // Listener.write must succeed without failing WouldBlock and buffer the remainder.
+        listener.write(peer_id, big_res)?
+        assert(listener.pending_outbound(peer_id) > 0)
+
+        // Drain via alternating nonblocking client reads and listener.read/flush ticks.
+        let recv_buf = std.bytes.Bytes.new()
+        let got: Option<Message> = .None
+        for _ in 0u64..10000 {
+            let _ = listener.read(peer_id)?
+            if read_frame(client_fd, mut recv_buf)? is .Some(msg) {
+                got = .Some(move msg)
+                break
+            }
+        }
+        assert(listener.pending_outbound(peer_id) == 0)
+        assert(got == .Some(.Answer(big_res)))
+    }
+}
+
+@tag("host")
+test "P0-5: Listener.write rejects slow reader exceeding bounded outbound cap with Error.Limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("cap")?
+        let listener = Listener.bind(path)?
+        defer Listener.close(move listener)?
+        listener.set_max_outbound(1024 * 1024)
+
+        let client_fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let peer_id = listener.accept()?
+
+        // Unread client + 1.5 MiB response exceeds 1 MiB outbound cap -> fails Error.Limit cleanly.
+        let payload = Vec.filled(1536 * 1024, 0x33u8)
+        let info = viz.contract.BlobRef {
+            digest: viz.contract.BlobDigest.from_bytes(payload)
+            size_bytes: payload.len()
+            mime: "application/octet-stream"
+            filename: "overflow.bin"
+        }
+        let limited = try {
+            listener.write(peer_id, .BlobData { info, bytes: payload })?
+            false
+        } catch {
+            Error.Limit => true
+            _ => ?
+        }
+        assert(limited)
+    }
+}

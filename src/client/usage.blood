@@ -23,6 +23,10 @@ priv fn add_decimal(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
     }
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
 /// Exact base-10 addition of two decimal strings via `decimal.Decimal`.
 /// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
 /// with zero binary floating-point drift.
@@ -88,8 +92,8 @@ priv fn summarize_usage(
             continue
         }
         threads.push(entry.clone())
-        input_tokens += entry.input_tokens
-        output_tokens += entry.output_tokens
+        input_tokens = saturating_add_u64(input_tokens, entry.input_tokens)
+        output_tokens = saturating_add_u64(output_tokens, entry.output_tokens)
         if entry.currency is .Some(cur) && entry.amount is .Some(amt) {
             let parsed = parse_decimal(amt)
             if by_currency.get_view(cur) is .Some(acc) {

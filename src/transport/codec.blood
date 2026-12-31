@@ -153,6 +153,7 @@ priv fn validate_watches(items: [viz.contract.WatchInfo]) fails { Error } {
 }
 
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
+    if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
     match cmd.intent {
         .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
         .StartThread(title, _) => check_len(title, MAX_NAME)?

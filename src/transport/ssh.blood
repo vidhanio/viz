@@ -4,6 +4,7 @@ priv const SSH_MAX_HOST: u64 = 255
 priv const SSH_MAX_USER: u64 = 128
 priv const SSH_MAX_OPTION_LEN: u64 = 512
 priv const SSH_MAX_REMOTE_ARG: u64 = 4096
+priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
 
 /// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
 @derive(Eq)
@@ -15,6 +16,7 @@ pub enum SshError {
     InvalidRemoteCommand
     SpawnFailed(str)
     Closed
+    ClosedWithStderr(str)
     Transport(Error)
     Io(std.sys.IoError)
 }
@@ -153,12 +155,21 @@ pub fn SshTarget.destination(target: SshTarget) -> str {
     }
 }
 
+priv fn ssh_is_blocked_option(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    match lower {
+        "proxycommand" | "localcommand" | "permitlocalcommand" | "remotecommand" | "match" | "include" => true
+        _ => false
+    }
+}
+
 priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
     if key.is_empty() || key.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
     if !ssh_is_ascii_alpha(key.byte(0)) { fail .InvalidOption }
     for i in 1u64..key.len() {
         if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
     }
+    if ssh_is_blocked_option(key) { fail .InvalidOption }
     if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
     if value.byte(0) == '-' { fail .InvalidOption }
     for i in 0u64..value.len() {
@@ -300,14 +311,46 @@ pub fn check_welcome(res: Response, expected_store: Option<viz.contract.StoreId>
     }
 }
 
+/// Bounded trailing ring buffer retaining the most recent SSH child stderr bytes.
+struct StderrRing {
+    priv buf: std.bytes.Bytes
+    priv cap: u64
+}
+
+fn StderrRing.new(cap: u64 = SSH_STDERR_RING_CAP) -> StderrRing {
+    StderrRing { buf: std.bytes.Bytes.new(), cap }
+}
+
+fn StderrRing.push(mut r: StderrRing, bytes: [u8]) {
+    if bytes.is_empty() || r.cap == 0 { return }
+    if bytes.len >= r.cap {
+        r.buf.clear()
+        r.buf.push_bytes(bytes[(bytes.len - r.cap)..bytes.len])
+        return
+    }
+    let total = r.buf.len() + bytes.len
+    if total > r.cap {
+        r.buf.consume(total - r.cap)
+    }
+    r.buf.push_bytes(bytes)
+}
+
+fn StderrRing.len(r: StderrRing) -> u64 { r.buf.len() }
+
+fn StderrRing.text(r: StderrRing) -> str {
+    if r.buf.is_empty() { return "" }
+    r.buf.clone().into_str_lossy().trim().clone()
+}
+
 /// Framed binary `viz.transport` stream running over an SSH child process's stdio pipes.
 pub linear struct SshStream {
     priv child: std.sys.IoChild
     priv framer: StreamFramer
+    priv stderr_ring: StderrRing
+    priv stderr_eof: bool = false
 }
 
-pub fn SshStream.open(target: SshTarget) -> SshStream needs { std.sys.Process } fails { SshError } {
-    let cmd = build_ssh_command(target)?
+fn SshStream.open_command(cmd: std.sys.Command) -> SshStream needs { std.sys.Process } fails { SshError } {
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe
@@ -319,7 +362,43 @@ pub fn SshStream.open(target: SshTarget) -> SshStream needs { std.sys.Process } 
     } catch {
         std.sys.IoError { kind, path } => fail .SpawnFailed("${kind.message()}: $path")
     }
-    SshStream { child, framer: StreamFramer.new() }
+    SshStream { child, framer: StreamFramer.new(), stderr_ring: StderrRing.new() }
+}
+
+pub fn SshStream.open(target: SshTarget) -> SshStream needs { std.sys.Process } fails { SshError } {
+    let cmd = build_ssh_command(target)?
+    SshStream.open_command(cmd)?
+}
+
+priv fn SshStream.drain_stderr(mut s: SshStream) {
+    if s.stderr_eof { return }
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0u64..64 {
+        chunk.clear()
+        let count = try { s.child.read_stderr_within(mut chunk, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                s.stderr_eof = true
+                return
+            }
+        }
+        if count == 0 {
+            s.stderr_eof = true
+            return
+        }
+        s.stderr_ring.push(chunk.view_of())
+    }
+}
+
+priv fn SshStream.fail_closed(mut s: SshStream) -> SshError {
+    s.drain_stderr()
+    let diag = s.stderr_ring.text()
+    if diag.is_empty() { .Closed } else { .ClosedWithStderr(diag) }
+}
+
+/// Returns the most recent drained stderr text captured from the child process.
+pub fn SshStream.recent_stderr(s: SshStream) -> str {
+    s.stderr_ring.text()
 }
 
 priv fn ssh_pop_framed(mut framer: StreamFramer) -> Option<Message> fails { SshError } {
@@ -329,33 +408,46 @@ priv fn ssh_pop_framed(mut framer: StreamFramer) -> Option<Message> fails { SshE
 }
 
 fn SshStream.write_message(mut s: SshStream, msg: Message) fails { SshError } {
+    s.drain_stderr()
     let frame = try { encode(msg)? } catch {
         err => fail .Transport(err)
     }
     try { s.child.write_all(frame.view_of())? } catch {
-        std.sys.IoError { kind: .BrokenPipe, .. } => fail .Closed
-        err => fail .Io(err)
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail s.fail_closed()
+        err => {
+            s.drain_stderr()
+            fail .Io(err)
+        }
     }
+    s.drain_stderr()
 }
 
-fn SshStream.poll_message(mut s: SshStream) -> Option<Message> fails { SshError } {
+fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Message> fails { SshError } {
+    s.drain_stderr()
     if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
-    if s.framer.is_eof() { fail .Closed }
+    if s.framer.is_eof() { fail s.fail_closed() }
 
     let chunk = std.bytes.Bytes.new()
-    let count = try { s.child.read_stdout_within(mut chunk, 0)? } catch {
-        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None
+    let count = try { s.child.read_stdout_within(mut chunk, timeout_ns)? } catch {
+        std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => {
+            s.drain_stderr()
+            return .None
+        }
         std.sys.IoError { kind: .BrokenPipe, .. } => {
             s.framer.mark_eof()
             if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
-            fail .Closed
+            fail s.fail_closed()
         }
-        err => fail .Io(err)
+        err => {
+            s.drain_stderr()
+            fail .Io(err)
+        }
     }
+    s.drain_stderr()
     if count == 0 {
         s.framer.mark_eof()
         if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
-        fail .Closed
+        fail s.fail_closed()
     }
     s.framer.push_bytes(chunk.view_of())
     ssh_pop_framed(mut s.framer)?
@@ -365,8 +457,8 @@ pub fn SshStream.send_request(mut s: SshStream, move req: Request) fails { SshEr
     s.write_message(.Ask(move req))?
 }
 
-pub fn SshStream.poll_response(mut s: SshStream) -> Option<Response> fails { SshError } {
-    let .Some(msg) = s.poll_message()? else { return .None }
+pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Response> fails { SshError } {
+    let .Some(msg) = s.poll_message(timeout_ns)? else { return .None }
     let .Answer(res) = msg else { fail .Transport(.Malformed) }
     .Some(res)
 }
@@ -375,8 +467,8 @@ pub fn SshStream.send_response(mut s: SshStream, move res: Response) fails { Ssh
     s.write_message(.Answer(move res))?
 }
 
-pub fn SshStream.poll_request(mut s: SshStream) -> Option<Request> fails { SshError } {
-    let .Some(msg) = s.poll_message()? else { return .None }
+pub fn SshStream.poll_request(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Request> fails { SshError } {
+    let .Some(msg) = s.poll_message(timeout_ns)? else { return .None }
     let .Ask(req) = msg else { fail .Transport(.Malformed) }
     .Some(req)
 }

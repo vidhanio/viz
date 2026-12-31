@@ -61,6 +61,24 @@ pub fn AnswerTracker.clear_thread(mut t: AnswerTracker, target: viz.contract.Tar
     for k in keys { let _ = t.in_flight.remove(k) }
 }
 
+/// Retains only in-flight entries whose `(target, id)` is present in `pending`.
+pub fn AnswerTracker.retain_pending(mut t: AnswerTracker, pending: Set<QuestionKey>) {
+    let stale: Vec<QuestionKey> = []
+    for k in t.in_flight.keys_view() {
+        if !pending.contains(k) { stale.push(k) }
+    }
+    for k in stale { let _ = t.in_flight.remove(k) }
+}
+
+/// Retains only in-flight entries whose target thread still exists in `catalog`.
+pub fn AnswerTracker.retain_catalog(mut t: AnswerTracker, catalog: view viz.contract.Catalog) {
+    let stale: Vec<QuestionKey> = []
+    for k in t.in_flight.keys_view() {
+        if !catalog.has_thread(k.target) { stale.push(k) }
+    }
+    for k in stale { let _ = t.in_flight.remove(k) }
+}
+
 pub fn question_id(value: u64) -> viz.contract.QuestionId {
     viz.contract.QuestionId { value }
 }
@@ -112,6 +130,40 @@ pub fn Client.abandon_answer(mut c: Client, op: viz.contract.Operation) -> bool 
 /// Returns whether `(target, id)` currently has an in-flight answer submission on this client.
 pub fn Client.is_answer_pending(c: Client, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
     c.answer_tracker.is_pending(target, id)
+}
+
+fn Client.reconcile_answers_full(mut c: Client) {
+    let pending = Set.new<QuestionKey>()
+    for q in c.view.questions {
+        if q.status == .Pending {
+            let _ = pending.insert(QuestionKey { target: q.target, id: q.id })
+        }
+    }
+    c.answer_tracker.retain_pending(pending)
+    let stale_ops: Vec<viz.contract.Operation> = []
+    c.answer_attempts.for_each { op, entry =>
+        let (target, qid, _) = entry
+        if !pending.contains(QuestionKey { target, id: qid }) {
+            stale_ops.push(op)
+        }
+    }
+    for op in stale_ops {
+        let _ = c.answer_attempts.remove(op)
+    }
+}
+
+fn Client.reconcile_answers_for_catalog(mut c: Client) {
+    c.answer_tracker.retain_catalog(c.view.catalog)
+    let stale_ops: Vec<viz.contract.Operation> = []
+    c.answer_attempts.for_each { op, entry =>
+        let (target, _, _) = entry
+        if !c.view.catalog.has_thread(target) {
+            stale_ops.push(op)
+        }
+    }
+    for op in stale_ops {
+        let _ = c.answer_attempts.remove(op)
+    }
 }
 
 /// Returns all pending questions visible in the client snapshot (optionally filtered by thread).

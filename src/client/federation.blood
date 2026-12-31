@@ -257,7 +257,9 @@ pub fn FederatedClient.reconnect(
     let prev_notices = existing.client.view.notices.clone()
     let _ = f.peers.modify(machine) { mut peer =>
         if store_replaced {
+            let prev_seq = peer.client.sequence
             let fresh = Client.new(peer.session, machine)
+            fresh.sequence = prev_seq
             let _ = fresh.attach(machine, store_id)
             fresh.observe(snapshot)
             peer.client = move fresh
@@ -267,6 +269,17 @@ pub fn FederatedClient.reconnect(
             peer.client.observe(snapshot)
         }
         peer.status = .Online
+    }
+    if store_replaced {
+        let stale_children: Vec<RemoteKey> = []
+        f.parent_by_child.for_each { child, parent =>
+            if child.machine == machine || parent.machine == machine {
+                stale_children.push(child)
+            }
+        }
+        for child in stale_children {
+            let _ = f.parent_by_child.remove(child)
+        }
     }
 
     let current_revision = snapshot.revision

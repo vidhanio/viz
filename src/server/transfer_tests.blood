@@ -431,7 +431,10 @@ priv fn xfer_ref_step(s: XferRefState, a: XferModelAct) -> XferRefState {
         .AdoptDestA => {
             match s.stage {
                 .None => {}
-                .Prepared | .PayloadStaged => {
+                .Prepared => {
+                    next.last = .ConflictRefused
+                }
+                .PayloadStaged => {
                     next.stage = .Adopted
                     next.owner_machine = 2
                     next.owner_thread = 20
@@ -449,7 +452,10 @@ priv fn xfer_ref_step(s: XferRefState, a: XferModelAct) -> XferRefState {
         .AdoptDestB | .AdoptDestAOtherTarget => {
             match s.stage {
                 .None => {}
-                .Prepared | .PayloadStaged => {
+                .Prepared => {
+                    next.last = .ConflictRefused
+                }
+                .PayloadStaged => {
                     if a == .AdoptDestB {
                         next.last = .OtherOwnerRefused
                     } else {
@@ -795,4 +801,44 @@ test "conformance check catches premature archive and dual-owner mutants" {
     let mutant_owner = XferSut.new(.DualOwner)
     let proof_owner = sp.try_conform(space, mut mutant_owner, .{ name: "mutant_dual_owner" })
     verify.breaks("dual_destination_owner", proof_owner, kind: .Some(.ConformDrift)).assert_caught()
+}
+
+test "adopt_at_destination requires PayloadStaged and export sorts deterministically" {
+    let c1 = TransferCoordinator.new()
+    let c2 = TransferCoordinator.new()
+    let src_a = xfer_loc(XFER_M1, 1, 41)
+    let src_b = xfer_loc(XFER_M1, 1, 42)
+    let ma = xfer_manifest("xfer-a", src_a, XFER_M2)
+    let mb = xfer_manifest("xfer-b", src_b, XFER_M3)
+
+    // Adopting before mark_payload_staged fails cleanly without mutating stage or owner.
+    let _ = c1.initiate_move(ma.clone(), false, .Thread, ["claude"], 65536, xfer_ts(1))?
+    assert((try c1.adopt_at_destination(ma.id, XFER_M2, xfer_target(2, 1), xfer_ts(2))) == .Err(.ConflictingTransferId))
+    assert(c1.destination_owner(ma.id).is_none())
+
+    // Complete A then B in c1, and B then A in c2 -> export() must produce identical sorted snapshots.
+    let _ = c1.mark_payload_staged(ma.id, xfer_ts(3))?
+    let _ = c1.adopt_at_destination(ma.id, XFER_M2, xfer_target(2, 1), xfer_ts(4))?
+    let _ = c1.archive_source_after_adoption(ma.id, xfer_ts(5))?
+    let _ = c1.initiate_move(mb.clone(), false, .Thread, ["claude"], 65536, xfer_ts(1))?
+    let _ = c1.mark_payload_staged(mb.id, xfer_ts(3))?
+    let _ = c1.adopt_at_destination(mb.id, XFER_M3, xfer_target(3, 1), xfer_ts(4))?
+    let _ = c1.archive_source_after_adoption(mb.id, xfer_ts(5))?
+
+    let _ = c2.initiate_move(mb.clone(), false, .Thread, ["claude"], 65536, xfer_ts(1))?
+    let _ = c2.mark_payload_staged(mb.id, xfer_ts(3))?
+    let _ = c2.adopt_at_destination(mb.id, XFER_M3, xfer_target(3, 1), xfer_ts(4))?
+    let _ = c2.archive_source_after_adoption(mb.id, xfer_ts(5))?
+    let _ = c2.initiate_move(ma.clone(), false, .Thread, ["claude"], 65536, xfer_ts(1))?
+    let _ = c2.mark_payload_staged(ma.id, xfer_ts(3))?
+    let _ = c2.adopt_at_destination(ma.id, XFER_M2, xfer_target(2, 1), xfer_ts(4))?
+    let _ = c2.archive_source_after_adoption(ma.id, xfer_ts(5))?
+
+    let exp1 = c1.export()
+    let exp2 = c2.export()
+    assert(exp1 == exp2)
+    assert(exp1.records.len() == 2)
+    assert(exp1.records[0].manifest.id == ma.id && exp1.records[1].manifest.id == mb.id)
+    assert(exp1.forwarding.len() == 2)
+    assert(exp1.forwarding[0].source == src_a && exp1.forwarding[1].source == src_b)
 }

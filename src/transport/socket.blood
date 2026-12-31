@@ -55,20 +55,29 @@ pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { E
     res
 }
 
+pub const MAX_PEER_OUTBOUND: u64 = MAX_FRAME + 1_048_576
+
 pub linear struct Listener {
     priv fd: std.os.Fd
     priv path: str
     priv identity: std.sys.FileId
     priv peers: Vec<Peer>
     priv serial: u64 = 0
+    priv max_outbound: u64 = MAX_PEER_OUTBOUND
 }
 
 priv linear struct Peer {
     priv fd: std.os.Fd
     priv id: PeerId
     priv input: std.bytes.Bytes
+    priv output: std.bytes.Bytes
+    priv output_offset: u64 = 0
     priv ready: bool = false
     priv cursor: Option<viz.contract.Revision> = .None
+}
+
+fn Listener.set_max_outbound(mut l: Listener, limit: u64) {
+    l.max_outbound = limit
 }
 
 pub fn Listener.bind(path: str) -> Listener needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -96,17 +105,46 @@ priv fn Peer.close(move p: Peer) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
+priv fn flush_peer_bytes(fd: std.os.Fd, mut output: std.bytes.Bytes, mut offset: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while offset < output.len() {
+        let sent = try { std.sys.Net.send_from(fd, output, offset)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false
+            err => fail err
+        }
+        if sent == 0 { return false }
+        offset += sent
+    }
+    if !output.is_empty() {
+        output.clear()
+        offset = 0
+    }
+    true
+}
+
+priv fn flush_peer_at(mut peers: Vec<Peer>, idx: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = std.mem.replace(mut peers[idx].output, std.bytes.Bytes.new())
+    let offset = peers[idx].output_offset
+    let res = try flush_peer_bytes(peers[idx].fd, mut output, mut offset)
+    peers[idx].output = move output
+    peers[idx].output_offset = offset
+    res?
+}
+
 pub fn Listener.accept(mut l: Listener) -> PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let fd = std.sys.Unix.accept(l.fd)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     if l.peers.len_linear() >= MAX_STREAMS {
-        std.sys.Net.send(fd, encode(.Answer(.Busy))?.view_of())?
+        let busy_frame = encode(.Answer(.Busy))?
+        let _ = try { std.sys.Net.send_from(fd, busy_frame, 0)? } catch {
+            std.sys.IoError { kind: .WouldBlock | .BrokenPipe, .. } => 0u64
+            err => fail err
+        }
         fail .Busy
     }
     l.serial += 1
     let id = PeerId { value: l.serial }
-    l.peers.push_linear(Peer { fd, id, input: std.bytes.Bytes.new() })
+    l.peers.push_linear(Peer { fd, id, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
     id
 }
 
@@ -120,9 +158,26 @@ pub fn Listener.drop_peer(mut l: Listener, id: PeerId) needs { std.sys.Net } {
     }
 }
 
+pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    for i in 0..l.peers.len_linear() {
+        if l.peers[i].id != id { continue }
+        return flush_peer_at(mut l.peers, i)?
+    }
+    fail .Closed
+}
+
+pub fn Listener.pending_outbound(l: Listener, id: PeerId) -> u64 {
+    for p in l.peers {
+        if p.id != id { continue }
+        return if p.output.len() > p.output_offset { p.output.len() - p.output_offset } else { 0u64 }
+    }
+    0
+}
+
 pub fn Listener.read(mut l: Listener, id: PeerId) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
+        if !flush_peer_at(mut l.peers, i)? { return .None }
         let input = std.mem.replace(mut l.peers[i].input, std.bytes.Bytes.new())
         let result = read_frame(l.peers[i].fd, mut input)?
         l.peers[i].input = move input
@@ -138,13 +193,21 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sy
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
         let frame = encode(.Answer(res.clone()))?
-        std.sys.Net.send(l.peers[i].fd, frame.view_of())?
+        let _ = flush_peer_at(mut l.peers, i)?
+        if l.peers[i].output_offset > 0 {
+            let off = l.peers[i].output_offset
+            l.peers[i].output.consume(off)
+            l.peers[i].output_offset = 0
+        }
+        if l.peers[i].output.len() + frame.len() > l.max_outbound { fail .Limit }
+        l.peers[i].output.push_bytes(frame.view_of())
         match res {
             .Welcome(_, _) => l.peers[i].ready = true
             .Snapshot(s) => l.peers[i].cursor = .Some(s.revision)
             .Event(e) => l.peers[i].cursor = .Some(e.revision)
             _ => {}
         }
+        let _ = flush_peer_at(mut l.peers, i)?
         return
     }
     fail .Closed

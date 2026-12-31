@@ -148,3 +148,31 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
         viz.contract.Timestamp { value: 505 },
     )).is_err())
 }
+
+test "plan_fire_timer skips delivery on halted thread without clearing halted or queueing" {
+    let m = viz.contract.Machine { value: 3 }
+    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let s = State.new(m)
+    assert(t_apply(mut s, 1, t1, .StartThread("HaltedWork", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 2, t1, .Send("initial"))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 3, t1, .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }))?.reply.result is .Accepted(_))
+    assert(s.snapshot_view().catalog.threads[0].halted)
+
+    assert(t_apply(mut s, 4, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Do not fire" })?.reply.result is .Accepted(_))
+    let turns_before = s.snapshot_view().turns.len()
+    let plan = s.plan_fire_timer(
+        viz.contract.TimerId { value: 1 },
+        viz.contract.Timestamp { value: 500 },
+        .None,
+        viz.contract.Timestamp { value: 500 },
+    )?
+    let .Some(eff) = plan.fire_timer_effect() else { assert false; return }
+    assert(eff.new_turn.is_none())
+    assert(eff.next_queue.is_none())
+    assert(!eff.clears_halted)
+    assert(s.commit_delivery(move plan))
+    assert(s.snapshot_view().timers.is_empty())
+    assert(s.snapshot_view().turns.len() == turns_before)
+    assert(s.snapshot_view().queue.is_empty())
+    assert(s.snapshot_view().catalog.threads[0].halted)
+}

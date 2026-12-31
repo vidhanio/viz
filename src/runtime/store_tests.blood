@@ -458,12 +458,14 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         assert(sql"SELECT effort FROM threads WHERE id='1'".scalar<str>()? == "max")
         assert(sql"SELECT intent FROM receipts WHERE sequence='2'".scalar<str>()? == "select")
 
-        // No-op repeat writes no receipt row and leaves version unchanged.
+        // No-op repeat records a receipt (idempotent retry / OperationConflict) without bumping revision.
         let v_before = store.state.version()
+        let r_before = store.state.snapshot_view().revision
         let count_before = sql"SELECT COUNT(*) FROM receipts".scalar<u64>()?
-        assert(send_test_cmd(mut store, machine, 3, 1, 1, .Select(sel1))?.result is .Accepted(_))
-        assert(store.state.version() == v_before)
-        assert(sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? == count_before)
+        assert(send_test_cmd(mut store, machine, 3, 1, 1, .Select(sel1))?.result == .Accepted(r_before))
+        assert(store.state.version() == v_before + 1)
+        assert(store.state.snapshot_view().revision == r_before)
+        assert(sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? == count_before + 1)
 
         // Switching to beta clears incompatible model/effort in threads while keeping raw receipt.
         let sel_beta = viz.contract.AgentSelection {
@@ -485,7 +487,9 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
         let machine = viz.contract.Machine { value: 11 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, 1, 1, .StartThread("", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 100, 1, 2, .StartThread("", .None))?.result is .Accepted(_))
 
         let old_send = viz.contract.Command {
             machine, target: t1,
@@ -500,21 +504,21 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 
         for i in 3..60 {
             let cmd = viz.contract.Command {
-                machine, target: t1,
+                machine, target: t2,
                 id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: i },
                 intent: .Send("turn $i"),
             }
             let p = prepare(store, cmd, viz.contract.Timestamp { value: i })?
             assert(submit(mut store, move p, .None)?.result is .Accepted(_))
             let a = store.state.plan_attempt(cmd.id)?
-            assert(write_store(store, .Delivery(t1, cmd.id, .Attempted, "", .None, .None, false, false, .None), a.version(), .None)?)
+            assert(write_store(store, .Delivery(t2, cmd.id, .Attempted, "", .None, .None, false, false, .None), a.version(), .None)?)
             assert(store.state.commit_delivery(move a))
-            let o = viz.server.Finished { machine, target: t1, id: cmd.id }
+            let o = viz.server.Finished { machine, target: t2, id: cmd.id }
             let st = store.state.plan_advance(o, .Started)?
-            assert(write_store(store, .Delivery(t1, cmd.id, .Started, "", .None, .None, false, false, .None), st.version(), .None)?)
+            assert(write_store(store, .Delivery(t2, cmd.id, .Started, "", .None, .None, false, false, .None), st.version(), .None)?)
             assert(store.state.commit_delivery(move st))
             let done = store.state.plan_advance(o, .Completed)?
-            assert(write_store(store, .Delivery(t1, cmd.id, .Done, "", .None, .None, false, false, .None), done.version(), .None)?)
+            assert(write_store(store, .Delivery(t2, cmd.id, .Done, "", .None, .None, false, false, .None), done.version(), .None)?)
             assert(store.state.commit_delivery(move done))
         }
 

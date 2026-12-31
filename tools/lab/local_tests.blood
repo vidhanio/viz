@@ -289,7 +289,6 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
         provide { sql.sqlite.Open(path, .{}) } {
             let server = viz.runtime.Runtime.open(lock, socket, machine)?
             defer viz.runtime.Runtime.close(move server)?
-            let target = thread_target(atlas("lag", []), 1)
             let alice = viz.client.Client.new(viz.contract.SessionId { value: 1 }, machine)
             let bob = viz.client.Client.new(viz.contract.SessionId { value: 2 }, machine)
             let a = connect(mut server, socket, mut alice)?
@@ -306,17 +305,21 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
                 _ => ?
             }
             assert(busy)
-            a.link.submit(alice.create(target))?
-            assert(pump(mut server, mut a, mut alice)? == .Reply)
             for i in 0..viz.transport.MAX_LAG {
-                a.link.submit(alice.send(target, "message $i"))?
+                let t_i = thread_target(atlas("lag", []), i + 1)
+                a.link.submit(alice.create(t_i))?
+                assert(pump(mut server, mut a, mut alice)? == .Reply)
+                a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
+            let extra_target = thread_target(atlas("lag", []), viz.transport.MAX_LAG + 1)
+            a.link.submit(alice.create(extra_target))?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(b.link.receive(mut bob)? == .Snapshot)
             assert(bob.snapshot().revision == viz.contract.Revision { value: 0 })
             b.link.next()?
             assert(server.step(b.id, viz.contract.Timestamp { value: 9 })?)
-            a.link.submit(alice.send(target, "during resync"))?
+            a.link.submit(alice.send(extra_target, "during resync"))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(b.link.receive(mut bob)? == .Snapshot)
             assert(bob.snapshot().turns.len() == viz.transport.MAX_LAG)
@@ -479,10 +482,19 @@ test "a full pending queue stays readable and retries still resolve" {
             a.link.submit(create)?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             for i in 0..viz.transport.MAX_TURNS {
-                a.link.submit(alice.send(target, "message $i"))?
+                let t_i = if i == 0 { target } else {
+                    let next_t = thread_target(atlas("full", []), i + 1)
+                    a.link.submit(alice.create(next_t))?
+                    assert(pump(mut server, mut a, mut alice)? == .Reply)
+                    next_t
+                }
+                a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
-            let overflow = alice.send(target, "one too many")
+            let extra_t = thread_target(atlas("full", []), viz.transport.MAX_TURNS + 1)
+            a.link.submit(alice.create(extra_t))?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            let overflow = alice.send(extra_t, "one too many")
             a.link.submit(overflow)?
             let limited = try {
                 let _ = pump(mut server, mut a, mut alice)?

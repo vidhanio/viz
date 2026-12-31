@@ -339,6 +339,9 @@ pub fn TransferCoordinator.adopt_at_destination(
         fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
     }
 
+    // Require payload to be durably staged before destination adoption.
+    if existing.stage != .PayloadStaged { fail .ConflictingTransferId }
+
     // Only the planned destination machine may adopt this transfer.
     if dest_machine != existing.manifest.dest_machine {
         fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
@@ -418,12 +421,14 @@ pub fn TransferCoordinator.export(c: TransferCoordinator) -> TransferSnapshot {
             records.push(move rec)
         }
     }
+    records.sort_by { a, b => a.manifest.id.cmp(b.manifest.id) }
     let forwarding: Vec<ForwardingEntry> = []
     for src in c.forwarding.keys_view() {
         if c.forwarding.get_cloned(src) is .Some(moved_to) {
             forwarding.push(ForwardingEntry { source: src, moved_to })
         }
     }
+    forwarding.sort()
     TransferSnapshot { records, forwarding }
 }
 

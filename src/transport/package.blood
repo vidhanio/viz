@@ -1,7 +1,7 @@
 Package {
     name: "viz.transport"
     caps: []
-    test_caps: [.Fs, .Env, .Net]
+    test_caps: [.Fs, .Env, .Net, .Process]
     deps: [
         Dep { name: "viz.contract" }
     ]

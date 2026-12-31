@@ -106,6 +106,21 @@ priv fn Client.confirm(mut c: Client, target: viz.contract.Target, turn: viz.con
     }
 }
 
+priv fn Client.confirm_queued(mut c: Client, item: viz.contract.QueueItem, revision: viz.contract.Revision) {
+    let .Some(command) = c.outstanding.lookup(item.operation) else { return }
+    if command.target != item.target { return }
+    let matched = match command.intent {
+        .Send(p) => p == item.prompt && item.attachments.is_empty()
+        .Queue(p) => p == item.prompt && item.attachments.is_empty()
+        .SendAttached { prompt: p, attachments: atts } => p == item.prompt && atts == item.attachments
+        .QueueAttached { prompt: p, attachments: atts } => p == item.prompt && atts == item.attachments
+        _ => false
+    }
+    if matched {
+        c.resolve(item.operation, .Accepted(revision))
+    }
+}
+
 pub fn Client.snapshot(c: Client) -> view viz.contract.Snapshot from { c } {
     c.view
 }
@@ -117,7 +132,9 @@ pub fn Client.needs_snapshot(c: Client) -> bool {
 pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
     for turn in snapshot.turns { c.confirm(turn.target, turn) }
+    for item in snapshot.queue { c.confirm_queued(item, snapshot.revision) }
     c.view = snapshot.clone()
+    c.reconcile_answers_full()
     c.refresh_reading()
     c.resync = false
 }
@@ -132,6 +149,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     }
     if change.catalog is .Some(catalog) {
         c.view.replace_catalog(catalog)
+        c.reconcile_answers_for_catalog()
         c.refresh_reading()
     }
     if change.turn is .Some(turn) {
@@ -152,6 +170,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
         }
     }
     if change.queue is .Some(queue) {
+        for item in queue { c.confirm_queued(item, change.revision) }
         c.view.queue = queue.clone()
     }
     if change.recovered is .Some(recovered) {
@@ -159,6 +178,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     }
     if change.questions is .Some(questions) {
         c.view.questions = questions.clone()
+        c.reconcile_answers_full()
     }
     if change.timers is .Some(timers) {
         c.view.timers = timers.clone()

@@ -140,7 +140,7 @@ pub fn QuotaTracker.begin_probe(mut t: QuotaTracker, id: ProviderId, now: viz.co
 
 priv fn QuotaTracker.accepts_gen(t: QuotaTracker, id: ProviderId, gen: viz.contract.ProbeGen) -> bool {
     let .Some(st) = t.states.get_view(id) else { return false }
-    if gen.value < st.latest_gen.value { return false }
+    if gen.value == 0 || gen != st.latest_gen { return false }
     if st.settled_gen is .Some(settled) {
         if gen.value <= settled.value { return false }
     }

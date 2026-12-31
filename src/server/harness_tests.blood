@@ -182,7 +182,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     rt.expect(.Sometimes, "active_isolated")
     rt.expect(.Sometimes, "effort_preserved")
     rt.expect(.Sometimes, "effort_cleared_incompatible")
-    rt.expect(.Sometimes, "noop_not_recorded")
+    rt.expect(.Sometimes, "noop_recorded_without_rev_bump")
 
     // Initial selection on alpha: m1 + high.
     let p1 = state.decide(select_cmd(2, viz.contract.AgentSelection {
@@ -193,20 +193,33 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(p1.records())
     assert(state.commit(move p1).is_some())
 
-    // Identical no-op selection records nothing and does not bump version/revision.
+    // Identical no-op selection records a receipt without bumping revision or emitting an Update.
     let v_before_noop = state.version()
     let r_before_noop = state.snapshot_view().revision
-    let p_noop = state.decide(select_cmd(3, viz.contract.AgentSelection {
+    let noop_cmd = select_cmd(3, viz.contract.AgentSelection {
         harness: .Some(viz.contract.HarnessName { value: "alpha" })
         model: .Some(viz.contract.ModelName { value: "m1" })
         effort: .Some(viz.contract.EffortLevel { value: "high" })
-    }), viz.contract.Timestamp { value: 3 })
-    assert(!p_noop.records())
+    })
+    let p_noop = state.decide(noop_cmd, viz.contract.Timestamp { value: 3 })
+    assert(p_noop.records())
     assert(p_noop.reply().result == .Accepted(r_before_noop))
-    let _ = rt.sometimes("noop_not_recorded", !p_noop.records())
-    assert(state.commit(move p_noop).is_some())
-    assert(state.version() == v_before_noop)
+    let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.selected().is_some())
+    let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
+    assert(c_noop.update.is_none())
+    assert(state.version() == v_before_noop + 1)
     assert(state.snapshot_view().revision == r_before_noop)
+
+    // Retrying the identical no-op Select is idempotent; conflicting payload on the same op fails OperationConflict.
+    let p_noop_retry = state.decide(noop_cmd, viz.contract.Timestamp { value: 3 })
+    assert(!p_noop_retry.records())
+    assert(p_noop_retry.reply() == c_noop.reply)
+    let conflict_cmd = select_cmd(3, viz.contract.AgentSelection {
+        model: .Some(viz.contract.ModelName { value: "m2" })
+    })
+    let p_noop_conflict = state.decide(conflict_cmd, viz.contract.Timestamp { value: 3 })
+    assert(!p_noop_conflict.records())
+    assert(p_noop_conflict.reply().result == .Refused(.OperationConflict))
 
     // Start a turn so active_selection is snapshotted from next_selection.
     let send1 = viz.contract.Command {

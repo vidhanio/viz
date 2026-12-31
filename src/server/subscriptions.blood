@@ -165,35 +165,38 @@ pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.contract.Wat
     out
 }
 
-/// Purely previews the updated `WatchInfo` list if an actionable child event from `source`
-/// were recorded, returning `.None` if no active watch references `source`.
-pub fn SubscriptionBook.preview_watch_updates(b: SubscriptionBook, source: viz.contract.Target) -> Option<Vec<viz.contract.WatchInfo>> {
-    let affected = false
+/// Purely previews the updated `WatchInfo` list if actionable child events from `sources`
+/// were recorded in order, returning `.None` if no active watch references any target in `sources`.
+pub fn SubscriptionBook.preview_watch_updates_for(b: SubscriptionBook, sources: [viz.contract.Target]) -> Option<Vec<viz.contract.WatchInfo>> {
+    if sources.is_empty() { return .None }
     let raw = b.watches.values()
-    for w in raw {
-        if w.active && w.targets.contains(source) {
-            affected = true
-            break
-        }
-    }
-    if !affected { return .None }
     raw.sort_by(compare_watch_by_id)
+    let affected = false
     let out: Vec<viz.contract.WatchInfo> = []
     for w in raw {
         let info = w.to_info()
-        if info.active && info.targets.contains(source) {
-            if !info.observed.contains(source) {
-                info.observed.push(source)
-                info.observed.sort()
-            }
-            match info.mode {
-                .Any => info.active = false
-                .All => if info.observed.len() == info.targets.len() { info.active = false }
+        for source in sources {
+            if info.active && info.targets.contains(source) {
+                affected = true
+                if !info.observed.contains(source) {
+                    info.observed.push(source)
+                    info.observed.sort()
+                }
+                match info.mode {
+                    .Any => info.active = false
+                    .All => if info.observed.len() == info.targets.len() { info.active = false }
+                }
             }
         }
         out.push(move info)
     }
-    .Some(out)
+    if affected { .Some(out) } else { .None }
+}
+
+/// Purely previews the updated `WatchInfo` list if an actionable child event from `source`
+/// were recorded, returning `.None` if no active watch references `source`.
+pub fn SubscriptionBook.preview_watch_updates(b: SubscriptionBook, source: viz.contract.Target) -> Option<Vec<viz.contract.WatchInfo>> {
+    b.preview_watch_updates_for([source])
 }
 
 /// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
@@ -292,6 +295,9 @@ fn SubscriptionBook.commit_remove_thread(mut b: SubscriptionBook, target: viz.co
         let _ = w.targets.remove(target)
         let _ = w.observed.remove(target)
         if !w.targets.is_empty() {
+            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
+                w.active = false
+            }
             b.watches.insert(wid, move w)
         }
     }
@@ -402,6 +408,7 @@ fn hydrate_subscriptions_lenient(snapshot: SubscriptionSnapshot) -> Subscription
         for o in w.observed.items_view() {
             if valid_targets.contains(o) { let _ = observed.insert(o) }
         }
+        let active = if w.active && w.mode == .All && observed.len() == valid_targets.len() { false } else { w.active }
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
         book.watches.insert(w.id, Watch {
             id: w.id,
@@ -409,7 +416,7 @@ fn hydrate_subscriptions_lenient(snapshot: SubscriptionSnapshot) -> Subscription
             mode: w.mode,
             targets: valid_targets,
             observed,
-            active: w.active,
+            active,
         })
     }
     let min_watch = max_watch_id + 1
@@ -442,6 +449,9 @@ pub fn SubscriptionBook.remove_project(mut b: SubscriptionBook, project: viz.con
             let _ = w.observed.remove(t)
         }
         if !w.targets.is_empty() {
+            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
+                w.active = false
+            }
             b.watches.insert(wid, move w)
         }
     }
@@ -587,6 +597,9 @@ pub fn SubscriptionBook.remove_thread(mut b: SubscriptionBook, target: viz.contr
         let _ = w.targets.remove(target)
         let _ = w.observed.remove(target)
         if !w.targets.is_empty() {
+            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
+                w.active = false
+            }
             b.watches.insert(wid, move w)
         }
     }
@@ -649,6 +662,7 @@ pub fn SubscriptionBook.add_watch(
     let target_set = Set.new<viz.contract.Target>()
     for t in targets {
         if !b.threads.contains(t) { fail .UnknownThread }
+        if t == subscriber { fail .EmptyTargets }
         let _ = target_set.insert(t)
     }
     let id = viz.contract.SubscriptionId { value: b.next_watch_id }
@@ -946,6 +960,7 @@ pub fn hydrate_subscriptions(snapshot: SubscriptionSnapshot) -> SubscriptionBook
         for o in w.observed.items_view() {
             if w.targets.contains(o) { let _ = observed.insert(o) }
         }
+        let active = if w.active && w.mode == .All && observed.len() == w.targets.len() { false } else { w.active }
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
         book.watches.insert(
             w.id,
@@ -955,7 +970,7 @@ pub fn hydrate_subscriptions(snapshot: SubscriptionSnapshot) -> SubscriptionBook
                 mode: w.mode
                 targets: w.targets.clone()
                 observed
-                active: w.active
+                active
             },
         )
     }

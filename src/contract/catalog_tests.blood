@@ -1,0 +1,74 @@
+namespace viz.contract
+
+test "P1-6: Snapshot.replace_catalog filters all per-thread collections and settles WatchMode.All" {
+    let p1 = Project { value: 1 }
+    let t_keep = Target { project: p1, thread: Thread { value: 1 } }
+    let t_drop = Target { project: p1, thread: Thread { value: 2 } }
+    let t_sub = Target { project: p1, thread: Thread { value: 3 } }
+    let ts = Timestamp { value: 10 }
+    let rev = Revision { value: 2 }
+
+    let snap = Snapshot {
+        machine: Machine { value: 1 }
+        revision: rev
+        catalog: Catalog {
+            projects: [Workspace { id: p1, name: "local", cwd: "/work" }]
+            threads: [
+                Conversation { target: t_keep, title: "Keep" }
+                Conversation { target: t_drop, title: "Drop" }
+                Conversation { target: t_sub, title: "Sub" }
+            ]
+        }
+        questions: [
+            PendingQuestion { id: QuestionId { value: 1 }, target: t_keep, kind: .Url { message: "k", url: "https://example.com" }, created_at: ts }
+            PendingQuestion { id: QuestionId { value: 2 }, target: t_drop, kind: .Url { message: "d", url: "https://example.com" }, created_at: ts }
+        ]
+        tasks: [
+            BackgroundTask { id: "k", target: t_keep, kind: .Tool, title: "k", status: "running", updated_at: ts }
+            BackgroundTask { id: "d", target: t_drop, kind: .Tool, title: "d", status: "running", updated_at: ts }
+        ]
+        notices: [
+            NoticeEntry { target: t_keep, severity: "info", title: "k", created_at: ts }
+            NoticeEntry { target: t_drop, severity: "info", title: "d", created_at: ts }
+        ]
+        commands: [
+            AgentCommandInfo { target: t_keep, name: "k", description: "k" }
+            AgentCommandInfo { target: t_drop, name: "d", description: "d" }
+        ]
+        timers: [
+            TimerInfo { id: TimerId { value: 1 }, target: t_keep, kind: .Once { due_at: ts }, prompt: "k", next_due: ts }
+            TimerInfo { id: TimerId { value: 2 }, target: t_drop, kind: .Once { due_at: ts }, prompt: "d", next_due: ts }
+        ]
+        usage: UsageSnapshot {
+            threads: [
+                ThreadUsageView { target: t_keep, revision: rev, input_tokens: 10, output_tokens: 5 }
+                ThreadUsageView { target: t_drop, revision: rev, input_tokens: 20, output_tokens: 9 }
+            ]
+        }
+        watches: [
+            WatchInfo { id: SubscriptionId { value: 1 }, subscriber: t_sub, mode: .All, targets: [t_keep, t_drop], observed: [t_keep], active: true }
+            WatchInfo { id: SubscriptionId { value: 2 }, subscriber: t_sub, mode: .Any, targets: [t_drop], observed: [], active: true }
+            WatchInfo { id: SubscriptionId { value: 3 }, subscriber: t_drop, mode: .Any, targets: [t_keep], observed: [], active: true }
+        ]
+    }
+
+    snap.replace_catalog(Catalog {
+        projects: [Workspace { id: p1, name: "local", cwd: "/work" }]
+        threads: [
+            Conversation { target: t_keep, title: "Keep" }
+            Conversation { target: t_sub, title: "Sub" }
+        ]
+    })
+
+    assert(snap.questions.len() == 1 && snap.questions[0].target == t_keep)
+    assert(snap.tasks.len() == 1 && snap.tasks[0].target == t_keep)
+    assert(snap.notices.len() == 1 && snap.notices[0].target == t_keep)
+    assert(snap.commands.len() == 1 && snap.commands[0].target == t_keep)
+    assert(snap.timers.len() == 1 && snap.timers[0].target == t_keep)
+    assert(snap.usage.threads.len() == 1 && snap.usage.threads[0].target == t_keep)
+    assert(snap.watches.len() == 1)
+    assert(snap.watches[0].id == SubscriptionId { value: 1 })
+    assert(snap.watches[0].targets == [t_keep])
+    assert(snap.watches[0].observed == [t_keep])
+    assert(!snap.watches[0].active)
+}

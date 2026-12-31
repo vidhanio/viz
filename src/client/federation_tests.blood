@@ -707,3 +707,40 @@ test "conformance check catches broken local-fallback routing mutant" {
     let proof = sp.try_conform(space, mut mutant, .{ name: "federated_client_mutant" })
     verify.breaks("broken_local_fallback", proof, kind: .Some(.ConformDrift)).assert_caught()
 }
+
+test "P1-8: FederatedClient.reconnect on store_replaced preserves sequence and prunes stale cross-machine links" {
+    let fc = fed_setup_pair()
+    let m3 = viz.contract.Machine { value: 3 }
+    assert(fc.register_machine(m3, fed_name("build-box"), false, session(3)))
+    assert(fc.observe(fed_snapshot(m3, 1, "build-proj", "Thread One Build")))
+
+    let k1 = fed_key(FED_M1, 1, 1)
+    let k2 = fed_key(FED_M2, 1, 1)
+    let k3 = fed_key(m3, 1, 1)
+    let k3_child = fed_key(m3, 1, 2)
+
+    let _ = fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M2, 1, "remote-proj", "Thread One Remote"))?
+    let pre1 = fc.route_send(k2, "first")?
+    let pre2 = fc.route_send(k2, "second")?
+    assert(pre1.id.sequence == 1 && pre2.id.sequence == 2)
+
+    // Links: k1 -> k2 (M2 as child), k2 -> k3 (M2 as parent), k1 -> k3_child (unrelated to M2).
+    assert(fc.link_cross_machine_child(k1, k2)?)
+    assert(fc.link_cross_machine_child(k2, k3)?)
+    assert(fc.link_cross_machine_child(k1, k3_child)?)
+
+    fc.partition(FED_M2, viz.contract.Timestamp { value: 50 }, "replaced")?
+    let rep = fc.reconnect(FED_M2, FED_STORE2_NEW, fed_snapshot(FED_M2, 1, "rebuilt", "Fresh"))?
+    assert(rep.store_replaced)
+
+    // Sequence carries forward past pre-replacement ops so new ops never collide!
+    let post = fc.route_send(k2, "after-replace")?
+    assert(post.id.sequence == 3)
+    assert(post.id != pre1.id && post.id != pre2.id)
+
+    // Stale links referencing M2 (either as child or parent) are pruned; M1 -> M3 link survives.
+    assert(fc.parent_of(k2).is_none())
+    assert(fc.parent_of(k3).is_none())
+    assert(fc.parent_of(k3_child) == .Some(k1))
+    assert(fc.cross_machine_links() == [CrossMachineLink { parent: k1, child: k3_child }])
+}

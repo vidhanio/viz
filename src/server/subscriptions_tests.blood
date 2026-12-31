@@ -843,3 +843,81 @@ test "conformance check catches paused-wakeup and double-wakeup mutants" {
     let proof_double = sp.try_conform(space, mut mutant_double, .{ name: "mutant_double_wake" })
     verify.breaks("double_wake_mutant", proof_double, kind: .Some(.ConformDrift)).assert_caught()
 }
+
+priv fn sub_state_apply(mut st: State, m: viz.contract.Machine, seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> Committed {
+    let cmd = viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: seq }
+        machine: m
+        target
+        intent
+    }
+    let plan = st.decide(cmd, viz.contract.Timestamp { value: seq })
+    st.commit(move plan).unwrap_or(Committed { reply: viz.contract.Reply { command: cmd, result: .Refused(.Invalid) }, update: .None })
+}
+
+test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope CancelWatch by project, and settle WatchMode.All on delete" {
+    let m = viz.contract.Machine { value: 1 }
+    let s = State.new(m, "/work")
+
+    let p1 = viz.contract.Project { value: 1 }
+    let p2 = viz.contract.Project { value: 2 }
+    let t_sub = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 10 } }
+    let t_a = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 11 } }
+    let t_b = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 12 } }
+    let t_arch = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 13 } }
+
+    assert(sub_state_apply(mut s, m, 1, t_sub, .StartThread("Sub", .None)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 2, t_a, .StartThread("A", .None)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 3, t_b, .StartThread("B", .None)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 4, t_arch, .StartThread("Arch", .None)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 5, t_arch, .Archive).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 6, viz.contract.Target { project: p2, thread: viz.contract.Thread { value: 0 } }, .NewProject("Other", "/other")).reply.result is .Accepted(_))
+
+    // Archived thread refused on AddWatch and RelayMessage (both sender and receiver).
+    assert(sub_state_apply(mut s, m, 7, t_arch, .AddWatch { mode: .Any, targets: [t_a] }).reply.result == .Refused(.Archived))
+    assert(sub_state_apply(mut s, m, 8, t_arch, .RelayMessage { to: t_a, body: "hi" }).reply.result == .Refused(.Archived))
+    assert(sub_state_apply(mut s, m, 9, t_a, .RelayMessage { to: t_arch, body: "hi" }).reply.result == .Refused(.Archived))
+
+    // Self-watch refused cleanly in both State.decide and SubscriptionBook.add_watch.
+    assert(sub_state_apply(mut s, m, 10, t_sub, .AddWatch { mode: .Any, targets: [t_sub] }).reply.result == .Refused(.Invalid))
+    assert(sub_state_apply(mut s, m, 11, t_sub, .AddWatch { mode: .All, targets: [t_a, t_sub] }).reply.result == .Refused(.Invalid))
+    let book = SubscriptionBook.new()
+    book.register_thread(ThreadPolicy { target: t_sub, kind: .Thread })?
+    assert((try book.add_watch(t_sub, .Any, [t_sub])) == .Err(.EmptyTargets))
+
+    // Register WatchMode.All on [t_a, t_b] owned by t_sub (project 1).
+    assert(sub_state_apply(mut s, m, 12, t_sub, .AddWatch { mode: .All, targets: [t_a, t_b] }).reply.result is .Accepted(_))
+    let wid = s.snapshot_view().watches[0].id
+
+    // Project 2 with thread=0 MUST NOT cancel Project 1's watch!
+    assert(sub_state_apply(mut s, m, 13, viz.contract.Target { project: p2, thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result == .Refused(.Invalid))
+    assert(s.snapshot_view().watches.len() == 1)
+
+    // Observe t_a via a completed turn; watch remains active waiting for t_b.
+    assert(sub_state_apply(mut s, m, 14, t_a, .Send("work")).reply.result is .Accepted(_))
+    let op_a = viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 14 }
+    let _ = s.attempt(op_a)?
+    let owner_a = Finished { machine: m, target: t_a, id: op_a }
+    s.advance(owner_a, .Started)?
+    s.advance(owner_a, .Completed)?
+    assert(s.snapshot_view().watches[0].active)
+    assert(s.snapshot_view().watches[0].observed == [t_a])
+
+    // Delete t_b (the last unobserved target): watch MUST settle to active == false in both Update and Snapshot!
+    let rev = s.snapshot_view().revision
+    let del_res = sub_state_apply(mut s, m, 15, t_b, .Delete(rev))
+    assert(del_res.reply.result is .Accepted(_))
+    assert(s.snapshot_view().watches.len() == 1)
+    assert(s.snapshot_view().watches[0].targets == [t_a])
+    assert(s.snapshot_view().watches[0].observed == [t_a])
+    assert(!s.snapshot_view().watches[0].active)
+    if del_res.update is .Some(u) {
+        assert(u.watches == .Some(s.snapshot_view().watches.clone()))
+    } else {
+        assert(false)
+    }
+
+    // Project 1 with thread=0 CAN cancel Project 1's watch cleanly.
+    assert(sub_state_apply(mut s, m, 16, viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result is .Accepted(_))
+    assert(s.snapshot_view().watches.is_empty())
+}

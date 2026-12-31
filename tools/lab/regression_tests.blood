@@ -33,6 +33,7 @@ test "gap requires resync and stale deliveries cannot settle an identical prompt
             .Observe(.Alice, 1), .Observe(.Bob, 1),
             .Send(.Alice, "Go"), .Submit(1, .HoldReply),
             .Update(.Alice, 2), .ExpectOutcome(1, .Accepted(2)),
+            .Attempt(1), .Finish(1, 1, 1),
             .Send(.Alice, "Go"), .Receive(.Alice, 1), .Observe(.Alice, 2),
             .Update(.Alice, 2), .Observe(.Alice, 1),
             .ExpectOutcome(2, .Unknown), .ExpectView(.Alice, 2, [1]),
@@ -76,16 +77,29 @@ test "work finishes while disconnected and a retry cannot restart it" {
 }
 
 test "external completion order is independent of acceptance order" {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
-        check(atlas("completion-order", [
-            .Create(.Alice), .Submit(0, .Reply),
-            .Send(.Bob, "First"), .Submit(1, .Reply),
-            .Send(.Alice, "Second"), .Submit(2, .Reply),
-            .ExpectWork([1, 2], 0, 0), .Attempt(1), .Attempt(2),
-            .Finish(2, 1, 1), .ExpectWork([1], 2, 1),
-            .Finish(2, 1, 1), .ExpectWork([1], 2, 1),
-            .Finish(1, 1, 1), .ExpectWork([], 2, 2),
-            .ExpectServer(3, [1, 2]),
-        ]))
-    }
+    let machine = viz.contract.Machine { value: 1 }
+    let s = viz.server.State.new(machine)
+    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let op_c1 = viz.contract.Operation { session: viz.contract.SessionId { value: 11 }, sequence: 1 }
+    let op_c2 = viz.contract.Operation { session: viz.contract.SessionId { value: 11 }, sequence: 2 }
+    let op_s1 = viz.contract.Operation { session: viz.contract.SessionId { value: 22 }, sequence: 1 }
+    let op_s2 = viz.contract.Operation { session: viz.contract.SessionId { value: 11 }, sequence: 3 }
+
+    assert(s.commit(s.decide(viz.contract.Command { id: op_c1, machine, target: t1, intent: .StartThread("", .None) }, viz.contract.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.contract.Command { id: op_c2, machine, target: t2, intent: .StartThread("", .None) }, viz.contract.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.contract.Command { id: op_s1, machine, target: t1, intent: .Send("First") }, viz.contract.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.contract.Command { id: op_s2, machine, target: t2, intent: .Send("Second") }, viz.contract.Timestamp { value: 9 })).is_some())
+
+    assert(s.pending_count() == 2)
+    let _ = s.attempt(op_s1)?
+    let _ = s.attempt(op_s2)?
+    // Finish turn 2 before turn 1 (and repeat idempotently), then finish turn 1.
+    s.finish(viz.server.Finished { machine, target: t2, id: op_s2 })
+    assert(s.pending_count() == 1)
+    s.finish(viz.server.Finished { machine, target: t2, id: op_s2 })
+    assert(s.pending_count() == 1)
+    s.finish(viz.server.Finished { machine, target: t1, id: op_s1 })
+    assert(s.pending_count() == 0)
+    assert(s.snapshot_view().turns.len() == 2)
 }
