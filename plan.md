@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — Execution plan. No implementation step is complete. Start at **0a**. Every command named
+**Current status** — 0a is complete. Start at **0b**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
@@ -35,7 +35,7 @@ The rebuild must never reset data on startup or during development. [Installatio
 
 ### First two changes
 
-- [ ] **0a · Name the parts and write the first story.** On a rebuild branch, adopt the names above. Start
+- [x] **0a · Name the parts and write the first story.** On a rebuild branch, adopt the names above. Start
   with a fresh project and two independent clients. A person sends a prompt, loses the connection before
   seeing a result, reconnects and retries. Both clients see one turn. Sending the same words again on purpose
   creates a second turn. Write these expectations before choosing any message types, encoding or storage.
