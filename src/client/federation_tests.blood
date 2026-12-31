@@ -185,26 +185,25 @@ test "partitioning Machine 2 hides remote threads, reports missed machine in sea
 
     // Late snapshots/updates/replies for partitioned M2 are strictly dropped; online M1 updates apply cleanly.
     assert(!fc.observe(fed_snapshot(FED_M2, 3, "remote-proj", "stale")))
-    let stale_u2 = viz.contract.Update {
-        machine: FED_M2
+    assert(!fc.apply_events(
+        FED_M2,
+        viz.contract.SyncSeq { value: 0 },
+        viz.contract.SyncSeq { value: 1 },
+        [viz.contract.Delta.Revision(viz.contract.Revision { value: 2 })],
+    ))
+    let live_turn = viz.contract.Turn {
         target: fed_target(1, 1)
+        id: c1_after.id
+        prompt: "local continues"
         revision: viz.contract.Revision { value: 2 }
-        turn: .None
+        accepted_at: viz.contract.Timestamp { value: 51 }
     }
-    assert(!fc.update(stale_u2))
-    let live_u1 = viz.contract.Update {
-        machine: FED_M1
-        target: fed_target(1, 1)
-        revision: viz.contract.Revision { value: 2 }
-        turn: .Some(viz.contract.Turn {
-            target: fed_target(1, 1)
-            id: c1_after.id
-            prompt: "local continues"
-            revision: viz.contract.Revision { value: 2 }
-            accepted_at: viz.contract.Timestamp { value: 51 }
-        })
-    }
-    assert(fc.update(live_u1))
+    assert(fc.apply_events(
+        FED_M1,
+        viz.contract.SyncSeq { value: 0 },
+        viz.contract.SyncSeq { value: 1 },
+        [viz.contract.Delta.TurnUpsert { revision: viz.contract.Revision { value: 2 }, turn: live_turn }],
+    ))
     assert(fc.outcome(FED_M1, c1_after.id) == .Accepted(viz.contract.Revision { value: 2 }))
     let .Some(m2_peer) = fc.peer(FED_M2) else { assert(false); return }
     assert(m2_peer.revision == viz.contract.Revision { value: 1 })
@@ -316,7 +315,7 @@ test "reconnecting Machine 2 restores authoritative remote state, catches up tur
     }
     let notice = viz.contract.NoticeEntry {
         target: fed_target(1, 1)
-        severity: "info"
+        severity: .Info
         title: "build finished"
         created_at: viz.contract.Timestamp { value: 106 }
     }

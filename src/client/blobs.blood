@@ -62,10 +62,7 @@ pub fn Client.send_with_attachments(
     prompt: str,
     attachments: Vec<viz.contract.AttachmentSlot>,
 ) -> viz.contract.Command {
-    if attachments.is_empty() {
-        return c.issue(target, .Send(prompt.clone()))
-    }
-    c.issue(target, .SendAttached { prompt: prompt.clone(), attachments: attachments.clone() })
+    c.issue(target, .Send { prompt: prompt.clone(), attachments: attachments.clone() })
 }
 
 pub fn Client.queue_with_attachments(
@@ -74,8 +71,5 @@ pub fn Client.queue_with_attachments(
     prompt: str,
     attachments: Vec<viz.contract.AttachmentSlot>,
 ) -> viz.contract.Command {
-    if attachments.is_empty() {
-        return c.issue(target, .Queue(prompt.clone()))
-    }
-    c.issue(target, .QueueAttached { prompt: prompt.clone(), attachments: attachments.clone() })
+    c.issue(target, .Queue { prompt: prompt.clone(), attachments: attachments.clone() })
 }

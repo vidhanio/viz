@@ -5,7 +5,7 @@ pub fn queue_id(value: u64) -> viz.contract.QueueId {
 }
 
 pub fn Client.queue(mut c: Client, target: viz.contract.Target, prompt: str) -> viz.contract.Command {
-    c.issue(target, .Queue(prompt.clone()))
+    c.issue(target, .Queue { prompt: prompt.clone() })
 }
 
 pub fn Client.take_back(mut c: Client, target: viz.contract.Target, id: Option<viz.contract.QueueId> = .None) -> viz.contract.Command {

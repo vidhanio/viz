@@ -327,17 +327,13 @@ priv fn push_turn(
     let revision = viz.contract.Revision { value: row.revision }
     let attachments = turn_atts.remove(row.revision) ?? []
     if row.pending == 1 {
-        let intent: viz.contract.Intent = if attachments.is_empty() {
-            .Send(row.prompt.clone())
-        } else {
-            .SendAttached { prompt: row.prompt.clone(), attachments: attachments.clone() }
-        }
+        let intent = viz.contract.Intent.Send { prompt: row.prompt.clone(), attachments: attachments.clone() }
         pending.push((id, viz.contract.Command { id, machine, target, intent }))
     }
     if row.attempted == 1 {
         attempted.push(id)
     }
-    turns.push(viz.contract.Turn {
+    let turn = viz.contract.Turn {
         target,
         status,
         output: row.output.clone(),
@@ -347,7 +343,9 @@ priv fn push_turn(
         attachments,
         revision,
         accepted_at,
-    })
+    }
+    turn.bound_preview()
+    turns.push(move turn)
 }
 
 priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.contract.AgentCatalog) -> Store needs { sql.Db } fails { sql.Error } {

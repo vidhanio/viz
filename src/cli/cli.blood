@@ -83,7 +83,7 @@ priv fn execute(
         .Search(args) => search_command(args, json, mut link, mut client)?
         .List(args) => list_command(args, json, mut client)?
         .Models { harness } => models_command(harness, json, mut client)?
-        .Usage(args) => usage_command(args, json, mut client)?
+        .Usage(args) => usage_command(args, json, mut link, mut client)?
         .Project(action) => project_command(action, json, mut link, mut client)?
         .Thread(action) => thread_command(action, json, mut link, mut client)?
         .Timer(cmd) => timer_command(cmd, json, mut link, mut client)?

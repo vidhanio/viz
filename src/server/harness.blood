@@ -7,7 +7,9 @@ priv fn check_agent_name(text: str) fails { viz.contract.Refusal } {
 }
 
 pub fn State.set_agent_catalog(mut s: State, catalog: viz.contract.AgentCatalog) {
+    if s.snapshot.agents == catalog { return }
     s.snapshot.agents = catalog.clone()
+    s.push_delta(.Agents(s.snapshot.agents.clone()))
 }
 
 priv fn upsert_harness(mut agents: viz.contract.AgentCatalog, spec: viz.contract.HarnessSpec) -> bool {
@@ -35,6 +37,8 @@ pub fn State.apply_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bo
     if !upsert_harness(mut s.snapshot.agents, spec) { return false }
     s.snapshot.revision = s.snapshot.revision.next()
     s.version += 1
+    s.push_delta(.Agents(s.snapshot.agents.clone()))
+    s.push_delta(.Revision(s.snapshot.revision))
     true
 }
 
@@ -42,7 +46,9 @@ pub fn State.apply_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bo
 /// fenced by `ProbeGen` without advancing the durable receipt `version` or
 /// transcript `revision`.
 pub fn State.sync_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bool {
-    upsert_harness(mut s.snapshot.agents, spec)
+    if !upsert_harness(mut s.snapshot.agents, spec) { return false }
+    s.push_delta(.Agents(s.snapshot.agents.clone()))
+    true
 }
 
 priv fn resolve_selection(
@@ -111,7 +117,7 @@ priv fn resolve_selection(
     viz.contract.AgentSelection { harness: target_harness, model, effort }
 }
 
-fn State.set_active_selection(mut s: State, target: viz.contract.Target, active: bool) {
+fn State.set_active_selection(mut s: State, target: viz.contract.Target, active: bool) -> bool {
     let resolved: Option<viz.contract.AgentSelection> = if active {
         let found: Option<viz.contract.AgentSelection> = .None
         for t in s.snapshot.catalog.threads {
@@ -126,8 +132,10 @@ fn State.set_active_selection(mut s: State, target: viz.contract.Target, active:
     }
     for t in mut s.snapshot.catalog.threads {
         if t.target == target {
+            if t.active_selection == resolved { return false }
             t.active_selection = resolved
-            break
+            return true
         }
     }
+    false
 }

@@ -277,62 +277,114 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         }
         .Advance(owner, change, next_queue, halts, cancels_q, now, _) => {
             let started = false
+            let catalog_changed = false
             let wakeup = terminal_wakeup_info(owner.target, change)
             let terminal = wakeup.is_some()
+            let rev = s.snapshot.revision.next()
+            let turn_delta: Option<viz.contract.Delta> = .None
             for turn in mut s.snapshot.turns {
                 if turn.id != owner.id { continue }
                 match move change {
                     .Started => {
                         if turn.status == .Accepted { turn.status = .Running }
                         started = true
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: turn.status })
                     }
-                    .Chunk(text) => turn.output.push(text)
-                    .Completed => turn.status = .Completed
-                    .Cancelled => turn.status = .Cancelled
+                    .Chunk(text) => {
+                        let piece = turn.append_preview(text)
+                        turn_delta = .Some(.TurnChunk {
+                            revision: rev,
+                            id: owner.id,
+                            text: piece,
+                            output_bytes: turn.output_bytes,
+                            output_truncated: turn.output_truncated,
+                        })
+                    }
+                    .Completed => {
+                        turn.status = .Completed
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Completed })
+                    }
+                    .Cancelled => {
+                        turn.status = .Cancelled
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Cancelled })
+                    }
                     .Interrupted(reason) => {
                         turn.status = .Interrupted
-                        turn.diagnostic = move reason
+                        turn.diagnostic = reason.clone()
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Interrupted, diagnostic: move reason })
                     }
                 }
                 break
             }
             if started {
-                s.set_active_selection(owner.target, true)
+                if s.set_active_selection(owner.target, true) { catalog_changed = true }
             }
+            let queue_changed = false
             if next_queue is .Some(q) {
                 s.snapshot.queue = q
+                queue_changed = true
             }
             if halts {
                 for conv in mut s.snapshot.catalog.threads {
-                    if conv.target == owner.target { conv.halted = true; break }
+                    if conv.target == owner.target {
+                        if !conv.halted {
+                            conv.halted = true
+                            catalog_changed = true
+                        }
+                        break
+                    }
                 }
             }
             if cancels_q {
                 let _ = s.questions.cancel_thread(owner.target)
                 s.snapshot.questions = s.questions.all_pending()
             }
-            s.snapshot.revision = s.snapshot.revision.next()
+            s.snapshot.revision = rev
+            let watches_changed = false
             if terminal {
-                s.set_active_selection(owner.target, false)
+                if s.set_active_selection(owner.target, false) { catalog_changed = true }
                 let _ = s.pending.remove(owner.id)
                 if wakeup is .Some((trig, summary)) {
-                    let _ = s.subscriptions.record_child_event(s.snapshot.catalog, owner.target, s.snapshot.revision, trig, summary, now)
-                    s.snapshot.watches = s.subscriptions.watch_infos()
+                    let _ = s.subscriptions.record_child_event(s.snapshot.catalog, owner.target, rev, trig, summary, now)
+                    let next_w = s.subscriptions.watch_infos()
+                    if next_w != s.snapshot.watches {
+                        s.snapshot.watches = next_w
+                        watches_changed = true
+                    }
                 }
+            }
+            let emitted_rev = false
+            if catalog_changed {
+                s.push_delta(.Catalog { revision: rev, catalog: s.snapshot.catalog.clone() })
+                emitted_rev = true
+            }
+            if turn_delta is .Some(d) {
+                s.push_delta(move d)
+                emitted_rev = true
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: rev, queue: s.snapshot.queue.clone(), recovered: .None })
+                emitted_rev = true
+            }
+            if cancels_q {
+                s.push_delta(.Questions { revision: rev, questions: s.snapshot.questions.clone() })
+                emitted_rev = true
+            }
+            if watches_changed {
+                s.push_delta(.Watches { revision: rev, watches: s.snapshot.watches.clone() })
+                emitted_rev = true
+            }
+            if !emitted_rev {
+                s.push_delta(.Revision(rev))
             }
             s.version += 1
         }
         .DispatchQueued(target, qid, turn, evicted, next_queue) => {
-            let work_intent: viz.contract.Intent = if turn.attachments.is_empty() {
-                .Send(turn.prompt.clone())
-            } else {
-                .SendAttached { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() }
-            }
             let work_cmd = viz.contract.Command {
                 id: turn.id,
                 machine: s.snapshot.machine,
                 target,
-                intent: work_intent,
+                intent: .Send { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
             }
             s.pending.insert(turn.id, work_cmd)
             let _ = s.started_queue.insert(qid)
@@ -341,6 +393,8 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.bump_entries(target, 3)
             s.snapshot.queue = next_queue
             s.snapshot.revision = turn.revision
+            s.push_delta(.TurnUpsert { revision: turn.revision, turn, evicted })
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone(), recovered: .None })
             s.version += 1
         }
         .ResolveSteering(_, qid, outcome, next_queue) => {
@@ -349,6 +403,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             }
             s.snapshot.queue = next_queue
             s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone(), recovered: .None })
             s.version += 1
         }
         .AskQuestion(q, next_id, _) => {
@@ -359,50 +414,80 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
             let _ = s.subscriptions.record_child_event(s.snapshot.catalog, q_target, s.snapshot.revision, .Question, "Thread ${q_target.thread.value} asked question #${q_id.value}", q_at)
-            s.snapshot.watches = s.subscriptions.watch_infos()
+            let next_w = s.subscriptions.watch_infos()
+            let watches_changed = next_w != s.snapshot.watches
+            s.snapshot.watches = next_w
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
+            if watches_changed {
+                s.push_delta(.Watches { revision: s.snapshot.revision, watches: s.snapshot.watches.clone() })
+            }
             s.version += 1
         }
         .WithdrawQuestion(target, id) => {
             let _ = s.questions.withdraw(target, id)
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
             s.version += 1
         }
         .CancelThreadQuestions(target) => {
             let _ = s.questions.cancel_thread(target)
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
             s.version += 1
         }
         .CancelAllPendingQuestions => {
             let _ = s.questions.cancel_all_pending()
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
             s.version += 1
         }
         .FireTimer(act) => {
             s.snapshot.timers = act.next_timers
             s.snapshot.revision = act.revision
             s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
+            let catalog_changed = false
             if act.clears_halted {
                 for conv in mut s.snapshot.catalog.threads {
-                    if conv.target == act.target { conv.halted = false; break }
+                    if conv.target == act.target {
+                        if conv.halted {
+                            conv.halted = false
+                            catalog_changed = true
+                        }
+                        break
+                    }
                 }
             }
+            let new_turn_delta: Option<viz.contract.Delta> = .None
             if act.new_turn is .Some(turn) {
                 let work_cmd = viz.contract.Command {
                     id: turn.id,
                     machine: s.snapshot.machine,
                     target: turn.target,
-                    intent: .Send(turn.prompt.clone()),
+                    intent: .Send { prompt: turn.prompt.clone() },
                 }
                 s.pending.insert(turn.id, work_cmd)
                 if act.evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
                 s.bump_entries(turn.target, 3)
-                s.snapshot.turns.push(turn)
+                s.snapshot.turns.push(turn.clone())
+                new_turn_delta = .Some(.TurnUpsert { revision: act.revision, turn, evicted: act.evicted })
             }
+            let queue_changed = false
             if act.next_queue is .Some(q) {
                 s.snapshot.queue = q
+                queue_changed = true
+            }
+            s.push_delta(.Timers { revision: act.revision, timers: s.snapshot.timers.clone() })
+            if catalog_changed {
+                s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
+            }
+            if new_turn_delta is .Some(d) {
+                s.push_delta(move d)
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone(), recovered: .None })
             }
             s.version += 1
         }
@@ -410,25 +495,52 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.subscriptions.drain_wakeups_for(s.snapshot.catalog, act.subscriber)
             s.snapshot.revision = act.revision
             s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
+            let catalog_changed = false
             if act.clears_halted {
                 for conv in mut s.snapshot.catalog.threads {
-                    if conv.target == act.subscriber { conv.halted = false; break }
+                    if conv.target == act.subscriber {
+                        if conv.halted {
+                            conv.halted = false
+                            catalog_changed = true
+                        }
+                        break
+                    }
                 }
             }
+            let new_turn_delta: Option<viz.contract.Delta> = .None
             if act.new_turn is .Some(turn) {
                 let work_cmd = viz.contract.Command {
                     id: turn.id,
                     machine: s.snapshot.machine,
                     target: turn.target,
-                    intent: .Send(turn.prompt.clone()),
+                    intent: .Send { prompt: turn.prompt.clone() },
                 }
                 s.pending.insert(turn.id, work_cmd)
                 if act.evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
                 s.bump_entries(turn.target, 3)
-                s.snapshot.turns.push(turn)
+                s.snapshot.turns.push(turn.clone())
+                new_turn_delta = .Some(.TurnUpsert { revision: act.revision, turn, evicted: act.evicted })
             }
+            let queue_changed = false
             if act.next_queue is .Some(q) {
                 s.snapshot.queue = q
+                queue_changed = true
+            }
+            let emitted_rev = false
+            if catalog_changed {
+                s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
+                emitted_rev = true
+            }
+            if new_turn_delta is .Some(d) {
+                s.push_delta(move d)
+                emitted_rev = true
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone(), recovered: .None })
+                emitted_rev = true
+            }
+            if !emitted_rev {
+                s.push_delta(.Revision(act.revision))
             }
             s.version += 1
         }

@@ -693,8 +693,7 @@ priv fn Runtime.dispatch(
     for item in ready {
         let work = r.attempt(item.id)?
         let (prompt, attachments): (str, Vec<viz.contract.AttachmentSlot>) = match work.intent {
-            .Send(p) => (p, [])
-            .SendAttached { prompt: p, attachments: atts } => (p, atts)
+            .Send { prompt: p, attachments: atts } => (p, atts)
             _ => fail .Unavailable
         }
         let blob_bytes = if attachments.is_empty() {
@@ -724,7 +723,7 @@ priv fn Runtime.dispatch(
                 session_switched = true
                 r.store.state.clear_commands(item.target)
                 workers[index].model_name = item.model_name.clone()
-                workers[index].session_gen = next_session_gen
+                workers[index].session_gen = viz.contract.SessionGen { value: next_session_gen }
                 next_session_gen += 1
             }
         }
@@ -742,7 +741,7 @@ priv fn Runtime.dispatch(
                 let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
                 wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
             }
-            let gen = next_session_gen
+            let gen = viz.contract.SessionGen { value: next_session_gen }
             next_session_gen += 1
             let .Ok(worker) = try Worker.launch(item.target, item.program, item.harness_name, item.model_name, gen, item.cwd, offer, move saved, item.args.view_of(), item.env.view_of()) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
@@ -751,7 +750,7 @@ priv fn Runtime.dispatch(
             }
             let pid = worker.child.pid()
             let _ = ops.register_worker(item.target, pid)
-            ops.log_worker_spawned(item.target, item.harness_name, gen, pid)
+            ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
             workers.push_linear(move worker)
         }
         if !session_switched {
@@ -803,12 +802,12 @@ priv fn Runtime.take_pending_answer_for(mut r: Runtime, target: viz.contract.Tar
     .None
 }
 
-priv fn Runtime.take_pending_cancel_for(mut r: Runtime, target: viz.contract.Target) -> Option<(str, viz.contract.TaskKind)> {
+priv fn Runtime.take_pending_cancel_for(mut r: Runtime, target: viz.contract.Target) -> Option<(viz.contract.TaskId, viz.contract.TaskKind)> {
     for i in 0..r.pending_cancels.len() {
         if r.pending_cancels[i].0 == target {
             let task_id = r.pending_cancels[i].1.clone()
             let kind = r.pending_cancels[i].2
-            let next: Vec<(viz.contract.Target, str, viz.contract.TaskKind)> = []
+            let next: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind)> = []
             for j in 0..r.pending_cancels.len() {
                 if j != i { next.push(r.pending_cancels[j].clone()) }
             }
@@ -1006,7 +1005,7 @@ priv fn Runtime.drive(
                 target: dest,
                 kind: ev.kind,
                 title: ev.title.clone(),
-                status: ev.status.clone(),
+                status: ev.status,
                 harness: harness_tag.clone(),
                 model: model_tag.clone(),
                 session_gen,
@@ -1020,7 +1019,7 @@ priv fn Runtime.drive(
         for n in notices {
             r.store.state.record_notice(viz.contract.NoticeEntry {
                 target: dest,
-                severity: n.severity.clone(),
+                severity: n.severity,
                 title: n.title.clone(),
                 harness: harness_tag.clone(),
                 model: model_tag.clone(),
@@ -1056,7 +1055,7 @@ priv fn Runtime.drive(
                             }
                             r.store.state.record_notice(viz.contract.NoticeEntry {
                                 target: dest,
-                                severity: "warning",
+                                severity: .Warning,
                                 title,
                                 harness: workers[index].harness_name.clone(),
                                 model: workers[index].model_name.clone(),
@@ -1072,7 +1071,7 @@ priv fn Runtime.drive(
                     if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
                         r.store.state.record_notice(viz.contract.NoticeEntry {
                             target: dest,
-                            severity: "warning",
+                            severity: .Warning,
                             title: "failed to decline unsupported inquiry",
                             harness: workers[index].harness_name.clone(),
                             model: workers[index].model_name.clone(),
@@ -1090,7 +1089,7 @@ priv fn Runtime.drive(
                 if (try Worker.respond_question(mut workers[index], qid, val)).is_err() {
                     r.store.state.record_notice(viz.contract.NoticeEntry {
                         target: dest,
-                        severity: "warning",
+                        severity: .Warning,
                         title: "failed to deliver answer for question #${qid.value}",
                         harness: workers[index].harness_name.clone(),
                         model: workers[index].model_name.clone(),
@@ -1107,8 +1106,8 @@ priv fn Runtime.drive(
                 if (try Worker.cancel_task(mut workers[index], task_id, kind)).is_err() {
                     r.store.state.record_notice(viz.contract.NoticeEntry {
                         target: dest,
-                        severity: "warning",
-                        title: "failed to cancel task $task_id",
+                        severity: .Warning,
+                        title: "failed to cancel task ${task_id.value}",
                         harness: workers[index].harness_name.clone(),
                         model: workers[index].model_name.clone(),
                         session_gen: workers[index].session_gen,
@@ -1134,7 +1133,7 @@ priv fn Runtime.drive(
                         for notice in notices {
                             r.store.state.record_notice(viz.contract.NoticeEntry {
                                 target: dest,
-                                severity: "warning",
+                                severity: .Warning,
                                 title: notice.clone(),
                                 harness: workers[index].harness_name.clone(),
                                 model: workers[index].model_name.clone(),

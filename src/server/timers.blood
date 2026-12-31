@@ -50,7 +50,7 @@ fn decide_add_timer_once(
 }
 
 struct RepeatingTimerInput {
-    name: str
+    name: viz.contract.ScheduleName
     cron: str
     tz: str
     prompt: str
@@ -63,7 +63,7 @@ fn decide_set_repeating_timer(
     next_due: Option<viz.contract.Timestamp>,
 ) -> TimerDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
-    if !viz.contract.is_valid_schedule_name(spec.name) { fail .Invalid }
+    if !viz.contract.is_valid_schedule_name(spec.name.value) { fail .Invalid }
     if spec.prompt.trim().is_empty() { fail .Invalid }
     if spec.cron.trim().is_empty() || spec.cron.len() > viz.contract.MAX_TIMER_CRON { fail .Invalid }
     if spec.tz.trim().is_empty() || spec.tz.len() > viz.contract.MAX_TIMER_TZ { fail .Invalid }
@@ -73,7 +73,7 @@ fn decide_set_repeating_timer(
     let next_timers: Vec<viz.contract.TimerInfo> = []
     for item in s.snapshot.timers {
         if item.target == cmd.target {
-            if item.kind is .Repeating { name: existing, .. } && existing.value == spec.name {
+            if item.kind is .Repeating { name: existing, .. } && existing == spec.name {
                 replaced = .Some(item.id)
                 continue
             }
@@ -88,7 +88,7 @@ fn decide_set_repeating_timer(
         id,
         target: cmd.target,
         kind: .Repeating {
-            name: viz.contract.ScheduleName { value: spec.name.clone() },
+            name: spec.name.clone(),
             cron: spec.cron.clone(),
             tz: spec.tz.clone(),
         },
@@ -133,15 +133,15 @@ fn decide_cancel_timer(
 fn decide_cancel_named_timer(
     s: State,
     cmd: viz.contract.Command,
-    name: str,
+    name: viz.contract.ScheduleName,
 ) -> TimerDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
-    if !viz.contract.is_valid_schedule_name(name) { fail .Invalid }
+    if !viz.contract.is_valid_schedule_name(name.value) { fail .Invalid }
     let matched: Option<viz.contract.TimerId> = .None
     let next_timers: Vec<viz.contract.TimerInfo> = []
     for item in s.snapshot.timers {
         if item.target == cmd.target {
-            if item.kind is .Repeating { name: existing, .. } && existing.value == name {
+            if item.kind is .Repeating { name: existing, .. } && existing == name {
                 matched = .Some(item.id)
                 continue
             }

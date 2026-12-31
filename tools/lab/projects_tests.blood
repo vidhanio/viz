@@ -4,7 +4,7 @@ namespace lab
 priv fn apply_command(mut s: viz.server.State, mut b: viz.client.Client, cmd: viz.contract.Command) -> viz.contract.Decision needs { std.r#test.Asserts } fails { NotFound } {
     let plan = s.decide(cmd, viz.contract.Timestamp { value: 1 })
     let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
-    if commit.update is .Some(update) { b.update(update) }
+    if !commit.deltas.is_empty() { b.apply_events(commit.from_seq, commit.to_seq, commit.deltas.view_of()) }
     assert(b.snapshot() == s.snapshot())
     commit.reply.result
 }

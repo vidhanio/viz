@@ -104,16 +104,16 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
         created_at: viz.contract.Timestamp { value: 2 },
     }
     let task = viz.contract.BackgroundTask {
-        id: "tool-7", target: t2, kind: .Tool, title: "Build", status: "running",
-        harness: "alpha", model: .Some("m1"), session_gen: 1, cancellable: true,
+        id: viz.contract.TaskId { value: "tool-7" }, target: t2, kind: .Tool, title: "Build", status: .Running,
+        harness: "alpha", model: .Some("m1"), session_gen: viz.contract.SessionGen { value: 1 }, cancellable: true,
         updated_at: viz.contract.Timestamp { value: 3 },
     }
     let notice = viz.contract.NoticeEntry {
-        target: t2, severity: "warning", title: "slow", harness: "alpha", model: .Some("m1"),
-        session_gen: 1, background: true, created_at: viz.contract.Timestamp { value: 4 },
+        target: t2, severity: .Warning, title: "slow", harness: "alpha", model: .Some("m1"),
+        session_gen: viz.contract.SessionGen { value: 1 }, background: true, created_at: viz.contract.Timestamp { value: 4 },
     }
     let cmd_info = viz.contract.AgentCommandInfo {
-        target: t2, name: "review", description: "Review diff", harness: "alpha", session_gen: 1,
+        target: t2, name: "review", description: "Review diff", harness: "alpha", session_gen: viz.contract.SessionGen { value: 1 },
     }
     c.observe(viz.contract.Snapshot {
         machine: viz.contract.Machine { value: 1 },
@@ -136,7 +136,7 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(c.agent_commands_for(t2) == [AgentCommand { name: "review", description: "Review diff" }])
 
     let cancel_cmd = c.cancel_task(t2, "tool-7")
-    assert(cancel_cmd.intent == .CancelTask("tool-7"))
+    assert(cancel_cmd.intent == .CancelTask(viz.contract.TaskId { value: "tool-7" }))
 }
 
 test "answer tracker preserves unrelated questions and newer attempts under random interleavings" {
@@ -284,17 +284,18 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     c.receive(viz.contract.Reply { command: ans1, result: .Accepted(viz.contract.Revision { value: 2 }) })
     assert(!c.is_answer_pending(t1, q1))
 
-    // Incremental catalog update deleting t2 must prune t2's answer attempt too.
-    c.update(viz.contract.Update {
-        machine
-        target: t2
-        revision: viz.contract.Revision { value: 3 }
-        turn: .None
-        catalog: .Some(viz.contract.Catalog {
-            projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "local", cwd: "/work" }]
-            threads: [viz.contract.Conversation { target: t1, title: "T1" }]
-        })
-    })
+    // Incremental catalog delta deleting t2 must prune t2's answer attempt too.
+    c.apply_events(
+        viz.contract.SyncSeq { value: 0 },
+        viz.contract.SyncSeq { value: 1 },
+        [viz.contract.Delta.Catalog {
+            revision: viz.contract.Revision { value: 3 }
+            catalog: viz.contract.Catalog {
+                projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "local", cwd: "/work" }]
+                threads: [viz.contract.Conversation { target: t1, title: "T1" }]
+            }
+        }],
+    )
     assert(!c.is_answer_pending(t2, q2))
     assert(c.answer(t2, q2, .Decline).is_some())
 }

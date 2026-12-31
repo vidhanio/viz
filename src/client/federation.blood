@@ -309,11 +309,17 @@ pub fn FederatedClient.observe(mut f: FederatedClient, snapshot: viz.contract.Sn
     true
 }
 
-/// Applies a live incremental update strictly to its matching online peer.
-pub fn FederatedClient.update(mut f: FederatedClient, change: viz.contract.Update) -> bool {
-    let .Some(peer) = f.peers.get_view(change.machine) else { return false }
-    if !peer.status.is_online() || change.revision <= peer.client.view.revision { return false }
-    let _ = f.peers.modify(change.machine) { mut entry => entry.client.update(change) }
+/// Applies a live incremental delta batch strictly to its matching online peer.
+pub fn FederatedClient.apply_events(
+    mut f: FederatedClient,
+    machine: viz.contract.Machine,
+    from_seq: viz.contract.SyncSeq,
+    to_seq: viz.contract.SyncSeq,
+    deltas: [viz.contract.Delta],
+) -> bool {
+    let .Some(peer) = f.peers.get_view(machine) else { return false }
+    if !peer.status.is_online() || to_seq <= peer.client.view.sync_seq { return false }
+    let _ = f.peers.modify(machine) { mut entry => entry.client.apply_events(from_seq, to_seq, deltas) }
     true
 }
 
@@ -345,7 +351,7 @@ pub fn FederatedClient.route_command(
 }
 
 pub fn FederatedClient.route_send(mut f: FederatedClient, key: RemoteKey, prompt: str) -> viz.contract.Command fails { RouteError } {
-    f.route_command(key, .Send(prompt.clone()))?
+    f.route_command(key, .Send { prompt: prompt.clone() })?
 }
 
 pub fn FederatedClient.route_create(

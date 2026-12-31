@@ -24,12 +24,12 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
             PendingQuestion { id: QuestionId { value: 2 }, target: t_drop, kind: .Url { message: "d", url: "https://example.com" }, created_at: ts }
         ]
         tasks: [
-            BackgroundTask { id: "k", target: t_keep, kind: .Tool, title: "k", status: "running", updated_at: ts }
-            BackgroundTask { id: "d", target: t_drop, kind: .Tool, title: "d", status: "running", updated_at: ts }
+            BackgroundTask { id: TaskId { value: "k" }, target: t_keep, kind: .Tool, title: "k", status: .Running, updated_at: ts }
+            BackgroundTask { id: TaskId { value: "d" }, target: t_drop, kind: .Tool, title: "d", status: .Running, updated_at: ts }
         ]
         notices: [
-            NoticeEntry { target: t_keep, severity: "info", title: "k", created_at: ts }
-            NoticeEntry { target: t_drop, severity: "info", title: "d", created_at: ts }
+            NoticeEntry { target: t_keep, severity: .Info, title: "k", created_at: ts }
+            NoticeEntry { target: t_drop, severity: .Info, title: "d", created_at: ts }
         ]
         commands: [
             AgentCommandInfo { target: t_keep, name: "k", description: "k" }
@@ -71,4 +71,39 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
     assert(snap.watches[0].targets == [t_keep])
     assert(snap.watches[0].observed == [t_keep])
     assert(!snap.watches[0].active)
+}
+
+test "Catalog.subtree traverses project, nested subtree, and cyclic parents safely" {
+    let p1 = Project { value: 1 }
+    let p2 = Project { value: 2 }
+    let t1 = Target { project: p1, thread: Thread { value: 1 } }
+    let t2 = Target { project: p1, thread: Thread { value: 2 } }
+    let t3 = Target { project: p1, thread: Thread { value: 3 } }
+    let t4 = Target { project: p1, thread: Thread { value: 4 } }
+    let other = Target { project: p2, thread: Thread { value: 1 } }
+
+    let catalog = Catalog {
+        projects: [
+            Workspace { id: p1, name: "p1", cwd: "/p1" }
+            Workspace { id: p2, name: "p2", cwd: "/p2" }
+        ]
+        threads: [
+            Conversation { target: t1, title: "root", parent: .Some(t3.thread) }
+            Conversation { target: t2, title: "child", parent: .Some(t1.thread) }
+            Conversation { target: t3, title: "grand", parent: .Some(t2.thread) }
+            Conversation { target: t4, title: "sibling", parent: .None }
+            Conversation { target: other, title: "other", parent: .None }
+        ]
+    }
+
+    // Cycle t1 -> t2 -> t3 -> t1 terminates cleanly and excludes sibling + other project.
+    let sub = catalog.subtree(t1)
+    assert(sub == [t1, t2, t3])
+
+    // Project scope (thread 0) returns all threads in project 1 only.
+    let proj = catalog.subtree(Target { project: p1, thread: Thread { value: 0 } })
+    assert(proj == [t1, t2, t3, t4])
+
+    // Zero project returns empty.
+    assert(catalog.subtree(Target { project: Project { value: 0 }, thread: Thread { value: 0 } }).is_empty())
 }

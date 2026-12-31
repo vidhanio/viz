@@ -55,7 +55,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 3 },
                     machine,
                     target: t1,
-                    intent: .SetRepeatingTimer { name: "hourly", cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
+                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "hourly" }, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
                 }
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
@@ -157,7 +157,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 3 },
                     machine, target: t1,
-                    intent: .SetRepeatingTimer { name: "standup", cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
+                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].next_due == dst_shifted)
@@ -166,7 +166,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 },
                     machine, target: t1,
-                    intent: .SetRepeatingTimer { name: "standup", cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
+                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].id == viz.contract.TimerId { value: 2 })
@@ -207,7 +207,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 10 },
                     machine, target: t2,
-                    intent: .SetRepeatingTimer { name: "orphan", cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
+                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "orphan" }, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 2)
 

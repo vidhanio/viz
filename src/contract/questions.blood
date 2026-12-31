@@ -96,17 +96,79 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
     }
 }
 
+/// Identifier of a live tool or terminal task reported by an agent worker.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct TaskId { pub value: str }
+
+/// Lifecycle status of a live background task.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum TaskStatus { Pending, Running, Cancelling, Completed, Cancelled, Failed }
+
+pub fn TaskStatus.as_str(s: TaskStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Running => "running"
+        .Cancelling => "cancelling"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+    }
+}
+
+pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
+    s is .Completed | .Cancelled | .Failed
+}
+
+pub fn TaskStatus.from_acp_str(raw: str) -> TaskStatus {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "pending" => .Pending
+        "running" | "in_progress" | "in-progress" | "started" => .Running
+        "cancelling" | "canceling" => .Cancelling
+        "completed" | "done" | "succeeded" => .Completed
+        "cancelled" | "canceled" => .Cancelled
+        "failed" | "error" => .Failed
+        _ => .Running
+    }
+}
+
+/// Severity of an agent notice or unsolicited background output entry.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum NoticeSeverity { Info, Warning, Error, Output }
+
+pub fn NoticeSeverity.as_str(s: NoticeSeverity) -> str {
+    match s {
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+        .Output => "output"
+    }
+}
+
+pub fn NoticeSeverity.from_acp_str(raw: str) -> NoticeSeverity {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "info" => .Info
+        "warning" | "warn" => .Warning
+        "error" | "err" => .Error
+        "output" => .Output
+        _ => .Info
+    }
+}
+
+/// Monotonic worker session generation tagging provenance of live activity entries.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct SessionGen { pub value: u64 }
+
 /// Live tool or terminal task tracked with session provenance.
 @derive(Eq, bind.Pack)
 pub struct BackgroundTask {
-    pub id: str
+    pub id: TaskId
     pub target: Target
     pub kind: TaskKind
     pub title: str
-    pub status: str
+    pub status: TaskStatus
     pub harness: str = ""
     pub model: Option<str> = .None
-    pub session_gen: u64 = 0
+    pub session_gen: SessionGen = SessionGen { value: 0 }
     pub background: bool = false
     pub cancellable: bool = false
     pub updated_at: Timestamp
@@ -116,11 +178,11 @@ pub struct BackgroundTask {
 @derive(Eq, bind.Pack)
 pub struct NoticeEntry {
     pub target: Target
-    pub severity: str
+    pub severity: NoticeSeverity
     pub title: str
     pub harness: str = ""
     pub model: Option<str> = .None
-    pub session_gen: u64 = 0
+    pub session_gen: SessionGen = SessionGen { value: 0 }
     pub background: bool = false
     pub created_at: Timestamp
 }
@@ -132,5 +194,58 @@ pub struct AgentCommandInfo {
     pub name: str
     pub description: str
     pub harness: str = ""
-    pub session_gen: u64 = 0
+    pub session_gen: SessionGen = SessionGen { value: 0 }
+}
+
+/// Inserts or updates a task in `s.tasks`, preserving the deterministic `MAX_TASKS` eviction rule.
+pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> BackgroundTask {
+    for existing in mut s.tasks {
+        if existing.target == task.target && existing.id == task.id && existing.session_gen == task.session_gen {
+            existing.kind = task.kind
+            if !task.title.is_empty() { existing.title = task.title.clone() }
+            existing.status = task.status
+            existing.background = existing.background || task.background
+            existing.cancellable = task.cancellable
+            existing.updated_at = task.updated_at
+            return existing.clone()
+        }
+    }
+    if s.tasks.len() >= MAX_TASKS {
+        let drop_idx: u64 = 0
+        for i in 0..s.tasks.len() {
+            if s.tasks[i].status.is_terminal() {
+                drop_idx = i
+                break
+            }
+        }
+        let next: Vec<BackgroundTask> = []
+        for i in 0..s.tasks.len() {
+            if i != drop_idx { next.push(s.tasks[i].clone()) }
+        }
+        s.tasks = next
+    }
+    let stored = task.clone()
+    s.tasks.push(move task)
+    stored
+}
+
+/// Appends a notice entry to `s.notices` bounded by `MAX_NOTICES`.
+pub fn Snapshot.push_notice(mut s: Snapshot, move notice: NoticeEntry) {
+    if s.notices.len() >= MAX_NOTICES {
+        s.notices = s.notices.slice(1, s.notices.len())
+    }
+    s.notices.push(move notice)
+}
+
+/// Replaces advertised commands for `target` while keeping all other threads' commands in order.
+pub fn Snapshot.replace_commands(mut s: Snapshot, target: Target, commands: [AgentCommandInfo]) {
+    let kept: Vec<AgentCommandInfo> = []
+    for existing in s.commands {
+        if existing.target != target { kept.push(existing.clone()) }
+    }
+    for cmd in commands {
+        if kept.len() >= MAX_COMMANDS { break }
+        kept.push(cmd.clone())
+    }
+    s.commands = kept
 }

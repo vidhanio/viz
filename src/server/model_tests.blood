@@ -74,8 +74,8 @@ priv fn op_for(slot: u8) -> viz.contract.Operation {
 priv fn cmd_for(a: ModelAct) -> viz.contract.Command {
     let intent: viz.contract.Intent = match a.kind {
         .Create => .StartThread("", .None)
-        .SendA => .Send("alpha")
-        .SendB => .Send("beta")
+        .SendA => .Send { prompt: "alpha" }
+        .SendB => .Send { prompt: "beta" }
     }
     viz.contract.Command { id: op_for(a.slot), machine: MODEL_MACHINE, target: MODEL_TARGET, intent }
 }

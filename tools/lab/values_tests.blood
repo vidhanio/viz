@@ -21,7 +21,7 @@ test "retry-after-lost-reply with only client and server values" {
     let retry = s.decide(a.retry(cmd.id)?, viz.contract.Timestamp { value: 14 })
     let .Some(duplicate) = s.commit(move retry) else { fail NotFound {} }
     assert(duplicate.reply == lost.reply)
-    assert(duplicate.update.is_none())
+    assert(duplicate.deltas.is_empty())
     a.receive(duplicate.reply)
     a.observe(s.snapshot())
     b.observe(s.snapshot())
@@ -60,11 +60,286 @@ test "stop names the observed generation and a retired stream cannot add output"
     let stop = a.stop(target)?
     let proposal = s.decide(stop, viz.contract.Timestamp { value: 3 })
     let .Some(commit) = s.commit(move proposal) else { fail NotFound {} }
-    let .Some(event) = commit.update else { fail NotFound {} }
-    a.update(event)
+    assert(!commit.deltas.is_empty())
+    a.apply_events(commit.from_seq, commit.to_seq, commit.deltas.view_of())
     assert(a.snapshot() == s.snapshot())
     s.advance(owner, .Cancelled)?
     assert((try s.advance(owner, .Chunk("late"))).is_err())
     assert(s.decide(stop, viz.contract.Timestamp { value: 4 }).reply() == commit.reply)
     assert(s.pending_count() == 0)
+}
+
+priv fn sync_client_via_deltas(s: viz.server.State, mut c: viz.client.Client) -> bool needs { std.r#test.Asserts } {
+    let fell_back = false
+    loop {
+        let cursor = c.snapshot().sync_seq
+        match s.deltas_since(cursor) {
+            .Some((_, deltas)) if deltas.is_empty() => break
+            .Some((to_seq, deltas)) => {
+                // Verify every wire batch round-trips through viz.transport codec cleanly!
+                let wire = viz.transport.Response.Events { from_seq: cursor, to_seq, deltas: deltas.clone() }
+                assert((try viz.transport.encode_response(wire)).is_ok())
+                c.apply_events(cursor, to_seq, deltas.view_of())
+            }
+            .None => {
+                fell_back = true
+                c.observe(s.snapshot())
+                break
+            }
+        }
+    }
+    assert(c.snapshot() == s.snapshot())
+    assert(!c.needs_snapshot())
+    fell_back
+}
+
+priv fn apply_and_verify_delta(
+    mut s: viz.server.State,
+    mut c: viz.client.Client,
+    cmd: viz.contract.Command,
+    now: u64,
+    repeating_due: Option<viz.contract.Timestamp> = .None,
+) -> viz.contract.Decision needs { std.r#test.Asserts } fails { NotFound } {
+    let plan = s.decide(cmd, viz.contract.Timestamp { value: now }, true, repeating_due)
+    let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
+    assert(!sync_client_via_deltas(s, mut c))
+    commit.reply.result
+}
+
+test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mutations" {
+    let machine = viz.contract.Machine { value: 1 }
+    let s = viz.server.State.new(machine, "/work")
+    let actor = viz.client.Client.new(viz.contract.SessionId { value: 1 }, machine)
+    let sub = viz.client.Client.new(viz.contract.SessionId { value: 2 }, machine)
+    sub.observe(s.snapshot())
+    assert(sub.snapshot() == s.snapshot())
+
+    // 1. Ephemeral agent catalog + discovery (both sync_discovery and apply_discovery).
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(viz.contract.HarnessName { value: "alpha" }),
+        harnesses: [viz.contract.HarnessSpec {
+            name: viz.contract.HarnessName { value: "alpha" },
+            acp_version: .Some(2),
+            models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }],
+            efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }],
+            default_model: .Some(viz.contract.ModelName { value: "m1" }),
+            default_effort: .Some(viz.contract.EffortLevel { value: "low" }),
+            steering: true,
+            available: true,
+            generation: viz.contract.ProbeGen { value: 1 },
+        }],
+    }
+    s.set_agent_catalog(agents)
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    assert(s.sync_discovery(viz.contract.HarnessSpec {
+        name: viz.contract.HarnessName { value: "beta" },
+        acp_version: .Some(1),
+        available: true,
+        generation: viz.contract.ProbeGen { value: 1 },
+    }))
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    assert(s.apply_discovery(viz.contract.HarnessSpec {
+        name: viz.contract.HarnessName { value: "beta" },
+        acp_version: .Some(2),
+        steering: true,
+        available: true,
+        generation: viz.contract.ProbeGen { value: 2 },
+    }))
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // 2. Durable catalog, threads, bots, select, pause/resume/wipe.
+    let t1 = viz.client.thread(1)
+    let t2 = viz.client.thread(2)
+    let bot = viz.client.thread(3)
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(t1, "Root"), 1)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(t2, "Child", .Some(t1.thread)), 2)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.client.destination(1, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(2, "Atlas", "/atlas"), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.rename(t1, "Root Renamed"), 5)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.select(t1, viz.contract.AgentSelection {
+        model: .Some(viz.contract.ModelName { value: "m2" }),
+    }), 6)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.set_instructions(bot, "Updated rules"), 7)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.pause(bot), 8)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.resume(bot), 9)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.wipe(bot), 10)? is .Accepted(_))
+
+    // 3. Watches, timers (once + repeating + cancel + fire), and relay message + wakeup delivery.
+    assert(apply_and_verify_delta(mut s, mut sub, actor.add_watch(t1, .All, [t2, bot]), 11)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.add_timer_once(t1, viz.contract.Timestamp { value: 500 }, "Ping"), 12)? is .Accepted(_))
+    assert(apply_and_verify_delta(
+        mut s, mut sub,
+        actor.set_repeating_timer(t1, viz.client.RepeatingTimerSpec { name: "daily", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
+        13,
+        .Some(viz.contract.Timestamp { value: 900 }),
+    )? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_named_timer(t1, "daily"), 14)? is .Accepted(_))
+    let fire_plan = s.plan_fire_timer(viz.contract.TimerId { value: 1 }, viz.contract.Timestamp { value: 500 }, .None, viz.contract.Timestamp { value: 500 })?
+    assert(s.commit_delivery(move fire_plan))
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // Complete timer-fired turn on t1, then send + stream chunks (including >32 KiB boundary) + complete.
+    let fired_op = s.snapshot_view().turns[0].id
+    let _ = s.attempt(fired_op)?
+    let fired_owner = viz.server.Finished { machine, target: t1, id: fired_op }
+    s.advance(fired_owner, .Started)?
+    assert(!sync_client_via_deltas(s, mut sub))
+    let big_chunk = std.text.repeat("a", 20_000)
+    s.advance(fired_owner, .Chunk(big_chunk.clone()))?
+    assert(!sync_client_via_deltas(s, mut sub))
+    s.advance(fired_owner, .Chunk(big_chunk))?
+    assert(!sync_client_via_deltas(s, mut sub))
+    assert(sub.snapshot().turns[0].output_truncated)
+    assert(sub.snapshot().turns[0].output_bytes == 40_000)
+    assert(sub.snapshot().turns[0].output.len() == viz.contract.MAX_LIVE_TURN_PREVIEW)
+    s.advance(fired_owner, .Completed)?
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // 4. Queue, steering, promote, takeback, questions, relay, and wakeups.
+    let send_t2 = actor.send(t2, "run child")
+    assert(apply_and_verify_delta(mut s, mut sub, send_t2, 20)? is .Accepted(_))
+    let _ = s.attempt(send_t2.id)?
+    let owner_t2 = viz.server.Finished { machine, target: t2, id: send_t2.id }
+    s.advance(owner_t2, .Started)?
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2, "q1"), 21)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2, "q2"), 22)? is .Accepted(_))
+    let q2_id = s.snapshot_view().queue[1].id
+    assert(apply_and_verify_delta(mut s, mut sub, actor.promote(t2, .Some(q2_id)), 23)? is .Accepted(_))
+    s.resolve_steering(t2, q2_id, .Missed)?
+    assert(!sync_client_via_deltas(s, mut sub))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.take_back(t2, .None), 24)? is .Accepted(_))
+
+    // Question ask + answer + withdraw.
+    let qid1 = s.ask_question(t2, .Permission {
+        title: "Approve?",
+        options: [viz.contract.PermissionChoice { id: "yes", label: "Yes" }],
+    }, viz.contract.Timestamp { value: 25 })?
+    assert(!sync_client_via_deltas(s, mut sub))
+    let .Some(ans_cmd) = actor.answer(t2, qid1, .AllowOption("yes")) else { assert(false); return }
+    assert(apply_and_verify_delta(mut s, mut sub, ans_cmd, 26)? is .Accepted(_))
+    let qid2 = s.ask_question(t2, .Url { message: "Auth", url: "https://example.invalid/" }, viz.contract.Timestamp { value: 27 })?
+    assert(!sync_client_via_deltas(s, mut sub))
+    s.withdraw_question(t2, qid2)?
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // RelayMessage (revision-only commit) + DeliverWakeup.
+    assert(apply_and_verify_delta(mut s, mut sub, actor.relay_message(t1, bot, "hello bot"), 28)? is .Accepted(_))
+    let wake_plan = s.plan_deliver_wakeup(viz.contract.Timestamp { value: 29 })?
+    assert(s.commit_delivery(move wake_plan))
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // 5. Ephemeral tasks, CancelTask, notices, commands, usage, and quotas.
+    s.record_task(viz.contract.BackgroundTask {
+        id: viz.contract.TaskId { value: "tool-1" },
+        target: t1,
+        kind: .Tool,
+        title: "build",
+        status: .Running,
+        harness: "alpha",
+        model: .Some("m2"),
+        session_gen: viz.contract.SessionGen { value: 1 },
+        cancellable: true,
+        updated_at: viz.contract.Timestamp { value: 30 },
+    })
+    assert(!sync_client_via_deltas(s, mut sub))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_task(t1, "tool-1"), 31)? is .Accepted(_))
+
+    s.record_notice(viz.contract.NoticeEntry {
+        target: t1,
+        severity: .Warning,
+        title: "disk almost full",
+        harness: "alpha",
+        model: .Some("m2"),
+        session_gen: viz.contract.SessionGen { value: 1 },
+        background: true,
+        created_at: viz.contract.Timestamp { value: 32 },
+    })
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    s.set_commands(t1, "alpha", viz.contract.SessionGen { value: 1 }, [("review", "Review diff"), ("fix", "Fix bug")])
+    assert(!sync_client_via_deltas(s, mut sub))
+    s.clear_commands(t1)
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    assert(s.record_usage(t1, viz.server.UsageReport {
+        revision: s.snapshot_view().revision,
+        input_tokens: 120,
+        output_tokens: 45,
+        cost: .Some(viz.server.CostAmount.parse_str("USD", "0.15")?),
+    })?)
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    let sref = viz.server.SecretRef.parse("ANTHROPIC_API_KEY")?
+    s.configure_quota(viz.server.ProviderConfig {
+        id: viz.server.ProviderId.parse("anthropic")?,
+        enabled: true,
+        secret: .Some(sref.clone()),
+        interval_ns: 60_000_000_000u64,
+    }, viz.contract.Timestamp { value: 100 })?
+    s.set_secret_presence(sref, .Available, viz.contract.Timestamp { value: 100 })
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // 6. Stop + Interrupted + Delete (cascading catalog prune).
+    let stop_t2 = actor.stop_tree(t2)
+    assert(apply_and_verify_delta(mut s, mut sub, stop_t2, 35)? is .Accepted(_))
+    s.advance(owner_t2, .Interrupted("cancelled cleanly"))?
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    let del_rev = s.snapshot_view().revision
+    let del_t2 = viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 99 },
+        machine,
+        target: t2,
+        intent: .Delete(del_rev),
+    }
+    assert(apply_and_verify_delta(mut s, mut sub, del_t2, 40)? is .Accepted(_))
+    assert(sub.snapshot() == s.snapshot())
+}
+
+test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta streaming" {
+    let machine = viz.contract.Machine { value: 1 }
+    let s = viz.server.State.new(machine, "/work")
+    let sub = viz.client.Client.new(viz.contract.SessionId { value: 2 }, machine)
+    let t1 = viz.client.thread(1)
+    let start_cmd = viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 },
+        machine,
+        target: t1,
+        intent: .StartThread("Ring", .None),
+    }
+    assert(s.commit(s.decide(start_cmd, viz.contract.Timestamp { value: 1 })).is_some())
+    sub.observe(s.snapshot())
+    let initial_seq = sub.snapshot().sync_seq
+    assert(initial_seq.value == 1)
+
+    // Emit MAX_DELTA_RING + 20 mutations while subscriber stays idle -> ring overflows.
+    for i in 0..(viz.contract.MAX_DELTA_RING + 20) {
+        s.record_notice(viz.contract.NoticeEntry {
+            target: t1,
+            severity: .Info,
+            title: "notice-$i",
+            created_at: viz.contract.Timestamp { value: 10 + i },
+        })
+    }
+    assert(s.deltas_since(initial_seq).is_none())
+
+    // Subscriber falls back to Snapshot, then resumes normal delta streaming cleanly!
+    assert(sync_client_via_deltas(s, mut sub))
+    assert(sub.snapshot() == s.snapshot())
+    let post_fallback_seq = sub.snapshot().sync_seq
+
+    s.record_notice(viz.contract.NoticeEntry {
+        target: t1,
+        severity: .Output,
+        title: "after-resync",
+        created_at: viz.contract.Timestamp { value: 9999 },
+    })
+    let .Some((to_seq, deltas)) = s.deltas_since(post_fallback_seq) else { assert(false); return }
+    assert(deltas.len() == 1 && to_seq == post_fallback_seq.next())
+    sub.apply_events(post_fallback_seq, to_seq, deltas.view_of())
+    assert(sub.snapshot() == s.snapshot())
 }

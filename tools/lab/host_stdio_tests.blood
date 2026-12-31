@@ -50,12 +50,6 @@ priv fn hstd_remap_snapshot(snap: viz.contract.Snapshot, machine: viz.contract.M
     out
 }
 
-priv fn hstd_remap_update(change: viz.contract.Update, machine: viz.contract.Machine) -> viz.contract.Update {
-    let out = change.clone()
-    out.machine = machine
-    out
-}
-
 priv fn hstd_has_completed_turn(
     turns: [viz.contract.Turn],
     target: viz.contract.Target,
@@ -159,7 +153,7 @@ priv fn hstd_unix_wait_fed_turn(
         link.next()?
         match link.receive_response()? {
             .Snapshot(snap) => { let _ = fed.observe(snap) }
-            .Event(ev) => { let _ = fed.update(ev) }
+            .Events { from_seq, to_seq, deltas } => { let _ = fed.apply_events(key.machine, from_seq, to_seq, deltas.view_of()) }
             .Idle => {}
             _ => fail .OutOfOrder
         }
@@ -180,7 +174,7 @@ priv fn hstd_stdio_wait_fed_turn(
         link.next()?
         match link.receive_response()? {
             .Snapshot(snap) => { let _ = fed.observe(hstd_remap_snapshot(snap, key.machine)) }
-            .Event(ev) => { let _ = fed.update(hstd_remap_update(ev, key.machine)) }
+            .Events { from_seq, to_seq, deltas } => { let _ = fed.apply_events(key.machine, from_seq, to_seq, deltas.view_of()) }
             .Idle => {}
             _ => fail viz.transport.SshError.Transport(.OutOfOrder)
         }

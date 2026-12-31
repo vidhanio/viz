@@ -112,8 +112,12 @@ test "retry-after-lost-reply over Unix and SQLite" {
             defer detach(move c, mut fresh)
             c.link.subscribe()?
             assert(pump(mut server, mut c, mut fresh)? == .Snapshot)
-            assert(fresh.snapshot() == bob.snapshot())
-            assert(fresh.snapshot() == alice.snapshot())
+            let pre_bob = bob.snapshot().to_owned()
+            pre_bob.sync_seq = viz.contract.SyncSeq { value: 0 }
+            let pre_alice = alice.snapshot().to_owned()
+            pre_alice.sync_seq = viz.contract.SyncSeq { value: 0 }
+            assert(fresh.snapshot() == pre_bob)
+            assert(fresh.snapshot() == pre_alice)
             assert(server.pending_count() == 1)
             assert((try server.attempt(fresh.snapshot().turns[0].id)).is_err())
         }
@@ -305,14 +309,15 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
                 _ => ?
             }
             assert(busy)
-            for i in 0..viz.transport.MAX_LAG {
+            let count: u64 = 4
+            for i in 0..count {
                 let t_i = thread_target(atlas("lag", []), i + 1)
                 a.link.submit(alice.create(t_i))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
-            let extra_target = thread_target(atlas("lag", []), viz.transport.MAX_LAG + 1)
+            let extra_target = thread_target(atlas("lag", []), count + 1)
             a.link.submit(alice.create(extra_target))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(b.link.receive(mut bob)? == .Snapshot)
@@ -321,8 +326,8 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
             assert(server.step(b.id, viz.contract.Timestamp { value: 9 })?)
             a.link.submit(alice.send(extra_target, "during resync"))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
-            assert(b.link.receive(mut bob)? == .Snapshot)
-            assert(bob.snapshot().turns.len() == viz.transport.MAX_LAG)
+            assert(b.link.receive(mut bob)? == .Event)
+            assert(bob.snapshot().turns.len() == count)
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Event)
             b.link.next()?
@@ -627,7 +632,7 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                 a.link.subscribe()?
                 assert(pump(mut server, mut a, mut alice)? == .Snapshot)
                 b.link.next()?
-                assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+                assert(pump(mut server, mut b, mut bob)? == .Event)
                 assert(alice.snapshot() == bob.snapshot())
                 b.link.query(search)?
                 assert(pump(mut server, mut b, mut bob)? == .Page)
@@ -668,6 +673,87 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
             b.link.query(search)?
             assert(pump(mut server, mut b, mut bob)? == .Page)
             assert(bob.reading().entries.is_empty())
+        }
+    }
+}
+
+@tag("host")
+test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usage returns >64 threads" {
+    provide { LocalHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ring.db")?
+        let socket = dir.join("ring.sock")?
+        let machine = viz.contract.Machine { value: 1 }
+        let lock = viz.runtime.StoreLock.acquire(path)?
+        defer viz.runtime.StoreLock.release(move lock)
+        provide { sql.sqlite.Open(path, .{}) } {
+            let server = viz.runtime.Runtime.open(lock, socket, machine)?
+            defer viz.runtime.Runtime.close(move server)?
+            let alice = viz.client.Client.new(viz.contract.SessionId { value: 1 }, machine)
+            let bob = viz.client.Client.new(viz.contract.SessionId { value: 2 }, machine)
+            let a = connect(mut server, socket, mut alice)?
+            defer detach(move a, mut alice)
+            let b = connect(mut server, socket, mut bob)?
+            defer detach(move b, mut bob)
+
+            // Bob subscribes at sync_seq == 0.
+            b.link.subscribe()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+            assert(bob.snapshot().sync_seq == viz.contract.SyncSeq { value: 0 })
+
+            // Create 70 threads and record usage on all 70 (> MAX_THREAD_USAGE = 64).
+            for i in 1u64..=70u64 {
+                let target = thread_target(atlas("ring", []), i)
+                a.link.submit(alice.start(target, "T$i"))?
+                assert(pump(mut server, mut a, mut alice, i)? == .Reply)
+                assert(server.record_usage(target, viz.server.UsageReport {
+                    revision: server.snapshot_view().revision,
+                    input_tokens: i * 10,
+                    output_tokens: i * 5,
+                    cost: .Some(viz.server.CostAmount.parse_str("USD", "0.01")?),
+                })?)
+            }
+
+            // Exceed MAX_DELTA_RING (512) mutations while Bob is idle using extra thread renames.
+            let t1 = thread_target(atlas("ring", []), 1)
+            for j in 0u64..420u64 {
+                a.link.submit(alice.rename(t1, "T1-r$j"))?
+                assert(pump(mut server, mut a, mut alice, 100 + j)? == .Reply)
+            }
+            assert(server.snapshot_view().sync_seq.value > viz.contract.MAX_DELTA_RING)
+
+            // Bob's .Next hits ring overflow -> falls back cleanly to .Snapshot!
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+            assert(bob.snapshot() == server.snapshot())
+            assert(bob.snapshot().usage.threads.len() == viz.contract.MAX_THREAD_USAGE)
+
+            // After fallback, subsequent mutation streams as .Event delta!
+            a.link.submit(alice.rename(t1, "T1-after-fallback"))?
+            assert(pump(mut server, mut a, mut alice, 999)? == .Reply)
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Event)
+            assert(bob.snapshot() == server.snapshot())
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Idle)
+
+            // On-demand Request.Usage(.None) over real Unix socket returns all 70 threads untruncated!
+            let raw_stream = viz.transport.Stream.connect(socket)?
+            defer viz.transport.Stream.close(move raw_stream)
+            let u_peer = server.accept()?
+            raw_stream.send(.Hello(viz.transport.VERSION))?
+            assert(server.step(u_peer, viz.contract.Timestamp { value: 1000 })?)
+            assert(raw_stream.receive()? is .Welcome(_, _))
+            raw_stream.send(.Usage(.None))?
+            assert(server.step(u_peer, viz.contract.Timestamp { value: 1001 })?)
+            let .Usage(full_usage) = raw_stream.receive()? else { assert(false); return }
+            assert(full_usage.threads.len() == 70)
+            let t70 = thread_target(atlas("ring", []), 70)
+            raw_stream.send(.Usage(.Some(t70)))?
+            assert(server.step(u_peer, viz.contract.Timestamp { value: 1002 })?)
+            let .Usage(scoped_usage) = raw_stream.receive()? else { assert(false); return }
+            assert(scoped_usage.threads.len() == 1 && scoped_usage.threads[0].target == t70)
         }
     }
 }

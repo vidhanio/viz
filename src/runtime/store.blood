@@ -97,21 +97,21 @@ priv fn canonicalize_attachments(attachments: [viz.contract.AttachmentSlot]) -> 
 
 priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.Command, bool) needs { sql.Db } {
     match cmd.intent {
-        .SendAttached { prompt, attachments } => match canonicalize_attachments(attachments.view_of()) {
+        .Send { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
             .Some(canon) => (viz.contract.Command {
                 id: cmd.id,
                 machine: cmd.machine,
                 target: cmd.target,
-                intent: .SendAttached { prompt: prompt.clone(), attachments: canon },
+                intent: .Send { prompt: prompt.clone(), attachments: canon },
             }, true)
             .None => (cmd.clone(), false)
         }
-        .QueueAttached { prompt, attachments } => match canonicalize_attachments(attachments.view_of()) {
+        .Queue { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
             .Some(canon) => (viz.contract.Command {
                 id: cmd.id,
                 machine: cmd.machine,
                 target: cmd.target,
-                intent: .QueueAttached { prompt: prompt.clone(), attachments: canon },
+                intent: .Queue { prompt: prompt.clone(), attachments: canon },
             }, true)
             .None => (cmd.clone(), false)
         }
@@ -681,7 +681,7 @@ priv fn prepare(
 priv struct SubmitEffects {
     priv reply: viz.contract.Reply
     priv answered: Option<(viz.contract.QuestionId, viz.contract.AnswerValue)> = .None
-    priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
     priv wiped_target: Option<viz.contract.Target> = .None
 }
 
@@ -689,7 +689,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
     let proposal = move first
     {
         let first_cmd = proposal.plan.reply_view().command.clone()
-        if first_cmd.intent is .SendAttached { .. } | .QueueAttached { .. } {
+        if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } && !attachments.is_empty() {
             let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
             if canon_cmd != first_cmd || canon_ok != proposal.blobs_ok {
                 proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_ok)?
@@ -748,7 +748,7 @@ priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract
 priv fn compute_repeating_due(cmd: viz.contract.Command, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
     match cmd.intent {
         .SetRepeatingTimer { name, cron, tz, .. } => match load_timezone(mut zones, tz) {
-            .Some(zone) => compute_repeating_next_due(name, cron, tz, zone, now)
+            .Some(zone) => compute_repeating_next_due(name.value, cron, tz, zone, now)
             .None => .None
         }
         _ => .None

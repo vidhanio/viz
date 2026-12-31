@@ -154,7 +154,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     id: viz.contract.Operation { session: sess, sequence: 8 },
                     machine,
                     target: child_target,
-                    intent: .Send("Check disk"),
+                    intent: .Send { prompt: "Check disk" },
                 }
                 assert(sub_rt_submit(mut store, child_send, t_due1, mut zones)?.result is .Accepted(_))
                 sub_rt_complete_turn(mut store, machine, child_target, child_send.id, "disk ok", t_due1)?
@@ -230,7 +230,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                     id: viz.contract.Operation { session: sess, sequence: 2 },
                     machine,
                     target: bot,
-                    intent: .Send("alpha legacy migration secret"),
+                    intent: .Send { prompt: "alpha legacy migration secret" },
                 }
                 assert(sub_rt_submit(mut store, send1, t0, mut zones)?.result is .Accepted(_))
                 sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
@@ -265,7 +265,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                     id: viz.contract.Operation { session: sess, sequence: 4 },
                     machine,
                     target: bot,
-                    intent: .Send("fresh post-wipe task"),
+                    intent: .Send { prompt: "fresh post-wipe task" },
                 }
                 assert(sub_rt_submit(mut store, send2, t0, mut zones)?.result is .Accepted(_))
                 let new_rev = store.state.snapshot_view().revision
@@ -361,7 +361,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 // Complete child_a1 -> enqueues parent_a wakeup + fires watcher_any + partially observes watcher_all.
                 let s_a1 = viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 9 },
-                    machine, target: child_a1, intent: .Send("Run tests"),
+                    machine, target: child_a1, intent: .Send { prompt: "Run tests" },
                 }
                 assert(sub_rt_submit(mut store, s_a1, t0, mut zones)?.result is .Accepted(_))
                 sub_rt_complete_turn(mut store, machine, child_a1, s_a1.id, "all green", t0)?
@@ -414,7 +414,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
 
                 let s_a2 = viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 10 },
-                    machine, target: child_a2, intent: .Send("Deploy"),
+                    machine, target: child_a2, intent: .Send { prompt: "Deploy" },
                 }
                 assert(sub_rt_submit(mut store, s_a2, t0, mut zones)?.result is .Accepted(_))
                 // Question cancelled when child_a2 finishes; let's answer or finish child_a2 directly.

@@ -313,9 +313,9 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     let snap = s.snapshot()
     assert(snap.usage.threads.len() == 2)
     assert(snap.usage.threads[0].target == t1)
-    assert(snap.usage.threads[0].amount == .Some("0.10"))
+    assert(snap.usage.threads[0].cost == .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.10" }))
     assert(snap.usage.threads[1].target == t2)
-    assert(snap.usage.threads[1].amount == .Some("0.20"))
+    assert(snap.usage.threads[1].cost == .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.20" }))
 
     let tree = s.tree_costs(t1)?
     assert(tree.total_input_tokens == 300)

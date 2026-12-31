@@ -35,12 +35,12 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     }
     let usage = viz.contract.UsageSnapshot {
         threads: [
-            viz.contract.ThreadUsageView { target: root, revision: viz.contract.Revision { value: 1 }, input_tokens: 100, output_tokens: 50, currency: .Some("USD"), amount: .Some("0.10") }
-            viz.contract.ThreadUsageView { target: child, revision: viz.contract.Revision { value: 2 }, input_tokens: 200, output_tokens: 80, currency: .Some("USD"), amount: .Some("0.20") }
-            viz.contract.ThreadUsageView { target: grandchild, revision: viz.contract.Revision { value: 3 }, input_tokens: 40, output_tokens: 20, currency: .Some("EUR"), amount: .Some("1.50") }
+            viz.contract.ThreadUsageView { target: root, revision: viz.contract.Revision { value: 1 }, input_tokens: 100, output_tokens: 50, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.10" }) }
+            viz.contract.ThreadUsageView { target: child, revision: viz.contract.Revision { value: 2 }, input_tokens: 200, output_tokens: 80, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.20" }) }
+            viz.contract.ThreadUsageView { target: grandchild, revision: viz.contract.Revision { value: 3 }, input_tokens: 40, output_tokens: 20, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "EUR" }, amount: "1.50" }) }
             viz.contract.ThreadUsageView { target: missing, revision: viz.contract.Revision { value: 4 }, input_tokens: 10, output_tokens: 5 }
-            viz.contract.ThreadUsageView { target: outsider, revision: viz.contract.Revision { value: 5 }, input_tokens: 500, output_tokens: 500, currency: .Some("USD"), amount: .Some("9.00") }
-            viz.contract.ThreadUsageView { target: other_proj, revision: viz.contract.Revision { value: 6 }, input_tokens: 600, output_tokens: 600, currency: .Some("EUR"), amount: .Some("4.00") }
+            viz.contract.ThreadUsageView { target: outsider, revision: viz.contract.Revision { value: 5 }, input_tokens: 500, output_tokens: 500, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "9.00" }) }
+            viz.contract.ThreadUsageView { target: other_proj, revision: viz.contract.Revision { value: 6 }, input_tokens: 600, output_tokens: 600, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "EUR" }, amount: "4.00" }) }
         ]
         quotas: [
             viz.contract.QuotaView {
@@ -62,10 +62,10 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     assert(sub.output_tokens == 155)
     assert(sub.missing_cost_threads == 1)
     assert(sub.currencies.len() == 2)
-    assert(sub.currencies[0].currency == "EUR")
+    assert(sub.currencies[0].currency == viz.contract.CurrencyCode { value: "EUR" })
     assert(sub.currencies[0].total == "1.50")
     assert(sub.currencies[0].counted_threads == 1)
-    assert(sub.currencies[1].currency == "USD")
+    assert(sub.currencies[1].currency == viz.contract.CurrencyCode { value: "USD" })
     assert(sub.currencies[1].total == "0.30")
     assert(sub.currencies[1].counted_threads == 2)
     assert(sub.quotas.len() == 1)

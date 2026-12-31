@@ -52,12 +52,12 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     assert(s.snapshot_view().timers.len() == 1)
 
     // SetRepeatingTimer without computed next_due is refused cleanly.
-    assert(t_apply(mut s, 5, t1, .SetRepeatingTimer { name: "standup", cron: "bad", tz: "UTC", prompt: "hi" })?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 5, t1, .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "bad", tz: "UTC", prompt: "hi" })?.reply.result == .Refused(.Invalid))
 
     // SetRepeatingTimer with valid next_due succeeds; same name replaces atomically with monotonic ID.
     let set1 = t_apply(
         mut s, 6, t1,
-        .SetRepeatingTimer { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Old" },
+        .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Old" },
         100,
         .Some(viz.contract.Timestamp { value: 900 }),
     )?
@@ -66,7 +66,7 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
 
     let set2 = t_apply(
         mut s, 7, t1,
-        .SetRepeatingTimer { name: "standup", cron: "30 9 * * *", tz: "UTC", prompt: "New" },
+        .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "30 9 * * *", tz: "UTC", prompt: "New" },
         100,
         .Some(viz.contract.Timestamp { value: 930 }),
     )?
@@ -80,26 +80,22 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     assert(t_apply(mut s, 9, t2, .CancelTimer(viz.contract.TimerId { value: 1 }))?.reply.result == .Refused(.Invalid))
     assert(t_apply(mut s, 10, t1, .CancelTimer(viz.contract.TimerId { value: 1 }))?.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.len() == 1)
-    assert(t_apply(mut s, 11, t1, .CancelNamedTimer("standup"))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 11, t1, .CancelNamedTimer(viz.contract.ScheduleName { value: "standup" }))?.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.is_empty())
-    assert(t_apply(mut s, 12, t1, .CancelNamedTimer("standup"))?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 12, t1, .CancelNamedTimer(viz.contract.ScheduleName { value: "standup" }))?.reply.result == .Refused(.Invalid))
 
     // Archived thread rejects creating timers.
     assert(t_apply(mut s, 13, t2, .Archive)?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 14, t2, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 600 }, prompt: "nope" })?.reply.result == .Refused(.Archived))
 
-    // Thread deletion removes its timers and publishes updated timers list.
+    // Thread deletion removes its timers and publishes Catalog delta.
     assert(t_apply(mut s, 15, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 700 }, prompt: "bye" })?.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.len() == 1)
     let rev = s.snapshot_view().revision
     let del = t_apply(mut s, 16, t1, .Delete(rev))?
     assert(del.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.is_empty())
-    if del.update is .Some(upd) {
-        assert(upd.timers == .Some([]))
-    } else {
-        assert(false)
-    }
+    assert(!del.deltas.is_empty())
 }
 
 test "plan_fire_timer starts turn when idle, queues when busy, and refuses cancelled timer" {
@@ -154,8 +150,8 @@ test "plan_fire_timer skips delivery on halted thread without clearing halted or
     let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(m)
     assert(t_apply(mut s, 1, t1, .StartThread("HaltedWork", .None))?.reply.result is .Accepted(_))
-    assert(t_apply(mut s, 2, t1, .Send("initial"))?.reply.result is .Accepted(_))
-    assert(t_apply(mut s, 3, t1, .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 2, t1, .Send { prompt: "initial" })?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 3, t1, .Stop(.None))?.reply.result is .Accepted(_))
     assert(s.snapshot_view().catalog.threads[0].halted)
 
     assert(t_apply(mut s, 4, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Do not fire" })?.reply.result is .Accepted(_))

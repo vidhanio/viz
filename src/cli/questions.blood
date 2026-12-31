@@ -280,15 +280,15 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
     let tasks: Vec<TaskJson> = []
     for t in raw_tasks {
         tasks.push(TaskJson {
-            id: t.id.clone(),
+            id: t.id.value.clone(),
             project: t.target.project.value,
             thread: t.target.thread.value,
             kind: t.kind.as_str(),
             title: t.title.clone(),
-            status: t.status.clone(),
+            status: t.status.as_str(),
             harness: t.harness.clone(),
             model: t.model.clone(),
-            session_gen: t.session_gen,
+            session_gen: t.session_gen.value,
             background: t.background,
             cancellable: t.cancellable,
             updated_at: t.updated_at.value,
@@ -299,11 +299,11 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
         notices.push(NoticeJson {
             project: n.target.project.value,
             thread: n.target.thread.value,
-            severity: n.severity.clone(),
+            severity: n.severity.as_str(),
             title: n.title.clone(),
             harness: n.harness.clone(),
             model: n.model.clone(),
-            session_gen: n.session_gen,
+            session_gen: n.session_gen.value,
             background: n.background,
             created_at: n.created_at.value,
         })
@@ -316,7 +316,7 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
             name: cmd.name.clone(),
             description: cmd.description.clone(),
             harness: cmd.harness.clone(),
-            session_gen: cmd.session_gen,
+            session_gen: cmd.session_gen.value,
         })
     }
     TasksOutputJson { tasks, notices, commands }
@@ -456,7 +456,7 @@ fn resolve_cli_slash(
                 "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false }, options.json, mut c)?
                 "tasks" => tasks_command(TasksArgs { thread: .Some(thread_ref), cancel: .None }, options.json, mut link, mut c)?
                 "models" => models_command(.None, options.json, mut c)?
-                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref) }, options.json, mut c)?
+                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref) }, options.json, mut link, mut c)?
                 _ => {
                     std.sys.Stdio.eprintln("unknown viz slash command '/$name'")
                     return .Handled(2)

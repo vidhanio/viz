@@ -97,26 +97,28 @@ priv fn validate_questions(items: [viz.contract.PendingQuestion]) fails { Error 
     for item in items { validate_question(item)? }
 }
 
+priv fn validate_task(item: viz.contract.BackgroundTask) fails { Error } {
+    if item.id.value.is_empty() { fail .Malformed }
+    check_len(item.id.value, viz.contract.MAX_ACTIVITY_TEXT)?
+    check_len(item.title, viz.contract.MAX_ACTIVITY_TEXT)?
+    check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
+    if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
+}
+
 priv fn validate_tasks(items: [viz.contract.BackgroundTask]) fails { Error } {
     if items.len > viz.contract.MAX_TASKS { fail .Limit }
-    for item in items {
-        if item.id.is_empty() { fail .Malformed }
-        check_len(item.id, viz.contract.MAX_ACTIVITY_TEXT)?
-        check_len(item.title, viz.contract.MAX_ACTIVITY_TEXT)?
-        check_len(item.status, viz.contract.MAX_ACTIVITY_TEXT)?
-        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
-        if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
-    }
+    for item in items { validate_task(item)? }
+}
+
+priv fn validate_notice(item: viz.contract.NoticeEntry) fails { Error } {
+    check_len(item.title, viz.contract.MAX_QUESTION_TEXT)?
+    check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
+    if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
 }
 
 priv fn validate_notices(items: [viz.contract.NoticeEntry]) fails { Error } {
     if items.len > viz.contract.MAX_NOTICES { fail .Limit }
-    for item in items {
-        check_len(item.severity, viz.contract.MAX_AGENT_NAME)?
-        check_len(item.title, viz.contract.MAX_QUESTION_TEXT)?
-        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
-        if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
-    }
+    for item in items { validate_notice(item)? }
 }
 
 priv fn validate_commands(items: [viz.contract.AgentCommandInfo]) fails { Error } {
@@ -165,12 +167,12 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             validate_answer_value(val)?
         }
         .CancelTask(id) => {
-            if id.is_empty() { fail .Malformed }
-            check_len(id, viz.contract.MAX_ACTIVITY_TEXT)?
+            if id.value.is_empty() { fail .Malformed }
+            check_len(id.value, viz.contract.MAX_ACTIVITY_TEXT)?
         }
         .AddTimerOnce { .. } => {}
         .SetRepeatingTimer { name, cron, tz, .. } => {
-            check_len(name, viz.contract.MAX_TIMER_NAME)?
+            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
             check_len(cron, viz.contract.MAX_TIMER_CRON)?
             check_len(tz, viz.contract.MAX_TIMER_TZ)?
         }
@@ -178,12 +180,16 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             if tid.value == 0 { fail .Malformed }
         }
         .CancelNamedTimer(name) => {
-            if name.is_empty() { fail .Malformed }
-            check_len(name, viz.contract.MAX_TIMER_NAME)?
+            if name.value.is_empty() { fail .Malformed }
+            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
         }
-        .SendAttached { attachments, .. } | .QueueAttached { attachments, .. } => {
+        .Send { attachments, .. } | .Queue { attachments, .. } => {
             validate_attachments(attachments.view_of())?
         }
+        .Stop(.Some(op)) => {
+            if op.sequence == 0 { fail .Malformed }
+        }
+        .Stop(.None) => {}
         .CreateBot { title, cwd, instructions } => {
             check_len(title, MAX_NAME)?
             check_len(cwd, MAX_PATH)?
@@ -198,7 +204,7 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             if sid.value == 0 { fail .Malformed }
         }
         .RelayMessage { body, .. } => check_len(body, viz.contract.MAX_MESSAGE_BODY)?
-        .Pause | .Resume | .Wipe | .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
+        .Pause | .Resume | .Wipe | .Archive | .Restore | .Delete(_) | .TakeBack(_) | .Promote(_) | .StopTree => {}
     }
 }
 
@@ -220,6 +226,8 @@ priv fn validate_recovered(items: [viz.contract.RecoveredPrompt]) fails { Error 
 }
 
 priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
+    check_len(t.output, viz.contract.MAX_LIVE_TURN_PREVIEW)?
+    if t.output_truncated && t.output_bytes < t.output.len() { fail .Malformed }
     check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
     validate_attachments(t.attachments.view_of())?
 }
@@ -235,12 +243,14 @@ priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
     }
 }
 
-priv fn validate_usage(usage: viz.contract.UsageSnapshot) fails { Error } {
-    if usage.threads.len() > viz.contract.MAX_THREAD_USAGE { fail .Limit }
+priv fn validate_usage(usage: viz.contract.UsageSnapshot, max_threads: u64) fails { Error } {
+    if usage.threads.len() > max_threads { fail .Limit }
     for t in usage.threads {
-        if t.currency.is_some() != t.amount.is_some() { fail .Malformed }
-        if t.currency is .Some(c) { check_len(c, viz.contract.MAX_USAGE_TEXT)? }
-        if t.amount is .Some(a) { check_len(a, viz.contract.MAX_USAGE_TEXT)? }
+        if t.cost is .Some(cost) {
+            if cost.currency.value.is_empty() || cost.amount.is_empty() { fail .Malformed }
+            check_len(cost.currency.value, viz.contract.MAX_USAGE_TEXT)?
+            check_len(cost.amount, viz.contract.MAX_USAGE_TEXT)?
+        }
     }
     if usage.quotas.len() > viz.contract.MAX_QUOTA_PROVIDERS { fail .Limit }
     for q in usage.quotas {
@@ -251,6 +261,50 @@ priv fn validate_usage(usage: viz.contract.UsageSnapshot) fails { Error } {
             if w.used_basis_points > 10000 { fail .Malformed }
         }
         if q.last_error is .Some(e) { check_len(e, viz.contract.MAX_USAGE_TEXT)? }
+    }
+}
+
+priv fn validate_delta(d: viz.contract.Delta) fails { Error } {
+    match d {
+        .Revision(rev) => if rev.value == 0 { fail .Malformed }
+        .Catalog { revision, catalog } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_catalog(catalog)?
+        }
+        .TurnUpsert { revision, turn, .. } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_turn(turn)?
+        }
+        .TurnChunk { revision, text, .. } => {
+            if revision.value == 0 { fail .Malformed }
+            check_len(text, viz.contract.MAX_LIVE_TURN_PREVIEW)?
+        }
+        .TurnStatus { revision, diagnostic, .. } => {
+            if revision.value == 0 { fail .Malformed }
+            check_len(diagnostic, viz.contract.MAX_DIAGNOSTIC)?
+        }
+        .Queue { revision, queue, recovered } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_queue(queue.view_of())?
+            if recovered is .Some(r) { validate_recovered(r.view_of())? }
+        }
+        .Questions { revision, questions } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_questions(questions.view_of())?
+        }
+        .Timers { revision, timers } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_timers(timers.view_of())?
+        }
+        .Watches { revision, watches } => {
+            if revision.value == 0 { fail .Malformed }
+            validate_watches(watches.view_of())?
+        }
+        .Agents(agents) => validate_agents(agents)?
+        .Task(task) => validate_task(task)?
+        .Notice(notice) => validate_notice(notice)?
+        .Commands { commands, .. } => validate_commands(commands.view_of())?
+        .Usage(usage) => validate_usage(usage, viz.contract.MAX_THREAD_USAGE)?
     }
 }
 
@@ -281,7 +335,7 @@ priv fn validate(msg: Message) fails { Error } {
             if s.turns.len() > MAX_TURNS { fail .Limit }
             validate_catalog(s.catalog)?
             validate_agents(s.agents)?
-            validate_usage(s.usage)?
+            validate_usage(s.usage, viz.contract.MAX_THREAD_USAGE)?
             for t in s.turns { validate_turn(t)? }
             validate_queue(s.queue.view_of())?
             validate_recovered(s.recovered.view_of())?
@@ -292,17 +346,13 @@ priv fn validate(msg: Message) fails { Error } {
             validate_timers(s.timers.view_of())?
             validate_watches(s.watches.view_of())?
         }
-        .Answer(.Event(e)) => {
-            if e.revision.value == 0 { fail .Malformed }
-            if e.catalog is .Some(c) { validate_catalog(c)? }
-            if e.agents is .Some(a) { validate_agents(a)? }
-            if e.turn is .Some(t) { validate_turn(t)? }
-            if e.queue is .Some(q) { validate_queue(q.view_of())? }
-            if e.recovered is .Some(r) { validate_recovered(r.view_of())? }
-            if e.questions is .Some(qs) { validate_questions(qs.view_of())? }
-            if e.timers is .Some(ts) { validate_timers(ts.view_of())? }
-            if e.watches is .Some(ws) { validate_watches(ws.view_of())? }
+        .Answer(.Events { from_seq, to_seq, deltas }) => {
+            if deltas.is_empty() { fail .Malformed }
+            if deltas.len() > viz.contract.MAX_DELTAS_PER_BATCH { fail .Limit }
+            if to_seq.value <= from_seq.value || to_seq.value - from_seq.value != deltas.len() { fail .Malformed }
+            for d in deltas { validate_delta(d)? }
         }
+        .Answer(.Usage(u)) => validate_usage(u, viz.contract.MAX_USAGE_QUERY_THREADS)?
         _ => {}
     }
 }

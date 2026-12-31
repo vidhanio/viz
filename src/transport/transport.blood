@@ -6,11 +6,10 @@ pub struct PeerId { pub value: u64 }
 @derive(Copy, Eq, bind.Pack)
 pub struct WireVersion { pub value: u64 }
 
-pub const VERSION: WireVersion = WireVersion { value: 9 }
+pub const VERSION: WireVersion = WireVersion { value: 10 }
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 pub const MAX_FRAME: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
-pub const MAX_LAG: u64 = 4
 
 @derive(Copy, Eq, Show)
 pub enum Error { Malformed, Limit, Truncated, Closed, Incompatible, Busy, OutOfOrder }
@@ -22,6 +21,7 @@ pub enum Request {
     Subscribe
     Read(viz.contract.Query)
     Next
+    Usage(Option<viz.contract.Target>)
     PutBlob { bytes: Vec<u8>, filename: str, mime: Option<str> }
     GetBlob(viz.contract.BlobDigest)
     CleanupBlobs { retention_ns: u64 }
@@ -35,9 +35,10 @@ pub enum Response {
     Limit
     Reply(viz.contract.Reply)
     Snapshot(viz.contract.Snapshot)
-    Event(viz.contract.Update)
+    Events { from_seq: viz.contract.SyncSeq, to_seq: viz.contract.SyncSeq, deltas: Vec<viz.contract.Delta> }
     Idle
     Page(viz.contract.Page)
+    Usage(viz.contract.UsageSnapshot)
     BlobStored(viz.contract.BlobRef)
     BlobData { info: viz.contract.BlobRef, bytes: Vec<u8> }
     BlobsCleaned { removed: u64, retained: u64 }

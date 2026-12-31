@@ -1,6 +1,9 @@
 namespace viz.contract
 
 pub const MAX_DIAGNOSTIC: u64 = 4096
+pub const MAX_LIVE_TURN_PREVIEW: u64 = 32_768
+pub const MAX_DELTA_RING: u64 = 512
+pub const MAX_DELTAS_PER_BATCH: u64 = 64
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Machine { pub value: u64 }
@@ -22,6 +25,13 @@ pub struct Revision { pub value: u64 }
 
 pub fn Revision.next(r: Revision) -> Revision {
     Revision { value: r.value + 1 }
+}
+
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
+pub struct SyncSeq { pub value: u64 }
+
+pub fn SyncSeq.next(s: SyncSeq) -> SyncSeq {
+    SyncSeq { value: s.value + 1 }
 }
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
@@ -77,20 +87,18 @@ pub enum Intent {
     Restore
     Delete(Revision)
     Select(AgentSelection)
-    Send(str)
-    Queue(str)
-    SendAttached { prompt: str, attachments: Vec<AttachmentSlot> }
-    QueueAttached { prompt: str, attachments: Vec<AttachmentSlot> }
+    Send { prompt: str, attachments: Vec<AttachmentSlot> = [] }
+    Queue { prompt: str, attachments: Vec<AttachmentSlot> = [] }
     TakeBack(Option<QueueId>)
     Promote(Option<QueueId>)
-    Stop(Operation)
+    Stop(Option<Operation>)
     StopTree
     Answer(QuestionId, AnswerValue)
-    CancelTask(str)
+    CancelTask(TaskId)
     AddTimerOnce { due_at: Timestamp, prompt: str }
-    SetRepeatingTimer { name: str, cron: str, tz: str, prompt: str }
+    SetRepeatingTimer { name: ScheduleName, cron: str, tz: str, prompt: str }
     CancelTimer(TimerId)
-    CancelNamedTimer(str)
+    CancelNamedTimer(ScheduleName)
     CreateBot { title: str, cwd: str, instructions: str }
     SetInstructions(str)
     Pause
@@ -161,12 +169,52 @@ pub struct Turn {
     pub target: Target
     pub status: Status = .Accepted
     pub output: str = ""
+    pub output_bytes: u64 = 0
+    pub output_truncated: bool = false
     pub diagnostic: str = ""
     pub id: Operation
     pub prompt: str
     pub attachments: Vec<AttachmentSlot> = []
     pub revision: Revision
     pub accepted_at: Timestamp
+}
+
+/// Appends a streaming text chunk into `t.output` bounded at `MAX_LIVE_TURN_PREVIEW`
+/// on a valid UTF-8 boundary, tracking the full untruncated `output_bytes` and returning
+/// the exact bounded preview slice appended for wire `Delta.TurnChunk`.
+pub fn Turn.append_preview(mut t: Turn, chunk: str) -> str {
+    if chunk.is_empty() { return "" }
+    t.output_bytes += chunk.len()
+    if t.output_truncated { return "" }
+    let remaining = if t.output.len() < MAX_LIVE_TURN_PREVIEW {
+        MAX_LIVE_TURN_PREVIEW - t.output.len()
+    } else {
+        0u64
+    }
+    if chunk.len() <= remaining {
+        t.output.push(chunk)
+        return chunk.clone()
+    }
+    t.output_truncated = true
+    if remaining == 0 { return "" }
+    let cut = chunk.floor_char_boundary(remaining)
+    if cut == 0 { return "" }
+    let piece = chunk[0..cut].clone()
+    t.output.push(piece)
+    piece
+}
+
+/// Projects any full `t.output` (e.g. hydrated from SQLite) into a wire-safe bounded preview.
+pub fn Turn.bound_preview(mut t: Turn) {
+    let full_len = std.num.max(t.output_bytes, t.output.len())
+    t.output_bytes = full_len
+    if t.output.len() > MAX_LIVE_TURN_PREVIEW {
+        let cut = t.output.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+        t.output = t.output[0..cut].clone()
+        t.output_truncated = true
+    } else if full_len > t.output.len() {
+        t.output_truncated = true
+    }
 }
 
 @derive(Eq, bind.Pack)
@@ -176,6 +224,7 @@ pub struct Snapshot {
     pub usage: UsageSnapshot = UsageSnapshot {}
     pub machine: Machine
     pub revision: Revision = Revision { value: 0 }
+    pub sync_seq: SyncSeq = SyncSeq { value: 0 }
     pub turns: Vec<Turn> = []
     pub queue: Vec<QueueItem> = []
     pub recovered: Vec<RecoveredPrompt> = []
@@ -188,17 +237,19 @@ pub struct Snapshot {
 }
 
 @derive(Eq, bind.Pack)
-pub struct Update {
-    pub evicted: Option<Operation> = .None
-    pub catalog: Option<Catalog> = .None
-    pub agents: Option<AgentCatalog> = .None
-    pub queue: Option<Vec<QueueItem>> = .None
-    pub recovered: Option<Vec<RecoveredPrompt>> = .None
-    pub questions: Option<Vec<PendingQuestion>> = .None
-    pub timers: Option<Vec<TimerInfo>> = .None
-    pub watches: Option<Vec<WatchInfo>> = .None
-    pub machine: Machine
-    pub revision: Revision
-    pub target: Target
-    pub turn: Option<Turn>
+pub enum Delta {
+    Revision(Revision)
+    Catalog { revision: Revision, catalog: Catalog }
+    TurnUpsert { revision: Revision, turn: Turn, evicted: Option<Operation> = .None }
+    TurnChunk { revision: Revision, id: Operation, text: str, output_bytes: u64, output_truncated: bool }
+    TurnStatus { revision: Revision, id: Operation, status: Status, diagnostic: str = "" }
+    Queue { revision: Revision, queue: Vec<QueueItem>, recovered: Option<Vec<RecoveredPrompt>> = .None }
+    Questions { revision: Revision, questions: Vec<PendingQuestion> }
+    Timers { revision: Revision, timers: Vec<TimerInfo> }
+    Watches { revision: Revision, watches: Vec<WatchInfo> }
+    Agents(AgentCatalog)
+    Task(BackgroundTask)
+    Notice(NoticeEntry)
+    Commands { target: Target, commands: Vec<AgentCommandInfo> }
+    Usage(UsageSnapshot)
 }

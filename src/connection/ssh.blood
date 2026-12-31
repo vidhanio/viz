@@ -127,6 +127,23 @@ pub fn SshConnection.read(mut link: SshConnection, mut client: viz.client.Client
     let _ = link.exchange(mut client)?
 }
 
+pub fn SshConnection.usage(
+    mut link: SshConnection,
+    scope: Option<viz.contract.Target> = .None,
+) -> viz.contract.UsageSnapshot needs { std.sys.Clock } fails { Failure } {
+    try {
+        link.request(.Usage(scope))?
+        let res = link.receive_response()?
+        match move res {
+            .Usage(u) => u
+            _ => fail viz.transport.SshError.Transport(.OutOfOrder)
+        }
+    } catch {
+        viz.transport.SshError.Transport(.Limit | .Busy) => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
 priv fn SshConnection.blob_roundtrip(mut link: SshConnection, move req: viz.transport.Request) -> viz.transport.Response needs { std.sys.Clock } fails { BlobFailure } {
     if !link.proto.can_blob_roundtrip() { fail .Lost }
     try {

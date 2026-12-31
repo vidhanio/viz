@@ -9,11 +9,11 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let add_cmd = c.add_timer_once(t1, timestamp(500), "Remind me")
     assert(add_cmd.intent == .AddTimerOnce { due_at: timestamp(500), prompt: "Remind me" })
     let set_cmd = c.set_repeating_timer(t1, RepeatingTimerSpec { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
-    assert(set_cmd.intent == .SetRepeatingTimer { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    assert(set_cmd.intent == .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
     let cancel_cmd = c.cancel_timer(t1, timer_id(3))
     assert(cancel_cmd.intent == .CancelTimer(timer_id(3)))
     let cancel_named_cmd = c.cancel_named_timer(t1, "standup")
-    assert(cancel_named_cmd.intent == .CancelNamedTimer("standup"))
+    assert(cancel_named_cmd.intent == .CancelNamedTimer(viz.contract.ScheduleName { value: "standup" }))
 
     let entry1 = viz.contract.TimerInfo {
         id: timer_id(1),
@@ -40,14 +40,12 @@ test "client issues timer commands and projects snapshot and incremental timer u
     assert(c.timers(timer_scope_thread(t1)) == [entry1])
     assert(c.timers(timer_scope_thread(t2)) == [entry2.clone()])
 
-    // Incremental update replaces timers cleanly without triggering resync.
-    c.update(viz.contract.Update {
-        machine: m,
-        revision: viz.contract.Revision { value: 2 },
-        target: t1,
-        turn: .None,
-        timers: .Some([entry2.clone()]),
-    })
+    // Incremental delta replaces timers cleanly without triggering resync.
+    c.apply_events(
+        viz.contract.SyncSeq { value: 0 },
+        viz.contract.SyncSeq { value: 1 },
+        [viz.contract.Delta.Timers { revision: viz.contract.Revision { value: 2 }, timers: [entry2.clone()] }],
+    )
     assert(!c.needs_snapshot())
     assert(c.timers(.All) == [entry2])
 }

@@ -8,6 +8,11 @@ pub struct StoredReceipt {
     pub result: viz.contract.Decision
 }
 
+priv struct DeltaEntry {
+    priv seq: viz.contract.SyncSeq
+    priv delta: viz.contract.Delta
+}
+
 pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
     priv next_project: u64 = 2
@@ -15,6 +20,9 @@ pub struct State {
     priv next_queue: u64 = 1
     priv next_timer: u64 = 1
     priv version: u64 = 0
+    priv sync_seq: viz.contract.SyncSeq = viz.contract.SyncSeq { value: 0 }
+    priv delta_ring: Vec<DeltaEntry> = []
+    priv delta_head: u64 = 0
     priv receipts: Map<viz.contract.Operation, StoredReceipt> = Map.new()
     priv snapshot: viz.contract.Snapshot
     priv pending: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
@@ -72,6 +80,10 @@ pub fn State.hydrate(
         pending_wakeups.view_of(),
     )
     let watch_views = sub_book.watch_infos()
+    let bounded_turns = move turns
+    for turn in mut bounded_turns {
+        turn.bound_preview()
+    }
     let s = State {
         next_project: std.num.max(2u64, next_project),
         next_thread: std.num.max(1u64, next_thread),
@@ -80,7 +92,7 @@ pub fn State.hydrate(
         version,
         questions: book,
         subscriptions: sub_book,
-        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns, queue, recovered, questions: pending_questions, timers: sorted_timers, watches: watch_views },
+        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns: bounded_turns, queue, recovered, questions: pending_questions, timers: sorted_timers, watches: watch_views },
     }
     for (target, count) in entry_counts {
         s.entry_counts.insert(target, count)
@@ -140,9 +152,50 @@ pub fn State.hydrate(
         }
     }
     for target in active_targets {
-        s.set_active_selection(target, true)
+        let _ = s.set_active_selection(target, true)
     }
     s
+}
+
+pub fn State.sync_seq(s: State) -> viz.contract.SyncSeq {
+    s.sync_seq
+}
+
+fn State.push_delta(mut s: State, move delta: viz.contract.Delta) {
+    let seq = s.sync_seq.next()
+    s.sync_seq = seq
+    s.snapshot.sync_seq = seq
+    let entry = DeltaEntry { seq, delta }
+    if s.delta_ring.len() < viz.contract.MAX_DELTA_RING {
+        s.delta_ring.push(move entry)
+    } else {
+        s.delta_ring[s.delta_head] = move entry
+        s.delta_head = (s.delta_head + 1) % viz.contract.MAX_DELTA_RING
+    }
+}
+
+/// Returns up to `MAX_DELTAS_PER_BATCH` deltas strictly after `since`.
+/// Returns `.Some((since, []))` when already up to date, `.Some((to_seq, batch))` when
+/// all needed deltas remain in the bounded ring, or `.None` on ring overflow / ahead cursor.
+pub fn State.deltas_since(s: State, since: viz.contract.SyncSeq) -> Option<(viz.contract.SyncSeq, Vec<viz.contract.Delta>)> {
+    let current = s.sync_seq.value
+    if since.value > current { return .None }
+    if since.value == current { return .Some((since, [])) }
+    let len = s.delta_ring.len()
+    if len == 0 { return .None }
+    let oldest_idx = if len < viz.contract.MAX_DELTA_RING { 0u64 } else { s.delta_head }
+    let oldest_seq = s.delta_ring[oldest_idx].seq.value
+    let needed_start = since.value + 1
+    if needed_start < oldest_seq { return .None }
+    let skip = needed_start - oldest_seq
+    let available = current - since.value
+    let take = std.num.min(available, viz.contract.MAX_DELTAS_PER_BATCH)
+    let out: Vec<viz.contract.Delta> = Vec.with_capacity(take)
+    for i in 0..take {
+        let pos = (oldest_idx + skip + i) % len
+        out.push(s.delta_ring[pos].delta.clone())
+    }
+    .Some((viz.contract.SyncSeq { value: since.value + take }, out))
 }
 
 pub fn State.snapshot(s: State) -> viz.contract.Snapshot {
@@ -181,12 +234,24 @@ pub struct RelayedMessage {
     pub at: viz.contract.Timestamp
 }
 
+priv struct PlanChange {
+    priv revision: viz.contract.Revision
+    priv target: viz.contract.Target
+    priv catalog: Option<viz.contract.Catalog> = .None
+    priv queue: Option<Vec<viz.contract.QueueItem>> = .None
+    priv recovered: Option<Vec<viz.contract.RecoveredPrompt>> = .None
+    priv questions: Option<Vec<viz.contract.PendingQuestion>> = .None
+    priv timers: Option<Vec<viz.contract.TimerInfo>> = .None
+    priv watches: Option<Vec<viz.contract.WatchInfo>> = .None
+    priv evicted: Option<viz.contract.Operation> = .None
+}
+
 pub struct Plan {
     priv version: Version
     priv record: bool
     priv command_hash: viz.contract.CommandHash
     priv reply: viz.contract.Reply
-    priv update: Option<viz.contract.Update> = .None
+    priv change: Option<PlanChange> = .None
     priv new_turn: Option<viz.contract.Turn> = .None
     priv stopping_turns: Vec<viz.contract.Operation> = []
     priv cancelled_turns: Vec<viz.contract.Operation> = []
@@ -201,7 +266,7 @@ pub struct Plan {
     priv added_timer: Option<viz.contract.TimerInfo> = .None
     priv removed_timer: Option<viz.contract.TimerId> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
-    priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
     priv added_watch: Option<viz.contract.WatchInfo> = .None
     priv removed_watch: Option<viz.contract.SubscriptionId> = .None
     priv relayed_message: Option<RelayedMessage> = .None
@@ -215,7 +280,9 @@ pub struct Plan {
 
 pub struct Committed {
     pub reply: viz.contract.Reply
-    pub update: Option<viz.contract.Update>
+    pub from_seq: viz.contract.SyncSeq
+    pub to_seq: viz.contract.SyncSeq
+    pub deltas: Vec<viz.contract.Delta> = []
 }
 
 priv struct Validated {
@@ -228,7 +295,7 @@ priv struct Validated {
     priv watches: Option<Vec<viz.contract.WatchInfo>> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
     priv questions: Option<Vec<viz.contract.PendingQuestion>> = .None
-    priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
     priv added_watch: Option<viz.contract.WatchInfo> = .None
     priv removed_watch: Option<viz.contract.SubscriptionId> = .None
     priv next_project: u64 = 2
@@ -305,19 +372,11 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             }
             return Validated { target: command.target, catalog: .Some(c), next_project: np, next_thread: nt, next_watch: nw }
         }
-        .Send(prompt) => {
-            let dec = decide_send(state, command, prompt, [], revision, now, true)?
-            return Validated { target: command.target, queue_decision: .Some(dec), next_project: np, next_thread: nt, next_watch: nw }
-        }
-        .SendAttached { prompt, attachments } => {
+        .Send { prompt, attachments } => {
             let dec = decide_send(state, command, prompt, attachments, revision, now, blobs_ok)?
             return Validated { target: command.target, queue_decision: .Some(dec), next_project: np, next_thread: nt, next_watch: nw }
         }
-        .Queue(prompt) => {
-            let dec = decide_queue(state, command, prompt, [], revision, now, true)?
-            return Validated { target: command.target, queue_decision: .Some(dec), next_project: np, next_thread: nt, next_watch: nw }
-        }
-        .QueueAttached { prompt, attachments } => {
+        .Queue { prompt, attachments } => {
             let dec = decide_queue(state, command, prompt, attachments, revision, now, blobs_ok)?
             return Validated { target: command.target, queue_decision: .Some(dec), next_project: np, next_thread: nt, next_watch: nw }
         }
@@ -567,7 +626,7 @@ pub fn State.decide(
             record: true,
             command_hash,
             reply,
-            update: .None,
+            change: .None,
             resolved_selection: checked.resolved_selection,
             next_project: np,
             next_thread: nt,
@@ -578,11 +637,9 @@ pub fn State.decide(
     }
     let reply = viz.contract.Reply { allocated: checked.allocated, command: command.clone(), result: .Accepted(revision) }
     if checked.queue_decision is .Some(dec) {
-        let update = viz.contract.Update {
-            machine: command.machine,
+        let change = PlanChange {
             target: checked.target,
             revision,
-            turn: dec.update_turn,
             catalog: dec.catalog,
             queue: dec.queue,
             recovered: dec.recovered,
@@ -595,7 +652,7 @@ pub fn State.decide(
             record: true,
             command_hash,
             reply,
-            update: .Some(update),
+            change: .Some(change),
             new_turn: dec.new_turn,
             stopping_turns: dec.stopping_turns,
             cancelled_turns: dec.cancelled_turns,
@@ -612,11 +669,9 @@ pub fn State.decide(
         }
     }
     if checked.timer_decision is .Some(dec) {
-        let update = viz.contract.Update {
-            machine: command.machine,
+        let change = PlanChange {
             target: checked.target,
             revision,
-            turn: .None,
             timers: .Some(dec.timers),
         }
         return Plan {
@@ -624,7 +679,7 @@ pub fn State.decide(
             record: true,
             command_hash,
             reply,
-            update: .Some(update),
+            change: .Some(change),
             next_project: np,
             next_thread: nt,
             next_queue: s.next_queue,
@@ -635,11 +690,9 @@ pub fn State.decide(
             event_at: now,
         }
     }
-    let update = viz.contract.Update {
-        machine: command.machine,
+    let change = PlanChange {
         target: checked.target,
         revision,
-        turn: .None,
         catalog: checked.catalog,
         questions: checked.questions,
         timers: checked.timers,
@@ -650,7 +703,7 @@ pub fn State.decide(
         record: true,
         command_hash,
         reply,
-        update: .Some(update),
+        change: .Some(change),
         next_project: checked.next_project,
         next_thread: checked.next_thread,
         next_queue: s.next_queue,
@@ -672,6 +725,8 @@ pub fn State.decide(
 // A stale plan publishes nothing. Read the current facts and decide again.
 pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
     if read_version(s) != plan.version { return .None }
+    let from_seq = s.sync_seq
+    let deltas: Vec<viz.contract.Delta> = []
     if plan.record {
         s.version += 1
         s.receipts.insert(plan.reply.command.id, StoredReceipt {
@@ -681,15 +736,27 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             result: plan.reply.result,
         })
     }
-    if plan.update is .Some(change) {
-        s.snapshot.revision = change.revision
+    if plan.change is .Some(change) {
+        let rev = change.revision
+        let is_delete = plan.reply.command.intent is .Delete(_)
+        let catalog_changed = false
+        let questions_changed = false
+        let watches_changed = false
+        let usage_changed = false
+        let status_deltas: Vec<viz.contract.Delta> = []
+        let task_deltas: Vec<viz.contract.Delta> = []
+        let turn_upsert: Option<viz.contract.Delta> = .None
+
+        s.snapshot.revision = rev
         s.next_project = std.num.max(s.next_project, plan.next_project)
         s.next_thread = std.num.max(s.next_thread, plan.next_thread)
         s.next_queue = std.num.max(s.next_queue, plan.next_queue)
         s.next_timer = std.num.max(s.next_timer, plan.next_timer)
+
         if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
-            if plan.reply.command.intent is .Delete(_) {
+            catalog_changed = true
+            if is_delete {
                 s.questions.delete_scope(change.target)
                 s.snapshot.questions = s.questions.all_pending()
                 s.snapshot.timers = s.snapshot.timers.filter { t => !change.target.includes(t.target) }
@@ -701,14 +768,21 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 for k in drop_ec { let _ = s.entry_counts.remove(k) }
                 if s.costs.retain_catalog(s.snapshot.catalog) {
-                    s.snapshot.usage.threads = s.costs.to_views()
+                    let next_threads = s.costs.to_views()
+                    if next_threads != s.snapshot.usage.threads {
+                        s.snapshot.usage.threads = next_threads
+                        usage_changed = true
+                    }
                 }
                 s.snapshot.watches = s.subscriptions.watch_infos()
             }
         }
         for stop_op in plan.stopping_turns {
             for item in mut s.snapshot.turns {
-                if item.id == stop_op { item.status = .Stopping }
+                if item.id == stop_op {
+                    item.status = .Stopping
+                    status_deltas.push(.TurnStatus { revision: rev, id: stop_op, status: .Stopping })
+                }
             }
         }
         for cancel_op in plan.cancelled_turns {
@@ -717,25 +791,33 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 if item.id == cancel_op {
                     item.status = .Cancelled
                     cancel_target = .Some(item.target)
+                    status_deltas.push(.TurnStatus { revision: rev, id: cancel_op, status: .Cancelled })
                 }
             }
             let _ = s.pending.remove(cancel_op)
             if cancel_target is .Some(t) {
-                s.set_active_selection(t, false)
+                if s.set_active_selection(t, false) { catalog_changed = true }
                 if s.questions.cancel_thread(t) > 0 {
                     s.snapshot.questions = s.questions.all_pending()
+                    questions_changed = true
                 }
-                let _ = s.subscriptions.record_child_event(s.snapshot.catalog, t, change.revision, .Cancelled, "Thread ${t.thread.value} cancelled", plan.event_at)
-                s.snapshot.watches = s.subscriptions.watch_infos()
+                let _ = s.subscriptions.record_child_event(s.snapshot.catalog, t, rev, .Cancelled, "Thread ${t.thread.value} cancelled", plan.event_at)
+                let next_w = s.subscriptions.watch_infos()
+                if next_w != s.snapshot.watches {
+                    s.snapshot.watches = next_w
+                    watches_changed = true
+                }
             }
         }
         if plan.added_watch is .Some(w) {
             s.subscriptions.insert_planned_watch(w, plan.next_watch)
             s.snapshot.watches = s.subscriptions.watch_infos()
+            watches_changed = true
         }
         if plan.removed_watch is .Some(sid) {
             let _ = s.subscriptions.cancel_watch(sid)
             s.snapshot.watches = s.subscriptions.watch_infos()
+            watches_changed = true
         }
         if plan.relayed_message is .Some(msg) {
             let key = WakeupKey { subscriber: msg.to, source: msg.from, revision: msg.revision, trigger: .DirectMessage }
@@ -745,50 +827,117 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
         if plan.answered_question is .Some((qid, _, val)) {
             if (try s.questions.answer(plan.reply.command.id, change.target, qid, val)).is_ok() {
                 s.snapshot.questions = s.questions.all_pending()
+                questions_changed = true
             }
         }
         if plan.cancelled_task is .Some((task_id, _)) {
             for task in mut s.snapshot.tasks {
                 if task.target == change.target && task.id == task_id {
-                    task.status = "cancelling"
+                    task.status = .Cancelling
                     task.cancellable = false
+                    task_deltas.push(.Task(task.clone()))
                 }
             }
         }
         if plan.new_turn is .Some(turn) {
-            let work_intent: viz.contract.Intent = if turn.attachments.is_empty() {
-                .Send(turn.prompt.clone())
-            } else {
-                .SendAttached { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() }
-            }
             let work_cmd = viz.contract.Command {
                 id: turn.id,
                 machine: plan.reply.command.machine,
                 target: turn.target,
-                intent: work_intent,
+                intent: .Send { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
             }
             s.pending.insert(turn.id, work_cmd)
             if change.evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
             s.bump_entries(turn.target, 3)
             s.snapshot.turns.push(turn.clone())
+            turn_upsert = .Some(.TurnUpsert { revision: rev, turn, evicted: change.evicted })
         }
         if plan.confirmed_queue is .Some(qid) {
             let _ = s.started_queue.insert(qid)
         }
+        let queue_changed = false
         if change.queue is .Some(queue) {
             s.snapshot.queue = queue.clone()
+            queue_changed = true
         }
         if change.recovered is .Some(recovered) {
             s.snapshot.recovered = recovered.clone()
+            queue_changed = true
         }
+        let timers_changed = false
         if change.timers is .Some(timers) {
             s.snapshot.timers = timers.clone()
+            if !is_delete { timers_changed = true }
         }
         if change.watches is .Some(watches) {
-            s.snapshot.watches = watches.clone()
+            if !is_delete {
+                s.snapshot.watches = watches.clone()
+                watches_changed = true
+            }
+        }
+
+        // Emit deltas in strict dependency order so client application matches `s.snapshot` 100%.
+        let emitted_rev = false
+        if catalog_changed {
+            let d = viz.contract.Delta.Catalog { revision: rev, catalog: s.snapshot.catalog.clone() }
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        if usage_changed {
+            let d = viz.contract.Delta.Usage(s.snapshot.usage.clone())
+            s.push_delta(d.clone())
+            deltas.push(move d)
+        }
+        if turn_upsert is .Some(d) {
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        for d in status_deltas {
+            s.push_delta(d.clone())
+            deltas.push(d.clone())
+            emitted_rev = true
+        }
+        if queue_changed {
+            let d = viz.contract.Delta.Queue {
+                revision: rev,
+                queue: s.snapshot.queue.clone(),
+                recovered: if change.recovered.is_some() { .Some(s.snapshot.recovered.clone()) } else { .None },
+            }
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        if questions_changed {
+            let d = viz.contract.Delta.Questions { revision: rev, questions: s.snapshot.questions.clone() }
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        if timers_changed {
+            let d = viz.contract.Delta.Timers { revision: rev, timers: s.snapshot.timers.clone() }
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        if watches_changed {
+            let d = viz.contract.Delta.Watches { revision: rev, watches: s.snapshot.watches.clone() }
+            s.push_delta(d.clone())
+            deltas.push(move d)
+            emitted_rev = true
+        }
+        for d in task_deltas {
+            s.push_delta(d.clone())
+            deltas.push(d.clone())
+        }
+        if !emitted_rev {
+            let d = viz.contract.Delta.Revision(rev)
+            s.push_delta(d.clone())
+            deltas.push(move d)
         }
     }
-    .Some(Committed { reply: plan.reply, update: plan.update })
+    .Some(Committed { reply: plan.reply, from_seq, to_seq: s.sync_seq, deltas })
 }
 
 fn State.bump_entries(mut s: State, target: viz.contract.Target, delta: u64) {
@@ -866,7 +1015,7 @@ pub fn State.referenced_blobs(s: State) -> Set<viz.contract.BlobDigest> {
     }
     for key in s.pending.keys_view() {
         if s.pending.get_view(key) is .Some(cmd) {
-            if cmd.intent is .SendAttached { attachments, .. } | .QueueAttached { attachments, .. } {
+            if cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } {
                 for slot in attachments {
                     let _ = refs.insert(slot.blob.digest.clone())
                 }
@@ -933,11 +1082,11 @@ pub fn Plan.created_bot_view(p: Plan) -> Option<view viz.contract.Conversation> 
 pub fn Plan.answered_question_view(p: Plan) -> Option<view (viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> from { p } {
     match p.answered_question { .Some(v) => .Some(v), .None => .None }
 }
-pub fn Plan.cancelled_task(p: Plan) -> Option<(str, viz.contract.TaskKind)> { p.cancelled_task.clone() }
+pub fn Plan.cancelled_task(p: Plan) -> Option<(viz.contract.TaskId, viz.contract.TaskKind)> { p.cancelled_task.clone() }
 
 pub fn Plan.selected(p: Plan) -> Option<viz.contract.AgentSelection> {
     if p.resolved_selection is .Some(sel) { return .Some(sel.clone()) }
-    let .Some(change) = p.update else { return .None }
+    let .Some(change) = p.change else { return .None }
     let .Some(catalog) = change.catalog else { return .None }
     for t in catalog.threads {
         if t.target == change.target { return .Some(t.next_selection.clone()) }
@@ -946,7 +1095,7 @@ pub fn Plan.selected(p: Plan) -> Option<viz.contract.AgentSelection> {
 }
 
 pub fn Plan.queue_snapshot_view(p: Plan) -> Option<[viz.contract.QueueItem]> from { p } {
-    match p.update {
+    match p.change {
         .Some(change) => match change.queue {
             .Some(q) => .Some(q.view_of())
             .None => .None
@@ -956,7 +1105,7 @@ pub fn Plan.queue_snapshot_view(p: Plan) -> Option<[viz.contract.QueueItem]> fro
 }
 
 pub fn Plan.updated_watches_view(p: Plan) -> Option<[viz.contract.WatchInfo]> from { p } {
-    match p.update {
+    match p.change {
         .Some(change) => match change.watches {
             .Some(w) => .Some(w.view_of())
             .None => .None

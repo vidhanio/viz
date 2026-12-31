@@ -30,7 +30,7 @@ pub linear struct Runtime {
     priv listener: viz.transport.Listener
     priv zones: Map<str, time.TimeZone>
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
-    priv pending_cancels: Vec<(viz.contract.Target, str, viz.contract.TaskKind)> = []
+    priv pending_cancels: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind)> = []
     priv pending_wipes: Vec<viz.contract.Target> = []
     priv stopped: bool = false
 }
@@ -367,7 +367,7 @@ pub fn Runtime.handle_request(
     mut r: Runtime,
     req: viz.transport.Request,
     now: viz.contract.Timestamp,
-    cursor: Option<viz.contract.Revision> = .None,
+    cursor: Option<viz.contract.SyncSeq> = .None,
     fault: Fault = .None,
 ) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
     if r.stopped { fail Error.Interrupted }
@@ -382,7 +382,15 @@ pub fn Runtime.handle_request(
             .Page(page)
         }
         .Subscribe => .Snapshot(r.snapshot())
-        .Next => viz.transport.next_response(cursor, r.snapshot_view())?
+        .Next => {
+            let .Some(since) = cursor else { fail viz.transport.Error.OutOfOrder }
+            match r.store.state.deltas_since(since) {
+                .Some((_, deltas)) if deltas.is_empty() => .Idle
+                .Some((to_seq, deltas)) => .Events { from_seq: since, to_seq, deltas }
+                .None => .Snapshot(r.snapshot())
+            }
+        }
+        .Usage(scope) => .Usage(r.store.state.usage_report(scope))
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
@@ -422,10 +430,8 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id)? else { return false }
-    let response = match req {
-        .Next => r.listener.next(id, r.snapshot_view())?
-        other => r.handle_request(other, now, .None, fault)?
-    }
+    let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
+    let response = r.handle_request(req, now, cursor, fault)?
     if response == .Incompatible {
         r.listener.write(id, .Incompatible)?
         fail viz.transport.Error.Incompatible

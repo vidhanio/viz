@@ -85,7 +85,7 @@ priv struct fedrt_Session {
     priv ready: bool = false
     priv closed: bool = false
     priv incompatible: bool = false
-    priv cursor: Option<viz.contract.Revision> = .None
+    priv cursor: Option<viz.contract.SyncSeq> = .None
 }
 
 priv fn fedrt_Session.new() -> fedrt_Session {
@@ -113,8 +113,8 @@ priv fn fedrt_Session.serve_bytes(
         match res {
             .Welcome(_, _) => s.ready = true
             .Incompatible => { s.closed = true; s.incompatible = true }
-            .Snapshot(snap) => s.cursor = .Some(snap.revision)
-            .Event(ev) => s.cursor = .Some(ev.revision)
+            .Snapshot(snap) => s.cursor = .Some(snap.sync_seq)
+            .Events { to_seq, .. } => s.cursor = .Some(to_seq)
             _ => {}
         }
         out.push(viz.transport.encode_response(move res)?)
@@ -213,7 +213,7 @@ priv fn fedrt_FedView.route_send(
         seq = peer.next_seq
         peer.next_seq += 1u64
     }
-    .Some(fedrt_cmd(machine, 50u64 + machine.value, seq, target, .Send(prompt.clone())))
+    .Some(fedrt_cmd(machine, 50u64 + machine.value, seq, target, .Send { prompt: prompt.clone() }))
 }
 
 priv fn fedrt_FedView.merge_search(
@@ -358,7 +358,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             let coalesced: Vec<u8> = []
             for b in viz.transport.encode_request(.Subscribe)? { coalesced.push(b) }
             for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
-            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("hello over stdio"))))? { coalesced.push(b) }
+            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "hello over stdio" })))? { coalesced.push(b) }
             let batch_out = bridge.serve_bytes(mut rt, coalesced.view_of(), fedrt_ts(11))?
             assert(batch_out.len() == 3)
             let rf = viz.transport.StreamFramer.new()
@@ -369,7 +369,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
 
             // 3. Next catches up to new revision, then returns Idle when current.
             let next_1 = fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))?
-            assert(next_1 is .Snapshot(_) | .Event(_))
+            assert(next_1 is .Snapshot(_) | .Events { .. })
             assert(fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))? == .Idle)
 
             // 4. Read (History/search) finds the submitted prompt.
@@ -421,7 +421,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 assert(m == FEDRT_M1)
                 store1 = s
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Local Thread One", .None))), fedrt_ts(2))?
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("shared-token local-m1"))), fedrt_ts(3))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "shared-token local-m1" })), fedrt_ts(3))?
                 let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(4))? else { assert(false); return }
                 m1_rev_before_remote = snap1.revision
                 let _ = fed.attach_and_observe(FEDRT_M1, store1, snap1)
@@ -438,7 +438,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 assert(m == FEDRT_M2)
                 store2 = s
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Remote Thread One", .None))), fedrt_ts(2))?
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 2u64, FEDRT_T1, .Send("shared-token remote-m2"))), fedrt_ts(3))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 2u64, FEDRT_T1, .Send { prompt: "shared-token remote-m2" })), fedrt_ts(3))?
                 // Route a remote command specifically to Machine 2 Thread 1.
                 let .Some(remote_cmd) = fed.route_send(FEDRT_M2, FEDRT_T1, "remote-only-command") else { assert(false); return }
                 assert(remote_cmd.machine == FEDRT_M2 && remote_cmd.target == FEDRT_T1)
@@ -463,7 +463,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
                 let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(6))?
-                let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send("must-not-hit-m1"))
+                let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send { prompt: "must-not-hit-m1" })
                 let .Reply(refused) = fedrt_roundtrip(mut b1, mut rt1, .Submit(wrong), fedrt_ts(6))? else { assert(false); return }
                 assert(refused.result == .Refused(.WrongMachine))
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
@@ -509,7 +509,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send("missed-rev-while-partitioned"))), fedrt_ts(16))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send { prompt: "missed-rev-while-partitioned" })), fedrt_ts(16))?
                 assert(rt2.snapshot_view().revision.value > m2_rev_before_partition.value)
             }
         }
@@ -591,7 +591,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
                 let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(2))?
-                let send_cmd = fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("work before move"))
+                let send_cmd = fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "work before move" })
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(send_cmd.clone()), fedrt_ts(3))?
                 // Complete the turn so source Thread 1 has finished history and is idle for safe move.
                 let _ = rt1.attempt(send_cmd.id)?

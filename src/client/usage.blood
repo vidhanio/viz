@@ -34,55 +34,33 @@ pub fn add_decimal_text(a: str, b: str) -> str {
     add_decimal(parse_decimal(a), parse_decimal(b)).to_str()
 }
 
-priv fn collect_scope_targets(catalog: view viz.contract.Catalog, scope: viz.contract.Target) -> Set<viz.contract.Target> {
-    let visited = Set.new<viz.contract.Target>()
-    if scope.project.value == 0 {
-        return visited
-    }
-    if scope.thread.value == 0 {
-        for conv in catalog.threads {
-            if conv.target.project == scope.project {
-                let _ = visited.insert(conv.target)
-            }
-        }
-        return visited
-    }
-    let queue: Vec<viz.contract.Target> = [scope]
-    let _ = visited.insert(scope)
-    let idx: u64 = 0
-    while idx < queue.len() {
-        let current = queue[idx]
-        idx += 1
-        for conv in catalog.threads {
-            if conv.target.project == scope.project && conv.parent == .Some(current.thread) {
-                if visited.insert(conv.target) {
-                    queue.push(conv.target)
-                }
-            }
-        }
-    }
-    visited
-}
-
 @derive(Copy)
 priv struct CurrencyAcc {
     priv total: decimal.Decimal
     priv counted_threads: u64
 }
 
-priv fn summarize_usage(
+/// Summarizes an arbitrary `UsageSnapshot` (such as an on-demand `Request.Usage` response)
+/// optionally scoped to a project or thread subtree using `catalog.subtree`.
+pub fn summarize_usage_snapshot(
     usage: view viz.contract.UsageSnapshot
     catalog: view viz.contract.Catalog
-    scope: Option<viz.contract.Target>
+    scope: Option<viz.contract.Target> = .None
 ) -> UsageSummary {
     let scoped_targets: Option<Set<viz.contract.Target>> = match scope {
         .None => .None
         .Some(target) if target.project.value == 0 => .None
-        .Some(target) => .Some(collect_scope_targets(catalog, target))
+        .Some(target) => {
+            let allowed = Set.new<viz.contract.Target>()
+            for t in catalog.subtree(target) {
+                let _ = allowed.insert(t)
+            }
+            .Some(allowed)
+        }
     }
 
     let threads: Vec<viz.contract.ThreadUsageView> = []
-    let by_currency = Map.new<str, CurrencyAcc>()
+    let by_currency = Map.new<viz.contract.CurrencyCode, CurrencyAcc>()
     let missing_cost_threads: u64 = 0
     let input_tokens: u64 = 0
     let output_tokens: u64 = 0
@@ -94,15 +72,15 @@ priv fn summarize_usage(
         threads.push(entry.clone())
         input_tokens = saturating_add_u64(input_tokens, entry.input_tokens)
         output_tokens = saturating_add_u64(output_tokens, entry.output_tokens)
-        if entry.currency is .Some(cur) && entry.amount is .Some(amt) {
-            let parsed = parse_decimal(amt)
-            if by_currency.get_view(cur) is .Some(acc) {
-                by_currency.insert(cur.clone(), CurrencyAcc {
+        if entry.cost is .Some(cost) {
+            let parsed = parse_decimal(cost.amount)
+            if by_currency.get_view(cost.currency) is .Some(acc) {
+                by_currency.insert(cost.currency.clone(), CurrencyAcc {
                     total: add_decimal(acc.total, parsed)
                     counted_threads: acc.counted_threads + 1
                 })
             } else {
-                by_currency.insert(cur.clone(), CurrencyAcc {
+                by_currency.insert(cost.currency.clone(), CurrencyAcc {
                     total: parsed
                     counted_threads: 1
                 })
@@ -139,11 +117,11 @@ priv fn summarize_usage(
 
 /// Projects all observed thread usage reports and visible subscription quotas.
 pub fn Client.usage_view(c: Client) -> UsageSummary {
-    summarize_usage(c.view.usage, c.view.catalog, .None)
+    summarize_usage_snapshot(c.view.usage, c.view.catalog, .None)
 }
 
 /// Projects usage reports scoped to `scope` (project when `thread == 0`, subtree otherwise)
 /// along with visible subscription quotas.
 pub fn Client.tree_usage(c: Client, scope: viz.contract.Target) -> UsageSummary {
-    summarize_usage(c.view.usage, c.view.catalog, .Some(scope))
+    summarize_usage_snapshot(c.view.usage, c.view.catalog, .Some(scope))
 }

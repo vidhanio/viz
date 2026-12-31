@@ -14,7 +14,7 @@ priv fn setup_send() -> (State, viz.contract.Command, Finished) {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Send("hello")
+        intent: .Send { prompt: "hello" }
     }
     let sp = state.decide(send, viz.contract.Timestamp { value: 2 })
     let _ = state.commit(move sp)
@@ -118,7 +118,7 @@ test "stale DeliveryPlan is rejected with zero mutation" {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Send("other")
+        intent: .Send { prompt: "other" }
     }
     let op = state.decide(other_send, viz.contract.Timestamp { value: 3 })
     assert(state.commit(move op).is_some())

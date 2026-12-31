@@ -70,14 +70,14 @@ priv struct PendingUsage {
 
 priv struct PendingTaskEvent {
     priv kind: viz.contract.TaskKind
-    priv id: str
+    priv id: viz.contract.TaskId
     priv title: str
-    priv status: str
+    priv status: viz.contract.TaskStatus
     priv background: bool
 }
 
 priv struct PendingNoticeEvent {
-    priv severity: str
+    priv severity: viz.contract.NoticeSeverity
     priv title: str
     priv background: bool
 }
@@ -93,7 +93,7 @@ priv linear struct Worker {
     priv program: str
     priv harness_name: str
     priv model_name: Option<str>
-    priv session_gen: u64
+    priv session_gen: viz.contract.SessionGen
     priv version: acp.Version
     priv binding: Option<Binding>
     priv child: std.sys.IoChild
@@ -114,7 +114,7 @@ priv linear struct Worker {
     priv pending_tasks: Vec<PendingTaskEvent> = []
     priv pending_notices: Vec<PendingNoticeEvent> = []
     priv pending_commands: Option<Vec<(str, str)>> = .None
-    priv cancelling_task: Option<(str, viz.contract.TaskKind, acp.RequestId)> = .None
+    priv cancelling_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, acp.RequestId)> = .None
     priv caps_steering: bool = false
     priv caps_image: bool = false
     priv discovered_caps: bool = false
@@ -190,7 +190,7 @@ fn Worker.launch(
     program: str,
     harness_name: str,
     model_name: Option<str>,
-    session_gen: u64,
+    session_gen: viz.contract.SessionGen,
     cwd: str,
     version: acp.Version,
     move binding: Option<Binding>,
@@ -411,7 +411,7 @@ fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
     )
     for notice in notices {
         w.pending_notices.push(PendingNoticeEvent {
-            severity: "warning",
+            severity: .Warning,
             title: notice.clone(),
             background: false,
         })
@@ -531,10 +531,10 @@ fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } 
     w.queue(frame)?
 }
 
-fn Worker.cancel_task(mut w: Worker, task_id: str, kind: viz.contract.TaskKind) fails { acp.Error } {
+fn Worker.cancel_task(mut w: Worker, task_id: viz.contract.TaskId, kind: viz.contract.TaskKind) fails { acp.Error } {
     let ctrl: acp.Control = match kind {
-        .Tool => .CancelTool(acp.ToolId { value: task_id.clone() })
-        .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.clone() })
+        .Tool => .CancelTool(acp.ToolId { value: task_id.value.clone() })
+        .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.value.clone() })
     }
     let call = w.protocol.control(ctrl)?
     w.cancelling_task = .Some((task_id.clone(), kind, call.id))
@@ -547,20 +547,27 @@ priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
         .Usage(u) => record_usage_update(mut w, u)
         .Tokens(tok, _) => record_tokens_update(mut w, tok)
         .Tool(tool) => {
-            let id = tool.tool_call_id.value.clone()
-            let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.clone()
-            let status = tool.status.clone() ?? "running"
+            let id = viz.contract.TaskId { value: tool.tool_call_id.value.clone() }
+            let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
+            let status: viz.contract.TaskStatus = match tool.status {
+                .Some(raw) => viz.contract.TaskStatus.from_acp_str(raw)
+                .None => .Running
+            }
             w.pending_tasks.push(PendingTaskEvent { kind: .Tool, id, title, status, background })
         }
         .Terminal(term) => {
-            let id = term.terminal_id.value.clone()
-            let title = term.command.clone() ?? id.clone()
-            let status = if term.exit_status.is_some() { "completed" } else { "running" }
+            let id = viz.contract.TaskId { value: term.terminal_id.value.clone() }
+            let title = term.command.clone() ?? id.value.clone()
+            let status: viz.contract.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
             w.pending_tasks.push(PendingTaskEvent { kind: .Terminal, id, title, status, background })
         }
         .Notice(severity, title) => {
             if !title.is_empty() {
-                w.pending_notices.push(PendingNoticeEvent { severity: severity.clone(), title: title.clone(), background })
+                w.pending_notices.push(PendingNoticeEvent {
+                    severity: viz.contract.NoticeSeverity.from_acp_str(severity),
+                    title: title.clone(),
+                    background,
+                })
                 if background { push_bg_text(mut w, title) }
             }
         }
@@ -572,13 +579,13 @@ priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
         .Chunk(.Agent, _, block) if background && block.kind == "text" => {
             if block.text is .Some(t) && !t.is_empty() {
                 push_bg_text(mut w, t)
-                w.pending_notices.push(PendingNoticeEvent { severity: "info", title: t.clone(), background: true })
+                w.pending_notices.push(PendingNoticeEvent { severity: .Info, title: t.clone(), background: true })
             }
         }
         .Output(_, data) if background => {
             if !data.is_empty() {
                 push_bg_text(mut w, data)
-                w.pending_notices.push(PendingNoticeEvent { severity: "output", title: data.clone(), background: true })
+                w.pending_notices.push(PendingNoticeEvent { severity: .Output, title: data.clone(), background: true })
             }
         }
         _ => {}
@@ -692,7 +699,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: "running", background: false })
+                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false })
                 return .None
             }
             fail e
@@ -778,7 +785,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: "cancelled", background: false })
+                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Cancelled, background: false })
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}

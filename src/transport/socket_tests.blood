@@ -65,7 +65,7 @@ test "each peer has one subscription slot and excess streams get Busy" {
             listener.write(id, .Welcome(machine, viz.contract.StoreId { value: 2 }))?
             listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
             listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
-            assert(listener.next(id, viz.contract.Snapshot { machine })? == .Idle)
+            assert(listener.peer_cursor(id)? == .Some(viz.contract.SyncSeq { value: 0 }))
         }
         let overflow = Stream.connect(path)?
         defer Stream.close(move overflow)

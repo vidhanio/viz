@@ -40,7 +40,7 @@ priv fn q_setup(steering: bool) -> (State, viz.contract.Target) fails { NotFound
 }
 
 priv fn start_running_turn(mut s: State, t: viz.contract.Target, session: u64, seq: u64, prompt: str) -> Finished fails { NotFound } {
-    let c = q_apply(mut s, session, seq, t, .Send(prompt.clone()), seq)?
+    let c = q_apply(mut s, session, seq, t, .Send { prompt: prompt.clone() }, seq)?
     assert(c.reply.result is .Accepted(_))
     let op = queue_op(session, seq)
     let _ = s.attempt(op)?
@@ -51,7 +51,7 @@ priv fn start_running_turn(mut s: State, t: viz.contract.Target, session: u64, s
 
 test "start-when-idle" {
     let (s, t) = q_setup(false)?
-    let send_res = q_apply(mut s, 1, 2, t, .Send("first"), 2)?
+    let send_res = q_apply(mut s, 1, 2, t, .Send { prompt: "first" }, 2)?
     assert(send_res.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns.len() == 1)
     assert(s.snapshot_view().queue.is_empty())
@@ -63,7 +63,7 @@ test "start-when-idle" {
     s.advance(owner1, .Completed)?
 
     // Queue on an idle thread with no earlier waiting work starts immediately.
-    let queue_res = q_apply(mut s, 1, 3, t, .Queue("second"), 3)?
+    let queue_res = q_apply(mut s, 1, 3, t, .Queue { prompt: "second" }, 3)?
     assert(queue_res.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns.len() == 2)
     assert(s.snapshot_view().turns[1].prompt == "second")
@@ -74,9 +74,9 @@ test "correct-now-follow-up-later" {
     // Steering-capable harness: Queue waits, Send steers immediately without waiting behind Queue.
     let (s, t) = q_setup(true)?
     let owner = start_running_turn(mut s, t, 1, 2, "Fix the bug")?
-    let q_res = q_apply(mut s, 1, 3, t, .Queue("Write docs"), 3)?
+    let q_res = q_apply(mut s, 1, 3, t, .Queue { prompt: "Write docs" }, 3)?
     assert(q_res.reply.result is .Accepted(_))
-    let steer_res = q_apply(mut s, 1, 4, t, .Send("Keep the public API"), 4)?
+    let steer_res = q_apply(mut s, 1, 4, t, .Send { prompt: "Keep the public API" }, 4)?
     assert(steer_res.reply.result is .Accepted(_))
 
     let snap = s.snapshot()
@@ -101,8 +101,8 @@ test "correct-now-follow-up-later" {
     // Non-steering harness: explain fallback and keep both prompts waiting in order without interruption.
     let (s2, t2) = q_setup(false)?
     let _owner2 = start_running_turn(mut s2, t2, 1, 2, "Fix the bug")?
-    assert(q_apply(mut s2, 1, 3, t2, .Queue("Write docs"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s2, 1, 4, t2, .Send("Keep the public API"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 3, t2, .Queue { prompt: "Write docs" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 4, t2, .Send { prompt: "Keep the public API" }, 4)?.reply.result is .Accepted(_))
     let snap2 = s2.snapshot()
     assert(snap2.turns.len() == 1 && snap2.turns[0].status == .Running)
     assert(snap2.queue.len() == 2)
@@ -114,8 +114,8 @@ test "correct-now-follow-up-later" {
 test "queue-separate-turns" {
     let (s, t) = q_setup(false)?
     let owner = start_running_turn(mut s, t, 1, 2, "initial")?
-    assert(q_apply(mut s, 1, 3, t, .Queue("repeat me"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 2, 1, t, .Queue("repeat me"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, t, .Queue { prompt: "repeat me" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 2, 1, t, .Queue { prompt: "repeat me" }, 4)?.reply.result is .Accepted(_))
 
     let snap = s.snapshot()
     assert(snap.queue.len() == 2)
@@ -146,7 +146,7 @@ test "finish-during-steering" {
     // 1. Confirmed delivery before completion: never replays.
     let (s1, t1) = q_setup(true)?
     let o1 = start_running_turn(mut s1, t1, 1, 2, "work")?
-    assert(q_apply(mut s1, 1, 3, t1, .Send("correction"), 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s1, 1, 3, t1, .Send { prompt: "correction" }, 3)?.reply.result is .Accepted(_))
     let .Some(st1) = s1.next_steering_work(t1) else { assert(false); return }
     s1.resolve_steering(t1, st1.id, .Confirmed)?
     s1.advance(o1, .Completed)?
@@ -156,8 +156,8 @@ test "finish-during-steering" {
     // 2. Confirmed miss: moves ahead of earlier queued prompts to run next.
     let (s2, t2) = q_setup(true)?
     let o2 = start_running_turn(mut s2, t2, 1, 2, "work")?
-    assert(q_apply(mut s2, 1, 3, t2, .Queue("docs"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s2, 1, 4, t2, .Send("urgent fix"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 3, t2, .Queue { prompt: "docs" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 4, t2, .Send { prompt: "urgent fix" }, 4)?.reply.result is .Accepted(_))
     let .Some(st2) = s2.next_steering_work(t2) else { assert(false); return }
     s2.resolve_steering(t2, st2.id, .Missed)?
     s2.advance(o2, .Completed)?
@@ -170,7 +170,7 @@ test "finish-during-steering" {
     // 3. Unknown outcome (turn completes before steering resolves): stays Uncertain, never auto-dispatched!
     let (s3, t3) = q_setup(true)?
     let o3 = start_running_turn(mut s3, t3, 1, 2, "work")?
-    assert(q_apply(mut s3, 1, 3, t3, .Send("ambiguous"), 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s3, 1, 3, t3, .Send { prompt: "ambiguous" }, 3)?.reply.result is .Accepted(_))
     s3.advance(o3, .Completed)?
     assert(s3.snapshot_view().queue.len() == 1)
     assert(s3.snapshot_view().queue[0].state == .Uncertain)
@@ -185,10 +185,10 @@ test "finish-during-steering" {
 test "edit-waiting-prompts" {
     let (s, t) = q_setup(true)?
     let _owner = start_running_turn(mut s, t, 1, 2, "active")?
-    assert(q_apply(mut s, 1, 3, t, .Queue("first"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 4, t, .Queue("second"), 4)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 5, t, .Queue("third"), 5)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 6, t, .Send("in-flight steer"), 6)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, t, .Queue { prompt: "first" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 4, t, .Queue { prompt: "second" }, 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 5, t, .Queue { prompt: "third" }, 5)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 6, t, .Send { prompt: "in-flight steer" }, 6)?.reply.result is .Accepted(_))
 
     let q1 = s.snapshot_view().queue[0].id
     let q2 = s.snapshot_view().queue[1].id
@@ -223,9 +223,9 @@ test "edit-waiting-prompts" {
 test "promote-one-prompt" {
     let (s, t) = q_setup(false)?
     let _owner = start_running_turn(mut s, t, 1, 2, "running")?
-    assert(q_apply(mut s, 1, 3, t, .Queue("one"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 4, t, .Queue("two"), 4)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 5, t, .Queue("three"), 5)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, t, .Queue { prompt: "one" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 4, t, .Queue { prompt: "two" }, 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 5, t, .Queue { prompt: "three" }, 5)?.reply.result is .Accepted(_))
 
     let q1 = s.snapshot_view().queue[0].id
     let q2 = s.snapshot_view().queue[1].id
@@ -257,8 +257,8 @@ test "race-takeback-and-promotion" {
     // Ordering A: TakeBack wins -> Promote loses with Invalid, retrying winning TakeBack returns cached receipt.
     let (s1, t1) = q_setup(true)?
     let _o1 = start_running_turn(mut s1, t1, 1, 2, "busy")?
-    assert(q_apply(mut s1, 1, 3, t1, .Queue("target"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s1, 1, 4, t1, .Queue("neighbour"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s1, 1, 3, t1, .Queue { prompt: "target" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s1, 1, 4, t1, .Queue { prompt: "neighbour" }, 4)?.reply.result is .Accepted(_))
     let queue_target_1 = s1.snapshot_view().queue[0].id
     let q_neighbour_1 = s1.snapshot_view().queue[1].id
 
@@ -282,8 +282,8 @@ test "race-takeback-and-promotion" {
     // Ordering B: Promote wins -> TakeBack loses with NotRunning, retrying winning Promote returns cached receipt.
     let (s2, t2) = q_setup(true)?
     let _o2 = start_running_turn(mut s2, t2, 1, 2, "busy")?
-    assert(q_apply(mut s2, 1, 3, t2, .Queue("target"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s2, 1, 4, t2, .Queue("neighbour"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 3, t2, .Queue { prompt: "target" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 4, t2, .Queue { prompt: "neighbour" }, 4)?.reply.result is .Accepted(_))
     let queue_target_2 = s2.snapshot_view().queue[0].id
 
     let pr_cmd2 = viz.contract.Command { id: queue_op(20, 1), machine: Q_MACHINE, target: t2, intent: .Promote(.Some(queue_target_2)) }
@@ -307,11 +307,11 @@ test "stop-during-a-stream" {
     let (s, t) = q_setup(false)?
     let owner = start_running_turn(mut s, t, 1, 2, "streaming")?
     s.advance(owner, .Chunk("partial "))?
-    assert(q_apply(mut s, 1, 3, t, .Queue("unsent-1"), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 4, t, .Queue("unsent-2"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, t, .Queue { prompt: "unsent-1" }, 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 4, t, .Queue { prompt: "unsent-2" }, 4)?.reply.result is .Accepted(_))
 
     // Stop during stream halts dispatch and marks both unsent prompts Halted.
-    let stop_res = q_apply(mut s, 1, 5, t, .Stop(owner.id), 5)?
+    let stop_res = q_apply(mut s, 1, 5, t, .Stop(.Some(owner.id)), 5)?
     assert(stop_res.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns[0].status == .Stopping)
     assert(s.snapshot_view().catalog.threads[0].halted)
@@ -368,10 +368,10 @@ test "stop-a-tree" {
     let g_owner = start_running_turn(mut s, grand, 1, 7, "g-run")?
     let sib_owner = start_running_turn(mut s, sibling, 1, 8, "sib-run")?
 
-    assert(q_apply(mut s, 1, 9, parent, .Queue("p-wait"), 9)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 10, child, .Queue("c-wait"), 10)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 11, grand, .Queue("g-wait"), 11)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 12, sibling, .Queue("sib-wait"), 12)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 9, parent, .Queue { prompt: "p-wait" }, 9)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 10, child, .Queue { prompt: "c-wait" }, 10)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 11, grand, .Queue { prompt: "g-wait" }, 11)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 12, sibling, .Queue { prompt: "sib-wait" }, 12)?.reply.result is .Accepted(_))
 
     // StopTree on parent stops parent, child, and grandchild while leaving sibling untouched.
     let tree_res = q_apply(mut s, 9, 1, parent, .StopTree, 13)?
@@ -595,11 +595,11 @@ impl verify.Sut<RaceRefState, RaceAct> for QueueRaceSut {
         })
         let t = queue_target(1)
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 1), machine: Q_MACHINE, target: t, intent: .StartThread("Main", .None) }, viz.contract.Timestamp { value: 1 }))
-        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 2), machine: Q_MACHINE, target: t, intent: .Send("run") }, viz.contract.Timestamp { value: 2 }))
+        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 2), machine: Q_MACHINE, target: t, intent: .Send { prompt: "run" } }, viz.contract.Timestamp { value: 2 }))
         let _ = try s.attempt(queue_op(1, 2))
         let _ = try s.advance(Finished { machine: Q_MACHINE, target: t, id: queue_op(1, 2) }, .Started)
-        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 3), machine: Q_MACHINE, target: t, intent: .Queue("item-1") }, viz.contract.Timestamp { value: 3 }))
-        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 4), machine: Q_MACHINE, target: t, intent: .Queue("item-2") }, viz.contract.Timestamp { value: 4 }))
+        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 3), machine: Q_MACHINE, target: t, intent: .Queue { prompt: "item-1" } }, viz.contract.Timestamp { value: 3 }))
+        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 4), machine: Q_MACHINE, target: t, intent: .Queue { prompt: "item-2" } }, viz.contract.Timestamp { value: 4 }))
         sut.q1 = s.snapshot_view().queue[0].id
         sut.q2 = s.snapshot_view().queue[1].id
         sut.state = s
@@ -620,7 +620,7 @@ impl verify.Sut<RaceRefState, RaceAct> for QueueRaceSut {
                 let target_qid = if sut.broken_stale_promote && sut.tb_receipt == .Some(.Accepted) { sut.q2 } else { sut.q1 }
                 viz.contract.Command { id: queue_op(20, 1), machine: Q_MACHINE, target: sut.target, intent: .Promote(.Some(target_qid)) }
             }
-            .StopThread => viz.contract.Command { id: queue_op(30, 1), machine: Q_MACHINE, target: sut.target, intent: .Stop(sut.run_op) }
+            .StopThread => viz.contract.Command { id: queue_op(30, 1), machine: Q_MACHINE, target: sut.target, intent: .Stop(.Some(sut.run_op)) }
         }
         let plan = sut.state.decide(cmd, viz.contract.Timestamp { value: 20 })
         let recorded = plan.records()
@@ -708,13 +708,13 @@ test "verify catches stale-promote neighbour bug mutant" {
 
 test "P0-1: rapid second Send while first turn is Accepted queues as Waiting instead of spawning concurrent turn" {
     let (s, t) = q_setup(true)?
-    let first = q_apply(mut s, 1, 2, t, .Send("first"), 2)?
+    let first = q_apply(mut s, 1, 2, t, .Send { prompt: "first" }, 2)?
     assert(first.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns.len() == 1 && s.snapshot_view().turns[0].status == .Accepted)
     assert(s.snapshot_view().queue.is_empty())
 
     // Rapid second Send before turn #1 is attempted or started must queue as Waiting.
-    let second = q_apply(mut s, 1, 3, t, .Send("second"), 3)?
+    let second = q_apply(mut s, 1, 3, t, .Send { prompt: "second" }, 3)?
     assert(second.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns.len() == 1)
     assert(s.snapshot_view().queue.len() == 1)
@@ -723,22 +723,23 @@ test "P0-1: rapid second Send while first turn is Accepted queues as Waiting ins
 }
 
 test "P0-2: Progress.Started on Stopping turn keeps Stopping with active selection and Stop(op) handles Accepted turns" {
-    // 1. Attempted Accepted turn stopped by explicit Stop(op) -> Stopping; late Progress.Started succeeds and keeps Stopping!
+    // 1. Attempted Accepted turn stopped by explicit Stop(.Some(op)) -> Stopping; late Progress.Started succeeds and keeps Stopping!
     let (s, t) = q_setup(false)?
-    let send_res = q_apply(mut s, 1, 2, t, .Send("early-stop"), 2)?
+    let send_res = q_apply(mut s, 1, 2, t, .Send { prompt: "early-stop" }, 2)?
     assert(send_res.reply.result is .Accepted(_))
     let op = queue_op(1, 2)
     let _ = s.attempt(op)?
     let owner = Finished { machine: Q_MACHINE, target: t, id: op }
 
-    let stop_res = q_apply(mut s, 1, 3, t, .Stop(op), 3)?
+    let stop_res = q_apply(mut s, 1, 3, t, .Stop(.Some(op)), 3)?
     assert(stop_res.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns[0].status == .Stopping)
-    if stop_res.update is .Some(u) {
-        if u.turn is .Some(ut) { assert(ut.status == .Stopping) } else { assert(false) }
+    let saw_stopping = for d in stop_res.deltas {
+        if d is .TurnStatus { status: .Stopping, .. } { break true }
     } else {
-        assert(false)
+        false
     }
+    assert(saw_stopping)
 
     // Late Progress.Started must NOT fail and must keep status == .Stopping while recording active_selection.
     let start_plan = s.plan_advance(owner, .Started, viz.contract.Timestamp { value: 4 })?
@@ -746,22 +747,23 @@ test "P0-2: Progress.Started on Stopping turn keeps Stopping with active selecti
     assert(s.snapshot_view().turns[0].status == .Stopping)
     assert(s.snapshot_view().catalog.threads[0].active_selection.is_some())
 
-    // 2. Unattempted Accepted turn stopped by explicit Stop(op) -> Cancelled immediately (consistent with Stop(0, 0)).
+    // 2. Unattempted Accepted turn stopped by explicit Stop(.Some(op)) -> Cancelled immediately (consistent with Stop(.None)).
     let (s2, t2) = q_setup(false)?
-    assert(q_apply(mut s2, 1, 2, t2, .Send("unattempted"), 2)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 2, t2, .Send { prompt: "unattempted" }, 2)?.reply.result is .Accepted(_))
     let op2 = queue_op(1, 2)
-    let stop2 = q_apply(mut s2, 1, 3, t2, .Stop(op2), 3)?
+    let stop2 = q_apply(mut s2, 1, 3, t2, .Stop(.Some(op2)), 3)?
     assert(stop2.reply.result is .Accepted(_))
     assert(s2.snapshot_view().turns[0].status == .Cancelled)
     assert(s2.pending_count() == 0)
-    if stop2.update is .Some(u2) {
-        if u2.turn is .Some(ut2) { assert(ut2.status == .Cancelled) } else { assert(false) }
+    let saw_cancelled = for d in stop2.deltas {
+        if d is .TurnStatus { status: .Cancelled, .. } { break true }
     } else {
-        assert(false)
+        false
     }
+    assert(saw_cancelled)
 }
 
-test "P0-4: Stop and StopTree cancelling unattempted Accepted turns include updated watches and questions in Update" {
+test "P0-4: Stop and StopTree cancelling unattempted Accepted turns emit updated watches and questions deltas" {
     let (s, parent) = q_setup(false)?
     let child1 = queue_target(2)
     let child2 = queue_target(3)
@@ -771,7 +773,7 @@ test "P0-4: Stop and StopTree cancelling unattempted Accepted turns include upda
     assert(q_apply(mut s, 1, 4, watcher, .StartThread("W", .None), 4)?.reply.result is .Accepted(_))
 
     // Start an unattempted Accepted turn on child1 and ask a pending question before registering watches.
-    assert(q_apply(mut s, 1, 5, child1, .Send("c1-work"), 5)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 5, child1, .Send { prompt: "c1-work" }, 5)?.reply.result is .Accepted(_))
     let q_plan1 = s.plan_ask_question(child1, .Url { message: "auth", url: "https://example.com" }, viz.contract.Timestamp { value: 6 })?
     assert(s.commit_delivery(move q_plan1))
     assert(s.snapshot_view().questions.len() == 1)
@@ -780,37 +782,53 @@ test "P0-4: Stop and StopTree cancelling unattempted Accepted turns include upda
     assert(q_apply(mut s, 1, 6, watcher, .AddWatch { mode: .All, targets: [child1, child2] }, 7)?.reply.result is .Accepted(_))
     assert(q_apply(mut s, 1, 7, watcher, .AddWatch { mode: .Any, targets: [child1, child2] }, 8)?.reply.result is .Accepted(_))
 
-    // Stop(0, 0) on child1 cancels unattempted turn -> Update must carry updated watches and empty questions!
-    let stop1 = q_apply(mut s, 1, 8, child1, .Stop(zero_operation()), 9)?
+    // Stop(.None) on child1 cancels unattempted turn -> deltas must carry updated watches and empty questions!
+    let stop1 = q_apply(mut s, 1, 8, child1, .Stop(.None), 9)?
     assert(stop1.reply.result is .Accepted(_))
-    let .Some(upd1) = stop1.update else { assert(false); return }
-    assert(upd1.questions == .Some([]))
-    assert(upd1.watches == .Some(s.snapshot_view().watches.clone()))
-    if upd1.watches is .Some(ws1) {
-        assert(ws1.len() == 2)
-        // Watch 1 (All): observed [child1], still active; Watch 2 (Any): settled inactive.
-        assert(ws1[0].active && ws1[0].observed == [child1])
-        assert(!ws1[1].active && ws1[1].observed == [child1])
-    } else {
-        assert(false)
+    let saw_q1 = false
+    let saw_w1 = false
+    for d in stop1.deltas {
+        match d {
+            .Questions { questions, .. } => {
+                assert(questions.is_empty())
+                saw_q1 = true
+            }
+            .Watches { watches, .. } => {
+                assert(watches == s.snapshot_view().watches)
+                assert(watches.len() == 2)
+                assert(watches[0].active && watches[0].observed == [child1])
+                assert(!watches[1].active && watches[1].observed == [child1])
+                saw_w1 = true
+            }
+            _ => {}
+        }
     }
+    assert(saw_q1 && saw_w1)
 
     // Start unattempted Accepted turns on parent (with pending question) and child2, then StopTree on parent.
-    assert(q_apply(mut s, 1, 9, parent, .Send("p-work"), 10)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 9, parent, .Send { prompt: "p-work" }, 10)?.reply.result is .Accepted(_))
     let q_plan2 = s.plan_ask_question(parent, .Url { message: "auth2", url: "https://example.com/2" }, viz.contract.Timestamp { value: 11 })?
     assert(s.commit_delivery(move q_plan2))
-    assert(q_apply(mut s, 1, 10, child2, .Send("c2-work"), 12)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 10, child2, .Send { prompt: "c2-work" }, 12)?.reply.result is .Accepted(_))
     let tree_stop = q_apply(mut s, 1, 11, parent, .StopTree, 13)?
     assert(tree_stop.reply.result is .Accepted(_))
-    let .Some(upd2) = tree_stop.update else { assert(false); return }
-    assert(upd2.questions == .Some([]))
-    assert(upd2.watches == .Some(s.snapshot_view().watches.clone()))
-    if upd2.watches is .Some(ws2) {
-        // Watch 1 (All) has now observed both child1 and child2 -> settled inactive!
-        assert(!ws2[0].active && ws2[0].observed == [child1, child2])
-    } else {
-        assert(false)
+    let saw_q2 = false
+    let saw_w2 = false
+    for d in tree_stop.deltas {
+        match d {
+            .Questions { questions, .. } => {
+                assert(questions.is_empty())
+                saw_q2 = true
+            }
+            .Watches { watches, .. } => {
+                assert(watches == s.snapshot_view().watches)
+                assert(!watches[0].active && watches[0].observed == [child1, child2])
+                saw_w2 = true
+            }
+            _ => {}
+        }
     }
+    assert(saw_q2 && saw_w2)
 }
 
 test "P0-7: server rejects client commands with zero session or zero sequence without recording receipts" {
@@ -822,7 +840,7 @@ test "P0-7: server rejects client commands with zero session or zero sequence wi
         id: queue_op(0, 1)
         machine: Q_MACHINE
         target: t
-        intent: .Send("forged-synthetic")
+        intent: .Send { prompt: "forged-synthetic" }
     }
     let p1 = s.decide(zero_session, viz.contract.Timestamp { value: 5 })
     assert(!p1.records())
@@ -834,7 +852,7 @@ test "P0-7: server rejects client commands with zero session or zero sequence wi
         id: queue_op(1, 0)
         machine: Q_MACHINE
         target: t
-        intent: .Send("zero-seq")
+        intent: .Send { prompt: "zero-seq" }
     }
     let p2 = s.decide(zero_seq, viz.contract.Timestamp { value: 6 })
     assert(!p2.records())
@@ -849,7 +867,7 @@ test "P1-1: Queue and Promote cannot start turns or steer while a question is pe
     let q_plan = s.plan_ask_question(t, .Url { message: "approve?", url: "https://example.com" }, viz.contract.Timestamp { value: 2 })?
     assert(s.commit_delivery(move q_plan))
 
-    assert(q_apply(mut s, 1, 2, t, .Queue("approve via text"), 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 2, t, .Queue { prompt: "approve via text" }, 3)?.reply.result is .Accepted(_))
     assert(s.snapshot_view().turns.is_empty())
     assert(s.snapshot_view().queue.len() == 1 && s.snapshot_view().queue[0].state == .Waiting)
     assert(s.snapshot_view().queue[0].note == NOTE_QUESTION_PENDING)
@@ -866,7 +884,7 @@ test "P1-1: Queue and Promote cannot start turns or steer while a question is pe
     let _owner = start_running_turn(mut s2, t2, 1, 2, "running")?
     let q_plan2 = s2.plan_ask_question(t2, .Url { message: "approve?", url: "https://example.com" }, viz.contract.Timestamp { value: 3 })?
     assert(s2.commit_delivery(move q_plan2))
-    assert(q_apply(mut s2, 1, 3, t2, .Queue("plain text"), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s2, 1, 3, t2, .Queue { prompt: "plain text" }, 4)?.reply.result is .Accepted(_))
     let qid2 = s2.snapshot_view().queue[0].id
     assert(q_apply(mut s2, 1, 4, t2, .Promote(.Some(qid2)), 5)?.reply.result is .Accepted(_))
     assert(s2.snapshot_view().queue[0].state == .Waiting)

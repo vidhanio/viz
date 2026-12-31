@@ -146,7 +146,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     assert(s.next_blocked_thread() == .Some(t2))
 
     // Ordinary Send text while a question is pending MUST NOT approve it; it queues with NOTE_QUESTION_PENDING.
-    let plain = viz.contract.Command { id: q_op(1, 3), machine, target: t2, intent: .Send("allow-once") }
+    let plain = viz.contract.Command { id: q_op(1, 3), machine, target: t2, intent: .Send { prompt: "allow-once" } }
     let .Some(plain_res) = s.commit(s.decide(plain, q_ts(4))) else { assert false; return }
     assert(plain_res.reply.result is .Accepted(_))
     assert(s.has_pending_question(t2))
@@ -179,14 +179,14 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
 
     // Background tasks, notices, commands, session provenance, and CancelTask.
     s.record_task(viz.contract.BackgroundTask {
-        id: "tool-1", target: t1, kind: .Tool, title: "cargo test", status: "running",
-        harness: "alpha", model: .Some("m1"), session_gen: 1, background: false, cancellable: true, updated_at: q_ts(10),
+        id: viz.contract.TaskId { value: "tool-1" }, target: t1, kind: .Tool, title: "cargo test", status: .Running,
+        harness: "alpha", model: .Some("m1"), session_gen: viz.contract.SessionGen { value: 1 }, background: false, cancellable: true, updated_at: q_ts(10),
     })
     s.record_notice(viz.contract.NoticeEntry {
-        target: t1, severity: "warning", title: "old session output",
-        harness: "alpha", model: .Some("m1"), session_gen: 1, background: true, created_at: q_ts(11),
+        target: t1, severity: .Warning, title: "old session output",
+        harness: "alpha", model: .Some("m1"), session_gen: viz.contract.SessionGen { value: 1 }, background: true, created_at: q_ts(11),
     })
-    s.set_commands(t1, "alpha", 1, [("review", "Review code"), ("compact", "Compact context")])
+    s.set_commands(t1, "alpha", viz.contract.SessionGen { value: 1 }, [("review", "Review code"), ("compact", "Compact context")])
     assert(s.snapshot_view().tasks.len() == 1)
     assert(s.snapshot_view().notices.len() == 1)
     assert(s.snapshot_view().commands.len() == 2)
@@ -196,18 +196,18 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     assert(s.snapshot_view().commands.is_empty())
     assert(s.snapshot_view().notices.len() == 1)
     assert(s.snapshot_view().notices[0].model == .Some("m1"))
-    assert(s.snapshot_view().notices[0].session_gen == 1)
+    assert(s.snapshot_view().notices[0].session_gen == viz.contract.SessionGen { value: 1 })
 
     // CancelTask transitions running cancellable task to cancelling; repeating fails NotRunning.
-    let cancel_cmd = viz.contract.Command { id: q_op(1, 5), machine, target: t1, intent: .CancelTask("tool-1") }
+    let cancel_cmd = viz.contract.Command { id: q_op(1, 5), machine, target: t1, intent: .CancelTask(viz.contract.TaskId { value: "tool-1" }) }
     let cancel_plan = s.decide(cancel_cmd, q_ts(12))
-    assert(cancel_plan.cancelled_task() == .Some(("tool-1", .Tool)))
+    assert(cancel_plan.cancelled_task() == .Some((viz.contract.TaskId { value: "tool-1" }, .Tool)))
     let .Some(cancel_res) = s.commit(move cancel_plan) else { assert false; return }
     assert(cancel_res.reply.result is .Accepted(_))
-    assert(s.snapshot_view().tasks[0].status == "cancelling")
+    assert(s.snapshot_view().tasks[0].status == .Cancelling)
     assert(!s.snapshot_view().tasks[0].cancellable)
 
-    let cancel_again = viz.contract.Command { id: q_op(1, 6), machine, target: t1, intent: .CancelTask("tool-1") }
+    let cancel_again = viz.contract.Command { id: q_op(1, 6), machine, target: t1, intent: .CancelTask(viz.contract.TaskId { value: "tool-1" }) }
     assert(s.decide(cancel_again, q_ts(13)).reply().result == .Refused(.NotRunning))
 }
 

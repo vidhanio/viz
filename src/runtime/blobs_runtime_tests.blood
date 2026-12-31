@@ -130,7 +130,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let ghost_cmd = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 2 },
                     machine, target: t1,
-                    intent: .SendAttached {
+                    intent: .Send {
                         prompt: "missing",
                         attachments: [viz.contract.AttachmentSlot { position: 0, blob: ghost_ref }],
                     },
@@ -145,7 +145,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let send_cmd = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 3 },
                     machine, target: t1,
-                    intent: .SendAttached { prompt: "Inspect these", attachments: turn_slots.clone() },
+                    intent: .Send { prompt: "Inspect these", attachments: turn_slots.clone() },
                 }
                 let send_reply = rt_blob_submit(mut store, send_cmd, rt_blob_ts(17))?
                 assert(send_reply.result is .Accepted(_))
@@ -164,7 +164,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let q_cmd = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 4 },
                     machine, target: t1,
-                    intent: .QueueAttached { prompt: "Queued follow-up", attachments: q_slots.clone() },
+                    intent: .Queue { prompt: "Queued follow-up", attachments: q_slots.clone() },
                 }
                 assert(rt_blob_submit(mut store, q_cmd, rt_blob_ts(18))?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)

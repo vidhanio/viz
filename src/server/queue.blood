@@ -21,10 +21,6 @@ priv fn is_recoverable_state(state: viz.contract.DeliveryState) -> bool {
     state is .Waiting | .Halted | .Missed | .Uncertain
 }
 
-priv fn zero_operation() -> viz.contract.Operation {
-    viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }
-}
-
 priv fn State.has_running_turn(s: State, target: viz.contract.Target) -> bool {
     for turn in s.snapshot.turns {
         if turn.target == target && turn.status == .Running { return true }
@@ -90,24 +86,6 @@ pub fn State.harness_supports_steering(s: State, target: viz.contract.Target) ->
     false
 }
 
-priv fn queue_subtree(catalog: view viz.contract.Catalog, root: viz.contract.Target) -> Set<viz.contract.Thread> {
-    let members = Set.new<viz.contract.Thread>()
-    let _ = members.insert(root.thread)
-    let added = true
-    while added {
-        added = false
-        for conv in catalog.threads {
-            if conv.target.project != root.project { continue }
-            if members.contains(conv.target.thread) { continue }
-            if conv.parent is .Some(p) && members.contains(p) {
-                let _ = members.insert(conv.target.thread)
-                added = true
-            }
-        }
-    }
-    members
-}
-
 priv fn place_at_thread_front(items: Vec<viz.contract.QueueItem>, target: viz.contract.Target, move promoted: viz.contract.QueueItem, before_steering: bool) -> Vec<viz.contract.QueueItem> {
     let out: Vec<viz.contract.QueueItem> = []
     let inserted = false
@@ -146,7 +124,6 @@ priv struct QueueDecision {
     priv evicted: Option<viz.contract.Operation> = .None
     priv stopping_turns: Vec<viz.contract.Operation> = []
     priv cancelled_turns: Vec<viz.contract.Operation> = []
-    priv update_turn: Option<viz.contract.Turn> = .None
     priv catalog: Option<viz.contract.Catalog> = .None
     priv queue: Option<Vec<viz.contract.QueueItem>> = .None
     priv recovered: Option<Vec<viz.contract.RecoveredPrompt>> = .None
@@ -192,9 +169,8 @@ priv fn start_turn_decision(
     let catalog = set_halted_on_catalog(s.snapshot.catalog, target, false)
     let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(target, false)] } else { [] }
     QueueDecision {
-        new_turn: .Some(turn.clone()),
+        new_turn: .Some(turn),
         evicted,
-        update_turn: .Some(turn),
         catalog,
         halted_changes,
         next_queue: s.next_queue,
@@ -450,67 +426,51 @@ priv fn preview_cancelled_effects(
     (updated_questions, updated_watches, planned_wakeups)
 }
 
-fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operation, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
+fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: Option<viz.contract.Operation>, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
     let stopping_turns: Vec<viz.contract.Operation> = []
     let cancelled_turns: Vec<viz.contract.Operation> = []
     let cancelled_targets: Vec<viz.contract.Target> = []
-    let update_turn: Option<viz.contract.Turn> = .None
 
-    if stop_id == zero_operation() {
-        let any_work = false
-        for turn in s.snapshot.turns {
-            if turn.target != cmd.target { continue }
-            if turn.status == .Running {
-                stopping_turns.push(turn.id)
-                let st = turn.clone()
-                st.status = .Stopping
-                update_turn = .Some(st)
-                any_work = true
-            } else if turn.status == .Accepted && s.pending.contains(turn.id) {
-                if s.attempted.contains(turn.id) {
-                    stopping_turns.push(turn.id)
-                    let st = turn.clone()
-                    st.status = .Stopping
-                    update_turn = .Some(st)
-                } else {
-                    cancelled_turns.push(turn.id)
-                    cancelled_targets.push(turn.target)
-                    let st = turn.clone()
-                    st.status = .Cancelled
-                    update_turn = .Some(st)
-                }
-                any_work = true
-            }
-        }
-        if !any_work && !s.has_waiting_queue(cmd.target) { fail .NotRunning }
-    } else {
-        for turn in s.snapshot.turns {
-            if turn.id == stop_id && turn.target == cmd.target {
+    match stop_id {
+        .None => {
+            let any_work = false
+            for turn in s.snapshot.turns {
+                if turn.target != cmd.target { continue }
                 if turn.status == .Running {
                     stopping_turns.push(turn.id)
-                    let st = turn.clone()
-                    st.status = .Stopping
-                    update_turn = .Some(st)
-                    break
+                    any_work = true
                 } else if turn.status == .Accepted && s.pending.contains(turn.id) {
                     if s.attempted.contains(turn.id) {
                         stopping_turns.push(turn.id)
-                        let st = turn.clone()
-                        st.status = .Stopping
-                        update_turn = .Some(st)
                     } else {
                         cancelled_turns.push(turn.id)
                         cancelled_targets.push(turn.target)
-                        let st = turn.clone()
-                        st.status = .Cancelled
-                        update_turn = .Some(st)
                     }
-                    break
+                    any_work = true
                 }
             }
-        } else {
-            fail .NotRunning
+            if !any_work && !s.has_waiting_queue(cmd.target) { fail .NotRunning }
+        }
+        .Some(target_op) => {
+            for turn in s.snapshot.turns {
+                if turn.id == target_op && turn.target == cmd.target {
+                    if turn.status == .Running {
+                        stopping_turns.push(turn.id)
+                        break
+                    } else if turn.status == .Accepted && s.pending.contains(turn.id) {
+                        if s.attempted.contains(turn.id) {
+                            stopping_turns.push(turn.id)
+                        } else {
+                            cancelled_turns.push(turn.id)
+                            cancelled_targets.push(turn.target)
+                        }
+                        break
+                    }
+                }
+            } else {
+                fail .NotRunning
+            }
         }
     }
 
@@ -528,7 +488,6 @@ fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operat
     QueueDecision {
         stopping_turns,
         cancelled_turns,
-        update_turn,
         catalog,
         queue: if queue_changed { .Some(next_queue) } else { .None },
         updated_questions,
@@ -541,11 +500,14 @@ fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operat
 
 fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
-    let subtree = queue_subtree(s.snapshot.catalog, cmd.target)
+    let subtree = Set.new<viz.contract.Target>()
+    for target in s.snapshot.catalog.subtree(cmd.target) {
+        let _ = subtree.insert(target)
+    }
     let next_catalog = s.snapshot.catalog.clone()
     let halted_changes: Vec<(viz.contract.Target, bool)> = []
     for conv in mut next_catalog.threads {
-        if conv.target.project == cmd.target.project && subtree.contains(conv.target.thread) {
+        if subtree.contains(conv.target) {
             if !conv.halted {
                 conv.halted = true
                 halted_changes.push((conv.target, true))
@@ -556,7 +518,7 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.
     let cancelled_turns: Vec<viz.contract.Operation> = []
     let cancelled_targets: Vec<viz.contract.Target> = []
     for turn in s.snapshot.turns {
-        if turn.target.project != cmd.target.project || !subtree.contains(turn.target.thread) { continue }
+        if !subtree.contains(turn.target) { continue }
         if turn.status == .Running {
             stopping_turns.push(turn.id)
         } else if turn.status == .Accepted && s.pending.contains(turn.id) {
@@ -571,7 +533,7 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.
     let next_queue = s.snapshot.queue.clone()
     let queue_changed = false
     for item in mut next_queue {
-        if item.target.project == cmd.target.project && subtree.contains(item.target.thread) && item.state == .Waiting {
+        if subtree.contains(item.target) && item.state == .Waiting {
             item.state = .Halted
             queue_changed = true
         }

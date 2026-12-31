@@ -63,20 +63,24 @@ fn format_unix_ns_rfc3339(ns: u64) -> str {
 priv fn build_usage_output(summary: viz.client.UsageSummary) -> UsageOutputJson {
     let threads: Vec<UsageThreadJson> = []
     for t in summary.threads {
+        let (currency, amount): (Option<str>, Option<str>) = match t.cost {
+            .Some(cost) => (.Some(cost.currency.value.clone()), .Some(cost.amount.clone()))
+            .None => (.None, .None)
+        }
         threads.push(UsageThreadJson {
             project: t.target.project.value
             thread: t.target.thread.value
             revision: t.revision.value
             input_tokens: t.input_tokens
             output_tokens: t.output_tokens
-            currency: t.currency.clone()
-            amount: t.amount.clone()
+            currency
+            amount
         })
     }
     let currencies: Vec<UsageCurrencyJson> = []
     for c in summary.currencies {
         currencies.push(UsageCurrencyJson {
-            currency: c.currency.clone()
+            currency: c.currency.value.clone()
             total: c.total.clone()
             counted_threads: c.counted_threads
         })
@@ -152,16 +156,21 @@ priv fn render_usage_human(out: UsageOutputJson) -> str {
     text
 }
 
-fn usage_command(args: UsageArgs, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+fn usage_command(args: UsageArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let summary = match args.scope {
-        .All => c.usage_view()
+        .All => {
+            let raw = link.usage(.None)?
+            viz.client.summarize_usage_snapshot(raw, c.snapshot().catalog, .None)
+        }
         .Thread(key) => {
             let target = c.locate(key.as_key(), false)?
-            c.tree_usage(target)
+            let raw = link.usage(.Some(target))?
+            viz.client.summarize_usage_snapshot(raw, c.snapshot().catalog, .Some(target))
         }
         .Project(key) => {
             let target = c.locate(key.as_key(), true)?
-            c.tree_usage(target)
+            let raw = link.usage(.Some(target))?
+            viz.client.summarize_usage_snapshot(raw, c.snapshot().catalog, .Some(target))
         }
     }
     let output = build_usage_output(summary)

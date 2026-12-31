@@ -57,11 +57,14 @@ fn ProtocolState.accept_wire_response(
         .Snapshot(_) => {
             if !(req is .Subscribe | .Next) { fail .OutOfOrder }
         }
-        .Event(_) => {
+        .Events { .. } => {
             if !(req is .Next) { fail .OutOfOrder }
         }
         .Page(_) => {
             if !(req is .Read(_)) { fail .OutOfOrder }
+        }
+        .Usage(_) => {
+            if !(req is .Usage(_)) { fail .OutOfOrder }
         }
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
@@ -97,9 +100,9 @@ fn ProtocolState.apply_response(
             client.observe(snapshot)
             .Snapshot
         }
-        .Event(change) => {
+        .Events { from_seq, to_seq, deltas } => {
             if !(req is .Next) { fail .OutOfOrder }
-            client.update(change)
+            client.apply_events(from_seq, to_seq, deltas.view_of())
             .Event
         }
         .Page(page) => {
@@ -111,7 +114,7 @@ fn ProtocolState.apply_response(
             if !(req is .Next) { fail .OutOfOrder }
             .Idle
         }
-        .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+        .Usage(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -217,6 +220,23 @@ pub fn Connection.read(mut link: Connection, mut client: viz.client.Client, q: v
         _ => fail .Lost
     }
     let _ = link.exchange(mut client)?
+}
+
+pub fn Connection.usage(
+    mut link: Connection,
+    scope: Option<viz.contract.Target> = .None,
+) -> viz.contract.UsageSnapshot needs { std.sys.Net } fails { Failure } {
+    try {
+        link.request(.Usage(scope))?
+        let res = link.receive_response()?
+        match move res {
+            .Usage(u) => u
+            _ => fail viz.transport.Error.OutOfOrder
+        }
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
 }
 
 @derive(Eq)

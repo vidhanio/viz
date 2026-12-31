@@ -12,13 +12,19 @@ priv fn expect<T: std.Eq + std.Json>(owner: str, expected: T, actual: T) fails {
     }
 }
 
+priv struct EventBatch {
+    priv from_seq: viz.contract.SyncSeq
+    priv to_seq: viz.contract.SyncSeq
+    priv deltas: Vec<viz.contract.Delta>
+}
+
 priv struct Run {
     priv now: u64
     priv state: viz.server.State
     priv clients: Vec<viz.client.Client>
     priv commands: Vec<viz.contract.Command> = []
     priv replies: Vec<viz.contract.Reply> = []
-    priv updates: Vec<viz.contract.Update> = []
+    priv updates: Vec<EventBatch> = []
     priv snapshots: Vec<viz.contract.Snapshot>
     priv plans: Vec<viz.server.Plan> = []
     // In commit order, including in-flight work until the server retires it.
@@ -67,11 +73,14 @@ priv fn Run.submit(mut r: Run, t: Trace, slot: u64, cmd: viz.contract.Command, l
     let .Some(commit) = r.state.commit(move plan) else {
         fail Divergence { owner: "viz.server.commit", expected: "commit", actual: "stale plan" }
     }
-    if commit.update is .Some(change) {
-        if change.turn.is_some() {
-            r.pending.push(slot)
+    if !commit.deltas.is_empty() {
+        for d in commit.deltas {
+            if d is .TurnUpsert { .. } {
+                r.pending.push(slot)
+                break
+            }
         }
-        r.updates.push(change.clone())
+        r.updates.push(EventBatch { from_seq: commit.from_seq, to_seq: commit.to_seq, deltas: commit.deltas.clone() })
         r.snapshots.push(r.state.snapshot())
     }
     let origin = sender(t, cmd.id)
@@ -93,7 +102,7 @@ priv fn Run.history(r: Run, snapshot: viz.contract.Snapshot, revision: u64, slot
         expect("history target", true, snapshot.catalog.has_thread(cmd.target))?
         expect("history session", cmd.id.session.value, turn.id.session.value)?
         expect("history sequence", cmd.id.sequence, turn.id.sequence)?
-        let .Send(prompt) = cmd.intent else {
+        let .Send { prompt, .. } = cmd.intent else {
             fail Divergence { owner: "lab.history", expected: "send", actual: "create" }
         }
         expect("history prompt", prompt, turn.prompt)?
@@ -113,7 +122,7 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         }
         .Send(actor, prompt) => {
             let cmd = r.clients[index(actor)].send(target, prompt)
-            expect("viz.client.send", true, cmd.intent == .Send(prompt.clone()))?
+            expect("viz.client.send", true, cmd.intent == .Send { prompt: prompt.clone() })?
             r.issue(t, actor, move cmd)?
         }
         .Submit(slot, link) => {
@@ -129,7 +138,7 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         }
         .ChangePrompt(slot, prompt) => {
             let cmd = r.commands.get(slot)?
-            cmd.intent = .Send(prompt.clone())
+            cmd.intent = .Send { prompt: prompt.clone() }
             r.submit(t, slot, cmd, .Reply)?
         }
         .Reconnect(actor) => r.clients[index(actor)].reconnect()
@@ -137,7 +146,8 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         .Observe(actor, revision) => r.clients[index(actor)].observe(r.snapshots.get(revision)?)
         .Update(actor, revision) => {
             if revision == 0 { fail NotFound {} }
-            r.clients[index(actor)].update(r.updates.get(revision - 1)?)
+            let batch = r.updates.get(revision - 1)?
+            r.clients[index(actor)].apply_events(batch.from_seq, batch.to_seq, batch.deltas.view_of())
         }
         .Attempt(slot) => {
             expect("lab.pending", true, r.pending.contains(slot))?

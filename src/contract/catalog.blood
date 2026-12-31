@@ -53,6 +53,39 @@ pub fn Target.includes(scope: Target, t: Target) -> bool {
     scope.project == t.project && (scope.thread.value == 0 || scope == t)
 }
 
+/// Cycle-safe BFS returning all thread targets in `root`'s subtree.
+/// When `root.project.value == 0`, returns empty. When `root.thread.value == 0`,
+/// returns every thread belonging to `root.project`.
+pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
+    let result: Vec<Target> = []
+    if root.project.value == 0 { return result }
+    let visited = Set.new<Target>()
+    if root.thread.value == 0 {
+        for conv in c.threads {
+            if conv.target.project == root.project && visited.insert(conv.target) {
+                result.push(conv.target)
+            }
+        }
+        return result
+    }
+    let queue: Vec<Target> = [root]
+    let _ = visited.insert(root)
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let current = queue[idx]
+        idx += 1
+        result.push(current)
+        for conv in c.threads {
+            if conv.target.project == root.project && conv.parent == .Some(current.thread) {
+                if visited.insert(conv.target) {
+                    queue.push(conv.target)
+                }
+            }
+        }
+    }
+    result
+}
+
 pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.catalog = catalog.clone()
     s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }

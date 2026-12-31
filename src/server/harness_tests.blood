@@ -206,7 +206,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(p_noop.reply().result == .Accepted(r_before_noop))
     let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.selected().is_some())
     let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
-    assert(c_noop.update.is_none())
+    assert(c_noop.deltas.is_empty())
     assert(state.version() == v_before_noop + 1)
     assert(state.snapshot_view().revision == r_before_noop)
 
@@ -226,7 +226,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 4 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Send("first")
+        intent: .Send { prompt: "first" }
     }
     let ps1 = state.decide(send1, viz.contract.Timestamp { value: 4 })
     assert(state.commit(move ps1).is_some())
@@ -282,7 +282,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 8 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
-        intent: .Send("second")
+        intent: .Send { prompt: "second" }
     }
     let ps2 = state.decide(send2, viz.contract.Timestamp { value: 8 })
     assert(state.commit(move ps2).is_some())

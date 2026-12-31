@@ -389,7 +389,7 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 
                         let send_op = viz.contract.Operation { session: sess, sequence: 4 }
                         let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                            id: send_op, machine, target: t1, intent: .Send(user_prompt.clone()),
+                            id: send_op, machine, target: t1, intent: .Send { prompt: user_prompt.clone() },
                         }, opsrt_ts(103))?
                         assert(r_send.result is .Accepted(_))
 

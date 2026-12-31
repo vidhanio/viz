@@ -5,9 +5,21 @@ namespace viz.server
 pub fn State.record_usage(mut s: State, target: viz.contract.Target, move report: UsageReport) -> bool fails { CostError } {
     let applied = s.costs.record(target, move report)?
     if applied {
-        s.snapshot.usage.threads = s.costs.to_views()
+        let next_threads = s.costs.to_views()
+        if next_threads != s.snapshot.usage.threads {
+            s.snapshot.usage.threads = next_threads
+            s.push_delta(.Usage(s.snapshot.usage.clone()))
+        }
     }
     applied
+}
+
+/// Returns an untruncated on-demand usage report (optionally scoped to a project or thread subtree).
+pub fn State.usage_report(s: State, scope: Option<viz.contract.Target> = .None) -> viz.contract.UsageSnapshot {
+    viz.contract.UsageSnapshot {
+        threads: s.costs.to_report_views(s.snapshot.catalog, scope),
+        quotas: s.snapshot.usage.quotas.clone(),
+    }
 }
 
 /// Computes exact token and per-currency cost totals for `root`'s subtree.
@@ -17,7 +29,11 @@ pub fn State.tree_costs(s: State, root: viz.contract.Target) -> TreeCostSummary 
 
 /// Refreshes visible quota projections evaluated at `now`.
 pub fn State.refresh_usage_quotas(mut s: State, now: viz.contract.Timestamp) {
-    s.snapshot.usage.quotas = s.quotas.to_views(now)
+    let next = s.quotas.to_views(now)
+    if next != s.snapshot.usage.quotas {
+        s.snapshot.usage.quotas = next
+        s.push_delta(.Usage(s.snapshot.usage.clone()))
+    }
 }
 
 /// Registers or updates a subscription quota provider and refreshes `snapshot.usage.quotas`.

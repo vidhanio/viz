@@ -16,13 +16,13 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
         filename: "pic.png",
     }
 
-    // Empty batch falls back cleanly to plain Send / Queue.
+    // Empty batch falls back cleanly to Send / Queue with empty attachments.
     let empty_batch = AttachmentBatch.new()
     assert(empty_batch.is_empty())
     let plain_send = c.send_batch(t, "plain", empty_batch)
-    assert(plain_send.intent == .Send("plain"))
+    assert(plain_send.intent == .Send { prompt: "plain" })
     let plain_q = c.queue_batch(t, "plain-q", empty_batch)
-    assert(plain_q.intent == .Queue("plain-q"))
+    assert(plain_q.intent == .Queue { prompt: "plain-q" })
 
     // Non-empty batch preserves order and positions.
     let batch = AttachmentBatch.new()
@@ -32,10 +32,10 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
 
     let send_cmd = c.send_batch(t, "with img", batch)
     let expected_slots: Vec<viz.contract.AttachmentSlot> = [attachment_slot(0, blob), attachment_slot(3, blob)]
-    assert(send_cmd.intent == .SendAttached { prompt: "with img", attachments: expected_slots.clone() })
+    assert(send_cmd.intent == .Send { prompt: "with img", attachments: expected_slots.clone() })
 
     let queue_cmd = c.queue_batch(t, "queued img", batch)
-    assert(queue_cmd.intent == .QueueAttached { prompt: "queued img", attachments: expected_slots.clone() })
+    assert(queue_cmd.intent == .Queue { prompt: "queued img", attachments: expected_slots.clone() })
 
     // Observing a turn with matching prompt & attachments confirms the pending command.
     let snap = viz.contract.Snapshot {
