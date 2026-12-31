@@ -243,7 +243,27 @@ fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio 
 }
 
 fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let prompt = read_prompt(args.prompt)?
+    let raw_prompt = read_prompt(args.prompt)?
+    let prompt = match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if args.force_agent { .ForceAgent } else { .Auto }) {
+        .LiteralText(text) => text
+        .AgentCommand { name, args: a } => if a.is_empty() { "/$name" } else { "/$name $a" }
+        .UnknownSlash { name, args: a } => {
+            if args.force_agent {
+                if a.is_empty() { "/$name" } else { "/$name $a" }
+            } else {
+                std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
+                return 2
+            }
+        }
+        .VizCommand { name, .. } => {
+            if args.force_agent {
+                raw_prompt.trim()
+            } else {
+                std.sys.Stdio.eprintln("viz command '/$name' cannot be used with viz run (prefix with '//' to send a literal slash or pass --command)")
+                return 2
+            }
+        }
+    }
     let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, mut link, mut c)?
     apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)

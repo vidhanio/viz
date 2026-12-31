@@ -18,6 +18,9 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(stdout.contains("run"))
     assert(stdout.contains("send"))
     assert(stdout.contains("queue"))
+    assert(stdout.contains("questions"))
+    assert(stdout.contains("answer"))
+    assert(stdout.contains("tasks"))
     assert(stdout.contains("stop"))
     assert(stdout.contains("show"))
     assert(stdout.contains("search"))
@@ -43,7 +46,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "queue", "stop", "show", "search", "list", "models", "usage", "project", "thread"] {
+    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -438,4 +441,50 @@ test "send --queue, queue list/take/promote, and stop --tree parse flags and req
     assert_usage_error(["queue", "promote"], caller)
     assert_usage_error(["queue", "take", "1", "0"])
     assert_usage_error(["queue", "promote", "1", "0"])
+}
+
+test "questions, answer, tasks, and --command parse flags and enforce validation" {
+    assert(parse(["questions"]) is .Run(.Questions(QuestionsArgs { thread: .None, next: false, json: false })))
+    assert(parse(["questions", "--next", "--json"]) is .Run(.Questions(QuestionsArgs { thread: .None, next: true, json: true })))
+    assert(parse(["questions", "2", "--next"]) is .Run(.Questions(QuestionsArgs { thread: .Some(.Id(2)), next: true, json: false })))
+
+    assert(parse(["answer", "2", "1", "--choose", "yes"]) is .Run(.Answer(AnswerArgs {
+        thread: .Id(2), question: PositiveId { value: 1 }, choice: .Choose("yes"),
+    })))
+    let .Run(.Answer(AnswerArgs {
+        thread: .Id(2), question: PositiveId { value: 3 }, choice: .Fields(fields),
+    })) = parse(["answer", "2", "3", "--field", "env=prod", "--field", "tag=v1"]) else {
+        assert(false)
+        return
+    }
+    assert(fields == [("env", "prod"), ("tag", "v1")])
+    assert(parse(["answer", "2", "4", "--accept"]) is .Run(.Answer(AnswerArgs {
+        thread: .Id(2), question: PositiveId { value: 4 }, choice: .Accept,
+    })))
+    assert(parse(["answer", "2", "5", "--decline"]) is .Run(.Answer(AnswerArgs {
+        thread: .Id(2), question: PositiveId { value: 5 }, choice: .Decline,
+    })))
+
+    assert_usage_error(["answer", "2", "1"])
+    assert_usage_error(["answer", "2", "1", "--choose", ""])
+    assert_usage_error(["answer", "2", "1", "--choose", "yes", "--decline"])
+    assert_usage_error(["answer", "2", "1", "--accept", "--decline"])
+    assert_usage_error(["answer", "2", "1", "--field", "no-equals"])
+    assert_usage_error(["answer", "2", "1", "--field", "=empty-key"])
+    assert_usage_error(["answer", "2", "0", "--decline"])
+
+    assert(parse(["tasks"]) is .Run(.Tasks(TasksArgs { thread: .None, cancel: .None, json: false })))
+    assert(parse(["tasks", "2", "--json"]) is .Run(.Tasks(TasksArgs { thread: .Some(.Id(2)), cancel: .None, json: true })))
+    assert(parse(["tasks", "2", "--cancel", "tool-1", "--json"]) is .Run(.Tasks(TasksArgs {
+        thread: .Some(.Id(2)), cancel: .Some("tool-1"), json: true,
+    })))
+    assert_usage_error(["tasks", "--cancel", "tool-1"])
+    assert_usage_error(["tasks", "2", "--cancel", "   "])
+
+    assert(parse(["send", "2", "/help", "--command"]) is .Run(.Send {
+        thread: .Id(2), prompt: .Text("/help"), queue: false, force_agent: true, detach: false,
+    }))
+    assert(parse(["run", "/review", "--command"]) is .Run(.Run(RunArgs {
+        prompt: .Text("/review"), force_agent: true, ..
+    })))
 }

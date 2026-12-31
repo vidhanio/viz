@@ -75,8 +75,42 @@ pub struct RunArgs {
     pub title: Option<str>
     pub parent: Option<TargetRef>
     pub selection: SelectionArgs = SelectionArgs {}
+    pub force_agent: bool = false
     pub root: bool
     pub detach: bool
+    pub json: bool
+}
+
+/// Validated questions list or next-blocked-thread request.
+@derive(Eq)
+pub struct QuestionsArgs {
+    pub thread: Option<TargetRef>
+    pub next: bool
+    pub json: bool
+}
+
+/// Validated answer submission payload.
+@derive(Eq)
+pub enum AnswerChoice {
+    Choose(str)
+    Fields(Vec<(str, str)>)
+    Accept
+    Decline
+}
+
+/// Validated answer request.
+@derive(Eq)
+pub struct AnswerArgs {
+    pub thread: TargetRef
+    pub question: PositiveId
+    pub choice: AnswerChoice
+}
+
+/// Validated background tasks/notices/commands request.
+@derive(Eq)
+pub struct TasksArgs {
+    pub thread: Option<TargetRef>
+    pub cancel: Option<str>
     pub json: bool
 }
 
@@ -98,8 +132,11 @@ pub struct UsageArgs {
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
-    Send { thread: TargetRef, prompt: PromptSource, queue: bool, detach: bool }
+    Send { thread: TargetRef, prompt: PromptSource, queue: bool, force_agent: bool, detach: bool }
     Queue(QueueAction)
+    Questions(QuestionsArgs)
+    Answer(AnswerArgs)
+    Tasks(TasksArgs)
     Stop { thread: TargetRef, tree: bool }
     Show(ShowArgs)
     Search(SearchArgs)
@@ -215,17 +252,48 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, harness, model, effort, preset, detach, json, prompt } => {
+        .Run { project, title, parent, root, harness, model, effort, preset, command, detach, json, prompt } => {
             let source = resolve_prompt(move prompt)
             let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
             let selection = SelectionArgs { harness, model, effort, preset }
-            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, root, detach, json }))
+            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, force_agent: command, root, detach, json }))
         }
-        .Send { queue, detach, thread, prompt } => {
+        .Send { queue, command, detach, thread, prompt } => {
             let source = resolve_prompt(move prompt)
-            .Run(.Send { thread, prompt: source, queue, detach })
+            .Run(.Send { thread, prompt: source, queue, force_agent: command, detach })
         }
         .Queue { action } => .Run(.Queue(action))
+        .Questions { next, json, thread } => .Run(.Questions(QuestionsArgs { thread, next, json }))
+        .Answer { choose, field, accept, decline, thread, question } => {
+            let choice: AnswerChoice = if choose is .Some(opt) {
+                if opt.trim().is_empty() {
+                    return refuse_cmd(matched.spec, active_cmd, "--choose OPTION must be non-empty")
+                }
+                .Choose(opt)
+            } else if !field.is_empty() {
+                let pairs: Vec<(str, str)> = []
+                for f in field { pairs.push((f.key.clone(), f.value.clone())) }
+                .Fields(pairs)
+            } else if accept {
+                .Accept
+            } else if decline {
+                .Decline
+            } else {
+                return refuse_cmd(matched.spec, active_cmd, "expected one of --choose OPTION, --field K=V, --accept, or --decline")
+            }
+            .Run(.Answer(AnswerArgs { thread, question, choice }))
+        }
+        .Tasks { cancel, json, thread } => {
+            if cancel is .Some(id) {
+                if id.trim().is_empty() {
+                    return refuse_cmd(matched.spec, active_cmd, "--cancel ID must be non-empty")
+                }
+                if thread.is_none() {
+                    return refuse_cmd(matched.spec, active_cmd, "--cancel requires an explicit THREAD")
+                }
+            }
+            .Run(.Tasks(TasksArgs { thread, cancel, json }))
+        }
         .Stop { tree, thread } => .Run(.Stop { thread, tree })
         .Show { before, after, at, turn, limit, json, thread } => {
             let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {

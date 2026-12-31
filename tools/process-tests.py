@@ -121,9 +121,49 @@ def exercise(root, version):
         # A has not replied to its prompt. B can still stream and finish.
         assert cli("send", "2", "hello") == "started hello\n"
         assert viz_threads()[:2] == ["1", "2"], viz_threads()
-        for prompt, expected in (("events", "events"), ("permission", "cancelled"),
-                                 ("form", "decline"), ("url", "decline")):
-            assert cli("send", "2", prompt) == f"started {expected}\n"
+        # follow-background-work: events emits tool call + advertised command + usage.
+        assert cli("send", "2", "events") == "started events\n"
+        tasks_2 = data("tasks", "2", "--json")
+        assert any(t["id"] == "tool" and t["status"] == "completed" for t in tasks_2["tasks"]), tasks_2
+        assert any(c["name"] == "help" for c in tasks_2["commands"]), tasks_2
+        # resolve-slash-input: literal //help, viz /help, and colliding agent /help --command.
+        assert cli("send", "2", "//help") == "started /help\n"
+        slash_viz_help = cli("send", "2", "/help")
+        assert "Usage: viz" in slash_viz_help and "started" not in slash_viz_help, slash_viz_help
+        assert cli("send", "2", "/help", "--command") == "started /help\n"
+        # defer-a-question: permission exits 3 with runnable viz answer command;
+        # ordinary send text cannot approve it; questions --next finds thread 2; answer completes turn!
+        perm_res = sp.run([viz, "send", "2", "permission"], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert perm_res.returncode == 3, perm_res
+        assert "viz answer 2 " in perm_res.stderr and "--choose <yes|no>" in perm_res.stderr, perm_res
+        plain_attempt = cli("send", "2", "yes")
+        assert "question pending; ordinary text cannot approve it" in plain_attempt, plain_attempt
+        blocked_next = data("questions", "--next", "--json")
+        assert blocked_next["thread"] == 2 and len(blocked_next["questions"]) == 1, blocked_next
+        perm_qid = str(blocked_next["questions"][0]["id"])
+        assert blocked_next["questions"][0]["kind"] == "permission"
+        # Remove queued plain text so completing the permission turn doesn't auto-run it.
+        taken_plain = data("queue", "take", "2", "--json")
+        assert [p["prompt"] for p in taken_plain] == ["yes"], taken_plain
+        # Invalid option refused cleanly (exit 3), valid --choose yes approves and completes turn!
+        cli("answer", "2", perm_qid, "--choose", "bogus", status=3)
+        cli("answer", "2", perm_qid, "--choose", "yes")
+        show_contains("2", "started yes\n[completed]")
+        # Already-resolved question refuses duplicate answer cleanly.
+        cli("answer", "2", perm_qid, "--decline", status=3)
+        assert data("questions", "2", "--json") == []
+        # Form question: exits 3, answer with --field K=V completes with "started accept".
+        form_res = sp.run([viz, "send", "2", "form"], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert form_res.returncode == 3 and "viz answer 2 " in form_res.stderr and "--field" in form_res.stderr, form_res
+        form_q = data("questions", "2", "--json")[0]
+        cli("answer", "2", str(form_q["id"]), "--field", "name=ada")
+        show_contains("2", "started accept\n[completed]")
+        # URL question: exits 3, decline completes with "started decline".
+        url_res = sp.run([viz, "send", "2", "url"], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert url_res.returncode == 3 and "viz answer 2 " in url_res.stderr and "--accept" in url_res.stderr, url_res
+        url_q = data("questions", "2", "--json")[0]
+        cli("answer", "2", str(url_q["id"]), "--decline")
+        show_contains("2", "started decline\n[completed]")
         usage = data("usage", "--thread", "2", "--json")
         assert usage["currencies"] == [{"currency": "USD", "total": "0.2", "counted_threads": 1}], usage
         assert "private" not in cli("show", "2")
@@ -800,6 +840,165 @@ def exercise_steering_queue(root):
         assert server.wait(timeout=5) == 0
 
 
+def exercise_questions_and_background(root):
+    viz = Path("target/bin/viz").resolve(strict=True)
+    state = root / "private"
+    config = root / "config.toml"
+    sock = state / "viz.sock"
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], VIZ_STATE=str(state),
+               VIZ_CONFIG=str(config), XDG_STATE_HOME=str(root / "state"),
+               XDG_CONFIG_HOME=str(root / "config"))
+
+    bg_agent = root / "bg-agent.py"
+    bg_agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, threading, time\n"
+        "lock = threading.Lock()\n"
+        "held = False\n"
+        "def emit(obj):\n"
+        "    with lock:\n"
+        "        sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "def upd(body):\n"
+        "    emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s','update':body}})\n"
+        "def chunk(text):\n"
+        "    upd({'sessionUpdate':'agent_message_chunk','messageId':'m','content':{'type':'text','text':text}})\n"
+        "def idle(reason='end_turn'):\n"
+        "    upd({'sessionUpdate':'state_update','state':'idle','stopReason':reason})\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    method = msg.get('method')\n"
+        "    rid = msg.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':2,'info':{'name':'bg','version':'1'},'capabilities':{'session':{}}}})\n"
+        "    elif method == 'session/new':\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s','availableCommands':[{'type':'command','name':'review','description':'Review diff'},{'type':'command','name':'help','description':'Agent help'}]}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        text = msg['params']['prompt'][0]['text']\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{'messageId':'u'}})\n"
+        "        upd({'sessionUpdate':'state_update','state':'running'})\n"
+        "        if text == 'bg-work':\n"
+        "            upd({'sessionUpdate':'tool_call','toolCallId':'tool-bg','title':'Run suite','status':'running'})\n"
+        "            upd({'sessionUpdate':'notice','severity':'warning','title':'cache warming'})\n"
+        "            chunk('working')\n"
+        "            held = True\n"
+        "        elif text == 'emit-after':\n"
+        "            chunk('done-m1')\n"
+        "            idle()\n"
+        "            def bg_emit():\n"
+        "                time.sleep(0.05)\n"
+        "                upd({'sessionUpdate':'notice','severity':'info','title':'late from m1'})\n"
+        "                chunk('unsolicited-from-m1')\n"
+        "            threading.Thread(target=bg_emit, daemon=True).start()\n"
+        "        elif text == 'ask-url':\n"
+        "            chunk('asking')\n"
+        "            emit({'jsonrpc':'2.0','id':'q-url','method':'elicitation/create','params':{'sessionId':'s','mode':'url','message':'Approve OAuth','url':'https://example.invalid/oauth','elicitationId':'e1'}})\n"
+        "            held = True\n"
+        "        else:\n"
+        "            chunk('echo:' + text)\n"
+        "            idle()\n"
+        "    elif method == 'tool_call/cancel':\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{}})\n"
+        "        upd({'sessionUpdate':'tool_call_update','toolCallId':msg['params']['toolCallId'],'status':'cancelled'})\n"
+        "        if held:\n"
+        "            held = False\n"
+        "            chunk(' tool-cancelled')\n"
+        "            idle()\n"
+        "    elif method == 'session/cancel':\n"
+        "        if held:\n"
+        "            held = False\n"
+        "            idle('cancelled')\n"
+        "    elif 'result' in msg and rid == 'q-url':\n"
+        "        act = msg['result'].get('action', 'decline')\n"
+        "        held = False\n"
+        "        chunk(' ' + act)\n"
+        "        idle()\n"
+    )
+    bg_agent.chmod(0o700)
+    config.write_text(
+        'default_harness = "alpha"\n\n'
+        f'[harnesses.alpha]\nprogram = {json.dumps(str(bg_agent))}\nacp_version = 2\n'
+        'models = ["m1", "m2"]\ndefault_model = "m1"\n'
+    )
+    clients = []
+
+    def cli(*args, status=0):
+        result = sp.run([viz, *args], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert result.returncode == status, (args, result)
+        if status:
+            assert not result.stdout and result.stderr, (args, result)
+        else:
+            assert not result.stderr, (args, result)
+        return result.stdout
+
+    def data(*args):
+        return json.loads(cli(*args))
+
+    def show_contains(thread, contains):
+        until(lambda: contains in cli("show", thread), (thread, contains))
+
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "bg server socket")
+        t1 = cli("thread", "create", "BgWork", "--model", "m1").strip()
+        # Start running tool + notice + commands; cancel tool independently via viz tasks --cancel!
+        holder = sp.Popen([viz, "send", t1, "bg-work"], cwd=root, env=env, stdout=sp.PIPE, stderr=sp.PIPE)
+        clients.append(holder)
+        assert select.select([holder.stdout], [], [], 5)[0], "no bg-work output"
+        assert os.read(holder.stdout.fileno(), 64) == b"working"
+        until(lambda: any(t["id"] == "tool-bg" and t["cancellable"] for t in data("tasks", t1, "--json")["tasks"]), "running cancellable tool")
+        snap = data("tasks", t1, "--json")
+        assert any(n["severity"] == "warning" and n["title"] == "cache warming" for n in snap["notices"]), snap
+        assert any(c["name"] == "review" for c in snap["commands"]), snap
+
+        cli("tasks", t1, "--cancel", "tool-bg")
+        assert holder.wait(timeout=5) == 0
+        show_contains(t1, "working tool-cancelled\n[completed]")
+        after_cancel = data("tasks", t1, "--json")
+        assert any(t["id"] == "tool-bg" and t["status"] == "cancelled" and not t["cancellable"] for t in after_cancel["tasks"]), after_cancel
+
+        # Emit unsolicited background output on m1, then switch model to m2:
+        # original-session notice stays attributed to m1/s1 and MUST NOT bleed into the next prompt!
+        assert cli("send", t1, "emit-after") == "done-m1\n"
+        until(lambda: any(n["title"] == "unsolicited-from-m1" and n["background"] for n in data("tasks", t1, "--json")["notices"]), "unsolicited output captured")
+        cli("thread", "set", t1, "--model", "m2")
+        m2_reply = cli("send", t1, "after-switch")
+        assert m2_reply == "echo:after-switch\n", m2_reply
+        after_switch = data("tasks", t1, "--json")
+        bg_notice = next(n for n in after_switch["notices"] if n["title"] == "unsolicited-from-m1")
+        assert bg_notice["harness"] == "alpha" and bg_notice["model"] == "m1" and bg_notice["session_gen"] == 1, bg_notice
+        # Stale availableCommands cleared on session switch!
+        assert after_switch["commands"] == [], after_switch
+
+        # URL question accepted with --accept completes cleanly; second URL question left pending across restart is recovered cleanly!
+        url_res = sp.run([viz, "send", t1, "ask-url"], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert url_res.returncode == 3 and "--accept" in url_res.stderr, url_res
+        qid_accept = str(data("questions", t1, "--json")[0]["id"])
+        cli("answer", t1, qid_accept, "--accept")
+        show_contains(t1, "asking accept\n[completed]")
+
+        url_res2 = sp.run([viz, "send", t1, "ask-url"], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert url_res2.returncode == 3, url_res2
+        assert len(data("questions", t1, "--json")) == 1
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+    # Restart server: orphaned pending question with lost ACP child is cleanly marked cancelled!
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "bg restart socket")
+        assert data("questions", "--json") == []
+        assert data("questions", "--next", "--json") is None
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+
 for version in (1, 2):
     with tempfile.TemporaryDirectory(prefix="viz-") as directory:
         exercise(Path(directory), version)
@@ -816,3 +1015,7 @@ print("Warm-session LRU eviction process checks passed")
 with tempfile.TemporaryDirectory(prefix="viz-queue-") as directory:
     exercise_steering_queue(Path(directory))
 print("Steering, queueing, promote, takeback, and tree-stop process checks passed")
+
+with tempfile.TemporaryDirectory(prefix="viz-qbg-") as directory:
+    exercise_questions_and_background(Path(directory))
+print("Questions, deferral, background tasks, cancellation, provenance, and slash process checks passed")

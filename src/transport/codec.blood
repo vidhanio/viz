@@ -33,6 +33,84 @@ priv fn validate_agents(agents: viz.contract.AgentCatalog) fails { Error } {
     }
 }
 
+priv fn validate_answer_value(val: viz.contract.AnswerValue) fails { Error } {
+    match val {
+        .AllowOption(opt) => {
+            if opt.is_empty() { fail .Malformed }
+            check_len(opt, viz.contract.MAX_ACTIVITY_TEXT)?
+        }
+        .FormSubmit(fields) => {
+            if fields.len() > viz.contract.MAX_FORM_FIELDS { fail .Limit }
+            for (k, v) in fields {
+                check_len(k, viz.contract.MAX_ACTIVITY_TEXT)?
+                check_len(v, viz.contract.MAX_QUESTION_TEXT)?
+            }
+        }
+        .AcceptUrl | .Decline => {}
+    }
+}
+
+priv fn validate_question(q: viz.contract.PendingQuestion) fails { Error } {
+    if q.id.value == 0 { fail .Malformed }
+    match q.kind {
+        .Permission { title, options } => {
+            check_len(title, viz.contract.MAX_QUESTION_TEXT)?
+            if options.len() > viz.contract.MAX_QUESTION_OPTIONS { fail .Limit }
+            for opt in options {
+                if opt.id.is_empty() { fail .Malformed }
+                check_len(opt.id, viz.contract.MAX_ACTIVITY_TEXT)?
+                check_len(opt.label, viz.contract.MAX_ACTIVITY_TEXT)?
+            }
+        }
+        .Form { message, schema_summary } => {
+            check_len(message, viz.contract.MAX_QUESTION_TEXT)?
+            check_len(schema_summary, viz.contract.MAX_QUESTION_TEXT)?
+        }
+        .Url { message, url } => {
+            check_len(message, viz.contract.MAX_QUESTION_TEXT)?
+            check_len(url, viz.contract.MAX_QUESTION_TEXT)?
+        }
+    }
+    if q.answer is .Some(val) { validate_answer_value(val)? }
+}
+
+priv fn validate_questions(items: [viz.contract.PendingQuestion]) fails { Error } {
+    if items.len > viz.contract.MAX_QUESTIONS { fail .Limit }
+    for item in items { validate_question(item)? }
+}
+
+priv fn validate_tasks(items: [viz.contract.BackgroundTask]) fails { Error } {
+    if items.len > viz.contract.MAX_TASKS { fail .Limit }
+    for item in items {
+        if item.id.is_empty() { fail .Malformed }
+        check_len(item.id, viz.contract.MAX_ACTIVITY_TEXT)?
+        check_len(item.title, viz.contract.MAX_ACTIVITY_TEXT)?
+        check_len(item.status, viz.contract.MAX_ACTIVITY_TEXT)?
+        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
+        if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
+    }
+}
+
+priv fn validate_notices(items: [viz.contract.NoticeEntry]) fails { Error } {
+    if items.len > viz.contract.MAX_NOTICES { fail .Limit }
+    for item in items {
+        check_len(item.severity, viz.contract.MAX_AGENT_NAME)?
+        check_len(item.title, viz.contract.MAX_QUESTION_TEXT)?
+        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
+        if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
+    }
+}
+
+priv fn validate_commands(items: [viz.contract.AgentCommandInfo]) fails { Error } {
+    if items.len > viz.contract.MAX_COMMANDS { fail .Limit }
+    for item in items {
+        if item.name.is_empty() { fail .Malformed }
+        check_len(item.name, viz.contract.MAX_AGENT_NAME)?
+        check_len(item.description, viz.contract.MAX_ACTIVITY_TEXT)?
+        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
+    }
+}
+
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     match cmd.intent {
         .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
@@ -40,6 +118,14 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
         .Rename(name) => check_len(name, MAX_NAME)?
         .Move(cwd) => check_len(cwd, MAX_PATH)?
         .Select(sel) => validate_selection(sel)?
+        .Answer(qid, val) => {
+            if qid.value == 0 { fail .Malformed }
+            validate_answer_value(val)?
+        }
+        .CancelTask(id) => {
+            if id.is_empty() { fail .Malformed }
+            check_len(id, viz.contract.MAX_ACTIVITY_TEXT)?
+        }
         .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
     }
 }
@@ -109,6 +195,10 @@ priv fn validate(msg: Message) fails { Error } {
             for t in s.turns { validate_turn(t)? }
             validate_queue(s.queue.view_of())?
             validate_recovered(s.recovered.view_of())?
+            validate_questions(s.questions.view_of())?
+            validate_tasks(s.tasks.view_of())?
+            validate_notices(s.notices.view_of())?
+            validate_commands(s.commands.view_of())?
         }
         .Answer(.Event(e)) => {
             if e.revision.value == 0 { fail .Malformed }
@@ -117,6 +207,7 @@ priv fn validate(msg: Message) fails { Error } {
             if e.turn is .Some(t) { validate_turn(t)? }
             if e.queue is .Some(q) { validate_queue(q.view_of())? }
             if e.recovered is .Some(r) { validate_recovered(r.view_of())? }
+            if e.questions is .Some(qs) { validate_questions(qs.view_of())? }
         }
         _ => {}
     }

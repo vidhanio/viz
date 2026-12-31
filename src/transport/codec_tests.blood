@@ -71,6 +71,11 @@ test "every request and response variant round-trips" {
         .Promote(.Some(viz.contract.QueueId { value: 9 })),
         .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 }),
         .StopTree,
+        .Answer(viz.contract.QuestionId { value: 1 }, .AllowOption("yes")),
+        .Answer(viz.contract.QuestionId { value: 2 }, .FormSubmit([("env", "prod"), ("tag", "v1")])),
+        .Answer(viz.contract.QuestionId { value: 3 }, .AcceptUrl),
+        .Answer(viz.contract.QuestionId { value: 4 }, .Decline),
+        .CancelTask("tool-42"),
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
@@ -250,6 +255,70 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
     let bad_note = q_item.clone()
     bad_note.note = std.text.repeat("n", viz.contract.MAX_QUEUE_NOTE + 1)
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, queue: [bad_note] })))) is .Err(.Limit))
+
+    // Questions, background tasks, notices, and commands round-trip and enforce bounds.
+    let pending_q = viz.contract.PendingQuestion {
+        id: viz.contract.QuestionId { value: 5 },
+        target: dest,
+        kind: .Permission {
+            title: "Run tests?",
+            options: [
+                viz.contract.PermissionChoice { id: "yes", label: "Allow" }
+                viz.contract.PermissionChoice { id: "no", label: "Deny" }
+            ],
+        },
+        created_at: viz.contract.Timestamp { value: 14 },
+    }
+    let bg_task = viz.contract.BackgroundTask {
+        id: "tool-1",
+        target: dest,
+        kind: .Tool,
+        title: "cargo test",
+        status: "running",
+        harness: "alpha",
+        model: .Some("m1"),
+        session_gen: 2,
+        background: true,
+        cancellable: true,
+        updated_at: viz.contract.Timestamp { value: 15 },
+    }
+    let notice = viz.contract.NoticeEntry {
+        target: dest,
+        severity: "warning",
+        title: "unsolicited output",
+        harness: "alpha",
+        model: .Some("m1"),
+        session_gen: 2,
+        background: true,
+        created_at: viz.contract.Timestamp { value: 16 },
+    }
+    let cmd_info = viz.contract.AgentCommandInfo {
+        target: dest,
+        name: "review",
+        description: "Review diff",
+        harness: "alpha",
+        session_gen: 2,
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 2 },
+        questions: [pending_q.clone()],
+        tasks: [bg_task],
+        notices: [notice],
+        commands: [cmd_info],
+    })))?
+    round_trip(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 3 }, target: dest, turn: .None,
+        questions: .Some([pending_q.clone()]),
+    })))?
+    let bad_q = pending_q.clone()
+    bad_q.id = viz.contract.QuestionId { value: 0 }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, questions: [bad_q] })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id, intent: .Answer(viz.contract.QuestionId { value: 0 }, .Decline),
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id, intent: .CancelTask(""),
+    })))) is .Err(.Malformed))
 }
 
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {

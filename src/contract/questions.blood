@@ -1,0 +1,136 @@
+namespace viz.contract
+
+pub const MAX_QUESTIONS: u64 = 128
+pub const MAX_QUESTION_OPTIONS: u64 = 128
+pub const MAX_FORM_FIELDS: u64 = 64
+pub const MAX_QUESTION_TEXT: u64 = 4096
+pub const MAX_TASKS: u64 = 128
+pub const MAX_NOTICES: u64 = 128
+pub const MAX_COMMANDS: u64 = 128
+pub const MAX_ACTIVITY_TEXT: u64 = 512
+
+/// Monotonic server-assigned identifier for a pending or resolved question.
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
+pub struct QuestionId { pub value: u64 }
+
+/// One selectable choice offered by a permission question.
+@derive(Eq, bind.Pack)
+pub struct PermissionChoice { pub id: str, pub label: str }
+
+/// Typed kind of interactive question raised by an agent.
+@derive(Eq, bind.Pack)
+pub enum QuestionKind {
+    Permission { title: str, options: Vec<PermissionChoice> }
+    Form { message: str, schema_summary: str }
+    Url { message: str, url: str }
+}
+
+/// Builds a validated `QuestionKind.Url` using `std.url.parse`.
+pub fn QuestionKind.url(message: str, raw_url: str) -> QuestionKind fails { std.Malformed } {
+    let parsed = std.url.parse(raw_url)?
+    .Url { message: message.clone(), url: parsed.href() }
+}
+
+/// Typed answer submitted by a user, client, or script.
+@derive(Eq, bind.Pack)
+pub enum AnswerValue {
+    AllowOption(str)
+    FormSubmit(Vec<(str, str)>)
+    AcceptUrl
+    Decline
+}
+
+/// Lifecycle state of a tracked question.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum QuestionStatus { Pending, Answered, Declined, Cancelled }
+
+pub fn QuestionStatus.as_str(s: QuestionStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Answered => "answered"
+        .Declined => "declined"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// Server-owned record of a question asked on a thread.
+@derive(Eq, bind.Pack)
+pub struct PendingQuestion {
+    pub id: QuestionId
+    pub target: Target
+    pub kind: QuestionKind
+    pub status: QuestionStatus = .Pending
+    pub answer: Option<AnswerValue> = .None
+    pub answered_by: Option<Operation> = .None
+    pub created_at: Timestamp
+}
+
+/// Formats a runnable CLI command a waiting script can invoke to answer `q`.
+pub fn format_answer_command(q: PendingQuestion) -> str {
+    let prefix = "viz answer ${q.target.thread.value} ${q.id.value}"
+    match q.kind {
+        .Permission { options, .. } => {
+            if options.is_empty() {
+                "${prefix} --decline"
+            } else if options.len() == 1 {
+                "${prefix} --choose ${options[0].id} | --decline"
+            } else {
+                let ids: Vec<str> = []
+                for opt in options { ids.push(opt.id.clone()) }
+                "${prefix} --choose <${std.text.join(ids, "|")}> | --decline"
+            }
+        }
+        .Form { .. } => "${prefix} --field <key=value>... | --decline"
+        .Url { .. } => "${prefix} --accept | --decline"
+    }
+}
+
+/// Kind of live background task reported by an agent worker.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum TaskKind { Tool, Terminal }
+
+pub fn TaskKind.as_str(k: TaskKind) -> str {
+    match k {
+        .Tool => "tool"
+        .Terminal => "terminal"
+    }
+}
+
+/// Live tool or terminal task tracked with session provenance.
+@derive(Eq, bind.Pack)
+pub struct BackgroundTask {
+    pub id: str
+    pub target: Target
+    pub kind: TaskKind
+    pub title: str
+    pub status: str
+    pub harness: str = ""
+    pub model: Option<str> = .None
+    pub session_gen: u64 = 0
+    pub background: bool = false
+    pub cancellable: bool = false
+    pub updated_at: Timestamp
+}
+
+/// Agent notice or unsolicited background output attributed to its originating session.
+@derive(Eq, bind.Pack)
+pub struct NoticeEntry {
+    pub target: Target
+    pub severity: str
+    pub title: str
+    pub harness: str = ""
+    pub model: Option<str> = .None
+    pub session_gen: u64 = 0
+    pub background: bool = false
+    pub created_at: Timestamp
+}
+
+/// Slash command advertised by an active agent session for a thread.
+@derive(Eq, bind.Pack)
+pub struct AgentCommandInfo {
+    pub target: Target
+    pub name: str
+    pub description: str
+    pub harness: str = ""
+    pub session_gen: u64 = 0
+}

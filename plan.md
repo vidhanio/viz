@@ -2,8 +2,8 @@
 
 **Build the complete headless product first.** A person or agent can run viz, delegate work across local and remote machines, leave it working, reconnect from any client, and recover cleanly after disconnects or restarts. Only after the headless server, client library, and CLI pass acceptance across the full feature set do we start the TUI, followed by Desktop.
 
-**Current status** — Phase 0, Phase 1 (1a–1d), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and Phase 2 rows **2a** and **2b** (ACP v1/v2 auto-negotiation & dynamic `configOptions`, multi-harness config/presets, discovery generation fencing, mid-turn model/effort selection, bounded warm-session LRU via `pkg/cache`, structured context handoff & lost-session recovery, exact `pkg/decimal` tree cost totals, subscription quota/pace tracking with `std.Redacted`, and `viz usage`/`harnesses`/`models`) are complete.
-Next: **Phase 2c** (steer by default & queue on request, stop a tree, background tools/notices/commands, permissions/forms/URL questions) through **2k**.
+**Current status** — Phase 0, Phase 1 (1a–1d), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and Phase 2 rows **2a**, **2b**, and **2c** (server-owned steering & queueing, promote/takeback, tree stop, live deferred permissions/forms/URL questions with idempotent receipts & client `AnswerTracker`, background tasks/notices/commands with session provenance & independent cancellation, and slash-input resolution) are complete.
+Next: **Phase 2d** (files, mentions, attachments, image ingestion & content-addressed blob store) through **2k**.
 
 See [AGENTS.md](AGENTS.md) for coding standards and [plan-evidence.md](plan-evidence.md) for benchmarks and prior investigations.
 
@@ -86,6 +86,7 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
 - [x] **F1 · Relational `STRICT` SQLite schema & FTS5:** Zero JSON blobs in SQLite, `STRICT` tables (`head`, `projects`, `threads`, `sessions`, `receipts`, `deliveries`, `entries`), partial/FK constraints, `sql.migrate`, external-content FTS5 search.
 - [x] **F2 · Domain Newtypes, `cli.Value` & `VIZ_THREAD`:** `StoreId`, `SessionId`, `Revision`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`, `WireVersion`, `Option<Thread>` parents, `cli.Value` operand parsers, and `VIZ_THREAD` worker injection + safe CLI defaults.
 - [x] **Phase 2b:** Dual-version ACP v1/v2 auto-negotiation & dynamic `configOptions`, multi-harness config/presets, `ProbeGen`-fenced discovery, mid-turn model/effort selection, bounded warm-session LRU/TTI (`pkg/cache`), structured context handoff & `SessionLost` recovery, exact `pkg/decimal` tree cost totals, subscription quota/pace tracking (`std.Redacted`), and `viz harnesses`/`models`/`usage`/`thread set`.
+- [x] **Phase 2c:** Server-owned steering & queueing (`--queue`, `viz queue list/take/promote`, `viz stop --tree`), durable `STRICT` SQLite `questions` + `question_choices` + `question_answer_fields`, live ACP deferred permissions/forms/URL questions (`viz questions`, `viz answer`, exit `3` on pending question) with client `AnswerTracker`, background tools/terminals/notices/commands with session provenance & independent cancellation (`viz tasks --cancel`), and slash-input resolution (`resolve_slash_input`, `--command`).
 
 ### Phase 2 · Remaining Headless Server, Client & CLI
 
@@ -93,7 +94,7 @@ Ship each row as small verified commits (failing case → pure decision → adap
 
 | Row | Deliverable | Stdlib / Packages to Use | Required Demonstration |
 | --- | --- | --- | --- |
-| **2c** | **Steer by default, queue on request** (server-owned), edit/promote queued prompts, stop a tree, background tools/notices/commands, permissions, forms & URL questions | `pkg/acp`, `std.url`, `pty`/`vt` (when terminal tools arrive) | Run the 4 steering/queueing sequences below; race cancel against output/end/restart; race two clients answering; confirm late receipt for A never unlocks B. |
+| ~~**2c**~~ *(done)* | **Steer by default, queue on request** (server-owned), edit/promote queued prompts, stop a tree, background tools/notices/commands, permissions, forms & URL questions | `pkg/acp`, `std.url`, `pty`/`vt` (when terminal tools arrive) | Run the 4 steering/queueing sequences below; race cancel against output/end/restart; race two clients answering; confirm late receipt for A never unlocks B. |
 | **2d** | Files, mentions, ordered attachments, image ingestion & fallback, content-addressed blob store (`BlobRef { digest, size, mime }`), limits, retention & cleanup | `image`, `std.mime`, `walk`, `std.enc`, `std.hash` | Delete source after ingestion, fetch saved image, reject oversized input, retain referenced blobs across cleanup & restart. |
 | **2e** | Git status, branches, files, diffs by thread/tool/turn/branch/commit/working tree, worktree create/setup/copy/remove | `git`, `diff`, `walk`, `std.path`, `std.sys.Process` (write ops) | Real temp repos with staged/unstaged edits; interrupt setup; copy dirty work without touching index/stash; refuse unsafe removal; discard stale diffs. |
 | **2f** | One-shot reminders, named repeating schedules, replacement, cancellation, time zones, restart & missed deadlines | `schedule`, `time`, `std.time` | Jump wall time both ways, cross DST transition, race cancellation against firing; no occurrence enqueues twice. |

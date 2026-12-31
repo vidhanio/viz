@@ -9,6 +9,9 @@ Examples:
   viz send 1 "Follow up"
   viz send 1 "Write docs" --queue
   viz queue list --json
+  viz questions --next --json
+  viz answer 1 1 --choose yes
+  viz tasks 1 --json
   viz stop 1 --tree
   viz show 1 --limit 12
   viz search "timeout" --project local --json
@@ -22,7 +25,7 @@ Exit codes:
   0  ok
   1  failure
   2  usage or unavailable command
-  3  refused or capacity
+  3  refused, capacity, or question pending
   4  connection lost
   5  cancelled
   6  interrupted
@@ -54,6 +57,8 @@ pub enum Action {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
+        @cli.Command(help: "Route a colliding /command to the agent instead of viz")
+        command: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
         detach: bool
         @cli.Command(help: "Emit structured JSON output")
@@ -65,6 +70,8 @@ pub enum Action {
     Send {
         @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
         queue: bool
+        @cli.Command(help: "Route a colliding /command to the agent instead of viz")
+        command: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
         detach: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
@@ -74,6 +81,39 @@ pub enum Action {
     }
     /// Manage waiting, steering, halted, and uncertain queued prompts.
     Queue { action: QueueAction }
+    /// List pending agent questions or find the next blocked thread.
+    Questions {
+        @cli.Command(help: "Return the next thread with a pending question")
+        next: bool
+        @cli.Command(help: "Emit pending questions as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
+        thread: Option<TargetRef>
+    }
+    /// Answer or decline a pending agent question.
+    Answer {
+        @cli.Command(value_name: "OPTION", conflicts: "field accept decline", help: "Select a permission option ID")
+        choose: Option<str>
+        @cli.Command(value_name: "K=V", conflicts: "choose accept decline", help: "Submit a form field as KEY=VALUE (repeatable)")
+        field: Vec<FieldArg>
+        @cli.Command(conflicts: "choose field decline", help: "Accept a URL question")
+        accept: bool
+        @cli.Command(conflicts: "choose field accept", help: "Decline the pending question")
+        decline: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "QUESTION_ID", help: "Pending question ID")
+        question: PositiveId
+    }
+    /// Inspect background tasks, notices, and agent commands, or cancel a running task.
+    Tasks {
+        @cli.Command(value_name: "ID", help: "Cancel a running tool or terminal task by ID (requires THREAD)")
+        cancel: Option<str>
+        @cli.Command(help: "Emit tasks, notices, and commands as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
+        thread: Option<TargetRef>
+    }
     /// Stop the running turn or queued dispatch on a thread (or an entire subtree with --tree).
     Stop {
         @cli.Command(help: "Stop this thread and all descendant threads, halting automatic dispatch")

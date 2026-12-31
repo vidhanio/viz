@@ -1,0 +1,219 @@
+namespace viz.server
+
+priv fn is_terminal_task_status(status: str) -> bool {
+    status == "completed" || status == "cancelled" || status == "failed" || status == "error"
+}
+
+priv fn trim_activity_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    text[0..end].clone()
+}
+
+/// Records or updates a live tool/terminal task tagged with session provenance.
+pub fn State.record_task(mut s: State, move task: viz.contract.BackgroundTask) {
+    if task.id.is_empty() { return }
+    let clean = viz.contract.BackgroundTask {
+        id: trim_activity_text(task.id, viz.contract.MAX_ACTIVITY_TEXT),
+        target: task.target,
+        kind: task.kind,
+        title: trim_activity_text(task.title, viz.contract.MAX_ACTIVITY_TEXT),
+        status: trim_activity_text(task.status, viz.contract.MAX_ACTIVITY_TEXT),
+        harness: trim_activity_text(task.harness, viz.contract.MAX_AGENT_NAME),
+        model: task.model.map { move m => trim_activity_text(m, viz.contract.MAX_AGENT_NAME) },
+        session_gen: task.session_gen,
+        background: task.background,
+        cancellable: task.cancellable && !is_terminal_task_status(task.status),
+        updated_at: task.updated_at,
+    }
+    for existing in mut s.snapshot.tasks {
+        if existing.target == clean.target && existing.id == clean.id && existing.session_gen == clean.session_gen {
+            existing.kind = clean.kind
+            if !clean.title.is_empty() { existing.title = clean.title.clone() }
+            existing.status = clean.status.clone()
+            existing.background = existing.background || clean.background
+            existing.cancellable = clean.cancellable
+            existing.updated_at = clean.updated_at
+            return
+        }
+    }
+    if s.snapshot.tasks.len() >= viz.contract.MAX_TASKS {
+        let drop_idx: u64 = 0
+        for i in 0..s.snapshot.tasks.len() {
+            if is_terminal_task_status(s.snapshot.tasks[i].status) {
+                drop_idx = i
+                break
+            }
+        }
+        let next: Vec<viz.contract.BackgroundTask> = []
+        for i in 0..s.snapshot.tasks.len() {
+            if i != drop_idx { next.push(s.snapshot.tasks[i].clone()) }
+        }
+        s.snapshot.tasks = next
+    }
+    s.snapshot.tasks.push(move clean)
+}
+
+/// Appends an agent notice or unsolicited background output attributed to its originating session.
+pub fn State.record_notice(mut s: State, move notice: viz.contract.NoticeEntry) {
+    if notice.title.is_empty() { return }
+    let clean = viz.contract.NoticeEntry {
+        target: notice.target,
+        severity: trim_activity_text(notice.severity, viz.contract.MAX_AGENT_NAME),
+        title: trim_activity_text(notice.title, viz.contract.MAX_QUESTION_TEXT),
+        harness: trim_activity_text(notice.harness, viz.contract.MAX_AGENT_NAME),
+        model: notice.model.map { move m => trim_activity_text(m, viz.contract.MAX_AGENT_NAME) },
+        session_gen: notice.session_gen,
+        background: notice.background,
+        created_at: notice.created_at,
+    }
+    if s.snapshot.notices.len() >= viz.contract.MAX_NOTICES {
+        s.snapshot.notices = s.snapshot.notices.slice(1, s.snapshot.notices.len())
+    }
+    s.snapshot.notices.push(move clean)
+}
+
+/// Replaces the advertised agent slash commands for `target` for the active session generation.
+pub fn State.set_commands(
+    mut s: State,
+    target: viz.contract.Target,
+    harness: str,
+    session_gen: u64,
+    commands: [(str, str)],
+) {
+    let kept: Vec<viz.contract.AgentCommandInfo> = []
+    for existing in s.snapshot.commands {
+        if existing.target != target { kept.push(existing.clone()) }
+    }
+    let clean_harness = trim_activity_text(harness, viz.contract.MAX_AGENT_NAME)
+    for (name, description) in commands {
+        if name.trim().is_empty() { continue }
+        if kept.len() >= viz.contract.MAX_COMMANDS { break }
+        kept.push(viz.contract.AgentCommandInfo {
+            target,
+            name: trim_activity_text(name.trim(), viz.contract.MAX_AGENT_NAME),
+            description: trim_activity_text(description, viz.contract.MAX_ACTIVITY_TEXT),
+            harness: clean_harness.clone(),
+            session_gen,
+        })
+    }
+    s.snapshot.commands = kept
+}
+
+/// Clears stale advertised slash commands for `target` on session change or retirement.
+pub fn State.clear_commands(mut s: State, target: viz.contract.Target) {
+    s.snapshot.commands = s.snapshot.commands.filter { c => c.target != target }
+}
+
+/// Clears live activity state for a deleted project or thread scope.
+fn State.clear_activity_for_scope(mut s: State, scope: viz.contract.Target) {
+    s.snapshot.tasks = s.snapshot.tasks.filter { t => !scope.includes(t.target) }
+    s.snapshot.notices = s.snapshot.notices.filter { n => !scope.includes(n.target) }
+    s.snapshot.commands = s.snapshot.commands.filter { c => !scope.includes(c.target) }
+}
+
+/// Validates a `CancelTask` request against live tracked tasks for `target`.
+fn State.validate_cancel_task(s: State, target: viz.contract.Target, task_id: str) -> viz.contract.TaskKind fails { viz.contract.Refusal } {
+    if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
+    if task_id.is_empty() || task_id.len() > viz.contract.MAX_ACTIVITY_TEXT { fail .Invalid }
+    for task in s.snapshot.tasks {
+        if task.target != target || task.id != task_id { continue }
+        if is_terminal_task_status(task.status) || task.status == "cancelling" { fail .NotRunning }
+        if !task.cancellable { fail .Invalid }
+        return task.kind
+    }
+    fail .NotRunning
+}
+
+/// Plans registering a new pending question for `target`.
+pub fn State.plan_ask_question(
+    s: State,
+    target: viz.contract.Target,
+    kind: viz.contract.QuestionKind,
+    now: viz.contract.Timestamp,
+) -> DeliveryPlan fails { NotFound } {
+    if !s.snapshot.catalog.has_thread(target) { fail NotFound {} }
+    if s.snapshot.questions.len() >= viz.contract.MAX_QUESTIONS || s.questions.next_id() == std.u64.MAX {
+        fail NotFound {}
+    }
+    let id = viz.contract.QuestionId { value: s.questions.next_id() }
+    let next_id = id.value + 1
+    let question = viz.contract.PendingQuestion { id, target, kind: kind.clone(), created_at: now }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .AskQuestion(question, next_id),
+    }
+}
+
+/// Registers a new pending question on `State` directly (pure convenience wrapper).
+pub fn State.ask_question(
+    mut s: State,
+    target: viz.contract.Target,
+    kind: viz.contract.QuestionKind,
+    now: viz.contract.Timestamp,
+) -> viz.contract.QuestionId fails { NotFound } {
+    let plan = s.plan_ask_question(target, kind, now)?
+    let .Some(q) = plan.asked_question() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    q.id
+}
+
+/// Plans withdrawing a single pending question on `target`.
+pub fn State.plan_withdraw_question(
+    s: State,
+    target: viz.contract.Target,
+    id: viz.contract.QuestionId,
+) -> DeliveryPlan fails { NotFound } {
+    let found = for q in s.snapshot.questions {
+        if q.target == target && q.id == id && q.status == .Pending { break true }
+    } else {
+        false
+    }
+    if !found { fail NotFound {} }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .WithdrawQuestion(target, id),
+    }
+}
+
+/// Withdraws a single pending question directly.
+pub fn State.withdraw_question(mut s: State, target: viz.contract.Target, id: viz.contract.QuestionId) fails { NotFound } {
+    let plan = s.plan_withdraw_question(target, id)?
+    let _ = s.commit_delivery(move plan)
+}
+
+/// Plans cancelling all pending questions on `target`.
+pub fn State.plan_cancel_thread_questions(s: State, target: viz.contract.Target) -> DeliveryPlan fails { NotFound } {
+    if !s.questions.has_pending(target) { fail NotFound {} }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .CancelThreadQuestions(target),
+    }
+}
+
+/// Plans cancelling all orphaned pending questions across all threads (used on restart recovery).
+pub fn State.plan_cancel_all_pending_questions(s: State) -> DeliveryPlan fails { NotFound } {
+    if !s.questions.has_any_pending() { fail NotFound {} }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .CancelAllPendingQuestions,
+    }
+}
+
+/// Returns the next monotonic question ID tracked by `State`.
+pub fn State.next_question_id(s: State) -> u64 { s.questions.next_id() }
+
+/// Returns the question record for `id`, if known (pending or resolved).
+pub fn State.question_by_id(s: State, id: viz.contract.QuestionId) -> Option<viz.contract.PendingQuestion> {
+    s.questions.get_cloned(id)
+}
+
+/// Returns whether `target` currently has any pending question.
+pub fn State.has_pending_question(s: State, target: viz.contract.Target) -> bool {
+    s.questions.has_pending(target)
+}
+
+/// Returns the next thread with a pending question, cycling after `after`.
+pub fn State.next_blocked_thread(s: State, after: Option<viz.contract.Target> = .None) -> Option<viz.contract.Target> {
+    s.questions.next_blocked_thread(after)
+}

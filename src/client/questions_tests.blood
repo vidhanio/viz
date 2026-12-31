@@ -1,0 +1,228 @@
+namespace viz.client
+
+priv fn cq_target(project: u64, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project }
+        thread: viz.contract.Thread { value: thread }
+    }
+}
+
+test "ignore-late-confirmations" {
+    let target = cq_target(1, 4)
+    let qa = question_id(1)
+    let qb = question_id(2)
+    let tracker = AnswerTracker.new()
+    let submissions: u64 = 0
+
+    // 1. Present question A and choose an answer. Hold confirmation.
+    if tracker.submit(target, qa, AttemptId { value: 1 }) { submissions += 1 }
+    assert(submissions == 1)
+
+    // 2. Present question B in the same thread and choose an answer.
+    if tracker.submit(target, qb, AttemptId { value: 2 }) { submissions += 1 }
+    assert(submissions == 2)
+
+    // 3. Choose B again while it is pending -> count stays at 2.
+    if tracker.submit(target, qb, AttemptId { value: 3 }) { submissions += 1 }
+    assert(submissions == 2)
+
+    // 4. Confirm A while B is pending. Choosing B again MUST still stay at 2!
+    assert(tracker.confirm(target, qa, AttemptId { value: 1 }))
+    assert(!tracker.is_pending(target, qa))
+    assert(tracker.is_pending(target, qb))
+    if tracker.submit(target, qb, AttemptId { value: 4 }) { submissions += 1 }
+    assert(submissions == 2)
+
+    // Confirm B cleanly.
+    assert(tracker.confirm(target, qb, AttemptId { value: 2 }))
+    assert(tracker.pending_count() == 0)
+
+    // Delayed confirmation for an earlier AttemptId on the same question must be ignored.
+    let qc = question_id(3)
+    let att1 = AttemptId { value: 10 }
+    let att2 = AttemptId { value: 11 }
+    let att3 = AttemptId { value: 12 }
+    assert(tracker.submit(target, qc, att1))
+    assert(tracker.abandon(target, qc, att1))
+    assert(tracker.submit(target, qc, att2))
+    assert(tracker.active_attempt(target, qc) == .Some(att2))
+
+    // Late confirmation for att1 MUST NOT clear att2!
+    assert(!tracker.confirm(target, qc, att1))
+    assert(tracker.is_pending(target, qc))
+    assert(tracker.active_attempt(target, qc) == .Some(att2))
+    assert(!tracker.submit(target, qc, att3))
+
+    // Matching confirmation for att2 clears qc.
+    assert(tracker.confirm(target, qc, att2))
+    assert(!tracker.is_pending(target, qc))
+}
+
+test "Client.answer enforces AnswerTracker across concurrent questions and delayed replies" {
+    let c = local(session(1))
+    let t = thread(4)
+    let qa = question_id(1)
+    let qb = question_id(2)
+
+    // Submit A, then submit B while A is unconfirmed.
+    let .Some(cmd_a) = c.answer(t, qa, .AllowOption("yes")) else { assert false; return }
+    let .Some(cmd_b) = c.answer(t, qb, .Decline) else { assert false; return }
+    // Duplicate submission for B while pending is suppressed.
+    assert(c.answer(t, qb, .Decline).is_none())
+
+    // Confirm A -> A clears, B stays pending and suppressed!
+    c.receive(viz.contract.Reply { command: cmd_a, result: .Accepted(viz.contract.Revision { value: 1 }) })
+    assert(!c.is_answer_pending(t, qa))
+    assert(c.is_answer_pending(t, qb))
+    assert(c.answer(t, qb, .Decline).is_none())
+
+    // Abandon B attempt 1 and issue attempt 2; delayed reply for attempt 1 MUST NOT unlock attempt 2!
+    assert(c.abandon_answer(cmd_b.id))
+    let .Some(cmd_b2) = c.answer(t, qb, .Decline) else { assert false; return }
+    c.receive(viz.contract.Reply { command: cmd_b, result: .Accepted(viz.contract.Revision { value: 2 }) })
+    assert(c.is_answer_pending(t, qb))
+    assert(c.answer(t, qb, .Decline).is_none())
+
+    // Confirm attempt 2 -> B clears cleanly.
+    c.receive(viz.contract.Reply { command: cmd_b2, result: .Accepted(viz.contract.Revision { value: 3 }) })
+    assert(!c.is_answer_pending(t, qb))
+}
+
+test "Client exposes pending_questions, next_blocked_thread, tasks, notices, commands, and cancel_task" {
+    let c = local(session(2))
+    let t1 = thread(1)
+    let t2 = thread(2)
+    let t3 = thread(3)
+    let q1 = viz.contract.PendingQuestion {
+        id: question_id(1), target: t2,
+        kind: .Permission { title: "Run?", options: [viz.contract.PermissionChoice { id: "yes", label: "Allow" }] },
+        created_at: viz.contract.Timestamp { value: 1 },
+    }
+    let q2 = viz.contract.PendingQuestion {
+        id: question_id(2), target: t3,
+        kind: .Url { message: "Auth", url: "https://example.com/" },
+        created_at: viz.contract.Timestamp { value: 2 },
+    }
+    let task = viz.contract.BackgroundTask {
+        id: "tool-7", target: t2, kind: .Tool, title: "Build", status: "running",
+        harness: "alpha", model: .Some("m1"), session_gen: 1, cancellable: true,
+        updated_at: viz.contract.Timestamp { value: 3 },
+    }
+    let notice = viz.contract.NoticeEntry {
+        target: t2, severity: "warning", title: "slow", harness: "alpha", model: .Some("m1"),
+        session_gen: 1, background: true, created_at: viz.contract.Timestamp { value: 4 },
+    }
+    let cmd_info = viz.contract.AgentCommandInfo {
+        target: t2, name: "review", description: "Review diff", harness: "alpha", session_gen: 1,
+    }
+    c.observe(viz.contract.Snapshot {
+        machine: viz.contract.Machine { value: 1 },
+        revision: viz.contract.Revision { value: 1 },
+        questions: [q1, q2],
+        tasks: [task],
+        notices: [notice],
+        commands: [cmd_info],
+    })
+
+    assert(c.pending_questions().len() == 2)
+    assert(c.pending_questions(.Some(t2)).len() == 1)
+    assert(c.pending_questions(.Some(t1)).is_empty())
+    assert(c.next_blocked_thread() == .Some(t2))
+    assert(c.next_blocked_thread(.Some(t2)) == .Some(t3))
+    assert(c.next_blocked_thread(.Some(t3)) == .Some(t2))
+    assert(c.background_tasks(.Some(t2)).len() == 1)
+    assert(c.notices(.Some(t2)).len() == 1)
+    assert(c.available_commands(.Some(t2)).len() == 1)
+    assert(c.agent_commands_for(t2) == [AgentCommand { name: "review", description: "Review diff" }])
+
+    let cancel_cmd = c.cancel_task(t2, "tool-7")
+    assert(cancel_cmd.intent == .CancelTask("tool-7"))
+}
+
+test "answer tracker preserves unrelated questions and newer attempts under random interleavings" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "duplicate_suppressed")
+    rt.expect(.Sometimes, "stale_attempt_ignored")
+    rt.expect(.Sometimes, "unrelated_confirm_preserved_other")
+    rt.expect(.Always, "matches_reference")
+
+    verify.property(.{ seed: 404, trials: 160, name: "answer_tracker" }) { mut t =>
+        let ok = true
+        let tracker = AnswerTracker.new()
+        let expected = Map.new<QuestionKey, AttemptId>()
+        let next_att: u64 = 1
+        let seen_attempts: Vec<(QuestionKey, AttemptId)> = []
+
+        let steps = t.uint_span(10, 28)
+        for _ in 0..steps {
+            let tid = t.uint_span(1, 2)
+            let qid = question_id(t.uint_span(1, 2))
+            let target = cq_target(1, tid)
+            let key = QuestionKey { target, id: qid }
+            match t.pick(5) {
+                0 | 1 => {
+                    let att = AttemptId { value: next_att }
+                    next_att += 1
+                    let already = expected.contains(key)
+                    let accepted = tracker.submit(target, qid, att)
+                    if accepted == already { ok = false }
+                    if !already {
+                        expected.insert(key, att)
+                        seen_attempts.push((key, att))
+                    } else {
+                        let _ = rt.sometimes("duplicate_suppressed", true)
+                    }
+                }
+                2 => {
+                    let (ckey, catt) = if !seen_attempts.is_empty() && t.bool() {
+                        seen_attempts[t.pick(seen_attempts.len())]
+                    } else {
+                        (key, AttemptId { value: t.uint_span(1, next_att) })
+                    }
+                    let active = expected.get_cloned(ckey)
+                    let other_pending_before = expected.len() > (if active.is_some() { 1u64 } else { 0u64 })
+                    let cleared = tracker.confirm(ckey.target, ckey.id, catt)
+                    let should_clear = active == .Some(catt)
+                    if cleared != should_clear { ok = false }
+                    if should_clear {
+                        let _ = expected.remove(ckey)
+                        if other_pending_before {
+                            let _ = rt.sometimes("unrelated_confirm_preserved_other", tracker.pending_count() == expected.len())
+                        }
+                    } else if active is .Some(cur) && cur != catt {
+                        let _ = rt.sometimes("stale_attempt_ignored", tracker.active_attempt(ckey.target, ckey.id) == .Some(cur))
+                    }
+                }
+                3 => {
+                    if expected.get_cloned(key) is .Some(att) {
+                        if !tracker.abandon(target, qid, att) { ok = false }
+                        let _ = expected.remove(key)
+                    }
+                }
+                _ => {
+                    tracker.clear_thread(target)
+                    let to_drop: Vec<QuestionKey> = []
+                    for k in expected.keys_view() {
+                        if k.target == target { to_drop.push(k) }
+                    }
+                    for k in to_drop { let _ = expected.remove(k) }
+                }
+            }
+
+            let synced = tracker.pending_count() == expected.len()
+            if synced {
+                for tid_check in 1u64..=2u64 {
+                    for qid_check in 1u64..=2u64 {
+                        let k = QuestionKey { target: cq_target(1, tid_check), id: question_id(qid_check) }
+                        if tracker.active_attempt(k.target, k.id) != expected.get_cloned(k) {
+                            synced = false
+                        }
+                    }
+                }
+            }
+            if !rt.always("matches_reference", synced) { ok = false }
+        }
+        ok
+    }
+    rt.assert_all()
+}

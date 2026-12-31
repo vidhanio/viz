@@ -8,6 +8,7 @@ pub const NOTE_PROMOTED_NO_STEER: str = "promoted to run next (steering unavaila
 pub const NOTE_PROMOTED_NEXT: str = "promoted to run next"
 pub const NOTE_STEER_FINISHED: str = "turn finished while steering outcome was unknown"
 pub const NOTE_STEER_ENDED: str = "turn ended while steering outcome was unknown"
+pub const NOTE_QUESTION_PENDING: str = "question pending; ordinary text cannot approve it; queued to run next"
 
 @derive(Copy, Eq)
 pub enum SteeringOutcome {
@@ -215,6 +216,9 @@ priv fn append_queue_decision(
 
 fn decide_send(s: State, cmd: viz.contract.Command, prompt: str, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
+    if s.questions.has_pending(cmd.target) {
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Queue, .Waiting, NOTE_QUESTION_PENDING, now)?
+    }
     if s.has_running_turn(cmd.target) {
         if s.harness_supports_steering(cmd.target) {
             if !s.has_steering_in_flight(cmd.target) {

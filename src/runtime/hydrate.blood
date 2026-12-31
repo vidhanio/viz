@@ -8,6 +8,7 @@ priv struct Head {
     priv version: u64
     priv revision: u64
     priv next_queue: u64
+    priv next_question: u64
 }
 
 @derive(sql.Row)
@@ -75,6 +76,35 @@ priv struct TurnRow {
 }
 
 @derive(sql.Row)
+priv struct QuestionRow {
+    priv id: u64
+    priv project_id: str
+    priv thread_id: str
+    priv kind: str
+    priv prompt: str
+    priv detail: str
+    priv status: str
+    priv answer_kind: Option<str>
+    priv answer_option: Option<str>
+    priv answered_session: Option<str>
+    priv answered_sequence: Option<str>
+    priv created_at: str
+}
+
+@derive(sql.Row)
+priv struct QuestionChoiceRow {
+    priv question_id: u64
+    priv choice_id: str
+    priv label: str
+}
+
+@derive(sql.Row)
+priv struct FieldPairRow {
+    priv field_key: str
+    priv field_value: str
+}
+
+@derive(sql.Row)
 priv struct ReceiptRow {
     priv session: str
     priv sequence: str
@@ -90,6 +120,10 @@ priv struct ReceiptRow {
     priv stop_session: Option<str>
     priv stop_sequence: Option<str>
     priv queue_id: Option<str>
+    priv question_id: Option<str>
+    priv answer_kind: Option<str>
+    priv answer_option: Option<str>
+    priv task_id: Option<str>
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
@@ -136,7 +170,20 @@ priv fn refusal_from_str(text: str) -> viz.contract.Refusal fails { sql.Error } 
     }
 }
 
-priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply fails { sql.Error } {
+priv fn decode_answer_value(kind: str, option: Option<str>, move fields: Vec<(str, str)>) -> viz.contract.AnswerValue fails { sql.Error } {
+    match kind {
+        "allow" => {
+            let .Some(opt) = option else { fail .Decode }
+            .AllowOption(opt.clone())
+        }
+        "form" => .FormSubmit(fields)
+        "accept-url" => .AcceptUrl
+        "decline" => .Decline
+        _ => fail .Decode
+    }
+}
+
+priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply needs { sql.Db } fails { sql.Error } {
     let id = viz.contract.Operation {
         session: viz.contract.SessionId { value: unsigned(row.session)? },
         sequence: unsigned(row.sequence)?,
@@ -178,6 +225,24 @@ priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply fails { sql.Error 
             })
         }
         .StopTree => .StopTree
+        .Answer => {
+            let .Some(qid_text) = row.question_id else { fail .Decode }
+            let .Some(ak) = row.answer_kind else { fail .Decode }
+            let fields: Vec<(str, str)> = []
+            if ak == "form" {
+                let rs = row.session
+                let rq = row.sequence
+                for f in (sql"SELECT field_key, field_value FROM receipt_answer_fields WHERE receipt_session=$rs AND receipt_sequence=$rq ORDER BY position ASC".query_as<FieldPairRow>()?) {
+                    fields.push((f.field_key.clone(), f.field_value.clone()))
+                }
+            }
+            let val = decode_answer_value(ak, row.answer_option, move fields)?
+            .Answer(viz.contract.QuestionId { value: unsigned(qid_text)? }, val)
+        }
+        .CancelTask => {
+            let .Some(tid) = row.task_id else { fail .Decode }
+            .CancelTask(tid.clone())
+        }
         .NewProject => {
             let .Some(name) = row.name else { fail .Decode }
             let .Some(path) = row.cwd else { fail .Decode }
@@ -389,8 +454,62 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         })
     }
 
+    let all_choices = sql"SELECT question_id, choice_id, label FROM question_choices ORDER BY question_id ASC, position ASC".query_as<QuestionChoiceRow>()?
+    let questions: Vec<viz.contract.PendingQuestion> = []
+    for row in (sql"SELECT id, project_id, thread_id, kind, prompt, detail, status, answer_kind, answer_option, answered_session, answered_sequence, created_at FROM questions ORDER BY id ASC".query_as<QuestionRow>()?) {
+        let qid = row.id
+        let target = viz.contract.Target {
+            project: viz.contract.Project { value: unsigned(row.project_id)? },
+            thread: viz.contract.Thread { value: unsigned(row.thread_id)? },
+        }
+        let kind: viz.contract.QuestionKind = match row.kind {
+            "permission" => {
+                let options: Vec<viz.contract.PermissionChoice> = []
+                for c in all_choices {
+                    if c.question_id == qid {
+                        options.push(viz.contract.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
+                    }
+                }
+                .Permission { title: row.prompt.clone(), options }
+            }
+            "form" => .Form { message: row.prompt.clone(), schema_summary: row.detail.clone() }
+            "url" => .Url { message: row.prompt.clone(), url: row.detail.clone() }
+            _ => fail .Decode
+        }
+        let status = question_status_from_str(row.status)?
+        let answer: Option<viz.contract.AnswerValue> = match row.answer_kind {
+            .Some(ak) => {
+                let fields: Vec<(str, str)> = []
+                if ak == "form" {
+                    for f in (sql"SELECT field_key, field_value FROM question_answer_fields WHERE question_id=$qid ORDER BY position ASC".query_as<FieldPairRow>()?) {
+                        fields.push((f.field_key.clone(), f.field_value.clone()))
+                    }
+                }
+                .Some(decode_answer_value(ak, row.answer_option, move fields)?)
+            }
+            .None => .None
+        }
+        let answered_by: Option<viz.contract.Operation> = match (row.answered_session, row.answered_sequence) {
+            (.Some(s), .Some(q)) => .Some(viz.contract.Operation {
+                session: viz.contract.SessionId { value: unsigned(s)? },
+                sequence: unsigned(q)?,
+            })
+            (.None, .None) => .None
+            _ => fail .Decode
+        }
+        questions.push(viz.contract.PendingQuestion {
+            id: viz.contract.QuestionId { value: qid },
+            target,
+            kind,
+            status,
+            answer,
+            answered_by,
+            created_at: viz.contract.Timestamp { value: unsigned(row.created_at)? },
+        })
+    }
+
     let receipts: Vec<viz.contract.Reply> = []
-    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
+    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
         receipts.push(decode_receipt(row)?)
     }
 
@@ -410,6 +529,8 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         move queue,
         move recovered,
         started_queue,
+        head.next_question,
+        move questions,
     )
     Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state }
 }

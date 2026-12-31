@@ -1,0 +1,413 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct ChoiceJson {
+    priv id: str
+    priv label: str
+}
+
+@derive(std.Json)
+priv struct QuestionJson {
+    priv id: u64
+    priv project: u64
+    priv thread: u64
+    priv title: str
+    priv kind: str
+    priv prompt: str
+    priv detail: str
+    priv options: Vec<ChoiceJson>
+    priv status: str
+    priv answer_command: str
+    priv created_at: u64
+}
+
+@derive(std.Json)
+priv struct NextBlockedJson {
+    priv project: u64
+    priv thread: u64
+    priv title: str
+    priv questions: Vec<QuestionJson>
+}
+
+@derive(std.Json)
+priv struct QuestionPendingRunJson {
+    priv project: u64
+    priv thread: u64
+    priv turn: u64
+    priv status: str
+    priv output: str
+    priv question: QuestionJson
+}
+
+@derive(std.Json)
+priv struct TaskJson {
+    priv id: str
+    priv project: u64
+    priv thread: u64
+    priv kind: str
+    priv title: str
+    priv status: str
+    priv harness: str
+    priv model: Option<str>
+    priv session_gen: u64
+    priv background: bool
+    priv cancellable: bool
+    priv updated_at: u64
+}
+
+@derive(std.Json)
+priv struct NoticeJson {
+    priv project: u64
+    priv thread: u64
+    priv severity: str
+    priv title: str
+    priv harness: str
+    priv model: Option<str>
+    priv session_gen: u64
+    priv background: bool
+    priv created_at: u64
+}
+
+@derive(std.Json)
+priv struct CommandJson {
+    priv project: u64
+    priv thread: u64
+    priv name: str
+    priv description: str
+    priv harness: str
+    priv session_gen: u64
+}
+
+@derive(std.Json)
+priv struct TasksOutputJson {
+    priv tasks: Vec<TaskJson>
+    priv notices: Vec<NoticeJson>
+    priv commands: Vec<CommandJson>
+}
+
+priv fn collect_questions(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> Vec<QuestionJson> {
+    let raw = if filter {
+        c.pending_questions(.Some(viz.client.destination(project_id, thread_id)))
+    } else {
+        c.pending_questions(.None)
+    }
+    let items: Vec<QuestionJson> = []
+    for q in raw {
+        let (thread_title, _) = thread_meta(c, q.target.project.value, q.target.thread.value)
+        let (kind, prompt, detail, options): (str, str, str, Vec<ChoiceJson>) = match q.kind {
+            .Permission { title, options: opts } => {
+                let list: Vec<ChoiceJson> = []
+                for o in opts { list.push(ChoiceJson { id: o.id.clone(), label: o.label.clone() }) }
+                ("permission", title.clone(), "", list)
+            }
+            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone(), [])
+            .Url { message, url } => ("url", message.clone(), url.clone(), [])
+        }
+        items.push(QuestionJson {
+            id: q.id.value,
+            project: q.target.project.value,
+            thread: q.target.thread.value,
+            title: thread_title,
+            kind,
+            prompt,
+            detail,
+            options,
+            status: q.status.as_str(),
+            answer_command: viz.client.format_answer_command(q),
+            created_at: q.created_at.value,
+        })
+    }
+    items
+}
+
+priv fn format_question_stderr(q: QuestionJson) -> str {
+    match q.kind {
+        "permission" => {
+            let opt_parts: Vec<str> = []
+            for o in q.options { opt_parts.push("${o.id} (${o.label})") }
+            let opts_line = if opt_parts.is_empty() { "" } else { "\noptions: ${std.text.join(opt_parts, ", ")}" }
+            "question #${q.id} pending on thread ${q.thread} (permission): ${q.prompt}$opts_line\nAnswer: ${q.answer_command}\n"
+        }
+        "form" => {
+            let schema_line = if q.detail.is_empty() { "" } else { "\nschema: ${q.detail}" }
+            "question #${q.id} pending on thread ${q.thread} (form): ${q.prompt}$schema_line\nAnswer: ${q.answer_command}\n"
+        }
+        _ => {
+            "question #${q.id} pending on thread ${q.thread} (${q.kind}): ${q.prompt}\nurl: ${q.detail}\nAnswer: ${q.answer_command}\n"
+        }
+    }
+}
+
+fn check_pending_question_exit(
+    c: viz.client.Client,
+    project_id: u64,
+    thread_id: u64,
+    turn: u64,
+    output: str,
+    json: bool,
+) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pending = collect_questions(c, project_id, thread_id, true)
+    if pending.is_empty() { return false }
+    let q = pending[0].clone()
+    if json {
+        let encoded = std.json.encode(QuestionPendingRunJson {
+            project: project_id,
+            thread: thread_id,
+            turn,
+            status: "question",
+            output: output.clone(),
+            question: q.clone(),
+        })
+        std.sys.Stdio.write_out("$encoded\n")?
+    }
+    write_stderr(format_question_stderr(q))
+    true
+}
+
+priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.io.StdoutWriter.new()
+    for q in items {
+        out.write_str("#${q.id}  thread ${q.thread} (${q.title})  [${q.kind}]  ${q.prompt}\n")?
+        if !q.detail.is_empty() {
+            out.write_str("    ${q.detail}\n")?
+        }
+        out.write_str("    Answer: ${q.answer_command}\n")?
+    }
+    out.finish()?
+}
+
+fn questions_command(args: QuestionsArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+    if args.next {
+        let blocked = match args.thread {
+            .Some(key) => {
+                let t = c.locate(key.as_key())?
+                c.next_blocked_thread(.Some(t))
+            }
+            .None => c.next_blocked_thread(.None)
+        }
+        let .Some(target) = blocked else {
+            if args.json { std.sys.Stdio.write_out("null\n")? }
+            return
+        }
+        let qs = collect_questions(c, target.project.value, target.thread.value, true)
+        if args.json {
+            let (title, _) = thread_meta(c, target.project.value, target.thread.value)
+            let body = std.json.encode(NextBlockedJson {
+                project: target.project.value,
+                thread: target.thread.value,
+                title,
+                questions: qs,
+            })
+            std.sys.Stdio.write_out("$body\n")?
+            return
+        }
+        write_questions_human(qs.view_of())?
+        return
+    }
+    let items = match args.thread {
+        .Some(key) => {
+            let t = c.locate(key.as_key())?
+            collect_questions(c, t.project.value, t.thread.value, true)
+        }
+        .None => collect_questions(c, 0, 0, false)
+    }
+    if args.json {
+        std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
+        return
+    }
+    write_questions_human(items.view_of())?
+}
+
+fn answer_command(args: AnswerArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
+    let t = c.locate(args.thread.as_key())?
+    let pid = t.project.value
+    let tid = t.thread.value
+    let qid = args.question.value
+    let submitted = match args.choice {
+        .Choose(opt) => c.answer_choose(pid, tid, qid, opt)
+        .Fields(pairs) => c.answer_form(pid, tid, qid, pairs)
+        .Accept => c.answer_accept(pid, tid, qid)
+        .Decline => c.answer_decline(pid, tid, qid)
+    }
+    let .Some(cmd) = submitted else { fail .Refused }
+    link.perform(mut c, cmd)?
+}
+
+priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> TasksOutputJson {
+    let raw_tasks = if filter {
+        c.background_tasks(.Some(viz.client.destination(project_id, thread_id)))
+    } else {
+        c.background_tasks(.None)
+    }
+    let raw_notices = if filter {
+        c.notices(.Some(viz.client.destination(project_id, thread_id)))
+    } else {
+        c.notices(.None)
+    }
+    let raw_commands = if filter {
+        c.available_commands(.Some(viz.client.destination(project_id, thread_id)))
+    } else {
+        c.available_commands(.None)
+    }
+    let tasks: Vec<TaskJson> = []
+    for t in raw_tasks {
+        tasks.push(TaskJson {
+            id: t.id.clone(),
+            project: t.target.project.value,
+            thread: t.target.thread.value,
+            kind: t.kind.as_str(),
+            title: t.title.clone(),
+            status: t.status.clone(),
+            harness: t.harness.clone(),
+            model: t.model.clone(),
+            session_gen: t.session_gen,
+            background: t.background,
+            cancellable: t.cancellable,
+            updated_at: t.updated_at.value,
+        })
+    }
+    let notices: Vec<NoticeJson> = []
+    for n in raw_notices {
+        notices.push(NoticeJson {
+            project: n.target.project.value,
+            thread: n.target.thread.value,
+            severity: n.severity.clone(),
+            title: n.title.clone(),
+            harness: n.harness.clone(),
+            model: n.model.clone(),
+            session_gen: n.session_gen,
+            background: n.background,
+            created_at: n.created_at.value,
+        })
+    }
+    let commands: Vec<CommandJson> = []
+    for cmd in raw_commands {
+        commands.push(CommandJson {
+            project: cmd.target.project.value,
+            thread: cmd.target.thread.value,
+            name: cmd.name.clone(),
+            description: cmd.description.clone(),
+            harness: cmd.harness.clone(),
+            session_gen: cmd.session_gen,
+        })
+    }
+    TasksOutputJson { tasks, notices, commands }
+}
+
+priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.io.StdoutWriter.new()
+    if !data.tasks.is_empty() {
+        out.write_str("Tasks:\n")?
+        for t in data.tasks {
+            let bg = if t.background { " bg" } else { "" }
+            let cancel_tag = if t.cancellable { " [cancellable]" } else { "" }
+            let prov = if t.model is .Some(m) { "${t.harness}/$m#s${t.session_gen}" } else { "${t.harness}#s${t.session_gen}" }
+            out.write_str("  thread ${t.thread}  ${t.kind}/${t.id}  [${t.status}$bg]  ${t.title}  ($prov)$cancel_tag\n")?
+        }
+    }
+    if !data.notices.is_empty() {
+        out.write_str("Notices:\n")?
+        for n in data.notices {
+            let bg = if n.background { " bg" } else { "" }
+            let prov = if n.model is .Some(m) { "${n.harness}/$m#s${n.session_gen}" } else { "${n.harness}#s${n.session_gen}" }
+            out.write_str("  thread ${n.thread}  [${n.severity}$bg]  ${n.title}  ($prov)\n")?
+        }
+    }
+    if !data.commands.is_empty() {
+        out.write_str("Commands:\n")?
+        for cmd in data.commands {
+            out.write_str("  thread ${cmd.thread}  /${cmd.name}  ${cmd.description}\n")?
+        }
+    }
+    out.finish()?
+}
+
+fn tasks_command(args: TasksArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    if args.cancel is .Some(task_id) {
+        let .Some(thread_ref) = args.thread else { fail NotFound {} }
+        let t = c.locate(thread_ref.as_key())?
+        let cmd = c.cancel_task(t, task_id)
+        link.perform(mut c, cmd)?
+        let _ = link.refresh(mut c)?
+        if args.json {
+            let out = collect_tasks_output(c, t.project.value, t.thread.value, true)
+            std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
+        }
+        return
+    }
+    let data = match args.thread {
+        .Some(key) => {
+            let t = c.locate(key.as_key())?
+            collect_tasks_output(c, t.project.value, t.thread.value, true)
+        }
+        .None => collect_tasks_output(c, 0, 0, false)
+    }
+    if args.json {
+        std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
+        return
+    }
+    write_tasks_human(data)?
+}
+
+priv fn viz_slash_commands() -> Vec<str> {
+    ["help", "stop", "queue", "questions", "tasks", "models", "usage"]
+}
+
+enum SlashAction {
+    SendText(str)
+    Handled(u8)
+}
+
+fn resolve_cli_slash(
+    project_id: u64,
+    thread_id: u64,
+    raw: str,
+    force_agent: bool,
+    mut link: viz.connection.Connection,
+    mut c: viz.client.Client,
+) -> SlashAction needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let target = viz.client.destination(project_id, thread_id)
+    let viz_cmds = viz_slash_commands()
+    let agent_cmds = c.agent_commands_for(target)
+    let pref: viz.client.SlashPreference = if force_agent { .ForceAgent } else { .Auto }
+    match viz.client.resolve_slash_input(raw, viz_cmds.view_of(), agent_cmds.view_of(), pref) {
+        .LiteralText(text) => .SendText(text)
+        .AgentCommand { name, args } => {
+            let text = if args.is_empty() { "/$name" } else { "/$name $args" }
+            .SendText(text)
+        }
+        .UnknownSlash { name, args } => {
+            if force_agent {
+                let text = if args.is_empty() { "/$name" } else { "/$name $args" }
+                return .SendText(text)
+            }
+            std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
+            .Handled(2)
+        }
+        .VizCommand { name, args } => {
+            let thread_ref = TargetRef.Id(thread_id)
+            match name {
+                "help" => std.sys.Stdio.write_out(help_text(.Short))?
+                "stop" => {
+                    if args == "tree" {
+                        let cmd = c.stop_tree(target)
+                        link.perform(mut c, cmd)?
+                    } else {
+                        let .Ok(cmd) = try c.stop(target) else { fail .Refused }
+                        link.perform(mut c, cmd)?
+                    }
+                }
+                "queue" => queue_command(.List { json: false, thread: .Some(thread_ref) }, mut link, mut c)?
+                "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false, json: false }, mut c)?
+                "tasks" => tasks_command(TasksArgs { thread: .Some(thread_ref), cancel: .None, json: false }, mut link, mut c)?
+                "models" => models_command(.None, false, mut c)?
+                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref), json: false }, mut c)?
+                _ => {
+                    std.sys.Stdio.eprintln("unknown viz slash command '/$name'")
+                    return .Handled(2)
+                }
+            }
+            .Handled(0)
+        }
+    }
+}

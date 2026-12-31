@@ -18,12 +18,12 @@ priv fn q_ts(ns: u64) -> viz.contract.Timestamp {
     viz.contract.Timestamp { value: ns }
 }
 
-priv fn perm_kind(title: str) -> QuestionKind {
+priv fn perm_kind(title: str) -> viz.contract.QuestionKind {
     .Permission {
         title: title.clone()
         options: [
-            PermissionChoice { id: "allow-once", label: "Allow once" }
-            PermissionChoice { id: "allow-always", label: "Allow always" }
+            viz.contract.PermissionChoice { id: "allow-once", label: "Allow once" }
+            viz.contract.PermissionChoice { id: "allow-always", label: "Allow always" }
         ]
     }
 }
@@ -40,8 +40,8 @@ test "defer-a-question" {
     // Ask permission, form, and URL questions across threads and leave them pending.
     let q_perm = book.ask(t2, perm_kind("Run cargo test"), q_ts(10))
     let q_form = book.ask(t2, .Form { message: "Release target", schema_summary: "env:string,tag:string" }, q_ts(20))
-    let url_kind = QuestionKind.url("Authorize OAuth", "https://example.com/auth")?
-    assert((try QuestionKind.url("Bad URL", "not a url")).is_err())
+    let url_kind = viz.contract.QuestionKind.url("Authorize OAuth", "https://example.com/auth")?
+    assert((try viz.contract.QuestionKind.url("Bad URL", "not a url")).is_err())
     let q_url = book.ask(t3, url_kind, q_ts(30))
 
     assert(!book.has_pending(t1))
@@ -65,7 +65,7 @@ test "defer-a-question" {
     let .Some(form_rec) = book.get_cloned(q_form) else { assert false; return }
     let .Some(url_rec) = book.get_cloned(q_url) else { assert false; return }
     assert(format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
-    assert(format_answer_command(form_rec) == "viz answer 2 2 --submit <key=value>... | --decline")
+    assert(format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
     assert(format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
 
     // Invalid permission choices and mismatched answer kinds are refused cleanly.
@@ -120,7 +120,7 @@ test "race-two-answers" {
 
     // Reusing client A's operation ID with a different answer, question, or target fails OperationConflict.
     assert((try book.answer(op_client_a, target, qid, .Decline)) == .Err(.OperationConflict))
-    assert((try book.answer(op_client_a, target, QuestionId { value: 99 }, .AllowOption("allow-once"))) == .Err(.OperationConflict))
+    assert((try book.answer(op_client_a, target, viz.contract.QuestionId { value: 99 }, .AllowOption("allow-once"))) == .Err(.OperationConflict))
     assert((try book.answer(op_client_a, q_target(1, 8), qid, .AllowOption("allow-once"))) == .Err(.OperationConflict))
 
     let .Some(final_q) = book.get_cloned(qid) else { assert false; return }
@@ -129,58 +129,86 @@ test "race-two-answers" {
     assert(final_q.answered_by == .Some(op_client_a))
 }
 
-test "ignore-late-confirmations" {
-    let target = q_target(1, 4)
-    let qa = QuestionId { value: 1 }
-    let qb = QuestionId { value: 2 }
-    let tracker = AnswerTracker.new()
-    let submissions: u64 = 0
+test "State integrates QuestionBook, prevents plain-text approval, and tracks tasks/notices/commands" {
+    let machine = viz.contract.Machine { value: 1 }
+    let s = State.new(machine, "/work")
+    let t1 = q_target(1, 1)
+    let t2 = q_target(1, 2)
 
-    // Exact 4-step reproduction from plan-evidence.md:
-    // 1. Present question A and choose an answer. Hold confirmation.
-    if tracker.submit(target, qa, AttemptId { value: 1 }) { submissions += 1 }
-    assert(submissions == 1)
+    let c1 = viz.contract.Command { id: q_op(1, 1), machine, target: t1, intent: .StartThread("One", .None) }
+    assert(s.commit(s.decide(c1, q_ts(1))).is_some())
+    let c2 = viz.contract.Command { id: q_op(1, 2), machine, target: t2, intent: .StartThread("Two", .None) }
+    assert(s.commit(s.decide(c2, q_ts(2))).is_some())
 
-    // 2. Present question B in the same thread and choose an answer.
-    if tracker.submit(target, qb, AttemptId { value: 2 }) { submissions += 1 }
-    assert(submissions == 2)
+    // Ask a question on t2 and verify snapshot projection + next_blocked_thread.
+    let qid = s.ask_question(t2, perm_kind("Run tests"), q_ts(3))?
+    assert(s.snapshot_view().questions.len() == 1)
+    assert(s.next_blocked_thread() == .Some(t2))
 
-    // 3. Choose B again while it is pending -> count stays at 2.
-    if tracker.submit(target, qb, AttemptId { value: 3 }) { submissions += 1 }
-    assert(submissions == 2)
+    // Ordinary Send text while a question is pending MUST NOT approve it; it queues with NOTE_QUESTION_PENDING.
+    let plain = viz.contract.Command { id: q_op(1, 3), machine, target: t2, intent: .Send("allow-once") }
+    let .Some(plain_res) = s.commit(s.decide(plain, q_ts(4))) else { assert false; return }
+    assert(plain_res.reply.result is .Accepted(_))
+    assert(s.has_pending_question(t2))
+    assert(s.snapshot_view().queue.len() == 1)
+    assert(s.snapshot_view().queue[0].note == NOTE_QUESTION_PENDING)
 
-    // 4. Confirm A while B is pending. Choosing B again MUST still stay at 2!
-    assert(tracker.confirm(target, qa, AttemptId { value: 1 }))
-    assert(!tracker.is_pending(target, qa))
-    assert(tracker.is_pending(target, qb))
-    if tracker.submit(target, qb, AttemptId { value: 4 }) { submissions += 1 }
-    assert(submissions == 2)
+    // Invalid choice is refused without resolving the question.
+    let bad = viz.contract.Command { id: q_op(1, 4), machine, target: t2, intent: .Answer(qid, .AllowOption("nope")) }
+    let .Some(bad_res) = s.commit(s.decide(bad, q_ts(5))) else { assert false; return }
+    assert(bad_res.reply.result == .Refused(.Invalid))
+    assert(s.has_pending_question(t2))
 
-    // Confirm B cleanly.
-    assert(tracker.confirm(target, qb, AttemptId { value: 2 }))
-    assert(tracker.pending_count() == 0)
+    // Two clients race to answer: A wins, B gets NotRunning, A retry replays exact acceptance, conflict fails OperationConflict.
+    let ans_a = viz.contract.Command { id: q_op(2, 1), machine, target: t2, intent: .Answer(qid, .AllowOption("allow-once")) }
+    let ans_b = viz.contract.Command { id: q_op(3, 1), machine, target: t2, intent: .Answer(qid, .Decline) }
+    let .Some(win_res) = s.commit(s.decide(ans_a, q_ts(6))) else { assert false; return }
+    assert(win_res.reply.result is .Accepted(_))
+    assert(!s.has_pending_question(t2))
+    assert(s.snapshot_view().questions.is_empty())
 
-    // Delayed confirmation for an earlier AttemptId on the same question must be ignored.
-    let qc = QuestionId { value: 3 }
-    let att1 = AttemptId { value: 10 }
-    let att2 = AttemptId { value: 11 }
-    let att3 = AttemptId { value: 12 }
-    assert(tracker.submit(target, qc, att1))
-    // Attempt 1 fails locally and is abandoned, then attempt 2 is sent.
-    assert(tracker.abandon(target, qc, att1))
-    assert(tracker.submit(target, qc, att2))
-    assert(tracker.active_attempt(target, qc) == .Some(att2))
+    let .Some(lose_res) = s.commit(s.decide(ans_b, q_ts(7))) else { assert false; return }
+    assert(lose_res.reply.result == .Refused(.NotRunning))
 
-    // Late confirmation for att1 MUST NOT clear att2!
-    assert(!tracker.confirm(target, qc, att1))
-    assert(tracker.is_pending(target, qc))
-    assert(tracker.active_attempt(target, qc) == .Some(att2))
-    // Re-selecting qc while att2 is still pending stays suppressed.
-    assert(!tracker.submit(target, qc, att3))
+    let retry_plan = s.decide(ans_a, q_ts(8))
+    assert(!retry_plan.records())
+    assert(retry_plan.reply() == win_res.reply)
 
-    // Matching confirmation for att2 clears qc.
-    assert(tracker.confirm(target, qc, att2))
-    assert(!tracker.is_pending(target, qc))
+    let conflict = viz.contract.Command { id: q_op(2, 1), machine, target: t2, intent: .Answer(qid, .Decline) }
+    assert(s.decide(conflict, q_ts(9)).reply().result == .Refused(.OperationConflict))
+
+    // Background tasks, notices, commands, session provenance, and CancelTask.
+    s.record_task(viz.contract.BackgroundTask {
+        id: "tool-1", target: t1, kind: .Tool, title: "cargo test", status: "running",
+        harness: "alpha", model: .Some("m1"), session_gen: 1, background: false, cancellable: true, updated_at: q_ts(10),
+    })
+    s.record_notice(viz.contract.NoticeEntry {
+        target: t1, severity: "warning", title: "old session output",
+        harness: "alpha", model: .Some("m1"), session_gen: 1, background: true, created_at: q_ts(11),
+    })
+    s.set_commands(t1, "alpha", 1, [("review", "Review code"), ("compact", "Compact context")])
+    assert(s.snapshot_view().tasks.len() == 1)
+    assert(s.snapshot_view().notices.len() == 1)
+    assert(s.snapshot_view().commands.len() == 2)
+
+    // Session change clears stale availableCommands while preserving original-session notice provenance.
+    s.clear_commands(t1)
+    assert(s.snapshot_view().commands.is_empty())
+    assert(s.snapshot_view().notices.len() == 1)
+    assert(s.snapshot_view().notices[0].model == .Some("m1"))
+    assert(s.snapshot_view().notices[0].session_gen == 1)
+
+    // CancelTask transitions running cancellable task to cancelling; repeating fails NotRunning.
+    let cancel_cmd = viz.contract.Command { id: q_op(1, 5), machine, target: t1, intent: .CancelTask("tool-1") }
+    let cancel_plan = s.decide(cancel_cmd, q_ts(12))
+    assert(cancel_plan.cancelled_task() == .Some(("tool-1", .Tool)))
+    let .Some(cancel_res) = s.commit(move cancel_plan) else { assert false; return }
+    assert(cancel_res.reply.result is .Accepted(_))
+    assert(s.snapshot_view().tasks[0].status == "cancelling")
+    assert(!s.snapshot_view().tasks[0].cancellable)
+
+    let cancel_again = viz.contract.Command { id: q_op(1, 6), machine, target: t1, intent: .CancelTask("tool-1") }
+    assert(s.decide(cancel_again, q_ts(13)).reply().result == .Refused(.NotRunning))
 }
 
 // --- Formal state-machine model and conformance proof for QuestionBook ---
@@ -206,7 +234,7 @@ priv enum QModelAct {
 
 @derive(Copy, Eq, Hash)
 priv enum QObserved {
-    Accepted(QuestionStatus)
+    Accepted(viz.contract.QuestionStatus)
     AlreadyResolved
     InvalidChoice
     OperationConflict
@@ -216,12 +244,12 @@ priv enum QObserved {
 @derive(Copy, Eq, Hash)
 priv struct QReceiptRef {
     priv choice: ModelChoice
-    priv status: QuestionStatus
+    priv status: viz.contract.QuestionStatus
 }
 
 @derive(Copy, Eq, Hash)
 priv struct QRefState {
-    priv status: QuestionStatus = .Pending
+    priv status: viz.contract.QuestionStatus = .Pending
     priv winner: Option<ModelChoice> = .None
     priv accepted_count: u8 = 0
     priv r0: Option<QReceiptRef> = .None
@@ -238,7 +266,7 @@ priv fn q_slot_set(mut s: QRefState, slot: u8, r: QReceiptRef) {
     if slot == 0 { s.r0 = .Some(r) } else { s.r1 = .Some(r) }
 }
 
-priv fn choice_to_value(c: ModelChoice) -> AnswerValue {
+priv fn choice_to_value(c: ModelChoice) -> viz.contract.AnswerValue {
     match c {
         .Allow => .AllowOption("allow-always")
         .Once => .AllowOption("allow-once")
@@ -277,7 +305,7 @@ priv fn q_ref_step(s: QRefState, a: QModelAct) -> QRefState {
                 next.last = .Some(.InvalidChoice)
                 return next
             }
-            let st: QuestionStatus = if choice == .Decline { .Declined } else { .Answered }
+            let st: viz.contract.QuestionStatus = if choice == .Decline { .Declined } else { .Answered }
             next.status = st
             next.winner = .Some(choice)
             next.accepted_count += 1
@@ -343,7 +371,7 @@ impl verify.Model<QRefState, QModelAct> for QuestionModel {
 
 priv struct QuestionSut {
     priv book: QuestionBook
-    priv qid: QuestionId
+    priv qid: viz.contract.QuestionId
     priv winner: Option<ModelChoice> = .None
     priv accepted_count: u8 = 0
     priv r0: Option<QReceiptRef> = .None
@@ -461,96 +489,4 @@ test "conformance check catches broken double-answer lock mutant" {
     let mutant = QuestionSut.new(true)
     let proof = sp.try_conform(space, mut mutant, .{ name: "question_book_mutant" })
     verify.breaks("broken_double_answer", proof, kind: .Some(.ConformDrift)).assert_caught()
-}
-
-test "answer tracker preserves unrelated questions and newer attempts under random interleavings" {
-    let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "duplicate_suppressed")
-    rt.expect(.Sometimes, "stale_attempt_ignored")
-    rt.expect(.Sometimes, "unrelated_confirm_preserved_other")
-    rt.expect(.Always, "matches_reference")
-
-    verify.property(.{ seed: 404, trials: 160, name: "answer_tracker" }) { mut t =>
-        let ok = true
-        let tracker = AnswerTracker.new()
-        let expected = Map.new<QuestionKey, AttemptId>()
-        let next_att: u64 = 1
-        let seen_attempts: Vec<(QuestionKey, AttemptId)> = []
-
-        let steps = t.uint_span(10, 28)
-        for _ in 0..steps {
-            let tid = t.uint_span(1, 2)
-            let qid = QuestionId { value: t.uint_span(1, 2) }
-            let target = q_target(1, tid)
-            let key = QuestionKey { target, id: qid }
-            match t.pick(5) {
-                0 | 1 => {
-                    // Submit a new attempt.
-                    let att = AttemptId { value: next_att }
-                    next_att += 1
-                    let already = expected.contains(key)
-                    let accepted = tracker.submit(target, qid, att)
-                    if accepted == already { ok = false }
-                    if !already {
-                        expected.insert(key, att)
-                        seen_attempts.push((key, att))
-                    } else {
-                        let _ = rt.sometimes("duplicate_suppressed", true)
-                    }
-                }
-                2 => {
-                    // Confirm either a previously issued attempt (possibly stale!) or an arbitrary one.
-                    let (ckey, catt) = if !seen_attempts.is_empty() && t.bool() {
-                        seen_attempts[t.pick(seen_attempts.len())]
-                    } else {
-                        (key, AttemptId { value: t.uint_span(1, next_att) })
-                    }
-                    let active = expected.get_cloned(ckey)
-                    let other_pending_before = expected.len() > (if active.is_some() { 1u64 } else { 0u64 })
-                    let cleared = tracker.confirm(ckey.target, ckey.id, catt)
-                    let should_clear = active == .Some(catt)
-                    if cleared != should_clear { ok = false }
-                    if should_clear {
-                        let _ = expected.remove(ckey)
-                        if other_pending_before {
-                            let _ = rt.sometimes("unrelated_confirm_preserved_other", tracker.pending_count() == expected.len())
-                        }
-                    } else if active is .Some(cur) && cur != catt {
-                        let _ = rt.sometimes("stale_attempt_ignored", tracker.active_attempt(ckey.target, ckey.id) == .Some(cur))
-                    }
-                }
-                3 => {
-                    // Abandon active attempt so a newer attempt can be issued for the same question.
-                    if expected.get_cloned(key) is .Some(att) {
-                        if !tracker.abandon(target, qid, att) { ok = false }
-                        let _ = expected.remove(key)
-                    }
-                }
-                _ => {
-                    // Clear all pending entries for one thread, leaving the other thread intact.
-                    tracker.clear_thread(target)
-                    let to_drop: Vec<QuestionKey> = []
-                    for k in expected.keys_view() {
-                        if k.target == target { to_drop.push(k) }
-                    }
-                    for k in to_drop { let _ = expected.remove(k) }
-                }
-            }
-
-            let synced = tracker.pending_count() == expected.len()
-            if synced {
-                for tid_check in 1u64..=2u64 {
-                    for qid_check in 1u64..=2u64 {
-                        let k = QuestionKey { target: q_target(1, tid_check), id: QuestionId { value: qid_check } }
-                        if tracker.active_attempt(k.target, k.id) != expected.get_cloned(k) {
-                            synced = false
-                        }
-                    }
-                }
-            }
-            if !rt.always("matches_reference", synced) { ok = false }
-        }
-        ok
-    }
-    rt.assert_all()
 }

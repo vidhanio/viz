@@ -17,12 +17,15 @@ priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut
     let _ = link.refresh(mut client)?
     match command {
         .Run(args) => return run_command(args, mut link, mut client)?
-        .Send { thread, prompt, queue, detach } => {
+        .Send { thread, prompt, queue, force_agent, detach } => {
             let text = read_prompt(prompt)?
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
-            return follow(thread.as_key(), text, mode, detach, mut link, mut client)?
+            return follow(thread.as_key(), text, FollowOptions { mode, force_agent, detach }, mut link, mut client)?
         }
         .Queue(action) => queue_command(action, mut link, mut client)?
+        .Questions(args) => questions_command(args, mut client)?
+        .Answer(args) => answer_command(args, mut link, mut client)?
+        .Tasks(args) => tasks_command(args, mut link, mut client)?
         .Stop { thread, tree } => {
             let t = client.locate(thread.as_key())?
             if tree {

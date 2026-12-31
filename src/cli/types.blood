@@ -173,3 +173,27 @@ impl cli.Value for AgentNameArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Key=value pair for submitting a form question field (`--field KEY=VALUE`).
+@derive(Eq)
+pub struct FieldArg { pub key: str, pub value: str }
+
+pub fn FieldArg.parse(text: str) -> FieldArg fails { cli.ValueError } {
+    let pos = text.find("=") catch {
+        NotFound {} => fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "expected '=' separating key and value" }
+    }
+    let key = text[0..pos].trim()
+    if key.is_empty() || key.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "field key must be non-empty" }
+    }
+    let value = text[(pos + 1)..text.len()].clone()
+    FieldArg { key, value }
+}
+
+impl cli.Value for FieldArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        FieldArg.parse(last_text(move texts, "KEY=VALUE")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

@@ -1,0 +1,190 @@
+namespace viz.client
+
+/// Client-assigned attempt identifier distinguishing retries for the same `(Target, QuestionId)`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct AttemptId { pub value: u64 }
+
+/// Composite key identifying one question on a specific thread.
+@derive(Copy, Eq, Ord, Hash)
+pub struct QuestionKey { pub target: viz.contract.Target, pub id: viz.contract.QuestionId }
+
+/// Client-side in-flight answer submission guard keyed by `(Target, QuestionId, AttemptId)`.
+/// Prevents duplicate sends while ensuring confirmations for other questions or earlier
+/// attempts can never clear an active attempt.
+pub struct AnswerTracker {
+    priv in_flight: Map<QuestionKey, AttemptId> = Map.new<QuestionKey, AttemptId>()
+}
+
+/// Creates an empty `AnswerTracker`.
+pub fn AnswerTracker.new() -> AnswerTracker { AnswerTracker {} }
+
+/// Records an in-flight submission for `(target, id)` if none is active; returns `false` if suppressed.
+pub fn AnswerTracker.submit(mut t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId, attempt: AttemptId) -> bool {
+    let key = QuestionKey { target, id }
+    if t.in_flight.contains(key) { return false }
+    t.in_flight.insert(key, attempt)
+    true
+}
+
+/// Clears pending state only when `(target, id, attempt)` matches the active in-flight attempt.
+pub fn AnswerTracker.confirm(mut t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId, attempt: AttemptId) -> bool {
+    let key = QuestionKey { target, id }
+    if t.in_flight.get_cloned(key) != .Some(attempt) { return false }
+    let _ = t.in_flight.remove(key)
+    true
+}
+
+/// Releases an in-flight attempt (e.g. after local transport failure) only if `attempt` is still active.
+pub fn AnswerTracker.abandon(mut t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId, attempt: AttemptId) -> bool {
+    t.confirm(target, id, attempt)
+}
+
+/// Returns whether `(target, id)` currently has an in-flight submission.
+pub fn AnswerTracker.is_pending(t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
+    t.in_flight.contains(QuestionKey { target, id })
+}
+
+/// Returns the active in-flight `AttemptId` for `(target, id)`, if any.
+pub fn AnswerTracker.active_attempt(t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId) -> Option<AttemptId> {
+    t.in_flight.get_cloned(QuestionKey { target, id })
+}
+
+/// Returns the total number of in-flight answer submissions across all threads.
+pub fn AnswerTracker.pending_count(t: AnswerTracker) -> u64 { t.in_flight.len() }
+
+/// Drops all in-flight entries belonging to `target`.
+pub fn AnswerTracker.clear_thread(mut t: AnswerTracker, target: viz.contract.Target) {
+    let keys: Vec<QuestionKey> = []
+    for k in t.in_flight.keys_view() {
+        if k.target == target { keys.push(k) }
+    }
+    for k in keys { let _ = t.in_flight.remove(k) }
+}
+
+pub fn question_id(value: u64) -> viz.contract.QuestionId {
+    viz.contract.QuestionId { value }
+}
+
+pub fn format_answer_command(q: viz.contract.PendingQuestion) -> str {
+    viz.contract.format_answer_command(q)
+}
+
+/// Submits an answer for `(target, id)` guarded by `AnswerTracker`.
+/// Returns `.None` if an answer attempt for `(target, id)` is already in flight.
+pub fn Client.answer(
+    mut c: Client,
+    target: viz.contract.Target,
+    id: viz.contract.QuestionId,
+    value: viz.contract.AnswerValue,
+) -> Option<viz.contract.Command> {
+    let attempt = AttemptId { value: c.next_attempt }
+    if !c.answer_tracker.submit(target, id, attempt) { return .None }
+    c.next_attempt += 1
+    let cmd = c.issue(target, .Answer(id, value.clone()))
+    c.answer_attempts.insert(cmd.id, (target, id, attempt))
+    .Some(cmd)
+}
+
+pub fn Client.answer_choose(mut c: Client, project_id: u64, thread_id: u64, qid: u64, option: str) -> Option<viz.contract.Command> {
+    c.answer(destination(project_id, thread_id), question_id(qid), .AllowOption(option.clone()))
+}
+
+pub fn Client.answer_form(mut c: Client, project_id: u64, thread_id: u64, qid: u64, fields: Vec<(str, str)>) -> Option<viz.contract.Command> {
+    c.answer(destination(project_id, thread_id), question_id(qid), .FormSubmit(fields.clone()))
+}
+
+pub fn Client.answer_accept(mut c: Client, project_id: u64, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
+    c.answer(destination(project_id, thread_id), question_id(qid), .AcceptUrl)
+}
+
+pub fn Client.answer_decline(mut c: Client, project_id: u64, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
+    c.answer(destination(project_id, thread_id), question_id(qid), .Decline)
+}
+
+/// Abandons an in-flight answer attempt (e.g. after a local transport failure) so a fresh
+/// attempt can be issued while any delayed confirmation for `op` stays ignored.
+pub fn Client.abandon_answer(mut c: Client, op: viz.contract.Operation) -> bool {
+    let .Some((target, id, attempt)) = c.answer_attempts.remove(op) else { return false }
+    let _ = c.outstanding.remove(op)
+    c.answer_tracker.abandon(target, id, attempt)
+}
+
+/// Returns whether `(target, id)` currently has an in-flight answer submission on this client.
+pub fn Client.is_answer_pending(c: Client, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
+    c.answer_tracker.is_pending(target, id)
+}
+
+/// Returns all pending questions visible in the client snapshot (optionally filtered by thread).
+pub fn Client.pending_questions(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.PendingQuestion> {
+    let out: Vec<viz.contract.PendingQuestion> = []
+    for q in c.view.questions {
+        if q.status != .Pending { continue }
+        if target is .Some(t) && q.target != t { continue }
+        out.push(q.clone())
+    }
+    out
+}
+
+/// Finds the next thread with a pending question, cycling deterministically after `after`.
+pub fn Client.next_blocked_thread(c: Client, after: Option<viz.contract.Target> = .None) -> Option<viz.contract.Target> {
+    let blocked: Vec<viz.contract.Target> = []
+    for q in c.view.questions {
+        if q.status == .Pending && !blocked.contains(q.target) {
+            blocked.push(q.target)
+        }
+    }
+    if blocked.is_empty() { return .None }
+    blocked.sort()
+    if after is .Some(cur) {
+        for t in blocked {
+            if t > cur { return .Some(t) }
+        }
+    }
+    .Some(blocked[0])
+}
+
+/// Issues a command to cancel a running background tool or terminal task.
+pub fn Client.cancel_task(mut c: Client, target: viz.contract.Target, task_id: str) -> viz.contract.Command {
+    c.issue(target, .CancelTask(task_id.clone()))
+}
+
+/// Returns live advertised agent commands (optionally filtered to one thread).
+pub fn Client.available_commands(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.AgentCommandInfo> {
+    let out: Vec<viz.contract.AgentCommandInfo> = []
+    for cmd in c.view.commands {
+        if target is .Some(t) && cmd.target != t { continue }
+        out.push(cmd.clone())
+    }
+    out
+}
+
+/// Converts advertised commands for `target` into `AgentCommand` entries for `resolve_slash_input`.
+pub fn Client.agent_commands_for(c: Client, target: viz.contract.Target) -> Vec<AgentCommand> {
+    let out: Vec<AgentCommand> = []
+    for cmd in c.view.commands {
+        if cmd.target == target {
+            out.push(AgentCommand { name: cmd.name.clone(), description: cmd.description.clone() })
+        }
+    }
+    out
+}
+
+/// Returns tracked background/live tasks (optionally filtered to one thread).
+pub fn Client.background_tasks(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.BackgroundTask> {
+    let out: Vec<viz.contract.BackgroundTask> = []
+    for task in c.view.tasks {
+        if target is .Some(t) && task.target != t { continue }
+        out.push(task.clone())
+    }
+    out
+}
+
+/// Returns tracked notices and unsolicited background outputs (optionally filtered to one thread).
+pub fn Client.notices(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.NoticeEntry> {
+    let out: Vec<viz.contract.NoticeEntry> = []
+    for notice in c.view.notices {
+        if target is .Some(t) && notice.target != t { continue }
+        out.push(notice.clone())
+    }
+    out
+}

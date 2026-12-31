@@ -27,6 +27,8 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
 pub linear struct Runtime {
     priv store: Store
     priv listener: viz.transport.Listener
+    priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
+    priv pending_cancels: Vec<(viz.contract.Target, str, viz.contract.TaskKind)> = []
     priv stopped: bool = false
 }
 
@@ -80,8 +82,61 @@ priv fn Runtime.delivery(mut r: Runtime, target: viz.contract.Target, id: viz.co
     r.stopped = true
     let next_queue = plan.queue_snapshot()
     let halts = plan.halts_target()
+    let cancels_q = plan.cancels_thread_questions()
     let changed = try {
-        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone(), next_queue, halts), plan.version(), .None)?
+        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone(), next_queue, halts, cancels_q), plan.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        _ => fail .Storage
+    }
+    if !changed { fail .Stale }
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
+    r.stopped = false
+}
+
+pub fn Runtime.ask_question(mut r: Runtime, target: viz.contract.Target, kind: viz.contract.QuestionKind, now: viz.contract.Timestamp) -> viz.contract.QuestionId needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    let .Ok(plan) = try r.store.state.plan_ask_question(target, kind, now) else { fail .Unavailable }
+    let .Some(q) = plan.asked_question() else { fail .Unavailable }
+    let .Some(next_q) = plan.next_question() else { fail .Unavailable }
+    let qid = q.id
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .AskQuestion(q, next_q), plan.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        _ => fail .Storage
+    }
+    if !changed { fail .Stale }
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
+    r.stopped = false
+    qid
+}
+
+pub fn Runtime.withdraw_question(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QuestionId) needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    let .Ok(plan) = try r.store.state.plan_withdraw_question(target, id) else { return }
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .WithdrawQuestion(target, id), plan.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        _ => fail .Storage
+    }
+    if !changed { fail .Stale }
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
+    r.stopped = false
+}
+
+pub fn Runtime.cancel_all_pending_questions(mut r: Runtime) needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    let .Ok(plan) = try r.store.state.plan_cancel_all_pending_questions() else { return }
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .CancelAllPendingQuestions, plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -172,16 +227,22 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
                 return true
             }
             r.stopped = true
-            let reply = try {
-                submit(mut r.store, move proposal, fault)?
+            let effects = try {
+                submit_with_effects(mut r.store, move proposal, fault)?
             } catch {
                 Error.Interrupted => fail .Interrupted
                 Error.Stale => fail .Stale
                 _ => fail .Storage
             }
             if fault == .BeforeReply { fail .Interrupted }
+            if effects.answered is .Some((qid, val)) {
+                r.pending_answers.push((effects.reply.command.target, qid, val))
+            }
+            if effects.cancelled_task is .Some((task_id, kind)) {
+                r.pending_cancels.push((effects.reply.command.target, task_id, kind))
+            }
             r.stopped = false
-            .Reply(reply)
+            .Reply(effects.reply)
         }
     }
     r.listener.write(id, response)?

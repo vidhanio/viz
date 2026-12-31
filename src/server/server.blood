@@ -13,6 +13,7 @@ pub struct State {
     priv pending: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv attempted: Set<viz.contract.Operation> = Set.new()
     priv started_queue: Set<viz.contract.QueueId> = Set.new()
+    priv questions: QuestionBook = QuestionBook.new()
     priv costs: CostLedger = CostLedger.new()
     priv quotas: QuotaTracker = QuotaTracker.new()
 }
@@ -40,11 +41,16 @@ pub fn State.hydrate(
     move queue: Vec<viz.contract.QueueItem> = [],
     move recovered: Vec<viz.contract.RecoveredPrompt> = [],
     started_queue: Vec<viz.contract.QueueId> = [],
+    next_question: u64 = 1,
+    move questions: Vec<viz.contract.PendingQuestion> = [],
 ) -> State {
+    let book = QuestionBook.hydrate(next_question, move questions)
+    let pending_questions = book.all_pending()
     let s = State {
         next_queue: std.num.max(1u64, next_queue),
         version,
-        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns, queue, recovered },
+        questions: book,
+        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns, queue, recovered, questions: pending_questions },
     }
     for item in s.snapshot.queue {
         if item.id.value < std.u64.MAX {
@@ -147,6 +153,8 @@ pub struct Plan {
     priv confirmed_queue: Option<viz.contract.QueueId> = .None
     priv halted_changes: Vec<(viz.contract.Target, bool)> = []
     priv next_queue: u64 = 1
+    priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
+    priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
 }
 
 pub struct Committed {
@@ -159,6 +167,9 @@ priv struct Validated {
     priv allocated: Option<viz.contract.Target> = .None
     priv catalog: Option<viz.contract.Catalog> = .None
     priv queue_decision: Option<QueueDecision> = .None
+    priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
+    priv questions: Option<Vec<viz.contract.PendingQuestion>> = .None
+    priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
     priv noop: bool = false
 }
 
@@ -209,6 +220,29 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         .StopTree => {
             let dec = decide_stop_tree(state, command)?
             return Validated { target: command.target, queue_decision: .Some(dec) }
+        }
+        .Answer(qid, val) => {
+            if !s.catalog.has_thread(command.target) { fail .UnknownThread }
+            let next_status = try {
+                state.questions.validate_answer_plan(command.id, command.target, qid, val)?
+            } catch {
+                QuestionError.AlreadyResolved => fail .NotRunning
+                QuestionError.OperationConflict => fail .OperationConflict
+                QuestionError.UnknownQuestion | QuestionError.InvalidChoice | QuestionError.PlainTextCannotApprove => fail .Invalid
+            }
+            let remaining = s.questions.filter { q => q.id != qid }
+            return Validated {
+                target: command.target,
+                answered_question: .Some((qid, next_status, val.clone())),
+                questions: .Some(remaining),
+            }
+        }
+        .CancelTask(task_id) => {
+            let kind = state.validate_cancel_task(command.target, task_id)?
+            return Validated {
+                target: command.target,
+                cancelled_task: .Some((task_id.clone(), kind)),
+            }
         }
         intent => {
             let (resolved, catalog) = state.edit(command.target, intent, valid)?
@@ -264,8 +298,23 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
             next_queue: dec.next_queue,
         }
     }
-    let update = viz.contract.Update { machine: command.machine, target: checked.target, revision, turn: .None, catalog: checked.catalog }
-    Plan { version, record: true, reply, update: .Some(update), next_queue: s.next_queue }
+    let update = viz.contract.Update {
+        machine: command.machine,
+        target: checked.target,
+        revision,
+        turn: .None,
+        catalog: checked.catalog,
+        questions: checked.questions,
+    }
+    Plan {
+        version,
+        record: true,
+        reply,
+        update: .Some(update),
+        next_queue: s.next_queue,
+        answered_question: checked.answered_question,
+        cancelled_task: checked.cancelled_task,
+    }
 }
 
 // A stale plan publishes nothing. Read the current facts and decide again.
@@ -280,6 +329,11 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
         s.next_queue = std.num.max(s.next_queue, plan.next_queue)
         if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
+            if plan.reply.command.intent is .Delete(_) {
+                s.questions.delete_scope(change.target)
+                s.snapshot.questions = s.questions.all_pending()
+                s.clear_activity_for_scope(change.target)
+            }
             if s.costs.retain_catalog(s.snapshot.catalog) {
                 s.snapshot.usage.threads = s.costs.to_views()
             }
@@ -308,7 +362,25 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
             }
             let _ = s.pending.remove(cancel_op)
-            if cancel_target is .Some(t) { s.set_active_selection(t, false) }
+            if cancel_target is .Some(t) {
+                s.set_active_selection(t, false)
+                if s.questions.cancel_thread(t) > 0 {
+                    s.snapshot.questions = s.questions.all_pending()
+                }
+            }
+        }
+        if plan.answered_question is .Some((qid, _, val)) {
+            if (try s.questions.answer(plan.reply.command.id, change.target, qid, val)).is_ok() {
+                s.snapshot.questions = s.questions.all_pending()
+            }
+        }
+        if plan.cancelled_task is .Some((task_id, _)) {
+            for task in mut s.snapshot.tasks {
+                if task.target == change.target && task.id == task_id {
+                    task.status = "cancelling"
+                    task.cancellable = false
+                }
+            }
         }
         if plan.new_turn is .Some(turn) {
             let work_cmd = viz.contract.Command {
@@ -416,4 +488,12 @@ pub fn Plan.halted_changes(p: Plan) -> Vec<(viz.contract.Target, bool)> {
 
 pub fn Plan.next_queue(p: Plan) -> u64 {
     p.next_queue
+}
+
+pub fn Plan.answered_question(p: Plan) -> Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> {
+    p.answered_question.clone()
+}
+
+pub fn Plan.cancelled_task(p: Plan) -> Option<(str, viz.contract.TaskKind)> {
+    p.cancelled_task.clone()
 }

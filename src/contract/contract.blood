@@ -61,6 +61,8 @@ pub enum Intent {
     Promote(Option<QueueId>)
     Stop(Operation)
     StopTree
+    Answer(QuestionId, AnswerValue)
+    CancelTask(str)
 }
 
 @derive(Eq, bind.Pack)
@@ -134,6 +136,10 @@ pub struct Snapshot {
     pub turns: Vec<Turn> = []
     pub queue: Vec<QueueItem> = []
     pub recovered: Vec<RecoveredPrompt> = []
+    pub questions: Vec<PendingQuestion> = []
+    pub tasks: Vec<BackgroundTask> = []
+    pub notices: Vec<NoticeEntry> = []
+    pub commands: Vec<AgentCommandInfo> = []
 }
 
 @derive(Eq, bind.Pack)
@@ -143,6 +149,7 @@ pub struct Update {
     pub agents: Option<AgentCatalog> = .None
     pub queue: Option<Vec<QueueItem>> = .None
     pub recovered: Option<Vec<RecoveredPrompt>> = .None
+    pub questions: Option<Vec<PendingQuestion>> = .None
     pub machine: Machine
     pub revision: Revision
     pub target: Target

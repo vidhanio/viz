@@ -11,9 +11,13 @@ pub enum Progress {
 priv enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
-    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool)
+    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool, bool)
     DispatchQueued(viz.contract.Target, viz.contract.QueueId, viz.contract.Turn, Option<viz.contract.Operation>, Vec<viz.contract.QueueItem>)
     ResolveSteering(viz.contract.Target, viz.contract.QueueId, SteeringOutcome, Vec<viz.contract.QueueItem>)
+    AskQuestion(viz.contract.PendingQuestion, u64)
+    WithdrawQuestion(viz.contract.Target, viz.contract.QuestionId)
+    CancelThreadQuestions(viz.contract.Target)
+    CancelAllPendingQuestions
 }
 
 pub struct DeliveryPlan {
@@ -28,7 +32,7 @@ pub fn DeliveryPlan.version(p: DeliveryPlan) -> u64 {
 pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.contract.Command> {
     match p.action {
         .Attempt(_, cmd) => .Some(cmd.clone())
-        .Finish(_) | .Advance(_, _, _, _) | .DispatchQueued(_, _, _, _, _) | .ResolveSteering(_, _, _, _) => .None
+        _ => .None
     }
 }
 
@@ -41,7 +45,7 @@ pub fn DeliveryPlan.dispatched_turn(p: DeliveryPlan) -> Option<(viz.contract.Que
 
 pub fn DeliveryPlan.queue_snapshot(p: DeliveryPlan) -> Option<Vec<viz.contract.QueueItem>> {
     match p.action {
-        .Advance(_, _, q, _) => q.clone()
+        .Advance(_, _, q, _, _) => q.clone()
         .DispatchQueued(_, _, _, _, q) => .Some(q.clone())
         .ResolveSteering(_, _, _, q) => .Some(q.clone())
         _ => .None
@@ -50,8 +54,37 @@ pub fn DeliveryPlan.queue_snapshot(p: DeliveryPlan) -> Option<Vec<viz.contract.Q
 
 pub fn DeliveryPlan.halts_target(p: DeliveryPlan) -> bool {
     match p.action {
-        .Advance(_, _, _, halts) => halts
+        .Advance(_, _, _, halts, _) => halts
         _ => false
+    }
+}
+
+pub fn DeliveryPlan.cancels_thread_questions(p: DeliveryPlan) -> bool {
+    match p.action {
+        .Advance(_, _, _, _, cancels_q) => cancels_q
+        .CancelThreadQuestions(_) => true
+        _ => false
+    }
+}
+
+pub fn DeliveryPlan.asked_question(p: DeliveryPlan) -> Option<viz.contract.PendingQuestion> {
+    match p.action {
+        .AskQuestion(q, _) => .Some(q.clone())
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.next_question(p: DeliveryPlan) -> Option<u64> {
+    match p.action {
+        .AskQuestion(_, next_id) => .Some(next_id)
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.withdrawn_question(p: DeliveryPlan) -> Option<(viz.contract.Target, viz.contract.QuestionId)> {
+    match p.action {
+        .WithdrawQuestion(target, id) => .Some((target, id))
+        _ => .None
     }
 }
 
@@ -104,7 +137,9 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress) -> Delive
     }
     let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
     let halts = false
+    let cancels_q = false
     if change is .Completed | .Cancelled | .Interrupted(_) {
+        cancels_q = s.questions.has_pending(owner.target)
         let updated = s.snapshot.queue.clone()
         let changed = false
         let halted_waiting = false
@@ -125,7 +160,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress) -> Delive
             halts = true
         }
     }
-    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone(), next_queue, halts) }
+    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone(), next_queue, halts, cancels_q) }
 }
 
 // A stale delivery plan mutates nothing. Re-read the current state and plan again.
@@ -141,7 +176,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.pending.remove(done.id)
             s.version += 1
         }
-        .Advance(owner, change, next_queue, halts) => {
+        .Advance(owner, change, next_queue, halts, cancels_q) => {
             let started = false
             let terminal = false
             for turn in mut s.snapshot.turns {
@@ -179,6 +214,10 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                     if conv.target == owner.target { conv.halted = true; break }
                 }
             }
+            if cancels_q {
+                let _ = s.questions.cancel_thread(owner.target)
+                s.snapshot.questions = s.questions.all_pending()
+            }
             s.snapshot.revision = s.snapshot.revision.next()
             if terminal {
                 s.set_active_selection(owner.target, false)
@@ -206,6 +245,30 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 let _ = s.started_queue.insert(qid)
             }
             s.snapshot.queue = next_queue
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.version += 1
+        }
+        .AskQuestion(q, next_id) => {
+            s.questions.insert_planned(move q, next_id)
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.version += 1
+        }
+        .WithdrawQuestion(target, id) => {
+            let _ = s.questions.withdraw(target, id)
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.version += 1
+        }
+        .CancelThreadQuestions(target) => {
+            let _ = s.questions.cancel_thread(target)
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.version += 1
+        }
+        .CancelAllPendingQuestions => {
+            let _ = s.questions.cancel_all_pending()
+            s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
             s.version += 1
         }

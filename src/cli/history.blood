@@ -175,6 +175,11 @@ fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link:
             std.sys.Stdio.write_out(state.output[offset..state.output.len()])?
             offset = state.output.len()
         }
+        if state.exit_code.is_none() {
+            if check_pending_question_exit(c, project_id, thread_id, turn, state.output, json)? {
+                return 3
+            }
+        }
         let .Some(code) = state.exit_code else { continue }
         if json {
             let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: state.output, diagnostic: state.diagnostic.clone() })
@@ -194,14 +199,25 @@ fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link:
 @derive(Copy, Eq)
 priv enum SubmitMode { Steer, Queue }
 
-fn follow(key: str, prompt: str, mode: SubmitMode, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+@derive(Copy, Eq)
+struct FollowOptions {
+    mode: SubmitMode
+    force_agent: bool
+    detach: bool
+}
+
+fn follow(key: str, prompt: str, options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
-    let cmd = match mode {
-        .Steer => c.send(t, prompt)
-        .Queue => c.queue(t, prompt)
+    let text = match resolve_cli_slash(t.project.value, t.thread.value, prompt, options.force_agent, mut link, mut c)? {
+        .SendText(resolved) => resolved
+        .Handled(code) => return code
+    }
+    let cmd = match options.mode {
+        .Steer => c.send(t, text)
+        .Queue => c.queue(t, text)
     }
     link.perform(mut c, cmd)?
-    if detach { return 0 }
+    if options.detach { return 0 }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
     let _ = link.refresh(mut c)?
     let started_turn = for item in c.snapshot().turns {

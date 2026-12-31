@@ -15,6 +15,9 @@ pub struct Client {
     priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
     priv allocated_targets: Map<viz.contract.Operation, viz.contract.Target> = Map.new()
+    priv answer_tracker: AnswerTracker = AnswerTracker.new()
+    priv next_attempt: u64 = 1
+    priv answer_attempts: Map<viz.contract.Operation, (viz.contract.Target, viz.contract.QuestionId, AttemptId)> = Map.new()
     priv connected: bool = true
     priv resync: bool = true
     priv latest: viz.contract.Revision = viz.contract.Revision { value: 0 }
@@ -65,6 +68,9 @@ pub fn Client.allocated(c: Client, id: viz.contract.Operation) -> Option<viz.con
 
 priv fn Client.resolve(mut c: Client, id: viz.contract.Operation, outcome: Outcome) {
     let _ = c.outstanding.remove(id)
+    if c.answer_attempts.remove(id) is .Some((target, qid, attempt)) {
+        let _ = c.answer_tracker.confirm(target, qid, attempt)
+    }
     c.resolved.insert(id, outcome)
 }
 
@@ -143,7 +149,10 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     if change.recovered is .Some(recovered) {
         c.view.recovered = recovered.clone()
     }
-    if change.turn.is_none() && change.catalog.is_none() && change.agents.is_none() && change.queue.is_none() && change.recovered.is_none() {
+    if change.questions is .Some(questions) {
+        c.view.questions = questions.clone()
+    }
+    if change.turn.is_none() && change.catalog.is_none() && change.agents.is_none() && change.queue.is_none() && change.recovered.is_none() && change.questions.is_none() {
         c.resync = true
     }
 }
