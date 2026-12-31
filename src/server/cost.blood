@@ -122,6 +122,57 @@ pub fn CostLedger.remove_thread(mut l: CostLedger, target: viz.contract.Target) 
     l.reports.remove(target).is_some()
 }
 
+/// Drops any stored usage report whose target is not in `keep`.
+/// Returns `true` if at least one report was removed.
+pub fn CostLedger.retain_targets(mut l: CostLedger, keep: [viz.contract.Target]) -> bool {
+    let keep_set = Set.new<viz.contract.Target>()
+    for target in keep {
+        let _ = keep_set.insert(target)
+    }
+    let stale: Vec<viz.contract.Target> = []
+    l.reports.for_each { target, _ =>
+        if !keep_set.contains(target) {
+            stale.push(target)
+        }
+    }
+    if stale.is_empty() { return false }
+    for target in stale {
+        let _ = l.reports.remove(target)
+    }
+    true
+}
+
+/// Projects stored per-thread usage reports into sorted, wire-bounded contract views.
+pub fn CostLedger.to_views(l: CostLedger) -> Vec<viz.contract.ThreadUsageView> {
+    let out: Vec<viz.contract.ThreadUsageView> = []
+    l.reports.for_each { target, report =>
+        let (currency, amount): (Option<str>, Option<str>) = match report.cost {
+            .None => (.None, .None)
+            .Some(cost) => (.Some(cost.currency.as_str()), .Some(cost.amount.to_str()))
+        }
+        out.push(viz.contract.ThreadUsageView {
+            target
+            revision: report.revision
+            input_tokens: report.input_tokens
+            output_tokens: report.output_tokens
+            currency
+            amount
+        })
+    }
+    out.sort_by { a, b =>
+        if a.target.project.value != b.target.project.value {
+            a.target.project.value.cmp(b.target.project.value)
+        } else {
+            a.target.thread.value.cmp(b.target.thread.value)
+        }
+    }
+    if out.len() > viz.contract.MAX_THREAD_USAGE {
+        out.slice(0, viz.contract.MAX_THREAD_USAGE)
+    } else {
+        out
+    }
+}
+
 priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { CostError } {
     if a > std.u64.MAX - b { fail .Overflow }
     a + b

@@ -110,11 +110,44 @@ priv struct WirePage { revision: u64, entries: Vec<WireEntry> }
 priv struct WireReply { command: WireCommand, result: WireDecision, allocated: Option<WireTarget> }
 
 @derive(bind.Pack)
+priv struct WireThreadUsage {
+    target: WireTarget,
+    revision: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    currency: Option<str>,
+    amount: Option<str>,
+}
+
+@derive(bind.Pack)
+priv struct WireQuotaWindow {
+    name: str,
+    used_basis_points: u64,
+    resets_at: u64,
+    ahead_of_pace: bool,
+}
+
+@derive(bind.Pack)
+priv struct WireQuota {
+    provider: str,
+    windows: Vec<WireQuotaWindow>,
+    checked_at: Option<u64>,
+    last_error: Option<str>,
+}
+
+@derive(bind.Pack)
+priv struct WireUsageSnapshot {
+    threads: Vec<WireThreadUsage>,
+    quotas: Vec<WireQuota>,
+}
+
+@derive(bind.Pack)
 priv struct WireSnapshot {
     machine: u64,
     revision: u64,
     catalog: WireCatalog,
     agents: WireAgentCatalog,
+    usage: WireUsageSnapshot,
     turns: Vec<WireTurn>,
 }
 
@@ -194,6 +227,25 @@ priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
     }
 }
 
+priv fn validate_usage(usage: viz.contract.UsageSnapshot) fails { Error } {
+    if usage.threads.len() > viz.contract.MAX_THREAD_USAGE { fail .Limit }
+    for t in usage.threads {
+        if t.currency.is_some() != t.amount.is_some() { fail .Malformed }
+        if t.currency is .Some(c) { check_len(c, viz.contract.MAX_USAGE_TEXT)? }
+        if t.amount is .Some(a) { check_len(a, viz.contract.MAX_USAGE_TEXT)? }
+    }
+    if usage.quotas.len() > viz.contract.MAX_QUOTA_PROVIDERS { fail .Limit }
+    for q in usage.quotas {
+        check_len(q.provider, viz.contract.MAX_USAGE_TEXT)?
+        if q.windows.len() > viz.contract.MAX_QUOTA_WINDOWS { fail .Limit }
+        for w in q.windows {
+            check_len(w.name, viz.contract.MAX_USAGE_TEXT)?
+            if w.used_basis_points > 10000 { fail .Malformed }
+        }
+        if q.last_error is .Some(e) { check_len(e, viz.contract.MAX_USAGE_TEXT)? }
+    }
+}
+
 priv fn validate(msg: Message) fails { Error } {
     match msg {
         .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
@@ -207,6 +259,7 @@ priv fn validate(msg: Message) fails { Error } {
             if s.turns.len() > MAX_TURNS { fail .Limit }
             validate_catalog(s.catalog)?
             validate_agents(s.agents)?
+            validate_usage(s.usage)?
             for t in s.turns { validate_turn(t)? }
         }
         .Answer(.Event(e)) => {

@@ -1,0 +1,173 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct UsageCurrencyJson {
+    priv currency: str
+    priv total: str
+    priv counted_threads: u64
+}
+
+@derive(std.Json)
+priv struct UsageThreadJson {
+    priv project: u64
+    priv thread: u64
+    priv revision: u64
+    priv input_tokens: u64
+    priv output_tokens: u64
+    priv currency: Option<str>
+    priv amount: Option<str>
+}
+
+@derive(std.Json)
+priv struct UsageQuotaWindowJson {
+    priv name: str
+    priv used_percent: str
+    priv used_basis_points: u64
+    priv resets_at: str
+    priv ahead_of_pace: bool
+}
+
+@derive(std.Json)
+priv struct UsageQuotaJson {
+    priv provider: str
+    priv checked_at: Option<str>
+    priv last_error: Option<str>
+    priv windows: Vec<UsageQuotaWindowJson>
+}
+
+@derive(std.Json)
+priv struct UsageOutputJson {
+    priv threads: Vec<UsageThreadJson>
+    priv currencies: Vec<UsageCurrencyJson>
+    priv missing_cost_threads: u64
+    priv input_tokens: u64
+    priv output_tokens: u64
+    priv quotas: Vec<UsageQuotaJson>
+}
+
+priv fn format_basis_points(bp: u64) -> str {
+    let whole = bp / 100
+    let frac = bp % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac%"
+}
+
+priv fn format_unix_ns_rfc3339(ns: u64) -> str {
+    let epoch = try std.time.parse_rfc3339("1970-01-01T00:00:00Z")
+    let .Ok(base) = epoch else { return "$ns" }
+    let absolute = try std.time.add(base, std.time.nanos(ns))
+    let .Ok(t) = absolute else { return "$ns" }
+    std.time.format_rfc3339(t)
+}
+
+priv fn build_usage_output(summary: viz.client.UsageSummary) -> UsageOutputJson {
+    let threads: Vec<UsageThreadJson> = []
+    for t in summary.threads {
+        threads.push(UsageThreadJson {
+            project: t.target.project.value
+            thread: t.target.thread.value
+            revision: t.revision.value
+            input_tokens: t.input_tokens
+            output_tokens: t.output_tokens
+            currency: t.currency.clone()
+            amount: t.amount.clone()
+        })
+    }
+    let currencies: Vec<UsageCurrencyJson> = []
+    for c in summary.currencies {
+        currencies.push(UsageCurrencyJson {
+            currency: c.currency.clone()
+            total: c.total.clone()
+            counted_threads: c.counted_threads
+        })
+    }
+    let quotas: Vec<UsageQuotaJson> = []
+    for q in summary.quotas {
+        let windows: Vec<UsageQuotaWindowJson> = []
+        for w in q.windows {
+            windows.push(UsageQuotaWindowJson {
+                name: w.name.clone()
+                used_percent: format_basis_points(w.used_basis_points)
+                used_basis_points: w.used_basis_points
+                resets_at: format_unix_ns_rfc3339(w.resets_at.value)
+                ahead_of_pace: w.ahead_of_pace
+            })
+        }
+        let checked_at: Option<str> = if q.checked_at is .Some(ts) {
+            .Some(format_unix_ns_rfc3339(ts.value))
+        } else {
+            .None
+        }
+        quotas.push(UsageQuotaJson {
+            provider: q.provider.clone()
+            checked_at
+            last_error: q.last_error.clone()
+            windows
+        })
+    }
+    UsageOutputJson {
+        threads
+        currencies
+        missing_cost_threads: summary.missing_cost_threads
+        input_tokens: summary.input_tokens
+        output_tokens: summary.output_tokens
+        quotas
+    }
+}
+
+priv fn render_usage_json(out: UsageOutputJson) -> str {
+    "${std.json.encode(out)}\n"
+}
+
+priv fn render_usage_human(out: UsageOutputJson) -> str {
+    let text = "Tokens: ${out.input_tokens} input, ${out.output_tokens} output\n"
+    if out.currencies.is_empty() && out.missing_cost_threads == 0 {
+        text.push("Costs: none\n")
+    } else {
+        text.push("Costs:\n")
+        for c in out.currencies {
+            let label = if c.counted_threads == 1 { "thread" } else { "threads" }
+            text.push("  ${c.currency} ${c.total} (${c.counted_threads} $label)\n")
+        }
+        if out.missing_cost_threads > 0 {
+            let label = if out.missing_cost_threads == 1 { "thread" } else { "threads" }
+            text.push("  missing: ${out.missing_cost_threads} $label\n")
+        }
+    }
+    if out.quotas.is_empty() {
+        text.push("Quotas: none\n")
+    } else {
+        text.push("Quotas:\n")
+        for q in out.quotas {
+            text.push("  ${q.provider}\n")
+            for w in q.windows {
+                let pace = if w.ahead_of_pace { "  [ahead of pace]" } else { "" }
+                text.push("    ${w.name}  ${w.used_percent} used  resets ${w.resets_at}$pace\n")
+            }
+            if q.last_error is .Some(err) {
+                text.push("    last error: $err\n")
+            }
+        }
+    }
+    text
+}
+
+fn usage_command(args: UsageArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+    let summary = match args.scope {
+        .All => c.usage_view()
+        .Thread(key) => {
+            let target = c.locate(key.as_key(), false)?
+            c.tree_usage(target)
+        }
+        .Project(key) => {
+            let target = c.locate(key.as_key(), true)?
+            c.tree_usage(target)
+        }
+    }
+    let output = build_usage_output(summary)
+    if args.json {
+        std.sys.Stdio.write_out(render_usage_json(output))?
+    } else {
+        std.sys.Stdio.write_out(render_usage_human(output))?
+    }
+}

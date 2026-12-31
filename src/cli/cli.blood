@@ -31,6 +31,7 @@ priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut
         .List(args) => list_command(args, mut client)?
         .Harnesses { json } => harnesses_command(json, mut client)?
         .Models { harness, json } => models_command(harness, json, mut client)?
+        .Usage(args) => usage_command(args, mut client)?
         .Project(action) => project_command(action, mut link, mut client)?
         .Thread(action) => thread_command(action, mut link, mut client)?
     }

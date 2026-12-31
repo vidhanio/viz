@@ -145,7 +145,7 @@ test "quota tracker preserves readings, hides missing secrets, and fences stale 
         tracker.set_secret_available(sref, secret_on)
         let enabled = true
         let now: u64 = 0
-        let in_flight: Vec<ProbeGen> = []
+        let in_flight: Vec<viz.contract.ProbeGen> = []
         let expected_reading: Option<ProviderReading> = .None
         let expected_error: Option<str> = .None
         let highest_settled: u64 = 0
@@ -254,4 +254,48 @@ test "quota tracker preserves readings, hides missing secrets, and fences stale 
         ok
     }
     rt.assert_all()
+}
+
+test "State wires quota configuration, secret hiding, pace evaluation, and failures" {
+    let sec: u64 = 1000000000
+    let hour: u64 = 3600 * sec
+    let s = State.new(viz.contract.Machine { value: 1 }, "/work")
+    let ant = ProviderId.parse("anthropic")?
+    let ant_secret = SecretRef.parse("ANTHROPIC_API_KEY")?
+
+    // Zero interval is rejected.
+    assert((try s.configure_quota(ProviderConfig { id: ant.clone(), enabled: true, secret: .Some(ant_secret.clone()), interval_ns: 0 })).is_err())
+
+    s.configure_quota(ProviderConfig { id: ant.clone(), enabled: true, secret: .Some(ant_secret.clone()), interval_ns: 60 * sec }, ts(0))?
+    // Hidden while secret is missing.
+    assert(s.snapshot().usage.quotas.is_empty())
+
+    // Supply secret -> visible with no reading yet.
+    s.set_secret_presence(ant_secret, .Available, ts(0))
+    assert(s.snapshot().usage.quotas.len() == 1)
+    assert(s.snapshot().usage.quotas[0].provider == "anthropic")
+    assert(s.snapshot().usage.quotas[0].windows.is_empty())
+
+    // Probe succeeds at 40% elapsed, 60% used -> ahead_of_pace = true.
+    let .Some(g1) = s.begin_quota_probe(ant, ts(0)) else { assert false; return }
+    let w = UsageWindow.new("5h", .Rolling, 6000, 5 * hour, ts(3 * hour))?
+    assert(s.record_quota_success(ant, g1, ProviderReading { windows: [w], checked_at: ts(1 * sec) }, ts(0)))
+    let q1 = s.snapshot().usage.quotas[0].clone()
+    assert(q1.windows.len() == 1)
+    assert(q1.windows[0].ahead_of_pace)
+    assert(q1.checked_at == .Some(ts(1 * sec)))
+    assert(q1.last_error.is_none())
+
+    // Failure keeps last reading and clips overly long error reasons to MAX_USAGE_TEXT.
+    let .Some(g2) = s.begin_quota_probe(ant, ts(61 * sec)) else { assert false; return }
+    let long_reason = std.text.repeat("x", viz.contract.MAX_USAGE_TEXT + 20)
+    assert(s.record_quota_failure(ant, g2, ts(62 * sec), long_reason))
+    let q2 = s.snapshot().usage.quotas[0].clone()
+    assert(q2.windows.len() == 1)
+    let .Some(err) = q2.last_error else { assert false; return }
+    assert(err.len() == viz.contract.MAX_USAGE_TEXT)
+
+    // Missing secret hides provider again immediately in snapshot.usage.quotas.
+    s.set_secret_presence(ant_secret, .Missing, ts(63 * sec))
+    assert(s.snapshot().usage.quotas.is_empty())
 }

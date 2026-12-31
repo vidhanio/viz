@@ -81,6 +81,21 @@ pub struct RunArgs {
     pub json: bool
 }
 
+/// Optional target scope for usage reporting.
+@derive(Eq)
+pub enum UsageScope {
+    All
+    Thread(TargetRef)
+    Project(TargetRef)
+}
+
+/// Validated usage request.
+@derive(Eq)
+pub struct UsageArgs {
+    pub scope: UsageScope
+    pub json: bool
+}
+
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
@@ -91,6 +106,7 @@ pub enum ClientCommand {
     List(ListArgs)
     Harnesses { json: bool }
     Models { harness: Option<AgentNameArg>, json: bool }
+    Usage(UsageArgs)
     Project(ProjectAction)
     Thread(ThreadAction)
 }
@@ -242,6 +258,16 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
         }
         .Harnesses { json } => .Run(.Harnesses { json })
         .Models { harness, json } => .Run(.Models { harness, json })
+        .Usage { thread, project, json } => {
+            let scope: UsageScope = if thread is .Some(key) {
+                .Thread(key)
+            } else if project is .Some(key) {
+                .Project(key)
+            } else {
+                .All
+            }
+            .Run(.Usage(UsageArgs { scope, json }))
+        }
         .Project { action } => .Run(.Project(action))
         .Thread { action } => {
             match move action {

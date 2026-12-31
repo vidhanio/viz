@@ -38,7 +38,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "stop", "show", "search", "list", "project", "thread"] {
+    for sub in ["server", "run", "send", "stop", "show", "search", "list", "usage", "project", "thread"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -334,4 +334,74 @@ test "harnesses, models, and thread set parse flags and enforce validation" {
     assert_usage_error(["thread", "set", "1", "--model", ""])
     assert_usage_error(["models", "--harness", "   "])
     assert((try AgentNameArg.parse(std.text.repeat("a", 129))).is_err())
+}
+
+test "usage parses scope flags, enforces conflicts, and formats human and json output" {
+    assert(parse(["usage"]) is .Run(.Usage(UsageArgs { scope: .All, json: false })))
+    assert(parse(["usage", "--json"]) is .Run(.Usage(UsageArgs { scope: .All, json: true })))
+    assert(parse(["usage", "--thread", "1"]) is .Run(.Usage(UsageArgs { scope: .Thread(.Id(1)), json: false })))
+    assert(parse(["usage", "--thread", "Parent", "--json"]) is .Run(.Usage(UsageArgs { scope: .Thread(.Name("Parent")), json: true })))
+    assert(parse(["usage", "--project", "Atlas", "--json"]) is .Run(.Usage(UsageArgs { scope: .Project(.Name("Atlas")), json: true })))
+
+    assert_usage_error(["usage", "--thread", "1", "--project", "Atlas"])
+    assert_usage_error(["usage", "--thread", "0"])
+    assert_usage_error(["usage", "--project", ""])
+
+    assert(format_basis_points(0) == "0.00%")
+    assert(format_basis_points(5) == "0.05%")
+    assert(format_basis_points(50) == "0.50%")
+    assert(format_basis_points(6000) == "60.00%")
+    assert(format_basis_points(10000) == "100.00%")
+    assert(format_unix_ns_rfc3339(10800000000000) == "1970-01-01T03:00:00Z")
+
+    let sample = UsageOutputJson {
+        threads: [
+            UsageThreadJson { project: 1, thread: 1, revision: 2, input_tokens: 100, output_tokens: 50, currency: .Some("USD"), amount: .Some("0.10") }
+            UsageThreadJson { project: 1, thread: 2, revision: 3, input_tokens: 200, output_tokens: 80, currency: .Some("USD"), amount: .Some("0.20") }
+            UsageThreadJson { project: 1, thread: 3, revision: 4, input_tokens: 40, output_tokens: 20, currency: .Some("EUR"), amount: .Some("1.50") }
+            UsageThreadJson { project: 1, thread: 4, revision: 5, input_tokens: 10, output_tokens: 5, currency: .None, amount: .None }
+        ]
+        currencies: [
+            UsageCurrencyJson { currency: "EUR", total: "1.50", counted_threads: 1 }
+            UsageCurrencyJson { currency: "USD", total: "0.30", counted_threads: 2 }
+        ]
+        missing_cost_threads: 1
+        input_tokens: 350
+        output_tokens: 155
+        quotas: [
+            UsageQuotaJson {
+                provider: "anthropic"
+                checked_at: .Some("1970-01-01T00:00:01Z")
+                last_error: .Some("rate limited")
+                windows: [
+                    UsageQuotaWindowJson {
+                        name: "5h"
+                        used_percent: "60.00%"
+                        used_basis_points: 6000
+                        resets_at: "1970-01-01T03:00:00Z"
+                        ahead_of_pace: true
+                    }
+                ]
+            }
+        ]
+    }
+
+    let human = render_usage_human(sample.clone())
+    assert(human.contains("Tokens: 350 input, 155 output"))
+    assert(human.contains("EUR 1.50 (1 thread)"))
+    assert(human.contains("USD 0.30 (2 threads)"))
+    assert(human.contains("missing: 1 thread"))
+    assert(human.contains("anthropic"))
+    assert(human.contains("5h  60.00% used  resets 1970-01-01T03:00:00Z  [ahead of pace]"))
+    assert(human.contains("last error: rate limited"))
+
+    let json = render_usage_json(sample)
+    assert(json.contains("\"threads\":["))
+    assert(json.contains("\"currencies\":["))
+    assert(json.contains("\"missing_cost_threads\":1"))
+    assert(json.contains("\"input_tokens\":350"))
+    assert(json.contains("\"output_tokens\":155"))
+    assert(json.contains("\"quotas\":["))
+    assert(json.contains("\"ahead_of_pace\":true"))
+    assert(json.contains("\"total\":\"0.30\""))
 }

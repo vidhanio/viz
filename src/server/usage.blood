@@ -1,0 +1,73 @@
+namespace viz.server
+
+/// Records or replaces `target`'s latest usage report and refreshes `snapshot.usage.threads`.
+/// Returns `false` if ignored as a stale older revision.
+pub fn State.record_usage(mut s: State, target: viz.contract.Target, move report: UsageReport) -> bool fails { CostError } {
+    let applied = s.costs.record(target, move report)?
+    if applied {
+        s.snapshot.usage.threads = s.costs.to_views()
+    }
+    applied
+}
+
+/// Computes exact token and per-currency cost totals for `root`'s subtree.
+pub fn State.tree_costs(s: State, root: viz.contract.Target) -> TreeCostSummary fails { CostError } {
+    s.costs.tree_totals(s.snapshot.catalog, root)?
+}
+
+/// Refreshes visible quota projections evaluated at `now`.
+pub fn State.refresh_usage_quotas(mut s: State, now: viz.contract.Timestamp) {
+    s.snapshot.usage.quotas = s.quotas.to_views(now)
+}
+
+/// Registers or updates a subscription quota provider and refreshes `snapshot.usage.quotas`.
+pub fn State.configure_quota(
+    mut s: State
+    move config: ProviderConfig
+    now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }
+) fails { QuotaError } {
+    if config.interval_ns == 0 { fail .InvalidInterval }
+    s.quotas.set_provider(move config)
+    s.refresh_usage_quotas(now)
+}
+
+/// Updates secret availability for a referenced secret key and refreshes `snapshot.usage.quotas`.
+pub fn State.set_secret_presence(mut s: State, ref: SecretRef, presence: SecretPresence, now: viz.contract.Timestamp) {
+    s.quotas.set_secret_available(ref, presence == .Available)
+    s.refresh_usage_quotas(now)
+}
+
+/// Starts a generation-fenced probe for `id` if enabled and its secret is available.
+pub fn State.begin_quota_probe(mut s: State, id: ProviderId, now: viz.contract.Timestamp) -> Option<viz.contract.ProbeGen> {
+    s.quotas.begin_probe(id, now)
+}
+
+/// Applies a successful quota probe reading and refreshes `snapshot.usage.quotas` at `now`.
+pub fn State.record_quota_success(
+    mut s: State
+    id: ProviderId
+    gen: viz.contract.ProbeGen
+    move reading: ProviderReading
+    now: viz.contract.Timestamp
+) -> bool {
+    let accepted = s.quotas.record_success(id, gen, move reading)
+    if accepted {
+        s.refresh_usage_quotas(now)
+    }
+    accepted
+}
+
+/// Records a failed quota probe while keeping the last reading and refreshes `snapshot.usage.quotas`.
+pub fn State.record_quota_failure(
+    mut s: State
+    id: ProviderId
+    gen: viz.contract.ProbeGen
+    now: viz.contract.Timestamp
+    reason: str
+) -> bool {
+    let accepted = s.quotas.record_failure(id, gen, now, reason)
+    if accepted {
+        s.refresh_usage_quotas(now)
+    }
+    accepted
+}

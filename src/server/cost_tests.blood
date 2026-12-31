@@ -270,3 +270,74 @@ test "cost ledger properties hold under random updates and sibling ordering" {
     }
     rt.assert_all()
 }
+
+priv fn commit_cmd(mut s: State, cmd: viz.contract.Command, now: u64 = 0) -> Option<Committed> {
+    let plan = s.decide(cmd, viz.contract.Timestamp { value: now })
+    s.commit(move plan)
+}
+
+test "State wires record_usage, tree_costs, snapshot usage, and cleans up deleted threads" {
+    let machine = viz.contract.Machine { value: 1 }
+    let sid = viz.contract.SessionId { value: 7 }
+    let s = State.new(machine, "/work")
+    let t1 = cost_target(1, 1)
+    let t2 = cost_target(1, 2)
+
+    assert(commit_cmd(mut s, viz.contract.Command {
+        id: viz.contract.Operation { session: sid, sequence: 1 }
+        machine
+        target: t1
+        intent: .Edit(.Start("Parent", .None))
+    }).is_some())
+    assert(commit_cmd(mut s, viz.contract.Command {
+        id: viz.contract.Operation { session: sid, sequence: 2 }
+        machine
+        target: t2
+        intent: .Edit(.Start("Child", .Some(t1.thread)))
+    }).is_some())
+
+    let usd = Currency.parse("USD")?
+    assert(s.record_usage(t1, UsageReport {
+        revision: cost_rev(1)
+        input_tokens: 100
+        output_tokens: 40
+        cost: .Some(CostAmount.new(usd.clone(), decimal.Decimal.parse_exact("0.10")?)?)
+    })?)
+    assert(s.record_usage(t2, UsageReport {
+        revision: cost_rev(2)
+        input_tokens: 200
+        output_tokens: 60
+        cost: .Some(CostAmount.new(usd.clone(), decimal.Decimal.parse_exact("0.20")?)?)
+    })?)
+
+    let snap = s.snapshot()
+    assert(snap.usage.threads.len() == 2)
+    assert(snap.usage.threads[0].target == t1)
+    assert(snap.usage.threads[0].amount == .Some("0.10"))
+    assert(snap.usage.threads[1].target == t2)
+    assert(snap.usage.threads[1].amount == .Some("0.20"))
+
+    let tree = s.tree_costs(t1)?
+    assert(tree.total_input_tokens == 300)
+    assert(tree.total_output_tokens == 100)
+    assert(tree.totals.len() == 1)
+    assert(tree.totals[0].total.to_str() == "0.30")
+    assert(tree.totals[0].counted_threads == 2)
+
+    // Deleting the child thread removes its cost from both ledger and snapshot.usage.
+    let del_rev = s.snapshot().revision
+    assert(commit_cmd(mut s, viz.contract.Command {
+        id: viz.contract.Operation { session: sid, sequence: 3 }
+        machine
+        target: t2
+        intent: .Edit(.Delete(del_rev))
+    }).is_some())
+
+    assert(s.snapshot().usage.threads.len() == 1)
+    assert(s.snapshot().usage.threads[0].target == t1)
+    let after = s.tree_costs(t1)?
+    assert(after.total_input_tokens == 100)
+    assert(after.total_output_tokens == 40)
+    assert(after.totals[0].total.to_str() == "0.10")
+    assert(after.totals[0].counted_threads == 1)
+}

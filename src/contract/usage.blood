@@ -1,0 +1,51 @@
+namespace viz.contract
+
+pub const MAX_THREAD_USAGE: u64 = 64
+pub const MAX_QUOTA_PROVIDERS: u64 = 32
+pub const MAX_QUOTA_WINDOWS: u64 = 16
+pub const MAX_USAGE_TEXT: u64 = 64
+
+/// Exact summed cost for a single currency across a set of threads.
+@derive(Eq)
+pub struct CurrencyTotalView {
+    pub currency: str
+    pub total: str
+    pub counted_threads: u64
+}
+
+/// Latest token and optional exact decimal cost report for one thread.
+/// `currency` and `amount` are either both `.Some` or both `.None`.
+@derive(Eq)
+pub struct ThreadUsageView {
+    pub target: Target
+    pub revision: Revision
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub currency: Option<str> = .None
+    pub amount: Option<str> = .None
+}
+
+/// One visible subscription quota accounting window evaluated at snapshot time.
+@derive(Eq)
+pub struct QuotaWindowView {
+    pub name: str
+    pub used_basis_points: u64
+    pub resets_at: Timestamp
+    pub ahead_of_pace: bool
+}
+
+/// Visible quota status for a single provider whose secret requirement is met.
+@derive(Eq)
+pub struct QuotaView {
+    pub provider: str
+    pub windows: Vec<QuotaWindowView> = []
+    pub checked_at: Option<Timestamp> = .None
+    pub last_error: Option<str> = .None
+}
+
+/// Snapshot projection of per-thread usage reports and visible subscription quotas.
+@derive(Eq)
+pub struct UsageSnapshot {
+    pub threads: Vec<ThreadUsageView> = []
+    pub quotas: Vec<QuotaView> = []
+}

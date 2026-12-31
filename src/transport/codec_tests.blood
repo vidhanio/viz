@@ -172,10 +172,11 @@ test "maximum snapshot fits and domain limits fail on encode and decode" {
     let bad_cat = wire_catalog(catalog)
     bad_cat.projects.push(WireWorkspace { id: 99, name: "x", cwd: "/" })
     let empty_agents = WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }
-    let raw_cat = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: bad_cat, agents: empty_agents, turns: [] }))
+    let empty_usage = WireUsageSnapshot { threads: [], quotas: [] }
+    let raw_cat = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: bad_cat, agents: empty_agents, usage: empty_usage, turns: [] }))
     assert((try decode(raw_cat.view_of())) is .Err(.Limit))
 
-    let raw_cat_name = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: WireCatalog { projects: [WireWorkspace { id: 1, name: std.text.repeat("n", 129), cwd: "/" }], threads: [] }, agents: WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }, turns: [] }))
+    let raw_cat_name = pack_body(.Snapshot(WireSnapshot { machine: 1, revision: 1, catalog: WireCatalog { projects: [WireWorkspace { id: 1, name: std.text.repeat("n", 129), cwd: "/" }], threads: [] }, agents: WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }, usage: WireUsageSnapshot { threads: [], quotas: [] }, turns: [] }))
     assert((try decode(raw_cat_name.view_of())) is .Err(.Limit))
 
     let too_many_harnesses: Vec<WireHarness> = []
@@ -257,4 +258,99 @@ test "page scope, directions, maximum entries and limit survive bind framing" {
         target: WireTarget { project: 1, thread: 2 }, project_name: "p", title: "t", turn: 1, entry: 1, cursor: 1, kind: .Prompt, text: "",
     }) }))
     assert((try decode(raw_page.view_of())) is .Err(.Limit))
+}
+
+test "usage snapshot round-trips and enforces bounds" {
+    let machine = viz.contract.Machine { value: 2 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+    let usage = viz.contract.UsageSnapshot {
+        threads: [
+            viz.contract.ThreadUsageView {
+                target: dest,
+                revision: viz.contract.Revision { value: 4 },
+                input_tokens: 120,
+                output_tokens: 45,
+                currency: .Some("USD"),
+                amount: .Some("0.30"),
+            },
+            viz.contract.ThreadUsageView {
+                target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 4 } },
+                revision: viz.contract.Revision { value: 5 },
+                input_tokens: 10,
+                output_tokens: 2,
+                currency: .None,
+                amount: .None,
+            },
+        ],
+        quotas: [
+            viz.contract.QuotaView {
+                provider: "anthropic",
+                windows: [viz.contract.QuotaWindowView {
+                    name: "5h",
+                    used_basis_points: 6000,
+                    resets_at: viz.contract.Timestamp { value: 10800000000000 },
+                    ahead_of_pace: true,
+                }],
+                checked_at: .Some(viz.contract.Timestamp { value: 1000000000 }),
+                last_error: .Some("rate limited"),
+            },
+        ],
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 5 }, usage })))?
+
+    // Too many thread usage entries fail encode and decode.
+    let too_many_threads = viz.contract.UsageSnapshot {
+        threads: Vec.filled(viz.contract.MAX_THREAD_USAGE + 1, viz.contract.ThreadUsageView {
+            target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 0, output_tokens: 0,
+        }),
+    }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_threads })))) is .Err(.Limit))
+
+    // Too many quota providers fail encode.
+    let too_many_providers = viz.contract.UsageSnapshot {
+        quotas: Vec.filled(viz.contract.MAX_QUOTA_PROVIDERS + 1, viz.contract.QuotaView { provider: "p" }),
+    }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_providers })))) is .Err(.Limit))
+
+    // Too many windows fail encode.
+    let too_many_windows = viz.contract.UsageSnapshot {
+        quotas: [viz.contract.QuotaView {
+            provider: "p",
+            windows: Vec.filled(viz.contract.MAX_QUOTA_WINDOWS + 1, viz.contract.QuotaWindowView {
+                name: "w", used_basis_points: 100, resets_at: viz.contract.Timestamp { value: 1 }, ahead_of_pace: false,
+            }),
+        }],
+    }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_windows })))) is .Err(.Limit))
+
+    // Oversized strings fail encode and decode.
+    let long_err = viz.contract.UsageSnapshot {
+        quotas: [viz.contract.QuotaView { provider: "p", last_error: .Some(std.text.repeat("e", viz.contract.MAX_USAGE_TEXT + 1)) }],
+    }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: long_err })))) is .Err(.Limit))
+
+    // Half-specified cost (currency without amount) is malformed.
+    let half_cost = viz.contract.UsageSnapshot {
+        threads: [viz.contract.ThreadUsageView {
+            target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 1, output_tokens: 1,
+            currency: .Some("USD"), amount: .None,
+        }],
+    }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: half_cost })))) is .Err(.Malformed))
+
+    // Basis points above 10000 is malformed on decode.
+    let empty_cat = WireCatalog { projects: [], threads: [] }
+    let empty_agents = WireAgentCatalog { default_harness: .None, harnesses: [], presets: [] }
+    let bad_bp = pack_body(.Snapshot(WireSnapshot {
+        machine: 1, revision: 1, catalog: empty_cat, agents: empty_agents, turns: [],
+        usage: WireUsageSnapshot {
+            threads: [],
+            quotas: [WireQuota {
+                provider: "p",
+                windows: [WireQuotaWindow { name: "5h", used_basis_points: 10001, resets_at: 1, ahead_of_pace: true }],
+                checked_at: .None, last_error: .None,
+            }],
+        },
+    }))
+    assert((try decode(bad_bp.view_of())) is .Err(.Malformed))
 }

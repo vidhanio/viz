@@ -11,6 +11,8 @@ pub struct State {
     priv snapshot: viz.contract.Snapshot
     priv pending: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv attempted: Set<viz.contract.Operation> = Set.new()
+    priv costs: CostLedger = CostLedger.new()
+    priv quotas: QuotaTracker = QuotaTracker.new()
 }
 
 pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
@@ -185,6 +187,9 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             }
         } else if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
+            if s.costs.retain_targets(s.snapshot.targets) {
+                s.snapshot.usage.threads = s.costs.to_views()
+            }
             let _ = s.projects.insert(change.target.project)
             if change.target.project.value < std.u64.MAX {
                 s.next_project = std.num.max(s.next_project, change.target.project.value + 1)

@@ -1,179 +1,5 @@
 namespace viz.server
 
-/// Errors produced when configuring providers, secrets, or usage windows.
-@derive(Copy, Eq, Show)
-pub enum QuotaError {
-    InvalidProviderId
-    InvalidSecretRef
-    InvalidWindow
-    InvalidBasisPoints
-    InvalidInterval
-}
-
-pub const BASIS_POINTS_MAX: u64 = 10000
-
-/// Stable identifier for a subscription usage provider (e.g. "anthropic", "openai").
-@derive(Eq, Hash, Ord)
-pub struct ProviderId {
-    priv value: str
-}
-
-impl std.Show for ProviderId {
-    fn show(p: ProviderId, mut s: str) {
-        s.push(p.value)
-    }
-}
-
-priv fn check_identifier(raw: str) -> str fails { QuotaError } {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() || trimmed.len() > 128 { fail .InvalidProviderId }
-    for i: u64 in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b <= 32 || b == 127 { fail .InvalidProviderId }
-    }
-    trimmed
-}
-
-pub fn ProviderId.parse(raw: str) -> ProviderId fails { QuotaError } {
-    ProviderId { value: check_identifier(raw)? }
-}
-
-pub fn ProviderId.as_str(p: ProviderId) -> str {
-    p.value.clone()
-}
-
-/// Symbolic reference to a secret key (e.g. "ANTHROPIC_API_KEY").
-/// Never stores raw secret material.
-@derive(Eq, Hash, Ord)
-pub struct SecretRef {
-    priv value: str
-}
-
-impl std.Show for SecretRef {
-    fn show(s: SecretRef, mut out: str) {
-        out.push(s.value)
-    }
-}
-
-pub fn SecretRef.parse(raw: str) -> SecretRef fails { QuotaError } {
-    let value = check_identifier(raw) catch { _ => fail .InvalidSecretRef }
-    SecretRef { value }
-}
-
-pub fn SecretRef.as_str(s: SecretRef) -> str {
-    s.value.clone()
-}
-
-/// Tracks only whether a referenced secret is currently available, never its raw value.
-@derive(Copy, Eq, Show)
-pub enum SecretPresence {
-    Missing
-    Available
-}
-
-/// Derives secret availability from an optional `std.Redacted<str>` without copying raw text.
-pub fn SecretPresence.from_redacted(secret: Option<std.Redacted<str>>) -> SecretPresence {
-    let .Some(value) = secret else { return .Missing }
-    if value.expose().trim().is_empty() { .Missing } else { .Available }
-}
-
-/// Boundary input pairing a `SecretRef` with an optional redacted secret value.
-/// Consumed to update `SecretPresence`; raw values are never persisted in `QuotaStatus`.
-pub struct SecretBinding {
-    pub key: SecretRef
-    pub value: Option<std.Redacted<str>>
-}
-
-/// Monotonic generation token used to fence out late or duplicate probe results.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct ProbeGen {
-    pub value: u64
-}
-
-pub fn ProbeGen.next(g: ProbeGen) -> ProbeGen {
-    ProbeGen { value: g.value + 1 }
-}
-
-/// Kind of quota accounting window reported by a provider.
-@derive(Copy, Eq, Show)
-pub enum WindowKind {
-    Rolling
-    Calendar
-}
-
-/// One usage window reported by a subscription provider.
-/// `used_basis_points` uses exact integer basis points (`0..=10000` for `0.00%..100.00%`).
-@derive(Eq)
-pub struct UsageWindow {
-    pub name: str
-    pub kind: WindowKind = .Rolling
-    pub used_basis_points: u64
-    pub window_ns: u64
-    pub resets_at: viz.contract.Timestamp
-}
-
-pub fn UsageWindow.new(
-    name: str
-    kind: WindowKind
-    used_basis_points: u64
-    window_ns: u64
-    resets_at: viz.contract.Timestamp
-) -> UsageWindow fails { QuotaError } {
-    if name.trim().is_empty() { fail .InvalidWindow }
-    if used_basis_points > BASIS_POINTS_MAX { fail .InvalidBasisPoints }
-    UsageWindow { name: name.trim(), kind, used_basis_points, window_ns, resets_at }
-}
-
-/// Duration remaining until `w.resets_at`, or zero if the window has already reset.
-pub fn UsageWindow.remaining_ns(w: UsageWindow, now: viz.contract.Timestamp) -> u64 {
-    if now.value >= w.resets_at.value { 0 } else { w.resets_at.value - now.value }
-}
-
-/// Exact elapsed time within the window at `now`, or `None` when `window_ns == 0`.
-pub fn UsageWindow.elapsed_ns(w: UsageWindow, now: viz.contract.Timestamp) -> Option<u64> {
-    if w.window_ns == 0 { return .None }
-    if now.value >= w.resets_at.value { return .Some(w.window_ns) }
-    let remaining = w.resets_at.value - now.value
-    if remaining >= w.window_ns { .Some(0) } else { .Some(w.window_ns - remaining) }
-}
-
-/// Formats a `viz.contract.Timestamp` (nanoseconds since Unix epoch) as RFC 3339 using `std.time`.
-/// Returns `None` if the timestamp exceeds `std.time.Timestamp`'s signed `i64` range.
-pub fn format_timestamp_rfc3339(ts: viz.contract.Timestamp) -> Option<str> {
-    let epoch = try std.time.parse_rfc3339("1970-01-01T00:00:00Z")
-    let .Ok(base) = epoch else { return .None }
-    let absolute = try std.time.add(base, std.time.nanos(ts.value))
-    let .Ok(t) = absolute else { return .None }
-    .Some(std.time.format_rfc3339(t))
-}
-
-/// Computes elapsed window fraction in basis points (`0..=10000`) using exact `decimal.Decimal` math.
-/// Returns `None` when `window_ns == 0`.
-pub fn UsageWindow.elapsed_basis_points(w: UsageWindow, now: viz.contract.Timestamp) -> Option<u64> {
-    let .Some(elapsed) = w.elapsed_ns(now) else { return .None }
-    if elapsed >= w.window_ns { return .Some(BASIS_POINTS_MAX) }
-    let .Ok(num) = try decimal.Decimal.checked_mul(decimal.Decimal.from_u64(elapsed), decimal.Decimal.from_u64(BASIS_POINTS_MAX)) else { return .None }
-    let ratio: Option<decimal.Decimal> = try decimal.Decimal.checked_div(num, decimal.Decimal.from_u64(w.window_ns))
-    let .Some(ratio) = ratio else { return .None }
-    let .Ok(floored) = try decimal.Decimal.floor(ratio) else { return .None }
-    let text = floored.to_str()
-    let parsed = try std.num.parse_u64(text)
-    parsed
-}
-
-/// Returns `true` when consumption strictly outpaces elapsed window time beyond `margin_bp`.
-/// Uses exact `decimal.Decimal` cross-multiplication (`(used - margin) * window_ns > elapsed * 10000`)
-/// so large nanosecond windows never overflow `u64` and never use floating point.
-pub fn UsageWindow.is_ahead_of_pace(w: UsageWindow, now: viz.contract.Timestamp, margin_bp: u64 = 0) -> bool {
-    let .Some(elapsed) = w.elapsed_ns(now) else { return false }
-    if now.value >= w.resets_at.value { return false }
-    if w.used_basis_points <= margin_bp { return false }
-    let adjusted = w.used_basis_points - margin_bp
-    let .Ok(lhs) = try decimal.Decimal.checked_mul(decimal.Decimal.from_u64(adjusted), decimal.Decimal.from_u64(w.window_ns)) else { return false }
-    let .Ok(rhs) = try decimal.Decimal.checked_mul(decimal.Decimal.from_u64(elapsed), decimal.Decimal.from_u64(BASIS_POINTS_MAX)) else { return false }
-    rhs.lt(lhs)
-}
-
 /// Configuration for a subscription quota provider.
 @derive(Eq)
 pub struct ProviderConfig {
@@ -200,8 +26,8 @@ pub struct QuotaStatus {
 }
 
 priv struct ProviderState {
-    priv latest_gen: ProbeGen = ProbeGen { value: 0 }
-    priv settled_gen: Option<ProbeGen> = .None
+    priv latest_gen: viz.contract.ProbeGen = viz.contract.ProbeGen { value: 0 }
+    priv settled_gen: Option<viz.contract.ProbeGen> = .None
     priv reading: Option<ProviderReading> = .None
     priv last_error: Option<str> = .None
     priv last_attempt: Option<viz.contract.Timestamp> = .None
@@ -287,9 +113,9 @@ pub fn QuotaTracker.due_providers(t: QuotaTracker, now: viz.contract.Timestamp) 
     due
 }
 
-/// Starts a probe for `id`, issuing a strictly newer `ProbeGen` and recording `last_attempt`.
+/// Starts a probe for `id`, issuing a strictly newer `viz.contract.ProbeGen` and recording `last_attempt`.
 /// Returns `None` if the provider is unknown, disabled, or missing its required secret.
-pub fn QuotaTracker.begin_probe(mut t: QuotaTracker, id: ProviderId, now: viz.contract.Timestamp) -> Option<ProbeGen> {
+pub fn QuotaTracker.begin_probe(mut t: QuotaTracker, id: ProviderId, now: viz.contract.Timestamp) -> Option<viz.contract.ProbeGen> {
     let .Some(cfg) = t.providers.get_view(id) else { return .None }
     if !cfg.enabled || !t.has_required_secret(cfg) { return .None }
     let next_gen = if t.states.get_view(id) is .Some(st) {
@@ -305,14 +131,14 @@ pub fn QuotaTracker.begin_probe(mut t: QuotaTracker, id: ProviderId, now: viz.co
         t.states.insert(id.clone(), move updated)
         g
     } else {
-        let g = ProbeGen { value: 1 }
+        let g = viz.contract.ProbeGen { value: 1 }
         t.states.insert(id.clone(), ProviderState { latest_gen: g, last_attempt: .Some(now) })
         g
     }
     .Some(next_gen)
 }
 
-priv fn QuotaTracker.accepts_gen(t: QuotaTracker, id: ProviderId, gen: ProbeGen) -> bool {
+priv fn QuotaTracker.accepts_gen(t: QuotaTracker, id: ProviderId, gen: viz.contract.ProbeGen) -> bool {
     let .Some(st) = t.states.get_view(id) else { return false }
     if gen.value < st.latest_gen.value { return false }
     if st.settled_gen is .Some(settled) {
@@ -330,7 +156,7 @@ priv fn reading_valid(reading: ProviderReading) -> bool {
 
 /// Applies a successful probe reading if `gen` is current and valid.
 /// Returns `false` for unknown providers, stale/duplicate generations, or invalid windows.
-pub fn QuotaTracker.record_success(mut t: QuotaTracker, id: ProviderId, gen: ProbeGen, move reading: ProviderReading) -> bool {
+pub fn QuotaTracker.record_success(mut t: QuotaTracker, id: ProviderId, gen: viz.contract.ProbeGen, move reading: ProviderReading) -> bool {
     if !t.providers.contains(id) { return false }
     if !t.accepts_gen(id, gen) { return false }
     if !reading_valid(reading) { return false }
@@ -348,7 +174,7 @@ pub fn QuotaTracker.record_success(mut t: QuotaTracker, id: ProviderId, gen: Pro
 
 /// Records a probe failure while preserving the last successful reading.
 /// Returns `false` for unknown providers or stale/duplicate generations.
-pub fn QuotaTracker.record_failure(mut t: QuotaTracker, id: ProviderId, gen: ProbeGen, now: viz.contract.Timestamp, reason: str) -> bool {
+pub fn QuotaTracker.record_failure(mut t: QuotaTracker, id: ProviderId, gen: viz.contract.ProbeGen, now: viz.contract.Timestamp, reason: str) -> bool {
     if !t.providers.contains(id) { return false }
     if !t.accepts_gen(id, gen) { return false }
     let .Some(st) = t.states.get_view(id) else { return false }
@@ -394,6 +220,47 @@ pub fn QuotaTracker.visible_statuses(t: QuotaTracker) -> Vec<QuotaStatus> {
         } else {
             out.push(QuotaStatus { provider: id.clone(), reading: .None, last_error: .None, last_attempt: .None })
         }
+    }
+    out
+}
+
+priv fn clip_usage_text(text: str) -> str {
+    if text.len() <= viz.contract.MAX_USAGE_TEXT { return text.clone() }
+    let end = text.floor_char_boundary(viz.contract.MAX_USAGE_TEXT)
+    text[0..end].clone()
+}
+
+/// Projects visible provider statuses into wire-bounded contract views evaluated at `now`.
+/// Providers missing their referenced secret are strictly omitted.
+pub fn QuotaTracker.to_views(t: QuotaTracker, now: viz.contract.Timestamp) -> Vec<viz.contract.QuotaView> {
+    let out: Vec<viz.contract.QuotaView> = []
+    for st in t.visible_statuses() {
+        if out.len() >= viz.contract.MAX_QUOTA_PROVIDERS { break }
+        let windows: Vec<viz.contract.QuotaWindowView> = []
+        let checked_at: Option<viz.contract.Timestamp> = .None
+        if st.reading is .Some(reading) {
+            checked_at = .Some(reading.checked_at)
+            for w in reading.windows {
+                if windows.len() >= viz.contract.MAX_QUOTA_WINDOWS { break }
+                windows.push(viz.contract.QuotaWindowView {
+                    name: clip_usage_text(w.name)
+                    used_basis_points: w.used_basis_points
+                    resets_at: w.resets_at
+                    ahead_of_pace: w.is_ahead_of_pace(now)
+                })
+            }
+        }
+        let last_error: Option<str> = if st.last_error is .Some(err) {
+            .Some(clip_usage_text(err))
+        } else {
+            .None
+        }
+        out.push(viz.contract.QuotaView {
+            provider: clip_usage_text(st.provider.as_str())
+            windows
+            checked_at
+            last_error
+        })
     }
     out
 }

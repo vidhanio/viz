@@ -218,6 +218,72 @@ priv fn from_catalog(c: WireCatalog) -> viz.contract.Catalog {
     out
 }
 
+priv fn wire_usage(u: viz.contract.UsageSnapshot) -> WireUsageSnapshot {
+    let threads: Vec<WireThreadUsage> = []
+    for t in u.threads {
+        threads.push(WireThreadUsage {
+            target: wire_target(t.target),
+            revision: t.revision.value,
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            currency: t.currency.clone(),
+            amount: t.amount.clone(),
+        })
+    }
+    let quotas: Vec<WireQuota> = []
+    for q in u.quotas {
+        let windows: Vec<WireQuotaWindow> = []
+        for w in q.windows {
+            windows.push(WireQuotaWindow {
+                name: w.name.clone(),
+                used_basis_points: w.used_basis_points,
+                resets_at: w.resets_at.value,
+                ahead_of_pace: w.ahead_of_pace,
+            })
+        }
+        quotas.push(WireQuota {
+            provider: q.provider.clone(),
+            windows,
+            checked_at: if q.checked_at is .Some(ts) { .Some(ts.value) } else { .None },
+            last_error: q.last_error.clone(),
+        })
+    }
+    WireUsageSnapshot { threads, quotas }
+}
+
+priv fn from_usage(u: WireUsageSnapshot) -> viz.contract.UsageSnapshot {
+    let threads: Vec<viz.contract.ThreadUsageView> = []
+    for t in u.threads {
+        threads.push(viz.contract.ThreadUsageView {
+            target: from_target(t.target),
+            revision: viz.contract.Revision { value: t.revision },
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            currency: t.currency.clone(),
+            amount: t.amount.clone(),
+        })
+    }
+    let quotas: Vec<viz.contract.QuotaView> = []
+    for q in u.quotas {
+        let windows: Vec<viz.contract.QuotaWindowView> = []
+        for w in q.windows {
+            windows.push(viz.contract.QuotaWindowView {
+                name: w.name.clone(),
+                used_basis_points: w.used_basis_points,
+                resets_at: viz.contract.Timestamp { value: w.resets_at },
+                ahead_of_pace: w.ahead_of_pace,
+            })
+        }
+        quotas.push(viz.contract.QuotaView {
+            provider: q.provider.clone(),
+            windows,
+            checked_at: if q.checked_at is .Some(ts) { .Some(viz.contract.Timestamp { value: ts }) } else { .None },
+            last_error: q.last_error.clone(),
+        })
+    }
+    viz.contract.UsageSnapshot { threads, quotas }
+}
+
 priv fn to_wire(msg: Message) -> WireMessage {
     match msg {
         .Ask(.Hello(version)) => .Hello(version.value)
@@ -248,7 +314,7 @@ priv fn to_wire(msg: Message) -> WireMessage {
         .Answer(.Snapshot(s)) => {
             let turns: Vec<WireTurn> = []
             for t in s.turns { turns.push(wire_turn(t)) }
-            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), agents: wire_agents(s.agents), turns })
+            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), agents: wire_agents(s.agents), usage: wire_usage(s.usage), turns })
         }
         .Answer(.Event(e)) => .Event(WireUpdate {
             machine: e.machine.value, revision: e.revision.value, target: wire_target(e.target),
@@ -288,7 +354,7 @@ priv fn from_wire(move wire: WireMessage) -> Message {
             .Answer(.Reply(viz.contract.Reply { allocated: resolved, command: from_command(move command), result: from_decision(result) }))
         }
         .Snapshot(s) => {
-            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision }, agents: from_agents(s.agents) }
+            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision }, agents: from_agents(s.agents), usage: from_usage(s.usage) }
             snap.replace_catalog(from_catalog(s.catalog))
             for t in s.turns { snap.turns.push(from_turn(t)) }
             .Answer(.Snapshot(snap))

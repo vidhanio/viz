@@ -12,6 +12,7 @@ Examples:
   viz list --tree
   viz harnesses --json
   viz models --harness alpha
+  viz usage --thread 1 --json
   viz thread set 1 --model m2 --effort high
 
 Exit codes:
@@ -130,6 +131,15 @@ pub enum Action {
         @cli.Command(value_name: "NAME", help: "Filter models to one harness")
         harness: Option<AgentNameArg>
         @cli.Command(help: "Emit models and efforts as JSON")
+        json: bool
+    }
+    /// Show token totals, per-currency costs, and subscription quota windows.
+    Usage {
+        @cli.Command(value_name: "THREAD", conflicts: "project", help: "Limit cost totals to one thread and its descendants")
+        thread: Option<TargetRef>
+        @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit cost totals to one project")
+        project: Option<TargetRef>
+        @cli.Command(help: "Emit usage totals and visible quotas as JSON")
         json: bool
     }
     /// Manage projects and their leads.
