@@ -361,6 +361,13 @@ fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
     w.stderr = append_rolling_tail(w.stderr, line, MAX_WORKER_STDERR_BYTES)
 }
 
+priv fn format_worker_diagnostic(reason: str, exit: str, stderr: str) -> str {
+    if SecretScrubber.is_secret_key(stderr) {
+        return "$reason ($exit) stderr $REDACTED_MARKER"
+    }
+    "$reason ($exit) stderr ${std.json.encode(stderr.trim())}"
+}
+
 fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
     if (try w.drain_errors()).is_err() && w.stderr.is_empty() { w.stderr = "[unavailable]" }
     let status = w.child.wait_within(std.time.millis(5).ns.to_u64()) ?? .None
@@ -369,11 +376,7 @@ fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
         .Some(.Code { code }) => "exit $code"
         _ => "terminated"
     }
-    let lower = std.text.ascii_lower_str(w.stderr)
-    for key in ["secret", "token", "password", "bearer", "authorization", "api_key", "api-key", "sk-"] {
-        if lower.contains(key) { return "$reason ($exit) stderr [redacted]" }
-    }
-    "$reason ($exit) stderr ${std.json.encode(w.stderr.trim())}"
+    format_worker_diagnostic(reason, exit, w.stderr)
 }
 
 fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {

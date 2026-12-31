@@ -872,6 +872,18 @@ test "discord connector regressions: DM recipient binding, chunk overflow/collis
         bytes: std.bytes.of_str("body")
     })
     assert(scrubbed_up.content_type is .Some(ct) && !ct.contains(raw_tok))
+    let raw_bin: Vec<u8> = [0x80u8, 0xffu8]
+    for b in std.bytes.of_str(raw_tok) { raw_bin.push(b) }
+    raw_bin.push(0xfeu8)
+    let scrubbed_bin_up = dc_scrub_file_upload(redactor, discord.FileUpload {
+        filename: "blob.bin"
+        content_type: .Some("application/octet-stream")
+        bytes: raw_bin
+    })
+    let expected_bin: Vec<u8> = [0x80u8, 0xffu8]
+    for b in std.bytes.of_str(DISCORD_REDACTED_MARKER) { expected_bin.push(b) }
+    expected_bin.push(0xfeu8)
+    assert(scrubbed_bin_up.bytes == expected_bin)
     let hist_msg = discord.Message {
         id: discord.MessageId.new(999)
         channel_id: allowed_ch

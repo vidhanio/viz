@@ -1,0 +1,134 @@
+/// Safe relative path parsing and component-wise no-symlink filesystem validation.
+///
+/// Shared by both Git worktree transfers (`worktree.blood`) and cross-machine transfer
+/// bundles (`transfer_bundle.blood`) so traversal, `.git` segments, Windows drive prefixes,
+/// and intermediate/leaf symlinks are refused uniformly.
+namespace viz.runtime
+
+/// Maximum byte length of a single validated relative file path.
+pub const MAX_SAFE_REL_PATH_BYTES: u64 = 4096u64
+
+/// Validated archive- and worktree-safe relative file path.
+/// Rejects empty strings, leading/trailing `/`, `.` and `..`, duplicate `/`, NUL bytes,
+/// backslashes, Windows drive prefixes, case-insensitive `.git` segments, and paths > 4096B.
+@derive(Eq, Ord, Hash, Show)
+pub struct SafeRelPath {
+    pub value: str
+}
+
+/// Typed failures for safe relative path parsing and component-wise `lstat` verification.
+@derive(Eq)
+pub enum SafePathError {
+    UnsafePath(str)
+    NotADirectory(str)
+    NotARegularFile(str)
+    NotFound(str)
+    Io(std.sys.IoError)
+}
+
+impl std.Show for SafePathError {
+    fn show(err: SafePathError, mut s: str) {
+        match err {
+            .UnsafePath(p) => s.push("UnsafePath(${p})")
+            .NotADirectory(p) => s.push("NotADirectory(${p})")
+            .NotARegularFile(p) => s.push("NotARegularFile(${p})")
+            .NotFound(p) => s.push("NotFound(${p})")
+            .Io(io_err) => s.push("Io(${io_err.kind.message()}: ${io_err.path})")
+        }
+    }
+}
+
+/// Returns whether `s` contains an embedded NUL byte.
+priv fn safe_has_nul_byte(s: str) -> bool {
+    let bytes: [u8] = s
+    std.bytes.find_byte_opt(bytes, 0u8).is_some()
+}
+
+priv fn safe_segment_valid(bytes: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let seg_len = end - start
+    if seg_len == 1u64 && bytes[start] == '.' { return false }
+    if seg_len == 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.' { return false }
+    if seg_len == 4u64 && std.bytes.eq_ignore_ascii_case(bytes, start, end, ".git") { return false }
+    if seg_len >= 2u64 && bytes[start + 1u64] == ':' && std.text.is_ascii_alpha(bytes[start]) {
+        return false
+    }
+    true
+}
+
+/// Parses and validates a safe relative file path.
+pub fn SafeRelPath.parse(raw: str) -> SafeRelPath fails { SafePathError } {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    if n == 0u64 || n > MAX_SAFE_REL_PATH_BYTES || bytes[0] == '/' || bytes[n - 1u64] == '/' {
+        fail .UnsafePath(raw.clone())
+    }
+    let seg_start = 0u64
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 || b == '\\' { fail .UnsafePath(raw.clone()) }
+        if b == '/' {
+            if !safe_segment_valid(bytes, seg_start, i) { fail .UnsafePath(raw.clone()) }
+            seg_start = i + 1u64
+        }
+    }
+    if !safe_segment_valid(bytes, seg_start, n) { fail .UnsafePath(raw.clone()) }
+    SafeRelPath { value: raw.clone() }
+}
+
+/// Returns whether `raw` is a valid `SafeRelPath`.
+pub fn SafeRelPath.is_valid(raw: str) -> bool {
+    (try SafeRelPath.parse(raw)).is_ok()
+}
+
+/// Joins this validated relative path cleanly beneath `base_dir`.
+pub fn SafeRelPath.resolve_under(p: SafeRelPath, base_dir: str) -> str {
+    std.path.join(base_dir, p.value)
+}
+
+/// Verifies via `lstat` that `dir` is a real directory (not a symlink or file) when present.
+pub fn verify_dir_no_symlinks(dir: str, must_exist: bool) needs { std.sys.Fs } fails { SafePathError } {
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { fail .NotADirectory(dir.clone()) }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if must_exist { fail .NotFound(dir.clone()) }
+        }
+        .Err(e) => fail .Io(e)
+    }
+}
+
+/// Walks every path component of `rel` beneath `root` with `lstat`, ensuring every
+/// intermediate segment is a real directory and the leaf (if present) is a regular file.
+/// Returns `.Some(stat)` when the leaf exists as a regular file, or `.None` when absent
+/// and `require_exists == false`.
+pub fn verify_rel_path_no_symlinks(
+    root: str,
+    rel: SafeRelPath,
+    require_exists: bool,
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { SafePathError } {
+    let segs = rel.value.split("/")
+    if segs.is_empty() { fail .UnsafePath(rel.value.clone()) }
+    let cur = root.clone()
+    let last_idx = segs.len() - 1u64
+    for i in 0u64..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if i < last_idx {
+                    if !(st.kind is .Dir) { fail .NotADirectory(rel.value.clone()) }
+                } else {
+                    if !(st.kind is .File) { fail .NotARegularFile(rel.value.clone()) }
+                    return .Some(st)
+                }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if require_exists { fail .NotFound(cur) }
+                return .None
+            }
+            .Err(e) => fail .Io(e)
+        }
+    }
+    .None
+}

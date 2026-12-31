@@ -924,14 +924,42 @@ test "ReviewSession distinguishes missing vs empty file snapshots cleanly" {
     assert s.classify_snapshot_authorship("gone.txt", .None) == .ProvenTurn(op_delete)
 }
 
-test "worktree is_safe_rel_path rejects backslashes, NUL, and case-insensitive .git segments" {
-    assert is_safe_rel_path("src/main.blood")
-    assert !is_safe_rel_path("a\\b.txt")
-    assert !is_safe_rel_path(".git")
-    assert !is_safe_rel_path(".GIT/config")
-    assert !is_safe_rel_path("sub/.Git/hooks/post-checkout")
+test "SafeRelPath and verify_rel_path_no_symlinks reject traversal, NUL, drive prefixes, .git, >4096B, and symlinks" {
+    assert SafeRelPath.is_valid("src/main.blood")
+    assert !SafeRelPath.is_valid("")
+    assert !SafeRelPath.is_valid("/abs/path")
+    assert !SafeRelPath.is_valid("trailing/")
+    assert !SafeRelPath.is_valid("dup//slash")
+    assert !SafeRelPath.is_valid("./dot")
+    assert !SafeRelPath.is_valid("a/../b")
+    assert !SafeRelPath.is_valid("a\\b.txt")
+    assert !SafeRelPath.is_valid("C:secret.txt")
+    assert !SafeRelPath.is_valid(".git")
+    assert !SafeRelPath.is_valid(".GIT/config")
+    assert !SafeRelPath.is_valid("sub/.Git/hooks/post-checkout")
     let with_nul = str.from_utf8([97u8, 0u8, 98u8])?
-    assert !is_safe_rel_path(with_nul)
+    assert !SafeRelPath.is_valid(with_nul)
+    let too_long = std.text.repeat("a", MAX_SAFE_REL_PATH_BYTES + 1u64)
+    assert !SafeRelPath.is_valid(too_long)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/safe-root/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/safe-root/sub/ok.txt", std.bytes.of_str("ok"))?
+        std.sys.Fs.write("/outside/secret.txt", std.bytes.of_str("no"))?
+        std.sys.Fs.symlink("/outside", "/safe-root/dir-link")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/safe-root/sub/file-link")?
+
+        let ok_rel = SafeRelPath.parse("sub/ok.txt")?
+        assert (verify_rel_path_no_symlinks("/safe-root", ok_rel, true)?).is_some()
+        let missing_rel = SafeRelPath.parse("sub/missing.txt")?
+        assert (verify_rel_path_no_symlinks("/safe-root", missing_rel, false)?).is_none()
+        assert (try verify_rel_path_no_symlinks("/safe-root", missing_rel, true)) is .Err(.NotFound(_))
+        let dir_link = SafeRelPath.parse("dir-link/secret.txt")?
+        assert (try verify_rel_path_no_symlinks("/safe-root", dir_link, false)) is .Err(.NotADirectory(_))
+        let file_link = SafeRelPath.parse("sub/file-link")?
+        assert (try verify_rel_path_no_symlinks("/safe-root", file_link, false)) is .Err(.NotARegularFile(_))
+    }
 }
 
 test "read_worktree_file reads symlink target via readlink without following and skips directories" {

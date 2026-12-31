@@ -476,7 +476,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(proc_cli(cfg, ["run", "fail", "--detach"])? == "${run_id + 2}\n")
         proc_show_contains(cfg, "${run_id + 2}", "[interrupted]")?
         let neg_fail = proc_cli(cfg, ["show", "${run_id + 2}"])?
-        assert(neg_fail.contains("exit 23") && neg_fail.contains("[redacted]") && !neg_fail.contains("PRIVATE"))
+        assert(neg_fail.contains("exit 23") && neg_fail.contains("[REDACTED]") && !neg_fail.contains("PRIVATE"))
         server
     }
     proc_shutdown_server(move s2, cfg)?
