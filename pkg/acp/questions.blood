@@ -1,0 +1,167 @@
+namespace acp
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct ChoiceId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Choice { pub option_id: ChoiceId, pub name: str, pub kind: str = "" }
+
+@derive(Eq)
+pub enum Scope { Session(SessionId), Request(RequestId) }
+
+@derive(Eq)
+pub enum Question {
+    Permission(str, Vec<Choice>)
+    Form(str, str)
+    Url(str, str, str)
+    Extension(str)
+}
+
+@derive(Eq)
+pub struct Ticket {
+    pub id: jsonrpc.Id
+    priv sequence: u64
+}
+
+@derive(Eq)
+pub struct Inquiry {
+    pub ticket: Ticket
+    pub scope: Option<Scope>
+    pub question: Question
+    pub params: str
+}
+
+pub enum Reply {
+    AllowOnce
+    DenyOnce
+    Choose(ChoiceId)
+    Submit(str)
+    AcceptUrl
+    Decline
+    Cancel
+}
+
+fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, std.json.Bad } {
+    if c.pending.len() >= 16 || c.sequence == std.u64.MAX { fail .Limit }
+    if request.id.is_null() { fail .Malformed }
+    for old in c.pending { if old.ticket.id == request.id { fail .Mismatch } }
+    let params = request.params.clone() ?? "{}"
+    let p = std.json.Cursor.new(params)
+    let scope: Option<Scope> = .None
+    if request.method == "session/request_permission" || request.method == "elicitation/create" {
+        if p.opt_str("sessionId")? is .Some(id) {
+            if id.is_empty() || id != c.session || p.opt_field("requestId")?.is_some() { fail .Mismatch }
+            scope = .Some(.Session(SessionId { value: id.clone() }))
+        } else {
+            let id = p.field("requestId")?.as_i64()?
+            if request.method != "elicitation/create" || id != c.serial || c.phase is .Fresh | .Idle | .Ready | .Inserted || p.opt_field("toolCallId")?.is_some() { fail .Mismatch }
+            scope = .Some(.Request(RequestId { value: id }))
+        }
+    }
+    let question: Question = match request.method {
+        "session/request_permission" => {
+            let title = if c.capabilities.version == .V1 {
+                let tool = p.field("toolCall")?
+                let _ = tool.field("toolCallId")?.as_str()?
+                tool.str_or("title", "")?
+            } else { p.field("title")?.as_str()? }
+            let options = p.field("options")?.decode<Vec<Choice>>()?
+            if options.len() > 128 { fail .Limit }
+            let ids: Vec<ChoiceId> = []
+            for opt in options {
+                if opt.option_id.value.is_empty() || ids.contains(opt.option_id) { fail .Malformed }
+                ids.push(opt.option_id.clone())
+            }
+            .Permission(title, options)
+        }
+        "elicitation/create" => {
+            let message = p.field("message")?.as_str()?
+            match p.field("mode")?.as_str()? {
+                "form" => {
+                    let schema = p.field("requestedSchema")?
+                    if schema.kind()? != .Object { fail .Malformed }
+                    .Form(message, std.json.encode(schema.decode<std.json.Value>()?))
+                }
+                "url" => .Url(message, p.field("elicitationId")?.as_str()?, p.field("url")?.as_str()?)
+                _ => .Extension(request.method.clone())
+            }
+        }
+        other => .Extension(other.clone())
+    }
+    c.sequence += 1
+    let ticket = Ticket { id: request.id.clone(), sequence: c.sequence }
+    let inquiry = Inquiry { ticket, scope, question, params }
+    c.pending.push(inquiry.clone())
+    .Asked(inquiry)
+}
+
+fn Client.withdraw(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
+    let key = std.json.Cursor.new(raw).field("requestId")?
+    let id = if key.kind()? == .Str { jsonrpc.Id.str(key.as_str()?) } else { jsonrpc.Id.int(key.as_i64()?) }
+    for i in 0..c.pending.len() {
+        if c.pending[i].ticket.id == id {
+            let .Ok(old) = try c.pending.swap_remove(i) else { fail .Mismatch }
+            return .Withdrawn(old.ticket)
+        }
+    }
+    fail .Mismatch
+}
+
+priv fn selected(options: Vec<Choice>, reply: Reply) -> str fails { Error } {
+    if reply is .Cancel | .Decline { return "{\"outcome\":{\"outcome\":\"cancelled\"}}" }
+    let found: Option<ChoiceId> = .None
+    for opt in options {
+        let matches = match reply {
+            .AllowOnce => opt.kind == "allow_once"
+            .DenyOnce => opt.kind == "reject_once"
+            .Choose(id) => opt.option_id == id
+            _ => false
+        }
+        if matches {
+            if found.is_some() { fail .Mismatch }
+            found = .Some(opt.option_id.clone())
+        }
+    }
+    let .Some(choice) = found else { fail .Mismatch }
+    let key = std.json.encode(choice)
+    "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":$key}}"
+}
+
+priv fn response_body(question: Question, reply: Reply) -> str fails { Error } {
+    if question is .Permission(_, options) { return selected(options, reply)? }
+    match reply {
+        .Decline => "{\"action\":\"decline\"}"
+        .Cancel => "{\"action\":\"cancel\"}"
+        .AcceptUrl if question is .Url(_, _, _) => "{\"action\":\"accept\"}"
+        .Submit(json) if question is .Form(_, _) => {
+            if json.len() > MAX_INPUT { fail .Limit }
+            let .Ok(value) = try std.json.decode<std.json.Value>(json) else { fail .Malformed }
+            if !(value is .Object { .. }) { fail .Malformed }
+            let content = std.json.encode(value)
+            "{\"action\":\"accept\",\"content\":$content}"
+        }
+        _ => fail .Mismatch
+    }
+}
+
+pub fn Client.respond(mut c: Client, ticket: Ticket, reply: Reply) -> str fails { Error } {
+    if c.phase is .Closed { fail .Transport }
+    for i in 0..c.pending.len() {
+        let q = c.pending[i]
+        if q.ticket != ticket { continue }
+        let frame = if q.question is .Extension(_) {
+            if !(reply is .Decline) { fail .Unsupported }
+            decline(ticket.id)?
+        } else {
+            let body = response_body(q.question, reply)?
+            let .Ok(frame) = try answer(ticket.id, body) else { fail .Malformed }
+            frame
+        }
+        if frame.len() > MAX_FRAME { fail .Limit }
+        let .Ok(_) = try c.pending.swap_remove(i) else { fail .Mismatch }
+        return frame
+    }
+    fail .Mismatch
+}

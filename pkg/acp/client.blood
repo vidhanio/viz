@@ -20,8 +20,6 @@ pub struct RequestId { pub value: i64 }
 @derive(Eq)
 pub enum Stop { Complete, Cancelled, Other(str) }
 
-@derive(Eq)
-pub enum Question { Permission, Form, Extension(str) }
 
 @derive(Eq)
 pub enum Event {
@@ -34,7 +32,9 @@ pub enum Event {
     Inserted(str)
     Text(str)
     Ended(Stop)
-    Asked(jsonrpc.Id, Question, str)
+    Asked(Inquiry)
+    Withdrawn(Ticket)
+    ElicitationComplete(str)
     Unknown(str, str)
 }
 
@@ -56,6 +56,8 @@ priv enum Phase {
 
 pub struct Client {
     priv phase: Phase = .Fresh
+    priv pending: Vec<Inquiry> = []
+    priv sequence: u64 = 0
     priv serial: i64 = 0
     priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
     pub info: Option<Identity> = .None
@@ -121,18 +123,20 @@ pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     frame
 }
 
-pub fn decline(id: jsonrpc.Id) -> str fails { Error } {
+fn decline(id: jsonrpc.Id) -> str fails { Error } {
     let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.method_not_found())) else { fail .Malformed }
     if frame.len() > MAX_FRAME { fail .Limit }
     frame
 }
 
 pub fn Client.disconnect(mut c: Client) -> Error {
+    c.pending.clear()
     c.phase = .Closed
     .Transport
 }
 
 priv fn Client.end(mut c: Client, reason: str) -> Event {
+    c.pending.clear()
     c.phase = .Idle
     .Ended(match reason {
         "end_turn" => .Complete
@@ -223,16 +227,11 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
         .Notification { notification } => {
             let raw = notification.params.clone() ?? "{}"
             if notification.method == "session/update" { return c.update(raw)? }
+            if notification.method == "$$/cancel_request" { return c.withdraw(raw)? }
+            if notification.method == "elicitation/complete" { return .ElicitationComplete(std.json.Cursor.new(raw).field("elicitationId")?.as_str()?) }
             .Unknown(notification.method.clone(), raw)
         }
-        .Request { request } => {
-            let kind: Question = match request.method {
-                "session/request_permission" => .Permission
-                "elicitation/create" => .Form
-                other => .Extension(other.clone())
-            }
-            .Asked(request.id.clone(), kind, request.params.clone() ?? "{}")
-        }
+        .Request { request } => c.ask(request)?
     }
 }
 

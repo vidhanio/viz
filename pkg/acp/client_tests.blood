@@ -59,23 +59,6 @@ test "v2 caller negotiates v1, preserves future updates and refuses foreign sess
     assert((try c.cancel(call.id)) is .Err(.Busy))
 }
 
-test "permission and form requests are distinct and can be declined without approval" {
-    let c = Client.new()
-    let id = jsonrpc.Id.str("agent")
-    for method in ["session/request_permission", "elicitation/create", "_extension"] {
-        let frame = jsonrpc.encode_request(jsonrpc.Request.new(id.clone(), method.clone()))?
-        let .Asked(key, kind, _) = c.receive(frame)? else { fail NotFound {} }
-        assert(key == id)
-        match kind {
-            .Permission => assert(method == "session/request_permission")
-            .Form => assert(method == "elicitation/create")
-            .Extension(name) => assert(name == method)
-        }
-        let .Response { response } = jsonrpc.parse_message(decline(key)?)? else { fail NotFound {} }
-        assert(response.id == key && response.is_err())
-    }
-}
-
 test "list, reopen and close without confusing history with new output" {
     for version in [Version.V1, .V2] {
         let c = Client.new()

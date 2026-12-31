@@ -1,0 +1,55 @@
+namespace acp
+
+priv fn ask(mut c: Client, mut agent: Script, name: str) -> Inquiry fails { Error } {
+    let call = c.prompt(name)?
+    for frame in (agent.reply(call.frame)?) {
+        if c.receive(frame)? is .Asked(q) { return q.clone() }
+    }
+    fail .Mismatch
+}
+
+test "answers match both the offered choices and this occurrence of the question" {
+    for version in [Version.V1, .V2] {
+        let c = Client.new()
+        let a = Script.new()
+        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
+        let _ = c.receive(a.reply(c.open("/")?)?[0])?
+        let old: Option<Ticket> = .None
+        for (name, reply, expected) in [
+            ("permission", Reply.AllowOnce, "yes"),
+            ("permission", .DenyOnce, "no"),
+            ("permission", .Choose(ChoiceId { value: "yes" }), "yes"),
+            ("permission", .Decline, "cancelled"),
+            ("form", .Submit("{\"name\":\"A\"}"), "accept"),
+            ("form", .Decline, "decline"),
+            ("url", .AcceptUrl, "accept"),
+            ("url", .Cancel, "cancel"),
+        ] {
+            let q = ask(mut c, mut a, name)?
+            if old is .Some(ticket) { assert((try c.respond(ticket, .AllowOnce)) is .Err(.Mismatch)) }
+            if name == "permission" {
+                assert((try c.respond(q.ticket, .Choose(ChoiceId { value: "missing" }))) is .Err(.Mismatch))
+            }
+            if name == "form" {
+                assert((try c.respond(q.ticket, .Submit("[]"))) is .Err(.Malformed))
+            }
+            let frame = c.respond(q.ticket, reply)?
+            if reply is .Submit(_) { assert(frame.contains("\"content\":{\"name\":\"A\"}")) }
+            let frames = a.reply(frame)?
+            assert(c.receive(frames[0])? == .Text(" $expected"))
+            assert(c.receive(frames[1])? == .Ended(.Complete))
+            old = .Some(q.ticket.clone())
+        }
+    }
+}
+
+test "agent withdrawal retires the ticket and unknown methods get an explicit error" {
+    let c = Client.new()
+    let frame = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"_ext\"}"
+    let .Asked(q) = c.receive(frame)? else { fail NotFound {} }
+    assert((try c.receive(frame)) is .Err(.Mismatch))
+    assert(c.receive("{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":7}}")? == .Withdrawn(q.ticket.clone()))
+    assert((try c.respond(q.ticket, .Decline)) is .Err(.Mismatch))
+    let .Asked(other) = c.receive(frame)? else { fail NotFound {} }
+    assert(c.respond(other.ticket, .Decline)?.contains("-32601"))
+}

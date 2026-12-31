@@ -2,11 +2,12 @@ namespace acp
 
 /// A prompt of "hold" waits for cancellation. Other prompts echo in two chunks.
 pub struct Script {
+    priv asking: str = ""
     priv held: Option<jsonrpc.Id> = .None
     priv v2: bool = false
 }
 
-priv fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
+fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
     jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), body.clone())?)?
 }
 
@@ -27,9 +28,23 @@ priv fn Script.stop(a: Script, id: jsonrpc.Id, reason: str) -> str fails { jsonr
 
 priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error, std.json.Bad, NotFound } {
     let msg = jsonrpc.parse_message(frame)?
+    if msg is .Response { response } {
+        let .Some(id) = a.held.clone() else { fail NotFound {} }
+        if response.id != jsonrpc.Id.str("question") || a.asking.is_empty() { fail NotFound {} }
+        let result = std.json.Cursor.new(frame).field("result")?
+        let status = if a.asking == "permission" {
+            let outcome = result.field("outcome")?
+            if outcome.field("outcome")?.as_str()? == "selected" { outcome.field("optionId")?.as_str()? } else { "cancelled" }
+        } else { result.field("action")?.as_str()? }
+        a.held = .None
+        a.asking = ""
+        return [chunk(" $status")?, a.stop(id, "end_turn")?]
+    }
     if msg is .Notification { notification } {
         if notification.method != "session/cancel" { fail NotFound {} }
-        let .Some(id) = a.held.clone() else { fail NotFound {} }
+        if std.json.Cursor.new(frame).field("params")?.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+        let .Some(id) = a.held.clone() else { return [] }
+        a.asking = ""
         a.held = .None
         return [a.stop(id, "cancelled")?]
     }
@@ -61,7 +76,20 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             let frames: Vec<str> = []
             if a.v2 { frames.push(answer(id, "{\"messageId\":\"m\"}")?) }
             frames.push(chunk("started")?)
-            if text == "hold" {
+            if text == "permission" || text == "form" || text == "url" {
+                a.asking = text.clone()
+                a.held = .Some(id)
+                let method = if text == "permission" { "session/request_permission" } else { "elicitation/create" }
+                let body = match text {
+                    "permission" => {
+                        let subject = if a.v2 { "\"title\":\"Run?\"" } else { "\"toolCall\":{\"title\":\"Run?\",\"toolCallId\":\"tool\"}" }
+                        "{\"sessionId\":\"s\",$subject,\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}"
+                    }
+                    "form" => "{\"sessionId\":\"s\",\"mode\":\"form\",\"message\":\"Name?\",\"requestedSchema\":{\"type\":\"object\"}}"
+                    _ => "{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Open?\",\"url\":\"https://example.invalid\",\"elicitationId\":\"url\"}"
+                }
+                frames.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str("question"), move method, move body)?)?)
+            } else if text == "hold" {
                 a.held = .Some(id)
             } else {
                 frames.push(chunk(" $text")?)
