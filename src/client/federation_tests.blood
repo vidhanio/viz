@@ -1,0 +1,709 @@
+namespace viz.client
+
+priv const FED_M1: viz.contract.Machine = viz.contract.Machine { value: 1 }
+priv const FED_M2: viz.contract.Machine = viz.contract.Machine { value: 2 }
+priv const FED_M99: viz.contract.Machine = viz.contract.Machine { value: 99 }
+
+priv const FED_STORE1: viz.contract.StoreId = viz.contract.StoreId { value: 101 }
+priv const FED_STORE2: viz.contract.StoreId = viz.contract.StoreId { value: 202 }
+priv const FED_STORE2_NEW: viz.contract.StoreId = viz.contract.StoreId { value: 299 }
+
+priv fn fed_target(project: u64, thread_id: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project }
+        thread: viz.contract.Thread { value: thread_id }
+    }
+}
+
+priv fn fed_key(machine: viz.contract.Machine, project: u64, thread_id: u64) -> RemoteKey {
+    RemoteKey { machine, target: fed_target(project, thread_id) }
+}
+
+priv fn fed_name(raw: str) -> MachineName {
+    try { MachineName.parse(raw)? } catch {
+        std.Malformed { .. } => MachineName { value: "invalid" }
+    }
+}
+
+priv fn fed_snapshot(
+    machine: viz.contract.Machine,
+    rev: u64,
+    proj_name: str,
+    thread_title: str,
+    turns: Vec<viz.contract.Turn> = [],
+    notices: Vec<viz.contract.NoticeEntry> = [],
+) -> viz.contract.Snapshot {
+    let target = fed_target(1, 1)
+    viz.contract.Snapshot {
+        machine
+        revision: viz.contract.Revision { value: rev }
+        catalog: viz.contract.Catalog {
+            projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: proj_name.clone(), cwd: "/work" }]
+            threads: [viz.contract.Conversation { target, title: thread_title.clone() }]
+        }
+        turns: turns.clone()
+        notices: notices.clone()
+    }
+}
+
+priv fn fed_entry(target: viz.contract.Target, title: str, cursor: u64, text: str) -> viz.contract.Entry {
+    viz.contract.Entry {
+        target
+        project_name: "work"
+        title: title.clone()
+        turn: viz.contract.Revision { value: cursor }
+        entry: viz.contract.EntryPos { value: cursor }
+        cursor: viz.contract.Cursor { value: cursor }
+        kind: .Assistant
+        text: text.clone()
+    }
+}
+
+priv fn fed_setup_pair() -> FederatedClient {
+    let fc = FederatedClient.new()
+    assert(fc.register_machine(FED_M1, fed_name("local"), true, session(1)))
+    assert(fc.register_machine(FED_M2, fed_name("gpu-box"), false, session(2)))
+    assert(fc.observe(fed_snapshot(FED_M1, 1, "local-proj", "Thread One Local")))
+    assert(fc.observe(fed_snapshot(FED_M2, 1, "remote-proj", "Thread One Remote")))
+    fc
+}
+
+test "MachineName parses valid slugs and rejects empty or malformed inputs" {
+    assert(MachineName.parse("local")? == MachineName { value: "local" })
+    assert(MachineName.parse("  gpu-box_01.lan  ")? == MachineName { value: "gpu-box_01.lan" })
+    assert((try MachineName.parse("")).is_err())
+    assert((try MachineName.parse("   ")).is_err())
+    assert((try MachineName.parse("-bad")).is_err())
+    assert((try MachineName.parse(".hidden")).is_err())
+    assert((try MachineName.parse("bad host")).is_err())
+    assert((try MachineName.parse("bad/host")).is_err())
+    assert((try MachineName.parse("bad@host")).is_err())
+    assert((try MachineName.parse(std.text.repeat("a", 65))).is_err())
+}
+
+test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated" {
+    let fc = fed_setup_pair()
+    let k1 = fed_key(FED_M1, 1, 1)
+    let k2 = fed_key(FED_M2, 1, 1)
+    assert(k1 != k2)
+
+    // Registration guards reject duplicate machine, second local, duplicate name, and machine 0.
+    assert(!fc.register_machine(viz.contract.Machine { value: 0 }, fed_name("zero"), false, session(9)))
+    assert(!fc.register_machine(FED_M2, fed_name("dup-id"), false, session(9)))
+    assert(!fc.register_machine(viz.contract.Machine { value: 3 }, fed_name("local"), false, session(9)))
+    assert(!fc.register_machine(viz.contract.Machine { value: 3 }, fed_name("second-local"), true, session(9)))
+
+    // Both Thread 1 entries appear distinctly in visible views with their own machines.
+    let peers = fc.peers()
+    assert(peers.len() == 2 && peers[0].machine == FED_M1 && peers[0].is_local && peers[1].machine == FED_M2 && !peers[1].is_local)
+    let threads = fc.visible_threads()
+    assert(threads.len() == 2)
+    assert(threads[0].key() == k1 && threads[0].is_local && threads[0].conversation.title == "Thread One Local")
+    assert(threads[1].key() == k2 && !threads[1].is_local && threads[1].conversation.title == "Thread One Remote")
+
+    // Unified search while both peers are online merges hits tagged by machine with zero missed machines.
+    let online_p1 = viz.contract.Page {
+        revision: viz.contract.Revision { value: 1 }
+        entries: [fed_entry(fed_target(1, 1), "Thread One Local", 10, "local hit")]
+    }
+    let online_p2 = viz.contract.Page {
+        revision: viz.contract.Revision { value: 1 }
+        entries: [fed_entry(fed_target(1, 1), "Thread One Remote", 25, "remote hit")]
+    }
+    let online_search = fc.merge_search_results([(FED_M1, online_p1), (FED_M2, online_p2)])
+    assert(online_search.missed_machines.is_empty())
+    assert(online_search.hits.len() == 2)
+    assert(online_search.hits[0].key() == k2 && online_search.hits[0].machine_name == fed_name("gpu-box"))
+    assert(online_search.hits[1].key() == k1 && online_search.hits[1].machine_name == fed_name("local"))
+
+    // Unqualified lookup of shared target/thread number is explicitly ambiguous.
+    assert((try fc.resolve_key(.None, fed_target(1, 1))) == .Err(.AmbiguousTarget))
+    let ambiguous_locate = try {
+        let _ = fc.locate_thread("1")?
+        false
+    } catch {
+        RouteError.AmbiguousTarget => true
+        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.MachineIncompatible(_) => false
+        NotFound {} => false
+    }
+    assert(ambiguous_locate)
+    assert(fc.locate_thread("Thread One Remote")? == k2)
+
+    // Commands routed to M1 T1 and M2 T1 carry their exact machine IDs and independent sequences.
+    let c1 = fc.route_send(k1, "hello local")?
+    let c2 = fc.route_send(k2, "hello remote")?
+    let c2_new = fc.route_create(fed_key(FED_M2, 1, 2), "Remote Child")?
+    assert(c1.machine == FED_M1 && c1.target == fed_target(1, 1) && c1.id.session == session(1))
+    assert(c2.machine == FED_M2 && c2.target == fed_target(1, 1) && c2.id.session == session(2))
+    assert(c2_new.machine == FED_M2 && c2_new.target == fed_target(1, 2))
+
+    // Reply for M2 resolves only M2's operation, never M1's.
+    assert(fc.receive(viz.contract.Reply { command: c2.clone(), result: .Accepted(viz.contract.Revision { value: 2 }) }))
+    assert(fc.outcome(FED_M2, c2.id) == .Accepted(viz.contract.Revision { value: 2 }))
+    assert(fc.outcome(FED_M1, c1.id) == .Unknown)
+
+    // Cross-machine link connects (M1, T1) -> (M2, T1) without self-link or collision.
+    assert(fc.link_cross_machine_child(k1, k2)?)
+    assert(fc.children_of(k1) == [k2])
+    assert(fc.parent_of(k2) == .Some(k1))
+    assert(fc.children_of(k2).is_empty())
+    assert(fc.parent_of(k1) == .None)
+    assert(fc.cross_machine_links() == [CrossMachineLink { parent: k1, child: k2 }])
+
+    // Reject duplicate, reverse cycle, self-link, and same-machine links.
+    assert(!fc.link_cross_machine_child(k1, k2)?)
+    assert(!fc.link_cross_machine_child(k2, k1)?)
+    assert(!fc.link_cross_machine_child(k1, k1)?)
+    assert(!fc.link_cross_machine_child(k1, fed_key(FED_M1, 1, 2))?)
+    assert(fc.unlink_cross_machine_child(k2))
+    assert(fc.parent_of(k2) == .None)
+}
+
+test "partitioning Machine 2 hides remote threads, reports missed machine in search, and refuses routing without hitting Machine 1" {
+    let fc = fed_setup_pair()
+    let k1 = fed_key(FED_M1, 1, 1)
+    let k2 = fed_key(FED_M2, 1, 1)
+    assert(fc.link_cross_machine_child(k1, k2)?)
+
+    let c1_before = fc.route_send(k1, "before partition")?
+    assert(c1_before.id.sequence == 1)
+
+    fc.partition(FED_M2, viz.contract.Timestamp { value: 50 }, "ssh link dropped")?
+    assert(fc.peer_status(FED_M2) == .Some(.Partitioned { since: viz.contract.Timestamp { value: 50 }, reason: "ssh link dropped" }))
+
+    // M2 threads & projects are hidden; M1 stays visible and unaffected.
+    let threads = fc.visible_threads()
+    assert(threads.len() == 1 && threads[0].key() == k1)
+    let projects = fc.visible_projects()
+    assert(projects.len() == 1 && projects[0].machine == FED_M1)
+
+    // Routing to partitioned M2 MUST fail MachinePartitioned(M2) and MUST NOT hit M1 T1.
+    assert((try fc.route_send(k2, "must not hit local")) == .Err(.MachinePartitioned(FED_M2)))
+    assert((try fc.route_send(fed_key(FED_M99, 1, 1), "unknown")) == .Err(.UnknownMachine))
+    let c1_after = fc.route_send(k1, "local continues")?
+    assert(c1_after.machine == FED_M1 && c1_after.id.sequence == 2)
+
+    // Late snapshots/updates/replies for partitioned M2 are strictly dropped; online M1 updates apply cleanly.
+    assert(!fc.observe(fed_snapshot(FED_M2, 3, "remote-proj", "stale")))
+    let stale_u2 = viz.contract.Update {
+        machine: FED_M2
+        target: fed_target(1, 1)
+        revision: viz.contract.Revision { value: 2 }
+        turn: .None
+    }
+    assert(!fc.update(stale_u2))
+    let live_u1 = viz.contract.Update {
+        machine: FED_M1
+        target: fed_target(1, 1)
+        revision: viz.contract.Revision { value: 2 }
+        turn: .Some(viz.contract.Turn {
+            target: fed_target(1, 1)
+            id: c1_after.id
+            prompt: "local continues"
+            revision: viz.contract.Revision { value: 2 }
+            accepted_at: viz.contract.Timestamp { value: 51 }
+        })
+    }
+    assert(fc.update(live_u1))
+    assert(fc.outcome(FED_M1, c1_after.id) == .Accepted(viz.contract.Revision { value: 2 }))
+    let .Some(m2_peer) = fc.peer(FED_M2) else { assert(false); return }
+    assert(m2_peer.revision == viz.contract.Revision { value: 1 })
+
+    // Unified search tags online M1 hits, ignores stale M2 pages, and lists M2 in missed_machines.
+    let p1 = viz.contract.Page {
+        revision: viz.contract.Revision { value: 1 }
+        entries: [fed_entry(fed_target(1, 1), "Thread One Local", 10, "local match")]
+    }
+    let stale_p2 = viz.contract.Page {
+        revision: viz.contract.Revision { value: 1 }
+        entries: [fed_entry(fed_target(1, 1), "Thread One Remote", 20, "stale remote")]
+    }
+    let res = fc.merge_search_results([(FED_M1, p1), (FED_M2, stale_p2)])
+    assert(res.hits.len() == 1)
+    assert(res.hits[0].machine == FED_M1 && res.hits[0].entry.text == "local match")
+    assert(res.missed_machines == [FED_M2])
+
+    // Cross-machine link survives the partition cleanly.
+    assert(fc.children_of(k1) == [k2])
+}
+
+test "incompatible peers are refused cleanly without corrupting local state" {
+    let fc = fed_setup_pair()
+    let k1 = fed_key(FED_M1, 1, 1)
+    let k2 = fed_key(FED_M2, 1, 1)
+
+    fc.mark_incompatible(FED_M2, "protocol v2 required")?
+    assert(fc.peer_status(FED_M2) == .Some(.Incompatible { reason: "protocol v2 required" }))
+
+    // Hidden from visible views and listed in missed_machines.
+    assert(fc.visible_threads().len() == 1 && fc.visible_threads()[0].key() == k1)
+    let search_res = fc.merge_search_results([])
+    assert(search_res.missed_machines == [FED_M2])
+
+    // Routing, partition, and reconnect are all refused with MachineIncompatible(M2).
+    assert((try fc.route_send(k2, "nope")) == .Err(.MachineIncompatible(FED_M2)))
+    assert((try fc.partition(FED_M2, viz.contract.Timestamp { value: 60 }, "drop")) == .Err(.MachineIncompatible(FED_M2)))
+    let incomp_reconnect = try {
+        let _ = fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M2, 2, "remote-proj", "T1"))?
+        false
+    } catch {
+        RouteError.MachineIncompatible(m) => m == FED_M2
+        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.AmbiguousTarget => false
+        std.Malformed { .. } => false
+    }
+    assert(incomp_reconnect)
+
+    // Local M1 keeps operating with zero corruption.
+    let c1 = fc.route_send(k1, "local ok")?
+    assert(c1.machine == FED_M1 && c1.id.sequence == 1)
+    assert(fc.observe(fed_snapshot(FED_M1, 2, "local-proj", "Local Updated")))
+    let .Some(m1_peer) = fc.peer(FED_M1) else { assert(false); return }
+    assert(m1_peer.revision == viz.contract.Revision { value: 2 })
+}
+
+test "reconnecting Machine 2 restores authoritative remote state, catches up turns/notices, and handles replacement stores" {
+    let fc = fed_setup_pair()
+    let k1 = fed_key(FED_M1, 1, 1)
+    let k2 = fed_key(FED_M2, 1, 1)
+
+    // Attach initial stores on M1 and M2 and issue in-flight commands before partition.
+    let _ = fc.reconnect(FED_M1, FED_STORE1, fed_snapshot(FED_M1, 1, "local-proj", "Thread One Local"))?
+    let initial_rep = fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M2, 1, "remote-proj", "Thread One Remote"))?
+    assert(!initial_rep.store_replaced && initial_rep.caught_up_revisions == 0)
+    let pending_m2 = fc.route_send(k2, "run tests")?
+    let local_cmd = fc.route_send(k1, "local work")?
+
+    // Partition M2 while remote completes pending_m2 and runs another turn + notice.
+    fc.partition(FED_M2, viz.contract.Timestamp { value: 100 }, "timeout")?
+    assert(fc.visible_threads().len() == 1)
+
+    // Wrong-machine snapshot and regressive snapshot are rejected without clearing Partitioned.
+    let wrong_machine_rejected = try {
+        let _ = fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M1, 5, "wrong", "wrong"))?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.MachineIncompatible(_) | RouteError.AmbiguousTarget => false
+    }
+    assert(wrong_machine_rejected)
+    let regressive_rejected = try {
+        let _ = fc.reconnect(FED_M2, FED_STORE2, fed_snapshot(FED_M2, 0, "remote-proj", "old"))?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.MachineIncompatible(_) | RouteError.AmbiguousTarget => false
+    }
+    assert(regressive_rejected)
+    assert(fc.peer_status(FED_M2) is .Some(.Partitioned { .. }))
+
+    let turn_completed = viz.contract.Turn {
+        target: fed_target(1, 1)
+        status: .Completed
+        output: "all green"
+        id: pending_m2.id
+        prompt: "run tests"
+        revision: viz.contract.Revision { value: 2 }
+        accepted_at: viz.contract.Timestamp { value: 101 }
+    }
+    let turn_extra = viz.contract.Turn {
+        target: fed_target(1, 1)
+        status: .Completed
+        output: "follow-up"
+        id: viz.contract.Operation { session: session(88), sequence: 1 }
+        prompt: "other client"
+        revision: viz.contract.Revision { value: 4 }
+        accepted_at: viz.contract.Timestamp { value: 105 }
+    }
+    let notice = viz.contract.NoticeEntry {
+        target: fed_target(1, 1)
+        severity: "info"
+        title: "build finished"
+        created_at: viz.contract.Timestamp { value: 106 }
+    }
+    let caught_up_snap = fed_snapshot(
+        FED_M2,
+        4,
+        "remote-proj",
+        "Thread One Remote",
+        [turn_completed.clone(), turn_extra.clone()],
+        [notice.clone()],
+    )
+
+    let report = fc.reconnect(FED_M2, FED_STORE2, caught_up_snap)?
+    assert(report.machine == FED_M2)
+    assert(report.previous_revision == viz.contract.Revision { value: 1 })
+    assert(report.current_revision == viz.contract.Revision { value: 4 })
+    assert(!report.store_replaced)
+    assert(report.caught_up_revisions == 3)
+    assert(report.new_turns.len() == 2)
+    assert(report.notices == [notice])
+
+    // Partition cleared, pending op confirmed from authoritative snapshot, M2 visible again, M1 untouched.
+    assert(fc.peer_status(FED_M2) == .Some(.Online))
+    assert(fc.outcome(FED_M2, pending_m2.id) == .Accepted(viz.contract.Revision { value: 2 }))
+    assert(fc.outcome(FED_M1, local_cmd.id) == .Unknown)
+    assert(fc.visible_threads().len() == 2)
+    assert(fc.visible_turns(.Some(k2)).len() == 2)
+    assert(fc.merge_search_results([]).missed_machines.is_empty())
+
+    // Replacement store resets M2 cleanly even at a lower revision without touching M1.
+    fc.partition(FED_M2, viz.contract.Timestamp { value: 200 }, "rebuilt host")?
+    let fresh_snap = fed_snapshot(FED_M2, 2, "rebuilt-proj", "Fresh Remote Thread")
+    let replaced = fc.reconnect(FED_M2, FED_STORE2_NEW, fresh_snap)?
+    assert(replaced.store_replaced)
+    assert(replaced.current_revision == viz.contract.Revision { value: 2 })
+    assert(replaced.caught_up_revisions == 2)
+    let .Some(m2_after) = fc.peer(FED_M2) else { assert(false); return }
+    assert(m2_after.store_id == .Some(FED_STORE2_NEW))
+    assert(fc.outcome(FED_M2, pending_m2.id) == .Unknown)
+    let .Some(m1_after) = fc.peer(FED_M1) else { assert(false); return }
+    assert(m1_after.revision == viz.contract.Revision { value: 1 })
+    assert(m1_after.store_id == .Some(FED_STORE1))
+}
+
+// --- Formal state-space model checking with verify.Model / Sut / ReachTracker / breaks ---
+
+@derive(Copy, Eq, Hash)
+priv enum FedRefStatus {
+    Online
+    Partitioned
+    Incompatible
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FedRouteObs {
+    RoutedM1
+    RoutedM2
+    RefusedPartitioned
+    RefusedIncompatible
+    RefusedUnknown
+    PartitionedM2
+    MarkedIncompatibleM2
+    ReconnectedM2
+    IncompatibleRefusedReconnect
+    LinkedCrossMachine
+    LinkRefusedOffline
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FedModelAct {
+    RouteM1
+    RouteM2
+    RouteUnknown
+    PartitionM2
+    ReconnectM2
+    MarkIncompatibleM2
+    LinkM1ToM2
+}
+
+@derive(Copy, Eq, Hash)
+priv struct FedRefState {
+    priv m1_cmds: u8 = 0
+    priv m2_cmds: u8 = 0
+    priv m2_rev: u8 = 1
+    priv m2_status: FedRefStatus = .Online
+    priv m1_visible: bool = true
+    priv m2_visible: bool = true
+    priv m2_missed: bool = false
+    priv m2_hits: bool = true
+    priv linked: bool = false
+    priv last: Option<FedRouteObs> = .None
+}
+
+priv fn fed_ref_step(s: FedRefState, a: FedModelAct) -> FedRefState {
+    let next = s
+    match a {
+        .RouteM1 => {
+            next.m1_cmds += 1
+            next.last = .Some(.RoutedM1)
+        }
+        .RouteM2 => {
+            match s.m2_status {
+                .Online => {
+                    next.m2_cmds += 1
+                    next.last = .Some(.RoutedM2)
+                }
+                .Partitioned => next.last = .Some(.RefusedPartitioned)
+                .Incompatible => next.last = .Some(.RefusedIncompatible)
+            }
+        }
+        .RouteUnknown => next.last = .Some(.RefusedUnknown)
+        .PartitionM2 => {
+            match s.m2_status {
+                .Incompatible => next.last = .Some(.RefusedIncompatible)
+                .Online | .Partitioned => {
+                    next.m2_status = .Partitioned
+                    next.m2_visible = false
+                    next.m2_missed = true
+                    next.m2_hits = false
+                    next.last = .Some(.PartitionedM2)
+                }
+            }
+        }
+        .ReconnectM2 => {
+            match s.m2_status {
+                .Incompatible => next.last = .Some(.IncompatibleRefusedReconnect)
+                .Online | .Partitioned => {
+                    if next.m2_rev < 2 { next.m2_rev += 1 }
+                    next.m2_status = .Online
+                    next.m2_visible = true
+                    next.m2_missed = false
+                    next.m2_hits = true
+                    next.last = .Some(.ReconnectedM2)
+                }
+            }
+        }
+        .MarkIncompatibleM2 => {
+            next.m2_status = .Incompatible
+            next.m2_visible = false
+            next.m2_missed = true
+            next.m2_hits = false
+            next.last = .Some(.MarkedIncompatibleM2)
+        }
+        .LinkM1ToM2 => {
+            match s.m2_status {
+                .Online => {
+                    next.linked = true
+                    next.last = .Some(.LinkedCrossMachine)
+                }
+                .Partitioned | .Incompatible => next.last = .Some(.LinkRefusedOffline)
+            }
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct FedModel {}
+
+impl verify.Named<FedModelAct> for FedModel {
+    fn action_name(_m: Self, a: FedModelAct) -> str {
+        match a {
+            .RouteM1 => "route_m1"
+            .RouteM2 => "route_m2"
+            .RouteUnknown => "route_unknown"
+            .PartitionM2 => "partition_m2"
+            .ReconnectM2 => "reconnect_m2"
+            .MarkIncompatibleM2 => "mark_incompatible_m2"
+            .LinkM1ToM2 => "link_m1_to_m2"
+        }
+    }
+}
+
+impl verify.Model<FedRefState, FedModelAct> for FedModel {
+    fn init(_m: Self, mut out: Vec<FedRefState>) {
+        out.push(FedRefState {})
+    }
+
+    fn actions(_m: Self, s: FedRefState, mut out: Vec<FedModelAct>) {
+        if s.m1_cmds < 2 { out.push(.RouteM1) }
+        if s.m2_status != .Online || s.m2_cmds < 2 { out.push(.RouteM2) }
+        out.push(.RouteUnknown)
+        if s.m2_status == .Online { out.push(.PartitionM2) }
+        if s.m2_status != .Online || s.m2_rev < 2 { out.push(.ReconnectM2) }
+        if s.m2_status != .Incompatible { out.push(.MarkIncompatibleM2) }
+        if !s.linked { out.push(.LinkM1ToM2) }
+    }
+
+    fn step(_m: Self, s: FedRefState, a: FedModelAct) -> Option<FedRefState> {
+        .Some(fed_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: FedRefState, mut broken: Vec<verify.FailureId>) {
+        if !s.m1_visible {
+            broken.push(verify.FailureId.invariant("isolation", .Custom("local-hidden-by-remote")))
+        }
+        if s.m2_visible != (s.m2_status == .Online) {
+            broken.push(verify.FailureId.invariant("visibility", .Custom("offline-peer-visible")))
+        }
+        if s.m2_missed != (s.m2_status != .Online) || s.m2_hits != (s.m2_status == .Online) {
+            broken.push(verify.FailureId.invariant("search", .Custom("missed-machine-mismatch")))
+        }
+    }
+}
+
+priv struct FedSut {
+    priv fc: FederatedClient
+    priv m1_cmds: u8 = 0
+    priv m2_cmds: u8 = 0
+    priv last: Option<FedRouteObs> = .None
+    priv broken_local_fallback: bool = false
+}
+
+priv fn FedSut.new(broken_local_fallback: bool = false) -> FedSut {
+    FedSut { fc: fed_setup_pair(), broken_local_fallback }
+}
+
+impl verify.Sut<FedRefState, FedModelAct> for FedSut {
+    fn reset(mut sut: Self) {
+        sut.fc = fed_setup_pair()
+        sut.m1_cmds = 0
+        sut.m2_cmds = 0
+        sut.last = .None
+    }
+
+    fn apply(mut sut: Self, a: FedModelAct) fails { verify.Refused } {
+        let k1 = fed_key(FED_M1, 1, 1)
+        let k2 = fed_key(FED_M2, 1, 1)
+        match a {
+            .RouteM1 => {
+                match (try sut.fc.route_send(k1, "m1")) {
+                    .Ok(cmd) => {
+                        if cmd.machine != FED_M1 { fail verify.Refused {} }
+                        sut.m1_cmds += 1
+                        sut.last = .Some(.RoutedM1)
+                    }
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .RouteM2 => {
+                match (try sut.fc.route_send(k2, "m2")) {
+                    .Ok(cmd) => {
+                        if cmd.machine != FED_M2 { fail verify.Refused {} }
+                        sut.m2_cmds += 1
+                        sut.last = .Some(.RoutedM2)
+                    }
+                    .Err(.MachinePartitioned(_)) => {
+                        if sut.broken_local_fallback {
+                            // Mutant: silently route onto same-numbered local thread!
+                            let _ = try sut.fc.route_send(k1, "m2-fallback")
+                            sut.m1_cmds += 1
+                            sut.last = .Some(.RoutedM1)
+                        } else {
+                            sut.last = .Some(.RefusedPartitioned)
+                        }
+                    }
+                    .Err(.MachineIncompatible(_)) => sut.last = .Some(.RefusedIncompatible)
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .RouteUnknown => {
+                match (try sut.fc.route_send(fed_key(FED_M99, 1, 1), "u")) {
+                    .Err(.UnknownMachine) => sut.last = .Some(.RefusedUnknown)
+                    _ => fail verify.Refused {}
+                }
+            }
+            .PartitionM2 => {
+                match (try sut.fc.partition(FED_M2, viz.contract.Timestamp { value: 10 }, "drop")) {
+                    .Ok(_) => sut.last = .Some(.PartitionedM2)
+                    .Err(.MachineIncompatible(_)) => sut.last = .Some(.RefusedIncompatible)
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .ReconnectM2 => {
+                let cur_rev = if sut.fc.peer(FED_M2) is .Some(p) { p.revision.value } else { 1 }
+                let next_rev: u64 = if cur_rev < 2 { cur_rev + 1 } else { 2 }
+                let snap = fed_snapshot(FED_M2, next_rev, "remote-proj", "Thread One Remote")
+                let obs = try {
+                    let _ = sut.fc.reconnect(FED_M2, FED_STORE2, snap)?
+                    FedRouteObs.ReconnectedM2
+                } catch {
+                    RouteError.MachineIncompatible(_) => FedRouteObs.IncompatibleRefusedReconnect
+                    RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.AmbiguousTarget => fail verify.Refused {}
+                    std.Malformed { .. } => fail verify.Refused {}
+                }
+                sut.last = .Some(obs)
+            }
+            .MarkIncompatibleM2 => {
+                match (try sut.fc.mark_incompatible(FED_M2, "bad proto")) {
+                    .Ok(_) => sut.last = .Some(.MarkedIncompatibleM2)
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+            .LinkM1ToM2 => {
+                match (try sut.fc.link_cross_machine_child(k1, k2)) {
+                    .Ok(_) => sut.last = .Some(.LinkedCrossMachine)
+                    .Err(.MachinePartitioned(_)) | .Err(.MachineIncompatible(_)) => sut.last = .Some(.LinkRefusedOffline)
+                    .Err(_) => fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> FedRefState {
+        let k1 = fed_key(FED_M1, 1, 1)
+        let k2 = fed_key(FED_M2, 1, 1)
+        let threads = sut.fc.visible_threads()
+        let m1_visible = false
+        let m2_visible = false
+        for t in threads {
+            if t.key() == k1 { m1_visible = true }
+            if t.key() == k2 { m2_visible = true }
+        }
+
+        let p1 = viz.contract.Page {
+            revision: viz.contract.Revision { value: 1 }
+            entries: [fed_entry(fed_target(1, 1), "Local", 1, "a")]
+        }
+        let p2 = viz.contract.Page {
+            revision: viz.contract.Revision { value: 1 }
+            entries: [fed_entry(fed_target(1, 1), "Remote", 2, "b")]
+        }
+        let search = sut.fc.merge_search_results([(FED_M1, p1), (FED_M2, p2)])
+        let m2_hits = false
+        for h in search.hits {
+            if h.machine == FED_M2 { m2_hits = true }
+        }
+        let m2_missed = search.missed_machines.contains(FED_M2)
+
+        let m2_status: FedRefStatus = match sut.fc.peer_status(FED_M2) {
+            .Some(.Online) => .Online
+            .Some(.Partitioned { .. }) => .Partitioned
+            _ => .Incompatible
+        }
+        let m2_rev: u8 = if sut.fc.peer(FED_M2) is .Some(p) { p.revision.value.to_u8() } else { 0 }
+        let linked = sut.fc.parent_of(k2) == .Some(k1) && sut.fc.children_of(k1) == [k2]
+
+        FedRefState {
+            m1_cmds: sut.m1_cmds
+            m2_cmds: sut.m2_cmds
+            m2_rev
+            m2_status
+            m1_visible
+            m2_visible
+            m2_missed
+            m2_hits
+            linked
+            last: sut.last
+        }
+    }
+}
+
+test "federated client isolation, partition, search, and reconnect conform to reference model" {
+    let sp = verify.spec<FedModel, FedRefState, FedModelAct>(FedModel {})
+    let space = sp.explore(.{ name: "federated_client", deadlock: false })
+    let sut = FedSut.new()
+    sp.conform(space, mut sut, .{ name: "federated_client" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "routed_m1")
+    rt.expect(.Sometimes, "routed_m2")
+    rt.expect(.Sometimes, "refused_partitioned")
+    rt.expect(.Sometimes, "refused_incompatible")
+    rt.expect(.Sometimes, "refused_unknown")
+    rt.expect(.Sometimes, "reconnected_m2")
+    rt.expect(.Sometimes, "incompatible_refused_reconnect")
+    rt.expect(.Sometimes, "linked_cross_machine")
+    rt.expect(.Sometimes, "missed_in_search")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("routed_m1", st.last == .Some(.RoutedM1))
+        let _ = rt.sometimes("routed_m2", st.last == .Some(.RoutedM2))
+        let _ = rt.sometimes("refused_partitioned", st.last == .Some(.RefusedPartitioned))
+        let _ = rt.sometimes("refused_incompatible", st.last == .Some(.RefusedIncompatible))
+        let _ = rt.sometimes("refused_unknown", st.last == .Some(.RefusedUnknown))
+        let _ = rt.sometimes("reconnected_m2", st.last == .Some(.ReconnectedM2) && st.m2_rev == 2)
+        let _ = rt.sometimes("incompatible_refused_reconnect", st.last == .Some(.IncompatibleRefusedReconnect))
+        let _ = rt.sometimes("linked_cross_machine", st.linked && st.m2_status == .Partitioned)
+        let _ = rt.sometimes("missed_in_search", st.m2_missed && !st.m2_hits && st.m1_visible)
+    }
+    rt.assert_all()
+}
+
+test "conformance check catches broken local-fallback routing mutant" {
+    let sp = verify.spec<FedModel, FedRefState, FedModelAct>(FedModel {})
+    let space = sp.explore(.{ name: "federated_client_mutant", deadlock: false })
+    let mutant = FedSut.new(true)
+    let proof = sp.try_conform(space, mut mutant, .{ name: "federated_client_mutant" })
+    verify.breaks("broken_local_fallback", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
