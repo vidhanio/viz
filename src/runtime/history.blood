@@ -10,11 +10,14 @@ fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: u64) needs
     match cmd.intent {
         .Send(text) => {
             let pos = revision * 3
-            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$revision,coalesce(max(entry),0)+1,'prompt',$text,$session,$sequence FROM entries WHERE thread=$thread")?
-            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,'assistant','',session,sequence FROM entries WHERE cursor=$pos")?
-            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,'accepted','',session,sequence FROM entries WHERE cursor=$pos")?
+            let prompt_k = EntryKind.as_str(.Prompt)
+            let assistant_k = EntryKind.as_str(.Assistant)
+            let accepted_k = EntryKind.as_str(.Accepted)
+            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$revision,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
+            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
+            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
         }
-        .Stop(id) => index_progress(mut tx, id, "stopping", "")?
+        .Stop(id) => set_entry_kind(mut tx, id, .Stopping, "")?
         .Edit(.Delete(_)) => {
             let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
         }
@@ -22,16 +25,31 @@ fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: u64) needs
     }
 }
 
-fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: str, body: str) needs { sql.Db } fails { sql.Error } {
-    if stage == "attempted" || stage == "completed" { return }
+priv fn set_entry_kind(mut tx: sql.Tx, id: viz.contract.Operation, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
     let session = "${id.session}"
     let sequence = "${id.sequence}"
-    let n = if stage == "chunk" {
-        tx.exec(sql"UPDATE entries SET body=body||$body WHERE session=$session AND sequence=$sequence AND kind='assistant'")?
-    } else {
-        tx.exec(sql"UPDATE entries SET kind=$stage,body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ('prompt','assistant')")?
-    }
+    let stage = EntryKind.as_str(kind)
+    let prompt_k = EntryKind.as_str(.Prompt)
+    let assistant_k = EntryKind.as_str(.Assistant)
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage,body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")?
     if n != 1 { fail .Decode }
+}
+
+fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: DeliveryStage, body: str) needs { sql.Db } fails { sql.Error } {
+    match stage {
+        .Attempted | .Completed => return
+        .Chunk => {
+            let session = "${id.session}"
+            let sequence = "${id.sequence}"
+            let assistant_k = EntryKind.as_str(.Assistant)
+            let n = tx.exec(sql"UPDATE entries SET body=body||$body WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
+            if n != 1 { fail .Decode }
+        }
+        _ => {
+            let .Some(kind) = DeliveryStage.entry_kind(stage) else { return }
+            set_entry_kind(mut tx, id, kind, body)?
+        }
+    }
 }
 
 @derive(sql.Row)
@@ -46,17 +64,7 @@ priv struct Hit {
 }
 
 priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry fails { sql.Error } {
-    let kind: viz.contract.Kind = match h.kind {
-        "prompt" => .Prompt
-        "assistant" => .Assistant
-        "accepted" => .State(.Accepted)
-        "started" => .State(.Running)
-        "stopping" => .State(.Stopping)
-        "done" => .State(.Completed)
-        "cancelled" => .State(.Cancelled)
-        "interrupted" => .State(.Interrupted)
-        _ => fail .Decode
-    }
+    let kind = EntryKind.to_contract(EntryKind.from_str(h.kind)?)
     for t in c.threads {
         if "${t.target.thread.value}" != h.thread { continue }
         for p in c.projects {
@@ -69,7 +77,7 @@ priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry f
     fail .Decode
 }
 
-fn read_history(path: str, s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { sql.Db } fails { sql.Error } {
     let project = "${q.scope.project.value}"
     let thread = "${q.scope.thread.value}"
     let n = q.limit
@@ -77,27 +85,25 @@ fn read_history(path: str, s: viz.contract.Snapshot, q: viz.contract.Query) -> v
     let end: u64 = if pos == 0 { 9223372036854775807 } else { pos }
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
-    provide { sql.sqlite.Open(path, .{}) } {
-        let hits = if !term.is_empty() {
-            if thread != "0" {
-                sql"SELECT * FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-            } else if project != "0" {
-                sql"SELECT * FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-            } else {
-                sql"SELECT * FROM entries WHERE cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-            }
+    let hits = if !term.is_empty() {
+        if thread != "0" {
+            sql"SELECT * FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+        } else if project != "0" {
+            sql"SELECT * FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         } else {
-            match q.direction {
-                .Before => sql"SELECT * FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
-                .After => sql"SELECT * FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-                .At => sql"SELECT * FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-                .Turn => sql"SELECT * FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            }
+            sql"SELECT * FROM entries WHERE cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         }
-        for i in 0..hits.len() {
-            let j = if term.is_empty() && q.direction == .Before { hits.len() - i - 1 } else { i }
-            page.entries.push(hits[j].entry_value(s.catalog)?)
+    } else {
+        match q.direction {
+            .Before => sql"SELECT * FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
+            .After => sql"SELECT * FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .At => sql"SELECT * FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Turn => sql"SELECT * FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
         }
+    }
+    for i in 0..hits.len() {
+        let j = if term.is_empty() && q.direction == .Before { hits.len() - i - 1 } else { i }
+        page.entries.push(hits[j].entry_value(s.catalog)?)
     }
     page
 }

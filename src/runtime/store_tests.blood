@@ -6,27 +6,32 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("test.db")?
         let machine = viz.contract.Machine { value: 7 }
-        let store = open_store(path, machine)?
         let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
         let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: std.u64.MAX, sequence: 1 }, intent: .Send("Go") }
-        let stale = prepare(store, cmd, 9)?
-        let winner = prepare(store, cmd, 10)?
-        let reply = submit(mut store, move winner, .None)?
-        assert(reply.result == .Refused(.UnknownThread))
-        assert(submit(mut store, move stale, .None)? == reply)
-        let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
-        let plan = prepare(store, create, 11)?
-        assert(submit(mut store, move plan, .None)?.result == .Accepted(1))
-        let restored = open_store(path, machine)?
-        assert(restored.state.version() == 2)
-        let retry = prepare(restored, cmd, 12)?
-        assert(submit(mut restored, move retry, .None)? == reply)
+        let reply = provide { sql.sqlite.Open(path, .{}) } {
+            let store = open_store(false, machine, ".")?
+            let stale = prepare(store, cmd, 9)?
+            let winner = prepare(store, cmd, 10)?
+            let reply = submit(mut store, move winner, .None)?
+            assert(reply.result == .Refused(.UnknownThread))
+            assert(submit(mut store, move stale, .None)? == reply)
+            let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
+            let plan = prepare(store, create, 11)?
+            assert(submit(mut store, move plan, .None)?.result == .Accepted(1))
+            reply
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            let restored = open_store(true, machine, "")?
+            assert(restored.state.version() == 2)
+            let retry = prepare(restored, cmd, 12)?
+            assert(submit(mut restored, move retry, .None)? == reply)
+        }
     }
 }
 
 test "receipt capacity counts refusals and still allows a duplicate or conflict" {
     let machine = viz.contract.Machine { value: 3 }
-    let store = Store { path: "", instance: 1, state: viz.server.State.new(machine) }
+    let store = Store { instance: 1, state: viz.server.State.new(machine) }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
     let cmd = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: 7, sequence: 0 }, intent: .Send("Go") }
     for i in 0..MAX_RECEIPTS {
@@ -47,19 +52,23 @@ test "a stale create must be decided again against the durable winner" {
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
         let machine = viz.contract.Machine { value: 7 }
-        let store = open_store(path, machine)?
         let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
         let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 7, sequence: 1 }, intent: .Create }
-        let stale = prepare(store, cmd, 9)?
-        assert(stale.plan.reply().result == .Accepted(1))
-        cmd.id.session = 8
-        let winner = prepare(store, cmd, 10)?
-        assert(submit(mut store, move winner, .None)?.result == .Accepted(1))
-        assert(submit(mut store, move stale, .None)?.result == .Refused(.AlreadyCreated))
-        let restored = open_store(path, machine)?
-        assert(restored.state.snapshot().targets.contains(cmd.target))
-        assert(restored.state.version() == 2)
-        assert(restored.state.snapshot().revision == 1)
+        provide { sql.sqlite.Open(path, .{}) } {
+            let store = open_store(false, machine, ".")?
+            let stale = prepare(store, cmd, 9)?
+            assert(stale.plan.reply().result == .Accepted(1))
+            cmd.id.session = 8
+            let winner = prepare(store, cmd, 10)?
+            assert(submit(mut store, move winner, .None)?.result == .Accepted(1))
+            assert(submit(mut store, move stale, .None)?.result == .Refused(.AlreadyCreated))
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            let restored = open_store(true, machine, "")?
+            assert(restored.state.snapshot_view().targets.contains(cmd.target))
+            assert(restored.state.version() == 2)
+            assert(restored.state.snapshot_view().revision == 1)
+        }
     }
 }
 
@@ -72,7 +81,111 @@ test "never initialize over an unversioned SQLite database" {
             sql.exec_script("CREATE TABLE head(singleton INTEGER PRIMARY KEY); INSERT INTO head VALUES(1);")?
         }
         let before = std.sys.Fs.read(path)?
-        assert((try open_store(path, viz.contract.Machine { value: 1 })).is_err())
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert((try open_store(true, viz.contract.Machine { value: 1 }, "")).is_err())
+        }
         assert(before == std.sys.Fs.read(path)?)
     }
+}
+
+test "in-memory store persists deliveries, history, and private session bindings without Fs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 9 }
+        let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+        let store = open_store(false, machine, "/work")?
+
+        let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
+        let create_plan = prepare(store, create, 1)?
+        assert(submit(mut store, move create_plan, .None)?.result == .Accepted(1))
+
+        let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Send("hello") }
+        let send_plan = prepare(store, send, 2)?
+        assert(submit(mut store, move send_plan, .None)?.result == .Accepted(2))
+
+        let owner = viz.server.Finished { machine, target, id: send.id }
+        let attempt_plan = store.state.plan_attempt(send.id)?
+        assert(write_store(store, .Delivery(send.id, .Attempted, ""), attempt_plan.version(), .None)?)
+        assert(store.state.commit_delivery(move attempt_plan))
+
+        let secret_session = "secret-session-token"
+        let binding = std.json.encode(Binding {
+            program: "/bin/agent",
+            cwd: "/work",
+            version: 1,
+            session: acp.SessionId { value: secret_session.clone() },
+        })
+        let start_plan = store.state.plan_advance(owner, .Started)?
+        assert(write_store(store, .Delivery(send.id, .Started, binding), start_plan.version(), .None)?)
+        assert(store.state.commit_delivery(move start_plan))
+
+        let chunk_plan = store.state.plan_advance(owner, .Chunk("world"))?
+        assert(write_store(store, .Delivery(send.id, .Chunk, "world"), chunk_plan.version(), .None)?)
+        assert(store.state.commit_delivery(move chunk_plan))
+
+        let done_plan = store.state.plan_advance(owner, .Completed)?
+        assert(write_store(store, .Delivery(send.id, .Done, ""), done_plan.version(), .None)?)
+        assert(store.state.commit_delivery(move done_plan))
+
+        let loaded = previous(target, "/bin/agent", "/work")?
+        assert(loaded.is_some())
+        let .Some(saved) = loaded else { fail sql.Error.Decode }
+        assert(saved.session.value == secret_session)
+        assert(previous(target, "/bin/other", "/work")?.is_none())
+
+        let page = read_history(store.state.snapshot_view(), viz.contract.Query { scope: target, limit: 10 })?
+        assert(page.entries.len() == 3)
+        assert(page.entries[0].kind == .Prompt)
+        assert(page.entries[0].text == "hello")
+        assert(page.entries[1].kind == .Assistant)
+        assert(page.entries[1].text == "world")
+        assert(page.entries[2].kind == .State(.Completed))
+        assert(page.entries[2].text.is_empty())
+        for entry in page.entries {
+            assert(!entry.text.contains(secret_session))
+        }
+
+        let restored = open_store(true, machine, "")?
+        assert(restored.state.version() == store.state.version())
+        assert(restored.state.snapshot_view() == store.state.snapshot_view())
+        assert(restored.state.pending_count() == 0)
+    }
+}
+
+test "DeliveryStage and EntryKind round-trip exhaustively and reject unknown strings" {
+    let stages: Vec<DeliveryStage> = [.Attempted, .Completed, .Started, .Chunk, .Done, .Cancelled, .Interrupted]
+    for stage in stages {
+        assert(DeliveryStage.from_str(DeliveryStage.as_str(stage))? == stage)
+    }
+    assert((try DeliveryStage.from_str("unknown")) is .Err(.Decode))
+
+    let kinds: Vec<EntryKind> = [.Prompt, .Assistant, .Accepted, .Started, .Stopping, .Done, .Cancelled, .Interrupted]
+    for kind in kinds {
+        assert(EntryKind.from_str(EntryKind.as_str(kind))? == kind)
+    }
+    assert((try EntryKind.from_str("bogus")) is .Err(.Decode))
+    assert(DeliveryStage.entry_kind(.Attempted).is_none())
+    assert(DeliveryStage.entry_kind(.Completed).is_none())
+    assert(DeliveryStage.entry_kind(.Chunk).is_none())
+    assert(DeliveryStage.entry_kind(.Started) == .Some(.Started))
+    assert(DeliveryStage.entry_kind(.Done) == .Some(.Done))
+    assert(DeliveryStage.entry_kind(.Cancelled) == .Some(.Cancelled))
+    assert(DeliveryStage.entry_kind(.Interrupted) == .Some(.Interrupted))
+}
+
+test "Delivery.restore rejects unknown stage and out-of-order ordinal" {
+    let machine = viz.contract.Machine { value: 2 }
+    let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let state = viz.server.State.new(machine)
+    let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
+    let p1 = state.decide(create, 1)
+    assert(state.commit(move p1).is_some())
+    let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Send("hi") }
+    let p2 = state.decide(send, 2)
+    assert(state.commit(move p2).is_some())
+
+    let bad_ord = Delivery { ordinal: 99, session: "1", sequence: "2", stage: "attempted", body: "" }
+    assert((try Delivery.restore(bad_ord, mut state)) is .Err(.Decode))
+
+    let bad_stage = Delivery { ordinal: 3, session: "1", sequence: "2", stage: "nope", body: "" }
+    assert((try Delivery.restore(bad_stage, mut state)) is .Err(.Decode))
 }

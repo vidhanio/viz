@@ -4,30 +4,47 @@ priv fn owner(machine: viz.contract.Machine, turn: viz.contract.Turn) -> viz.ser
     viz.server.Finished { machine, target: turn.target, id: turn.id }
 }
 
-priv fn Runtime.recover(mut r: Runtime) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
-    let s = r.snapshot()
-    for turn in s.turns {
-        if r.attempted(turn.id) && (try r.work(turn.id)).is_ok() {
-            r.progress(owner(s.machine, turn), .Interrupted("server restarted, delivery outcome unknown"))?
+priv fn Runtime.recover(mut r: Runtime) needs { sql.Db } fails { Error } {
+    let stuck: Vec<viz.server.Finished> = []
+    {
+        let s = r.snapshot_view()
+        for turn in s.turns {
+            if r.attempted(turn.id) && (try r.work(turn.id)).is_ok() {
+                stuck.push(owner(s.machine, turn))
+            }
         }
+    }
+    for job in stuck {
+        r.progress(job, .Interrupted("server restarted, delivery outcome unknown"))?
     }
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
-    let snapshot = r.snapshot()
-    for target in snapshot.targets {
-        let .Some(id) = r.store.state.next_work(target) else { continue }
-        let work = r.attempt(id)?
+priv struct DispatchJob {
+    priv target: viz.contract.Target
+    priv id: viz.contract.Operation
+    priv cwd: str
+}
+
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
+    let ready: Vec<DispatchJob> = []
+    {
+        let s = r.snapshot_view()
+        for target in s.targets {
+            let .Some(id) = r.store.state.next_work(target) else { continue }
+            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target) })
+        }
+    }
+    for item in ready {
+        let work = r.attempt(item.id)?
         let .Send(prompt) = work.intent else { fail .Unavailable }
-        let job = viz.server.Finished { machine: work.machine, target, id }
+        let job = viz.server.Finished { machine: work.machine, target: item.target, id: item.id }
         let index = workers.len_linear()
         for i in 0..workers.len_linear() {
-            if workers[i].target == target { index = i }
+            if workers[i].target == item.target { index = i }
         }
         if index == workers.len_linear() {
-            let cwd = snapshot.catalog.directory(target)
-            let .Ok(saved) = try previous(r.store, target, program, cwd) else { fail .Storage }
-            let .Ok(worker) = try Worker.launch(target, program, cwd, version, move saved) else {
+            let .Ok(saved) = try previous(item.target, program, item.cwd) else { fail .Storage }
+            let .Ok(worker) = try Worker.launch(item.target, program, item.cwd, version, move saved) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
                 continue
             }
@@ -41,24 +58,29 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str,
     }
 }
 
-priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
-    let snapshot = r.snapshot()
+priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
     let count = workers.len_linear()
     for n in 0..count {
         // Visit each original slot in reverse, including when one is retired.
         let index = count - 1 - n
         let active = workers[index].active
         let dest = workers[index].target
-        if active.is_none() && (!snapshot.targets.contains(dest) || snapshot.catalog.directory(dest) != workers[index].cwd) {
+        let retire = false
+        let turn: Option<viz.contract.Turn> = .None
+        {
+            let s = r.snapshot_view()
+            if active.is_none() && (!s.targets.contains(dest) || s.catalog.directory(dest) != workers[index].cwd) {
+                retire = true
+            } else if active is .Some(job) {
+                for item in s.turns {
+                    if item.id == job.id { turn = .Some(item.clone()) }
+                }
+            }
+        }
+        if retire {
             let .Ok(retired) = try workers.swap_remove(index) else { fail .Unavailable }
             Worker.close(move retired)
             continue
-        }
-        let turn: Option<viz.contract.Turn> = .None
-        if active is .Some(job) {
-            for item in snapshot.turns {
-                if item.id == job.id { turn = .Some(item.clone()) }
-            }
         }
         let failure = ""
         let event = try {
@@ -118,17 +140,8 @@ fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
     cfg.validate()?
 }
 
-pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let settings = load_settings(config)?
-    let program = settings.program
-    let version = settings.version
-    let watch = std.sys.Signals.open([.Term, .Int])?
-    defer std.sys.Signals.close(move watch)?
-    if !std.sys.Fs.exists(state)? {
-        std.sys.Fs.make_dir_all(std.path.parent(state) ?? ".")?
-        std.sys.Fs.create_dir_mode(state, 0o700)?
-    }
-    let r = Runtime.start(std.path.join(state, "viz.db"), std.path.join(state, "viz.sock"), viz.contract.Machine { value: 1 })?
+priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, program: str, version: acp.Version) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 })?
     defer Runtime.close(move r)?
     r.listener.polling()?
     r.recover()?
@@ -147,9 +160,42 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std
             if r.stopped { fail .Storage }
         }
         let now = std.sys.Clock.now()
-        r.drive(mut workers, now)?
-        r.dispatch(mut workers, program, version, now)?
+        if !workers.is_empty_linear() {
+            r.drive(mut workers, now)?
+        }
+        if r.pending_count() > 0 {
+            r.dispatch(mut workers, program, version, now)?
+        }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let settings = load_settings(config)?
+    let program = settings.program
+    let version = settings.version
+    let watch = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move watch)?
+    if !std.sys.Fs.exists(state)? {
+        std.sys.Fs.make_dir_all(std.path.parent(state) ?? ".")?
+        std.sys.Fs.create_dir_mode(state, 0o700)?
+    }
+    let db_path = std.path.join(state, "viz.db")
+    let sock_path = std.path.join(state, "viz.sock")
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            serve_loop(lock, sock_path, watch, program, version)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        _ => fail .Storage
     }
 }
 

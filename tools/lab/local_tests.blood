@@ -5,12 +5,12 @@ priv linear struct Local {
     priv id: u64
 }
 
-priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
+priv fn pump(mut server: viz.runtime.LocalRuntime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
     if !server.step(peer.id, now)? { fail .OutOfOrder }
     peer.link.receive(mut client)?
 }
 
-priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.client.Client) -> Local needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
+priv fn connect(mut server: viz.runtime.LocalRuntime, socket: str, mut client: viz.client.Client) -> Local needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
     let link = viz.connection.Connection.open(socket)?
     errdefer viz.connection.Connection.close(move link, mut client)
     let id = server.accept()?
@@ -41,8 +41,8 @@ test "retry-after-lost-reply over Unix and SQLite" {
         let alice = viz.client.Client.new(t.alice, machine)
         let bob = viz.client.Client.new(t.bob, machine)
         let _ = {
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let b = connect(mut server, socket, mut bob)?
             defer detach(move b, mut bob)
             let create = alice.create(target)
@@ -97,8 +97,8 @@ test "retry-after-lost-reply over Unix and SQLite" {
             assert(alice.snapshot().turns[1].prompt == "Go")
             assert(alice.snapshot() == bob.snapshot())
         }
-        let server = viz.runtime.Runtime.start(path, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let fresh = viz.client.Client.new(33, machine)
         let c = connect(mut server, socket, mut fresh)?
         defer detach(move c, mut fresh)
@@ -125,8 +125,8 @@ test "SQLite rollback, committed before publication and published before reply" 
             let create = alice.create(target)
             let cmd = alice.send(target, "Go")
             let _ = {
-                let server = viz.runtime.Runtime.start(path, socket, machine)?
-                defer viz.runtime.Runtime.close(move server)?
+                let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+                defer viz.runtime.LocalRuntime.close(move server)?
                 let a = connect(mut server, socket, mut alice)?
                 defer detach(move a, mut alice)
                 a.link.submit(create)?
@@ -151,8 +151,8 @@ test "SQLite rollback, committed before publication and published before reply" 
                 assert(closed)
             }
             assert(alice.outcome(cmd.id) == .Unknown)
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let expected: u64 = if fault == .BeforeCommit { 0 } else { 1 }
             assert(server.snapshot().turns.len() == expected)
             assert(server.pending_count() == expected)
@@ -202,8 +202,8 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
         let create = alice.create(target)
         let cmd = alice.send(target, "Go")
         let _ = {
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let id = {
                 let a = connect(mut server, socket, mut alice)?
                 defer detach(move a, mut alice)
@@ -225,16 +225,16 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
             assert(server.attempt(cmd.id)? == cmd)
         }
         let _ = {
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             assert(server.pending_count() == 1)
             assert(server.attempted(cmd.id))
             assert(server.work(cmd.id)? == cmd)
             assert((try server.attempt(cmd.id)).is_err())
             server.finish(viz.server.Finished { machine, target, id: cmd.id })?
         }
-        let server = viz.runtime.Runtime.start(path, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let a = connect(mut server, socket, mut alice)?
         defer detach(move a, mut alice)
         a.link.submit(alice.retry(cmd.id)?)?
@@ -251,8 +251,8 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
         defer std.r#test.TempDir.close(move dir)?
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 1 }
-        let server = viz.runtime.Runtime.start(dir.join("db")?, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(dir.join("db")?, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let target = thread_target(atlas("lag", []), 1)
         let alice = viz.client.Client.new(1, machine)
         let bob = viz.client.Client.new(2, machine)
@@ -304,8 +304,8 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
         let alice = viz.client.Client.new(1, machine)
         let cmd = alice.create(thread_target(atlas("replacement", []), 1))
         let _ = {
-            let server = viz.runtime.Runtime.start(dir.join("original")?, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(dir.join("original")?, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let old = viz.connection.Connection.open(socket, viz.transport.VERSION + 1)?
             defer viz.connection.Connection.close(move old, mut alice)
             let id = server.accept()?
@@ -330,8 +330,8 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
             ok.link.submit(cmd)?
             assert(server.step(ok.id, 1)?)
         }
-        let replacement = viz.runtime.Runtime.start(dir.join("new")?, socket, machine)?
-        defer viz.runtime.Runtime.close(move replacement)?
+        let replacement = viz.runtime.LocalRuntime.start(dir.join("new")?, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move replacement)?
         let link = viz.connection.Connection.open(socket)?
         defer viz.connection.Connection.close(move link, mut alice)
         let id = replacement.accept()?
@@ -361,12 +361,12 @@ test "writer exclusion precedes bind even for another live socket" {
         let identity = std.sys.Fs.lstat(other)?.file_id()
         let machine = viz.contract.Machine { value: 5 }
         let _ = {
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let original = std.sys.Fs.lstat(socket)?.file_id()
             for name in [socket.clone(), other.clone(), dir.join("unused")?] {
                 let locked = try {
-                    let second = viz.runtime.Runtime.start(path, name, machine)?
+                    let second = viz.runtime.LocalRuntime.start(path, name, machine)?
                     second.close()?
                     false
                 } catch {
@@ -386,7 +386,7 @@ test "writer exclusion precedes bind even for another live socket" {
         }
         assert(!std.sys.Fs.exists(socket)?)
         let refused = try {
-            let third = viz.runtime.Runtime.start(path, other, machine)?
+            let third = viz.runtime.LocalRuntime.start(path, other, machine)?
             third.close()?
             false
         } catch {
@@ -407,8 +407,8 @@ test "a full pending queue stays readable and retries still resolve" {
         defer std.r#test.TempDir.close(move dir)?
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 1 }
-        let server = viz.runtime.Runtime.start(dir.join("db")?, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(dir.join("db")?, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let target = thread_target(atlas("full", []), 1)
         let alice = viz.client.Client.new(5, machine)
         let create = alice.create(target)
@@ -457,8 +457,8 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
         defer std.r#test.TempDir.close(move dir)?
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 1 }
-        let server = viz.runtime.Runtime.start(dir.join("db")?, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(dir.join("db")?, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let t = viz.client.thread(1)
         let a = viz.client.local(5)
         let peer = connect(mut server, socket, mut a)?
@@ -518,8 +518,8 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
         let scope = viz.client.destination(2, 0)
         let search = viz.client.search(viz.client.destination(0, 0), "match")?
         let deletion = {
-            let server = viz.runtime.Runtime.start(path, socket, machine)?
-            defer viz.runtime.Runtime.close(move server)?
+            let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+            defer viz.runtime.LocalRuntime.close(move server)?
             let a = connect(mut server, socket, mut alice)?
             defer detach(move a, mut alice)
             let b = connect(mut server, socket, mut bob)?
@@ -560,8 +560,8 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
             cmd
         }
         let old = bob.reading().to_owned()
-        let server = viz.runtime.Runtime.start(path, socket, machine)?
-        defer viz.runtime.Runtime.close(move server)?
+        let server = viz.runtime.LocalRuntime.start(path, socket, machine)?
+        defer viz.runtime.LocalRuntime.close(move server)?
         let a = connect(mut server, socket, mut alice)?
         defer detach(move a, mut alice)
         let b = connect(mut server, socket, mut bob)?

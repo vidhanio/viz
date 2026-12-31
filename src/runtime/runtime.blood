@@ -6,25 +6,47 @@ pub enum Error { Locked, Interrupted, Stale, Storage, Unavailable }
 @derive(Copy, Eq)
 pub enum Fault { None, BeforeCommit, AfterCommit, BeforeReply }
 
-pub linear struct Runtime {
+// Held before SQLite is opened or the socket is bound, and released last.
+pub linear struct StoreLock {
     priv lock: std.sys.Fs.Lock
+    priv existed: bool
+}
+
+pub fn StoreLock.acquire(path: str) -> StoreLock needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .Locked }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let existed = std.sys.Fs.exists(path)?
+    StoreLock { lock, existed }
+}
+
+pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
+    let StoreLock { lock: inner, .. } = move lock
+    std.sys.Fs.Lock.release(move inner)
+}
+
+pub linear struct Runtime {
     priv store: Store
     priv listener: viz.transport.Listener
     priv stopped: bool = false
 }
 
-// No socket operation until this process owns the store.
-pub fn Runtime.start(path: str, socket: str, machine: viz.contract.Machine) -> Runtime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
-    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .Locked }
-    errdefer std.sys.Fs.Lock.release(move lock)
-    let .Ok(store) = try open_store(path, machine) else { fail .Storage }
+// No socket operation until this process owns the store lock and has opened
+// the persistent SQLite connection under it. Teardown order must be:
+// Runtime.close, exit the sql.sqlite.Open provide block, then StoreLock.release.
+pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+    let cwd = if lock.existed {
+        ""
+    } else {
+        let .Ok(resolved) = try std.sys.Fs.resolve(".") else { fail .Storage }
+        resolved
+    }
+    let .Ok(store) = try open_store(lock.existed, machine, cwd) else { fail .Storage }
     let listener = viz.transport.Listener.bind(socket)?
-    Runtime { lock, store, listener }
+    Runtime { store, listener }
 }
 
 pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
-    let Runtime { lock, listener, .. } = move r
-    defer std.sys.Fs.Lock.release(move lock)
+    let Runtime { listener, .. } = move r
     listener.close()?
 }
 
@@ -35,6 +57,10 @@ pub fn Runtime.accept(mut r: Runtime) -> u64 needs { std.sys.Unix, std.sys.Net }
 
 pub fn Runtime.snapshot(r: Runtime) -> viz.contract.Snapshot {
     r.store.state.snapshot()
+}
+
+pub fn Runtime.snapshot_view(r: Runtime) -> view viz.contract.Snapshot from { r } {
+    r.store.state.snapshot_view()
 }
 
 pub fn Runtime.work(r: Runtime, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
@@ -49,38 +75,36 @@ pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
     r.store.state.attempted(id)
 }
 
-priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: str, body: str, move next: viz.server.State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: DeliveryStage, body: str, move plan: viz.server.DeliveryPlan) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let changed = try {
-        write_store(r.store, .Delivery(id, stage.clone(), body.clone()), r.store.state.version(), .None)?
+        write_store(r.store, .Delivery(id, stage, body.clone()), plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
-        e => fail .Storage
+        _ => fail .Storage
     }
     if !changed { fail .Stale }
-    r.store.state = move next
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
     r.stopped = false
 }
 
-pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let next = r.store.state.clone()
-    let .Ok(work) = try next.attempt(id) else { fail .Unavailable }
-    r.delivery(id, "attempted", "", move next)?
+pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { sql.Db } fails { Error } {
+    let .Ok(plan) = try r.store.state.plan_attempt(id) else { fail .Unavailable }
+    let .Some(work) = plan.command() else { fail .Unavailable }
+    r.delivery(id, .Attempted, "", move plan)?
     work
 }
 
-pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let next = r.store.state.clone()
-    next.finish(done)
-    if next.version() == r.store.state.version() { fail .Unavailable }
-    r.delivery(done.id, "completed", "", move next)?
+pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { sql.Db } fails { Error } {
+    let .Ok(plan) = try r.store.state.plan_finish(done) else { fail .Unavailable }
+    r.delivery(done.id, .Completed, "", move plan)?
 }
 
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id)? else { return false }
@@ -90,20 +114,20 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
                 r.listener.write(id, .Incompatible)?
                 fail viz.transport.Error.Incompatible
             }
-            .Welcome(r.snapshot().machine, r.store.instance)
+            .Welcome(r.snapshot_view().machine, r.store.instance)
         }
         .Read(q) => {
             if !r.store.state.allows(q) {
                 r.listener.write(id, .Limit)?
                 return true
             }
-            let .Ok(page) = try read_history(r.store.path, r.snapshot(), q) else {
+            let .Ok(page) = try read_history(r.snapshot_view(), q) else {
                 fail .Storage
             }
             .Page(page)
         }
         .Subscribe => .Snapshot(r.snapshot())
-        .Next => r.listener.next(id, r.snapshot())?
+        .Next => r.listener.next(id, r.snapshot_view())?
         .Submit(cmd) => {
             let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd)) else {
                 r.listener.write(id, .Limit)?
@@ -115,7 +139,7 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
             } catch {
                 Error.Interrupted => fail .Interrupted
                 Error.Stale => fail .Stale
-                e => fail .Storage
+                _ => fail .Storage
             }
             if fault == .BeforeReply { fail .Interrupted }
             r.stopped = false
@@ -126,21 +150,20 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
     true
 }
 
-pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { sql.Db } fails { Error } {
     r.record_progress(owner, change, "")?
 }
 
-fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let next = r.store.state.clone()
-    if (try next.advance(owner, change)).is_err() { fail .Unavailable }
+fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: str) needs { sql.Db } fails { Error } {
+    let .Ok(plan) = try r.store.state.plan_advance(owner, change) else { fail .Unavailable }
     let (stage, body) = match change {
-        .Started => ("started", binding.clone())
-        .Chunk(text) => ("chunk", text.clone())
-        .Completed => ("done", "")
-        .Cancelled => ("cancelled", "")
-        .Interrupted(reason) => ("interrupted", reason.clone())
+        .Started => (DeliveryStage.Started, binding.clone())
+        .Chunk(text) => (DeliveryStage.Chunk, text.clone())
+        .Completed => (DeliveryStage.Done, "")
+        .Cancelled => (DeliveryStage.Cancelled, "")
+        .Interrupted(reason) => (DeliveryStage.Interrupted, reason.clone())
     }
-    r.delivery(owner.id, stage, body, move next)?
+    r.delivery(owner.id, stage, body, move plan)?
 }
 
 priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {

@@ -1,0 +1,133 @@
+namespace viz.runtime
+
+// Scoped adapter for callers (such as tools/lab) whose package boundary
+// intentionally omits direct sql / sql.sqlite dependencies.
+// Production serve() and Runtime itself hold one persistent sql.sqlite.Open.
+pub linear struct LocalRuntime {
+    priv lock: StoreLock
+    priv path: str
+    priv runtime: Runtime
+}
+
+priv fn open_local_db(path: str, lock: StoreLock, socket: str, machine: viz.contract.Machine) -> Runtime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+    try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            Runtime.open(lock, socket, machine)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
+        _ => fail .Storage
+    }
+}
+
+pub fn LocalRuntime.start(path: str, socket: str, machine: viz.contract.Machine) -> LocalRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+    let lock = StoreLock.acquire(path)?
+    errdefer StoreLock.release(move lock)
+    let runtime = open_local_db(path, lock, socket, machine)?
+    LocalRuntime { lock, path: path.clone(), runtime }
+}
+
+pub fn LocalRuntime.close(move local: LocalRuntime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let LocalRuntime { lock, runtime, .. } = move local
+    defer StoreLock.release(move lock)
+    Runtime.close(move runtime)?
+}
+
+pub fn LocalRuntime.accept(mut local: LocalRuntime) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    local.runtime.accept()?
+}
+
+pub fn LocalRuntime.snapshot(local: LocalRuntime) -> viz.contract.Snapshot {
+    local.runtime.snapshot()
+}
+
+pub fn LocalRuntime.snapshot_view(local: LocalRuntime) -> view viz.contract.Snapshot from { local } {
+    local.runtime.snapshot_view()
+}
+
+pub fn LocalRuntime.work(local: LocalRuntime, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    local.runtime.work(id)?
+}
+
+pub fn LocalRuntime.pending_count(local: LocalRuntime) -> u64 {
+    local.runtime.pending_count()
+}
+
+pub fn LocalRuntime.attempted(local: LocalRuntime, id: viz.contract.Operation) -> bool {
+    local.runtime.attempted(id)
+}
+
+pub fn LocalRuntime.attempt(mut local: LocalRuntime, id: viz.contract.Operation) -> viz.contract.Command needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    try {
+        provide { sql.sqlite.Open(local.path, .{}) } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            local.runtime.attempt(id)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        _ => fail .Storage
+    }
+}
+
+pub fn LocalRuntime.finish(mut local: LocalRuntime, done: viz.server.Finished) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    try {
+        provide { sql.sqlite.Open(local.path, .{}) } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            local.runtime.finish(done)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        _ => fail .Storage
+    }
+}
+
+pub fn LocalRuntime.progress(mut local: LocalRuntime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    try {
+        provide { sql.sqlite.Open(local.path, .{}) } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            local.runtime.progress(owner, change)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        _ => fail .Storage
+    }
+}
+
+pub fn LocalRuntime.step(mut local: LocalRuntime, id: u64, now: u64, fault: Fault = .None) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, viz.transport.Error } {
+    try {
+        provide { sql.sqlite.Open(local.path, .{}) } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            local.runtime.step(id, now, fault)?
+        }
+    } catch {
+        Error.Locked => fail .Locked
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        Error.Storage => fail .Storage
+        Error.Unavailable => fail .Unavailable
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        viz.transport.Error.Closed => fail viz.transport.Error.Closed
+        viz.transport.Error.Limit => fail viz.transport.Error.Limit
+        viz.transport.Error.Busy => fail viz.transport.Error.Busy
+        viz.transport.Error.Incompatible => fail viz.transport.Error.Incompatible
+        viz.transport.Error.OutOfOrder => fail viz.transport.Error.OutOfOrder
+        _ => fail .Storage
+    }
+}
