@@ -1,0 +1,94 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct Project {
+    priv project: u64
+    priv lead: u64
+    priv name: str
+    priv cwd: str
+}
+
+@derive(std.Json)
+priv struct Thread {
+    priv project: u64
+    priv thread: u64
+    priv title: str
+    priv parent: u64
+    priv archived: bool
+    priv cwd: str
+    priv inherits: bool
+}
+
+@derive(std.Json)
+priv struct Removal {
+    priv confirm: str
+    priv projects: Vec<Project>
+    priv conversations: Vec<Thread>
+    priv effect: str
+}
+
+priv fn describe(c: viz.client.Client, args: Vec<str>) -> str fails { NotFound } {
+    let project = args[0] == "project"
+    let action = args[1]
+    let scope = if args.len() > 2 { c.locate(args[2], project || action == "tree")? } else { viz.client.destination(0, 0) }
+    let projects: Vec<Project> = []
+    let threads: Vec<Thread> = []
+    let catalog = c.snapshot().catalog
+    for p in catalog.projects {
+        if scope.project.value != 0 && scope.project != p.id { continue }
+        projects.push(Project { project: p.id.value, lead: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() })
+    }
+    for t in catalog.threads {
+        if scope.project.value != 0 && !scope.includes(t.target) { continue }
+        threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
+            parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+    }
+    if action == "delete" {
+        if !project { projects.clear() }
+        return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations: threads,
+            effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
+    }
+    if project { return std.json.encode(projects) }
+    std.json.encode(threads)
+}
+
+fn catalog_command(args: Vec<str>, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let project = args[0] == "project"
+    let action = args[1]
+    match action {
+        "list" | "show" | "tree" => std.sys.Stdio.write_out("${describe(c, args)?}\n")?
+        "create" => {
+            let id = number(args[2])?
+            let cmd = c.new_project(id, args[3], args[4])
+            link.perform(mut c, cmd)?
+            std.sys.Stdio.write_out("$id\n")?
+        }
+        "start" => {
+            let id = number(args[2])?
+            let p = c.locate(args[3], true)?
+            let parent: u64 = if args.len() == 6 { c.locate(args[5])?.thread.value } else { 0 }
+            let cmd = c.start(viz.client.destination(p.project.value, id), args[4], parent)
+            link.perform(mut c, cmd)?
+            std.sys.Stdio.write_out("$id\n")?
+        }
+        _ => {
+            let t = c.locate(args[2], project)?
+            let cmd = match action {
+                "rename" => c.rename(t, args[3])
+                "move" => c.relocate(t, if !project && args[3] == "inherit" { "" } else { args[3].clone() })
+                "archive" => c.archive(t)
+                "restore" => c.restore(t)
+                "delete" => {
+                    if args.len() == 3 {
+                        std.sys.Stdio.write_out("${describe(c, args)?}\n")?
+                        return
+                    }
+                    if args[4] != c.review_key(t) { fail .Refused }
+                    c.remove(t)
+                }
+                _ => fail NotFound {}
+            }
+            link.perform(mut c, cmd)?
+        }
+    }
+}

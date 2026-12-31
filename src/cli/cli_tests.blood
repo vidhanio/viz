@@ -4,3 +4,11 @@ test "help only works on its own" {
     assert(parse(["--help"]) is .Help)
     assert(parse(["--help", "other"]) is .Unavailable(_))
 }
+
+test "delete requires an explicit confirmation operand and page directions have distinct shapes" {
+    assert(parse(["project", "delete", "2"]) is .Task)
+    assert(parse(["project", "delete", "2", "--confirm"]) is .Unavailable(_))
+    assert(parse(["thread", "delete", "2", "--other", "key"]) is .Unavailable(_))
+    assert(parse(["page", "1", "after", "9"]) is .Unavailable(_))
+    assert(parse(["page", "1", "after", "9", "10"]) is .Task)
+}

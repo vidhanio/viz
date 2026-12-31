@@ -1,6 +1,8 @@
 namespace viz.server
 
 priv fn check_name(name: str) fails { viz.contract.Refusal } {
+    let number: Option<u64> = try std.num.parse_u64(name)
+    if number.is_some() { fail .Invalid }
     if name.trim().is_empty() || name.len() > 128 || name.contains("\0") { fail .Invalid }
 }
 

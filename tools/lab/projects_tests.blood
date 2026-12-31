@@ -60,3 +60,19 @@ test "delete-with-clear-consequences" {
     assert(b.snapshot().targets.is_empty())
     assert(apply_command(mut s, mut b, a.new_project(1, "again", "/a"))? == .Refused(.AlreadyCreated))
 }
+
+test "a duplicate title never picks a prompt destination, even if archived" {
+    let a = viz.client.local(1)
+    let b = viz.client.local(2)
+    let s = viz.server.State.new(a.snapshot().machine)
+    b.observe(s.snapshot())
+    let first = viz.client.thread(1)
+    let second = viz.client.thread(2)
+    assert(apply_command(mut s, mut b, a.start(first, "shared"))? == .Accepted(1))
+    assert(apply_command(mut s, mut b, a.start(second, "1"))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.start(second, "shared"))? == .Accepted(2))
+    assert(apply_command(mut s, mut b, a.archive(second))? == .Accepted(3))
+    assert((try b.locate("shared")).is_err())
+    assert(b.locate("2")? == second)
+    assert(b.locate("1")? == first)
+}

@@ -31,3 +31,31 @@ pub fn Client.restore(mut c: Client, target: viz.contract.Target) -> viz.contrac
 pub fn Client.remove(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
     c.issue(target, .Edit(.Delete(c.view.revision)))
 }
+
+// Resolve once against an observed catalog, then address the stable identity.
+// Include archived conversations in the ambiguity check.
+pub fn Client.locate(c: Client, key: str, project: bool = false) -> viz.contract.Target fails { NotFound } {
+    let found = destination(0, 0)
+    if project {
+        for p in c.view.catalog.projects {
+            if key == "${p.id.value}" || key == p.name {
+                if found.project.value != 0 { fail NotFound {} }
+                found = destination(p.id.value, 0)
+            }
+        }
+    } else {
+        for t in c.view.catalog.threads {
+            if key == "${t.target.thread.value}" || key == t.title {
+                if found.project.value != 0 { fail NotFound {} }
+                found = t.target
+            }
+        }
+    }
+    if found.project.value == 0 { fail NotFound {} }
+    found
+}
+
+pub fn Client.review_key(c: Client, target: viz.contract.Target) -> str {
+    let instance = c.instance ?? 0
+    "$instance-${c.view.revision}-${target.project.value}-${target.thread.value}"
+}

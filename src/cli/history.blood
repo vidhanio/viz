@@ -1,0 +1,118 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct Entry {
+    priv project: u64
+    priv name: str
+    priv thread: u64
+    priv title: str
+    priv turn: u64
+    priv entry: u64
+    priv cursor: u64
+    priv kind: str
+    priv text: str
+}
+
+priv fn entries(c: viz.client.Client) -> Vec<Entry> {
+    let result: Vec<Entry> = []
+    for e in c.reading().entries {
+        let kind = match e.kind {
+            .Prompt => "prompt"
+            .Assistant => "assistant"
+            .State(.Accepted) => "accepted"
+            .State(.Running) => "running"
+            .State(.Stopping) => "stopping"
+            .State(.Completed) => "completed"
+            .State(.Cancelled) => "cancelled"
+            .State(.Interrupted) => "interrupted"
+        }
+        result.push(Entry { project: e.target.project.value, name: e.project_name.clone(), thread: e.target.thread.value,
+            title: e.title.clone(), turn: e.turn, entry: e.entry, cursor: e.cursor, kind, text: e.text.clone() })
+    }
+    result
+}
+
+fn read_command(args: Vec<str>, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let query = if args[0] == "search" {
+        let scoped = args.len() == 4 || args.len() == 7
+        let scope = if scoped { c.locate(args[3], args[2] == "project")? } else { viz.client.destination(0, 0) }
+        let i: u64 = if scoped { 4 } else { 2 }
+        if args.len() == i { viz.client.search(scope, args[1])? }
+        else { viz.client.search(scope, args[1], number(args[i + 1])?, number(args[i + 2])?)? }
+    } else {
+        let t = c.locate(args[1])?
+        match args[2] {
+            "latest" => viz.client.page(t, .Before, 0, number(args[3])?)
+            "before" => viz.client.page(t, .Before, number(args[3])?, number(args[4])?)
+            "after" => viz.client.page(t, .After, number(args[3])?, number(args[4])?)
+            "at" => viz.client.page(t, .At, number(args[3])?, number(args[4])?)
+            _ => fail NotFound {}
+        }
+    }
+    link.read(mut c, query)?
+    std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+}
+
+// Fix the final entry before walking forward so a busy conversation cannot
+// extend a history invocation indefinitely.
+fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key)?
+    link.read(mut c, viz.client.page(t, .Before, 0, 1))?
+    if c.reading().entries.is_empty() { return }
+    let last = c.reading().entries[0].entry
+    let cursor: u64 = 0
+    while cursor < last {
+        link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(48, last - cursor)))?
+        if c.reading().entries.is_empty() { fail .Lost }
+        for e in entries(c) {
+            match e.kind {
+                "prompt" => std.sys.Stdio.write_out("> ${e.text}\n")?
+                "assistant" => std.sys.Stdio.write_out("${e.text}\n")?
+                _ => {
+                    std.sys.Stdio.write_out("[${e.kind}]\n")?
+                    if !e.text.is_empty() { std.sys.Stdio.write_out("${e.text}\n")? }
+                }
+            }
+            cursor = e.entry
+        }
+    }
+}
+
+fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key)?
+    let cmd = c.send(t, prompt)
+    link.perform(mut c, cmd)?
+    if detach { return 0 }
+    let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
+    let offset: u64 = 0
+    loop {
+        if link.refresh(mut c)? == .Idle {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        link.read(mut c, viz.client.page(t, .Turn, turn, 3))?
+        let page = c.reading()
+        if page.entries.len() != 3 { fail .Lost }
+        let output = page.entries[1].text
+        if output.len() > offset {
+            std.sys.Stdio.write_out(output[offset..output.len()])?
+            offset = output.len()
+        }
+        match page.entries[2].kind {
+            .State(.Accepted) | .State(.Running) | .State(.Stopping) => {}
+            .State(.Completed) => {
+                std.sys.Stdio.write_out("\n")?
+                return 0
+            }
+            .State(.Cancelled) => {
+                std.sys.Stdio.eprintln("turn cancelled")
+                return 5
+            }
+            .State(.Interrupted) => {
+                std.sys.Stdio.eprintln("turn interrupted: ${page.entries[2].text}")
+                return 6
+            }
+            _ => fail .Lost
+        }
+    }
+}

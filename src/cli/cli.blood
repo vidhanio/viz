@@ -1,114 +1,109 @@
 namespace viz.cli
 
-priv const HELP: str = """
-viz — a persistent workspace for coding agents
-
-Usage: viz --help
-       viz server run
-       viz create THREAD
-       viz send THREAD PROMPT [--detach]
-       viz stop THREAD
-       viz history THREAD
-
-THREAD is a positive decimal number. Send follows the answer by default.
-Leave with Ctrl-C to detach. Stop requests cancellation of a running turn.
+// Each line describes one accepted shape. Uppercase words are operands.
+priv const USAGE: str = """
+server run
+project create ID NAME DIRECTORY
+project list
+project show PROJECT
+project rename PROJECT NAME
+project move PROJECT DIRECTORY
+project delete PROJECT
+project delete PROJECT --confirm KEY
+thread start ID PROJECT TITLE
+thread start ID PROJECT TITLE PARENT
+thread list
+thread tree PROJECT
+thread show THREAD
+thread rename THREAD TITLE
+thread move THREAD DIRECTORY
+thread archive THREAD
+thread restore THREAD
+thread delete THREAD
+thread delete THREAD --confirm KEY
+create ID
+send THREAD PROMPT
+send THREAD PROMPT --detach
+stop THREAD
+history THREAD
+page THREAD latest LIMIT
+page THREAD before ENTRY LIMIT
+page THREAD after ENTRY LIMIT
+page THREAD at ENTRY LIMIT
+search TERM
+search TERM before CURSOR LIMIT
+search TERM thread THREAD
+search TERM thread THREAD before CURSOR LIMIT
+search TERM project PROJECT
+search TERM project PROJECT before CURSOR LIMIT
 """
+
+priv fn help() -> str {
+    let text = "viz — a persistent workspace for coding agents\n\nUsage: viz --help\n"
+    for line in USAGE.lines() { text.push("       viz $line\n") }
+    text.push("\nUse positive IDs or unique exact names. Directories must be absolute.\n")
+    text.push("Thread move accepts inherit. Delete previews the scope and confirmation key.\n")
+    text.push("Send follows by default. Ctrl-C detaches. Use --stdin as PROMPT to read stdin.\n")
+    text
+}
 
 priv enum Command {
     Help
     Unavailable(str)
-    Create(u64)
-    Send(u64, str, bool)
-    Stop(u64)
-    History(u64)
+    Task
 }
 
 priv fn parse(args: Vec<str>) -> Command {
     if args.is_empty() { return .Unavailable("viz") }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Help }
-    if args.len() >= 2 {
-        let value: Option<u64> = try std.num.parse_u64(args[1])
-        if value is .Some(n) {
-            if n > 0 && args.len() == 2 {
-                if args[0] == "create" { return .Create(n) }
-                if args[0] == "stop" { return .Stop(n) }
-                if args[0] == "history" { return .History(n) }
-            }
-            if n > 0 && args[0] == "send" && (args.len() == 3 || (args.len() == 4 && args[3] == "--detach")) {
-                if !args[2].is_empty() { return .Send(n, args[2].clone(), args.len() == 4) }
-            }
+    for line in USAGE.lines() {
+        let words = line.split(" ")
+        if args.len() != words.len() { continue }
+        let ok = true
+        for i in 0..words.len() {
+            let word = words[i]
+            if args[i].is_empty() || (word == std.text.ascii_lower_str(word) && args[i] != word) { ok = false }
         }
+        if ok { return .Task }
     }
     .Unavailable("viz ${args[0]}")
 }
 
-priv fn execute(command: Command, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
+fn number(text: str) -> u64 fails { NotFound } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = n else { fail NotFound {} }
+    if value == 0 { fail NotFound {} }
+    value
+}
+
+priv fn execute(args: Vec<str>, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let _ = link.exchange(mut client)?
-    match command {
-        .Create(n) => {
+    let _ = link.refresh(mut client)?
+    match args[0] {
+        "project" | "thread" => catalog_command(args, mut link, mut client)?
+        "create" => {
+            let n = number(args[1])?
             let cmd = client.create(viz.client.thread(n))
             link.perform(mut client, cmd)?
             std.sys.Stdio.write_out("$n\n")?
         }
-        .Stop(n) => {
-            let _ = link.refresh(mut client)?
-            let .Ok(cmd) = try client.stop(viz.client.thread(n)) else { fail .Refused }
+        "stop" => {
+            let t = client.locate(args[1])?
+            let .Ok(cmd) = try client.stop(t) else { fail .Refused }
             link.perform(mut client, cmd)?
         }
-        .History(n) => {
-            let _ = link.refresh(mut client)?
-            let target = viz.client.thread(n)
-            if !client.snapshot().targets.contains(target) { fail .Refused }
-            for turn in client.snapshot().turns {
-                if turn.target != target { continue }
-                let status = match turn.status {
-                    .Accepted => "accepted"
-                    .Running => "running"
-                    .Stopping => "stopping"
-                    .Completed => "completed"
-                    .Cancelled => "cancelled"
-                    .Interrupted => "interrupted"
-                }
-                std.sys.Stdio.write_out("> ${turn.prompt}\n${turn.output}\n[$status]\n")?
-                if !turn.diagnostic.is_empty() { std.sys.Stdio.write_out("${turn.diagnostic}\n")? }
-            }
+        "history" => history(args[1], mut link, mut client)?
+        "page" | "search" => read_command(args, mut link, mut client)?
+        "send" => {
+            let prompt = if args[2] == "--stdin" {
+                let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
+                let .Some(text) = value else { fail .Refused }
+                if text.is_empty() { fail .Refused }
+                text.clone()
+            } else { args[2].clone() }
+            return follow(args[1], prompt, args.len() == 4, mut link, mut client)?
         }
-        .Send(n, prompt, detach) => {
-            let cmd = client.send(viz.client.thread(n), prompt)
-            link.perform(mut client, cmd)?
-            if detach { return 0 }
-            let offset: u64 = 0
-            loop {
-                let delivery = link.refresh(mut client)?
-                if delivery == .Idle {
-                    std.sys.Clock.sleep(std.time.millis(10))
-                    continue
-                }
-                for turn in client.snapshot().turns {
-                    if turn.id != cmd.id { continue }
-                    if turn.output.len() > offset {
-                        std.sys.Stdio.write_out(turn.output[offset..turn.output.len()])?
-                        offset = turn.output.len()
-                    }
-                    match turn.status {
-                        .Accepted | .Running | .Stopping => {}
-                        .Completed => {
-                            std.sys.Stdio.write_out("\n")?
-                            return 0
-                        }
-                        .Cancelled => {
-                            std.sys.Stdio.eprintln("turn cancelled")
-                            return 5
-                        }
-                        .Interrupted => {
-                            std.sys.Stdio.eprintln("turn interrupted: ${turn.diagnostic}")
-                            return 6
-                        }
-                    }
-                }
-            }
-        }
-        .Help | .Unavailable(_) => return 2
+        _ => return 2
     }
     0
 }
@@ -116,7 +111,7 @@ priv fn execute(command: Command, mut link: viz.connection.Connection, mut clien
 pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let command = parse(args)
     if command is .Help {
-        std.sys.Stdio.write_out(HELP)?
+        std.sys.Stdio.write_out(help())?
         return 0
     }
     if command is .Unavailable(name) {
@@ -131,7 +126,11 @@ pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net
         return 4
     }
     defer viz.connection.Connection.close(move link, mut client)
-    try { execute(command, mut link, mut client)? } catch {
+    try { execute(args, mut link, mut client)? } catch {
+        NotFound {} => {
+            std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
+            3
+        }
         viz.connection.Failure.Lost => {
             std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
             4
