@@ -1,0 +1,164 @@
+namespace acp
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct ConfigId { pub value: str }
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct MethodId { pub value: str }
+
+@derive(Eq)
+pub enum Setting { Id(str), Boolean(bool) }
+
+pub enum Control {
+    Options(str)
+    Set(ConfigId, Setting)
+    Mode(str)
+    Title(str)
+    CancelTool(ToolId)
+    CancelTerminal(TerminalId)
+    Login(MethodId)
+    Logout
+    AuthStatus
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Offers {
+    pub config_options: Vec<std.json.Value> = []
+    pub available_commands: Vec<Command> = []
+    pub modes: Option<std.json.Value>
+}
+
+@derive(Eq, std.Json)
+pub struct AuthStatus { pub state: str, pub accounts: Vec<std.json.Value> = [] }
+
+@derive(Eq)
+pub enum Outcome {
+    Options(Offers)
+    Configured(Vec<std.json.Value>)
+    ModeSet
+    TitleSet(str)
+    ToolCancelled
+    TerminalCancelled
+    LoggedIn
+    LoggedOut
+    Status(AuthStatus)
+    Steered(SteeringResult)
+}
+
+@derive(Copy)
+priv enum Action { Options, Config, Mode, Title, Tool, Terminal, Login, Logout, Status, Steering }
+
+priv struct Pending { priv id: RequestId, priv action: Action }
+
+fn Client.side_call(mut c: Client, method: str, params: str, action: Action) -> Call fails { Error } {
+    if c.side.is_some() { fail .Busy }
+    let frame = c.encode(method, params)?
+    let id = RequestId { value: c.serial }
+    c.side = .Some(Pending { id, action })
+    Call { id, frame }
+}
+
+pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error } {
+    if !(c.phase is .Ready | .Idle | .Inserted | .Working) { fail .Busy }
+    let modern = c.capabilities.version == .V2
+    let session = std.json.encode(c.session)
+    match operation {
+        .Login(method) => {
+            if method.value.len() > 512 { fail .Limit }
+            let id = std.json.encode(method)
+            c.side_call(if modern { "auth/login" } else { "authenticate" }, "{\"methodId\":$id}", .Login)?
+        }
+        .Logout => {
+            if !c.capabilities.logout { fail .Unsupported }
+            c.side_call(if modern { "auth/logout" } else { "logout" }, "{}", .Logout)?
+        }
+        .AuthStatus => {
+            if !c.capabilities.auth_status { fail .Unsupported }
+            c.side_call("auth/status", "{}", .Status)?
+        }
+        .Options(cwd) => {
+            if !c.capabilities.options { fail .Unsupported }
+            if cwd.len() > 4096 || !cwd.starts_with("/") { fail .Malformed }
+            let path = std.json.encode(cwd)
+            let params = if c.session.is_empty() { "{\"cwd\":$path}" } else { "{\"cwd\":$path,\"sessionId\":$session}" }
+            c.side_call("session/options", params, .Options)?
+        }
+        _ if c.session.is_empty() => fail .Busy
+        .Title(text) => {
+            if !c.capabilities.title { fail .Unsupported }
+            if text.len() > MAX_INPUT { fail .Limit }
+            let title = std.json.encode(text)
+            c.side_call("session/set_title", "{\"sessionId\":$session,\"title\":$title}", .Title)?
+        }
+        .Mode(mode) => {
+            if modern { fail .Unsupported }
+            if mode.len() > 512 { fail .Limit }
+            let id = std.json.encode(mode)
+            c.side_call("session/set_mode", "{\"sessionId\":$session,\"modeId\":$id}", .Mode)?
+        }
+        .Set(key, setting) => {
+            if key.value.len() > 512 { fail .Limit }
+            let id = std.json.encode(key)
+            let (tag, value) = match setting {
+                .Boolean(on) => ("\"type\":\"boolean\",", "$on")
+                .Id(choice) => {
+                    if choice.len() > MAX_INPUT { fail .Limit }
+                    (if modern { "\"type\":\"id\"," } else { "" }, std.json.encode(choice))
+                }
+            }
+            c.side_call("session/set_config_option", "{\"sessionId\":$session,\"configId\":$id,$tag\"value\":$value}", .Config)?
+        }
+        .CancelTool(tool) => {
+            if !modern { fail .Unsupported }
+            if tool.value.len() > 512 { fail .Limit }
+            let id = std.json.encode(tool)
+            c.side_call("tool_call/cancel", "{\"sessionId\":$session,\"toolCallId\":$id}", .Tool)?
+        }
+        .CancelTerminal(terminal) => {
+            if !modern { fail .Unsupported }
+            if terminal.value.len() > 512 { fail .Limit }
+            let id = std.json.encode(terminal)
+            c.side_call("terminal/cancel", "{\"sessionId\":$session,\"terminalId\":$id}", .Terminal)?
+        }
+    }
+}
+
+fn Action.decode(action: Action, value: std.json.Cursor) -> Outcome fails { Error, std.json.Bad } {
+    if value.kind()? != .Object { fail .Malformed }
+    match action {
+        .Options => .Options(value.decode<Offers>()?)
+        .Config => .Configured(value.field("configOptions")?.decode<Vec<std.json.Value>>()?)
+        .Mode => .ModeSet
+        .Title => .TitleSet(value.field("title")?.as_str()?)
+        .Tool => .ToolCancelled
+        .Terminal => .TerminalCancelled
+        .Login => .LoggedIn
+        .Logout => .LoggedOut
+        .Status => .Status(value.decode<AuthStatus>()?)
+        .Steering => .Steered(match value.field("outcome")?.as_str()? {
+            "injected" => .Injected
+            "startedNewTurn" => .Started
+            other => .Other(other.clone())
+        })
+    }
+}
+
+pub fn Client.outstanding(c: Client) -> Option<RequestId> {
+    if c.phase is .Negotiating(_) | .Listing | .Closing | .Deleting | .Opening(_) | .Working {
+        return .Some(RequestId { value: c.primary })
+    }
+    .None
+}
+
+/// RPC cancellation is advisory. Continue matching the eventual response.
+pub fn Client.cancel_request(c: Client, id: RequestId) -> str fails { Error } {
+    let side = c.side is .Some(p) && p.id == id
+    if !side && c.outstanding() != .Some(id) { fail .Mismatch }
+    let key = id.value
+    let .Ok(note) = try jsonrpc.Notification.with_params_raw("$$/cancel_request", "{\"requestId\":$key}") else { fail .Malformed }
+    let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
+    frame
+}

@@ -13,6 +13,12 @@ pub struct Capabilities {
     pub image: bool = false
     pub audio: bool = false
     pub embedded_context: bool = false
+    pub auth_status: bool = false
+    pub logout: bool = false
+    pub additional_directories: bool = false
+    pub system_prompt: bool = false
+    pub mcp_http: bool = false
+    pub mcp_sse: bool = false
     pub steering: bool = false
 }
 
@@ -50,6 +56,18 @@ priv fn negotiate(value: std.json.Cursor, offered: Version) -> Capabilities fail
     let agent = if modern { value.field("capabilities")? } else { value.opt_field("agentCapabilities")? ?? empty }
     if modern && !marker(agent, "session")? { fail .Unsupported }
     let session = if modern { agent.field("session")? } else { agent.opt_field("sessionCapabilities")? ?? empty }
+    if agent.opt_field("auth")? is .Some(auth) {
+        caps.auth_status = marker(auth, "status")?
+        caps.logout = modern || marker(auth, "logout")?
+    }
+    caps.additional_directories = marker(session, "additionalDirectories")?
+    caps.system_prompt = marker(session, "systemPrompt")?
+    if modern {
+        if session.opt_field("mcp")? is .Some(mcp) { caps.mcp_http = marker(mcp, "http")? }
+    } else if agent.opt_field("mcpCapabilities")? is .Some(mcp) {
+        caps.mcp_http = mcp.bool_or("http", false)?
+        caps.mcp_sse = mcp.bool_or("sse", false)?
+    }
     caps.load = !modern && agent.bool_or("loadSession", false)?
     caps.resume = modern || marker(session, "resume")?
     caps.list = modern || marker(session, "list")?

@@ -24,6 +24,8 @@ pub enum Stop { Complete, Cancelled, MaxTokens, MaxTurnRequests, Refusal, Failed
 @derive(Eq)
 pub enum Event {
     Ready(Capabilities)
+    Controlled(RequestId, Outcome)
+    AuthChanged(AuthStatus)
     Listed(Page)
     Closed
     Deleted
@@ -60,6 +62,9 @@ pub struct Client {
     priv phase: Phase = .Fresh
     priv pending: Vec<Inquiry> = []
     priv sequence: u64 = 0
+    priv primary: i64 = 0
+    priv side: Option<Pending> = .None
+    pub offers: Offers = Offers { modes: .None }
     priv serial: i64 = 0
     priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
     pub last_message: Option<MessageId> = .None
@@ -70,13 +75,20 @@ pub struct Client {
 }
 
 fn Client.request(mut c: Client, method: str, params: str, move phase: Phase) -> str fails { Error } {
+    if c.side.is_some() { fail .Busy }
+    let frame = c.encode(method, params)?
+    c.primary = c.serial
+    c.phase = move phase
+    frame
+}
+
+fn Client.encode(mut c: Client, method: str, params: str) -> str fails { Error } {
     if c.serial >= 9007199254740991 { fail .Limit }
     let id = jsonrpc.Id.int(c.serial + 1)
     let .Ok(req) = try jsonrpc.Request.with_params_raw(move id, method.clone(), params.clone()) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_request(req) else { fail .Malformed }
     if frame.len() > MAX_FRAME { fail .Limit }
     c.serial += 1
-    c.phase = move phase
     frame
 }
 
@@ -120,11 +132,12 @@ pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
 }
 
 pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
-    if request.value != c.serial || !(c.phase is .Working | .Inserted) { fail .Mismatch }
+    if request.value != c.primary || !(c.phase is .Working | .Inserted) { fail .Mismatch }
     if c.cancelling { fail .Busy }
     let id = std.json.encode(c.session)
     let .Ok(note) = try jsonrpc.Notification.with_params_raw("session/cancel", "{\"sessionId\":$id}") else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
+    c.pending.clear()
     c.cancelling = true
     frame
 }
@@ -137,6 +150,7 @@ fn decline(id: jsonrpc.Id) -> str fails { Error } {
 
 pub fn Client.disconnect(mut c: Client) -> Error {
     c.pending.clear()
+    c.side = .None
     c.phase = .Closed
     .Transport
 }
@@ -187,6 +201,8 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         .Opening(old) => {
             let session = if old is .Some(saved) { saved.clone() } else { SessionId { value: value.field("sessionId")?.as_str()? } }
             if session.value.is_empty() || session.value.len() > 512 { fail .Malformed }
+            if value.opt_str("sessionId")? is .Some(actual) && actual != session.value { fail .Mismatch }
+            c.offers = value.decode<Offers>()?
             c.session = session.value.clone()
             c.phase = .Idle
             .Opened(session)
@@ -234,11 +250,25 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
 priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {
     match msg {
         .Response { response } => {
-            if response.id.as_i64() != .Some(c.serial) || !(c.phase is .Negotiating(_) | .Listing | .Closing | .Deleting | .Opening(_) | .Working) { fail .Mismatch }
+            if c.side is .Some(p) && response.id.as_i64() == .Some(p.id.value) {
+                let .Result { raw } = response.outcome else {
+                    c.side = .None
+                    if response.error() is .Some(err) && err.code == -32800 { fail .Cancelled }
+                    fail .Refused
+                }
+                let result = p.action.decode(std.json.Cursor.new(raw))?
+                let id = p.id
+                c.side = .None
+                return .Controlled(id, result)
+            }
+            let .Some(id) = c.outstanding() else { fail .Mismatch }
+            if response.id.as_i64() != .Some(id.value) { fail .Mismatch }
             let .Result { raw } = response.outcome else {
+                c.pending.clear()
                 c.phase = .Closed
                 if response.error() is .Some(err) {
                     if err.code == -32800 { fail .Cancelled }
+                    if err.code == -32022 { fail .Unsupported }
                 }
                 fail .Refused
             }
@@ -246,6 +276,7 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
         }
         .Notification { notification } => {
             let raw = notification.params.clone() ?? "{}"
+            if notification.method == "auth/status_update" { return .AuthChanged(std.json.decode<AuthStatus>(raw)?) }
             if notification.method == "session/update" { return c.update(raw)? }
             if notification.method == "$$/cancel_request" { return c.withdraw(raw)? }
             if notification.method == "elicitation/complete" { return .ElicitationComplete(std.json.Cursor.new(raw).field("elicitationId")?.as_str()?) }

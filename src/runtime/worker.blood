@@ -171,7 +171,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             let reply = w.protocol.respond(q.ticket, .Decline)?
             w.queue(reply)?
         }
-        .Withdrawn(_) | .ElicitationComplete(_) => {}
+        .Controlled(_, _) | .AuthChanged(_) | .Withdrawn(_) | .ElicitationComplete(_) => {}
         .Stream(_) | .Background(_) | .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     .None

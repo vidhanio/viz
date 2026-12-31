@@ -56,7 +56,8 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
             scope = .Some(.Session(SessionId { value: id.clone() }))
         } else {
             let id = p.field("requestId")?.as_i64()?
-            if request.method != "elicitation/create" || id != c.serial || c.phase is .Fresh | .Idle | .Ready | .Inserted || p.opt_field("toolCallId")?.is_some() { fail .Mismatch }
+            let side = c.side is .Some(other) && other.id.value == id
+            if request.method != "elicitation/create" || (!side && c.outstanding() != .Some(RequestId { value: id })) || p.opt_field("toolCallId")?.is_some() { fail .Mismatch }
             scope = .Some(.Request(RequestId { value: id }))
         }
     }
