@@ -1,0 +1,6 @@
+namespace viz.cli
+
+test "help only works on its own" {
+    assert(parse(["--help"]) is .Help)
+    assert(parse(["--help", "other"]) is .Unavailable(_))
+}

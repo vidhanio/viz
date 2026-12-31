@@ -1,8 +1,0 @@
-namespace viz.daemon
-
-/// A picture of one colour, as PNG. Two pixels wide for each one in height.
-pub fn picture(high: u32, colour: [u8; 4]) -> Vec<u8> fails { image.Error } {
-    let pixels: Vec<u8> = []
-    for _ in 0..2 * high * high { for part in colour { pixels.push(part) } }
-    image.png_encode(image.Image { w: 2 * high, h: high, pixels })?
-}

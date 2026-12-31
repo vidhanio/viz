@@ -1,8 +1,0 @@
-namespace viz.command
-
-test "a question comes before a failure, and a failure before work that goes on" {
-    assert exit_of([.Completed, .New]) == 0
-    assert exit_of([.Completed, .Running]) == WORKING
-    assert exit_of([.Running, .Interrupted]) == FAILED && exit_of([.Cancelled]) == FAILED
-    assert exit_of([.Failed, .Asking]) == ASKING
-}

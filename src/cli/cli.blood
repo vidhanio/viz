@@ -1,0 +1,34 @@
+namespace viz.cli
+
+priv const HELP: str = "viz — a persistent workspace for coding agents\n\nUsage: viz --help\n\nOnly help is available in this headless build.\n"
+
+priv enum Command {
+    Help
+    Unavailable(str)
+}
+
+priv fn parse(args: Vec<str>) -> Command {
+    if args.is_empty() {
+        return .Unavailable("viz")
+    }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return .Help
+    }
+    if args[0] == "server" && args.len() > 1 {
+        return .Unavailable("viz server ${args[1]}")
+    }
+    .Unavailable("viz ${args[0]}")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match parse(args) {
+        .Help => {
+            std.sys.Stdio.write_out(HELP)?
+            0
+        }
+        .Unavailable(command) => {
+            std.sys.Stdio.eprintln("$command is unavailable in this build")
+            2
+        }
+    }
+}

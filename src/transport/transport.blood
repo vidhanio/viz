@@ -1,0 +1,4 @@
+namespace viz.transport
+
+@derive(Copy)
+pub struct Frame {}

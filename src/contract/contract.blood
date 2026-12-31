@@ -1,0 +1,4 @@
+namespace viz.contract
+
+@derive(Copy, Eq)
+pub struct Snapshot {}

@@ -1,0 +1,6 @@
+namespace viz.server
+
+@derive(Copy)
+pub struct State {
+    pub snapshot: viz.contract.Snapshot
+}

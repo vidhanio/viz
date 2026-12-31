@@ -9,7 +9,7 @@
 let
   cfg = config.programs.viz;
   format = pkgs.formats.toml { };
-  # Only settings trigger a daemon restart; a theme change is picked up by clients.
+  # Only settings trigger a server restart; a theme change is picked up by clients.
   generated = format.generate "viz-config.toml" cfg.settings;
   settings = cfg.settings // lib.optionalAttrs (cfg.theme != null) { inherit (cfg) theme; };
   slots = map (digit: "base0${digit}") (lib.stringToCharacters "0123456789ABCDEF");
@@ -26,7 +26,7 @@ in
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.viz;
       defaultText = lib.literalExpression "viz.packages.\${system}.viz";
-      description = "The viz daemon and command line tools.";
+      description = "The viz server and command line tools.";
     };
     stateDirectory = lib.mkOption {
       type = lib.types.str;
@@ -72,7 +72,7 @@ in
       default = if stylix then lib.getAttrs slots config.lib.stylix.colors.withHashtag else null;
       defaultText = lib.literalMD "the Stylix scheme when Stylix is on, otherwise viz's own colours";
       description = ''
-        A Base16 scheme for every viz client. It is written into config.toml as [theme], and changing it doesn't restart the daemon.
+        A Base16 scheme for every viz client. It is written into config.toml as [theme], and changing it doesn't restart the server.
       '';
     };
     environmentFile = lib.mkOption {
@@ -83,7 +83,7 @@ in
     server.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Start the viz daemon at login as a systemd user service.";
+      description = "Start the viz server at login as a systemd user service.";
     };
   };
 
@@ -119,7 +119,7 @@ in
       Service = {
         Type = "notify-reload";
         NotifyAccess = "main";
-        ExecStart = "${lib.getExe cfg.package} daemon run";
+        ExecStart = "${lib.getExe cfg.package} server run";
         Environment = lib.mapAttrsToList (key: value: "${key}=${value}") env;
         WatchdogSec = "60s";
         TimeoutStartSec = "90s";

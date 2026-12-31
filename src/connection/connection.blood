@@ -1,0 +1,4 @@
+namespace viz.connection
+
+@derive(Copy)
+pub struct Connection {}

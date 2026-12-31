@@ -1,0 +1,10 @@
+Package {
+    name: "lab"
+    entry: "lab.main"
+    caps: []
+    deps: [
+        Dep { name: "viz.server" }
+        Dep { name: "viz.client" }
+        Dep { name: "viz.contract" }
+    ]
+}

@@ -1,0 +1,4 @@
+namespace viz.runtime
+
+@derive(Copy)
+pub struct Runtime {}

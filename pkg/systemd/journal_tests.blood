@@ -1,8 +1,0 @@
-namespace systemd
-
-test "format_journal_line emits syslog priority prefix and flattens newlines" {
-    let line = format_journal_line(.Warn, "viz.daemon", "line1\nline2", [.Str("why", "a\nb"), .Int("turns", 3)])
-    assert line == "<4>viz.daemon: line1 line2  why=a b  turns=3"
-    let err_line = format_journal_line(.Error, "viz.turn", "failed", [])
-    assert err_line == "<3>viz.turn: failed"
-}

@@ -1,0 +1,9 @@
+Package {
+    name: "viz.runtime"
+    caps: []
+    deps: [
+        Dep { name: "viz.server" }
+        Dep { name: "viz.contract" }
+        Dep { name: "viz.transport" }
+    ]
+}

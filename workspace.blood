@@ -1,14 +1,14 @@
-/// viz, and the libraries it needed that know nothing about it.
 Workspace {
     members: [
-        ".", "pkg/acp", "pkg/discord", "pkg/systemd", "tools/*",
-        "vendor/abi", "vendor/ansi", "vendor/color", "vendor/fuzzy", "vendor/gpu", "vendor/html", "vendor/http",
-        "vendor/image", "vendor/md", "vendor/mermaid", "vendor/motion", "vendor/pty", "vendor/regex", "vendor/schedule", "vendor/svg", "vendor/terminal", "vendor/tls", "vendor/tls/io", "vendor/tui",
-        "vendor/ui", "vendor/ui/app", "vendor/ui/authority", "vendor/ui/doc",
-        "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/terminal", "vendor/ui/tokens",
-        "vendor/verify", "vendor/vt", "vendor/xml",
-    ]
-    grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+        ".",
+        "src/contract",
+        "src/server",
+        "src/client",
+        "src/transport",
+        "src/runtime",
+        "src/connection",
+        "src/cli",
+        "tools/lab",
+        "vendor/verify",
     ]
 }

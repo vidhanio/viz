@@ -1,0 +1,7 @@
+namespace viz
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        viz.cli.run(std.os.args())?
+    }
+}

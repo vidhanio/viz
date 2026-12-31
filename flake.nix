@@ -1,5 +1,5 @@
 {
-  description = "viz: a persistent terminal workspace for coding agents";
+  description = "viz: a persistent workspace for coding agents";
 
   inputs = {
     blood-nix.url = "github:grisetio/blood-nix";
@@ -36,7 +36,6 @@
         }:
         let
           blood = inputs.blood-nix.lib.${system};
-          blood-ui = inputs.blood-nix.packages.${system}.blood-ui;
           blood-src = inputs.blood-nix.packages.${system}.blood.source;
           blood-pkgs = import ./nix/blood-pkgs.nix;
         in
@@ -44,25 +43,20 @@
           packages = {
             viz = pkgs.callPackage ./nix/viz.nix {
               inherit (blood) buildBloodPackage;
-              inherit blood-ui blood-src;
+              inherit blood-src;
             };
             default = self'.packages.viz;
           };
 
           checks.viz = self'.packages.viz;
 
-          # The Blood that package.lock pins, with Git, Clang, LLD and native UI libraries.
           devShells.default = blood.mkDevShell {
             src = ./.;
             seedDeps = false;
-            buildInputs = [ blood-ui ];
             packages = [
               config.treefmt.build.wrapper
               pkgs.just
-              pkgs.llvm # llvm-symbolizer, for the sanitizers
-              pkgs.resvg
-              pkgs.sqlite
-              pkgs.tmux
+              pkgs.python3
             ];
             shellHook = ''
               # Stage matching upstream Blood packages into gitignored `vendor/*` (see nix/blood-pkgs.nix).
@@ -73,6 +67,7 @@
             '';
           };
 
+          treefmt.projectRootFile = "flake.nix";
           treefmt.programs = {
             nixfmt.enable = true;
             statix.enable = true;

@@ -1,0 +1,68 @@
+"""Check Blood's resolved workspace edges. blood check enforces actual imports."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+
+ALLOWED = {
+    "viz.contract": set(),
+    "viz.server": {"viz.contract"},
+    "viz.client": {"viz.contract"},
+    "viz.transport": {"viz.contract"},
+    "viz.runtime": {"viz.server", "viz.contract", "viz.transport"},
+    "viz.connection": {"viz.client", "viz.contract", "viz.transport"},
+    "viz.cli": {"viz.client", "viz.connection"},
+    "viz": {"viz.runtime", "viz.cli"},
+}
+ALLOWED["lab"] = set(ALLOWED) - {"viz"}
+ALLOWED["verify"] = set()
+PURE = {"viz.contract", "viz.client", "viz.server"}
+
+paths = {name: Path("src", name.removeprefix("viz.")) for name in ALLOWED}
+paths.update(viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
+
+# Require explicit membership so a new package cannot silently skip review.
+workspace = re.sub(r"//[^\n]*", "", Path("workspace.blood").read_text())
+members = set(re.findall(r'"([^"]+)"', workspace))
+if members != set(map(str, paths.values())):
+    raise SystemExit("workspace.blood members disagree with the package policy")
+
+for root in map(Path, ("app", "src", "tools")):
+    for manifest in root.rglob("package.blood"):
+        if manifest.parent not in paths.values():
+            raise SystemExit(f"{manifest}: unexpected package")
+
+# Checking every allowed node closes the graph transitively, including test edges.
+# verify's own upstream tests are outside our test targets.
+for name, path in paths.items():
+    info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name]))
+    if info["source"] != {"kind": "workspace", "path": str(path)}:
+        raise SystemExit(f"{name}: expected workspace member at {path}")
+    forbidden = set(info["deps"]) - ALLOWED[name]
+    forbidden |= set(info.get("test_deps", [])) - ALLOWED[name] - {"verify"}
+    if forbidden:
+        raise SystemExit(f"{name}: forbidden dependencies: {sorted(forbidden)}")
+    if name not in PURE | {"verify"}:
+        continue
+    # Blood 0.0.27 reports [] even for omitted caps, which allow local host
+    # access. Check the package field separately from nested Dep fields.
+    manifest = re.sub(r"//[^\n]*", "", (path / "package.blood").read_text())
+    package_fields = re.sub(r"Dep\s*\{[^{}]*\}", "", manifest)
+    explicit = re.search(r"\bcaps\s*:\s*\[\s*\]", package_fields)
+    if not explicit or info.get("caps") != [] or info["allow_ffi"]:
+        raise SystemExit(f"{name}: expected caps: [] and no FFI")
+    if name == "verify":
+        continue
+
+    # pkg info omits test_caps. Also, caps do not cover caller-supplied
+    # services or dbg. Apply this conservative guard to tests and sources.
+    for file in path.rglob("*.blood"):
+        source = re.sub(r"//[^\n]*", "", file.read_text())
+        blocked = re.search(
+            r"\b(?:ffi|allow_ffi|allow_callbacks)\s*:|\btest_caps\s*:\s*\[(?!\s*\])"
+            r"|\bstd\s*\.\s*(?:sys|os|tasks|perf|Unsafe)\b|\bextern\b|@export\b|\bdbg\s*\(",
+            source,
+        )
+        if blocked:
+            raise SystemExit(f"{file}: host access or FFI forbidden: {blocked[0]}")

@@ -1,0 +1,7 @@
+Package {
+    name: "viz.transport"
+    caps: []
+    deps: [
+        Dep { name: "viz.contract" }
+    ]
+}

@@ -1,0 +1,7 @@
+namespace lab
+
+test "both sides accept the same contract type" {
+    let server = viz.server.State { snapshot: viz.contract.Snapshot {} }
+    let client = viz.client.View { snapshot: server.snapshot }
+    assert(client.snapshot == server.snapshot)
+}
