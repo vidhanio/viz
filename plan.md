@@ -2,8 +2,8 @@
 
 **Build the complete headless product first.** A person or agent can run viz, delegate work across local and remote machines, leave it working, reconnect from any client, and recover cleanly after disconnects or restarts. Only after the headless server, client library, and CLI pass acceptance across the full feature set do we start the TUI, followed by Desktop.
 
-**Current status** — Phase 0, Phase 1 (1a–1d), Phase 2 row **2a**, stdlib/package migration (`cli`, `bind.Pack`, `pkg/config`, `std.json.Framer`, `verify`, persistent `sql.sqlite.Open`, zero-clone `DeliveryPlan`, flag-driven CLI, auto-assigned IDs), and **2b-1** (dual-version ACP v1/v2 over real subprocess pipes) are complete.
-Next: **Foundation Polish (F1–F2)** — relational `STRICT` SQLite + FTS5 and domain newtypes + `cli.Value` + `VIZ_THREAD` — then remaining **2b** through **2k**.
+**Current status** — Phase 0, Phase 1 (1a–1d), Phase 2 row **2a**, stdlib/package migration (`cli`, `bind.Pack`, `pkg/config`, `std.json.Framer`, `verify`, persistent `sql.sqlite.Open`, zero-clone `DeliveryPlan`, flag-driven CLI, auto-assigned IDs), Foundation Polish (**F1** relational `STRICT` SQLite + FTS5, **F2** domain newtypes + `cli.Value` + `VIZ_THREAD`), and **2b-1** (dual-version ACP v1/v2 over real subprocess pipes) are complete.
+Next: remaining **Phase 2b** through **2k**.
 
 See [AGENTS.md](AGENTS.md) for coding standards, [stories.md](stories.md) for named acceptance stories, and [plan-evidence.md](plan-evidence.md) for benchmarks and prior investigations.
 
@@ -84,9 +84,9 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
 - [x] **Phase 2a:** Projects, lead identities, threads, hierarchy, archive/restore, safe preview-confirmed deletion, transcript paging & search.
 - [x] **Stdlib & Architecture Pass:** `@derive(cli.Command)` flag-driven CLI with auto-assigned IDs, `@derive(bind.Pack)` wire codec, `pkg/config` (`@derive(config.Config)`), `std.json.Framer`, `std.time`, `std.path`, persistent `sql.sqlite.Open` layer, zero-clone `DeliveryPlan`, `verify.Model`/`Sut`/`ReachTracker`/`breaks`, dual-version ACP v1/v2 pipes (**2b-1**).
 
-### Foundation Polish (Before 2b-2)
-- [ ] **F1 · Relational `STRICT` SQLite schema & FTS5:** Replace JSON-in-SQLite (`receipts.edit`, `deliveries.body` bindings) and replay-everything startup with `STRICT` normalized tables (`projects`, `threads`, `turns`, `entries`, `sessions`, `receipts`, `deliveries`), partial unique indexes, `sql.migrate`, and FTS5 `search` index. Lift tiny Phase-1 `CATALOG_LIMIT = 8` / `MAX_RECEIPTS = 4096` caps cleanly.
-- [ ] **F2 · Domain Newtypes, `cli.Value` & `VIZ_THREAD`:** Replace raw `u64`/`str` fields across `contract`/`server`/`client`/`transport`/`runtime` with `Revision`, `StoreId`, `SessionId`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`, `Option<Thread>` parents, and `Set<Project>`/`Set<Thread>`. Implement `cli.Value` parsers for CLI operands and wire `VIZ_THREAD` from `Worker.launch` → `app/main.blood` → `viz.cli`.
+### Foundation Polish (Completed)
+- [x] **F1 · Relational `STRICT` SQLite schema & FTS5:** Replace JSON-in-SQLite (`receipts.edit`, `deliveries.body` bindings) and replay-everything startup with `STRICT` normalized tables (`projects`, `threads`, `turns`, `entries`, `sessions`, `receipts`, `deliveries`), partial unique indexes, `sql.migrate`, and FTS5 `search` index. Lift tiny Phase-1 `CATALOG_LIMIT = 8` / `MAX_RECEIPTS = 4096` caps cleanly.
+- [x] **F2 · Domain Newtypes, `cli.Value` & `VIZ_THREAD`:** Replace raw `u64`/`str` fields across `contract`/`server`/`client`/`transport`/`runtime` with `Revision`, `StoreId`, `SessionId`, `EntryPos`, `Cursor`, `Timestamp`, `PeerId`, `Option<Thread>` parents, and `Set<Project>`/`Set<Thread>`. Implement `cli.Value` parsers for CLI operands and wire `VIZ_THREAD` from `Worker.launch` → `app/main.blood` → `viz.cli`.
 
 ### Phase 2 · Full Headless Server, Client & CLI
 
