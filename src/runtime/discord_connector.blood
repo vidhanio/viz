@@ -1,0 +1,1410 @@
+/// Phase 2h Core: Sans-I/O Discord connector state machine over standalone `pkg/discord`.
+///
+/// Owns zero sockets, threads, or ambient clocks. Enforces parse-don't-validate secret
+/// references, owner/user/channel/DM access control (immune to untrusted quoted history),
+/// bounded bot-to-bot reply chains, outbound secret scrubbing, deduplicated gateway
+/// handling, and rate-limited client-ID outbound delivery with explicit outcome visibility.
+namespace viz.runtime
+
+/// Replacement marker substituted for any registered secret in outbound text and logs.
+pub const DISCORD_REDACTED_MARKER: str = "[REDACTED]"
+
+/// Default cap on remembered inbound `MessageId`s for gateway replay deduplication.
+pub const DISCORD_DEFAULT_MAX_SEEN_MESSAGES: u64 = 4096u64
+
+/// Maximum length of a `SecretRef` environment variable name.
+pub const DISCORD_MAX_SECRET_REF_LEN: u64 = 128u64
+
+/// Maximum diagnostic log lines retained per connector instance.
+pub const DISCORD_MAX_DIAGNOSTICS: u64 = 256u64
+
+priv const DC_NS_PER_MS: u64 = 1_000_000u64
+
+/// Structured connector errors. Never carries raw bot tokens or secret values.
+@derive(Eq, Show)
+pub enum DiscordConnectorError {
+    InvalidSecretRef(str)
+    SecretUnavailable(str)
+    InvalidToken
+    InvalidConfig(str)
+    NotConnected
+    Protocol(discord.Error)
+}
+
+/// Named reference to an external secret (e.g. an environment variable).
+/// Connector configuration stores only this reference name, never the raw credential.
+@derive(Eq, Ord, Hash, Show)
+pub struct SecretRef {
+    pub env_var: str
+}
+
+/// Parses and validates an ASCII environment variable reference (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn SecretRef.parse(raw: str) -> SecretRef fails { DiscordConnectorError } {
+    if raw.is_empty() || raw.len() > DISCORD_MAX_SECRET_REF_LEN {
+        fail .InvalidSecretRef("secret reference must be 1..=$DISCORD_MAX_SECRET_REF_LEN ASCII bytes")
+    }
+    let first = raw.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail .InvalidSecretRef("secret reference must start with an ASCII letter or '_'")
+    }
+    for i in 1u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .InvalidSecretRef("secret reference contains invalid character")
+        }
+    }
+    SecretRef { env_var: raw.clone() }
+}
+
+/// Pure on-demand secret store resolving `SecretRef`s without exposing values in `Show`.
+pub struct SecretProvider {
+    priv entries: Map<str, std.Redacted<str>> = Map.new<str, std.Redacted<str>>()
+}
+
+impl std.Show for SecretProvider {
+    fn show(p: Self, mut out: str) {
+        out.push("SecretProvider { count: ${p.entries.len()} }")
+    }
+}
+
+pub fn SecretProvider.new() -> SecretProvider { SecretProvider {} }
+
+/// Populates a `SecretProvider` snapshot from the process environment for the named refs.
+pub fn SecretProvider.from_env(refs: [SecretRef]) -> SecretProvider needs { std.sys.Env } {
+    let provider = SecretProvider.new()
+    for r in refs {
+        if std.sys.Env.var_non_empty(r.env_var) is .Some(val) {
+            provider.set(r, val)
+        }
+    }
+    provider
+}
+
+/// Sets or replaces a secret value; an empty string clears the entry.
+pub fn SecretProvider.set(mut p: SecretProvider, key: SecretRef, value: str) {
+    if value.is_empty() {
+        let _ = p.entries.remove(key.env_var)
+        return
+    }
+    p.entries.insert(key.env_var.clone(), std.Redacted.new<str>(value.clone()))
+}
+
+/// Removes a secret by reference, returning `true` if one was present.
+pub fn SecretProvider.remove(mut p: SecretProvider, key: SecretRef) -> bool {
+    p.entries.remove(key.env_var).is_some()
+}
+
+/// Returns whether a non-empty secret currently exists for `key`.
+pub fn SecretProvider.contains(p: SecretProvider, key: SecretRef) -> bool {
+    p.entries.contains(key.env_var)
+}
+
+/// Resolves a secret on demand, returning `.None` if absent or revoked.
+pub fn SecretProvider.lookup(p: SecretProvider, key: SecretRef) -> Option<std.Redacted<str>> {
+    if p.entries.get_view(key.env_var) is .Some(val) {
+        return .Some(std.Redacted.new<str>(val.expose().to_owned()))
+    }
+    .None
+}
+
+/// Resolves and validates a `discord.BotToken` from `key`, returning `.None` if removed.
+pub fn SecretProvider.resolve_token(
+    p: SecretProvider,
+    key: SecretRef,
+) -> Option<discord.BotToken> fails { DiscordConnectorError } {
+    let .Some(secret) = p.lookup(key) else { return .None }
+    let token = discord.BotToken.parse(secret.expose().to_owned()) catch {
+        discord.InvalidToken {} => fail .InvalidToken
+    }
+    .Some(token)
+}
+
+/// Registers every currently stored secret value into `redactor`.
+pub fn SecretProvider.register_all(p: SecretProvider, mut redactor: SecretRedactor) {
+    for k in p.entries.keys_view() {
+        if p.entries.get_view(k) is .Some(val) {
+            redactor.register(val.expose().to_owned())
+        }
+    }
+}
+
+/// Outbound secret scrubber keeping registered secret values redacted in `Show`.
+pub struct SecretRedactor {
+    priv values: Vec<std.Redacted<str>> = []
+}
+
+impl std.Show for SecretRedactor {
+    fn show(r: Self, mut out: str) {
+        out.push("SecretRedactor { count: ${r.values.len()} }")
+    }
+}
+
+pub fn SecretRedactor.new() -> SecretRedactor { SecretRedactor {} }
+
+pub fn SecretRedactor.len(r: SecretRedactor) -> u64 { r.values.len() }
+
+/// Registers a raw secret string for outbound scrubbing (longest-first ordering).
+pub fn SecretRedactor.register(mut r: SecretRedactor, secret: str) {
+    if secret.is_empty() { return }
+    for existing in r.values {
+        if existing.eq_str(secret) { return }
+    }
+    r.values.push(std.Redacted.new<str>(secret.clone()))
+    // Keep longer secrets first so overlapping prefixes never leave trailing fragments.
+    let n = r.values.len()
+    let i = n - 1
+    while i > 0 {
+        if r.values[i].expose().len() > r.values[i - 1].expose().len() {
+            let tmp = std.Redacted.new<str>(r.values[i].expose().to_owned())
+            r.values[i] = std.Redacted.new<str>(r.values[i - 1].expose().to_owned())
+            r.values[i - 1] = tmp
+            i -= 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn SecretRedactor.register_redacted(mut r: SecretRedactor, secret: std.Redacted<str>) {
+    r.register(secret.expose().to_owned())
+}
+
+/// Registers both `"Bot <token>"` and the raw token string for scrubbing.
+pub fn SecretRedactor.register_token(mut r: SecretRedactor, token: discord.BotToken) {
+    r.register_redacted(token.authorization())
+    r.register(token.expose().to_owned())
+}
+
+/// Replaces all registered secret values in `text` with `DISCORD_REDACTED_MARKER`.
+pub fn SecretRedactor.scrub(r: SecretRedactor, text: str) -> str {
+    let out = text.clone()
+    for secret in r.values {
+        let needle = secret.expose()
+        if !needle.is_empty() && out.contains(needle) {
+            out = out.replace(needle, DISCORD_REDACTED_MARKER)
+        }
+    }
+    out
+}
+
+/// Scrubs any registered secret values from `text` prior to transmission or logging.
+pub fn scrub_secrets(text: str, redactor: SecretRedactor) -> str {
+    redactor.scrub(text)
+}
+
+priv fn dc_scrub_bytes(redactor: SecretRedactor, bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.is_empty() || redactor.len() == 0 { return bytes.clone() }
+    if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
+        return std.bytes.of_str(redactor.scrub(text))
+    }
+    let current = bytes.clone()
+    let marker: [u8] = DISCORD_REDACTED_MARKER
+    for secret in redactor.values {
+        let needle_str = secret.expose().to_owned()
+        let needle: [u8] = needle_str
+        if needle.is_empty() || current.len() < needle.len() { continue }
+        current = dc_replace_byte_seq(current.view_of(), needle, marker)
+    }
+    current
+}
+
+priv fn dc_replace_byte_seq(haystack: [u8], needle: [u8], replacement: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(haystack.len())
+    let i = 0u64
+    while i < haystack.len() {
+        if i + needle.len() <= haystack.len() && dc_bytes_match_at(haystack, i, needle) {
+            for b in replacement { out.push(b) }
+            i += needle.len()
+        } else {
+            out.push(haystack[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn dc_bytes_match_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    for j in 0u64..needle.len() {
+        if haystack[at + j] != needle[j] { return false }
+    }
+    true
+}
+
+priv fn dc_scrub_file_upload(redactor: SecretRedactor, upload: discord.FileUpload) -> discord.FileUpload {
+    discord.FileUpload {
+        filename: redactor.scrub(upload.filename)
+        content_type: upload.content_type.clone()
+        bytes: dc_scrub_bytes(redactor, upload.bytes)
+    }
+}
+
+/// Exhaustive Discord connector actions authorized by `DiscordAccessPolicy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DiscordAction {
+    Send
+    Reply
+    ReadHistory
+    React
+    UploadFile
+    Admin
+}
+
+/// Structured reason why an access policy check refused an action or inbound trigger.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDenial {
+    UnauthorizedUser
+    OwnerRequired
+    DisallowedChannel
+    DirectMessagesDisabled
+    BotLoopBlocked
+    SelfAuthored
+}
+
+/// Result of evaluating a Discord action against `DiscordAccessPolicy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDecision {
+    Allowed
+    Denied(AccessDenial)
+}
+
+pub fn AccessDecision.is_allowed(d: AccessDecision) -> bool { d == .Allowed }
+
+/// Access rules for owners, allowed users, allowed channels, DMs, and bot reply depth.
+///
+/// Authorization checks only server-verified actor and channel identity. Untrusted
+/// quoted history, replied-to message authors, or mentions inside message content can
+/// never authorize or escalate privileges.
+@derive(Eq, Show)
+pub struct DiscordAccessPolicy {
+    pub owners: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_users: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_channels: Set<discord.ChannelId> = Set.new<discord.ChannelId>()
+    pub allow_dm: bool = false
+    pub max_bot_hops: u64 = 2u64
+}
+
+pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user)
+}
+
+pub fn DiscordAccessPolicy.is_allowed_user(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user) || p.allowed_users.contains(user)
+}
+
+/// Checks whether `channel` (guild channel or DM) is permitted by `p`.
+pub fn DiscordAccessPolicy.allows_channel(
+    p: DiscordAccessPolicy,
+    channel: discord.ChannelId,
+    is_dm: bool,
+) -> AccessDecision {
+    if is_dm {
+        if p.allow_dm { return .Allowed }
+        return .Denied(.DirectMessagesDisabled)
+    }
+    if p.allowed_channels.contains(channel) { .Allowed } else { .Denied(.DisallowedChannel) }
+}
+
+/// Authorizes `actor` performing `action` in `channel` (`is_dm` differentiates DMs from guild channels).
+pub fn DiscordAccessPolicy.authorize(
+    p: DiscordAccessPolicy,
+    actor: discord.UserId,
+    channel: discord.ChannelId,
+    is_dm: bool,
+    action: DiscordAction,
+) -> AccessDecision {
+    let ch_dec = p.allows_channel(channel, is_dm)
+    if !ch_dec.is_allowed() { return ch_dec }
+    if !p.is_allowed_user(actor) { return .Denied(.UnauthorizedUser) }
+    if action == .Admin && !p.is_owner(actor) { return .Denied(.OwnerRequired) }
+    .Allowed
+}
+
+/// Authorizes an inbound `discord.Message` for `action` strictly from `msg.author.id` and
+/// `msg.channel_id`/`msg.guild_id`, never trusting `msg.content`, `msg.mentions`, or `msg.reply_to`.
+pub fn DiscordAccessPolicy.authorize_message(
+    p: DiscordAccessPolicy,
+    msg: discord.Message,
+    action: DiscordAction,
+) -> AccessDecision {
+    p.authorize(msg.author.id, msg.channel_id, msg.guild_id.is_none(), action)
+}
+
+/// Formats historical Discord messages as neutralized, scrubbed Markdown quotes so untrusted
+/// channel history cannot spoof pings, break code fences, or leak secrets.
+pub fn format_untrusted_history(messages: [discord.Message], redactor: SecretRedactor) -> str {
+    let parts: Vec<str> = []
+    for msg in messages {
+        let safe_body = redactor.scrub(msg.content)
+        parts.push(discord.quote_untrusted(msg.author.display_name(), safe_body))
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Tracks consecutive bot-authored messages per channel without human participation.
+/// Blocks further bot replies once `max_bot_hops` is reached and resets on any human post.
+@derive(Eq, Show)
+pub struct BotChainGuard {
+    priv max_bot_hops: u64
+    priv consecutive: Map<discord.ChannelId, u64> = Map.new<discord.ChannelId, u64>()
+}
+
+pub fn BotChainGuard.new(max_bot_hops: u64) -> BotChainGuard {
+    BotChainGuard { max_bot_hops }
+}
+
+pub fn BotChainGuard.max_hops(g: BotChainGuard) -> u64 { g.max_bot_hops }
+
+pub fn BotChainGuard.hops_in(g: BotChainGuard, channel: discord.ChannelId) -> u64 {
+    g.consecutive.lookup(channel) ?? 0u64
+}
+
+/// Whether another bot reply is currently allowed in `channel`.
+pub fn BotChainGuard.can_bot_reply(g: BotChainGuard, channel: discord.ChannelId) -> bool {
+    g.hops_in(channel) < g.max_bot_hops
+}
+
+/// Resets the consecutive bot counter for `channel` when any human user posts.
+pub fn BotChainGuard.record_human(mut g: BotChainGuard, channel: discord.ChannelId) {
+    let _ = g.consecutive.remove(channel)
+}
+
+/// Records one observed bot-authored message in `channel` and returns the new streak count.
+pub fn BotChainGuard.observe_bot_message(mut g: BotChainGuard, channel: discord.ChannelId) -> u64 {
+    let next = g.hops_in(channel).saturating_add(1)
+    g.consecutive.insert(channel, next)
+    next
+}
+
+/// Attempts to consume one bot reply hop in `channel`; returns `false` if the bound is reached.
+pub fn BotChainGuard.try_record_bot_reply(mut g: BotChainGuard, channel: discord.ChannelId) -> bool {
+    if !g.can_bot_reply(channel) { return false }
+    let _ = g.observe_bot_message(channel)
+    true
+}
+
+/// Client-assigned idempotency identifier for an outbound Discord operation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DeliveryId {
+    pub value: u64
+}
+
+/// Explicit delivery outcome for every outbound operation; unresolved states remain visible.
+@derive(Eq, Show)
+pub enum DeliveryOutcome {
+    Pending
+    Delivered(discord.MessageId)
+    Refused(str)
+    Uncertain(str)
+}
+
+pub fn DeliveryOutcome.is_unresolved(o: DeliveryOutcome) -> bool {
+    o is .Pending | .Uncertain(_)
+}
+
+pub fn DeliveryOutcome.is_delivered(o: DeliveryOutcome) -> bool {
+    o is .Delivered(_)
+}
+
+/// Supported outbound REST operations dispatched via `pkg/discord` builders & decoders.
+@derive(Eq, Show)
+pub enum OutboundOp {
+    Send(discord.SendRequest)
+    Edit(discord.EditRequest)
+    ReadHistory(discord.ReadHistoryRequest)
+    React { channel_id: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji }
+    Unreact { channel_id: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji }
+}
+
+pub fn OutboundOp.action(op: OutboundOp) -> DiscordAction {
+    match op {
+        .Send(req) => if !req.files.is_empty() {
+            .UploadFile
+        } else if req.reply_to.is_some() {
+            .Reply
+        } else {
+            .Send
+        }
+        .Edit(_) => .Send
+        .ReadHistory(_) => .ReadHistory
+        .React { .. } | .Unreact { .. } => .React
+    }
+}
+
+pub fn OutboundOp.channel_id(op: OutboundOp) -> discord.ChannelId {
+    match op {
+        .Send(req) => req.channel_id
+        .Edit(req) => req.channel_id
+        .ReadHistory(req) => req.channel_id
+        .React { channel_id, .. } | .Unreact { channel_id, .. } => channel_id
+    }
+}
+
+pub fn OutboundOp.route(op: OutboundOp) -> discord.RouteKey {
+    match op {
+        .Send(req) => .CreateMessage(req.channel_id)
+        .Edit(req) => .EditMessage(req.channel_id)
+        .ReadHistory(req) => .ReadHistory(req.channel_id)
+        .React { channel_id, .. } | .Unreact { channel_id, .. } => .Reaction(channel_id)
+    }
+}
+
+/// Ready-to-transmit REST request paired with its client-assigned `DeliveryId`.
+@derive(Eq, Show)
+pub struct OutboundDispatch {
+    pub delivery_id: DeliveryId
+    pub action: DiscordAction
+    pub request: discord.RestRequest
+}
+
+/// Public snapshot of an outbound delivery's state and any decoded history payload.
+@derive(Eq, Show)
+pub struct DeliverySnapshot {
+    pub id: DeliveryId
+    pub action: DiscordAction
+    pub channel_id: discord.ChannelId
+    pub outcome: DeliveryOutcome
+    pub attempts: u64
+    pub next_attempt_ns: u64
+    pub in_flight: bool
+    pub history: Vec<discord.Message> = []
+}
+
+/// Connector configuration; stores only `SecretRef` names, never raw credentials.
+@derive(Eq, Show)
+pub struct DiscordConnectorConfig {
+    pub token_secret: SecretRef
+    pub extra_secrets: Vec<SecretRef> = []
+    pub api_base: str = discord.DEFAULT_API_BASE
+    pub gateway_url: str = discord.DEFAULT_GATEWAY_URL
+    pub intents: discord.Intents = discord.Intents.default_bot()
+    pub policy: DiscordAccessPolicy = DiscordAccessPolicy {}
+    pub buckets: discord.BucketConfig = discord.BucketConfig {}
+    pub max_seen_messages: u64 = DISCORD_DEFAULT_MAX_SEEN_MESSAGES
+}
+
+/// Terminal stop reasons for `DiscordConnector`.
+@derive(Copy, Eq, Show)
+pub enum ConnectorStopReason {
+    SecretRemoved
+    InvalidToken
+    FatalGateway(discord.FatalReason)
+    ManualDisconnect
+}
+
+/// Lifecycle phase of `DiscordConnector`.
+@derive(Copy, Eq, Show)
+pub enum ConnectorPhase {
+    Disconnected
+    Connecting
+    Ready
+    Reconnecting { fresh: bool, ready_at_ns: u64 }
+    Stopped(ConnectorStopReason)
+}
+
+/// Evaluated inbound Discord message with explicit policy decision and neutralized quote.
+@derive(Eq, Show)
+pub struct InboundMessage {
+    pub message: discord.Message
+    pub is_dm: bool
+    pub is_for_bot: bool
+    pub access: AccessDecision
+    pub is_owner: bool
+    pub quoted_reference: Option<str> = .None
+}
+
+/// Typed events emitted by `DiscordConnector` when processing gateway frames or ticks.
+@derive(Eq, Show)
+pub enum ConnectorEvent {
+    Ready { bot_user: discord.User, session_id: str }
+    Resumed
+    InboundMessage(InboundMessage)
+    DuplicateIgnored { message_id: discord.MessageId }
+    SelfMessageObserved { message_id: discord.MessageId, channel_id: discord.ChannelId }
+    MessageUpdated(discord.Message)
+    MessageDeleted { id: discord.MessageId, channel_id: discord.ChannelId, guild_id: Option<discord.GuildId> }
+    ReactionAdded { user_id: discord.UserId, channel_id: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji, access: AccessDecision }
+    ReactionRemoved { user_id: discord.UserId, channel_id: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji }
+    ReconnectScheduled { fresh: bool, after_ms: u64 }
+    Disconnected { reason: str, resumable: bool }
+}
+
+priv struct OutboundEntry {
+    id: DeliveryId
+    op: OutboundOp
+    outcome: DeliveryOutcome = .Pending
+    attempts: u64 = 0u64
+    next_attempt_ns: u64 = 0u64
+    in_flight: bool = false
+    history: Vec<discord.Message> = []
+}
+
+/// Sans-I/O Discord connector state machine over `pkg/discord`.
+/// `Show` never exposes bot tokens or registered secret values.
+pub struct DiscordConnector {
+    priv config: DiscordConnectorConfig
+    priv phase: ConnectorPhase = .Disconnected
+    priv active_token: Option<discord.BotToken> = .None
+    priv gateway: Option<discord.GatewaySession> = .None
+    priv bot_user: Option<discord.User> = .None
+    priv buckets: discord.BucketManager
+    priv bot_chain: BotChainGuard
+    priv redactor: SecretRedactor = SecretRedactor.new()
+    priv seen_messages: Set<discord.MessageId> = Set.new<discord.MessageId>()
+    priv seen_order: Vec<discord.MessageId> = []
+    priv duplicate_events_dropped: u64 = 0u64
+    priv deliveries: Vec<OutboundEntry> = []
+    priv delivery_index: Map<DeliveryId, u64> = Map.new<DeliveryId, u64>()
+    priv diagnostics: Vec<str> = []
+}
+
+impl std.Show for DiscordConnector {
+    fn show(c: Self, mut out: str) {
+        let unresolved = 0u64
+        for d in c.deliveries {
+            if d.outcome.is_unresolved() { unresolved += 1 }
+        }
+        out.push("DiscordConnector { phase: ${c.phase}, token_ref: ${c.config.token_secret.env_var}, deliveries: ${c.deliveries.len()}, unresolved: $unresolved, duplicates_dropped: ${c.duplicate_events_dropped} }")
+    }
+}
+
+/// Constructs a validated `DiscordConnector` from `config` (never holding raw tokens).
+pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector fails { DiscordConnectorError } {
+    let _ = SecretRef.parse(config.token_secret.env_var)?
+    for extra in config.extra_secrets {
+        let _ = SecretRef.parse(extra.env_var)?
+    }
+    let _ = discord.build_api_url(config.api_base, "/gateway") catch {
+        err => fail .InvalidConfig("invalid api_base: $err")
+    }
+    if config.max_seen_messages == 0 {
+        fail .InvalidConfig("max_seen_messages must be positive")
+    }
+    let buckets = discord.BucketManager.new(config.buckets)
+    let bot_chain = BotChainGuard.new(config.policy.max_bot_hops)
+    DiscordConnector { config: config.clone(), buckets, bot_chain }
+}
+
+pub fn DiscordConnector.phase(c: DiscordConnector) -> ConnectorPhase { c.phase }
+
+pub fn DiscordConnector.config(c: DiscordConnector) -> DiscordConnectorConfig { c.config.clone() }
+
+pub fn DiscordConnector.bot_user(c: DiscordConnector) -> Option<discord.User> { c.bot_user.clone() }
+
+pub fn DiscordConnector.gateway_phase(c: DiscordConnector) -> discord.GatewayPhase {
+    match c.gateway {
+        .Some(gw) => gw.phase()
+        .None => .Disconnected
+    }
+}
+
+pub fn DiscordConnector.can_resume(c: DiscordConnector) -> bool {
+    match c.gateway {
+        .Some(gw) => gw.can_resume()
+        .None => false
+    }
+}
+
+pub fn DiscordConnector.connect_url(c: DiscordConnector) -> str {
+    match c.gateway {
+        .Some(gw) => gw.connect_url(c.config.gateway_url)
+        .None => c.config.gateway_url.clone()
+    }
+}
+
+pub fn DiscordConnector.duplicate_events_dropped(c: DiscordConnector) -> u64 {
+    c.duplicate_events_dropped
+}
+
+pub fn DiscordConnector.bot_chain_hops(c: DiscordConnector, channel: discord.ChannelId) -> u64 {
+    c.bot_chain.hops_in(channel)
+}
+
+pub fn DiscordConnector.can_bot_reply(c: DiscordConnector, channel: discord.ChannelId) -> bool {
+    c.bot_chain.can_bot_reply(channel)
+}
+
+pub fn DiscordConnector.diagnostics(c: DiscordConnector) -> Vec<str> { c.diagnostics.clone() }
+
+pub fn DiscordConnector.scrub_text(c: DiscordConnector, text: str) -> str {
+    scrub_secrets(text, c.redactor)
+}
+
+/// Registers an additional raw secret string with the connector's outbound redactor.
+pub fn DiscordConnector.register_secret(mut c: DiscordConnector, secret: str) {
+    c.redactor.register(secret)
+}
+
+pub fn DiscordConnector.authorize_action(
+    c: DiscordConnector,
+    actor: discord.UserId,
+    channel: discord.ChannelId,
+    is_dm: bool,
+    action: DiscordAction,
+) -> AccessDecision {
+    c.config.policy.authorize(actor, channel, is_dm, action)
+}
+
+pub fn DiscordConnector.authorize_message(
+    c: DiscordConnector,
+    msg: discord.Message,
+    action: DiscordAction,
+) -> AccessDecision {
+    c.config.policy.authorize_message(msg, action)
+}
+
+/// Resolves the configured `SecretRef` on demand and prepares the Gateway session for connection.
+pub fn DiscordConnector.connect(
+    mut c: DiscordConnector,
+    secrets: SecretProvider,
+    now_ns: u64,
+) fails { DiscordConnectorError } {
+    secrets.register_all(mut c.redactor)
+    let token_opt = secrets.resolve_token(c.config.token_secret) catch {
+        err => {
+            c.phase = .Stopped(.InvalidToken)
+            c.active_token = .None
+            c.gateway = .None
+            dc_log(mut c, "connect refused: invalid bot token for ${c.config.token_secret.env_var}")
+            fail err
+        }
+    }
+    let .Some(token) = token_opt else {
+        c.phase = .Stopped(.SecretRemoved)
+        c.active_token = .None
+        c.gateway = .None
+        dc_log(mut c, "connect refused: secret ${c.config.token_secret.env_var} unavailable")
+        fail .SecretUnavailable(c.config.token_secret.env_var.clone())
+    }
+    c.redactor.register_token(token)
+    for extra in c.config.extra_secrets {
+        if secrets.lookup(extra) is .Some(val) {
+            c.redactor.register_redacted(val)
+        }
+    }
+    let keep_resumable = match c.gateway {
+        .Some(gw) => gw.can_resume() && c.active_token == .Some(token.clone())
+        .None => false
+    }
+    c.active_token = .Some(token.clone())
+    if !keep_resumable {
+        c.gateway = .Some(discord.GatewaySession.new(token, c.config.intents))
+    }
+    c.phase = .Connecting
+    dc_log(mut c, "connecting using secret ${c.config.token_secret.env_var} at $now_ns")
+}
+
+/// Verifies the configured token secret is still present in `secrets`.
+/// If removed or invalidated, disconnects immediately while keeping old secrets in the redactor.
+pub fn DiscordConnector.check_secret(mut c: DiscordConnector, secrets: SecretProvider) -> bool {
+    secrets.register_all(mut c.redactor)
+    for extra in c.config.extra_secrets {
+        if secrets.lookup(extra) is .Some(val) {
+            c.redactor.register_redacted(val)
+        }
+    }
+    let resolved = secrets.resolve_token(c.config.token_secret) catch {
+        DiscordConnectorError.InvalidToken => {
+            dc_stop_with_reason(mut c, .InvalidToken, "secret ${c.config.token_secret.env_var} became invalid")
+            return false
+        }
+        DiscordConnectorError.InvalidSecretRef(_)
+        | DiscordConnectorError.SecretUnavailable(_)
+        | DiscordConnectorError.InvalidConfig(_)
+        | DiscordConnectorError.NotConnected
+        | DiscordConnectorError.Protocol(_) => {
+            dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} unavailable")
+            return false
+        }
+    }
+    let .Some(token) = resolved else {
+        dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} removed")
+        return false
+    }
+    c.redactor.register_token(token)
+    if c.active_token is .Some(prev) && prev != token {
+        // Token rotated out from under an active session: disconnect cleanly so caller reconnects.
+        dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} rotated")
+        return false
+    }
+    true
+}
+
+/// Cleanly disconnects the connector and marks any in-flight outbound deliveries as `.Uncertain`.
+pub fn DiscordConnector.disconnect(mut c: DiscordConnector, reason: str = "manual disconnect") {
+    dc_stop_with_reason(mut c, .ManualDisconnect, reason)
+}
+
+/// Drains outbound Gateway JSON frames (Identify, Resume, Heartbeat) queued by `GatewaySession`.
+pub fn DiscordConnector.take_gateway_output(mut c: DiscordConnector) -> Vec<str> {
+    let .Some(gw) = std.mem.take(mut c.gateway) else { return [] }
+    let frames = gw.take_output()
+    c.gateway = .Some(gw)
+    frames
+}
+
+/// Feeds an inbound Gateway JSON frame at `now_ns` with deterministic `rand_u64`.
+/// Checks live secret availability first and deduplicates replayed `MessageId`s.
+pub fn DiscordConnector.receive_gateway_frame(
+    mut c: DiscordConnector,
+    frame: str,
+    secrets: SecretProvider,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<ConnectorEvent> fails { DiscordConnectorError } {
+    if !c.check_secret(secrets) {
+        return .Some(.Disconnected { reason: dc_scrub(c, "secret ${c.config.token_secret.env_var} removed"), resumable: false })
+    }
+    let .Some(gw) = std.mem.take(mut c.gateway) else { fail .NotConnected }
+    let res = try gw.receive(frame, now_ns, rand_u64)
+    c.gateway = .Some(gw)
+    let ev_opt = match res {
+        .Ok(opt) => opt
+        .Err(err) => {
+            dc_log(mut c, "gateway protocol error: $err")
+            fail .Protocol(err)
+        }
+    }
+    let .Some(ev) = ev_opt else { return .None }
+    dc_handle_gateway_event(mut c, ev, now_ns)
+}
+
+/// Advances heartbeat and rate-limit timers to `now_ns`; immediately disconnects if secret was removed.
+pub fn DiscordConnector.tick(
+    mut c: DiscordConnector,
+    secrets: SecretProvider,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<ConnectorEvent> {
+    if !c.check_secret(secrets) {
+        return .Some(.Disconnected { reason: dc_scrub(c, "secret ${c.config.token_secret.env_var} removed"), resumable: false })
+    }
+    let _ = c.buckets.prune_idle(now_ns)
+    let .Some(gw) = std.mem.take(mut c.gateway) else { return .None }
+    let ev_opt = gw.tick(now_ns, rand_u64)
+    c.gateway = .Some(gw)
+    let .Some(ev) = ev_opt else { return .None }
+    dc_handle_gateway_event(mut c, ev, now_ns)
+}
+
+/// Handles a WebSocket close event, surfacing in-flight outbound deliveries as `.Uncertain`.
+pub fn DiscordConnector.on_gateway_closed(
+    mut c: DiscordConnector,
+    code: Option<u16>,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<ConnectorEvent> {
+    dc_mark_in_flight_uncertain(mut c, "gateway connection closed while delivery was in flight")
+    let .Some(gw) = std.mem.take(mut c.gateway) else { return .None }
+    let ev_opt = gw.closed(code, rand_u64)
+    c.gateway = .Some(gw)
+    let .Some(ev) = ev_opt else { return .None }
+    dc_handle_gateway_event(mut c, ev, now_ns)
+}
+
+/// Earliest monotonic timestamp (ns) when the caller should next tick or poll outbound REST.
+pub fn DiscordConnector.next_deadline_ns(c: DiscordConnector) -> Option<u64> {
+    let best: Option<u64> = match c.gateway {
+        .Some(gw) => gw.next_deadline_ns()
+        .None => .None
+    }
+    if c.phase is .Reconnecting { ready_at_ns, .. } {
+        best = dc_min_opt(best, ready_at_ns)
+    }
+    for entry in c.deliveries {
+        if !entry.in_flight && entry.outcome == .Pending && entry.next_attempt_ns > 0 {
+            best = dc_min_opt(best, entry.next_attempt_ns)
+        }
+    }
+    best
+}
+
+/// Enqueues an outbound operation under client-assigned `delivery_id` (idempotent on duplicate ID).
+/// Scrubs registered secrets from outbound payloads before queueing and enforces channel policy.
+pub fn DiscordConnector.enqueue(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    op: OutboundOp,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    if c.delivery_index.lookup(delivery_id) is .Some(idx) {
+        return c.deliveries[idx].outcome.clone()
+    }
+    let ch = op.channel_id()
+    let scrubbed_op = dc_scrub_outbound_op(c.redactor, op)
+    let ch_dec = c.config.policy.allows_channel(ch, is_dm)
+    let outcome: DeliveryOutcome = match ch_dec {
+        .Allowed => .Pending
+        .Denied(denial) => {
+            let reason = dc_scrub(c, "channel policy refused outbound action: $denial")
+            dc_log(mut c, reason)
+            .Refused(reason)
+        }
+    }
+    let idx = c.deliveries.len()
+    c.deliveries.push(OutboundEntry { id: delivery_id, op: scrubbed_op, outcome: outcome.clone() })
+    c.delivery_index.insert(delivery_id, idx)
+    outcome
+}
+
+pub fn DiscordConnector.enqueue_send(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    content: str,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(delivery_id, .Send(discord.SendRequest { channel_id, content: content.clone() }), is_dm)
+}
+
+/// Splits long outbound text via `discord.split_message` (ignoring silent/`NO_REPLY` text)
+/// and enqueues each chunk with sequential `DeliveryId`s starting at `first_id`.
+pub fn DiscordConnector.enqueue_send_chunks(
+    mut c: DiscordConnector,
+    first_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    content: str,
+    reply_to: Option<discord.MessageId> = .None,
+    is_dm: bool = false,
+) -> Vec<DeliveryId> {
+    let clean = c.redactor.scrub(content)
+    if discord.is_silent(clean) { return [] }
+    let chunks = discord.split_message(clean)
+    let ids: Vec<DeliveryId> = []
+    for i in 0u64..chunks.len() {
+        let id = DeliveryId { value: first_id.value + i }
+        let target_reply: Option<discord.MessageId> = if i == 0 { reply_to } else { .None }
+        let _ = c.enqueue(
+            id,
+            .Send(discord.SendRequest {
+                channel_id
+                content: chunks[i].as_str().to_owned()
+                reply_to: target_reply
+            }),
+            is_dm,
+        )
+        ids.push(id)
+    }
+    ids
+}
+
+pub fn DiscordConnector.enqueue_reply(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    reply_to: discord.MessageId,
+    content: str,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(
+        delivery_id,
+        .Send(discord.SendRequest { channel_id, content: content.clone(), reply_to: .Some(reply_to) }),
+        is_dm,
+    )
+}
+
+/// Enqueues a reply to an evaluated `InboundMessage`, enforcing both access policy and `BotChainGuard`.
+pub fn DiscordConnector.enqueue_reply_to_inbound(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    inbound: InboundMessage,
+    content: str,
+) -> DeliveryOutcome {
+    if c.delivery_index.lookup(delivery_id) is .Some(idx) {
+        return c.deliveries[idx].outcome.clone()
+    }
+    let ch = inbound.message.channel_id
+    let op = OutboundOp.Send(discord.SendRequest {
+        channel_id: ch
+        content: c.redactor.scrub(content)
+        reply_to: .Some(inbound.message.id)
+    })
+    match inbound.access {
+        .Denied(denial) => {
+            let reason = dc_scrub(c, "inbound policy refused reply: $denial")
+            dc_log(mut c, reason)
+            return dc_record_refused(mut c, delivery_id, op, reason)
+        }
+        .Allowed => {}
+    }
+    if inbound.message.author.bot && !c.bot_chain.can_bot_reply(ch) {
+        let reason = "bot-to-bot reply chain limit (${c.bot_chain.max_hops()}) reached"
+        dc_log(mut c, reason)
+        return dc_record_refused(mut c, delivery_id, op, reason)
+    }
+    c.enqueue(delivery_id, op, inbound.is_dm)
+}
+
+pub fn DiscordConnector.enqueue_upload(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    content: str,
+    files: Vec<discord.FileUpload>,
+    reply_to: Option<discord.MessageId> = .None,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(
+        delivery_id,
+        .Send(discord.SendRequest { channel_id, content: content.clone(), reply_to, files: files.clone() }),
+        is_dm,
+    )
+}
+
+pub fn DiscordConnector.enqueue_react(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    message_id: discord.MessageId,
+    emoji: discord.Emoji,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(delivery_id, .React { channel_id, message_id, emoji: emoji.clone() }, is_dm)
+}
+
+pub fn DiscordConnector.enqueue_unreact(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    channel_id: discord.ChannelId,
+    message_id: discord.MessageId,
+    emoji: discord.Emoji,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(delivery_id, .Unreact { channel_id, message_id, emoji: emoji.clone() }, is_dm)
+}
+
+pub fn DiscordConnector.enqueue_read_history(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    req: discord.ReadHistoryRequest,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(delivery_id, .ReadHistory(req), is_dm)
+}
+
+pub fn DiscordConnector.enqueue_edit(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    req: discord.EditRequest,
+    is_dm: bool = false,
+) -> DeliveryOutcome {
+    c.enqueue(delivery_id, .Edit(req.clone()), is_dm)
+}
+
+/// Returns the next rate-limit-permitted REST request ready for transmission at `now_ns`.
+/// Immediately disconnects and returns `.None` if the token secret has been removed.
+pub fn DiscordConnector.next_rest_request(
+    mut c: DiscordConnector,
+    secrets: SecretProvider,
+    now_ns: u64,
+) -> Option<OutboundDispatch> {
+    if !c.check_secret(secrets) { return .None }
+    if c.phase != .Ready { return .None }
+    let .Some(token) = c.active_token.clone() else { return .None }
+    for i in 0u64..c.deliveries.len() {
+        if c.deliveries[i].in_flight || c.deliveries[i].outcome != .Pending { continue }
+        if now_ns < c.deliveries[i].next_attempt_ns { continue }
+        let route = c.deliveries[i].op.route()
+        match c.buckets.acquire(route, now_ns) {
+            .Wait { wait_ns, .. } => {
+                c.deliveries[i].next_attempt_ns = now_ns.saturating_add(wait_ns)
+                continue
+            }
+            .Allowed => {}
+        }
+        // Re-scrub right before building in case extra secrets were registered after enqueue.
+        c.deliveries[i].op = dc_scrub_outbound_op(c.redactor, c.deliveries[i].op.clone())
+        let built = try dc_build_rest_request(c.config.api_base, token, c.deliveries[i].op)
+        match built {
+            .Ok(request) => {
+                c.deliveries[i].in_flight = true
+                c.deliveries[i].attempts += 1
+                return .Some(OutboundDispatch {
+                    delivery_id: c.deliveries[i].id
+                    action: c.deliveries[i].op.action()
+                    request
+                })
+            }
+            .Err(err) => {
+                let reason = dc_scrub(c, "failed to build Discord REST request: $err")
+                c.deliveries[i].outcome = .Refused(reason.clone())
+                dc_log(mut c, reason)
+            }
+        }
+    }
+    .None
+}
+
+/// Processes a REST response for `delivery_id`, updating rate-limit buckets and delivery state.
+pub fn DiscordConnector.handle_rest_response(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    resp: discord.RestResponse,
+    now_ns: u64,
+) -> DeliveryOutcome {
+    let .Some(idx) = c.delivery_index.lookup(delivery_id) else {
+        return .Refused("unknown delivery id ${delivery_id.value}")
+    }
+    let route = c.deliveries[idx].op.route()
+    c.buckets.record_response(route, resp.rate_limit_headers(), now_ns)
+    c.deliveries[idx].in_flight = false
+
+    let op = c.deliveries[idx].op.clone()
+    match op {
+        .Send(_) | .Edit(_) => match (try discord.decode_message_response(resp)) {
+            .Ok(msg) => {
+                dc_remember_message(mut c, msg.id)
+                if op is .Send(_) {
+                    let _ = c.bot_chain.observe_bot_message(msg.channel_id)
+                }
+                c.deliveries[idx].outcome = .Delivered(msg.id)
+                c.deliveries[idx].outcome.clone()
+            }
+            .Err(err) => dc_handle_rest_error(mut c, idx, route, err, true, now_ns)
+        }
+        .ReadHistory(_) => match (try discord.decode_history_response(resp)) {
+            .Ok(messages) => {
+                let anchor = if messages.is_empty() {
+                    discord.MessageId.new(0)
+                } else {
+                    messages[messages.len() - 1].id
+                }
+                c.deliveries[idx].history = messages
+                c.deliveries[idx].outcome = .Delivered(anchor)
+                c.deliveries[idx].outcome.clone()
+            }
+            .Err(err) => dc_handle_rest_error(mut c, idx, route, err, false, now_ns)
+        }
+        .React { message_id, .. } | .Unreact { message_id, .. } => match (try discord.decode_empty_response(resp)) {
+            .Ok(_) => {
+                c.deliveries[idx].outcome = .Delivered(message_id)
+                c.deliveries[idx].outcome.clone()
+            }
+            .Err(err) => dc_handle_rest_error(mut c, idx, route, err, true, now_ns)
+        }
+    }
+}
+
+/// Marks an in-flight REST delivery as `.Uncertain` when transport drops before a response arrives.
+/// Never auto-resends uncertain writes so duplicate Discord posts cannot occur.
+pub fn DiscordConnector.handle_rest_transport_error(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    detail: str,
+) -> DeliveryOutcome {
+    let .Some(idx) = c.delivery_index.lookup(delivery_id) else {
+        return .Uncertain(dc_scrub(c, detail))
+    }
+    c.deliveries[idx].in_flight = false
+    let safe = dc_scrub(c, "transport error (delivery outcome unknown): $detail")
+    c.deliveries[idx].outcome = .Uncertain(safe.clone())
+    dc_log(mut c, safe)
+    c.deliveries[idx].outcome.clone()
+}
+
+pub fn DiscordConnector.delivery_outcome(c: DiscordConnector, id: DeliveryId) -> Option<DeliveryOutcome> {
+    let .Some(idx) = c.delivery_index.lookup(id) else { return .None }
+    .Some(c.deliveries[idx].outcome.clone())
+}
+
+pub fn DiscordConnector.delivery_snapshot(c: DiscordConnector, id: DeliveryId) -> Option<DeliverySnapshot> {
+    let .Some(idx) = c.delivery_index.lookup(id) else { return .None }
+    .Some(dc_snapshot_of(c.deliveries[idx]))
+}
+
+pub fn DiscordConnector.delivery_history(c: DiscordConnector, id: DeliveryId) -> Option<Vec<discord.Message>> {
+    let .Some(idx) = c.delivery_index.lookup(id) else { return .None }
+    .Some(c.deliveries[idx].history.clone())
+}
+
+/// Returns every outbound delivery whose outcome is still `.Pending` or `.Uncertain`.
+pub fn DiscordConnector.unresolved_deliveries(c: DiscordConnector) -> Vec<DeliverySnapshot> {
+    let out: Vec<DeliverySnapshot> = []
+    for entry in c.deliveries {
+        if entry.outcome.is_unresolved() {
+            out.push(dc_snapshot_of(entry))
+        }
+    }
+    out
+}
+
+pub fn DiscordConnector.all_deliveries(c: DiscordConnector) -> Vec<DeliverySnapshot> {
+    [dc_snapshot_of(entry) for entry in c.deliveries]
+}
+
+// --- Private connector helpers (dc_ prefixed to avoid sibling namespace collisions) ---
+
+priv fn dc_scrub(c: DiscordConnector, text: str) -> str {
+    scrub_secrets(text, c.redactor)
+}
+
+priv fn dc_log(mut c: DiscordConnector, raw: str) {
+    let safe = scrub_secrets(raw, c.redactor)
+    if c.diagnostics.len() >= DISCORD_MAX_DIAGNOSTICS {
+        let _ = c.diagnostics.try_remove(0)
+    }
+    c.diagnostics.push(safe)
+}
+
+priv fn dc_min_opt(current: Option<u64>, candidate: u64) -> Option<u64> {
+    match current {
+        .Some(v) => .Some(std.num.min(v, candidate))
+        .None => .Some(candidate)
+    }
+}
+
+priv fn dc_snapshot_of(entry: OutboundEntry) -> DeliverySnapshot {
+    DeliverySnapshot {
+        id: entry.id
+        action: entry.op.action()
+        channel_id: entry.op.channel_id()
+        outcome: entry.outcome.clone()
+        attempts: entry.attempts
+        next_attempt_ns: entry.next_attempt_ns
+        in_flight: entry.in_flight
+        history: entry.history.clone()
+    }
+}
+
+priv fn dc_record_refused(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    op: OutboundOp,
+    reason: str,
+) -> DeliveryOutcome {
+    let outcome = DeliveryOutcome.Refused(reason.clone())
+    let idx = c.deliveries.len()
+    c.deliveries.push(OutboundEntry { id: delivery_id, op: op.clone(), outcome: outcome.clone() })
+    c.delivery_index.insert(delivery_id, idx)
+    outcome
+}
+
+priv fn dc_mark_in_flight_uncertain(mut c: DiscordConnector, reason: str) {
+    let safe = dc_scrub(c, reason)
+    for i in 0u64..c.deliveries.len() {
+        if c.deliveries[i].in_flight {
+            c.deliveries[i].in_flight = false
+            c.deliveries[i].outcome = .Uncertain(safe.clone())
+        }
+    }
+}
+
+priv fn dc_stop_with_reason(mut c: DiscordConnector, stop: ConnectorStopReason, reason: str) {
+    dc_mark_in_flight_uncertain(mut c, "disconnected: $reason")
+    c.active_token = .None
+    c.gateway = .None
+    c.phase = .Stopped(stop)
+    dc_log(mut c, "connector stopped ($stop): $reason")
+}
+
+priv fn dc_remember_message(mut c: DiscordConnector, id: discord.MessageId) -> bool {
+    if c.seen_messages.contains(id) { return false }
+    if c.seen_order.len() >= c.config.max_seen_messages {
+        if c.seen_order.try_remove(0) is .Some(oldest) {
+            let _ = c.seen_messages.remove(oldest)
+        }
+    }
+    let _ = c.seen_messages.insert(id)
+    c.seen_order.push(id)
+    true
+}
+
+priv fn dc_handle_gateway_event(
+    mut c: DiscordConnector,
+    ev: discord.GatewayEvent,
+    now_ns: u64,
+) -> Option<ConnectorEvent> {
+    match ev {
+        .Ready(ready) => {
+            c.bot_user = .Some(ready.user.clone())
+            c.phase = .Ready
+            dc_log(mut c, "gateway ready as user ${ready.user.id}")
+            .Some(.Ready { bot_user: ready.user.clone(), session_id: ready.session_id.clone() })
+        }
+        .Resumed => {
+            c.phase = .Ready
+            dc_log(mut c, "gateway session resumed")
+            .Some(.Resumed)
+        }
+        .MessageCreate(msg) => .Some(dc_handle_message_create(mut c, msg))
+        .MessageUpdate(msg) => .Some(.MessageUpdated(msg.clone()))
+        .MessageDelete { id, channel_id, guild_id } => .Some(.MessageDeleted { id, channel_id, guild_id })
+        .ReactionAdd { user_id, channel_id, message_id, guild_id, emoji } => {
+            let access = c.config.policy.authorize(user_id, channel_id, guild_id.is_none(), .React)
+            .Some(.ReactionAdded { user_id, channel_id, message_id, emoji: emoji.clone(), access })
+        }
+        .ReactionRemove { user_id, channel_id, message_id, emoji, .. } => {
+            .Some(.ReactionRemoved { user_id, channel_id, message_id, emoji: emoji.clone() })
+        }
+        .ReconnectRequired { fresh, after_ms } => {
+            dc_mark_in_flight_uncertain(mut c, "gateway reconnect required while delivery was in flight")
+            let wait_ns = after_ms.saturating_mul(DC_NS_PER_MS)
+            c.phase = .Reconnecting { fresh, ready_at_ns: now_ns.saturating_add(wait_ns) }
+            dc_log(mut c, "gateway reconnect scheduled (fresh=$fresh, after_ms=$after_ms)")
+            .Some(.ReconnectScheduled { fresh, after_ms })
+        }
+        .Fatal(reason) => {
+            let text = dc_scrub(c, "$reason")
+            dc_stop_with_reason(mut c, .FatalGateway(reason), text)
+            .Some(.Disconnected { reason: text, resumable: false })
+        }
+        .Unknown { event_type } => {
+            dc_log(mut c, "ignored unknown gateway event: $event_type")
+            .None
+        }
+    }
+}
+
+priv fn dc_handle_message_create(mut c: DiscordConnector, msg: discord.Message) -> ConnectorEvent {
+    if !dc_remember_message(mut c, msg.id) {
+        c.duplicate_events_dropped += 1
+        return .DuplicateIgnored { message_id: msg.id }
+    }
+    if msg.author.bot {
+        let _ = c.bot_chain.observe_bot_message(msg.channel_id)
+    } else {
+        c.bot_chain.record_human(msg.channel_id)
+    }
+    if c.bot_user is .Some(me) && msg.author.id == me.id {
+        return .SelfMessageObserved { message_id: msg.id, channel_id: msg.channel_id }
+    }
+    let is_dm = msg.guild_id.is_none()
+    let is_for_bot = is_dm || (c.bot_user is .Some(me) && msg.is_for(me.id))
+    let access = c.config.policy.authorize_message(msg, .Reply)
+    if access.is_allowed() && msg.author.bot && !c.bot_chain.can_bot_reply(msg.channel_id) {
+        access = .Denied(.BotLoopBlocked)
+    }
+    let quoted_reference: Option<str> = if msg.reply_to is .Some(ref_msg) {
+        let safe_ref = c.redactor.scrub(ref_msg.content)
+        .Some(discord.quote_untrusted(ref_msg.author.display_name(), safe_ref))
+    } else {
+        .None
+    }
+    .InboundMessage(InboundMessage {
+        is_owner: c.config.policy.is_owner(msg.author.id)
+        message: msg.clone()
+        is_dm
+        is_for_bot
+        access
+        quoted_reference
+    })
+}
+
+priv fn dc_scrub_outbound_op(redactor: SecretRedactor, op: OutboundOp) -> OutboundOp {
+    match op {
+        .Send(req) => {
+            let safe_files = [dc_scrub_file_upload(redactor, f) for f in req.files]
+            .Send(discord.SendRequest {
+                channel_id: req.channel_id
+                content: redactor.scrub(req.content)
+                reply_to: req.reply_to
+                allowed_mentions: req.allowed_mentions
+                files: safe_files
+            })
+        }
+        .Edit(req) => .Edit(discord.EditRequest {
+            channel_id: req.channel_id
+            message_id: req.message_id
+            content: redactor.scrub(req.content)
+            allowed_mentions: req.allowed_mentions
+        })
+        .ReadHistory(req) => .ReadHistory(req)
+        .React { channel_id, message_id, emoji } => .React { channel_id, message_id, emoji: emoji.clone() }
+        .Unreact { channel_id, message_id, emoji } => .Unreact { channel_id, message_id, emoji: emoji.clone() }
+    }
+}
+
+priv fn dc_build_rest_request(
+    api_base: str,
+    token: discord.BotToken,
+    op: OutboundOp,
+) -> discord.RestRequest fails { discord.Error } {
+    match op {
+        .Send(req) => discord.build_send_message(api_base, token, req)?
+        .Edit(req) => discord.build_edit_message(api_base, token, req)?
+        .ReadHistory(req) => discord.build_read_history(api_base, token, req)?
+        .React { channel_id, message_id, emoji } => {
+            discord.build_add_reaction(api_base, token, channel_id, message_id, emoji)?
+        }
+        .Unreact { channel_id, message_id, emoji } => {
+            discord.build_remove_reaction(api_base, token, channel_id, message_id, emoji)?
+        }
+    }
+}
+
+priv fn dc_handle_rest_error(
+    mut c: DiscordConnector,
+    idx: u64,
+    route: discord.RouteKey,
+    err: discord.Error,
+    is_mutation: bool,
+    now_ns: u64,
+) -> DeliveryOutcome {
+    match err {
+        .RateLimited { retry_after_ms, global } => {
+            let attempt = if c.deliveries[idx].attempts > 0 { c.deliveries[idx].attempts - 1 } else { 0 }
+            match c.buckets.record_rate_limit(route, retry_after_ms.to_i64(), global, attempt, now_ns) {
+                .RetryAfter { wait_ns, .. } => {
+                    c.deliveries[idx].next_attempt_ns = now_ns.saturating_add(wait_ns)
+                    c.deliveries[idx].outcome = .Pending
+                    dc_log(mut c, "429 rate limited (global=$global); retry scheduled after ${wait_ns / DC_NS_PER_MS}ms")
+                }
+                .Exhausted => {
+                    let reason = "rate limit retries exhausted"
+                    c.deliveries[idx].outcome = .Refused(reason.clone())
+                    dc_log(mut c, reason)
+                }
+            }
+            c.deliveries[idx].outcome.clone()
+        }
+        .Unauthorized => {
+            let reason = "Discord rejected credentials (401 Unauthorized)"
+            c.deliveries[idx].outcome = .Refused(reason.clone())
+            dc_stop_with_reason(mut c, .InvalidToken, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+        .Forbidden { code } => {
+            let reason = dc_scrub(c, "Discord refused action (403 Forbidden, code=$code)")
+            c.deliveries[idx].outcome = .Refused(reason.clone())
+            dc_log(mut c, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+        .NotFound { code } => {
+            let reason = dc_scrub(c, "Discord target not found (404, code=$code)")
+            c.deliveries[idx].outcome = .Refused(reason.clone())
+            dc_log(mut c, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+        .Refused { status, code } => {
+            if status >= 500 && is_mutation {
+                let reason = dc_scrub(c, "Discord upstream error ($status, code=$code); delivery outcome uncertain")
+                c.deliveries[idx].outcome = .Uncertain(reason.clone())
+                dc_log(mut c, reason)
+            } else {
+                let reason = dc_scrub(c, "Discord refused request ($status, code=$code)")
+                c.deliveries[idx].outcome = .Refused(reason.clone())
+                dc_log(mut c, reason)
+            }
+            c.deliveries[idx].outcome.clone()
+        }
+        .Transport(detail) => {
+            let reason = dc_scrub(c, "transport error (outcome uncertain): $detail")
+            c.deliveries[idx].outcome = .Uncertain(reason.clone())
+            dc_log(mut c, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+        .Malformed(detail) | .Limit(detail) => {
+            let reason = dc_scrub(c, "rejected request/response: $detail")
+            c.deliveries[idx].outcome = .Refused(reason.clone())
+            dc_log(mut c, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+        .ReconnectRequired { .. } => {
+            let reason = "gateway reconnect required during REST call"
+            c.deliveries[idx].outcome = .Uncertain(reason.clone())
+            dc_log(mut c, reason)
+            c.deliveries[idx].outcome.clone()
+        }
+    }
+}
