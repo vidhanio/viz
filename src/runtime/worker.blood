@@ -154,7 +154,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             .Other(_) => fail acp.Error.Unsupported
         }
         .Asked(id, _, _) => w.queue(acp.decline(id)?)?
-        .Inserted(_) | .Unknown(_, _) => {}
+        .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     .None
 }

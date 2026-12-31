@@ -9,14 +9,13 @@ pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, Transport, Cancelled
 @derive(Copy, Eq)
 pub enum Version { V1, V2 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
+@std.Json(transparent)
 pub struct SessionId { pub value: str }
 
 @derive(Copy, Eq)
 pub struct RequestId { pub value: i64 }
 
-@derive(Copy, Eq)
-pub struct Capabilities { pub version: Version, pub resume: bool }
 
 @derive(Eq)
 pub enum Stop { Complete, Cancelled, Other(str) }
@@ -27,6 +26,10 @@ pub enum Question { Permission, Form, Extension(str) }
 @derive(Eq)
 pub enum Event {
     Ready(Capabilities)
+    Listed(Page)
+    Closed
+    Deleted
+    Replay(str)
     Opened(SessionId)
     Inserted(str)
     Text(str)
@@ -41,6 +44,9 @@ priv enum Phase {
     Fresh
     Negotiating(Version)
     Ready
+    Listing
+    Closing
+    Deleting
     Opening(Option<SessionId>)
     Idle
     Working
@@ -52,11 +58,12 @@ pub struct Client {
     priv phase: Phase = .Fresh
     priv serial: i64 = 0
     priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
+    pub info: Option<Identity> = .None
     priv session: str = ""
     priv cancelling: bool = false
 }
 
-priv fn Client.request(mut c: Client, method: str, params: str, move phase: Phase) -> str fails { Error } {
+fn Client.request(mut c: Client, method: str, params: str, move phase: Phase) -> str fails { Error } {
     if c.serial >= 9007199254740991 { fail .Limit }
     let id = jsonrpc.Id.int(c.serial + 1)
     let .Ok(req) = try jsonrpc.Request.with_params_raw(move id, method.clone(), params.clone()) else { fail .Malformed }
@@ -70,21 +77,25 @@ priv fn Client.request(mut c: Client, method: str, params: str, move phase: Phas
 pub fn Client.initialize(mut c: Client, version: Version) -> str fails { Error } {
     if !(c.phase is .Fresh) { fail .Busy }
     let params = match version {
-        .V1 => "{\"protocolVersion\":1,\"clientCapabilities\":{}}"
-        .V2 => "{\"protocolVersion\":2,\"info\":{\"name\":\"acp\",\"version\":\"0.1\"},\"capabilities\":{}}"
+        .V1 => "{\"protocolVersion\":1,\"clientCapabilities\":{\"plan\":{},\"elicitation\":{\"form\":{},\"url\":{}}}}"
+        .V2 => "{\"protocolVersion\":2,\"info\":{\"name\":\"acp\",\"version\":\"0.1\"},\"capabilities\":{\"elicitation\":{\"form\":{},\"url\":{}}}}"
     }
     c.request("initialize", params, .Negotiating(version))?
 }
 
-pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None) -> str fails { Error } {
+pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, replay: bool = false) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
     if cwd.len() > 4096 || !cwd.starts_with("/") { fail .Malformed }
     let path = std.json.encode(cwd)
     if resume is .Some(session) {
-        if !c.capabilities.resume { fail .Unsupported }
+        if !c.capabilities.resume && !c.capabilities.load { fail .Unsupported }
         if session.value.is_empty() || session.value.len() > 512 { fail .Limit }
         let id = std.json.encode(session.value)
-        let method = if c.capabilities.version == .V1 { "session/load" } else { "session/resume" }
+        if replay && c.capabilities.version == .V2 {
+            return c.request("session/resume", "{\"cwd\":$path,\"sessionId\":$id,\"replayFrom\":{\"type\":\"start\"}}", .Opening(resume.clone()))?
+        }
+        if replay && !c.capabilities.load { fail .Unsupported }
+        let method = if replay || !c.capabilities.resume { "session/load" } else { "session/resume" }
         return c.request(method, "{\"cwd\":$path,\"mcpServers\":[],\"sessionId\":$id}", .Opening(resume.clone()))?
     }
     c.request("session/new", "{\"cwd\":$path,\"mcpServers\":[]}", .Opening(.None))?
@@ -131,21 +142,29 @@ priv fn Client.end(mut c: Client, reason: str) -> Event {
 }
 
 priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Error, std.json.Bad } {
+    if value.kind()? != .Object { fail .Malformed }
     match c.phase {
+        .Listing => {
+            let page = value.decode<Page>()?
+            if page.sessions.len() > 512 { fail .Limit }
+            for entry in page.sessions {
+                if entry.session_id.value.is_empty() || entry.session_id.value.len() > 512 { fail .Malformed }
+            }
+            c.phase = .Ready
+            .Listed(page)
+        }
+        .Closing | .Deleting => {
+            let closed = c.phase is .Closing
+            c.session = ""
+            c.phase = .Ready
+            if closed { .Closed } else { .Deleted }
+        }
         .Negotiating(offered) => {
-            let caps: Capabilities = match value.field("protocolVersion")?.as_u64()? {
-                1 => {
-                    let resume = false
-                    if value.opt_field("agentCapabilities")? is .Some(agent) {
-                        resume = agent.bool_or("loadSession", false)?
-                    }
-                    Capabilities { version: .V1, resume }
-                }
-                2 => {
-                    if offered != .V2 || value.field("capabilities")?.opt_field("session")?.is_none() { fail .Unsupported }
-                    Capabilities { version: .V2, resume: true }
-                }
-                _ => fail .Unsupported
+            let caps = negotiate(value, offered)?
+            if caps.version == .V2 {
+                c.info = .Some(value.field("info")?.decode<Identity>()?)
+            } else if value.opt_field("agentInfo")? is .Some(info) {
+                c.info = .Some(info.decode<Identity>()?)
             }
             c.capabilities = caps
             c.phase = .Ready
@@ -170,6 +189,10 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
 
 priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
     let params = std.json.Cursor.new(raw)
+    if c.phase is .Opening(.Some(old)) {
+        if params.field("sessionId")?.as_str()? != old.value { fail .Mismatch }
+        return .Replay(raw.clone())
+    }
     if params.field("sessionId")?.as_str()? != c.session || !(c.phase is .Working | .Inserted) { fail .Mismatch }
     let update = params.field("update")?
     let kind = update.field("sessionUpdate")?.as_str()?
@@ -187,7 +210,7 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
 priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {
     match msg {
         .Response { response } => {
-            if response.id.as_i64() != .Some(c.serial) || !(c.phase is .Negotiating(_) | .Opening(_) | .Working) { fail .Mismatch }
+            if response.id.as_i64() != .Some(c.serial) || !(c.phase is .Negotiating(_) | .Listing | .Closing | .Deleting | .Opening(_) | .Working) { fail .Mismatch }
             let .Result { raw } = response.outcome else {
                 c.phase = .Closed
                 if response.error() is .Some(err) {

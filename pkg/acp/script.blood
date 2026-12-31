@@ -41,10 +41,20 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             a.v2 = params.field("protocolVersion")?.as_u64()? == 2
             let result = if a.v2 {
                 "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
-            } else { "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}" }
+            } else { "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}" }
             [answer(id, result)?]
         }
-        "session/new" | "session/load" | "session/resume" => [answer(id, "{\"sessionId\":\"s\"}")?]
+        "session/list" => [answer(id, "{\"sessions\":[{\"sessionId\":\"s\",\"cwd\":\"/\"}]}")?]
+        "session/close" => [answer(id, "{}")?]
+        "session/load" => {
+            if a.v2 || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            [chunk("history")?, answer(id, "{}")?]
+        }
+        "session/resume" => {
+            if params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            [answer(id, "{}")?]
+        }
+        "session/new" => [answer(id, "{\"sessionId\":\"s\"}")?]
         "session/prompt" => {
             if a.held.is_some() || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
             let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?

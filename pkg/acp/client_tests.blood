@@ -13,7 +13,7 @@ test "a held prompt streams until its own cancellation" {
 test "v2 insertion is not completion and stale cancellation cannot target a later turn" {
     let c = Client.new()
     let a = Script.new()
-    assert(c.receive(a.reply(c.initialize(.V2)?)?[0])? == .Ready(Capabilities { version: .V2, resume: true }))
+    assert(c.receive(a.reply(c.initialize(.V2)?)?[0])? == .Ready(Capabilities { version: .V2, resume: true, list: true, close: true }))
     let session = SessionId { value: "s" }
     assert(c.receive(a.reply(c.open("/", .Some(session.clone()))?)?[0])? == .Opened(session))
     let call = c.prompt("hello")?
@@ -46,7 +46,7 @@ test "v2 caller negotiates v1, preserves future updates and refuses foreign sess
     let a = Script.new()
     let init = c.initialize(.V2)?
     let v1 = init.replace("Version\":2", "Version\":1")
-    assert(c.receive(a.reply(v1)?[0])? == .Ready(Capabilities { version: .V1, resume: true }))
+    assert(c.receive(a.reply(v1)?[0])? == .Ready(Capabilities { version: .V1, load: true, list: true, close: true }))
     assert(c.receive(a.reply(c.open("/")?)?[0])? is .Opened(_))
     let call = c.prompt("hold")?
     let frame = a.reply(call.frame)?[0].clone()
@@ -73,5 +73,23 @@ test "permission and form requests are distinct and can be declined without appr
         }
         let .Response { response } = jsonrpc.parse_message(decline(key)?)? else { fail NotFound {} }
         assert(response.id == key && response.is_err())
+    }
+}
+
+test "list, reopen and close without confusing history with new output" {
+    for version in [Version.V1, .V2] {
+        let c = Client.new()
+        let a = Script.new()
+        let .Ready(caps) = c.receive(a.reply(c.initialize(version)?)?[0])? else { fail NotFound {} }
+        assert(caps.list && caps.close)
+        let .Listed(page) = c.receive(a.reply(c.list()?)?[0])? else { fail NotFound {} }
+        let id = page.sessions[0].session_id.clone()
+        let frames = a.reply(c.open("/", .Some(id.clone()))?)?
+        if version == .V1 {
+            assert(c.receive(frames[0])? is .Replay(_))
+        }
+        assert(c.receive(frames[frames.len() - 1])? == .Opened(id))
+        assert(c.receive(a.reply(c.close()?)?[0])? == .Closed)
+        assert(c.receive(a.reply(c.open("/")?)?[0])? is .Opened(_))
     }
 }
