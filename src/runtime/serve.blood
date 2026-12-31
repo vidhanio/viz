@@ -25,7 +25,7 @@ priv struct DispatchJob {
     priv cwd: str
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { sql.Db, std.sys.Process } fails { Error } {
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
@@ -140,7 +140,7 @@ fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
     cfg.validate()?
 }
 
-priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, program: str, version: acp.Version) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher, program: str, version: acp.Version) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 })?
     defer Runtime.close(move r)?
     r.listener.polling()?
@@ -156,7 +156,7 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
             _ => fail .Unavailable
         }
         for id in r.listener.connections() {
-            let _handled: Option<bool> = try r.step(id, std.sys.Clock.wall().ns.to_u64())
+            let _handled: Option<bool> = try r.step(id, viz.contract.Timestamp { value: std.sys.Clock.wall().ns.to_u64() })
             if r.stopped { fail .Storage }
         }
         let now = std.sys.Clock.now()
@@ -170,7 +170,7 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     let settings = load_settings(config)?
     let program = settings.program
     let version = settings.version

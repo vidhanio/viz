@@ -18,10 +18,23 @@ priv fn path(location: Location) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home, fallback), suffix)
 }
 
+priv fn parse_caller() -> Option<viz.cli.PositiveId> needs { std.sys.Env } fails { cli.ValueError } {
+    let .Some(raw) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
+    .Some(viz.cli.PositiveId.parse(raw)?)
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
+        let caller = match (try parse_caller()) {
+            .Ok(id) => id
+            .Err(err) => {
+                let reason = if err.detail.is_empty() { err.expected } else { err.detail }
+                std.sys.Stdio.eprintln("invalid VIZ_THREAD '${err.text}': expected $reason")
+                return 2
+            }
+        }
         let args = std.os.args()
-        match viz.cli.parse(args) {
+        match viz.cli.parse(args, caller) {
             .Serve => {
                 let state = path(.State)
                 let config = path(.Config)

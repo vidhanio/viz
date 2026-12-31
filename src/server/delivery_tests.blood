@@ -3,20 +3,20 @@ namespace viz.server
 priv fn setup_send() -> (State, viz.contract.Command, Finished) {
     let state = State.new(MODEL_MACHINE)
     let create = viz.contract.Command {
-        id: viz.contract.Operation { session: 1, sequence: 1 }
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
         intent: .Create
     }
-    let cp = state.decide(create, 1)
+    let cp = state.decide(create, viz.contract.Timestamp { value: 1 })
     let _ = state.commit(move cp)
     let send = viz.contract.Command {
-        id: viz.contract.Operation { session: 1, sequence: 2 }
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
         intent: .Send("hello")
     }
-    let sp = state.decide(send, 2)
+    let sp = state.decide(send, viz.contract.Timestamp { value: 2 })
     let _ = state.commit(move sp)
     let owner = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send.id }
     (state, send, owner)
@@ -60,14 +60,14 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
     assert(start.command().is_none())
     assert(state.commit_delivery(move start))
     assert(state.version() == v0 + 2)
-    assert(state.snapshot_view().revision == r0 + 1)
+    assert(state.snapshot_view().revision == r0.next())
     assert(state.snapshot_view().turns[0].status == .Running)
 
     let chunk = state.plan_advance(owner, .Chunk(std.text.repeat("a", viz.contract.MAX_OUTPUT)))?
     assert(state.commit_delivery(move chunk))
     assert(state.snapshot_view().turns[0].output.len() == viz.contract.MAX_OUTPUT)
     assert(state.version() == v0 + 3)
-    assert(state.snapshot_view().revision == r0 + 2)
+    assert(state.snapshot_view().revision == r0.next().next())
 
     let finish = state.plan_finish(owner)?
     assert(finish.version() == v0 + 3)
@@ -86,7 +86,7 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
     assert(s2.commit_delivery(move done))
     assert(s2.pending_count() == 0)
     assert(s2.version() == v_before + 1)
-    assert(s2.snapshot_view().revision == r_before + 1)
+    assert(s2.snapshot_view().revision == r_before.next())
     assert(s2.snapshot_view().turns[0].status == .Completed)
 
     // Interrupted accepts diagnostic up to MAX_DIAGNOSTIC from Accepted state.
@@ -114,12 +114,12 @@ test "stale DeliveryPlan is rejected with zero mutation" {
     let stale_finish = state.plan_finish(owner)?
     // An intervening command commit invalidates pending delivery plans.
     let other_send = viz.contract.Command {
-        id: viz.contract.Operation { session: 1, sequence: 3 }
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }
         machine: MODEL_MACHINE
         target: MODEL_TARGET
         intent: .Send("other")
     }
-    let op = state.decide(other_send, 3)
+    let op = state.decide(other_send, viz.contract.Timestamp { value: 3 })
     assert(state.commit(move op).is_some())
     let v_before = state.version()
     let snap_before = state.snapshot()
@@ -134,7 +134,7 @@ test "stale DeliveryPlan is rejected with zero mutation" {
 
 test "invalid delivery transitions fail cleanly during planning" {
     let (state, send, owner) = setup_send()
-    let missing_op = viz.contract.Operation { session: 9, sequence: 9 }
+    let missing_op = viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 9 }
     let wrong_machine = Finished { machine: viz.contract.Machine { value: 99 }, target: MODEL_TARGET, id: send.id }
     let wrong_target = Finished {
         machine: MODEL_MACHINE

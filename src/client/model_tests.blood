@@ -10,7 +10,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
     verify.property(seed: 101, trials: 120) { mut t =>
         let machine = viz.contract.Machine { value: 1 }
         let target = thread(1)
-        let c = Client.new(1, machine)
+        let c = Client.new(session(1), machine)
         let cmd = c.send(target, "hello")
         let rev: u64 = 0
         let latest_seen: u64 = 0
@@ -18,7 +18,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
 
         let steps = t.uint_span(4, 12)
         for _ in 0..steps {
-            let prev_rev = c.snapshot().revision
+            let prev_rev = c.snapshot().revision.value
             match t.pick(5) {
                 0 => {
                     // Wrong-command reply with same ID must not resolve or overwrite an operation.
@@ -29,7 +29,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                         target
                         intent: .Send("different")
                     }
-                    c.receive(viz.contract.Reply { command: wrong, result: .Accepted(prev_rev + 1) })
+                    c.receive(viz.contract.Reply { command: wrong, result: .Accepted(viz.contract.Revision { value: prev_rev + 1 }) })
                     if c.outcome(cmd.id) != before { ok = false }
                     let _ = rt.sometimes("stale_reply_ignored", before == .Unknown && c.outcome(cmd.id) == .Unknown)
                 }
@@ -37,14 +37,15 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     // Duplicate or out-of-order revision update must not regress or apply prematurely.
                     let jump = t.uint_span(0, 3)
                     let candidate = if jump == 0 && prev_rev > 0 { prev_rev } else { prev_rev + jump + 1 }
+                    let cand_rev = viz.contract.Revision { value: candidate }
                     let turn = viz.contract.Turn {
                         target
-                        id: viz.contract.Operation { session: 2, sequence: candidate }
+                        id: viz.contract.Operation { session: session(2), sequence: candidate }
                         prompt: "other"
-                        revision: candidate
-                        accepted_at: candidate
+                        revision: cand_rev
+                        accepted_at: viz.contract.Timestamp { value: candidate }
                     }
-                    c.update(viz.contract.Update { machine, target, revision: candidate, turn: .Some(turn) })
+                    c.update(viz.contract.Update { machine, target, revision: cand_rev, turn: .Some(turn) })
                     latest_seen = std.num.max(latest_seen, candidate)
                     if candidate > prev_rev + 1 {
                         let _ = rt.sometimes("gap_triggers_resync", c.needs_snapshot())
@@ -54,25 +55,26 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     // Disconnecting keeps the client from consuming replies until reconnected.
                     let before = c.outcome(cmd.id)
                     c.disconnect()
-                    c.receive(viz.contract.Reply { command: cmd.clone(), result: .Accepted(prev_rev + 1) })
+                    c.receive(viz.contract.Reply { command: cmd.clone(), result: .Accepted(viz.contract.Revision { value: prev_rev + 1 }) })
                     if c.outcome(cmd.id) != before { ok = false }
                     c.reconnect()
                 }
                 3 => {
                     // A snapshot with a newer or equal revision resolves matching turns and clears resync once caught up.
                     let before = c.outcome(cmd.id)
-                    rev = std.num.max(rev, std.num.max(c.snapshot().revision, latest_seen) + 1)
+                    rev = std.num.max(rev, std.num.max(c.snapshot().revision.value, latest_seen) + 1)
                     latest_seen = rev
+                    let rev_id = viz.contract.Revision { value: rev }
                     let snap = viz.contract.Snapshot {
                         machine
-                        revision: rev
+                        revision: rev_id
                         targets: [target]
-                        turns: [viz.contract.Turn { target, id: cmd.id, prompt: "hello", revision: rev, accepted_at: rev }]
+                        turns: [viz.contract.Turn { target, id: cmd.id, prompt: "hello", revision: rev_id, accepted_at: viz.contract.Timestamp { value: rev } }]
                     }
                     c.observe(snap)
-                    let expected = if before == .Unknown { Outcome.Accepted(rev) } else { before }
+                    let expected = if before == .Unknown { Outcome.Accepted(rev_id) } else { before }
                     if c.needs_snapshot() || c.outcome(cmd.id) != expected { ok = false }
-                    let _ = rt.sometimes("snapshot_reconciles", before == .Unknown && !c.needs_snapshot() && c.outcome(cmd.id) == .Accepted(rev))
+                    let _ = rt.sometimes("snapshot_reconciles", before == .Unknown && !c.needs_snapshot() && c.outcome(cmd.id) == .Accepted(rev_id))
                 }
                 _ => {
                     // Matching reply for an already-resolved operation must stay idempotent.
@@ -81,7 +83,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     if before != .Unknown && c.outcome(cmd.id) != before { ok = false }
                 }
             }
-            let mono = c.snapshot().revision >= prev_rev
+            let mono = c.snapshot().revision.value >= prev_rev
             if !rt.always("revision_monotonic", mono) { ok = false }
         }
         ok
@@ -90,12 +92,12 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
 }
 
 test "client records server-assigned target only on accepted matching replies" {
-    let c = local(7)
+    let c = local(session(7))
     let cmd = c.create(thread(0))
     assert(c.allocated(cmd.id) == .None)
     let assigned = thread(12)
-    c.receive(viz.contract.Reply { allocated: .Some(assigned), command: cmd.clone(), result: .Accepted(1) })
-    assert(c.outcome(cmd.id) == .Accepted(1))
+    c.receive(viz.contract.Reply { allocated: .Some(assigned), command: cmd.clone(), result: .Accepted(viz.contract.Revision { value: 1 }) })
+    assert(c.outcome(cmd.id) == .Accepted(viz.contract.Revision { value: 1 }))
     assert(c.allocated(cmd.id) == .Some(assigned))
 
     let refused = c.new_project(0, "bad", "relative")

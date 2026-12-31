@@ -1,0 +1,156 @@
+namespace viz.cli
+
+priv fn last_text(move texts: Vec<str>, expected: str) -> str fails { cli.ValueError } {
+    if texts.is_empty() {
+        fail cli.ValueError { text: "", expected: expected.clone(), detail: "" }
+    }
+    texts[texts.len() - 1].clone()
+}
+
+priv fn parse_unsigned(text: str, expected: str) -> u64 fails { cli.ValueError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected: expected.clone(), detail: "" }
+        std.Overflow { .. } => fail cli.ValueError { text: text.clone(), expected: expected.clone(), detail: "number is too large" }
+    }
+}
+
+/// Strictly positive unsigned identifier (`> 0`).
+@derive(Copy, Eq)
+pub struct PositiveId { pub value: u64 }
+
+pub fn PositiveId.parse(text: str) -> PositiveId fails { cli.ValueError } {
+    let n = parse_unsigned(text, "a positive integer (> 0)")?
+    if n == 0 {
+        fail cli.ValueError { text: text.clone(), expected: "a positive integer (> 0)", detail: "ID must be greater than 0" }
+    }
+    PositiveId { value: n }
+}
+
+impl cli.Value for PositiveId {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        PositiveId.parse(last_text(move texts, "a positive integer (> 0)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Bounded page limit (`1..=viz.client.PAGE_SIZE`).
+@derive(Copy, Eq)
+pub struct PageLimit { pub value: u64 }
+
+pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
+    let expected = "an integer from 1 to ${viz.client.PAGE_SIZE}"
+    let n = parse_unsigned(text, expected)?
+    if n == 0 || n > viz.client.PAGE_SIZE {
+        fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    PageLimit { value: n }
+}
+
+impl cli.Value for PageLimit {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        PageLimit.parse(last_text(move texts, "an integer from 1 to ${viz.client.PAGE_SIZE}")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Search cursor argument (`>= 0`; `0` starts fresh).
+@derive(Copy, Eq)
+pub struct CursorArg { pub value: u64 }
+
+pub fn CursorArg.parse(text: str) -> CursorArg fails { cli.ValueError } {
+    let n = parse_unsigned(text, "a non-negative integer")?
+    CursorArg { value: n }
+}
+
+impl cli.Value for CursorArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        CursorArg.parse(last_text(move texts, "a non-negative integer")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Project or thread reference: either a positive numeric ID or a non-blank name.
+@derive(Eq)
+pub enum TargetRef {
+    Id(u64)
+    Name(str)
+}
+
+pub fn TargetRef.parse(text: str) -> TargetRef fails { cli.ValueError } {
+    if text.trim().is_empty() {
+        fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "" }
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Overflow { .. } => fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "ID is too large" }
+        std.Malformed { .. } => .None
+    }
+    match parsed {
+        .Some(n) => {
+            if n == 0 {
+                fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "ID must be greater than 0" }
+            }
+            .Id(n)
+        }
+        .None => .Name(text.clone())
+    }
+}
+
+pub fn TargetRef.as_key(t: TargetRef) -> str {
+    match t {
+        .Id(n) => "$n"
+        .Name(name) => name.clone()
+    }
+}
+
+impl cli.Value for TargetRef {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        TargetRef.parse(last_text(move texts, "a positive ID or non-empty name")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty deletion confirmation token.
+@derive(Eq)
+pub struct ConfirmKey { pub value: str }
+
+pub fn ConfirmKey.parse(text: str) -> ConfirmKey fails { cli.ValueError } {
+    if text.is_empty() {
+        fail cli.ValueError { text: "", expected: "a non-empty confirmation key", detail: "" }
+    }
+    ConfirmKey { value: text.clone() }
+}
+
+impl cli.Value for ConfirmKey {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        ConfirmKey.parse(last_text(move texts, "a non-empty confirmation key")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty directory path argument.
+@derive(Eq)
+pub struct DirArg { pub value: str }
+
+pub fn DirArg.parse(text: str) -> DirArg fails { cli.ValueError } {
+    if text.is_empty() {
+        fail cli.ValueError { text: "", expected: "a non-empty directory path", detail: "" }
+    }
+    DirArg { value: text.clone() }
+}
+
+impl cli.Value for DirArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DirArg.parse(last_text(move texts, "a non-empty directory path")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

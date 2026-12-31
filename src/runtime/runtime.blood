@@ -50,7 +50,7 @@ pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { 
     listener.close()?
 }
 
-pub fn Runtime.accept(mut r: Runtime) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+pub fn Runtime.accept(mut r: Runtime) -> viz.transport.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
     if r.stopped { fail .Closed }
     r.listener.accept()?
 }
@@ -104,7 +104,7 @@ pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { sql.Db 
 
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id)? else { return false }

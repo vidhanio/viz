@@ -8,7 +8,7 @@ pub fn Client.new_project(mut c: Client, id: u64, name: str, cwd: str) -> viz.co
     c.issue(destination(id, 0), .Edit(.NewProject(name.clone(), cwd.clone())))
 }
 
-pub fn Client.start(mut c: Client, target: viz.contract.Target, title: str, parent: u64 = 0) -> viz.contract.Command {
+pub fn Client.start(mut c: Client, target: viz.contract.Target, title: str, parent: Option<viz.contract.Thread> = .None) -> viz.contract.Command {
     c.issue(target, .Edit(.Start(title.clone(), parent)))
 }
 
@@ -56,6 +56,6 @@ pub fn Client.locate(c: Client, key: str, project: bool = false) -> viz.contract
 }
 
 pub fn Client.review_key(c: Client, target: viz.contract.Target) -> str {
-    let instance = c.instance ?? 0
-    "$instance-${c.view.revision}-${target.project.value}-${target.thread.value}"
+    let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
+    "$instance-${c.view.revision.value}-${target.project.value}-${target.thread.value}"
 }

@@ -82,9 +82,21 @@ priv linear struct Worker {
     priv deadline: u64 = 0
 }
 
-fn Worker.launch(target: viz.contract.Target, program: str, cwd: str, version: acp.Version, move binding: Option<Binding>) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn build_worker_env(target: viz.contract.Target) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "VIZ_THREAD" {
+            entries.push("$key=$value")
+        }
+    }
+    entries.push("VIZ_THREAD=${target.thread.value}")
+    entries
+}
+
+fn Worker.launch(target: viz.contract.Target, program: str, cwd: str, version: acp.Version, move binding: Option<Binding>) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     command.cwd = cwd.clone()
+    command.env = .Some(build_worker_env(target))
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?

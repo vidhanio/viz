@@ -128,7 +128,7 @@ priv fn validate(msg: Message) fails { Error } {
             for t in s.turns { validate_turn(t)? }
         }
         .Answer(.Event(e)) => {
-            if e.revision == 0 { fail .Malformed }
+            if e.revision.value == 0 { fail .Malformed }
             if e.catalog is .Some(c) { validate_catalog(c)? }
             if e.turn is .Some(t) { validate_turn(t)? }
         }

@@ -3,16 +3,38 @@ namespace viz.contract
 pub const MAX_OUTPUT: u64 = 1024
 pub const MAX_DIAGNOSTIC: u64 = 384
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord, Hash)
 pub struct Machine { pub value: u64 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord, Hash)
+pub struct StoreId { pub value: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
 pub struct Project { pub value: u64 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord, Hash)
 pub struct Thread { pub value: u64 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SessionId { pub value: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Revision { pub value: u64 }
+
+pub fn Revision.next(r: Revision) -> Revision {
+    Revision { value: r.value + 1 }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct EntryPos { pub value: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Cursor { pub value: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp { pub value: u64 }
+
+@derive(Copy, Eq, Ord, Hash)
 pub struct Target {
     pub project: Project
     pub thread: Thread
@@ -20,7 +42,7 @@ pub struct Target {
 
 @derive(Copy, Eq, Hash)
 pub struct Operation {
-    pub session: u64
+    pub session: SessionId
     pub sequence: u64
 }
 
@@ -56,7 +78,7 @@ pub enum Refusal {
 
 @derive(Copy, Eq)
 pub enum Decision {
-    Accepted(u64)
+    Accepted(Revision)
     Refused(Refusal)
 }
 
@@ -78,15 +100,15 @@ pub struct Turn {
     pub diagnostic: str = ""
     pub id: Operation
     pub prompt: str
-    pub revision: u64
-    pub accepted_at: u64
+    pub revision: Revision
+    pub accepted_at: Timestamp
 }
 
 @derive(Eq)
 pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub machine: Machine
-    pub revision: u64 = 0
+    pub revision: Revision = Revision { value: 0 }
     pub targets: Vec<Target> = []
     pub turns: Vec<Turn> = []
 }
@@ -96,7 +118,7 @@ pub struct Update {
     pub evicted: Option<Operation> = .None
     pub catalog: Option<Catalog> = .None
     pub machine: Machine
-    pub revision: u64
+    pub revision: Revision
     pub target: Target
     pub turn: Option<Turn>
 }

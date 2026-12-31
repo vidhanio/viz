@@ -111,7 +111,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 }
                 break
             }
-            s.snapshot.revision += 1
+            s.snapshot.revision = s.snapshot.revision.next()
             if terminal {
                 let _ = s.pending.remove(owner.id)
             }

@@ -68,7 +68,7 @@ priv fn stored_to_observed(o: StoredOutcome) -> ObservedOutcome {
 }
 
 priv fn op_for(slot: u8) -> viz.contract.Operation {
-    viz.contract.Operation { session: 1, sequence: slot.to_u64() + 1 }
+    viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: slot.to_u64() + 1 }
 }
 
 priv fn cmd_for(a: ModelAct) -> viz.contract.Command {
@@ -189,7 +189,7 @@ priv fn ServerSut.new(broken_dedup: bool = false) -> ServerSut {
 
 priv fn decision_to_observed(d: viz.contract.Decision) -> Option<ObservedOutcome> {
     match d {
-        .Accepted(rev) => .Some(.Accepted(rev))
+        .Accepted(rev) => .Some(.Accepted(rev.value))
         .Refused(.UnknownThread) => .Some(.UnknownThread)
         .Refused(.AlreadyCreated) => .Some(.AlreadyCreated)
         .Refused(.OperationConflict) => .Some(.OperationConflict)
@@ -221,12 +221,12 @@ impl verify.Sut<RefState, ModelAct> for ServerSut {
         let prev_receipt = if a.slot == 0 { sut.r0 } else { sut.r1 }
         // Mutant: forget deduplication on an identical Send retry by assigning a fresh ID.
         if sut.broken_dedup && a.kind != .Create && prev_receipt is .Some(r) && r.kind == a.kind {
-            cmd.id = viz.contract.Operation { session: 1, sequence: sut.next_fresh }
+            cmd.id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: sut.next_fresh }
             sut.next_fresh += 1
         }
         let prev_version = sut.state.version()
         let prev_rev = sut.state.snapshot().revision
-        let plan = sut.state.decide(cmd, 10)
+        let plan = sut.state.decide(cmd, viz.contract.Timestamp { value: 10 })
         let recorded = plan.records()
         let .Some(committed) = sut.state.commit(move plan) else { fail verify.Refused {} }
         if sut.state.snapshot().revision < prev_rev { fail verify.Refused {} }
@@ -246,7 +246,7 @@ impl verify.Sut<RefState, ModelAct> for ServerSut {
         let snap = sut.state.snapshot()
         RefState {
             created: snap.targets.contains(MODEL_TARGET)
-            revision: snap.revision
+            revision: snap.revision.value
             turns: snap.turns.len()
             r0: sut.r0
             r1: sut.r1
@@ -287,15 +287,15 @@ test "server admission and receipt deduplication conform to reference model" {
     let state = State.new(MODEL_MACHINE)
     let send_op = op_for(0)
     let early = cmd_for(ModelAct { slot: 0, kind: .SendA })
-    let early_plan = state.decide(early, 1)
+    let early_plan = state.decide(early, viz.contract.Timestamp { value: 1 })
     let .Some(early_committed) = state.commit(move early_plan) else { assert false; return }
     assert early_committed.reply.result == .Refused(.UnknownThread)
-    let create_plan = state.decide(cmd_for(ModelAct { slot: 0, kind: .Create }), 2)
+    let create_plan = state.decide(cmd_for(ModelAct { slot: 0, kind: .Create }), viz.contract.Timestamp { value: 2 })
     assert create_plan.reply().result == .Refused(.OperationConflict)
     assert state.commit(move create_plan).is_some()
-    let real_create = state.decide(cmd_for(ModelAct { slot: 1, kind: .Create }), 3)
+    let real_create = state.decide(cmd_for(ModelAct { slot: 1, kind: .Create }), viz.contract.Timestamp { value: 3 })
     assert state.commit(move real_create).is_some()
-    let retry_plan = state.decide(early, 4)
+    let retry_plan = state.decide(early, viz.contract.Timestamp { value: 4 })
     assert !retry_plan.records()
     assert retry_plan.reply() == early_committed.reply
     assert state.receipts.contains(send_op)

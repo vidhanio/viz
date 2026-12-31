@@ -11,27 +11,27 @@ pub enum PromptSource {
 @derive(Eq)
 pub enum SearchScope {
     All
-    Thread(str)
-    Project(str)
+    Thread(TargetRef)
+    Project(TargetRef)
 }
 
 /// Selected paging mode for show.
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum ShowMode {
     Full
     Latest
-    Before(str)
-    After(str)
-    At(str)
-    Turn(str)
+    Before(PositiveId)
+    After(PositiveId)
+    At(PositiveId)
+    Turn(PositiveId)
 }
 
 /// Validated show request.
 @derive(Eq)
 pub struct ShowArgs {
-    pub thread: str
+    pub thread: TargetRef
     pub mode: ShowMode
-    pub limit: Option<str>
+    pub limit: Option<PageLimit>
     pub json: bool
 }
 
@@ -40,15 +40,15 @@ pub struct ShowArgs {
 pub struct SearchArgs {
     pub term: str
     pub scope: SearchScope
-    pub before: Option<str>
-    pub limit: Option<str>
+    pub before: Option<CursorArg>
+    pub limit: Option<PageLimit>
     pub json: bool
 }
 
 /// Validated thread list request.
 @derive(Eq)
 pub struct ListArgs {
-    pub project: Option<str>
+    pub project: Option<TargetRef>
     pub tree: bool
     pub include_archived: bool
     pub json: bool
@@ -58,10 +58,11 @@ pub struct ListArgs {
 @derive(Eq)
 pub struct RunArgs {
     pub prompt: PromptSource
-    pub project: Option<str>
+    pub project: Option<TargetRef>
     pub title: Option<str>
-    pub parent: Option<str>
-    pub id: Option<str>
+    pub parent: Option<TargetRef>
+    pub id: Option<PositiveId>
+    pub root: bool
     pub detach: bool
     pub json: bool
 }
@@ -69,8 +70,8 @@ pub struct RunArgs {
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
-    Send { thread: str, prompt: PromptSource, detach: bool }
-    Stop { thread: str }
+    Send { thread: TargetRef, prompt: PromptSource, detach: bool }
+    Stop { thread: TargetRef }
     Show(ShowArgs)
     Search(SearchArgs)
     List(ListArgs)
@@ -133,12 +134,12 @@ priv fn resolve_prompt(s: cli.Spec, cmd: cli.CmdId, move prompt: Option<str>, st
 }
 
 priv fn parse_show(
-    move thread: str,
-    move before: Option<str>,
-    move after: Option<str>,
-    move at: Option<str>,
-    move turn: Option<str>,
-    move limit: Option<str>,
+    move thread: TargetRef,
+    move before: Option<PositiveId>,
+    move after: Option<PositiveId>,
+    move at: Option<PositiveId>,
+    move turn: Option<PositiveId>,
+    move limit: Option<PageLimit>,
     json: bool,
 ) -> ShowArgs {
     let mode: ShowMode = if before is .Some(entry) {
@@ -157,8 +158,17 @@ priv fn parse_show(
     ShowArgs { thread, mode, limit, json }
 }
 
+priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<TargetRef>, root: bool, caller: Option<PositiveId>) -> Option<TargetRef> {
+    if parent.is_none() && project.is_none() && !root {
+        if caller is .Some(caller_id) {
+            return .Some(.Id(caller_id.value))
+        }
+    }
+    parent
+}
+
 /// Parse and validate command-line arguments without performing I/O.
-pub fn parse(args: Vec<str>) -> Parsed {
+pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
     let s = spec()
     let matched = match (try cli.matches(s, args)) {
         .Ok(m) => m
@@ -174,12 +184,13 @@ pub fn parse(args: Vec<str>) -> Parsed {
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, id, stdin, detach, json, prompt } => {
+        .Run { project, title, parent, root, id, stdin, detach, json, prompt } => {
             let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
                 .Ok(p) => p
                 .Err(err) => return err
             }
-            .Run(.Run(RunArgs { prompt: source, project, title, parent, id, detach, json }))
+            let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
+            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, id, root, detach, json }))
         }
         .Send { stdin, detach, thread, prompt } => {
             let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
@@ -190,7 +201,14 @@ pub fn parse(args: Vec<str>) -> Parsed {
         }
         .Stop { thread } => .Run(.Stop { thread })
         .Show { before, after, at, turn, limit, json, thread } => {
-            .Run(.Show(parse_show(move thread, move before, move after, move at, move turn, move limit, json)))
+            let resolved_thread: TargetRef = match thread {
+                .Some(t) => t
+                .None => match caller {
+                    .Some(caller_id) => .Id(caller_id.value)
+                    .None => return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
+                }
+            }
+            .Run(.Show(parse_show(move resolved_thread, move before, move after, move at, move turn, move limit, json)))
         }
         .Search { thread, project, before, limit, json, term } => {
             let scope: SearchScope = if thread is .Some(key) {
@@ -207,10 +225,26 @@ pub fn parse(args: Vec<str>) -> Parsed {
         }
         .Project { action } => .Run(.Project(action))
         .Thread { action } => {
-            if action is .Move { dir: .None, inherit: false, .. } {
-                return refuse_cmd(matched.spec, active_cmd, "expected either --dir PATH or --inherit")
+            match move action {
+                .Move { dir: .None, inherit: false, .. } => {
+                    refuse_cmd(matched.spec, active_cmd, "expected either --dir PATH or --inherit")
+                }
+                .Create { project, parent, root, id, json, title } => {
+                    let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
+                    .Run(.Thread(.Create { project, parent: effective_parent, root, id, json, title }))
+                }
+                .Show { json, thread } => {
+                    let resolved_thread: TargetRef = match thread {
+                        .Some(t) => t
+                        .None => match caller {
+                            .Some(caller_id) => .Id(caller_id.value)
+                            .None => return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
+                        }
+                    }
+                    .Run(.Thread(.Show { json, thread: .Some(resolved_thread) }))
+                }
+                other => .Run(.Thread(move other))
             }
-            .Run(.Thread(action))
         }
     }
 }

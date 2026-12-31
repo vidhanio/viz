@@ -15,14 +15,14 @@ test "bad header, tags, incomplete fields and trailing bytes are malformed" {
     bad_magic[0] = 'X'
     assert((try decode(bad_magic)) is .Err(.Malformed))
     let bad_version = body.to_vec()
-    bad_version[3] = (VERSION + 1).to_u8()
+    bad_version[3] = (VERSION.value + 1).to_u8()
     assert((try decode(bad_version)) is .Err(.Malformed))
     let bad_tag = b"VIZ".to_vec()
-    bad_tag.push(VERSION.to_u8())
+    bad_tag.push(VERSION.value.to_u8())
     bad_tag.push(255)
     assert((try decode(bad_tag)) is .Err(.Malformed))
     let truncated_hello = b"VIZ".to_vec()
-    truncated_hello.push(VERSION.to_u8())
+    truncated_hello.push(VERSION.value.to_u8())
     truncated_hello.push(0)
     assert((try decode(truncated_hello)) is .Err(.Malformed))
     let trailing = body.to_vec()
@@ -35,12 +35,12 @@ test "bad header, tags, incomplete fields and trailing bytes are malformed" {
 test "every request and response variant round-trips" {
     let machine = viz.contract.Machine { value: std.u64.MAX }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 7 }, thread: viz.contract.Thread { value: 8 } }
-    let id = viz.contract.Operation { session: 12, sequence: 99 }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 12 }, sequence: 99 }
 
     round_trip(.Ask(.Hello(VERSION)))?
     round_trip(.Ask(.Subscribe))?
     round_trip(.Ask(.Next))?
-    round_trip(.Answer(.Welcome(machine, 42)))?
+    round_trip(.Answer(.Welcome(machine, viz.contract.StoreId { value: 42 })))?
     round_trip(.Answer(.Incompatible))?
     round_trip(.Answer(.Busy))?
     round_trip(.Answer(.Limit))?
@@ -50,15 +50,15 @@ test "every request and response variant round-trips" {
         .Create,
         .Send("Go\n☃"),
         .Send(""),
-        .Stop(viz.contract.Operation { session: 3, sequence: 4 }),
+        .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 }),
         .Edit(.NewProject("Atlas", "/tmp/atlas")),
-        .Edit(.Start("Parent", 0)),
-        .Edit(.Start("Child", 10)),
+        .Edit(.Start("Parent", .None)),
+        .Edit(.Start("Child", .Some(viz.contract.Thread { value: 10 }))),
         .Edit(.Rename("Renamed")),
         .Edit(.Move("/tmp/moved")),
         .Edit(.Archive),
         .Edit(.Restore),
-        .Edit(.Delete(55)),
+        .Edit(.Delete(viz.contract.Revision { value: 55 })),
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
@@ -67,7 +67,7 @@ test "every request and response variant round-trips" {
 
     let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send("Go\n☃") }
     let decisions: Vec<viz.contract.Decision> = [
-        .Accepted(3),
+        .Accepted(viz.contract.Revision { value: 3 }),
         .Refused(.WrongMachine),
         .Refused(.AlreadyCreated),
         .Refused(.UnknownThread),
@@ -84,14 +84,14 @@ test "every request and response variant round-trips" {
         round_trip(.Answer(.Reply(viz.contract.Reply { allocated: .Some(dest), command: cmd.clone(), result })))?
     }
 
-    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: 1, target: dest, turn: .None })))?
-    let turn = viz.contract.Turn { target: dest, status: .Running, output: "out", diagnostic: "diag", id, accepted_at: 9, revision: 2, prompt: "hi" }
-    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: 2, target: dest, turn: .Some(turn), evicted: .Some(id) })))?
+    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 1 }, target: dest, turn: .None })))?
+    let turn = viz.contract.Turn { target: dest, status: .Running, output: "out", diagnostic: "diag", id, accepted_at: viz.contract.Timestamp { value: 9 }, revision: viz.contract.Revision { value: 2 }, prompt: "hi" }
+    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 2 }, target: dest, turn: .Some(turn), evicted: .Some(id) })))?
     let catalog = viz.contract.Catalog {}
     catalog.projects.push(viz.contract.Workspace { id: dest.project, name: "Atlas", cwd: "/work" })
-    catalog.threads.push(viz.contract.Conversation { target: dest, title: "Main", parent: 0, cwd: "/sub", archived: true })
-    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: 3, target: dest, turn: .None, catalog: .Some(catalog) })))?
-    assert((try encode(.Answer(.Event(viz.contract.Update { machine, revision: 0, target: dest, turn: .None })))) is .Err(.Malformed))
+    catalog.threads.push(viz.contract.Conversation { target: dest, title: "Main", parent: .None, cwd: "/sub", archived: true })
+    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 3 }, target: dest, turn: .None, catalog: .Some(catalog) })))?
+    assert((try encode(.Answer(.Event(viz.contract.Update { machine, revision: viz.contract.Revision { value: 0 }, target: dest, turn: .None })))) is .Err(.Malformed))
     let zero_rev = pack_body(.Event(WireUpdate { machine: 1, revision: 0, target: WireTarget { project: 1, thread: 2 }, evicted: .None, turn: .None, catalog: .None }))
     assert((try decode(zero_rev.view_of())) is .Err(.Malformed))
 }
@@ -99,7 +99,7 @@ test "every request and response variant round-trips" {
 test "maximum snapshot fits and domain limits fail on encode and decode" {
     let machine = viz.contract.Machine { value: 4 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
-    let s = viz.contract.Snapshot { machine, revision: MAX_TURNS + 1 }
+    let s = viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: MAX_TURNS + 1 } }
     let catalog = viz.contract.Catalog {}
     for i in 0..MAX_THREADS {
         let p = viz.contract.Project { value: i + 1 }
@@ -109,8 +109,8 @@ test "maximum snapshot fits and domain limits fail on encode and decode" {
     }
     s.replace_catalog(catalog)
     for i in 0..MAX_TURNS {
-        let id = viz.contract.Operation { session: i, sequence: 8 }
-        s.turns.push(viz.contract.Turn { target: dest, output: std.text.repeat("o", 1024), diagnostic: std.text.repeat("d", 384), id, revision: i + 2, accepted_at: i + 9, prompt: std.text.repeat("x", MAX_PROMPT) })
+        let id = viz.contract.Operation { session: viz.contract.SessionId { value: i }, sequence: 8 }
+        s.turns.push(viz.contract.Turn { target: dest, output: std.text.repeat("o", 1024), diagnostic: std.text.repeat("d", 384), id, revision: viz.contract.Revision { value: i + 2 }, accepted_at: viz.contract.Timestamp { value: i + 9 }, prompt: std.text.repeat("x", MAX_PROMPT) })
     }
     round_trip(.Answer(.Snapshot(s.clone())))?
 
@@ -150,7 +150,7 @@ test "maximum snapshot fits and domain limits fail on encode and decode" {
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {
     let machine = viz.contract.Machine { value: 4 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
-    let id = viz.contract.Operation { session: 1, sequence: 2 }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
     let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send("x") }
     let frame = encode(.Ask(.Submit(cmd)))?
     for i in 4..frame.len() {
@@ -168,7 +168,7 @@ test "every truncated send, invalid utf8 and overflowing lengths fail decoding" 
     assert((try decode(overflow_str)) is .Err(.Malformed))
 
     // Overflowing element count for Snapshot turns list (u64.MAX as LEB128 varint).
-    let snap = encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: 1 })))?
+    let snap = encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 1 } })))?
     let overflow_vec = snap.view_of()[4..(snap.len() - 1)].to_vec()
     for _ in 0..9 { overflow_vec.push(255) }
     overflow_vec.push(1)
@@ -179,17 +179,17 @@ test "page scope, directions, maximum entries and limit survive bind framing" {
     let scope = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
     let directions: Vec<viz.contract.Direction> = [.Before, .After, .At, .Turn]
     for direction in directions {
-        round_trip(.Ask(.Read(viz.contract.Query { scope, cursor: 7, term: "needle", direction })))?
+        round_trip(.Ask(.Read(viz.contract.Query { scope, cursor: viz.contract.Cursor { value: 7 }, term: "needle", direction })))?
     }
     let kinds: Vec<viz.contract.Kind> = [
         .Prompt, .Assistant, .State(.Accepted), .State(.Running),
         .State(.Stopping), .State(.Completed), .State(.Cancelled), .State(.Interrupted),
     ]
-    let page = viz.contract.Page { revision: 9 }
+    let page = viz.contract.Page { revision: viz.contract.Revision { value: 9 } }
     for i in 0..viz.contract.PAGE_SIZE {
         let kind = kinds[i % kinds.len()]
         page.entries.push(viz.contract.Entry {
-            target: scope, turn: 8, entry: i, cursor: 24 + i, kind,
+            target: scope, turn: viz.contract.Revision { value: 8 }, entry: viz.contract.EntryPos { value: i }, cursor: viz.contract.Cursor { value: 24 + i }, kind,
             project_name: std.text.repeat("p", 128), title: std.text.repeat("t", 128), text: std.text.repeat("x", 1024),
         })
     }

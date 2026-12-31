@@ -33,7 +33,7 @@ priv fn Run.new(t: Trace) -> Run {
     let initial = state.snapshot()
     Run {
         now: t.start, state, snapshots: [initial],
-        clients: [viz.client.Client.new(t.alice, machine), viz.client.Client.new(t.bob, machine)],
+        clients: [viz.client.Client.new(viz.contract.SessionId { value: t.alice }, machine), viz.client.Client.new(viz.contract.SessionId { value: t.bob }, machine)],
     }
 }
 
@@ -45,7 +45,7 @@ priv fn index(actor: Actor) -> u64 {
 }
 
 priv fn sender(t: Trace, id: viz.contract.Operation) -> u64 {
-    if id.session == t.alice { 0 } else { 1 }
+    if id.session.value == t.alice { 0 } else { 1 }
 }
 
 priv fn Run.issue(mut r: Run, t: Trace, actor: Actor, move cmd: viz.contract.Command) fails { Divergence } {
@@ -53,7 +53,7 @@ priv fn Run.issue(mut r: Run, t: Trace, actor: Actor, move cmd: viz.contract.Com
         .Alice => t.alice
         .Bob => t.bob
     }
-    expect("viz.client.issue session", session, cmd.id.session)?
+    expect("viz.client.issue session", session, cmd.id.session.value)?
     expect("viz.client.issue machine", t.machine, cmd.machine.value)?
     expect("viz.client.issue target", true, cmd.target == thread_target(t, t.thread))?
     for previous in r.commands {
@@ -63,7 +63,7 @@ priv fn Run.issue(mut r: Run, t: Trace, actor: Actor, move cmd: viz.contract.Com
 }
 
 priv fn Run.submit(mut r: Run, t: Trace, slot: u64, cmd: viz.contract.Command, link: Link) fails { Divergence } {
-    let plan = r.state.decide(cmd, r.now)
+    let plan = r.state.decide(cmd, viz.contract.Timestamp { value: r.now })
     let .Some(commit) = r.state.commit(move plan) else {
         fail Divergence { owner: "viz.server.commit", expected: "commit", actual: "stale plan" }
     }
@@ -84,14 +84,14 @@ priv fn Run.submit(mut r: Run, t: Trace, slot: u64, cmd: viz.contract.Command, l
 }
 
 priv fn Run.history(r: Run, snapshot: viz.contract.Snapshot, revision: u64, slots: Vec<u64>) fails { Divergence, NotFound } {
-    expect("viz.client.snapshot revision", revision, snapshot.revision)?
+    expect("viz.client.snapshot revision", revision, snapshot.revision.value)?
     expect("viz.client.snapshot matches server", true, snapshot == r.snapshots.get(revision)?)?
     expect("history length", slots.len(), snapshot.turns.len())?
     for i in 0..slots.len() {
         let cmd = r.commands.get(slots[i])?
         let turn = snapshot.turns[i]
         expect("history target", true, snapshot.targets.contains(cmd.target))?
-        expect("history session", cmd.id.session, turn.id.session)?
+        expect("history session", cmd.id.session.value, turn.id.session.value)?
         expect("history sequence", cmd.id.sequence, turn.id.sequence)?
         let .Send(prompt) = cmd.intent else {
             fail Divergence { owner: "lab.history", expected: "send", actual: "create" }
@@ -162,11 +162,11 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
                 }
             }
         }
-        .Plan(slot) => r.plans.push(r.state.decide(r.commands.get(slot)?, r.now))
+        .Plan(slot) => r.plans.push(r.state.decide(r.commands.get(slot)?, viz.contract.Timestamp { value: r.now }))
         .RejectStale => expect("viz.server.commit stale", true, r.state.commit(r.plans.pop()?).is_none())?
         .RejectForeign(slot, other) => {
             let foreign = viz.server.State.new(viz.contract.Machine { value: other })
-            let plan = r.state.decide(r.commands.get(slot)?, r.now)
+            let plan = r.state.decide(r.commands.get(slot)?, viz.contract.Timestamp { value: r.now })
             expect("viz.server.commit foreign", true, foreign.commit(move plan).is_none())?
         }
         .ExpectOutcome(slot, expected) => {
@@ -196,7 +196,7 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
             let id = r.commands.get(slot)?.id
             for turn in r.state.snapshot().turns {
                 if turn.id == id {
-                    expect("viz.server.decide accepted_at", time, turn.accepted_at)?
+                    expect("viz.server.decide accepted_at", time, turn.accepted_at.value)?
                     return
                 }
             }
@@ -232,14 +232,14 @@ priv fn simulate(t: Trace, verbose: bool) -> Option<str> needs { std.sys.Stdio }
         if !verbose && result.is_none() { continue }
         let pending = std.json.encode(r.pending)
         let label = "step ${i + 1} ${std.json.encode(step)}"
-        let state = "t=${r.now} revision=${r.state.snapshot().revision} pending=$pending attempts=${r.attempts.len()} completed=${r.completed}"
+        let state = "t=${r.now} revision=${r.state.snapshot().revision.value} pending=$pending attempts=${r.attempts.len()} completed=${r.completed}"
         if verbose {
             let outcomes: Vec<Status> = []
             for cmd in r.commands {
                 let origin = sender(t, cmd.id)
                 outcomes.push(status(r.clients[origin].outcome(cmd.id)))
             }
-            std.sys.Stdio.eprintln("$label $state views=${r.clients[0].snapshot().revision},${r.clients[1].snapshot().revision} outcomes=${std.json.encode(outcomes)}")
+            std.sys.Stdio.eprintln("$label $state views=${r.clients[0].snapshot().revision.value},${r.clients[1].snapshot().revision.value} outcomes=${std.json.encode(outcomes)}")
         }
         if result is .Some(problem) {
             return .Some("${t.name} first divergence at $label\n$problem\n$state")

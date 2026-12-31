@@ -1,6 +1,12 @@
 namespace viz.transport
 
-pub const VERSION: u64 = 3
+@derive(Copy, Eq, Hash)
+pub struct PeerId { pub value: u64 }
+
+@derive(Copy, Eq)
+pub struct WireVersion { pub value: u64 }
+
+pub const VERSION: WireVersion = WireVersion { value: 3 }
 pub const MAX_PROMPT: u64 = 1024
 pub const MAX_THREADS: u64 = viz.contract.CATALOG_LIMIT
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
@@ -13,7 +19,7 @@ pub enum Error { Malformed, Limit, Truncated, Closed, Incompatible, Busy, OutOfO
 
 @derive(Eq)
 pub enum Request {
-    Hello(u64)
+    Hello(WireVersion)
     Submit(viz.contract.Command)
     Subscribe
     Read(viz.contract.Query)
@@ -22,7 +28,7 @@ pub enum Request {
 
 @derive(Eq)
 pub enum Response {
-    Welcome(viz.contract.Machine, u64)
+    Welcome(viz.contract.Machine, viz.contract.StoreId)
     Incompatible
     Busy
     Limit

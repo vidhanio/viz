@@ -4,8 +4,8 @@ priv fn wire_target(t: viz.contract.Target) -> WireTarget { WireTarget { project
 priv fn from_target(t: WireTarget) -> viz.contract.Target {
     viz.contract.Target { project: viz.contract.Project { value: t.project }, thread: viz.contract.Thread { value: t.thread } }
 }
-priv fn wire_op(id: viz.contract.Operation) -> WireOp { WireOp { session: id.session, sequence: id.sequence } }
-priv fn from_op(id: WireOp) -> viz.contract.Operation { viz.contract.Operation { session: id.session, sequence: id.sequence } }
+priv fn wire_op(id: viz.contract.Operation) -> WireOp { WireOp { session: id.session.value, sequence: id.sequence } }
+priv fn from_op(id: WireOp) -> viz.contract.Operation { viz.contract.Operation { session: viz.contract.SessionId { value: id.session }, sequence: id.sequence } }
 
 priv fn wire_status(s: viz.contract.Status) -> WireStatus {
     match s { .Accepted => .Accepted, .Running => .Running, .Stopping => .Stopping, .Completed => .Completed, .Cancelled => .Cancelled, .Interrupted => .Interrupted }
@@ -28,7 +28,7 @@ priv fn from_kind(k: WireKind) -> viz.contract.Kind {
 
 priv fn wire_decision(d: viz.contract.Decision) -> WireDecision {
     match d {
-        .Accepted(rev) => .Accepted(rev)
+        .Accepted(rev) => .Accepted(rev.value)
         .Refused(.WrongMachine) => .Refused(.WrongMachine)
         .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
         .Refused(.UnknownThread) => .Refused(.UnknownThread)
@@ -43,7 +43,7 @@ priv fn wire_decision(d: viz.contract.Decision) -> WireDecision {
 }
 priv fn from_decision(d: WireDecision) -> viz.contract.Decision {
     match d {
-        .Accepted(rev) => .Accepted(rev)
+        .Accepted(rev) => .Accepted(viz.contract.Revision { value: rev })
         .Refused(.WrongMachine) => .Refused(.WrongMachine)
         .Refused(.AlreadyCreated) => .Refused(.AlreadyCreated)
         .Refused(.UnknownThread) => .Refused(.UnknownThread)
@@ -63,12 +63,15 @@ priv fn wire_command(cmd: viz.contract.Command) -> WireCommand {
         .Send(text) => .Send(text.clone())
         .Stop(id) => .Stop(wire_op(id))
         .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(name.clone(), cwd.clone()))
-        .Edit(.Start(title, parent)) => .Edit(.Start(title.clone(), parent))
+        .Edit(.Start(title, parent)) => {
+            let parent_id: u64 = if parent is .Some(p) { p.value } else { 0 }
+            .Edit(.Start(title.clone(), parent_id))
+        }
         .Edit(.Rename(name)) => .Edit(.Rename(name.clone()))
         .Edit(.Move(cwd)) => .Edit(.Move(cwd.clone()))
         .Edit(.Archive) => .Edit(.Archive)
         .Edit(.Restore) => .Edit(.Restore)
-        .Edit(.Delete(rev)) => .Edit(.Delete(rev))
+        .Edit(.Delete(rev)) => .Edit(.Delete(rev.value))
     }
     WireCommand { id: wire_op(cmd.id), machine: cmd.machine.value, target: wire_target(cmd.target), intent }
 }
@@ -80,28 +83,31 @@ priv fn from_command(move cmd: WireCommand) -> viz.contract.Command {
         .Send(text) => .Send(move text)
         .Stop(op) => .Stop(from_op(op))
         .Edit(.NewProject(name, cwd)) => .Edit(.NewProject(move name, move cwd))
-        .Edit(.Start(title, parent)) => .Edit(.Start(move title, parent))
+        .Edit(.Start(title, parent)) => {
+            let parent_thread: Option<viz.contract.Thread> = if parent == 0 { .None } else { .Some(viz.contract.Thread { value: parent }) }
+            .Edit(.Start(move title, parent_thread))
+        }
         .Edit(.Rename(name)) => .Edit(.Rename(move name))
         .Edit(.Move(cwd)) => .Edit(.Move(move cwd))
         .Edit(.Archive) => .Edit(.Archive)
         .Edit(.Restore) => .Edit(.Restore)
-        .Edit(.Delete(rev)) => .Edit(.Delete(rev))
+        .Edit(.Delete(rev)) => .Edit(.Delete(viz.contract.Revision { value: rev }))
     }
     viz.contract.Command { id: from_op(id), machine: viz.contract.Machine { value: machine }, target: from_target(target), intent: move out }
 }
 
 priv fn wire_turn(t: viz.contract.Turn) -> WireTurn {
     WireTurn {
-        target: wire_target(t.target), revision: t.revision, status: wire_status(t.status),
+        target: wire_target(t.target), revision: t.revision.value, status: wire_status(t.status),
         output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: wire_op(t.id),
-        accepted_at: t.accepted_at, prompt: t.prompt.clone(),
+        accepted_at: t.accepted_at.value, prompt: t.prompt.clone(),
     }
 }
 priv fn from_turn(t: WireTurn) -> viz.contract.Turn {
     viz.contract.Turn {
-        target: from_target(t.target), revision: t.revision, status: from_status(t.status),
+        target: from_target(t.target), revision: viz.contract.Revision { value: t.revision }, status: from_status(t.status),
         output: t.output.clone(), diagnostic: t.diagnostic.clone(), id: from_op(t.id),
-        accepted_at: t.accepted_at, prompt: t.prompt.clone(),
+        accepted_at: viz.contract.Timestamp { value: t.accepted_at }, prompt: t.prompt.clone(),
     }
 }
 
@@ -110,7 +116,8 @@ priv fn wire_catalog(c: viz.contract.Catalog) -> WireCatalog {
     for p in c.projects { projects.push(WireWorkspace { id: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() }) }
     let threads: Vec<WireConversation> = []
     for t in c.threads {
-        threads.push(WireConversation { target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent: t.parent, archived: t.archived })
+        let parent: u64 = if t.parent is .Some(p) { p.value } else { 0 }
+        threads.push(WireConversation { target: wire_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived })
     }
     WireCatalog { projects, threads }
 }
@@ -118,19 +125,20 @@ priv fn from_catalog(c: WireCatalog) -> viz.contract.Catalog {
     let out = viz.contract.Catalog {}
     for p in c.projects { out.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: p.id }, name: p.name.clone(), cwd: p.cwd.clone() }) }
     for t in c.threads {
-        out.threads.push(viz.contract.Conversation { target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent: t.parent, archived: t.archived })
+        let parent: Option<viz.contract.Thread> = if t.parent == 0 { .None } else { .Some(viz.contract.Thread { value: t.parent }) }
+        out.threads.push(viz.contract.Conversation { target: from_target(t.target), title: t.title.clone(), cwd: t.cwd.clone(), parent, archived: t.archived })
     }
     out
 }
 
 priv fn to_wire(msg: Message) -> WireMessage {
     match msg {
-        .Ask(.Hello(version)) => .Hello(version)
+        .Ask(.Hello(version)) => .Hello(version.value)
         .Ask(.Subscribe) => .Subscribe
         .Ask(.Next) => .Next
-        .Ask(.Read(q)) => .Read(WireQuery { scope: wire_target(q.scope), term: q.term.clone(), direction: wire_direction(q.direction), cursor: q.cursor, limit: q.limit })
+        .Ask(.Read(q)) => .Read(WireQuery { scope: wire_target(q.scope), term: q.term.clone(), direction: wire_direction(q.direction), cursor: q.cursor.value, limit: q.limit })
         .Ask(.Submit(cmd)) => .Submit(wire_command(cmd))
-        .Answer(.Welcome(machine, store)) => .Welcome(machine.value, store)
+        .Answer(.Welcome(machine, store)) => .Welcome(machine.value, store.value)
         .Answer(.Incompatible) => .Incompatible
         .Answer(.Busy) => .Busy
         .Answer(.Limit) => .Limit
@@ -140,10 +148,10 @@ priv fn to_wire(msg: Message) -> WireMessage {
             for e in page.entries {
                 entries.push(WireEntry {
                     target: wire_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
-                    turn: e.turn, entry: e.entry, cursor: e.cursor, kind: wire_kind(e.kind), text: e.text.clone(),
+                    turn: e.turn.value, entry: e.entry.value, cursor: e.cursor.value, kind: wire_kind(e.kind), text: e.text.clone(),
                 })
             }
-            .Page(WirePage { revision: page.revision, entries })
+            .Page(WirePage { revision: page.revision.value, entries })
         }
         .Answer(.Reply(reply)) => .Reply(WireReply {
             command: wire_command(reply.command),
@@ -153,10 +161,10 @@ priv fn to_wire(msg: Message) -> WireMessage {
         .Answer(.Snapshot(s)) => {
             let turns: Vec<WireTurn> = []
             for t in s.turns { turns.push(wire_turn(t)) }
-            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision, catalog: wire_catalog(s.catalog), turns })
+            .Snapshot(WireSnapshot { machine: s.machine.value, revision: s.revision.value, catalog: wire_catalog(s.catalog), turns })
         }
         .Answer(.Event(e)) => .Event(WireUpdate {
-            machine: e.machine.value, revision: e.revision, target: wire_target(e.target),
+            machine: e.machine.value, revision: e.revision.value, target: wire_target(e.target),
             evicted: if e.evicted is .Some(id) { .Some(wire_op(id)) } else { .None },
             turn: if e.turn is .Some(t) { .Some(wire_turn(t)) } else { .None },
             catalog: if e.catalog is .Some(c) { .Some(wire_catalog(c)) } else { .None },
@@ -166,22 +174,22 @@ priv fn to_wire(msg: Message) -> WireMessage {
 
 priv fn from_wire(move wire: WireMessage) -> Message {
     match move wire {
-        .Hello(version) => .Ask(.Hello(version))
+        .Hello(version) => .Ask(.Hello(WireVersion { value: version }))
         .Subscribe => .Ask(.Subscribe)
         .Next => .Ask(.Next)
-        .Read(q) => .Ask(.Read(viz.contract.Query { scope: from_target(q.scope), term: q.term.clone(), direction: from_direction(q.direction), cursor: q.cursor, limit: q.limit }))
+        .Read(q) => .Ask(.Read(viz.contract.Query { scope: from_target(q.scope), term: q.term.clone(), direction: from_direction(q.direction), cursor: viz.contract.Cursor { value: q.cursor }, limit: q.limit }))
         .Submit(cmd) => .Ask(.Submit(from_command(move cmd)))
-        .Welcome(machine, store) => .Answer(.Welcome(viz.contract.Machine { value: machine }, store))
+        .Welcome(machine, store) => .Answer(.Welcome(viz.contract.Machine { value: machine }, viz.contract.StoreId { value: store }))
         .Incompatible => .Answer(.Incompatible)
         .Busy => .Answer(.Busy)
         .Limit => .Answer(.Limit)
         .Idle => .Answer(.Idle)
         .Page(page) => {
-            let out = viz.contract.Page { revision: page.revision }
+            let out = viz.contract.Page { revision: viz.contract.Revision { value: page.revision } }
             for e in page.entries {
                 out.entries.push(viz.contract.Entry {
                     target: from_target(e.target), project_name: e.project_name.clone(), title: e.title.clone(),
-                    turn: e.turn, entry: e.entry, cursor: e.cursor, kind: from_kind(e.kind), text: e.text.clone(),
+                    turn: viz.contract.Revision { value: e.turn }, entry: viz.contract.EntryPos { value: e.entry }, cursor: viz.contract.Cursor { value: e.cursor }, kind: from_kind(e.kind), text: e.text.clone(),
                 })
             }
             .Answer(.Page(out))
@@ -192,13 +200,13 @@ priv fn from_wire(move wire: WireMessage) -> Message {
             .Answer(.Reply(viz.contract.Reply { allocated: resolved, command: from_command(move command), result: from_decision(result) }))
         }
         .Snapshot(s) => {
-            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: s.revision }
+            let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: viz.contract.Revision { value: s.revision } }
             snap.replace_catalog(from_catalog(s.catalog))
             for t in s.turns { snap.turns.push(from_turn(t)) }
             .Answer(.Snapshot(snap))
         }
         .Event(e) => .Answer(.Event(viz.contract.Update {
-            machine: viz.contract.Machine { value: e.machine }, revision: e.revision, target: from_target(e.target),
+            machine: viz.contract.Machine { value: e.machine }, revision: viz.contract.Revision { value: e.revision }, target: from_target(e.target),
             evicted: if e.evicted is .Some(id) { .Some(from_op(id)) } else { .None },
             turn: if e.turn is .Some(t) { .Some(from_turn(t)) } else { .None },
             catalog: if e.catalog is .Some(c) { .Some(from_catalog(c)) } else { .None },
@@ -208,7 +216,7 @@ priv fn from_wire(move wire: WireMessage) -> Message {
 
 priv fn pack_body_into(mut b: std.bytes.Bytes, wire: WireMessage) {
     b.push_bytes(MAGIC)
-    b.push_byte(VERSION.to_u8())
+    b.push_byte(VERSION.value.to_u8())
     b.with_vec { mut v => bind.Pack.pack(wire, mut v.items) }
 }
 
@@ -235,7 +243,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
         bind.TooLarge { .. } => fail .Limit
     }
     let wire = try {
-        bind.expect_header(bytes, mut r, MAGIC, VERSION.to_u8())?
+        bind.expect_header(bytes, mut r, MAGIC, VERSION.value.to_u8())?
         let msg: WireMessage = bind.Pack.unpack(bytes, mut r)?
         bind.finished(bytes, r)?
         msg

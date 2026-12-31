@@ -2,8 +2,8 @@ namespace viz.server
 
 pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
-    priv projects: Set<u64> = Set.new()
-    priv threads: Set<u64> = Set.new()
+    priv projects: Set<viz.contract.Project> = Set.new()
+    priv threads: Set<viz.contract.Thread> = Set.new()
     priv next_project: u64 = 2
     priv next_thread: u64 = 1
     priv version: u64 = 0
@@ -15,7 +15,7 @@ pub struct State {
 
 pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
     let s = State { snapshot: viz.contract.Snapshot { machine } }
-    let _ = s.projects.insert(1)
+    let _ = s.projects.insert(viz.contract.Project { value: 1 })
     s.snapshot.catalog.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "local", cwd: cwd.clone() })
     s
 }
@@ -71,7 +71,7 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
     }
     match command.intent {
         .Create => {
-            let (resolved, catalog) = state.edit(command.target, .Start("", 0), valid)?
+            let (resolved, catalog) = state.edit(command.target, .Start("", .None), valid)?
             return Validated { target: resolved, allocated: .Some(resolved), catalog: .Some(catalog) }
         }
         .Edit(edit) => {
@@ -96,7 +96,7 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Va
     Validated { target: command.target }
 }
 
-pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory_ok: bool = true) -> Plan {
+pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.Timestamp, directory_ok: bool = true) -> Plan {
     let version = read_version(s)
     if s.receipts.lookup(command.id) is .Some(original) {
         if original.command == command {
@@ -111,7 +111,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
             return Plan { version, record: reason != .Capacity, reply }
         }
     }
-    let revision = s.snapshot.revision + 1
+    let revision = s.snapshot.revision.next()
     let turn: Option<viz.contract.Turn> = match command.intent {
         .Create | .Edit(_) => .None
         .Stop(id) => {
@@ -162,12 +162,12 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             }
         } else if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
-            let _ = s.projects.insert(change.target.project.value)
+            let _ = s.projects.insert(change.target.project)
             if change.target.project.value < std.u64.MAX {
                 s.next_project = std.num.max(s.next_project, change.target.project.value + 1)
             }
             if change.target.thread.value != 0 {
-                let _ = s.threads.insert(change.target.thread.value)
+                let _ = s.threads.insert(change.target.thread)
                 if change.target.thread.value < std.u64.MAX {
                     s.next_thread = std.num.max(s.next_thread, change.target.thread.value + 1)
                 }

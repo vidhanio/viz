@@ -1,12 +1,5 @@
 namespace viz.cli
 
-fn number(text: str) -> u64 fails { NotFound } {
-    let n: Option<u64> = try std.num.parse_u64(text)
-    let .Some(value) = n else { fail NotFound {} }
-    if value == 0 { fail NotFound {} }
-    value
-}
-
 priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
     match prompt {
         .Stdin => {
@@ -26,10 +19,10 @@ priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut
         .Run(args) => return run_command(args, mut link, mut client)?
         .Send { thread, prompt, detach } => {
             let text = read_prompt(prompt)?
-            return follow(thread, text, detach, mut link, mut client)?
+            return follow(thread.as_key(), text, detach, mut link, mut client)?
         }
         .Stop { thread } => {
-            let t = client.locate(thread)?
+            let t = client.locate(thread.as_key())?
             let .Ok(cmd) = try client.stop(t) else { fail .Refused }
             link.perform(mut client, cmd)?
         }
@@ -52,7 +45,7 @@ pub fn write_stderr(text: str) needs { std.sys.Stdio } {
 /// Execute a validated client command against the given server socket path.
 pub fn run_action(command: ClientCommand, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else { return 1 }
-    let client = viz.client.local(std.bytes.load_u64_be(seed, 0))
+    let client = viz.client.local(viz.client.session(std.bytes.load_u64_be(seed, 0)))
     let connection: Option<viz.connection.Connection> = try viz.connection.Connection.open(socket)
     let .Some(link) = move connection else {
         std.sys.Stdio.eprintln("cannot connect to viz server")
@@ -89,8 +82,8 @@ pub fn run_action(command: ClientCommand, socket: str) -> u8 needs { std.sys.Std
 }
 
 /// Parse args and execute any client command against the given server socket path.
-pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
-    match parse(args) {
+pub fn run(args: Vec<str>, socket: str, caller: Option<PositiveId> = .None) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    match parse(args, caller) {
         .Serve => {
             std.sys.Stdio.eprintln("viz server run must be invoked through the viz executable")
             2

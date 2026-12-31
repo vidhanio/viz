@@ -38,7 +38,7 @@ def exercise(root, version):
                VIZ_CONFIG=str(config), XDG_STATE_HOME=str(root / "state"),
                XDG_CONFIG_HOME=str(root / "config"))
     harness = root / "agent"
-    harness.write_text(f'#!{shutil.which("bash")}\necho $$ >> "$HOME/children"\npwd >> "$HOME/directories"\nexec "{agent}"\n')
+    harness.write_text(f'#!{shutil.which("bash")}\necho $$ >> "$HOME/children"\npwd >> "$HOME/directories"\necho "$VIZ_THREAD" >> "$HOME/viz_threads"\nexec "{agent}"\n')
     harness.chmod(0o700)
     config.write_text("harness = " + json.dumps(str(harness)) + f"\nacp_version = {version}\n")
     clients = []
@@ -47,8 +47,13 @@ def exercise(root, version):
         file = root / "children"
         return list(map(int, file.read_text().split())) if file.exists() else []
 
-    def cli(*args, status=0, stdin=None):
-        result = sp.run([viz, *args], cwd=root, env=env, capture_output=True, input=stdin, timeout=5, text=True)
+    def viz_threads():
+        file = root / "viz_threads"
+        return file.read_text().splitlines() if file.exists() else []
+
+    def cli(*args, status=0, stdin=None, extra_env=None):
+        run_env = env if extra_env is None else dict(env, **extra_env)
+        result = sp.run([viz, *args], cwd=root, env=run_env, capture_output=True, input=stdin, timeout=5, text=True)
         assert result.returncode == status, (args, result)
         if status:
             assert not result.stdout and result.stderr, (args, result)
@@ -56,8 +61,8 @@ def exercise(root, version):
             assert not result.stderr, (args, result)
         return result.stdout
 
-    def data(*args, stdin=None):
-        return json.loads(cli(*args, stdin=stdin))
+    def data(*args, stdin=None, extra_env=None):
+        return json.loads(cli(*args, stdin=stdin, extra_env=extra_env))
 
     def confirm(kind, key, status=0):
         preview = data(kind, "delete", key, "--json")
@@ -116,6 +121,7 @@ def exercise(root, version):
         pid, = children()
         # A has not replied to its prompt. B can still stream and finish.
         assert cli("send", "2", "hello") == "started hello\n"
+        assert viz_threads()[:2] == ["1", "2"], viz_threads()
         for prompt, expected in (("events", "events"), ("permission", "cancelled"),
                                  ("form", "decline"), ("url", "decline")):
             assert cli("send", "2", prompt) == f"started {expected}\n"
@@ -250,7 +256,28 @@ def exercise(root, version):
         cli("send", "Child", "continue")
         assert last_directory() == new
         assert cli("show", "Child") == before + "> continue\nstarted continue\n[completed]\n"
-        cli("show", "Child", "--limit", "49", status=3)
+        # CLI rejects --limit 49 at parse time via PageLimit (exit 2).
+        cli("show", "Child", "--limit", "49", status=2)
+        # VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
+        assert cli("show", extra_env={"VIZ_THREAD": "5"}) == cli("show", "5")
+        assert data("thread", "show", "--json", extra_env={"VIZ_THREAD": "5"}) == data("thread", "show", "5", "--json")
+        cli("show", status=2, extra_env={"VIZ_THREAD": "invalid"})
+        env_child = data("run", "child from env", "--detach", "--json", extra_env={"VIZ_THREAD": "5"})
+        assert env_child["project"] == 2
+        env_child_row, = data("thread", "show", str(env_child["thread"]), "--json")
+        assert env_child_row["parent"] == 5 and env_child_row["project"] == 2
+        show_contains(str(env_child["thread"]), "started child from env\n[completed]")
+        assert viz_threads()[-1] == str(env_child["thread"])
+        env_root = data("run", "root from env", "--root", "--detach", "--json", extra_env={"VIZ_THREAD": "5"})
+        assert env_root["project"] == 1
+        env_root_row, = data("thread", "show", str(env_root["thread"]), "--json")
+        assert env_root_row["parent"] == 0 and env_root_row["project"] == 1
+        show_contains(str(env_root["thread"]), "started root from env\n[completed]")
+        assert viz_threads()[-1] == str(env_root["thread"])
+        confirm("thread", str(env_child["thread"]))
+        confirm("thread", str(env_root["thread"]))
+        # Check auto-assigned IDs continue cleanly after deleting temp VIZ_THREAD children.
+        next_auto_after_env = env_root["thread"] + 1
         hits = data("search", "%_", "--project", "Atlas", "--json")
         assert [h["kind"] for h in hits] == ["assistant", "prompt"]
         assert data("search", "%_", "--before", "0", "--limit", "1", "--json") == hits[:1]
@@ -278,31 +305,32 @@ def exercise(root, version):
         assert not data("search", "Atlas child", "--json")
         assert data("thread", "list", "--project", "Atlas", "--tree", "--json") == [parent]
         cli("thread", "create", "reused", "--project", "Atlas", "--id", "5", status=3)
-        # Auto-assigned thread gets 7 (after max seen 6, skipping deleted 5).
-        assert cli("thread", "create", "new child", "--project", "Atlas", "--parent", "Parent") == "7\n"
-        cli("send", "7", "Atlas gone")
+        # Auto-assigned thread skips deleted 5 and the VIZ_THREAD children.
+        assert cli("thread", "create", "new child", "--project", "Atlas", "--parent", "Parent") == f"{next_auto_after_env}\n"
+        cli("send", str(next_auto_after_env), "Atlas gone")
         worker = children()[-1]
         surviving = cli("show", "1")
         confirm("project", "Atlas")
         until(lambda: not alive(worker), "worker survived deletion")
         cli("show", "4", status=3)
-        cli("thread", "show", "7", "--json", status=3)
+        cli("thread", "show", str(next_auto_after_env), "--json", status=3)
         assert not data("search", "Atlas", "--json")
         assert source.read_text() == "external" and new.is_dir()
         assert cli("show", "1") == surviving
-        # viz run creates an auto-assigned thread (8) and sends in one step.
+        run_id = next_auto_after_env + 1
+        # viz run creates an auto-assigned thread and sends in one step.
         run_json = data("run", "one shot", "--json")
-        assert run_json["project"] == 1 and run_json["thread"] == 8
+        assert run_json["project"] == 1 and run_json["thread"] == run_id
         assert run_json["status"] == "completed" and run_json["output"] == "started one shot"
-        # viz run - --detach reads prompt from stdin and prints the new thread ID (9).
+        # viz run - --detach reads prompt from stdin and prints the new thread ID.
         run_detach = data("run", "-", "--detach", "--json", stdin="from stdin")
-        assert run_detach == {"project": 1, "thread": 9}
-        show_contains("9", "started from stdin\n[completed]")
+        assert run_detach == {"project": 1, "thread": run_id + 1}
+        show_contains(str(run_id + 1), "started from stdin\n[completed]")
         # A child that exits during negotiation still owns a failure record.
         harness.write_text(f'#!{shutil.which("bash")}\necho "token=PRIVATE" >&2\nexit 23\n')
-        assert cli("run", "fail", "--detach") == "10\n"
-        show_contains("10", "[interrupted]")
-        failure = cli("show", "10")
+        assert cli("run", "fail", "--detach") == f"{run_id + 2}\n"
+        show_contains(str(run_id + 2), "[interrupted]")
+        failure = cli("show", str(run_id + 2))
         assert "exit 23" in failure and "[redacted]" in failure and "PRIVATE" not in failure, failure
     finally:
         shutdown(server)
@@ -313,7 +341,7 @@ def exercise(root, version):
         assert cli("show", "1") == surviving
         assert not data("search", "Atlas", "--json")
         assert [p["project"] for p in data("project", "list", "--json")] == [1]
-        assert [t["thread"] for t in data("list", "--json")] == [1, 2, 6, 8, 9, 10]
+        assert [t["thread"] for t in data("list", "--json")] == [1, 2, 6, run_id, run_id + 1, run_id + 2]
         # Deleted project 2 is never reused (explicit or auto).
         cli("project", "create", "reused", "--dir", str(old), "--id", "2", status=3)
         assert cli("project", "create", "fresh", "--dir", str(old)) == "3\n"

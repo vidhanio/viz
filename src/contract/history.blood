@@ -11,7 +11,7 @@ pub enum Direction { Before, After, At, Turn }
 pub struct Query {
     pub scope: Target
     pub term: str = ""
-    pub cursor: u64 = 0
+    pub cursor: Cursor = Cursor { value: 0 }
     pub direction: Direction = .Before
     pub limit: u64 = PAGE_SIZE
 }
@@ -24,15 +24,15 @@ pub struct Entry {
     pub target: Target
     pub project_name: str
     pub title: str
-    pub turn: u64
-    pub entry: u64
-    pub cursor: u64
+    pub turn: Revision
+    pub entry: EntryPos
+    pub cursor: Cursor
     pub kind: Kind
     pub text: str
 }
 
 @derive(Eq)
 pub struct Page {
-    pub revision: u64
+    pub revision: Revision
     pub entries: Vec<Entry> = []
 }

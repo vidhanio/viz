@@ -7,23 +7,23 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
         let path = dir.join("test.db")?
         let machine = viz.contract.Machine { value: 7 }
         let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
-        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: std.u64.MAX, sequence: 1 }, intent: .Send("Go") }
+        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send("Go") }
         let reply = provide { sql.sqlite.Open(path, .{}) } {
             let store = open_store(false, machine, ".")?
-            let stale = prepare(store, cmd, 9)?
-            let winner = prepare(store, cmd, 10)?
+            let stale = prepare(store, cmd, viz.contract.Timestamp { value: 9 })?
+            let winner = prepare(store, cmd, viz.contract.Timestamp { value: 10 })?
             let reply = submit(mut store, move winner, .None)?
             assert(reply.result == .Refused(.UnknownThread))
             assert(submit(mut store, move stale, .None)? == reply)
-            let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
-            let plan = prepare(store, create, 11)?
-            assert(submit(mut store, move plan, .None)?.result == .Accepted(1))
+            let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .Create }
+            let plan = prepare(store, create, viz.contract.Timestamp { value: 11 })?
+            assert(submit(mut store, move plan, .None)?.result == .Accepted(viz.contract.Revision { value: 1 }))
             reply
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let restored = open_store(true, machine, "")?
             assert(restored.state.version() == 2)
-            let retry = prepare(restored, cmd, 12)?
+            let retry = prepare(restored, cmd, viz.contract.Timestamp { value: 12 })?
             assert(submit(mut restored, move retry, .None)? == reply)
         }
     }
@@ -31,19 +31,19 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
 
 test "receipt capacity counts refusals and still allows a duplicate or conflict" {
     let machine = viz.contract.Machine { value: 3 }
-    let store = Store { instance: 1, state: viz.server.State.new(machine) }
+    let store = Store { instance: viz.contract.StoreId { value: 1 }, state: viz.server.State.new(machine) }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-    let cmd = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: 7, sequence: 0 }, intent: .Send("Go") }
+    let cmd = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 0 }, intent: .Send("Go") }
     for i in 0..MAX_RECEIPTS {
         cmd.id.sequence = i
-        let plan = prepare(store, cmd, i)?.plan
+        let plan = prepare(store, cmd, viz.contract.Timestamp { value: i })?.plan
         assert(store.state.commit(move plan).is_some())
     }
-    assert(prepare(store, cmd, 0)?.plan.reply().result == .Refused(.UnknownThread))
+    assert(prepare(store, cmd, viz.contract.Timestamp { value: 0 })?.plan.reply().result == .Refused(.UnknownThread))
     cmd.intent = .Create
-    assert(prepare(store, cmd, 0)?.plan.reply().result == .Refused(.OperationConflict))
+    assert(prepare(store, cmd, viz.contract.Timestamp { value: 0 })?.plan.reply().result == .Refused(.OperationConflict))
     cmd.id.sequence = MAX_RECEIPTS
-    assert((try prepare(store, cmd, 0)) is .Err(.Limit))
+    assert((try prepare(store, cmd, viz.contract.Timestamp { value: 0 })) is .Err(.Limit))
 }
 
 test "a stale create must be decided again against the durable winner" {
@@ -53,21 +53,21 @@ test "a stale create must be decided again against the durable winner" {
         let path = dir.join("db")?
         let machine = viz.contract.Machine { value: 7 }
         let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
-        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 7, sequence: 1 }, intent: .Create }
+        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 1 }, intent: .Create }
         provide { sql.sqlite.Open(path, .{}) } {
             let store = open_store(false, machine, ".")?
-            let stale = prepare(store, cmd, 9)?
-            assert(stale.plan.reply().result == .Accepted(1))
-            cmd.id.session = 8
-            let winner = prepare(store, cmd, 10)?
-            assert(submit(mut store, move winner, .None)?.result == .Accepted(1))
+            let stale = prepare(store, cmd, viz.contract.Timestamp { value: 9 })?
+            assert(stale.plan.reply().result == .Accepted(viz.contract.Revision { value: 1 }))
+            cmd.id.session = viz.contract.SessionId { value: 8 }
+            let winner = prepare(store, cmd, viz.contract.Timestamp { value: 10 })?
+            assert(submit(mut store, move winner, .None)?.result == .Accepted(viz.contract.Revision { value: 1 }))
             assert(submit(mut store, move stale, .None)?.result == .Refused(.AlreadyCreated))
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let restored = open_store(true, machine, "")?
             assert(restored.state.snapshot_view().targets.contains(cmd.target))
             assert(restored.state.version() == 2)
-            assert(restored.state.snapshot_view().revision == 1)
+            assert(restored.state.snapshot_view().revision == viz.contract.Revision { value: 1 })
         }
     }
 }
@@ -94,13 +94,13 @@ test "in-memory store persists deliveries, history, and private session bindings
         let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
         let store = open_store(false, machine, "/work")?
 
-        let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
-        let create_plan = prepare(store, create, 1)?
-        assert(submit(mut store, move create_plan, .None)?.result == .Accepted(1))
+        let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }, intent: .Create }
+        let create_plan = prepare(store, create, viz.contract.Timestamp { value: 1 })?
+        assert(submit(mut store, move create_plan, .None)?.result == .Accepted(viz.contract.Revision { value: 1 }))
 
-        let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Send("hello") }
-        let send_plan = prepare(store, send, 2)?
-        assert(submit(mut store, move send_plan, .None)?.result == .Accepted(2))
+        let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .Send("hello") }
+        let send_plan = prepare(store, send, viz.contract.Timestamp { value: 2 })?
+        assert(submit(mut store, move send_plan, .None)?.result == .Accepted(viz.contract.Revision { value: 2 }))
 
         let owner = viz.server.Finished { machine, target, id: send.id }
         let attempt_plan = store.state.plan_attempt(send.id)?
@@ -168,10 +168,10 @@ priv fn send_test_cmd(mut store: Store, machine: viz.contract.Machine, seq: u64,
     let cmd = viz.contract.Command {
         machine,
         target: viz.contract.Target { project: viz.contract.Project { value: proj }, thread: viz.contract.Thread { value: thread } },
-        id: viz.contract.Operation { session: 1, sequence: seq },
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq },
         intent: intent.clone(),
     }
-    let plan = prepare(store, cmd, seq)?
+    let plan = prepare(store, cmd, viz.contract.Timestamp { value: seq })?
     submit(mut store, move plan, .None)?
 }
 
@@ -196,11 +196,11 @@ test "relational STRICT tables track projects, threads, receipts, and sessions w
         assert(send_test_cmd(mut store, machine, 2, 2, 0, .Edit(.Rename("Helios")))?.result is .Accepted(_))
         assert(sql"SELECT name FROM projects WHERE id='2' AND deleted=0".scalar<str>()? == "Helios")
 
-        let parent_reply = send_test_cmd(mut store, machine, 3, 2, 0, .Edit(.Start("Parent", 0)))?
+        let parent_reply = send_test_cmd(mut store, machine, 3, 2, 0, .Edit(.Start("Parent", .None)))?
         assert(parent_reply.result is .Accepted(_))
         assert(sql"SELECT title FROM threads WHERE id='1' AND project_id='2' AND parent_id IS NULL AND cwd IS NULL AND archived=0 AND deleted=0".scalar<str>()? == "Parent")
 
-        let child_reply = send_test_cmd(mut store, machine, 4, 2, 0, .Edit(.Start("Child", 1)))?
+        let child_reply = send_test_cmd(mut store, machine, 4, 2, 0, .Edit(.Start("Child", .Some(viz.contract.Thread { value: 1 }))))?
         assert(child_reply.result is .Accepted(_))
         assert(sql"SELECT parent_id FROM threads WHERE id='2' AND project_id='2' AND deleted=0".scalar<str>()? == "1")
 
@@ -219,10 +219,10 @@ test "relational STRICT tables track projects, threads, receipts, and sessions w
         let child_target = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 2 } }
         let send = viz.contract.Command {
             machine, target: child_target,
-            id: viz.contract.Operation { session: 1, sequence: 10 },
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 10 },
             intent: .Send("keep track"),
         }
-        let sp = prepare(store, send, 10)?
+        let sp = prepare(store, send, viz.contract.Timestamp { value: 10 })?
         assert(submit(mut store, move sp, .None)?.result is .Accepted(_))
         let owner = viz.server.Finished { machine, target: child_target, id: send.id }
         let ap = store.state.plan_attempt(send.id)?
@@ -265,15 +265,15 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
         let all = viz.contract.Target { project: viz.contract.Project { value: 0 }, thread: viz.contract.Thread { value: 0 } }
 
-        let c1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
-        let p1 = prepare(store, c1, 1)?
+        let c1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }, intent: .Create }
+        let p1 = prepare(store, c1, viz.contract.Timestamp { value: 1 })?
         assert(submit(mut store, move p1, .None)?.result is .Accepted(_))
-        let c2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
-        let p2 = prepare(store, c2, 2)?
+        let c2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .Create }
+        let p2 = prepare(store, c2, viz.contract.Timestamp { value: 2 })?
         assert(submit(mut store, move p2, .None)?.result is .Accepted(_))
 
-        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 3 }, intent: .Send("alpha foo-bar %_ \"quotes\" foo*bar café") }
-        let sp1 = prepare(store, s1, 3)?
+        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }, intent: .Send("alpha foo-bar %_ \"quotes\" foo*bar café") }
+        let sp1 = prepare(store, s1, viz.contract.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1, .None)?.result is .Accepted(_))
         let o1 = viz.server.Finished { machine, target: t1, id: s1.id }
         let a1 = store.state.plan_attempt(s1.id)?
@@ -292,8 +292,8 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(write_store(store, .Delivery(t1, s1.id, .Interrupted, "signal 9 boom", .None), int1.version(), .None)?)
         assert(store.state.commit_delivery(move int1))
 
-        let s2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: 1, sequence: 4 }, intent: .Send("other banana memo") }
-        let sp2 = prepare(store, s2, 4)?
+        let s2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 4 }, intent: .Send("other banana memo") }
+        let sp2 = prepare(store, s2, viz.contract.Timestamp { value: 4 })?
         assert(submit(mut store, move sp2, .None)?.result is .Accepted(_))
 
         assert(find_test_entries(store, all, "alpha")?.len() == 1)
@@ -313,8 +313,8 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
 
         // Delete t1 and confirm FTS5 removes its entries and stays consistent.
         let rev = store.state.snapshot_view().revision
-        let del = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 5 }, intent: .Edit(.Delete(rev)) }
-        let dp = prepare(store, del, 5)?
+        let del = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 }, intent: .Edit(.Delete(rev)) }
+        let dp = prepare(store, del, viz.contract.Timestamp { value: 5 })?
         assert(submit(mut store, move dp, .None)?.result is .Accepted(_))
         assert(find_test_entries(store, all, "alpha")?.is_empty())
         assert(find_test_entries(store, all, "signal 9")?.is_empty())
@@ -351,11 +351,11 @@ test "Delivery.restore rejects unknown stage and out-of-order ordinal" {
     let machine = viz.contract.Machine { value: 2 }
     let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
     let state = viz.server.State.new(machine)
-    let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
-    let p1 = state.decide(create, 1)
+    let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }, intent: .Create }
+    let p1 = state.decide(create, viz.contract.Timestamp { value: 1 })
     assert(state.commit(move p1).is_some())
-    let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Send("hi") }
-    let p2 = state.decide(send, 2)
+    let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .Send("hi") }
+    let p2 = state.decide(send, viz.contract.Timestamp { value: 2 })
     assert(state.commit(move p2).is_some())
 
     let bad_ord = Delivery { ordinal: 99, session: "1", sequence: "2", stage: "attempted", body: "" }

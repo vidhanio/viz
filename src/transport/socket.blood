@@ -65,10 +65,10 @@ pub linear struct Listener {
 
 priv linear struct Peer {
     priv fd: std.os.Fd
-    priv id: u64
+    priv id: PeerId
     priv input: std.bytes.Bytes
     priv ready: bool = false
-    priv cursor: Option<u64> = .None
+    priv cursor: Option<viz.contract.Revision> = .None
 }
 
 pub fn Listener.bind(path: str) -> Listener needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -96,7 +96,7 @@ priv fn Peer.close(move p: Peer) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn Listener.accept(mut l: Listener) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.accept(mut l: Listener) -> PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let fd = std.sys.Unix.accept(l.fd)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -105,11 +105,12 @@ pub fn Listener.accept(mut l: Listener) -> u64 needs { std.sys.Unix, std.sys.Net
         fail .Busy
     }
     l.serial += 1
-    l.peers.push_linear(Peer { fd, id: l.serial, input: std.bytes.Bytes.new() })
-    l.serial
+    let id = PeerId { value: l.serial }
+    l.peers.push_linear(Peer { fd, id, input: std.bytes.Bytes.new() })
+    id
 }
 
-pub fn Listener.drop_peer(mut l: Listener, id: u64) needs { std.sys.Net } {
+pub fn Listener.drop_peer(mut l: Listener, id: PeerId) needs { std.sys.Net } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id == id {
             let .Ok(peer) = try l.peers.swap_remove(i) else { return }
@@ -119,7 +120,7 @@ pub fn Listener.drop_peer(mut l: Listener, id: u64) needs { std.sys.Net } {
     }
 }
 
-pub fn Listener.read(mut l: Listener, id: u64) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.read(mut l: Listener, id: PeerId) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
         let input = std.mem.replace(mut l.peers[i].input, std.bytes.Bytes.new())
@@ -133,7 +134,7 @@ pub fn Listener.read(mut l: Listener, id: u64) -> Option<Request> needs { std.sy
     fail .Closed
 }
 
-pub fn Listener.write(mut l: Listener, id: u64, res: Response) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
         let frame = encode(.Answer(res.clone()))?
@@ -151,15 +152,15 @@ pub fn Listener.write(mut l: Listener, id: u64, res: Response) needs { std.sys.N
 
 // Append events can be reconstructed by acceptance revision. A progress
 // change or a later creation requires the current replacement projection.
-pub fn Listener.next(l: Listener, id: u64, s: viz.contract.Snapshot) -> Response fails { Error } {
+pub fn Listener.next(l: Listener, id: PeerId, s: viz.contract.Snapshot) -> Response fails { Error } {
     for p in l.peers {
         if p.id != id { continue }
         let .Some(cursor) = p.cursor else { fail .OutOfOrder }
         if cursor == s.revision { return .Idle }
-        if cursor > s.revision || s.revision - cursor > MAX_LAG { return .Snapshot(s.clone()) }
+        if cursor > s.revision || s.revision.value - cursor.value > MAX_LAG { return .Snapshot(s.clone()) }
         if s.turns.len() >= MAX_TURNS { return .Snapshot(s.clone()) }
         for turn in s.turns {
-            if turn.revision == cursor + 1 && turn.status == .Accepted {
+            if turn.revision == cursor.next() && turn.status == .Accepted {
                 return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })
             }
         }
@@ -172,8 +173,8 @@ pub fn Listener.polling(l: Listener) needs { std.sys.Net } fails { std.sys.IoErr
     std.sys.Net.set_nonblocking(l.fd, true)?
 }
 
-pub fn Listener.connections(l: Listener) -> Vec<u64> {
-    let ids: Vec<u64> = []
+pub fn Listener.connections(l: Listener) -> Vec<PeerId> {
+    let ids: Vec<PeerId> = []
     for peer in l.peers { ids.push(peer.id) }
     ids
 }

@@ -1,7 +1,7 @@
 namespace viz.contract
 
 // The project number is also its permanent lead number. Thread zero addresses
-// the project itself. Parent zero denotes a root, empty cwd inherits the project.
+// the project itself. None parent denotes a root, empty cwd inherits the project.
 @derive(Eq)
 pub struct Workspace {
     pub id: Project
@@ -13,7 +13,7 @@ pub struct Workspace {
 pub struct Conversation {
     pub target: Target
     pub title: str
-    pub parent: u64 = 0
+    pub parent: Option<Thread> = .None
     pub cwd: str = ""
     pub archived: bool = false
 }
@@ -41,12 +41,12 @@ pub fn Target.includes(scope: Target, t: Target) -> bool {
 @derive(Eq)
 pub enum Edit {
     NewProject(str, str)
-    Start(str, u64)
+    Start(str, Option<Thread>)
     Rename(str)
     Move(str)
     Archive
     Restore
-    Delete(u64)
+    Delete(Revision)
 }
 
 pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {

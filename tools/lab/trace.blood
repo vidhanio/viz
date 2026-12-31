@@ -77,7 +77,7 @@ priv fn thread_target(t: Trace, thread: u64) -> viz.contract.Target {
 priv fn status(result: viz.client.Outcome) -> Status {
     match result {
         .Unknown => .Unknown
-        .Accepted(revision) => .Accepted(revision)
+        .Accepted(revision) => .Accepted(revision.value)
         .Refused(reason) => match reason {
             .WrongMachine => .WrongMachine
             .AlreadyCreated => .AlreadyCreated
@@ -95,7 +95,7 @@ priv fn status(result: viz.client.Outcome) -> Status {
 
 priv fn reply_status(reply: viz.contract.Reply) -> Status {
     match reply.result {
-        .Accepted(revision) => .Accepted(revision)
+        .Accepted(revision) => .Accepted(revision.value)
         .Refused(reason) => status(.Refused(reason))
     }
 }

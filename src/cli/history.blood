@@ -1,6 +1,6 @@
 namespace viz.cli
 
-priv const DEFAULT_PAGE_LIMIT: u64 = 48
+priv const DEFAULT_PAGE_LIMIT: u64 = viz.client.PAGE_SIZE
 
 @derive(std.Json)
 priv struct Entry {
@@ -39,7 +39,7 @@ priv fn entries(c: viz.client.Client) -> Vec<Entry> {
             .State(.Interrupted) => "interrupted"
         }
         result.push(Entry { project: e.target.project.value, name: e.project_name.clone(), thread: e.target.thread.value,
-            title: e.title.clone(), turn: e.turn, entry: e.entry, cursor: e.cursor, kind, text: e.text.clone() })
+            title: e.title.clone(), turn: e.turn.value, entry: e.entry.value, cursor: e.cursor.value, kind, text: e.text.clone() })
     }
     result
 }
@@ -63,25 +63,26 @@ priv fn write_transcript(c: viz.client.Client, mut out: std.io.StdoutWriter) -> 
                 if !e.text.is_empty() { out.write_str("${e.text}\n")? }
             }
         }
-        last = e.entry
+        last = e.entry.value
     }
     last
 }
 
 fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let key = args.thread.as_key()
     if args.mode is .Full {
-        history(args.thread, mut link, mut c)?
+        history(key, mut link, mut c)?
         return
     }
-    let t = c.locate(args.thread)?
+    let t = c.locate(key)?
     let default_limit: u64 = if args.mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
-    let limit = if args.limit is .Some(raw) { number(raw)? } else { default_limit }
+    let limit = if args.limit is .Some(parsed) { parsed.value } else { default_limit }
     let query = match args.mode {
         .Full | .Latest => viz.client.page(t, .Before, 0, limit)
-        .Before(entry) => viz.client.page(t, .Before, number(entry)?, limit)
-        .After(entry) => viz.client.page(t, .After, number(entry)?, limit)
-        .At(entry) => viz.client.page(t, .At, number(entry)?, limit)
-        .Turn(rev) => viz.client.page(t, .Turn, number(rev)?, limit)
+        .Before(entry) => viz.client.page(t, .Before, entry.value, limit)
+        .After(entry) => viz.client.page(t, .After, entry.value, limit)
+        .At(entry) => viz.client.page(t, .At, entry.value, limit)
+        .Turn(rev) => viz.client.page(t, .Turn, rev.value, limit)
     }
     link.read(mut c, query)?
     if args.json {
@@ -96,14 +97,11 @@ fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.
 fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let scope = match args.scope {
         .All => viz.client.destination(0, 0)
-        .Thread(key) => c.locate(key)?
-        .Project(key) => c.locate(key, true)?
+        .Thread(key) => c.locate(key.as_key())?
+        .Project(key) => c.locate(key.as_key(), true)?
     }
-    let cursor: u64 = match args.before {
-        .None => 0
-        .Some(raw) => if raw == "0" { 0 } else { number(raw)? }
-    }
-    let limit: u64 = if args.limit is .Some(raw) { number(raw)? } else { 24 }
+    let cursor: u64 = if args.before is .Some(parsed) { parsed.value } else { 0 }
+    let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.client.search(scope, args.term, cursor, limit)?
     link.read(mut c, query)?
     if args.json {
@@ -123,7 +121,7 @@ fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Clie
     let t = c.locate(key)?
     link.read(mut c, viz.client.page(t, .Before, 0, 1))?
     if c.reading().entries.is_empty() { return }
-    let last = c.reading().entries[0].entry
+    let last = c.reading().entries[0].entry.value
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
@@ -188,5 +186,5 @@ fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connecti
     link.perform(mut c, cmd)?
     if detach { return 0 }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
-    follow_sent(t.project.value, t.thread.value, turn, false, mut link, mut c)?
+    follow_sent(t.project.value, t.thread.value, turn.value, false, mut link, mut c)?
 }

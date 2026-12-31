@@ -3,22 +3,22 @@ namespace lab
 test "retry-after-lost-reply with only client and server values" {
     let machine = viz.contract.Machine { value: 1 }
     let target = thread_target(atlas("retry-after-lost-reply", []), 1)
-    let a = viz.client.Client.new(11, machine)
-    let b = viz.client.Client.new(22, machine)
+    let a = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
+    let b = viz.client.Client.new(viz.contract.SessionId { value: 22 }, machine)
     let s = viz.server.State.new(machine)
-    let create = s.decide(a.create(target), 9)
+    let create = s.decide(a.create(target), viz.contract.Timestamp { value: 9 })
     let .Some(created) = s.commit(move create) else { fail NotFound {} }
     a.receive(created.reply)
     a.observe(s.snapshot())
     b.observe(s.snapshot())
     let cmd = a.send(target, "Go")
-    let first = s.decide(cmd, 9)
+    let first = s.decide(cmd, viz.contract.Timestamp { value: 9 })
     let .Some(lost) = s.commit(move first) else { fail NotFound {} }
     a.disconnect()
     a.receive(lost.reply)
     assert(a.outcome(cmd.id) == .Unknown)
     a.reconnect()
-    let retry = s.decide(a.retry(cmd.id)?, 14)
+    let retry = s.decide(a.retry(cmd.id)?, viz.contract.Timestamp { value: 14 })
     let .Some(duplicate) = s.commit(move retry) else { fail NotFound {} }
     assert(duplicate.reply == lost.reply)
     assert(duplicate.update.is_none())
@@ -33,7 +33,7 @@ test "retry-after-lost-reply with only client and server values" {
     s.finish(viz.server.Finished { machine, target, id: cmd.id })
     let second = a.send(target, "Go")
     assert(second.id != cmd.id)
-    let plan = s.decide(second, 14)
+    let plan = s.decide(second, viz.contract.Timestamp { value: 14 })
     assert(s.commit(move plan).is_some())
     a.observe(s.snapshot())
     b.observe(s.snapshot())
@@ -42,14 +42,14 @@ test "retry-after-lost-reply with only client and server values" {
 }
 
 test "stop names the observed generation and a retired stream cannot add output" {
-    let a = viz.client.local(9)
+    let a = viz.client.local(viz.contract.SessionId { value: 9 })
     let target = viz.client.thread(1)
     let machine = a.snapshot().machine
     let s = viz.server.State.new(machine)
-    let create = s.decide(a.create(target), 1)
+    let create = s.decide(a.create(target), viz.contract.Timestamp { value: 1 })
     assert(s.commit(move create).is_some())
     let send = a.send(target, "go")
-    let plan = s.decide(send, 2)
+    let plan = s.decide(send, viz.contract.Timestamp { value: 2 })
     assert(s.commit(move plan).is_some())
     assert(s.snapshot().turns[0].status == .Accepted)
     let owner = viz.server.Finished { machine, target, id: send.id }
@@ -58,13 +58,13 @@ test "stop names the observed generation and a retired stream cannot add output"
     s.advance(owner, .Started)?
     a.observe(s.snapshot())
     let stop = a.stop(target)?
-    let proposal = s.decide(stop, 3)
+    let proposal = s.decide(stop, viz.contract.Timestamp { value: 3 })
     let .Some(commit) = s.commit(move proposal) else { fail NotFound {} }
     let .Some(event) = commit.update else { fail NotFound {} }
     a.update(event)
     assert(a.snapshot() == s.snapshot())
     s.advance(owner, .Cancelled)?
     assert((try s.advance(owner, .Chunk("late"))).is_err())
-    assert(s.decide(stop, 4).reply() == commit.reply)
+    assert(s.decide(stop, viz.contract.Timestamp { value: 4 }).reply() == commit.reply)
     assert(s.pending_count() == 0)
 }

@@ -12,7 +12,7 @@ pub linear struct Connection {
     priv waiting: Option<viz.transport.Request>
 }
 
-pub fn Connection.open(path: str, version: u64 = viz.transport.VERSION) -> Connection needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.transport.Error } {
+pub fn Connection.open(path: str, version: viz.transport.WireVersion = viz.transport.VERSION) -> Connection needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.transport.Error } {
     let stream = viz.transport.Stream.connect(path)?
     errdefer viz.transport.Stream.close(move stream)
     stream.send(.Hello(version))?

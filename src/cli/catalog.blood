@@ -48,8 +48,9 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
     let catalog = c.snapshot().catalog
     for t in catalog.threads {
         if project_id != 0 && !scope.includes(t.target) { continue }
+        let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0 }
         threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
-            parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+            parent: parent_num, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
     }
     threads
 }
@@ -157,29 +158,39 @@ priv fn write_removal_preview(c: viz.client.Client, project_id: u64, thread_id: 
     out.finish()?
 }
 
-priv fn delete_target(key: str, confirm: Option<str>, as_project: bool, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let t = c.locate(key, as_project)?
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, as_project: bool, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key.as_key(), as_project)?
     let .Some(token) = confirm else {
         write_removal_preview(c, t.project.value, t.thread.value, as_project, json)?
         return
     }
-    if token != c.review_key(t) { fail .Refused }
+    if token.value != c.review_key(t) { fail .Refused }
     let cmd = c.remove(t)
     link.perform(mut c, cmd)?
 }
 
 priv fn create_thread_target(
-    project: Option<str>,
+    project: Option<TargetRef>,
     title: Option<str>,
-    parent: Option<str>,
-    id: Option<str>,
+    parent: Option<TargetRef>,
+    id: Option<PositiveId>,
     mut link: viz.connection.Connection,
     mut c: viz.client.Client,
 ) -> (u64, u64) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
-    let project_key = project ?? "1"
-    let p = c.locate(project_key, true)?
-    let thread_id: u64 = if id is .Some(raw) { number(raw)? } else { 0 }
-    let parent_id: u64 = if parent is .Some(parent_key) { c.locate(parent_key)?.thread.value } else { 0 }
+    let (parent_project, parent_thread): (Option<u64>, Option<u64>) = if parent is .Some(parent_ref) {
+        let pt = c.locate(parent_ref.as_key())?
+        (.Some(pt.project.value), .Some(pt.thread.value))
+    } else {
+        (.None, .None)
+    }
+    let project_id: u64 = if project is .Some(proj_ref) {
+        c.locate(proj_ref.as_key(), true)?.project.value
+    } else if parent_project is .Some(pp) {
+        pp
+    } else {
+        1
+    }
+    let thread_id: u64 = if id is .Some(parsed) { parsed.value } else { 0 }
     let resolved_title = match title {
         .Some(text) => {
             if text.is_empty() { fail .Refused }
@@ -187,7 +198,11 @@ priv fn create_thread_target(
         }
         .None => ""
     }
-    let cmd = c.start(viz.client.destination(p.project.value, thread_id), resolved_title, parent_id)
+    let cmd = if parent_thread is .Some(pt) {
+        c.start(viz.client.destination(project_id, thread_id), resolved_title, .Some(viz.client.destination(project_id, pt).thread))
+    } else {
+        c.start(viz.client.destination(project_id, thread_id), resolved_title, .None)
+    }
     link.perform(mut c, cmd)?
     let _ = link.refresh(mut c)?
     let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
@@ -196,7 +211,7 @@ priv fn create_thread_target(
 
 fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let project_id: u64 = match args.project {
-        .Some(key) => c.locate(key, true)?.project.value
+        .Some(key) => c.locate(key.as_key(), true)?.project.value
         .None => 0
     }
     write_threads(c, project_id, 0, args.tree, args.include_archived, args.json)?
@@ -218,37 +233,37 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
         return 0
     }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
-    follow_sent(project_id, thread_id, turn, args.json, mut link, mut c)?
+    follow_sent(project_id, thread_id, turn.value, args.json, mut link, mut c)?
 }
 
 fn project_command(action: ProjectAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
         .List { json } => write_projects(c, 0, json)?
         .Show { project, json } => {
-            let scope = c.locate(project, true)?
+            let scope = c.locate(project.as_key(), true)?
             write_projects(c, scope.project.value, json)?
         }
         .Create { dir, id, json, name } => {
-            let n: u64 = if id is .Some(raw) { number(raw)? } else { 0 }
-            let cmd = c.new_project(n, name, dir)
+            let n: u64 = if id is .Some(parsed) { parsed.value } else { 0 }
+            let cmd = c.new_project(n, name, dir.value)
             link.perform(mut c, cmd)?
             let _ = link.refresh(mut c)?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             if json {
-                let encoded = std.json.encode(Project { project: created.project.value, lead: created.project.value, name: name.clone(), cwd: dir.clone() })
+                let encoded = std.json.encode(Project { project: created.project.value, lead: created.project.value, name: name.clone(), cwd: dir.value.clone() })
                 std.sys.Stdio.write_out("$encoded\n")?
             } else {
                 std.sys.Stdio.write_out("${created.project.value}\n")?
             }
         }
         .Rename { project, name } => {
-            let t = c.locate(project, true)?
+            let t = c.locate(project.as_key(), true)?
             let cmd = c.rename(t, name)
             link.perform(mut c, cmd)?
         }
         .Move { dir, project } => {
-            let t = c.locate(project, true)?
-            let cmd = c.relocate(t, dir)
+            let t = c.locate(project.as_key(), true)?
+            let cmd = c.relocate(t, dir.value)
             link.perform(mut c, cmd)?
         }
         .Delete { project, confirm, json } => delete_target(project, confirm, true, json, mut link, mut c)?
@@ -259,16 +274,17 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
     match action {
         .List { project, tree, json } => {
             let project_id: u64 = match project {
-                .Some(key) => c.locate(key, true)?.project.value
+                .Some(key) => c.locate(key.as_key(), true)?.project.value
                 .None => 0
             }
             write_threads(c, project_id, 0, tree, true, json)?
         }
         .Show { thread, json } => {
-            let scope = c.locate(thread, false)?
+            let .Some(target_ref) = thread else { fail NotFound {} }
+            let scope = c.locate(target_ref.as_key(), false)?
             write_threads(c, scope.project.value, scope.thread.value, false, true, json)?
         }
-        .Create { project, parent, id, json, title } => {
+        .Create { project, parent, id, json, title, .. } => {
             let (project_id, thread_id) = create_thread_target(project, title, parent, id, mut link, mut c)?
             if json {
                 let items = thread_records(c, project_id, thread_id)
@@ -279,23 +295,23 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
             }
         }
         .Rename { thread, title } => {
-            let t = c.locate(thread)?
+            let t = c.locate(thread.as_key())?
             let cmd = c.rename(t, title)
             link.perform(mut c, cmd)?
         }
         .Move { dir, inherit, thread } => {
-            let t = c.locate(thread)?
-            let cwd = if inherit { "" } else { dir ?? "" }
+            let t = c.locate(thread.as_key())?
+            let cwd = if inherit { "" } else { if dir is .Some(d) { d.value } else { "" } }
             let cmd = c.relocate(t, cwd)
             link.perform(mut c, cmd)?
         }
         .Archive { thread } => {
-            let t = c.locate(thread)?
+            let t = c.locate(thread.as_key())?
             let cmd = c.archive(t)
             link.perform(mut c, cmd)?
         }
         .Restore { thread } => {
-            let t = c.locate(thread)?
+            let t = c.locate(thread.as_key())?
             let cmd = c.restore(t)
             link.perform(mut c, cmd)?
         }

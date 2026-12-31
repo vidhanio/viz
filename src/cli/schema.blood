@@ -32,13 +32,15 @@ pub enum Action {
     /// Create a thread and send a prompt in one step.
     Run {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (defaults to local)")
-        project: Option<str>
+        project: Option<TargetRef>
         @cli.Command(value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
-        parent: Option<str>
+        parent: Option<TargetRef>
+        @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
+        root: bool
         @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
-        id: Option<str>
+        id: Option<PositiveId>
         @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
         stdin: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
@@ -55,42 +57,42 @@ pub enum Action {
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
         detach: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: Option<str>
     }
     /// Stop the running turn on a thread.
     Stop {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
     }
     /// Read a thread's transcript or a bounded page of entries.
     Show {
         @cli.Command(value_name: "ENTRY", conflicts: "after at turn", help: "Read entries strictly before ENTRY")
-        before: Option<str>
+        before: Option<PositiveId>
         @cli.Command(value_name: "ENTRY", conflicts: "before at turn", help: "Read entries strictly after ENTRY")
-        after: Option<str>
+        after: Option<PositiveId>
         @cli.Command(value_name: "ENTRY", conflicts: "before after turn", help: "Read entries starting at ENTRY")
-        at: Option<str>
+        at: Option<PositiveId>
         @cli.Command(value_name: "TURN", conflicts: "before after at", help: "Read entries for acceptance revision TURN")
-        turn: Option<str>
+        turn: Option<PositiveId>
         @cli.Command(value_name: "N", help: "Maximum number of entries to read (1-48)")
-        limit: Option<str>
+        limit: Option<PageLimit>
         @cli.Command(help: "Emit entries as a JSON array")
         json: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
+        thread: Option<TargetRef>
     }
     /// Search transcript entries.
     Search {
         @cli.Command(value_name: "THREAD", conflicts: "project", help: "Limit search to one thread")
-        thread: Option<str>
+        thread: Option<TargetRef>
         @cli.Command(value_name: "PROJECT", conflicts: "thread", help: "Limit search to one project")
-        project: Option<str>
+        project: Option<TargetRef>
         @cli.Command(value_name: "CURSOR", help: "Continue strictly before global search CURSOR (0 starts fresh)")
-        before: Option<str>
+        before: Option<CursorArg>
         @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-48, default 24)")
-        limit: Option<str>
+        limit: Option<PageLimit>
         @cli.Command(help: "Emit matches as a JSON array")
         json: bool
         @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
@@ -99,7 +101,7 @@ pub enum Action {
     /// List threads across all projects or within one project.
     List {
         @cli.Command(value_name: "PROJECT", help: "Filter threads to one project")
-        project: Option<str>
+        project: Option<TargetRef>
         @cli.Command(help: "Indent child threads beneath their parent")
         tree: bool
         @cli.Command(help: "Include archived threads in human-readable output")
@@ -137,9 +139,9 @@ pub enum ProjectAction {
     /// Create a project with a lead identity and working directory.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory")
-        dir: str
+        dir: DirArg
         @cli.Command(value_name: "ID", help: "Optional explicit positive project ID")
-        id: Option<str>
+        id: Option<PositiveId>
         @cli.Command(help: "Emit the created project as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "NAME", help: "Project name")
@@ -155,30 +157,30 @@ pub enum ProjectAction {
         @cli.Command(help: "Emit the project as a JSON array")
         json: bool
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
-        project: str
+        project: TargetRef
     }
     /// Rename a project.
     Rename {
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
-        project: str
+        project: TargetRef
         @cli.Command(positional: true, value_name: "NAME", help: "New project name")
         name: str
     }
     /// Change a project's working directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory")
-        dir: str
+        dir: DirArg
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
-        project: str
+        project: TargetRef
     }
     /// Preview or confirm deletion of a project and its conversations.
     Delete {
         @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
-        confirm: Option<str>
+        confirm: Option<ConfirmKey>
         @cli.Command(help: "Emit the delete preview as JSON")
         json: bool
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
-        project: str
+        project: TargetRef
     }
 }
 
@@ -188,11 +190,13 @@ pub enum ThreadAction {
     /// Create a thread in a project, optionally under a parent thread.
     Create {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (defaults to local)")
-        project: Option<str>
+        project: Option<TargetRef>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
-        parent: Option<str>
+        parent: Option<TargetRef>
+        @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
+        root: bool
         @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
-        id: Option<str>
+        id: Option<PositiveId>
         @cli.Command(help: "Emit the created thread as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
@@ -201,7 +205,7 @@ pub enum ThreadAction {
     /// List threads across all projects or within one project.
     List {
         @cli.Command(value_name: "PROJECT", help: "Filter threads to one project")
-        project: Option<str>
+        project: Option<TargetRef>
         @cli.Command(help: "Indent child threads beneath their parent")
         tree: bool
         @cli.Command(help: "Emit threads as a JSON array")
@@ -211,43 +215,43 @@ pub enum ThreadAction {
     Show {
         @cli.Command(help: "Emit the thread as a JSON array")
         json: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
+        thread: Option<TargetRef>
     }
     /// Rename a thread.
     Rename {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
         @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
         title: str
     }
     /// Override a thread's working directory or return to the project directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
-        dir: Option<str>
+        dir: Option<DirArg>
         @cli.Command(conflicts: "dir", help: "Inherit the project's working directory")
         inherit: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
     }
     /// Archive a thread.
     Archive {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
     }
     /// Restore an archived thread.
     Restore {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
     }
     /// Preview or confirm deletion of a thread.
     Delete {
         @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
-        confirm: Option<str>
+        confirm: Option<ConfirmKey>
         @cli.Command(help: "Emit the delete preview as JSON")
         json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: str
+        thread: TargetRef
     }
 }
 

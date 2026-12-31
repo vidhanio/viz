@@ -284,7 +284,7 @@ priv fn refusal_name(reason: viz.contract.Refusal) -> str {
 }
 
 fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error } {
-    let id = viz.contract.Operation { session: unsigned(row.session)?, sequence: unsigned(row.sequence)? }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: unsigned(row.session)? }, sequence: unsigned(row.sequence)? }
     let target = viz.contract.Target {
         project: viz.contract.Project { value: unsigned(row.project)? },
         thread: viz.contract.Thread { value: unsigned(row.thread)? },
@@ -299,7 +299,7 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
         .Stop => {
             let .Some(session) = row.stop_session else { fail .Decode }
             let .Some(sequence) = row.stop_sequence else { fail .Decode }
-            .Stop(viz.contract.Operation { session: unsigned(session)?, sequence: unsigned(sequence)? })
+            .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: unsigned(session)? }, sequence: unsigned(sequence)? })
         }
         .NewProject => {
             let .Some(name) = row.name else { fail .Decode }
@@ -308,9 +308,9 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
         }
         .Start => {
             let .Some(title) = row.name else { fail .Decode }
-            let parent: u64 = match row.parent_id {
-                .Some(text) => unsigned(text)?
-                .None => 0
+            let parent: Option<viz.contract.Thread> = match row.parent_id {
+                .Some(text) => .Some(viz.contract.Thread { value: unsigned(text)? })
+                .None => .None
             }
             .Edit(.Start(title.clone(), parent))
         }
@@ -329,16 +329,16 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
         .Restore => .Edit(.Restore)
         .Delete => {
             let .Some(rev) = row.delete_revision else { fail .Decode }
-            .Edit(.Delete(rev))
+            .Edit(.Delete(viz.contract.Revision { value: rev }))
         }
     }
     let machine = viz.contract.Machine { value: unsigned(row.machine)? }
     let cmd = viz.contract.Command { id, machine, target, intent }
-    let plan = state.decide(cmd, unsigned(row.accepted_at)?, row.directory_ok == 1)
+    let plan = state.decide(cmd, viz.contract.Timestamp { value: unsigned(row.accepted_at)? }, row.directory_ok == 1)
     let .Some(commit) = state.commit(move plan) else { fail .Decode }
     match commit.reply.result {
         .Accepted(rev) => {
-            if row.revision != .Some(rev) || row.refusal.is_some() { fail .Decode }
+            if row.revision != .Some(rev.value) || row.refusal.is_some() { fail .Decode }
         }
         .Refused(reason) => {
             if row.refusal != .Some(refusal_name(reason)) || row.revision.is_some() { fail .Decode }
@@ -357,7 +357,7 @@ priv struct Delivery {
 
 fn Delivery.restore(row: Delivery, mut state: viz.server.State) fails { sql.Error } {
     if row.ordinal != state.version() + 1 { fail .Decode }
-    let id = viz.contract.Operation { session: unsigned(row.session)?, sequence: unsigned(row.sequence)? }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: unsigned(row.session)? }, sequence: unsigned(row.sequence)? }
     let .Ok(cmd) = try state.work(id) else { fail .Decode }
     let owner = viz.server.Finished { machine: cmd.machine, target: cmd.target, id }
     let stage = DeliveryStage.from_str(row.stage)?

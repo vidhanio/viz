@@ -1,7 +1,7 @@
 namespace viz.runtime
 
 priv struct Store {
-    priv instance: u64
+    priv instance: viz.contract.StoreId
     priv state: viz.server.State
 }
 
@@ -39,9 +39,9 @@ priv fn verify_catalog(catalog: view viz.contract.Catalog) needs { sql.Db } fail
             project: viz.contract.Project { value: unsigned(row.project_id)? },
             thread: viz.contract.Thread { value: unsigned(row.id)? },
         }
-        let parent: u64 = match row.parent_id {
-            .Some(text) => unsigned(text)?
-            .None => 0
+        let parent: Option<viz.contract.Thread> = match row.parent_id {
+            .Some(text) => .Some(viz.contract.Thread { value: unsigned(text)? })
+            .None => .None
         }
         let cwd = row.cwd ?? ""
         let archived = row.archived == 1
@@ -84,27 +84,27 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> St
         }
         if state.version() != head.version { fail .Decode }
         verify_catalog(state.snapshot_view().catalog)?
-        return Store { instance: unsigned(head.instance)?, state }
+        return Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state }
     }
     if cwd.len() > 1024 { fail .Usage }
     let state = viz.server.State.new(machine, cwd)
     let _ = sql.migrate(migrations().view_of())?
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
-    let instance = std.bytes.load_u64_be(bytes, 0)
+    let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
-    let token = "$instance"
+    let token = "${instance.value}"
     let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0)".exec()?
     let _ = sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)".exec()?
     Store { instance, state }
 }
 
 priv enum Write {
-    Record(viz.contract.Reply, u64, bool)
+    Record(viz.contract.Reply, viz.contract.Timestamp, bool)
     Delivery(viz.contract.Target, viz.contract.Operation, DeliveryStage, str, Option<Binding>)
 }
 
-priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
-    let token = "$instance"
+priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contract.StoreId, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    let token = "${instance.value}"
     let changed = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
     if changed == 0 { return false }
     let ordinal = version + 1
@@ -112,7 +112,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
         .Record(reply, now, valid) => {
             let directory_ok: u64 = if valid { 1 } else { 0 }
             let cmd = reply.command
-            let session = "${cmd.id.session}"
+            let session = "${cmd.id.session.value}"
             let sequence = "${cmd.id.sequence}"
             let machine = "${cmd.machine.value}"
             let project = "${cmd.target.project.value}"
@@ -131,7 +131,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                     .Send
                 }
                 .Stop(id) => {
-                    stop_session = .Some("${id.session}")
+                    stop_session = .Some("${id.session.value}")
                     stop_sequence = .Some("${id.sequence}")
                     .Stop
                 }
@@ -142,7 +142,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                 }
                 .Edit(.Start(title, parent)) => {
                     name = .Some(title.clone())
-                    if parent != 0 { parent_id = .Some("$parent") }
+                    if parent is .Some(p) { parent_id = .Some("${p.value}") }
                     .Start
                 }
                 .Edit(.Rename(new_name)) => {
@@ -156,17 +156,17 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                 .Edit(.Archive) => .Archive
                 .Edit(.Restore) => .Restore
                 .Edit(.Delete(rev)) => {
-                    delete_revision = .Some(rev)
+                    delete_revision = .Some(rev.value)
                     .Delete
                 }
             }
             let intent_name = ReceiptIntent.as_str(intent_kind)
-            let stamp = "$now"
+            let stamp = "${now.value}"
             let rev: Option<u64> = .None
             let reason: Option<str> = .None
             match reply.result {
                 .Accepted(n) => {
-                    rev = .Some(n)
+                    rev = .Some(n.value)
                 }
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
@@ -174,7 +174,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
             if reply.result is .Accepted(revision) { index_command(mut tx, cmd, reply.allocated, revision)? }
         }
         .Delivery(target, id, stage, body, binding) => {
-            let session = "${id.session}"
+            let session = "${id.session.value}"
             let sequence = "${id.sequence}"
             let stage_name = DeliveryStage.as_str(stage)
             let stored_body = if stage == .Started { "" } else { body.clone() }
@@ -197,11 +197,11 @@ priv fn write_store(s: Store, write: Write, version: u64, fault: Fault) -> bool 
 
 priv struct Proposal {
     priv plan: viz.server.Plan
-    priv now: u64
+    priv now: viz.contract.Timestamp
     priv directory_ok: bool
 }
 
-priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64, directory_ok: bool = true) -> Proposal fails { viz.transport.Error } {
+priv fn prepare(s: Store, cmd: viz.contract.Command, now: viz.contract.Timestamp, directory_ok: bool = true) -> Proposal fails { viz.transport.Error } {
     let plan = s.state.decide(cmd, now, directory_ok)
     if plan.reply().result == .Refused(.Capacity) { fail .Limit }
     if plan.records() && s.state.receipt_count() >= MAX_RECEIPTS { fail .Limit }

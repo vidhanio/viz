@@ -3,26 +3,26 @@ namespace viz.client
 @derive(Copy, Eq)
 pub enum Outcome {
     Unknown
-    Accepted(u64)
+    Accepted(viz.contract.Revision)
     Refused(viz.contract.Refusal)
 }
 
 pub struct Client {
-    priv page: viz.contract.Page = viz.contract.Page { revision: 0 }
-    priv session: u64
-    priv instance: Option<u64> = .None
+    priv page: viz.contract.Page = viz.contract.Page { revision: viz.contract.Revision { value: 0 } }
+    priv session: viz.contract.SessionId
+    priv instance: Option<viz.contract.StoreId> = .None
     priv sequence: u64 = 0
     priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
     priv allocated_targets: Map<viz.contract.Operation, viz.contract.Target> = Map.new()
     priv connected: bool = true
     priv resync: bool = true
-    priv latest: u64 = 0
+    priv latest: viz.contract.Revision = viz.contract.Revision { value: 0 }
     priv view: viz.contract.Snapshot
 }
 
 /// The caller supplies a fresh session ID for each independent client.
-pub fn Client.new(session: u64, machine: viz.contract.Machine) -> Client {
+pub fn Client.new(session: viz.contract.SessionId, machine: viz.contract.Machine) -> Client {
     Client { session, view: viz.contract.Snapshot { machine } }
 }
 
@@ -111,7 +111,7 @@ pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
 pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     if !c.connected || change.machine != c.view.machine || change.revision <= c.view.revision { return }
     c.latest = std.num.max(c.latest, change.revision)
-    if change.revision != c.view.revision + 1 { return }
+    if change.revision != c.view.revision.next() { return }
     c.view.revision = change.revision
     if change.turn is .Some(turn) {
         c.confirm(change.target, turn)
@@ -139,7 +139,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
 
 // A replacement store cannot vouch for the old store's receipts, even
 // when the configured machine number and visible revision happen to match.
-pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: u64) -> bool {
+pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: viz.contract.StoreId) -> bool {
     c.disconnect()
     if machine != c.view.machine { return false }
     if c.instance is .Some(previous) {
@@ -150,7 +150,11 @@ pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: u64
     true
 }
 
-pub fn local(session: u64) -> Client {
+pub fn session(id: u64) -> viz.contract.SessionId {
+    viz.contract.SessionId { value: id }
+}
+
+pub fn local(session: viz.contract.SessionId) -> Client {
     Client.new(session, viz.contract.Machine { value: 1 })
 }
 

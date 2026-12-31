@@ -47,7 +47,7 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
         }
         .Edit(.Start(title, parent)) => {
             let resolved_title = if title.is_empty() { "Thread $thread" } else { title.clone() }
-            let parent_id: Option<str> = if parent == 0 { .None } else { .Some("$parent") }
+            let parent_id: Option<str> = if parent is .Some(p) { .Some("${p.value}") } else { .None }
             let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 0, 0)")?
         }
         .Edit(.Rename(name)) => {
@@ -92,21 +92,22 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
 // The append-only receipt journal remains authoritative on retry. Its query
 // index has three stable slots per turn, including during partial delivery,
 // and keeps `entries_fts` synced atomically inside the same transaction.
-fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: u64) needs { sql.Db } fails { sql.Error } {
+fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: viz.contract.Revision) needs { sql.Db } fails { sql.Error } {
     sync_catalog(mut tx, cmd, allocated)?
-    let session = "${cmd.id.session}"
+    let rev = revision.value
+    let session = "${cmd.id.session.value}"
     let sequence = "${cmd.id.sequence}"
     let project = "${cmd.target.project.value}"
     let thread = "${cmd.target.thread.value}"
     match cmd.intent {
         .Send(text) => {
-            let pos = revision * 3
+            let pos = rev * 3
             let p1 = pos + 1
             let p2 = pos + 2
             let prompt_k = EntryKind.as_str(.Prompt)
             let assistant_k = EntryKind.as_str(.Assistant)
             let accepted_k = EntryKind.as_str(.Accepted)
-            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$revision,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
+            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
             let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
             let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
             let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
@@ -124,7 +125,7 @@ fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<vi
 }
 
 priv fn set_entry_kind(mut tx: sql.Tx, id: viz.contract.Operation, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
-    let session = "${id.session}"
+    let session = "${id.session.value}"
     let sequence = "${id.sequence}"
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
@@ -142,7 +143,7 @@ fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: DeliverySta
     match stage {
         .Attempted | .Completed => return
         .Chunk => {
-            let session = "${id.session}"
+            let session = "${id.session.value}"
             let sequence = "${id.sequence}"
             let assistant_k = EntryKind.as_str(.Assistant)
             let .Some(old) = tx.query_opt<EntryBody>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
@@ -179,7 +180,7 @@ priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry f
         for p in c.projects {
             if p.id == t.target.project && "${p.id.value}" == h.project {
                 return viz.contract.Entry { target: t.target, title: t.title.clone(), project_name: p.name.clone(),
-                    turn: h.turn, entry: h.entry, cursor: h.cursor, kind, text: h.body.clone() }
+                    turn: viz.contract.Revision { value: h.turn }, entry: viz.contract.EntryPos { value: h.entry }, cursor: viz.contract.Cursor { value: h.cursor }, kind, text: h.body.clone() }
             }
         }
     }
@@ -190,7 +191,7 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
     let project = "${q.scope.project.value}"
     let thread = "${q.scope.thread.value}"
     let n = q.limit
-    let pos = q.cursor
+    let pos = q.cursor.value
     let end: u64 = if pos == 0 { 9223372036854775807 } else { pos }
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }

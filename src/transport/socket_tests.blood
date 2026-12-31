@@ -59,7 +59,7 @@ test "each peer has one subscription slot and excess streams get Busy" {
         for _ in 0..MAX_STREAMS {
             streams.push_linear(Stream.connect(path)?)
             let id = listener.accept()?
-            listener.write(id, .Welcome(machine, 2))?
+            listener.write(id, .Welcome(machine, viz.contract.StoreId { value: 2 }))?
             listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
             listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
             assert(listener.next(id, viz.contract.Snapshot { machine })? == .Idle)
@@ -76,9 +76,9 @@ test "each peer has one subscription slot and excess streams get Busy" {
         assert(busy)
         let input = std.bytes.Bytes.new()
         assert(read_frame(overflow.fd, mut input)? == .Some(.Answer(.Busy)))
-        listener.drop_peer(1)
+        listener.drop_peer(PeerId { value: 1 })
         streams.push_linear(Stream.connect(path)?)
-        assert(listener.accept()? > MAX_STREAMS)
+        assert(listener.accept()?.value > MAX_STREAMS)
     }
 }
 

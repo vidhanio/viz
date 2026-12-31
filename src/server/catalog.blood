@@ -20,7 +20,7 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
             if s.next_project == std.u64.MAX { fail .Capacity }
             viz.contract.Project { value: s.next_project }
         } else {
-            if s.projects.contains(target.project.value) { fail .AlreadyCreated }
+            if s.projects.contains(target.project) { fail .AlreadyCreated }
             target.project
         }
         check_name(name)?
@@ -39,14 +39,15 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
             if s.next_thread == std.u64.MAX { fail .Capacity }
             s.next_thread
         } else {
-            if s.threads.contains(number) { fail .AlreadyCreated }
+            if s.threads.contains(target.thread) { fail .AlreadyCreated }
             number
         }
         let resolved = viz.contract.Target { project: id, thread: viz.contract.Thread { value: resolved_number } }
         let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
         check_name(resolved_title)?
-        if parent != 0 {
-            let dest = viz.contract.Target { project: id, thread: viz.contract.Thread { value: parent } }
+        if parent is .Some(parent_thread) {
+            if parent_thread.value == 0 { fail .Invalid }
+            let dest = viz.contract.Target { project: id, thread: parent_thread }
             if !s.snapshot.targets.contains(dest) { fail .Invalid }
         }
         if c.threads.len() >= viz.contract.CATALOG_LIMIT { fail .Capacity }
@@ -91,7 +92,7 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
             if project {
                 c.projects = c.projects.filter { p => p.id != id }
             } else {
-                for t in c.threads { if t.parent == number { fail .HasChildren } }
+                for t in c.threads { if t.parent == .Some(target.thread) { fail .HasChildren } }
             }
             c.threads = c.threads.filter { t => !target.includes(t.target) }
         }

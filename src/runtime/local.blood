@@ -38,7 +38,7 @@ pub fn LocalRuntime.close(move local: LocalRuntime) needs { std.sys.Net, std.sys
     Runtime.close(move runtime)?
 }
 
-pub fn LocalRuntime.accept(mut local: LocalRuntime) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+pub fn LocalRuntime.accept(mut local: LocalRuntime) -> viz.transport.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
     local.runtime.accept()?
 }
 
@@ -110,7 +110,7 @@ pub fn LocalRuntime.progress(mut local: LocalRuntime, owner: viz.server.Finished
     }
 }
 
-pub fn LocalRuntime.step(mut local: LocalRuntime, id: u64, now: u64, fault: Fault = .None) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn LocalRuntime.step(mut local: LocalRuntime, id: viz.transport.PeerId, now: viz.contract.Timestamp, fault: Fault = .None) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, viz.transport.Error } {
     try {
         provide { sql.sqlite.Open(local.path, .{}) } {
             sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?

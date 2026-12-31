@@ -1,12 +1,14 @@
 namespace viz.client
 
+pub const PAGE_SIZE: u64 = viz.contract.PAGE_SIZE
+
 pub fn page(target: viz.contract.Target, direction: viz.contract.Direction, cursor: u64, limit: u64) -> viz.contract.Query {
-    viz.contract.Query { scope: target, direction, cursor, limit }
+    viz.contract.Query { scope: target, direction, cursor: viz.contract.Cursor { value: cursor }, limit }
 }
 
 pub fn search(scope: viz.contract.Target, term: str, cursor: u64 = 0, limit: u64 = 24) -> viz.contract.Query fails { NotFound } {
     if term.is_empty() { fail NotFound {} }
-    viz.contract.Query { scope, term: term.clone(), cursor, limit }
+    viz.contract.Query { scope, term: term.clone(), cursor: viz.contract.Cursor { value: cursor }, limit }
 }
 
 // Reading position is local to one client. A live snapshot never advances it.
@@ -18,21 +20,21 @@ pub fn Client.observe_page(mut c: Client, q: viz.contract.Query, page: viz.contr
     if !c.connected || page.revision < c.view.revision || page.revision < c.latest || page.entries.len() > q.limit { return false }
     let previous: u64 = 0
     for e in page.entries {
-        if e.entry == 0 || e.cursor == 0 || e.turn > page.revision { return false }
+        if e.entry.value == 0 || e.cursor.value == 0 || e.turn > page.revision { return false }
         if q.scope.project.value != 0 && !q.scope.includes(e.target) { return false }
         if q.term.is_empty() {
             match q.direction {
-                .Before => if q.cursor > 0 && e.entry >= q.cursor { return false }
-                .After => if previous == 0 && (e.entry == 0 || e.entry - 1 != q.cursor) { return false }
-                .At => if previous == 0 && e.entry != q.cursor { return false }
-                .Turn => if e.turn != q.cursor { return false }
+                .Before => if q.cursor.value > 0 && e.entry.value >= q.cursor.value { return false }
+                .After => if previous == 0 && (e.entry.value == 0 || e.entry.value - 1 != q.cursor.value) { return false }
+                .At => if previous == 0 && e.entry.value != q.cursor.value { return false }
+                .Turn => if e.turn.value != q.cursor.value { return false }
             }
-            if previous != 0 && e.entry - 1 != previous { return false }
-            previous = e.entry
+            if previous != 0 && e.entry.value - 1 != previous { return false }
+            previous = e.entry.value
         } else {
-            if q.cursor != 0 && e.cursor >= q.cursor { return false }
-            if previous != 0 && e.cursor >= previous { return false }
-            previous = e.cursor
+            if q.cursor.value != 0 && e.cursor.value >= q.cursor.value { return false }
+            if previous != 0 && e.cursor.value >= previous { return false }
+            previous = e.cursor.value
         }
     }
     c.latest = page.revision
