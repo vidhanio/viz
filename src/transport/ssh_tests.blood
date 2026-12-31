@@ -403,3 +403,43 @@ test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfac
         assert(stream.recent_stderr().contains("sentinel-ssh-err"))
     }
 }
+
+@tag("host")
+test "SshStream.receive_response drains stderr while waiting and fails on timeout or EOF" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        let m = viz.contract.Machine { value: 9 }
+        let store = viz.contract.StoreId { value: 77 }
+        let expected = Response.Welcome(m, store)
+        let frame = encode(.Answer(expected.clone()))?
+        let n = frame.len()
+
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'e' >&2; head -c $n; printf 'eof-diag\\n' >&2"]
+        let stream = SshStream.open_command(cmd)?
+        defer SshStream.close(move stream)
+
+        stream.send_response(expected.clone())?
+        let got = stream.receive_response(5_000_000_000u64)?
+        assert(got == expected)
+
+        // Next receive hits EOF and surfaces stderr diagnostic.
+        let closed = try stream.receive_response(5_000_000_000u64)
+        match closed {
+            .Err(.ClosedWithStderr(diag)) => assert(diag.contains("eof-diag"))
+            _ => assert(false)
+        }
+
+        // Silent child hits timeout cleanly without hanging.
+        let quiet_cmd = std.sys.command("sh")
+        quiet_cmd.args = ["-c", "sleep 5"]
+        let quiet = SshStream.open_command(quiet_cmd)?
+        defer SshStream.close(move quiet)
+        let timed_out = try quiet.receive_response(50_000_000u64)
+        match timed_out {
+            .Err(.Io(std.sys.IoError { kind: .TimedOut, .. })) => {}
+            _ => assert(false)
+        }
+    }
+}

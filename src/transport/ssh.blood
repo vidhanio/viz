@@ -5,6 +5,7 @@ priv const SSH_MAX_USER: u64 = 128
 priv const SSH_MAX_OPTION_LEN: u64 = 512
 priv const SSH_MAX_REMOTE_ARG: u64 = 4096
 priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
+priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
 
 /// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
 @derive(Eq)
@@ -350,7 +351,8 @@ pub linear struct SshStream {
     priv stderr_eof: bool = false
 }
 
-fn SshStream.open_command(cmd: std.sys.Command) -> SshStream needs { std.sys.Process } fails { SshError } {
+/// Spawns a local command (such as `ssh` or `viz server stdio`) over framed stdio pipes.
+pub fn SshStream.open_command(cmd: std.sys.Command) -> SshStream needs { std.sys.Process } fails { SshError } {
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe
@@ -461,6 +463,23 @@ pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<
     let .Some(msg) = s.poll_message(timeout_ns)? else { return .None }
     let .Answer(res) = msg else { fail .Transport(.Malformed) }
     .Some(res)
+}
+
+/// Polls until a complete `Response` frame arrives, draining child stderr nonblockingly
+/// between poll slices, or fails on timeout, EOF, or transport error.
+pub fn SshStream.receive_response(mut s: SshStream, timeout_ns: u64 = 10_000_000_000u64) -> Response needs { std.sys.Clock } fails { SshError } {
+    if s.poll_response(0u64)? is .Some(res) { return res }
+    let start = std.sys.Clock.now()
+    let deadline = if std.u64.MAX - start < timeout_ns { std.u64.MAX } else { start + timeout_ns }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            s.drain_stderr()
+            fail .Io(std.sys.io(.TimedOut, "ssh response"))
+        }
+        let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
+        if s.poll_response(slice)? is .Some(res) { return res }
+    }
 }
 
 pub fn SshStream.send_response(mut s: SshStream, move res: Response) fails { SshError } {

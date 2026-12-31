@@ -1,0 +1,471 @@
+namespace lab
+
+// Phase 2i real-process tests for `viz server stdio` and two-server federation:
+// - Test 1: Live `viz server run` + concurrent `viz server stdio` via `SshConnection`
+//   (zero StoreLock collision, Hello/Welcome, Subscribe, Submit, Next, Read, PutBlob/GetBlob).
+// - Test 2: Two independent `viz server run` daemons (Machine 1 over Unix socket,
+//   Machine 2 over `viz server stdio`), driven through real `viz.client.FederatedClient`
+//   across isolation, stdio link partition, local continuity, authoritative remote progress,
+//   and clean reconnect catch-up.
+
+priv layer hstd_Host = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+    std.sys.Net.Live, std.sys.Unix.Live,
+}
+
+priv fn hstd_write_agent_config(cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bash = proc_bash()?
+    let harness = std.path.join(cfg.root, "agent")
+    proc_write_exec(
+        harness,
+        "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
+    )?
+    let enc_harness = std.json.encode(harness)
+    let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+    proc_write_text(cfg.config, cfg_text)?
+}
+
+priv fn hstd_stdio_cmd(cfg: ProcEnv) -> std.sys.Command {
+    let cmd = proc_build_cmd(cfg, ["server", "stdio"])
+    cmd.timeout_ns = 0
+    cmd
+}
+
+priv fn hstd_remap_cmd(cmd: viz.contract.Command, machine: viz.contract.Machine) -> viz.contract.Command {
+    let out = cmd.clone()
+    out.machine = machine
+    out
+}
+
+priv fn hstd_remap_reply(reply: viz.contract.Reply, machine: viz.contract.Machine) -> viz.contract.Reply {
+    let out = reply.clone()
+    out.command.machine = machine
+    out
+}
+
+priv fn hstd_remap_snapshot(snap: viz.contract.Snapshot, machine: viz.contract.Machine) -> viz.contract.Snapshot {
+    let out = snap.clone()
+    out.machine = machine
+    out
+}
+
+priv fn hstd_remap_update(change: viz.contract.Update, machine: viz.contract.Machine) -> viz.contract.Update {
+    let out = change.clone()
+    out.machine = machine
+    out
+}
+
+priv fn hstd_has_completed_turn(
+    turns: [viz.contract.Turn],
+    target: viz.contract.Target,
+    expected_output: str,
+) -> bool {
+    for turn in turns {
+        if turn.target == target && turn.status == .Completed && turn.output == expected_output {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hstd_wait_stdio_turn(
+    mut link: viz.connection.SshConnection,
+    mut client: viz.client.Client,
+    target: viz.contract.Target,
+    expected_output: str,
+) needs { std.sys.Clock } fails { viz.transport.SshError, viz.connection.Replaced, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    let saw_progress = false
+    loop {
+        link.next()?
+        let delivery = link.receive(mut client)?
+        if delivery == .Snapshot || delivery == .Event { saw_progress = true }
+        if hstd_has_completed_turn(client.snapshot().turns.view_of(), target, expected_output) {
+            assert(saw_progress)
+            return
+        }
+        if std.sys.Clock.now() > deadline {
+            fail std.sys.io(.TimedOut, "stdio turn output: $expected_output")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn hstd_unix_handshake_subscribe(
+    mut link: viz.connection.Connection,
+) -> (viz.contract.Machine, viz.contract.StoreId, viz.contract.Snapshot) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    let .Welcome(machine, store_id) = link.receive_response()? else { fail .OutOfOrder }
+    link.subscribe()?
+    let .Snapshot(snap) = link.receive_response()? else { fail .OutOfOrder }
+    (machine, store_id, snap)
+}
+
+priv fn hstd_stdio_handshake_subscribe(
+    mut link: viz.connection.SshConnection,
+) -> (viz.contract.Machine, viz.contract.StoreId, viz.contract.Snapshot) needs { std.sys.Clock } fails { viz.transport.SshError } {
+    let .Welcome(machine, store_id) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    link.subscribe()?
+    let .Snapshot(snap) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    (machine, store_id, snap)
+}
+
+priv fn hstd_unix_submit(
+    mut link: viz.connection.Connection,
+    mut fed: viz.client.FederatedClient,
+    cmd: viz.contract.Command,
+) -> viz.contract.Reply needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.submit(cmd)?
+    let .Reply(reply) = link.receive_response()? else { fail .OutOfOrder }
+    assert(fed.receive(reply))
+    reply
+}
+
+priv fn hstd_stdio_submit(
+    mut link: viz.connection.SshConnection,
+    mut fed: viz.client.FederatedClient,
+    peer_machine: viz.contract.Machine,
+    wire_machine: viz.contract.Machine,
+    cmd: viz.contract.Command,
+) -> viz.contract.Reply needs { std.sys.Clock } fails { viz.transport.SshError } {
+    link.submit(hstd_remap_cmd(cmd, wire_machine))?
+    let .Reply(wire_reply) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let reply = hstd_remap_reply(wire_reply, peer_machine)
+    assert(fed.receive(reply))
+    reply
+}
+
+priv fn hstd_fed_has_completed(
+    fed: viz.client.FederatedClient,
+    key: viz.client.RemoteKey,
+    expected_output: str,
+) -> bool {
+    for ft in fed.visible_turns(.Some(key)) {
+        if ft.turn.status == .Completed && ft.turn.output == expected_output {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hstd_unix_wait_fed_turn(
+    mut link: viz.connection.Connection,
+    mut fed: viz.client.FederatedClient,
+    key: viz.client.RemoteKey,
+    expected_output: str,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.transport.Error } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        link.next()?
+        match link.receive_response()? {
+            .Snapshot(snap) => { let _ = fed.observe(snap) }
+            .Event(ev) => { let _ = fed.update(ev) }
+            .Idle => {}
+            _ => fail .OutOfOrder
+        }
+        if hstd_fed_has_completed(fed, key, expected_output) { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "unix fed turn: $expected_output") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn hstd_stdio_wait_fed_turn(
+    mut link: viz.connection.SshConnection,
+    mut fed: viz.client.FederatedClient,
+    key: viz.client.RemoteKey,
+    expected_output: str,
+) needs { std.sys.Clock } fails { viz.transport.SshError, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        link.next()?
+        match link.receive_response()? {
+            .Snapshot(snap) => { let _ = fed.observe(hstd_remap_snapshot(snap, key.machine)) }
+            .Event(ev) => { let _ = fed.update(hstd_remap_update(ev, key.machine)) }
+            .Idle => {}
+            _ => fail viz.transport.SshError.Transport(.OutOfOrder)
+        }
+        if hstd_fed_has_completed(fed, key, expected_output) { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "stdio fed turn: $expected_output") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn hstd_unix_read(
+    mut link: viz.connection.Connection,
+    q: viz.contract.Query,
+) -> viz.contract.Page needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.query(q)?
+    let .Page(page) = link.receive_response()? else { fail .OutOfOrder }
+    page
+}
+
+priv fn hstd_stdio_read(
+    mut link: viz.connection.SshConnection,
+    q: viz.contract.Query,
+) -> viz.contract.Page needs { std.sys.Clock } fails { viz.transport.SshError } {
+    link.query(q)?
+    let .Page(page) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    page
+}
+
+@tag("process")
+test "Phase 2i: viz server stdio proxy over SshConnection against live daemon" {
+    provide { hstd_Host } {
+        let dir = std.r#test.TempDir.with_prefix("vs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        hstd_write_agent_config(cfg)?
+
+        let srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // Spawn `viz server stdio` against the live running daemon (proves zero StoreLock collision).
+            let client = viz.client.local(viz.client.session(701u64))
+            let link = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg))?
+            defer viz.connection.SshConnection.close(move link, mut client)
+
+            // 1. Hello -> Welcome handshake over stdio frames.
+            assert(link.receive(mut client)? == .Connected)
+
+            // 2. Subscribe -> initial Snapshot.
+            link.subscribe()?
+            assert(link.receive(mut client)? == .Snapshot)
+            assert(client.snapshot().catalog.projects.len() == 1u64)
+
+            // 3. Submit: create Thread 1 and send a prompt.
+            let create_cmd = client.start(viz.client.destination(1u64, 0u64), "Stdio Thread")
+            link.perform(mut client, create_cmd)?
+            let t1 = viz.client.thread(1u64)
+            assert(client.allocated(create_cmd.id) == .Some(t1))
+
+            let prompt_text = "hello over stdio proxy"
+            let expected_reply = "started $prompt_text"
+            let send_cmd = client.send(t1, prompt_text)
+            link.perform(mut client, send_cmd)?
+
+            // 4. Next: observe progress to completion, then verify Idle once caught up.
+            hstd_wait_stdio_turn(mut link, mut client, t1, expected_reply)?
+            link.next()?
+            assert(link.receive(mut client)? == .Idle)
+
+            // 5. Read history over stdio frames.
+            let hist_q = viz.client.page(t1, .Before, 0u64, 24u64)
+            link.read(mut client, hist_q)?
+            let saw_prompt = false
+            let saw_assistant = false
+            for entry in client.reading().entries {
+                if entry.kind == .Prompt && entry.text == prompt_text { saw_prompt = true }
+                if entry.kind == .Assistant && entry.text == expected_reply { saw_assistant = true }
+            }
+            assert(saw_prompt && saw_assistant)
+
+            // 6. PutBlob / GetBlob binary round-trip over stdio frames (including NUL and high bytes).
+            let blob_bytes: Vec<u8> = [0u8, 1u8, 2u8, 10u8, 13u8, 127u8, 128u8, 254u8, 255u8]
+            for b in std.bytes.of_str("stdio-binary-blob-payload") { blob_bytes.push(b) }
+            let stored = link.put_blob(blob_bytes.clone(), "payload.bin", .Some("application/octet-stream"))?
+            assert(stored.size_bytes == blob_bytes.len())
+            assert(stored.filename == "payload.bin")
+            assert(stored.mime == "application/octet-stream")
+
+            let fetched = link.get_blob(stored.digest)?
+            assert(fetched.info.digest == stored.digest)
+            assert(fetched.info.size_bytes == blob_bytes.len())
+            assert(fetched.bytes == blob_bytes)
+
+            server
+        }
+        proc_shutdown_server(move srv, cfg)?
+    }
+}
+
+priv fn hstd_run_federation_scenario(
+    cfg1: ProcEnv,
+    cfg2: ProcEnv,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.Malformed, NotFound, viz.transport.Error, viz.transport.SshError, viz.client.RouteError } {
+    let m1 = viz.contract.Machine { value: 1u64 }
+    let m2 = viz.contract.Machine { value: 2u64 }
+    let p1 = viz.client.destination(1u64, 0u64)
+    let t1 = viz.client.thread(1u64)
+    let k1 = viz.client.RemoteKey.new(m1, t1)
+    let k2 = viz.client.RemoteKey.new(m2, t1)
+
+    let fed = viz.client.FederatedClient.new()
+    assert(fed.register_machine(m1, viz.client.MachineName.parse("local-box")?, true, viz.client.session(801u64)))
+    assert(fed.register_machine(m2, viz.client.MachineName.parse("remote-box")?, false, viz.client.session(802u64)))
+
+    let link1 = viz.connection.Connection.open(cfg1.sock)?
+    defer viz.connection.Connection.close_stream(move link1)
+
+    let (w_m1, store1, snap1) = hstd_unix_handshake_subscribe(mut link1)?
+    assert(w_m1 == m1)
+    let _ = fed.reconnect(m1, store1, snap1)?
+
+    // Phase 1: Connect Machine 2 via `viz server stdio`, create Project 1 Thread 1 on BOTH servers.
+    let store2 = viz.contract.StoreId { value: 0u64 }
+    let m2_rev_before_partition = viz.contract.Revision { value: 0u64 }
+    {
+        let link2 = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg2))?
+        defer viz.connection.SshConnection.close_stream(move link2)
+
+        let (w_m2, s2, snap2) = hstd_stdio_handshake_subscribe(mut link2)?
+        store2 = s2
+        assert(store1 != store2)
+        let _ = fed.reconnect(m2, store2, hstd_remap_snapshot(snap2, m2))?
+
+        // Create and run Thread 1 on Machine 1 (Unix).
+        let c1 = fed.route_create(viz.client.RemoteKey.new(m1, p1), "Local Thread One")?
+        let r1 = hstd_unix_submit(mut link1, mut fed, c1)?
+        assert(r1.allocated == .Some(t1))
+        let s1_cmd = fed.route_send(k1, "fedtoken local-alpha")?
+        let r1_send = hstd_unix_submit(mut link1, mut fed, s1_cmd)?
+        assert(r1_send.result is .Accepted(_))
+        hstd_unix_wait_fed_turn(mut link1, mut fed, k1, "started fedtoken local-alpha")?
+
+        // Create and run Thread 1 on Machine 2 (stdio).
+        let c2 = fed.route_create(viz.client.RemoteKey.new(m2, p1), "Remote Thread One")?
+        let r2 = hstd_stdio_submit(mut link2, mut fed, m2, w_m2, c2)?
+        assert(r2.allocated == .Some(t1))
+        let s2_cmd = fed.route_send(k2, "fedtoken remote-beta")?
+        let r2_send = hstd_stdio_submit(mut link2, mut fed, m2, w_m2, s2_cmd)?
+        assert(r2_send.result is .Accepted(_))
+        hstd_stdio_wait_fed_turn(mut link2, mut fed, k2, "started fedtoken remote-beta")?
+
+        let .Some(peer2) = fed.peer(m2) else { assert(false); return }
+        m2_rev_before_partition = peer2.revision
+
+        // Both machines have Project 1 Thread 1; verify strict isolation and zero collision.
+        let both_threads = fed.visible_threads()
+        assert(both_threads.len() == 2u64)
+        assert(both_threads[0].machine == m1 && both_threads[0].conversation.target == t1 && both_threads[0].conversation.title == "Local Thread One")
+        assert(both_threads[1].machine == m2 && both_threads[1].conversation.target == t1 && both_threads[1].conversation.title == "Remote Thread One")
+        let ambiguous = try {
+            let _ = fed.locate_thread("1")?
+            false
+        } catch {
+            viz.client.RouteError.AmbiguousTarget => true
+            viz.client.RouteError.UnknownMachine | viz.client.RouteError.MachinePartitioned(_) | viz.client.RouteError.MachineIncompatible(_) => false
+            NotFound {} => false
+        }
+        assert(ambiguous)
+        assert(fed.resolve_key(.Some(m1), t1)? == k1)
+        assert(fed.resolve_key(.Some(m2), t1)? == k2)
+
+        // Unified search across both live servers returns hits from both with no missed machines.
+        let search_q = viz.client.search(viz.client.destination(0u64, 0u64), "fedtoken")?
+        let page1 = hstd_unix_read(mut link1, search_q)?
+        let page2 = hstd_stdio_read(mut link2, search_q)?
+        let merged = fed.merge_search_results([(m1, page1), (m2, page2)])
+        assert(merged.missed_machines.is_empty())
+        let saw_m1_hit = false
+        let saw_m2_hit = false
+        for hit in merged.hits {
+            if hit.machine == m1 && hit.entry.text.contains("local-alpha") { saw_m1_hit = true }
+            if hit.machine == m2 && hit.entry.text.contains("remote-beta") { saw_m2_hit = true }
+        }
+        assert(saw_m1_hit && saw_m2_hit)
+        // Scope exit kills/closes `link2` (`viz server stdio` child aborted), partitioning Machine 2.
+    }
+
+    // Phase 2: Partition Machine 2 — M2 hides, routing to M2 fails MachinePartitioned,
+    // M1 stays healthy over Unix, and unified search reports M2 in missed_machines.
+    fed.partition(m2, viz.contract.Timestamp { value: 1000u64 }, "stdio link dropped")?
+
+    let visible_partitioned = fed.visible_threads()
+    assert(visible_partitioned.len() == 1u64)
+    assert(visible_partitioned[0].machine == m1 && visible_partitioned[0].conversation.title == "Local Thread One")
+
+    // Routing to Machine 2 Thread 1 must fail MachinePartitioned without touching Machine 1 Thread 1.
+    let .Some(m1_before_blocked) = fed.peer(m1) else { assert(false); return }
+    assert((try fed.route_send(k2, "must-not-hit-local")) == .Err(.MachinePartitioned(m2)))
+    let .Some(m1_after_blocked) = fed.peer(m1) else { assert(false); return }
+    assert(m1_after_blocked.revision == m1_before_blocked.revision)
+
+    // Machine 1 continues accepting and completing work over Unix during Machine 2 partition.
+    let local_during = fed.route_send(k1, "fedtoken local-during-partition")?
+    let r_local_during = hstd_unix_submit(mut link1, mut fed, local_during)?
+    assert(r_local_during.result is .Accepted(_))
+    hstd_unix_wait_fed_turn(mut link1, mut fed, k1, "started fedtoken local-during-partition")?
+
+    let search_part_q = viz.client.search(viz.client.destination(0u64, 0u64), "fedtoken")?
+    let page1_part = hstd_unix_read(mut link1, search_part_q)?
+    let merged_part = fed.merge_search_results([(m1, page1_part)])
+    assert(merged_part.missed_machines == [m2])
+    assert(!merged_part.hits.is_empty())
+    for hit in merged_part.hits { assert(hit.machine == m1) }
+
+    // Meanwhile Machine 2 advances authoritatively server-side while partitioned from this client.
+    let remote_offline_reply = proc_cli(cfg2, ["send", "1", "fedtoken remote-while-partitioned"])?
+    assert(remote_offline_reply == "started fedtoken remote-while-partitioned\n")
+
+    // Phase 3: Reconnect a fresh `viz server stdio` link to Machine 2 and verify authoritative catch-up.
+    {
+        let link2_re = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg2))?
+        defer viz.connection.SshConnection.close_stream(move link2_re)
+
+        let (w_m2_re, store2_re, snap2_re) = hstd_stdio_handshake_subscribe(mut link2_re)?
+        assert(store2_re == store2)
+        let report = fed.reconnect(m2, store2_re, hstd_remap_snapshot(snap2_re, m2))?
+        assert(!report.store_replaced)
+        assert(report.previous_revision == m2_rev_before_partition)
+        assert(report.current_revision > report.previous_revision)
+        assert(report.caught_up_revisions > 0u64)
+        assert(fed.peer_status(m2) == .Some(.Online))
+        assert(hstd_fed_has_completed(fed, k2, "started fedtoken remote-while-partitioned"))
+
+        // Both machines are visible again and M2 accepts new routed commands over the fresh stdio link.
+        assert(fed.visible_threads().len() == 2u64)
+        let after_cmd = fed.route_send(k2, "fedtoken remote-after-reconnect")?
+        let r_after = hstd_stdio_submit(mut link2_re, mut fed, m2, w_m2_re, after_cmd)?
+        assert(r_after.result is .Accepted(_))
+        hstd_stdio_wait_fed_turn(mut link2_re, mut fed, k2, "started fedtoken remote-after-reconnect")?
+
+        // Unified search across both restored servers sees all local + missed remote + post-reconnect hits.
+        let search_all_q = viz.client.search(viz.client.destination(0u64, 0u64), "fedtoken")?
+        let p1_all = hstd_unix_read(mut link1, search_all_q)?
+        let p2_all = hstd_stdio_read(mut link2_re, search_all_q)?
+        let merged_all = fed.merge_search_results([(m1, p1_all), (m2, p2_all)])
+        assert(merged_all.missed_machines.is_empty())
+        let saw_local_part = false
+        let saw_remote_missed = false
+        let saw_remote_after = false
+        for hit in merged_all.hits {
+            if hit.machine == m1 && hit.entry.text.contains("local-during-partition") { saw_local_part = true }
+            if hit.machine == m2 && hit.entry.text.contains("remote-while-partitioned") { saw_remote_missed = true }
+            if hit.machine == m2 && hit.entry.text.contains("remote-after-reconnect") { saw_remote_after = true }
+        }
+        assert(saw_local_part && saw_remote_missed && saw_remote_after)
+    }
+}
+
+@tag("process")
+test "Phase 2i: real two-server federation over Unix and viz server stdio" {
+    provide { hstd_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("vf1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("vf2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let cfg1 = proc_make_env(dir1.path())?
+        let cfg2 = proc_make_env(dir2.path())?
+        hstd_write_agent_config(cfg1)?
+        hstd_write_agent_config(cfg2)?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+                hstd_run_federation_scenario(cfg1, cfg2)?
+                server2
+            }
+
+            // Clean teardown: SIGTERM Server 2, then Server 1, verifying zero leaked children & removed sockets.
+            proc_shutdown_server(move s2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
+    }
+}

@@ -1,0 +1,165 @@
+namespace viz.connection
+
+priv const SSH_DEFAULT_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Framed protocol connection over an SSH or stdio child process (`viz.transport.SshStream`).
+/// Shares `ProtocolState` and response decoding with Unix `Connection` without adding
+/// `std.sys.Process` or `std.sys.Clock` capabilities to Unix-only callers.
+pub linear struct SshConnection {
+    priv stream: viz.transport.SshStream
+    priv proto: ProtocolState
+    priv timeout_ns: u64 = SSH_DEFAULT_TIMEOUT_NS
+}
+
+pub fn SshConnection.from_stream(
+    move stream: viz.transport.SshStream,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+    timeout_ns: u64 = SSH_DEFAULT_TIMEOUT_NS,
+) -> SshConnection needs { std.sys.Process } fails { viz.transport.SshError } {
+    errdefer viz.transport.SshStream.close(move stream)
+    stream.send_request(.Hello(version))?
+    SshConnection { stream, proto: ProtocolState.hello(version), timeout_ns }
+}
+
+pub fn SshConnection.open(
+    target: viz.transport.SshTarget,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+    timeout_ns: u64 = SSH_DEFAULT_TIMEOUT_NS,
+) -> SshConnection needs { std.sys.Process } fails { viz.transport.SshError } {
+    let stream = viz.transport.SshStream.open(target)?
+    SshConnection.from_stream(move stream, version, timeout_ns)?
+}
+
+pub fn SshConnection.open_command(
+    cmd: std.sys.Command,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+    timeout_ns: u64 = SSH_DEFAULT_TIMEOUT_NS,
+) -> SshConnection needs { std.sys.Process } fails { viz.transport.SshError } {
+    let stream = viz.transport.SshStream.open_command(cmd)?
+    SshConnection.from_stream(move stream, version, timeout_ns)?
+}
+
+pub fn SshConnection.close(move link: SshConnection, mut client: viz.client.Client) needs { std.sys.Process } {
+    let SshConnection { stream, .. } = move link
+    stream.close()
+    client.disconnect()
+}
+
+pub fn SshConnection.close_stream(move link: SshConnection) needs { std.sys.Process } {
+    let SshConnection { stream, .. } = move link
+    stream.close()
+}
+
+pub fn SshConnection.recent_stderr(link: SshConnection) -> str {
+    link.stream.recent_stderr()
+}
+
+priv fn SshConnection.request(mut link: SshConnection, move req: viz.transport.Request) fails { viz.transport.SshError } {
+    try { link.proto.expect_ready()? } catch { err => fail .Transport(err) }
+    link.stream.send_request(req.clone())?
+    link.proto.mark_waiting(move req)
+}
+
+pub fn SshConnection.submit(mut link: SshConnection, cmd: viz.contract.Command) fails { viz.transport.SshError } {
+    link.request(.Submit(cmd.clone()))?
+}
+
+pub fn SshConnection.subscribe(mut link: SshConnection) fails { viz.transport.SshError } {
+    link.request(.Subscribe)?
+}
+
+pub fn SshConnection.next(mut link: SshConnection) fails { viz.transport.SshError } {
+    link.request(.Next)?
+}
+
+pub fn SshConnection.query(mut link: SshConnection, q: viz.contract.Query) fails { viz.transport.SshError } {
+    link.request(.Read(q.clone()))?
+}
+
+pub fn SshConnection.receive_response(mut link: SshConnection) -> viz.transport.Response needs { std.sys.Clock } fails { viz.transport.SshError } {
+    errdefer link.proto.reset()
+    let req = try { link.proto.peek_waiting()? } catch { err => fail .Transport(err) }
+    let response = link.stream.receive_response(link.timeout_ns)?
+    try { link.proto.accept_wire_response(req, response)? } catch { err => fail .Transport(err) }
+    response
+}
+
+pub fn SshConnection.receive(mut link: SshConnection, mut client: viz.client.Client) -> Delivery needs { std.sys.Clock } fails { viz.transport.SshError, Replaced } {
+    errdefer {
+        link.proto.reset()
+        client.disconnect()
+    }
+    let req = try { link.proto.peek_waiting()? } catch { err => fail .Transport(err) }
+    let response = link.stream.receive_response(link.timeout_ns)?
+    try { link.proto.apply_response(req, response, mut client)? } catch {
+        Replaced.Store => fail Replaced.Store
+        err => fail viz.transport.SshError.Transport(err)
+    }
+}
+
+pub fn SshConnection.exchange(mut link: SshConnection, mut client: viz.client.Client) -> Delivery needs { std.sys.Clock } fails { Failure } {
+    try { link.receive(mut client)? } catch {
+        viz.transport.SshError.Transport(.Limit | .Busy) => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn SshConnection.perform(mut link: SshConnection, mut client: viz.client.Client, cmd: viz.contract.Command) needs { std.sys.Clock } fails { Failure } {
+    try { link.submit(cmd)? } catch {
+        viz.transport.SshError.Transport(.Limit) => fail .Capacity
+        _ => fail .Lost
+    }
+    let _ = link.exchange(mut client)?
+    check_perform_outcome(client, cmd.id)?
+}
+
+pub fn SshConnection.refresh(mut link: SshConnection, mut client: viz.client.Client) -> Delivery needs { std.sys.Clock } fails { Failure } {
+    let sent: Option<()> = if client.needs_snapshot() { try link.subscribe() } else { try link.next() }
+    if sent.is_none() { fail .Lost }
+    link.exchange(mut client)?
+}
+
+pub fn SshConnection.read(mut link: SshConnection, mut client: viz.client.Client, q: viz.contract.Query) needs { std.sys.Clock } fails { Failure } {
+    try { link.query(q)? } catch {
+        viz.transport.SshError.Transport(.Limit) => fail .Capacity
+        _ => fail .Lost
+    }
+    let _ = link.exchange(mut client)?
+}
+
+priv fn SshConnection.blob_roundtrip(mut link: SshConnection, move req: viz.transport.Request) -> viz.transport.Response needs { std.sys.Clock } fails { BlobFailure } {
+    if !link.proto.can_blob_roundtrip() { fail .Lost }
+    try {
+        link.stream.send_request(move req)?
+        link.stream.receive_response(link.timeout_ns)?
+    } catch {
+        viz.transport.SshError.Transport(.Limit | .Busy) => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn SshConnection.put_blob(
+    mut link: SshConnection,
+    move bytes: Vec<u8>,
+    filename: str,
+    mime: Option<str> = .None,
+) -> viz.contract.BlobRef needs { std.sys.Clock } fails { BlobFailure } {
+    let res = link.blob_roundtrip(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })?
+    decode_put_blob(move res)?
+}
+
+pub fn SshConnection.get_blob(
+    mut link: SshConnection,
+    digest: viz.contract.BlobDigest,
+) -> BlobPayload needs { std.sys.Clock } fails { BlobFailure } {
+    let res = link.blob_roundtrip(.GetBlob(digest.clone()))?
+    decode_get_blob(move res)?
+}
+
+pub fn SshConnection.cleanup_blobs(
+    mut link: SshConnection,
+    retention_ns: u64,
+) -> BlobCleanupResult needs { std.sys.Clock } fails { BlobFailure } {
+    let res = link.blob_roundtrip(.CleanupBlobs { retention_ns })?
+    decode_cleanup_blobs(move res)?
+}
