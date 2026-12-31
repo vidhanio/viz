@@ -1,0 +1,588 @@
+namespace viz.server
+
+pub const NOTE_STEERING_UNAVAILABLE: str = "steering unavailable; queued to run next"
+pub const NOTE_STEERING_BUSY: str = "steering in flight; queued to run next"
+pub const NOTE_STOPPING: str = "turn stopping; queued to run next"
+pub const NOTE_MISSED: str = "steering missed active turn; queued to run next"
+pub const NOTE_PROMOTED_NO_STEER: str = "promoted to run next (steering unavailable)"
+pub const NOTE_PROMOTED_NEXT: str = "promoted to run next"
+pub const NOTE_STEER_FINISHED: str = "turn finished while steering outcome was unknown"
+pub const NOTE_STEER_ENDED: str = "turn ended while steering outcome was unknown"
+
+@derive(Copy, Eq)
+pub enum SteeringOutcome {
+    Confirmed
+    Missed
+    Uncertain
+}
+
+priv fn is_recoverable_state(state: viz.contract.DeliveryState) -> bool {
+    state is .Waiting | .Halted | .Missed | .Uncertain
+}
+
+priv fn zero_operation() -> viz.contract.Operation {
+    viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }
+}
+
+priv fn State.has_running_turn(s: State, target: viz.contract.Target) -> bool {
+    for turn in s.snapshot.turns {
+        if turn.target == target && turn.status == .Running { return true }
+    }
+    false
+}
+
+priv fn State.has_stopping_turn(s: State, target: viz.contract.Target) -> bool {
+    for turn in s.snapshot.turns {
+        if turn.target == target && turn.status == .Stopping { return true }
+    }
+    false
+}
+
+priv fn State.has_active_or_pending_turn(s: State, target: viz.contract.Target) -> bool {
+    for turn in s.snapshot.turns {
+        if turn.target == target && (turn.status is .Accepted | .Running | .Stopping) { return true }
+    }
+    false
+}
+
+priv fn State.has_waiting_queue(s: State, target: viz.contract.Target) -> bool {
+    for item in s.snapshot.queue {
+        if item.target == target && item.state == .Waiting { return true }
+    }
+    false
+}
+
+priv fn State.has_steering_in_flight(s: State, target: viz.contract.Target) -> bool {
+    for item in s.snapshot.queue {
+        if item.target == target && item.state == .Steering { return true }
+    }
+    false
+}
+
+fn State.thread_halted(s: State, target: viz.contract.Target) -> bool {
+    for conv in s.snapshot.catalog.threads {
+        if conv.target == target { return conv.halted }
+    }
+    false
+}
+
+priv fn State.check_thread_writable(s: State, target: viz.contract.Target) fails { viz.contract.Refusal } {
+    for conv in s.snapshot.catalog.threads {
+        if conv.target == target {
+            if conv.archived { fail .Archived }
+            return
+        }
+    }
+    fail .UnknownThread
+}
+
+pub fn State.harness_supports_steering(s: State, target: viz.contract.Target) -> bool {
+    for conv in s.snapshot.catalog.threads {
+        if conv.target != target { continue }
+        let sel = conv.active_selection.clone() ?? s.snapshot.agents.effective_selection(conv.next_selection)
+        let .Some(harness) = s.snapshot.agents.effective_harness(sel) else { return false }
+        let .Some(spec) = s.snapshot.agents.find_harness(harness) else { return false }
+        return spec.steering
+    }
+    false
+}
+
+priv fn queue_subtree(catalog: view viz.contract.Catalog, root: viz.contract.Target) -> Set<viz.contract.Thread> {
+    let members = Set.new<viz.contract.Thread>()
+    let _ = members.insert(root.thread)
+    let added = true
+    while added {
+        added = false
+        for conv in catalog.threads {
+            if conv.target.project != root.project { continue }
+            if members.contains(conv.target.thread) { continue }
+            if conv.parent is .Some(p) && members.contains(p) {
+                let _ = members.insert(conv.target.thread)
+                added = true
+            }
+        }
+    }
+    members
+}
+
+priv fn place_at_thread_front(items: Vec<viz.contract.QueueItem>, target: viz.contract.Target, move promoted: viz.contract.QueueItem, before_steering: bool) -> Vec<viz.contract.QueueItem> {
+    let out: Vec<viz.contract.QueueItem> = []
+    let inserted = false
+    for item in items {
+        if !inserted && item.target == target && (before_steering || item.state == .Waiting) {
+            out.push(promoted.clone())
+            inserted = true
+        }
+        out.push(item.clone())
+    }
+    if !inserted {
+        out.push(promoted)
+    }
+    out
+}
+
+priv fn trim_recovered(move items: Vec<viz.contract.RecoveredPrompt>) -> Vec<viz.contract.RecoveredPrompt> {
+    if items.len() <= viz.contract.MAX_RECOVERED { return items }
+    let start = items.len() - viz.contract.MAX_RECOVERED
+    items.slice(start, items.len())
+}
+
+priv fn set_halted_on_catalog(catalog: view viz.contract.Catalog, target: viz.contract.Target, halted: bool) -> Option<viz.contract.Catalog> {
+    for conv in catalog.threads {
+        if conv.target == target && conv.halted == halted { return .None }
+    }
+    let next = catalog.to_owned()
+    for conv in mut next.threads {
+        if conv.target == target { conv.halted = halted }
+    }
+    .Some(next)
+}
+
+priv struct QueueDecision {
+    priv new_turn: Option<viz.contract.Turn> = .None
+    priv evicted: Option<viz.contract.Operation> = .None
+    priv stopping_turns: Vec<viz.contract.Operation> = []
+    priv cancelled_turns: Vec<viz.contract.Operation> = []
+    priv update_turn: Option<viz.contract.Turn> = .None
+    priv catalog: Option<viz.contract.Catalog> = .None
+    priv queue: Option<Vec<viz.contract.QueueItem>> = .None
+    priv recovered: Option<Vec<viz.contract.RecoveredPrompt>> = .None
+    priv added_recovered: Vec<viz.contract.RecoveredPrompt> = []
+    priv confirmed_queue: Option<viz.contract.QueueId> = .None
+    priv halted_changes: Vec<(viz.contract.Target, bool)> = []
+    priv next_queue: u64 = 1
+}
+
+priv fn oldest_evictable_turn(s: State) -> Option<viz.contract.Operation> {
+    if s.snapshot.turns.len() < viz.contract.LIVE_TURNS { return .None }
+    for item in s.snapshot.turns {
+        if !s.pending.contains(item.id) { return .Some(item.id) }
+    }
+    .None
+}
+
+priv fn start_turn_decision(
+    s: State,
+    target: viz.contract.Target,
+    op: viz.contract.Operation,
+    prompt: str,
+    revision: viz.contract.Revision,
+    accepted_at: viz.contract.Timestamp,
+) -> QueueDecision fails { viz.contract.Refusal } {
+    if s.pending_count() >= viz.contract.LIVE_TURNS { fail .Capacity }
+    let turn = viz.contract.Turn { target, id: op, prompt: prompt.clone(), revision, accepted_at }
+    let evicted = oldest_evictable_turn(s)
+    let catalog = set_halted_on_catalog(s.snapshot.catalog, target, false)
+    let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(target, false)] } else { [] }
+    QueueDecision {
+        new_turn: .Some(turn.clone()),
+        evicted,
+        update_turn: .Some(turn),
+        catalog,
+        halted_changes,
+        next_queue: s.next_queue,
+    }
+}
+
+priv fn append_queue_decision(
+    s: State,
+    target: viz.contract.Target,
+    op: viz.contract.Operation,
+    prompt: str,
+    mode: viz.contract.QueueIntent,
+    state: viz.contract.DeliveryState,
+    note: str,
+    now: viz.contract.Timestamp,
+) -> QueueDecision fails { viz.contract.Refusal } {
+    if s.snapshot.queue.len() >= viz.contract.MAX_QUEUE || s.next_queue == std.u64.MAX { fail .Capacity }
+    let id = viz.contract.QueueId { value: s.next_queue }
+    let next = s.snapshot.queue.clone()
+    next.push(viz.contract.QueueItem {
+        id,
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        mode,
+        state,
+        note: note.clone(),
+        accepted_at: now,
+    })
+    QueueDecision {
+        queue: .Some(next),
+        next_queue: s.next_queue + 1,
+    }
+}
+
+fn decide_send(s: State, cmd: viz.contract.Command, prompt: str, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    if s.has_running_turn(cmd.target) {
+        if s.harness_supports_steering(cmd.target) {
+            if !s.has_steering_in_flight(cmd.target) {
+                return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Steering, "", now)?
+            }
+            return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STEERING_BUSY, now)?
+        }
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, now)?
+    }
+    if s.has_stopping_turn(cmd.target) {
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, NOTE_STOPPING, now)?
+    }
+    if s.has_waiting_queue(cmd.target) && !s.thread_halted(cmd.target) {
+        return append_queue_decision(s, cmd.target, cmd.id, prompt, .Steer, .Waiting, "", now)?
+    }
+    start_turn_decision(s, cmd.target, cmd.id, prompt, revision, now)?
+}
+
+fn decide_queue(s: State, cmd: viz.contract.Command, prompt: str, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    if !s.has_active_or_pending_turn(cmd.target) && !s.has_waiting_queue(cmd.target) {
+        return start_turn_decision(s, cmd.target, cmd.id, prompt, revision, now)?
+    }
+    append_queue_decision(s, cmd.target, cmd.id, prompt, .Queue, .Waiting, "", now)?
+}
+
+fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>) -> QueueDecision fails { viz.contract.Refusal } {
+    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    let remaining: Vec<viz.contract.QueueItem> = []
+    let taken: Vec<viz.contract.RecoveredPrompt> = []
+    match chosen {
+        .Some(qid) => {
+            let matched = false
+            for item in s.snapshot.queue {
+                if item.id == qid && item.target == cmd.target {
+                    if !is_recoverable_state(item.state) { fail .NotRunning }
+                    matched = true
+                    taken.push(viz.contract.RecoveredPrompt {
+                        id: item.id,
+                        target: item.target,
+                        operation: cmd.id,
+                        prompt: item.prompt.clone(),
+                        accepted_at: item.accepted_at,
+                    })
+                } else {
+                    remaining.push(item.clone())
+                }
+            }
+            if !matched {
+                if s.started_queue.contains(qid) { fail .NotRunning }
+                fail .Invalid
+            }
+        }
+        .None => {
+            for item in s.snapshot.queue {
+                if item.target == cmd.target && is_recoverable_state(item.state) {
+                    taken.push(viz.contract.RecoveredPrompt {
+                        id: item.id,
+                        target: item.target,
+                        operation: cmd.id,
+                        prompt: item.prompt.clone(),
+                        accepted_at: item.accepted_at,
+                    })
+                } else {
+                    remaining.push(item.clone())
+                }
+            }
+            if taken.is_empty() { fail .NotRunning }
+        }
+    }
+    let next_recovered = s.snapshot.recovered.clone()
+    for rec in taken { next_recovered.push(rec.clone()) }
+    QueueDecision {
+        queue: .Some(remaining),
+        recovered: .Some(trim_recovered(move next_recovered)),
+        added_recovered: taken,
+        next_queue: s.next_queue,
+    }
+}
+
+fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>, revision: viz.contract.Revision) -> QueueDecision fails { viz.contract.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    let chosen_id: viz.contract.QueueId = match chosen {
+        .Some(qid) => {
+            let found_waiting = for item in s.snapshot.queue {
+                if item.id == qid && item.target == cmd.target {
+                    if item.state != .Waiting { fail .NotRunning }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_waiting {
+                if s.started_queue.contains(qid) { fail .NotRunning }
+                fail .Invalid
+            }
+            qid
+        }
+        .None => {
+            let oldest: Option<viz.contract.QueueId> = .None
+            for item in s.snapshot.queue {
+                if item.target == cmd.target && item.state == .Waiting {
+                    if oldest is .Some(prev) {
+                        if item.id.value < prev.value { oldest = .Some(item.id) }
+                    } else {
+                        oldest = .Some(item.id)
+                    }
+                }
+            }
+            let .Some(qid) = oldest else { fail .NotRunning }
+            qid
+        }
+    }
+
+    let picked: Option<viz.contract.QueueItem> = .None
+    let others: Vec<viz.contract.QueueItem> = []
+    for item in s.snapshot.queue {
+        if item.id == chosen_id && item.target == cmd.target {
+            picked = .Some(item.clone())
+        } else {
+            others.push(item.clone())
+        }
+    }
+    let .Some(item) = picked else { fail .Invalid }
+
+    if !s.has_active_or_pending_turn(cmd.target) && !s.thread_halted(cmd.target) {
+        let mut_dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, revision, item.accepted_at)?
+        mut_dec.queue = .Some(others)
+        mut_dec.confirmed_queue = .Some(item.id)
+        return mut_dec
+    }
+
+    if s.has_running_turn(cmd.target) && s.harness_supports_steering(cmd.target) && !s.has_steering_in_flight(cmd.target) {
+        let steered = item.clone()
+        steered.mode = .Steer
+        steered.state = .Steering
+        steered.note = ""
+        let reordered = place_at_thread_front(others, cmd.target, move steered, true)
+        return QueueDecision {
+            queue: .Some(reordered),
+            next_queue: s.next_queue,
+        }
+    }
+
+    let promoted = item.clone()
+    promoted.note = if !s.harness_supports_steering(cmd.target) { NOTE_PROMOTED_NO_STEER } else { NOTE_PROMOTED_NEXT }
+    let reordered = place_at_thread_front(others, cmd.target, move promoted, false)
+    QueueDecision {
+        queue: .Some(reordered),
+        next_queue: s.next_queue,
+    }
+}
+
+fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operation) -> QueueDecision fails { viz.contract.Refusal } {
+    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    let stopping_turns: Vec<viz.contract.Operation> = []
+    let cancelled_turns: Vec<viz.contract.Operation> = []
+    let update_turn: Option<viz.contract.Turn> = .None
+
+    if stop_id == zero_operation() {
+        let any_work = false
+        for turn in s.snapshot.turns {
+            if turn.target != cmd.target { continue }
+            if turn.status == .Running {
+                stopping_turns.push(turn.id)
+                let st = turn.clone()
+                st.status = .Stopping
+                update_turn = .Some(st)
+                any_work = true
+            } else if turn.status == .Accepted {
+                if s.attempted.contains(turn.id) {
+                    stopping_turns.push(turn.id)
+                } else {
+                    cancelled_turns.push(turn.id)
+                }
+                any_work = true
+            }
+        }
+        if !any_work && !s.has_waiting_queue(cmd.target) { fail .NotRunning }
+    } else {
+        for turn in s.snapshot.turns {
+            if turn.id == stop_id && turn.target == cmd.target && turn.status == .Running {
+                stopping_turns.push(turn.id)
+                let st = turn.clone()
+                st.status = .Stopping
+                update_turn = .Some(st)
+                break
+            }
+        } else {
+            fail .NotRunning
+        }
+    }
+
+    let next_queue = s.snapshot.queue.clone()
+    let queue_changed = false
+    for item in mut next_queue {
+        if item.target == cmd.target && item.state == .Waiting {
+            item.state = .Halted
+            queue_changed = true
+        }
+    }
+    let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, true)
+    let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(cmd.target, true)] } else { [] }
+    QueueDecision {
+        stopping_turns,
+        cancelled_turns,
+        update_turn,
+        catalog,
+        queue: if queue_changed { .Some(next_queue) } else { .None },
+        halted_changes,
+        next_queue: s.next_queue,
+    }
+}
+
+fn decide_stop_tree(s: State, cmd: viz.contract.Command) -> QueueDecision fails { viz.contract.Refusal } {
+    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    let subtree = queue_subtree(s.snapshot.catalog, cmd.target)
+    let next_catalog = s.snapshot.catalog.clone()
+    let halted_changes: Vec<(viz.contract.Target, bool)> = []
+    for conv in mut next_catalog.threads {
+        if conv.target.project == cmd.target.project && subtree.contains(conv.target.thread) {
+            if !conv.halted {
+                conv.halted = true
+                halted_changes.push((conv.target, true))
+            }
+        }
+    }
+    let stopping_turns: Vec<viz.contract.Operation> = []
+    let cancelled_turns: Vec<viz.contract.Operation> = []
+    for turn in s.snapshot.turns {
+        if turn.target.project != cmd.target.project || !subtree.contains(turn.target.thread) { continue }
+        if turn.status == .Running {
+            stopping_turns.push(turn.id)
+        } else if turn.status == .Accepted {
+            if s.attempted.contains(turn.id) {
+                stopping_turns.push(turn.id)
+            } else {
+                cancelled_turns.push(turn.id)
+            }
+        }
+    }
+    let next_queue = s.snapshot.queue.clone()
+    let queue_changed = false
+    for item in mut next_queue {
+        if item.target.project == cmd.target.project && subtree.contains(item.target.thread) && item.state == .Waiting {
+            item.state = .Halted
+            queue_changed = true
+        }
+    }
+    QueueDecision {
+        stopping_turns,
+        cancelled_turns,
+        catalog: if !halted_changes.is_empty() { .Some(next_catalog) } else { .None },
+        queue: if queue_changed { .Some(next_queue) } else { .None },
+        halted_changes,
+        next_queue: s.next_queue,
+    }
+}
+
+/// Returns the first in-flight steering item on `target`, if any.
+pub fn State.next_steering_work(s: State, target: viz.contract.Target) -> Option<viz.contract.QueueItem> {
+    for item in s.snapshot.queue {
+        if item.target == target && item.state == .Steering {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the oldest `.Waiting` queue item ready for automatic dispatch on `target`.
+/// Never returns work when the thread is archived, halted, has an active/pending turn,
+/// or has a steering item currently in flight.
+pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<viz.contract.QueueId> {
+    let eligible = for conv in s.snapshot.catalog.threads {
+        if conv.target == target {
+            if conv.archived || conv.halted { return .None }
+            break true
+        }
+    } else {
+        false
+    }
+    if !eligible { return .None }
+    if s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) { return .None }
+    if s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
+    for item in s.snapshot.queue {
+        if item.target == target && item.state == .Waiting {
+            return .Some(item.id)
+        }
+    }
+    .None
+}
+
+pub fn State.plan_dispatch_queued(s: State, target: viz.contract.Target, id: viz.contract.QueueId, _now: viz.contract.Timestamp) -> DeliveryPlan fails { NotFound } {
+    if s.next_queued_work(target) != .Some(id) { fail NotFound {} }
+    let picked: Option<viz.contract.QueueItem> = .None
+    let next_queue: Vec<viz.contract.QueueItem> = []
+    for item in s.snapshot.queue {
+        if item.id == id && item.target == target && item.state == .Waiting {
+            picked = .Some(item.clone())
+        } else {
+            next_queue.push(item.clone())
+        }
+    }
+    let .Some(item) = picked else { fail NotFound {} }
+    let revision = s.snapshot.revision.next()
+    let turn = viz.contract.Turn {
+        target,
+        id: item.operation,
+        prompt: item.prompt.clone(),
+        revision,
+        accepted_at: item.accepted_at,
+    }
+    let evicted = oldest_evictable_turn(s)
+    DeliveryPlan {
+        version: read_version(s),
+        action: .DispatchQueued(target, id, turn, evicted, next_queue),
+    }
+}
+
+pub fn State.dispatch_queued(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) -> viz.contract.Turn fails { NotFound } {
+    let plan = s.plan_dispatch_queued(target, id, now)?
+    let .Some((_, turn)) = plan.dispatched_turn() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    turn
+}
+
+pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
+    if note.len() > viz.contract.MAX_QUEUE_NOTE { fail NotFound {} }
+    let found: Option<viz.contract.QueueItem> = .None
+    let others: Vec<viz.contract.QueueItem> = []
+    for item in s.snapshot.queue {
+        if item.id == id && item.target == target && (item.state is .Steering | .Uncertain) {
+            found = .Some(item.clone())
+        } else {
+            others.push(item.clone())
+        }
+    }
+    let .Some(item) = found else { fail NotFound {} }
+    let next_queue = match outcome {
+        .Confirmed => others
+        .Missed => {
+            let missed = item.clone()
+            missed.state = .Waiting
+            missed.note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
+            place_at_thread_front(others, target, move missed, false)
+        }
+        .Uncertain => {
+            let updated = s.snapshot.queue.clone()
+            for q in mut updated {
+                if q.id == id && q.target == target {
+                    q.state = .Uncertain
+                    q.note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
+                }
+            }
+            updated
+        }
+    }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .ResolveSteering(target, id, outcome, next_queue),
+    }
+}
+
+pub fn State.resolve_steering(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") fails { NotFound } {
+    let plan = s.plan_resolve_steering(target, id, outcome, note)?
+    let _ = s.commit_delivery(move plan)
+}
+
+pub fn State.next_queue_id(s: State) -> u64 {
+    s.next_queue
+}

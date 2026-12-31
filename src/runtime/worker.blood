@@ -84,6 +84,11 @@ priv linear struct Worker {
     priv pending_bg: str = ""
     priv pending_config: Option<Vec<std.json.Value>> = .None
     priv pending_usage: Option<PendingUsage> = .None
+    priv caps_steering: bool = false
+    priv discovered_caps: bool = false
+    priv steering: Option<(viz.contract.QueueId, acp.RequestId)> = .None
+    priv steer_deadline: u64 = 0
+    priv pending_steer_result: Option<(viz.contract.QueueId, viz.server.SteeringOutcome, str)> = .None
     priv stopping: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
@@ -200,6 +205,24 @@ fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     w.queue(call.frame)?
 }
 
+fn Worker.steer(mut w: Worker, queue_id: viz.contract.QueueId, text: str, now: u64) fails { acp.Error } {
+    if w.steering.is_some() { fail .Busy }
+    let call = w.protocol.steer(text)?
+    w.steering = .Some((queue_id, call.id))
+    w.steer_deadline = now + std.time.seconds(5).ns.to_u64()
+    w.queue(call.frame)?
+}
+
+fn Worker.take_steer_result(mut w: Worker) -> Option<(viz.contract.QueueId, viz.server.SteeringOutcome, str)> {
+    std.mem.replace(mut w.pending_steer_result, .None)
+}
+
+fn Worker.take_discovered_caps(mut w: Worker) -> bool {
+    let found = w.discovered_caps
+    w.discovered_caps = false
+    found
+}
+
 fn Worker.take_session_lost(mut w: Worker) -> bool {
     let lost = w.lost_session
     w.lost_session = false
@@ -279,9 +302,13 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
     // framed stdout before asking the process service for more input.
     if w.frames.is_empty() { w.drain_errors()? }
     w.flush()?
+    if w.steering is .Some((qid, _)) && now > w.steer_deadline {
+        w.steering = .None
+        w.pending_steer_result = .Some((qid, .Uncertain, "steering timed out; outcome unknown"))
+    }
     if turn is .Some(t) {
         if t.status == .Stopping && !w.stopping && w.offset == w.output.len() {
-            let .Some(id) = w.request else { fail acp.Error.Mismatch }
+            let .Some(id) = w.request else { return .Some(.Cancelled) }
             let frame = w.protocol.cancel(id)?
             w.queue(frame)?
             w.stopping = true
@@ -303,11 +330,20 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             w.lost_session = true
             return .None
         }
-        _ => ?
+        e => {
+            if (e is acp.Error.Refused | acp.Error.Cancelled) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
+                w.steering = .None
+                w.pending_steer_result = .Some((qid, .Uncertain, "steering call refused; outcome unknown"))
+                return .None
+            }
+            fail e
+        }
     }
     match received {
         .Ready(caps) => {
             w.version = caps.version
+            w.caps_steering = caps.steering
+            w.discovered_caps = true
             let old: Option<acp.SessionId> = .None
             if w.binding is .Some(saved) && saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
                 old = .Some(saved.session.clone())
@@ -353,6 +389,23 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 w.pending_config = .Some(opts.clone())
             } else if extract_background_text(change.update) is .Some(text) {
                 push_bg_text(mut w, text)
+            }
+        }
+        .Controlled(req_id, .Steered(res)) => {
+            if w.steering is .Some((qid, expected_id)) && req_id == expected_id {
+                w.steering = .None
+                match res {
+                    .Injected | .Started => {
+                        w.pending_steer_result = .Some((qid, .Confirmed, ""))
+                    }
+                    .Other(other) => {
+                        if other == "missed" || other == "promptRequired" || other == "idle" {
+                            w.pending_steer_result = .Some((qid, .Missed, viz.server.NOTE_MISSED))
+                        } else {
+                            w.pending_steer_result = .Some((qid, .Uncertain, "steering returned unknown outcome ($other)"))
+                        }
+                    }
+                }
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .Withdrawn(_) | .ElicitationComplete(_) => {}

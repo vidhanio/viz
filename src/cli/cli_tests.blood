@@ -17,6 +17,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(stdout.contains("server"))
     assert(stdout.contains("run"))
     assert(stdout.contains("send"))
+    assert(stdout.contains("queue"))
     assert(stdout.contains("stop"))
     assert(stdout.contains("show"))
     assert(stdout.contains("search"))
@@ -42,7 +43,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "stop", "show", "search", "list", "models", "usage", "project", "thread"] {
+    for sub in ["server", "run", "send", "queue", "stop", "show", "search", "list", "models", "usage", "project", "thread"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -411,4 +412,30 @@ test "usage parses scope flags, enforces conflicts, and formats human and json o
     assert(json.contains("\"quotas\":["))
     assert(json.contains("\"ahead_of_pace\":true"))
     assert(json.contains("\"total\":\"0.30\""))
+}
+
+test "send --queue, queue list/take/promote, and stop --tree parse flags and require explicit targets" {
+    assert(parse(["send", "1", "hi"]) is .Run(.Send { thread: .Id(1), prompt: .Text("hi"), queue: false, detach: false }))
+    assert(parse(["send", "1", "later", "--queue"]) is .Run(.Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: false }))
+    assert(parse(["send", "1", "later", "--queue", "--detach"]) is .Run(.Send { thread: .Id(1), prompt: .Text("later"), queue: true, detach: true }))
+
+    assert(parse(["stop", "1"]) is .Run(.Stop { thread: .Id(1), tree: false }))
+    assert(parse(["stop", "1", "--tree"]) is .Run(.Stop { thread: .Id(1), tree: true }))
+
+    assert(parse(["queue", "list"]) is .Run(.Queue(.List { json: false, thread: .None })))
+    assert(parse(["queue", "list", "--json"]) is .Run(.Queue(.List { json: true, thread: .None })))
+    assert(parse(["queue", "list", "1", "--json"]) is .Run(.Queue(.List { json: true, thread: .Some(.Id(1)) })))
+
+    assert(parse(["queue", "take", "1"]) is .Run(.Queue(.Take { json: false, thread: .Id(1), id: .None })))
+    assert(parse(["queue", "take", "1", "5", "--json"]) is .Run(.Queue(.Take { json: true, thread: .Id(1), id: .Some(PositiveId { value: 5 }) })))
+
+    assert(parse(["queue", "promote", "1"]) is .Run(.Queue(.Promote { json: false, thread: .Id(1), id: .None })))
+    assert(parse(["queue", "promote", "1", "7", "--json"]) is .Run(.Queue(.Promote { json: true, thread: .Id(1), id: .Some(PositiveId { value: 7 }) })))
+
+    let caller = Option.Some(PositiveId { value: 42 })
+    assert_usage_error(["stop", "--tree"], caller)
+    assert_usage_error(["queue", "take"], caller)
+    assert_usage_error(["queue", "promote"], caller)
+    assert_usage_error(["queue", "take", "1", "0"])
+    assert_usage_error(["queue", "promote", "1", "0"])
 }

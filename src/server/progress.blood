@@ -11,7 +11,9 @@ pub enum Progress {
 priv enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
-    Advance(Finished, Progress)
+    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool)
+    DispatchQueued(viz.contract.Target, viz.contract.QueueId, viz.contract.Turn, Option<viz.contract.Operation>, Vec<viz.contract.QueueItem>)
+    ResolveSteering(viz.contract.Target, viz.contract.QueueId, SteeringOutcome, Vec<viz.contract.QueueItem>)
 }
 
 pub struct DeliveryPlan {
@@ -26,7 +28,38 @@ pub fn DeliveryPlan.version(p: DeliveryPlan) -> u64 {
 pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.contract.Command> {
     match p.action {
         .Attempt(_, cmd) => .Some(cmd.clone())
-        .Finish(_) | .Advance(_, _) => .None
+        .Finish(_) | .Advance(_, _, _, _) | .DispatchQueued(_, _, _, _, _) | .ResolveSteering(_, _, _, _) => .None
+    }
+}
+
+pub fn DeliveryPlan.dispatched_turn(p: DeliveryPlan) -> Option<(viz.contract.QueueId, viz.contract.Turn)> {
+    match p.action {
+        .DispatchQueued(_, qid, turn, _, _) => .Some((qid, turn.clone()))
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.queue_snapshot(p: DeliveryPlan) -> Option<Vec<viz.contract.QueueItem>> {
+    match p.action {
+        .Advance(_, _, q, _) => q.clone()
+        .DispatchQueued(_, _, _, _, q) => .Some(q.clone())
+        .ResolveSteering(_, _, _, q) => .Some(q.clone())
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.halts_target(p: DeliveryPlan) -> bool {
+    match p.action {
+        .Advance(_, _, _, halts) => halts
+        _ => false
+    }
+}
+
+pub fn DeliveryPlan.confirmed_queue(p: DeliveryPlan) -> Option<viz.contract.QueueId> {
+    match p.action {
+        .DispatchQueued(_, qid, _, _, _) => .Some(qid)
+        .ResolveSteering(_, qid, .Confirmed, _) => .Some(qid)
+        _ => .None
     }
 }
 
@@ -69,7 +102,30 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress) -> Delive
     } else {
         fail NotFound {}
     }
-    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone()) }
+    let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
+    let halts = false
+    if change is .Completed | .Cancelled | .Interrupted(_) {
+        let updated = s.snapshot.queue.clone()
+        let changed = false
+        let halted_waiting = false
+        for item in mut updated {
+            if item.target != owner.target { continue }
+            if item.state == .Steering {
+                item.state = .Uncertain
+                item.note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
+                changed = true
+            } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_)) {
+                item.state = .Halted
+                changed = true
+                halted_waiting = true
+            }
+        }
+        if changed { next_queue = .Some(updated) }
+        if (change is .Cancelled || halted_waiting) && !s.thread_halted(owner.target) {
+            halts = true
+        }
+    }
+    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone(), next_queue, halts) }
 }
 
 // A stale delivery plan mutates nothing. Re-read the current state and plan again.
@@ -85,7 +141,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.pending.remove(done.id)
             s.version += 1
         }
-        .Advance(owner, change) => {
+        .Advance(owner, change, next_queue, halts) => {
             let started = false
             let terminal = false
             for turn in mut s.snapshot.turns {
@@ -115,11 +171,42 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             if started {
                 s.set_active_selection(owner.target, true)
             }
+            if next_queue is .Some(q) {
+                s.snapshot.queue = q
+            }
+            if halts {
+                for conv in mut s.snapshot.catalog.threads {
+                    if conv.target == owner.target { conv.halted = true; break }
+                }
+            }
             s.snapshot.revision = s.snapshot.revision.next()
             if terminal {
                 s.set_active_selection(owner.target, false)
                 let _ = s.pending.remove(owner.id)
             }
+            s.version += 1
+        }
+        .DispatchQueued(target, qid, turn, evicted, next_queue) => {
+            let work_cmd = viz.contract.Command {
+                id: turn.id,
+                machine: s.snapshot.machine,
+                target,
+                intent: .Send(turn.prompt.clone()),
+            }
+            s.pending.insert(turn.id, work_cmd)
+            let _ = s.started_queue.insert(qid)
+            if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
+            s.snapshot.turns.push(turn.clone())
+            s.snapshot.queue = next_queue
+            s.snapshot.revision = turn.revision
+            s.version += 1
+        }
+        .ResolveSteering(_, qid, outcome, next_queue) => {
+            if outcome == .Confirmed {
+                let _ = s.started_queue.insert(qid)
+            }
+            s.snapshot.queue = next_queue
+            s.snapshot.revision = s.snapshot.revision.next()
             s.version += 1
         }
     }

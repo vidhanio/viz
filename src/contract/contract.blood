@@ -56,7 +56,11 @@ pub enum Intent {
     Delete(Revision)
     Select(AgentSelection)
     Send(str)
+    Queue(str)
+    TakeBack(Option<QueueId>)
+    Promote(Option<QueueId>)
     Stop(Operation)
+    StopTree
 }
 
 @derive(Eq, bind.Pack)
@@ -128,6 +132,8 @@ pub struct Snapshot {
     pub machine: Machine
     pub revision: Revision = Revision { value: 0 }
     pub turns: Vec<Turn> = []
+    pub queue: Vec<QueueItem> = []
+    pub recovered: Vec<RecoveredPrompt> = []
 }
 
 @derive(Eq, bind.Pack)
@@ -135,6 +141,8 @@ pub struct Update {
     pub evicted: Option<Operation> = .None
     pub catalog: Option<Catalog> = .None
     pub agents: Option<AgentCatalog> = .None
+    pub queue: Option<Vec<QueueItem>> = .None
+    pub recovered: Option<Vec<RecoveredPrompt>> = .None
     pub machine: Machine
     pub revision: Revision
     pub target: Target

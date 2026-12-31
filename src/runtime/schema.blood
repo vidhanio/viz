@@ -1,11 +1,11 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v4. Projects, threads, turns,
-// sessions, receipts (idempotency only), and FTS5 entries are single-source
-// tables with no chunk-replay log and no JSON blobs.
+// Direct relational STRICT SQLite schema v5. Projects, threads, turns, queue,
+// recovered, sessions, receipts (idempotency only), and FTS5 entries are
+// single-source tables with no chunk-replay log and no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 4
-priv const MIGRATION_NAME: str = "viz_relational_v4"
+priv const SCHEMA_FORMAT: u64 = 5
+priv const MIGRATION_NAME: str = "viz_relational_v5"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -15,7 +15,8 @@ CREATE TABLE head (
     machine TEXT NOT NULL,
     instance TEXT NOT NULL,
     version INTEGER NOT NULL,
-    revision INTEGER NOT NULL
+    revision INTEGER NOT NULL,
+    next_queue INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,
@@ -30,6 +31,7 @@ CREATE TABLE threads (
     parent_id TEXT,
     cwd TEXT,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    halted INTEGER NOT NULL DEFAULT 0 CHECK (halted IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     harness TEXT,
     model TEXT,
@@ -54,6 +56,31 @@ CREATE TABLE turns (
 ) STRICT;
 CREATE INDEX turns_thread ON turns(thread_id, revision);
 CREATE INDEX turns_pending ON turns(revision) WHERE pending = 1;
+CREATE TABLE queue (
+    id INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('steer','queue')),
+    state TEXT NOT NULL CHECK (state IN ('waiting','steering','confirmed','missed','uncertain','halted')),
+    note TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    position INTEGER NOT NULL
+) STRICT;
+CREATE INDEX queue_by_thread ON queue(thread_id, position);
+CREATE TABLE recovered (
+    id INTEGER PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    takeback_session TEXT NOT NULL,
+    takeback_sequence TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    position INTEGER NOT NULL
+) STRICT;
+CREATE INDEX recovered_by_thread ON recovered(thread_id, position);
 CREATE TABLE sessions (
     project_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -71,7 +98,7 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('send','stop','new-project','start','rename','move','select','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('send','queue','take-back','promote','stop','stop-tree','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
@@ -79,6 +106,7 @@ CREATE TABLE receipts (
     delete_revision INTEGER,
     stop_session TEXT,
     stop_sequence TEXT,
+    queue_id TEXT,
     harness TEXT,
     model TEXT,
     effort TEXT,
@@ -119,10 +147,34 @@ fn status_from_str(text: str) -> viz.contract.Status fails { sql.Error } {
     }
 }
 
+fn queue_intent_from_str(text: str) -> viz.contract.QueueIntent fails { sql.Error } {
+    match text {
+        "steer" => .Steer
+        "queue" => .Queue
+        _ => fail .Decode
+    }
+}
+
+fn delivery_state_from_str(text: str) -> viz.contract.DeliveryState fails { sql.Error } {
+    match text {
+        "waiting" => .Waiting
+        "steering" => .Steering
+        "confirmed" => .Confirmed
+        "missed" => .Missed
+        "uncertain" => .Uncertain
+        "halted" => .Halted
+        _ => fail .Decode
+    }
+}
+
 @derive(Copy, Eq)
 priv enum ReceiptIntent {
     Send
+    Queue
+    TakeBack
+    Promote
     Stop
+    StopTree
     NewProject
     Start
     Rename
@@ -136,7 +188,11 @@ priv enum ReceiptIntent {
 fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
     match i {
         .Send => "send"
+        .Queue => "queue"
+        .TakeBack => "take-back"
+        .Promote => "promote"
         .Stop => "stop"
+        .StopTree => "stop-tree"
         .NewProject => "new-project"
         .Start => "start"
         .Rename => "rename"
@@ -151,7 +207,11 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
 fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
     match text {
         "send" => .Send
+        "queue" => .Queue
+        "take-back" => .TakeBack
+        "promote" => .Promote
         "stop" => .Stop
+        "stop-tree" => .StopTree
         "new-project" => .NewProject
         "start" => .Start
         "rename" => .Rename

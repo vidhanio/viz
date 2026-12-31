@@ -55,11 +55,15 @@ priv fn extract_config_options(options: [std.json.Value]) -> Vec<DiscoveredOptio
     out
 }
 
-priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value]) -> Option<viz.contract.HarnessSpec> {
+priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.contract.HarnessSpec> {
     let next = spec.clone()
     let changed = false
     if next.acp_version != .Some(version) {
         next.acp_version = .Some(version)
+        changed = true
+    }
+    if next.steering != steering {
+        next.steering = steering
         changed = true
     }
     for opt in extract_config_options(options) {
@@ -100,7 +104,7 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
     .Some(next)
 }
 
-fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64, options: [std.json.Value]) {
+fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64, steering: bool, options: [std.json.Value]) {
     let updated: Option<viz.contract.HarnessSpec> = {
         let s = r.snapshot_view()
         let sel = for t in s.catalog.threads {
@@ -110,7 +114,7 @@ fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target
         }
         if s.agents.effective_harness(sel) is .Some(name) {
             if s.agents.find_harness(name) is .Some(spec) {
-                merge_discovered_harness(spec, version, options)
+                merge_discovered_harness(spec, version, options, steering)
             } else {
                 .None
             }

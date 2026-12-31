@@ -55,6 +55,7 @@ pub struct HarnessSpec {
     pub default_model: Option<ModelName> = .None
     pub default_effort: Option<EffortLevel> = .None
     pub available: bool = true
+    pub steering: bool = false
     pub generation: ProbeGen = ProbeGen { value: 0 }
 }
 

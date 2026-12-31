@@ -93,37 +93,56 @@ priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Optio
     }
 }
 
+fn index_new_turn(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
+    let rev = turn.revision.value
+    let session = "${turn.id.session.value}"
+    let sequence = "${turn.id.sequence}"
+    let project = "${turn.target.project.value}"
+    let thread = "${turn.target.thread.value}"
+    let text = turn.prompt
+    let pos = rev * 3
+    let p1 = pos + 1
+    let p2 = pos + 2
+    let prompt_k = EntryKind.as_str(.Prompt)
+    let assistant_k = EntryKind.as_str(.Assistant)
+    let accepted_k = EntryKind.as_str(.Accepted)
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
+    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
+    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p1, '')")?
+    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
+}
+
 // Keeps the FTS5-backed transcript query index synchronized with relational
 // state mutations. Each turn occupies three stable slots even during partial delivery.
-fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: viz.contract.Revision, resolved_sel: Option<viz.contract.AgentSelection>) needs { sql.Db } fails { sql.Error } {
+fn index_command(
+    mut tx: sql.Tx,
+    cmd: viz.contract.Command,
+    allocated: Option<viz.contract.Target>,
+    resolved_sel: Option<viz.contract.AgentSelection>,
+    new_turn: Option<viz.contract.Turn>,
+    stopping_turns: [viz.contract.Operation],
+    cancelled_turns: [viz.contract.Operation],
+) needs { sql.Db } fails { sql.Error } {
     sync_catalog(mut tx, cmd, allocated, resolved_sel)?
-    let rev = revision.value
-    let session = "${cmd.id.session.value}"
-    let sequence = "${cmd.id.sequence}"
     let project = "${cmd.target.project.value}"
     let thread = "${cmd.target.thread.value}"
-    match cmd.intent {
-        .Send(text) => {
-            let pos = rev * 3
-            let p1 = pos + 1
-            let p2 = pos + 2
-            let prompt_k = EntryKind.as_str(.Prompt)
-            let assistant_k = EntryKind.as_str(.Assistant)
-            let accepted_k = EntryKind.as_str(.Accepted)
-            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
-            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
-            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
-            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
-            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p1, '')")?
-            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
-        }
-        .Stop(id) => set_entry_kind(mut tx, id, .Stopping, "")?
-        .Delete(_) => {
-            let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
-            let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
-            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
-        }
-        _ => {}
+    if new_turn is .Some(turn) {
+        index_new_turn(mut tx, turn)?
+    }
+    for op in stopping_turns {
+        set_entry_kind(mut tx, op, .Stopping, "")?
+    }
+    for op in cancelled_turns {
+        set_entry_kind(mut tx, op, .Cancelled, "")?
+    }
+    if cmd.intent is .Delete(_) {
+        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
+        let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
+        let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
+        let _ = tx.exec(sql"DELETE FROM queue WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
+        let _ = tx.exec(sql"DELETE FROM recovered WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
     }
 }
 

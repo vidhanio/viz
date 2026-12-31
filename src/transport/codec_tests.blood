@@ -64,7 +64,13 @@ test "every request and response variant round-trips" {
         .Delete(viz.contract.Revision { value: 55 }),
         .Send("Go\n☃"),
         .Send(""),
+        .Queue("Write docs"),
+        .TakeBack(.None),
+        .TakeBack(.Some(viz.contract.QueueId { value: 7 })),
+        .Promote(.None),
+        .Promote(.Some(viz.contract.QueueId { value: 9 })),
         .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 }),
+        .StopTree,
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
@@ -214,6 +220,36 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
         }),
     })))
     assert((try decode(raw_diag.view_of())) is .Err(.Limit))
+
+    // Queue and recovered items round-trip and enforce ID / note / length bounds.
+    let q_item = viz.contract.QueueItem {
+        id: viz.contract.QueueId { value: 1 },
+        target: dest,
+        operation: id,
+        prompt: "Write docs",
+        mode: .Queue,
+        state: .Waiting,
+        note: "queued",
+        accepted_at: viz.contract.Timestamp { value: 12 },
+    }
+    let rec_item = viz.contract.RecoveredPrompt {
+        id: viz.contract.QueueId { value: 2 },
+        target: dest,
+        operation: id,
+        prompt: "Taken back",
+        accepted_at: viz.contract.Timestamp { value: 13 },
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 1 },
+        queue: [q_item.clone()],
+        recovered: [rec_item.clone()],
+    })))?
+    let bad_qid = q_item.clone()
+    bad_qid.id = viz.contract.QueueId { value: 0 }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, queue: [bad_qid] })))) is .Err(.Malformed))
+    let bad_note = q_item.clone()
+    bad_note.note = std.text.repeat("n", viz.contract.MAX_QUEUE_NOTE + 1)
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, queue: [bad_note] })))) is .Err(.Limit))
 }
 
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {

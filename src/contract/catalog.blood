@@ -16,6 +16,7 @@ pub struct Conversation {
     pub parent: Option<Thread> = .None
     pub cwd: str = ""
     pub archived: bool = false
+    pub halted: bool = false
     pub next_selection: AgentSelection = AgentSelection {}
     pub active_selection: Option<AgentSelection> = .None
 }
@@ -50,4 +51,6 @@ pub fn Target.includes(scope: Target, t: Target) -> bool {
 pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.catalog = catalog.clone()
     s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }
+    s.queue = s.queue.filter { item => s.catalog.has_thread(item.target) }
+    s.recovered = s.recovered.filter { item => s.catalog.has_thread(item.target) }
 }

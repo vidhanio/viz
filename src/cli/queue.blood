@@ -1,0 +1,145 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct QueueEntryJson {
+    priv id: u64
+    priv project: u64
+    priv thread: u64
+    priv title: str
+    priv mode: str
+    priv state: str
+    priv prompt: str
+    priv note: str
+    priv halted: bool
+}
+
+@derive(std.Json)
+priv struct RecoveredJson {
+    priv id: u64
+    priv project: u64
+    priv thread: u64
+    priv prompt: str
+    priv accepted_at: u64
+}
+
+@derive(std.Json)
+priv struct PromoteJson {
+    priv project: u64
+    priv thread: u64
+    priv queue: Vec<QueueEntryJson>
+}
+
+priv fn thread_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -> (str, bool) {
+    for conv in c.snapshot().catalog.threads {
+        if conv.target.project.value == project_id && conv.target.thread.value == thread_id {
+            return (conv.title.clone(), conv.halted)
+        }
+    }
+    ("Thread $thread_id", false)
+}
+
+priv fn queue_entries(c: viz.client.Client, project_id: u64, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
+    let items = if filter_thread {
+        c.queued_items(.Some(viz.client.destination(project_id, thread_id)))
+    } else {
+        c.queued_items(.None)
+    }
+    let out: Vec<QueueEntryJson> = []
+    for item in items {
+        let (title, halted) = thread_meta(c, item.target.project.value, item.target.thread.value)
+        out.push(QueueEntryJson {
+            id: item.id.value,
+            project: item.target.project.value,
+            thread: item.target.thread.value,
+            title,
+            mode: item.mode.as_str(),
+            state: item.state.as_str(),
+            prompt: item.prompt.clone(),
+            note: item.note.clone(),
+            halted,
+        })
+    }
+    out
+}
+
+priv fn write_queue_list(c: viz.client.Client, entries: Vec<QueueEntryJson>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(entries)}\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    let seen_threads: Vec<u64> = []
+    for e in entries {
+        if !seen_threads.contains(e.thread) {
+            seen_threads.push(e.thread)
+        }
+    }
+    for tid in seen_threads {
+        let header_written = false
+        for e in entries {
+            if e.thread != tid { continue }
+            if !header_written {
+                let halted_tag = if e.halted { " [halted]" } else { "" }
+                out.write_str("thread ${e.thread} (${e.title})$halted_tag\n")?
+                header_written = true
+            }
+            let note_tag = if e.note.is_empty() { "" } else { " (${e.note})" }
+            out.write_str("  #${e.id}  [${e.mode}/${e.state}]  ${e.prompt}$note_tag\n")?
+        }
+    }
+    let _ = c
+    out.finish()?
+}
+
+fn queue_command(action: QueueAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    match action {
+        .List { json, thread } => {
+            let entries = match thread {
+                .Some(key) => {
+                    let t = c.locate(key.as_key())?
+                    queue_entries(c, t.project.value, t.thread.value, true)
+                }
+                .None => queue_entries(c, 0, 0, false)
+            }
+            write_queue_list(c, entries, json)?
+        }
+        .Take { json, thread, id } => {
+            let t = c.locate(thread.as_key())?
+            let qid = id.map { move p => viz.client.queue_id(p.value) }
+            let cmd = c.take_back(t, qid)
+            link.perform(mut c, cmd)?
+            let _ = link.refresh(mut c)?
+            let recovered: Vec<RecoveredJson> = []
+            for item in c.recovered_by(cmd.id) {
+                recovered.push(RecoveredJson {
+                    id: item.id.value,
+                    project: item.target.project.value,
+                    thread: item.target.thread.value,
+                    prompt: item.prompt.clone(),
+                    accepted_at: item.accepted_at.value,
+                })
+            }
+            if json {
+                std.sys.Stdio.write_out("${std.json.encode(recovered)}\n")?
+                return
+            }
+            let out = std.io.StdoutWriter.new()
+            for r in recovered {
+                out.write_str("#${r.id}  ${r.prompt}\n")?
+            }
+            out.finish()?
+        }
+        .Promote { json, thread, id } => {
+            let t = c.locate(thread.as_key())?
+            let qid = id.map { move p => viz.client.queue_id(p.value) }
+            let cmd = c.promote(t, qid)
+            link.perform(mut c, cmd)?
+            let _ = link.refresh(mut c)?
+            if json {
+                let entries = queue_entries(c, t.project.value, t.thread.value, true)
+                let body = std.json.encode(PromoteJson { project: t.project.value, thread: t.thread.value, queue: entries })
+                std.sys.Stdio.write_out("$body\n")?
+            }
+        }
+    }
+}

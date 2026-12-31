@@ -40,7 +40,22 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
         .Rename(name) => check_len(name, MAX_NAME)?
         .Move(cwd) => check_len(cwd, MAX_PATH)?
         .Select(sel) => validate_selection(sel)?
-        .Archive | .Restore | .Delete(_) | .Send(_) | .Stop(_) => {}
+        .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
+    }
+}
+
+priv fn validate_queue(items: [viz.contract.QueueItem]) fails { Error } {
+    if items.len > viz.contract.MAX_QUEUE { fail .Limit }
+    for item in items {
+        if item.id.value == 0 { fail .Malformed }
+        check_len(item.note, viz.contract.MAX_QUEUE_NOTE)?
+    }
+}
+
+priv fn validate_recovered(items: [viz.contract.RecoveredPrompt]) fails { Error } {
+    if items.len > viz.contract.MAX_RECOVERED { fail .Limit }
+    for item in items {
+        if item.id.value == 0 { fail .Malformed }
     }
 }
 
@@ -92,12 +107,16 @@ priv fn validate(msg: Message) fails { Error } {
             validate_agents(s.agents)?
             validate_usage(s.usage)?
             for t in s.turns { validate_turn(t)? }
+            validate_queue(s.queue.view_of())?
+            validate_recovered(s.recovered.view_of())?
         }
         .Answer(.Event(e)) => {
             if e.revision.value == 0 { fail .Malformed }
             if e.catalog is .Some(c) { validate_catalog(c)? }
             if e.agents is .Some(a) { validate_agents(a)? }
             if e.turn is .Some(t) { validate_turn(t)? }
+            if e.queue is .Some(q) { validate_queue(q.view_of())? }
+            if e.recovered is .Some(r) { validate_recovered(r.view_of())? }
         }
         _ => {}
     }

@@ -78,8 +78,46 @@ pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
 priv fn Runtime.delivery(mut r: Runtime, target: viz.contract.Target, id: viz.contract.Operation, stage: DeliveryStage, body: str, binding: Option<Binding>, move plan: viz.server.DeliveryPlan) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
+    let next_queue = plan.queue_snapshot()
+    let halts = plan.halts_target()
     let changed = try {
-        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone()), plan.version(), .None)?
+        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone(), next_queue, halts), plan.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        _ => fail .Storage
+    }
+    if !changed { fail .Stale }
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
+    r.stopped = false
+}
+
+pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    let .Ok(plan) = try r.store.state.plan_dispatch_queued(target, id, now) else { fail .Unavailable }
+    let .Some((qid, turn)) = plan.dispatched_turn() else { fail .Unavailable }
+    let .Some(next_queue) = plan.queue_snapshot() else { fail .Unavailable }
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .DispatchQueued(qid, turn, next_queue), plan.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        _ => fail .Storage
+    }
+    if !changed { fail .Stale }
+    if !r.store.state.commit_delivery(move plan) { fail .Stale }
+    r.stopped = false
+}
+
+pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, outcome: viz.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    let .Ok(plan) = try r.store.state.plan_resolve_steering(target, id, outcome, note) else { fail .Unavailable }
+    let .Some(next_queue) = plan.queue_snapshot() else { fail .Unavailable }
+    let confirmed = plan.confirmed_queue()
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .ResolveSteering(confirmed, next_queue), plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale

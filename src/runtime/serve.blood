@@ -17,6 +17,33 @@ priv fn Runtime.recover(mut r: Runtime) needs { sql.Db } fails { Error } {
     for job in stuck {
         r.progress(job, .Interrupted("server restarted, delivery outcome unknown"))?
     }
+    let inflight_steer: Vec<(viz.contract.Target, viz.contract.QueueId)> = []
+    {
+        let s = r.snapshot_view()
+        for item in s.queue {
+            if item.state == .Steering {
+                inflight_steer.push((item.target, item.id))
+            }
+        }
+    }
+    for (target, qid) in inflight_steer {
+        r.resolve_steering(target, qid, .Uncertain, "server restarted while steering was in flight; outcome unknown")?
+    }
+}
+
+priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.contract.Timestamp) needs { sql.Db } fails { Error } {
+    let ready: Vec<(viz.contract.Target, viz.contract.QueueId)> = []
+    {
+        let s = r.snapshot_view()
+        for conv in s.catalog.threads {
+            if r.store.state.next_queued_work(conv.target) is .Some(qid) {
+                ready.push((conv.target, qid))
+            }
+        }
+    }
+    for (target, qid) in ready {
+        r.dispatch_queued(target, qid, now)?
+    }
 }
 
 priv struct DispatchJob {
@@ -257,8 +284,25 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
             }
             continue
         }
+        if Worker.take_discovered_caps(mut workers[index]) {
+            r.record_discovered_version(dest, protocol_number(workers[index].version), workers[index].caps_steering, [])
+        }
+        if Worker.take_steer_result(mut workers[index]) is .Some((qid, outcome, note)) {
+            r.resolve_steering(dest, qid, outcome, note)?
+        }
+        if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].offset == workers[index].output.len() && workers[index].ready {
+            if r.store.state.next_steering_work(dest) is .Some(item) {
+                if workers[index].caps_steering {
+                    if (try Worker.steer(mut workers[index], item.id, item.prompt, now)).is_err() {
+                        r.resolve_steering(dest, item.id, .Uncertain, "cannot send steering request; outcome unknown")?
+                    }
+                } else {
+                    r.resolve_steering(dest, item.id, .Missed, viz.server.NOTE_STEERING_UNAVAILABLE)?
+                }
+            }
+        }
         if Worker.take_config(mut workers[index]) is .Some(opts) {
-            r.record_discovered_version(dest, protocol_number(workers[index].version), opts.view_of())
+            r.record_discovered_version(dest, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
         }
         if Worker.take_usage(mut workers[index]) is .Some(u) {
             let rev = r.snapshot_view().revision
@@ -299,7 +343,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
                 r.record_progress(job, change, .Some(binding.clone()))?
-                r.record_discovered_version(dest, discovered_ver, workers[index].protocol.offers.config_options.view_of())
+                r.record_discovered_version(dest, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
             } else { r.progress(job, change)? }
             if change is .Completed | .Cancelled {
                 workers[index].active = .None
@@ -334,6 +378,7 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
         let swept = pool.sweep(now)
         if !swept.is_empty() { close_retired(mut workers, swept.view_of()) }
         if !workers.is_empty_linear() { r.drive(mut workers, mut pool, settings, now)? }
+        r.promote_ready_queued(viz.contract.Timestamp { value: std.sys.Clock.wall().ns.to_u64() })?
         if r.pending_count() > 0 { r.dispatch(mut workers, mut pool, settings, now)? }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
     }

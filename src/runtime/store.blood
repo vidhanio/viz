@@ -14,7 +14,7 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     if existed {
         // Check head format and machine BEFORE calling sql.migrate so we never
         // mutate an existing unversioned, incompatible, or foreign database.
-        let .Some(head) = sql"SELECT machine, instance, version, revision, cwd FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
+        let .Some(head) = sql"SELECT machine, instance, version, revision, cwd, next_queue FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
         if unsigned(head.machine)? != machine.value { fail .Usage }
         let _ = sql.migrate(migrations().view_of())?
         return hydrate_store(head, machine, agents)?
@@ -27,62 +27,153 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
-    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0)".exec()?
+    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_queue) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1)".exec()?
     let _ = sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)".exec()?
     Store { instance, state }
 }
 
-priv enum Write {
-    Record(viz.contract.Reply, viz.contract.Timestamp, Option<viz.contract.AgentSelection>)
-    Delivery(viz.contract.Target, viz.contract.Operation, DeliveryStage, str, Option<Binding>)
+priv struct CommandPersist {
+    priv reply: viz.contract.Reply
+    priv resolved_sel: Option<viz.contract.AgentSelection>
+    priv new_turn: Option<viz.contract.Turn>
+    priv stopping_turns: Vec<viz.contract.Operation>
+    priv cancelled_turns: Vec<viz.contract.Operation>
+    priv queue: Option<Vec<viz.contract.QueueItem>>
+    priv confirmed_queue: Option<viz.contract.QueueId>
+    priv added_recovered: Vec<viz.contract.RecoveredPrompt>
+    priv halted_changes: Vec<(viz.contract.Target, bool)>
+    priv next_queue: u64
 }
 
-priv fn record_turn_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp) needs { sql.Db } fails { sql.Error } {
+priv enum Write {
+    Record(CommandPersist)
+    Delivery(viz.contract.Target, viz.contract.Operation, DeliveryStage, str, Option<Binding>, Option<Vec<viz.contract.QueueItem>>, bool)
+    DispatchQueued(viz.contract.QueueId, viz.contract.Turn, Vec<viz.contract.QueueItem>)
+    ResolveSteering(Option<viz.contract.QueueId>, Vec<viz.contract.QueueItem>)
+}
+
+priv fn insert_turn_row(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
+    let rev = turn.revision.value
+    let project = "${turn.target.project.value}"
+    let thread = "${turn.target.thread.value}"
+    let session = "${turn.id.session.value}"
+    let sequence = "${turn.id.sequence}"
+    let prompt = turn.prompt
+    let stamp = "${turn.accepted_at.value}"
+    let _ = tx.exec(sql"INSERT INTO turns(revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$project,$thread,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
+}
+
+priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirmed: Option<viz.contract.QueueId>) needs { sql.Db } fails { sql.Error } {
+    if confirmed is .Some(qid) {
+        let id = qid.value
+        let _ = tx.exec(sql"UPDATE queue SET state='confirmed', note='' WHERE id=$id")?
+    }
+    let _ = tx.exec(sql"DELETE FROM queue WHERE state <> 'confirmed'")?
+    for i in 0..items.len {
+        let item = items[i]
+        let id = item.id.value
+        let project = "${item.target.project.value}"
+        let thread = "${item.target.thread.value}"
+        let session = "${item.operation.session.value}"
+        let sequence = "${item.operation.sequence}"
+        let prompt = item.prompt
+        let mode = item.mode.as_str()
+        let state = item.state.as_str()
+        let note = item.note
+        let stamp = "${item.accepted_at.value}"
+        let _ = tx.exec(sql"INSERT INTO queue(id, project_id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$project,$thread,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
+    }
+}
+
+priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredPrompt]) needs { sql.Db } fails { sql.Error } {
+    if items.is_empty() { return }
+    let base = tx.scalar<u64>(sql"SELECT COALESCE(MAX(position), 0) FROM recovered")?
+    for i in 0..items.len {
+        let item = items[i]
+        let id = item.id.value
+        let project = "${item.target.project.value}"
+        let thread = "${item.target.thread.value}"
+        let session = "${item.operation.session.value}"
+        let sequence = "${item.operation.sequence}"
+        let prompt = item.prompt
+        let stamp = "${item.accepted_at.value}"
+        let pos = base + i + 1
+        let _ = tx.exec(sql"INSERT INTO recovered(id, project_id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at, position) VALUES($id,$project,$thread,$session,$sequence,$prompt,$stamp,$pos)")?
+    }
+    let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM recovered")?
+    if count > viz.contract.MAX_RECOVERED {
+        let drop = count - viz.contract.MAX_RECOVERED
+        let _ = tx.exec(sql"DELETE FROM recovered WHERE id IN (SELECT id FROM recovered ORDER BY position ASC, id ASC LIMIT $drop)")?
+    }
+}
+
+priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.contract.Target, bool)]) needs { sql.Db } fails { sql.Error } {
+    for (target, halted) in changes {
+        let project = "${target.project.value}"
+        let thread = "${target.thread.value}"
+        let flag: u64 = if halted { 1 } else { 0 }
+        let _ = tx.exec(sql"UPDATE threads SET halted=$flag WHERE id=$thread AND project_id=$project AND deleted=0")?
+    }
+}
+
+priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db } fails { sql.Error } {
+    let cmd = rec.reply.command
     let project = "${cmd.target.project.value}"
     let thread = "${cmd.target.thread.value}"
-    let session = "${cmd.id.session.value}"
-    let sequence = "${cmd.id.sequence}"
-    match cmd.intent {
-        .Send(prompt) => {
-            let rev = revision.value
-            let stamp = "${now.value}"
-            let _ = tx.exec(sql"INSERT INTO turns(revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$project,$thread,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
-        }
-        .Stop(id) => {
-            let stop_s = "${id.session.value}"
-            let stop_q = "${id.sequence}"
-            let changed = tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$stop_s AND sequence=$stop_q")?
-            if changed != 1 { fail .Decode }
-        }
-        .Delete(_) => {
-            let _ = tx.exec(sql"DELETE FROM turns WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
-        }
-        _ => {}
+    if rec.new_turn is .Some(turn) {
+        insert_turn_row(mut tx, turn)?
     }
+    for op in rec.stopping_turns {
+        let stop_s = "${op.session.value}"
+        let stop_q = "${op.sequence}"
+        let changed = tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$stop_s AND sequence=$stop_q")?
+        if changed != 1 { fail .Decode }
+    }
+    for op in rec.cancelled_turns {
+        let stop_s = "${op.session.value}"
+        let stop_q = "${op.sequence}"
+        let changed = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$stop_s AND sequence=$stop_q")?
+        if changed != 1 { fail .Decode }
+    }
+    if cmd.intent is .Delete(_) {
+        let _ = tx.exec(sql"DELETE FROM turns WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
+    }
+    apply_halted_changes(mut tx, rec.halted_changes.view_of())?
+    if rec.queue is .Some(q) {
+        sync_queue_rows(mut tx, q.view_of(), rec.confirmed_queue)?
+    }
+    insert_recovered_rows(mut tx, rec.added_recovered.view_of())?
 }
 
 priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contract.StoreId, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
     let token = "${instance.value}"
     let next_version = version + 1
     let changed = match write {
-        .Record(reply, _, _) => match reply.result {
+        .Record(rec) => match rec.reply.result {
             .Accepted(rev) => {
                 let r = rev.value
-                tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND version=$version AND instance=$token")?
+                let nq = rec.next_queue
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_queue=$nq WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .Refused(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
         }
-        .Delivery(_, _, stage, _, _) => {
+        .Delivery(_, _, stage, _, _, _, _) => {
             let rev_delta: u64 = match stage {
                 .Attempted | .Completed => 0
                 _ => 1
             }
             tx.exec(sql"UPDATE head SET version=version+1, revision=revision+$rev_delta WHERE singleton=1 AND version=$version AND instance=$token")?
         }
+        .DispatchQueued(_, turn, _) => {
+            let r = turn.revision.value
+            tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND version=$version AND instance=$token")?
+        }
+        .ResolveSteering(_, _) => tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
     }
     if changed == 0 { return false }
     match write {
-        .Record(reply, now, resolved_sel) => {
+        .Record(rec) => {
+            let reply = rec.reply
             let cmd = reply.command
             let session = "${cmd.id.session.value}"
             let sequence = "${cmd.id.sequence}"
@@ -99,16 +190,30 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             let delete_revision: Option<u64> = .None
             let stop_session: Option<str> = .None
             let stop_sequence: Option<str> = .None
+            let queue_id: Option<str> = .None
             let intent_kind: ReceiptIntent = match cmd.intent {
                 .Send(text) => {
                     prompt = .Some(text.clone())
                     .Send
+                }
+                .Queue(text) => {
+                    prompt = .Some(text.clone())
+                    .Queue
+                }
+                .TakeBack(qid) => {
+                    if qid is .Some(q) { queue_id = .Some("${q.value}") }
+                    .TakeBack
+                }
+                .Promote(qid) => {
+                    if qid is .Some(q) { queue_id = .Some("${q.value}") }
+                    .Promote
                 }
                 .Stop(id) => {
                     stop_session = .Some("${id.session.value}")
                     stop_sequence = .Some("${id.sequence}")
                     .Stop
                 }
+                .StopTree => .StopTree
                 .NewProject(proj_name, path) => {
                     name = .Some(proj_name.clone())
                     cwd = .Some(path.clone())
@@ -149,13 +254,13 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             }
             let allocated_project: Option<str> = if reply.allocated is .Some(t) { .Some("${t.project.value}") } else { .None }
             let allocated_thread: Option<str> = if reply.allocated is .Some(t) { .Some("${t.thread.value}") } else { .None }
-            let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
-            if reply.result is .Accepted(revision) {
-                record_turn_command(mut tx, cmd, revision, now)?
-                index_command(mut tx, cmd, reply.allocated, revision, resolved_sel)?
+            let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$queue_id,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
+            if reply.result is .Accepted(_) {
+                record_turn_command(mut tx, rec)?
+                index_command(mut tx, cmd, reply.allocated, rec.resolved_sel, rec.new_turn, rec.stopping_turns.view_of(), rec.cancelled_turns.view_of())?
             }
         }
-        .Delivery(target, id, stage, body, binding) => {
+        .Delivery(target, id, stage, body, binding, next_queue, halts_target) => {
             let session = "${id.session.value}"
             let sequence = "${id.sequence}"
             let stored_body = if stage == .Started { "" } else { body.clone() }
@@ -172,7 +277,22 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             if stage == .Started && binding is .Some(b) {
                 save_session(mut tx, target, b, next_version)?
             }
+            if next_queue is .Some(q) {
+                sync_queue_rows(mut tx, q.view_of(), .None)?
+            }
+            if halts_target {
+                let halted_one: Vec<(viz.contract.Target, bool)> = [(target, true)]
+                apply_halted_changes(mut tx, halted_one.view_of())?
+            }
             index_progress(mut tx, id, stage, stored_body)?
+        }
+        .DispatchQueued(qid, turn, next_queue) => {
+            insert_turn_row(mut tx, turn)?
+            sync_queue_rows(mut tx, next_queue.view_of(), .Some(qid))?
+            index_new_turn(mut tx, turn)?
+        }
+        .ResolveSteering(confirmed, next_queue) => {
+            sync_queue_rows(mut tx, next_queue.view_of(), confirmed)?
         }
     }
     if fault == .BeforeCommit { fail .Interrupted }
@@ -197,14 +317,29 @@ priv fn prepare(s: Store, cmd: viz.contract.Command, now: viz.contract.Timestamp
     Proposal { plan, now, directory_ok }
 }
 
+priv fn build_command_persist(plan: viz.server.Plan) -> CommandPersist {
+    CommandPersist {
+        reply: plan.reply(),
+        resolved_sel: plan.selected(),
+        new_turn: plan.new_turn(),
+        stopping_turns: plan.stopping_turns(),
+        cancelled_turns: plan.cancelled_turns(),
+        queue: plan.queue_snapshot(),
+        confirmed_queue: plan.confirmed_queue(),
+        added_recovered: plan.added_recovered(),
+        halted_changes: plan.halted_changes(),
+        next_queue: plan.next_queue(),
+    }
+}
+
 priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
     let proposal = move first
     loop {
         let version = proposal.plan.version()
         let reply = proposal.plan.reply()
         if proposal.plan.records() {
-            let resolved_sel = proposal.plan.selected()
-            if write_store(s, .Record(reply.clone(), proposal.now, resolved_sel), version, fault)? {
+            let rec = build_command_persist(proposal.plan)
+            if write_store(s, .Record(rec), version, fault)? {
                 if fault == .AfterCommit { fail .Interrupted }
                 let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
                 return commit.reply

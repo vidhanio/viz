@@ -6,6 +6,7 @@ pub struct Script {
     priv held: Option<jsonrpc.Id> = .None
     priv opened: str = ""
     priv v2: bool = false
+    priv steering: bool = false
 }
 
 fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
@@ -57,8 +58,27 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             a.v2 = params.field("protocolVersion")?.as_u64()? == 2
             let result = if a.v2 {
                 "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
-            } else { "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}" }
+            } else if a.steering {
+                "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+            } else {
+                "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+            }
             [answer(id, result)?]
+        }
+        "_session/steering" => {
+            if !a.steering || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?
+            if text.len() > MAX_INPUT || text.is_empty() { fail NotFound {} }
+            if a.held.clone() is .Some(held_id) {
+                if text == "finish" {
+                    a.held = .None
+                    [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?, a.stop(held_id, "end_turn")?]
+                } else {
+                    [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?]
+                }
+            } else {
+                [answer(id, "{\"outcome\":\"missed\"}")?]
+            }
         }
         "session/list" => [answer(id, "{\"sessions\":[{\"sessionId\":\"s\",\"cwd\":\"/\"}]}")?]
         "session/close" => [answer(id, "{}")?]
@@ -139,4 +159,4 @@ pub fn Script.reply(mut a: Script, frame: str) -> Vec<str> fails { Error } {
     frames
 }
 
-pub fn Script.new() -> Script { Script {} }
+pub fn Script.new(steering: bool = false) -> Script { Script { steering } }

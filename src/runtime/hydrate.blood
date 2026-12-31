@@ -7,6 +7,7 @@ priv struct Head {
     priv cwd: str
     priv version: u64
     priv revision: u64
+    priv next_queue: u64
 }
 
 @derive(sql.Row)
@@ -25,10 +26,36 @@ priv struct ThreadRow {
     priv parent_id: Option<str>
     priv cwd: Option<str>
     priv archived: u64
+    priv halted: u64
     priv deleted: u64
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
+}
+
+@derive(sql.Row)
+priv struct QueueRow {
+    priv id: u64
+    priv project_id: str
+    priv thread_id: str
+    priv session: str
+    priv sequence: str
+    priv prompt: str
+    priv mode: str
+    priv state: str
+    priv note: str
+    priv accepted_at: str
+}
+
+@derive(sql.Row)
+priv struct RecoveredRow {
+    priv id: u64
+    priv project_id: str
+    priv thread_id: str
+    priv takeback_session: str
+    priv takeback_sequence: str
+    priv prompt: str
+    priv accepted_at: str
 }
 
 @derive(sql.Row)
@@ -62,6 +89,7 @@ priv struct ReceiptRow {
     priv delete_revision: Option<u64>
     priv stop_session: Option<str>
     priv stop_sequence: Option<str>
+    priv queue_id: Option<str>
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
@@ -123,6 +151,24 @@ priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply fails { sql.Error 
             let .Some(text) = row.prompt else { fail .Decode }
             .Send(text.clone())
         }
+        .Queue => {
+            let .Some(text) = row.prompt else { fail .Decode }
+            .Queue(text.clone())
+        }
+        .TakeBack => {
+            let qid: Option<viz.contract.QueueId> = match row.queue_id {
+                .Some(text) => .Some(viz.contract.QueueId { value: unsigned(text)? })
+                .None => .None
+            }
+            .TakeBack(qid)
+        }
+        .Promote => {
+            let qid: Option<viz.contract.QueueId> = match row.queue_id {
+                .Some(text) => .Some(viz.contract.QueueId { value: unsigned(text)? })
+                .None => .None
+            }
+            .Promote(qid)
+        }
         .Stop => {
             let .Some(session) = row.stop_session else { fail .Decode }
             let .Some(sequence) = row.stop_sequence else { fail .Decode }
@@ -131,6 +177,7 @@ priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply fails { sql.Error 
                 sequence: unsigned(sequence)?,
             })
         }
+        .StopTree => .StopTree
         .NewProject => {
             let .Some(name) = row.name else { fail .Decode }
             let .Some(path) = row.cwd else { fail .Decode }
@@ -231,7 +278,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let retired_threads: Vec<viz.contract.Thread> = []
-    for row in (sql"SELECT id, project_id, title, parent_id, cwd, archived, deleted, harness, model, effort FROM threads".query_as<ThreadRow>()?) {
+    for row in (sql"SELECT id, project_id, title, parent_id, cwd, archived, halted, deleted, harness, model, effort FROM threads".query_as<ThreadRow>()?) {
         let thread = viz.contract.Thread { value: unsigned(row.id)? }
         if row.deleted == 1 {
             retired_threads.push(thread)
@@ -255,6 +302,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
                 parent,
                 cwd: row.cwd.clone() ?? "",
                 archived: row.archived == 1,
+                halted: row.halted == 1,
                 next_selection,
             })
         }
@@ -293,8 +341,56 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         }
     }
 
+    let queue: Vec<viz.contract.QueueItem> = []
+    let started_queue: Vec<viz.contract.QueueId> = []
+    for row in (sql"SELECT id, project_id, thread_id, session, sequence, prompt, mode, state, note, accepted_at FROM queue ORDER BY position ASC, id ASC".query_as<QueueRow>()?) {
+        let qid = viz.contract.QueueId { value: row.id }
+        let state = delivery_state_from_str(row.state)?
+        if state == .Confirmed {
+            started_queue.push(qid)
+        } else {
+            let target = viz.contract.Target {
+                project: viz.contract.Project { value: unsigned(row.project_id)? },
+                thread: viz.contract.Thread { value: unsigned(row.thread_id)? },
+            }
+            let operation = viz.contract.Operation {
+                session: viz.contract.SessionId { value: unsigned(row.session)? },
+                sequence: unsigned(row.sequence)?,
+            }
+            queue.push(viz.contract.QueueItem {
+                id: qid,
+                target,
+                operation,
+                prompt: row.prompt.clone(),
+                mode: queue_intent_from_str(row.mode)?,
+                state,
+                note: row.note.clone(),
+                accepted_at: viz.contract.Timestamp { value: unsigned(row.accepted_at)? },
+            })
+        }
+    }
+
+    let recovered: Vec<viz.contract.RecoveredPrompt> = []
+    for row in (sql"SELECT id, project_id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at FROM recovered ORDER BY position ASC, id ASC".query_as<RecoveredRow>()?) {
+        let target = viz.contract.Target {
+            project: viz.contract.Project { value: unsigned(row.project_id)? },
+            thread: viz.contract.Thread { value: unsigned(row.thread_id)? },
+        }
+        let operation = viz.contract.Operation {
+            session: viz.contract.SessionId { value: unsigned(row.takeback_session)? },
+            sequence: unsigned(row.takeback_sequence)?,
+        }
+        recovered.push(viz.contract.RecoveredPrompt {
+            id: viz.contract.QueueId { value: row.id },
+            target,
+            operation,
+            prompt: row.prompt.clone(),
+            accepted_at: viz.contract.Timestamp { value: unsigned(row.accepted_at)? },
+        })
+    }
+
     let receipts: Vec<viz.contract.Reply> = []
-    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
+    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
         receipts.push(decode_receipt(row)?)
     }
 
@@ -310,6 +406,10 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         attempted,
         move receipts,
         agents.clone(),
+        head.next_queue,
+        move queue,
+        move recovered,
+        started_queue,
     )
     Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state }
 }

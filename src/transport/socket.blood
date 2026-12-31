@@ -158,7 +158,7 @@ pub fn Listener.next(l: Listener, id: PeerId, s: viz.contract.Snapshot) -> Respo
         let .Some(cursor) = p.cursor else { fail .OutOfOrder }
         if cursor == s.revision { return .Idle }
         if cursor > s.revision || s.revision.value - cursor.value > MAX_LAG { return .Snapshot(s.clone()) }
-        if s.turns.len() >= MAX_TURNS { return .Snapshot(s.clone()) }
+        if s.turns.len() >= MAX_TURNS || !s.queue.is_empty() || !s.recovered.is_empty() { return .Snapshot(s.clone()) }
         for turn in s.turns {
             if turn.revision == cursor.next() && turn.status == .Accepted {
                 return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })

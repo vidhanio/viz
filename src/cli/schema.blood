@@ -7,6 +7,9 @@ Examples:
   viz run "Explain this repo" --project local
   viz run - --detach --json < prompt.txt
   viz send 1 "Follow up"
+  viz send 1 "Write docs" --queue
+  viz queue list --json
+  viz stop 1 --tree
   viz show 1 --limit 12
   viz search "timeout" --project local --json
   viz list --tree
@@ -58,8 +61,10 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Send a prompt to a thread and stream output.
+    /// Send a prompt to a thread (steers when busy; use --queue for a separate turn).
     Send {
+        @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
+        queue: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
         detach: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
@@ -67,8 +72,12 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Stop the running turn on a thread.
+    /// Manage waiting, steering, halted, and uncertain queued prompts.
+    Queue { action: QueueAction }
+    /// Stop the running turn or queued dispatch on a thread (or an entire subtree with --tree).
     Stop {
+        @cli.Command(help: "Stop this thread and all descendant threads, halting automatic dispatch")
+        tree: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -153,6 +162,36 @@ pub enum Action {
 pub enum ServerAction {
     /// Run the local viz server.
     Run
+}
+
+/// Queue subcommands.
+@derive(cli.Command)
+pub enum QueueAction {
+    /// List waiting, steering, halted, or uncertain queued prompts.
+    List {
+        @cli.Command(help: "Emit queued prompts as a JSON array")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
+        thread: Option<TargetRef>
+    }
+    /// Take back one waiting/halted prompt by ID or all prompts on a thread in order.
+    Take {
+        @cli.Command(help: "Emit recovered prompts as a JSON array")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (omit to take back all)")
+        id: Option<PositiveId>
+    }
+    /// Promote one waiting prompt (or the oldest by default) without cancelling a running turn.
+    Promote {
+        @cli.Command(help: "Emit updated thread queue as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (defaults to oldest waiting)")
+        id: Option<PositiveId>
+    }
 }
 
 /// Project subcommands.

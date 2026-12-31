@@ -146,13 +146,18 @@ def exercise(root, version):
         big_reply = cli("send", "1", "-", stdin=big)
         assert big_reply == f"started {big}\n", len(big_reply)
         show_contains("1", f"started {big}\n[completed]")
-        # Fence delivery behind another turn until the submitter has exited.
+        # Busy-thread send without steering queues visibly; stopping halts dispatch and preserves recovery.
         blocker = follow("2")
         cli("send", "2", "detached", "--detach")
-        assert "> detached\n\n[accepted]" in cli("show", "2")
+        queued_2 = data("queue", "list", "2", "--json")
+        assert len(queued_2) == 1 and queued_2[0]["prompt"] == "detached" and queued_2[0]["state"] == "waiting", queued_2
         cli("stop", "2")
         assert blocker.wait(timeout=5) == 5
-        show_contains("2", "started detached\n[completed]")
+        halted_2 = data("queue", "list", "2", "--json")
+        assert len(halted_2) == 1 and halted_2[0]["state"] == "halted", halted_2
+        taken_2 = data("queue", "take", "2", "--json")
+        assert len(taken_2) == 1 and taken_2[0]["prompt"] == "detached", taken_2
+        assert data("queue", "list", "2", "--json") == []
         # find-an-old-turn. A detached stream cannot shift an older page.
         anchor = data("show", "1", "--limit", "3", "--json")[0]["entry"]
         older = data("show", "1", "--before", str(anchor), "--limit", "3", "--json")
@@ -610,6 +615,191 @@ def exercise_warm_lru(root):
                 raise AssertionError(f"child {pid} survived shutdown")
 
 
+def exercise_steering_queue(root):
+    viz = Path("target/bin/viz").resolve(strict=True)
+    agent = viz.with_name("scripted-agent").resolve(strict=True)
+    state = root / "private"
+    config = root / "config.toml"
+    sock = state / "viz.sock"
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], VIZ_STATE=str(state),
+               VIZ_CONFIG=str(config), XDG_STATE_HOME=str(root / "state"),
+               XDG_CONFIG_HOME=str(root / "config"))
+
+    # Controllable ACP v1 agent advertising _meta.steering.supported = true.
+    steer_agent = root / "steer-agent.py"
+    steer_agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "held_id = None\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "def chunk(text):\n"
+        "    emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'s','update':{'sessionUpdate':'agent_message_chunk','messageId':'m','content':{'type':'text','text':text}}}})\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    method = msg.get('method')\n"
+        "    rid = msg.get('id')\n"
+        "    if method == 'initialize':\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'_meta':{'steering':{'supported':True}},'agentCapabilities':{'loadSession':True,'sessionCapabilities':{'list':{},'close':{}}}}})\n"
+        "    elif method == 'session/new':\n"
+        "        emit({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s'}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        text = msg['params']['prompt'][0]['text']\n"
+        "        chunk('started')\n"
+        "        if text == 'hold':\n"
+        "            held_id = rid\n"
+        "        else:\n"
+        "            chunk(' ' + text)\n"
+        "            emit({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n"
+        "    elif method == '_session/steering':\n"
+        "        text = msg['params']['prompt'][0]['text']\n"
+        "        if held_id is not None:\n"
+        "            chunk(' [steered: ' + text + ']')\n"
+        "            emit({'jsonrpc':'2.0','id':rid,'result':{'outcome':'injected'}})\n"
+        "            if text.startswith('finish'):\n"
+        "                emit({'jsonrpc':'2.0','id':held_id,'result':{'stopReason':'end_turn'}})\n"
+        "                held_id = None\n"
+        "        else:\n"
+        "            emit({'jsonrpc':'2.0','id':rid,'result':{'outcome':'missed'}})\n"
+        "    elif method == 'session/cancel':\n"
+        "        if held_id is not None:\n"
+        "            emit({'jsonrpc':'2.0','id':held_id,'result':{'stopReason':'cancelled'}})\n"
+        "            held_id = None\n"
+    )
+    steer_agent.chmod(0o700)
+
+    plain_agent = root / "plain-agent"
+    plain_agent.write_text(f'#!{shutil.which("bash")}\nexec "{agent}"\n')
+    plain_agent.chmod(0o700)
+
+    config.write_text(
+        'default_harness = "steerable"\n\n'
+        f'[harnesses.steerable]\nprogram = {json.dumps(str(steer_agent))}\nacp_version = 1\n\n'
+        f'[harnesses.plain]\nprogram = {json.dumps(str(plain_agent))}\nacp_version = 1\n'
+    )
+    clients = []
+
+    def cli(*args, status=0):
+        result = sp.run([viz, *args], cwd=root, env=env, capture_output=True, timeout=5, text=True)
+        assert result.returncode == status, (args, result)
+        if status:
+            assert not result.stdout and result.stderr, (args, result)
+        else:
+            assert not result.stderr, (args, result)
+        return result.stdout
+
+    def data(*args):
+        return json.loads(cli(*args))
+
+    def show_contains(thread, contains):
+        until(lambda: contains in cli("show", thread), (thread, contains))
+
+    def follow_hold(thread):
+        client = sp.Popen([viz, "send", thread, "hold"], cwd=root, env=env,
+                          stdout=sp.PIPE, stderr=sp.PIPE)
+        clients.append(client)
+        assert select.select([client.stdout], [], [], 5)[0], "no incremental output"
+        assert os.read(client.stdout.fileno(), 64) == b"started"
+        return client
+
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "steering-queue server socket")
+        # 1. Steerable thread: queue two identical follow-ups, steer active turn, finish -> auto-dispatch both!
+        t_steer = cli("thread", "create", "Steer", "--harness", "steerable").strip()
+        holder = follow_hold(t_steer)
+        q1_out = cli("send", t_steer, "Write docs", "--queue")
+        assert q1_out.startswith("queued #"), q1_out
+        q2_out = cli("send", t_steer, "Write docs", "--queue")
+        assert q2_out.startswith("queued #"), q2_out
+        items = data("queue", "list", t_steer, "--json")
+        assert len(items) == 2 and items[0]["id"] != items[1]["id"], items
+        assert [i["prompt"] for i in items] == ["Write docs", "Write docs"]
+
+        # Steer active turn while both queued prompts wait; correction joins active turn!
+        steer_out = cli("send", t_steer, "Keep public API")
+        assert steer_out.startswith("steered"), steer_out
+        show_contains(t_steer, "[steered: Keep public API]")
+        # Still 2 waiting items (steering retired without replaying).
+        until(lambda: len(data("queue", "list", t_steer, "--json")) == 2, "steering settled")
+        # Send "finish" steer to complete the held turn -> queued follow-ups auto-dispatch in order!
+        cli("send", t_steer, "finish")
+        assert holder.wait(timeout=5) == 0
+        show_contains(t_steer, "[steered: finish]\n[completed]\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")
+        assert data("queue", "list", t_steer, "--json") == []
+
+        # 2. Non-steering fallback + promote + takeback + stale promote refusal.
+        t_plain = cli("thread", "create", "Plain", "--harness", "plain").strip()
+        plain_holder = follow_hold(t_plain)
+        cli("send", t_plain, "first", "--queue", "--detach")
+        cli("send", t_plain, "second", "--queue", "--detach")
+        fb_out = cli("send", t_plain, "third")
+        assert "steering unavailable; queued to run next" in fb_out, fb_out
+        plain_q = data("queue", "list", t_plain, "--json")
+        assert [i["prompt"] for i in plain_q] == ["first", "second", "third"], plain_q
+        assert plain_q[2]["note"] == "steering unavailable; queued to run next"
+
+        # Promote second to front without cancelling active turn.
+        promoted = data("queue", "promote", t_plain, str(plain_q[1]["id"]), "--json")
+        assert [i["prompt"] for i in promoted["queue"]] == ["second", "first", "third"], promoted
+        assert plain_holder.poll() is None
+
+        # Take back third, then stale promote of third MUST fail cleanly (exit 3) without promoting neighbour.
+        taken_one = data("queue", "take", t_plain, str(plain_q[2]["id"]), "--json")
+        assert len(taken_one) == 1 and taken_one[0]["prompt"] == "third", taken_one
+        cli("queue", "promote", t_plain, str(plain_q[2]["id"]), status=3)
+        after_stale = data("queue", "list", t_plain, "--json")
+        assert [i["prompt"] for i in after_stale] == ["second", "first"], after_stale
+
+        # Stop plain thread -> halts dispatch; take back all remaining prompts in order.
+        cli("stop", t_plain)
+        assert plain_holder.wait(timeout=5) == 5
+        taken_rest = data("queue", "take", t_plain, "--json")
+        assert [i["prompt"] for i in taken_rest] == ["second", "first"], taken_rest
+
+        # 3. Tree stop across parent + child + restart recovery of halted prompts.
+        parent = cli("thread", "create", "TreeParent", "--harness", "plain").strip()
+        child = cli("thread", "create", "TreeChild", "--parent", parent, "--harness", "plain").strip()
+        p_hold = follow_hold(parent)
+        c_hold = follow_hold(child)
+        cli("send", parent, "parent-queued", "--queue", "--detach")
+        cli("send", child, "child-queued-1", "--queue", "--detach")
+        cli("send", child, "child-queued-2", "--queue", "--detach")
+
+        cli("stop", parent, "--tree")
+        assert p_hold.wait(timeout=5) == 5
+        assert c_hold.wait(timeout=5) == 5
+
+        grouped_human = cli("queue", "list")
+        assert f"thread {parent} (TreeParent) [halted]" in grouped_human, grouped_human
+        assert f"thread {child} (TreeChild) [halted]" in grouped_human, grouped_human
+        assert "parent-queued" in grouped_human and "child-queued-1" in grouped_human
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+    # Restart server: verify halted prompts survive restart and automatic dispatch stays halted!
+    server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
+    try:
+        until(sock.exists, "steering-queue restart socket")
+        restarted_q = data("queue", "list", "--json")
+        assert len(restarted_q) == 3, restarted_q
+        assert all(item["state"] == "halted" and item["halted"] for item in restarted_q), restarted_q
+        p_rec = data("queue", "take", parent, "--json")
+        assert [r["prompt"] for r in p_rec] == ["parent-queued"], p_rec
+        c_rec = data("queue", "take", child, "--json")
+        assert [r["prompt"] for r in c_rec] == ["child-queued-1", "child-queued-2"], c_rec
+        assert data("queue", "list", "--json") == []
+    finally:
+        server.terminate()
+        assert server.wait(timeout=5) == 0
+
+
 for version in (1, 2):
     with tempfile.TemporaryDirectory(prefix="viz-") as directory:
         exercise(Path(directory), version)
@@ -622,3 +812,7 @@ print("Multi-harness, handoff, session recovery, and configOptions process check
 with tempfile.TemporaryDirectory(prefix="viz-warm-") as directory:
     exercise_warm_lru(Path(directory))
 print("Warm-session LRU eviction process checks passed")
+
+with tempfile.TemporaryDirectory(prefix="viz-queue-") as directory:
+    exercise_steering_queue(Path(directory))
+print("Steering, queueing, promote, takeback, and tree-stop process checks passed")

@@ -87,7 +87,7 @@ pub fn Client.receive(mut c: Client, reply: viz.contract.Reply) {
 
 priv fn Client.confirm(mut c: Client, target: viz.contract.Target, turn: viz.contract.Turn) {
     let .Some(command) = c.outstanding.lookup(turn.id) else { return }
-    if command.target == target && command.intent == .Send(turn.prompt.clone()) {
+    if command.target == target && (command.intent == .Send(turn.prompt.clone()) || command.intent == .Queue(turn.prompt.clone())) {
         c.resolve(turn.id, .Accepted(turn.revision))
     }
 }
@@ -116,6 +116,10 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     if change.agents is .Some(agents) {
         c.view.agents = agents.clone()
     }
+    if change.catalog is .Some(catalog) {
+        c.view.replace_catalog(catalog)
+        c.refresh_reading()
+    }
     if change.turn is .Some(turn) {
         c.confirm(change.target, turn)
         let replaced = false
@@ -132,11 +136,15 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
             if change.evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
             c.view.turns.push(turn.clone())
         }
-    } else {
-        if change.catalog is .Some(catalog) {
-            c.view.replace_catalog(catalog)
-            c.refresh_reading()
-        } else if change.agents.is_none() { c.resync = true }
+    }
+    if change.queue is .Some(queue) {
+        c.view.queue = queue.clone()
+    }
+    if change.recovered is .Some(recovered) {
+        c.view.recovered = recovered.clone()
+    }
+    if change.turn.is_none() && change.catalog.is_none() && change.agents.is_none() && change.queue.is_none() && change.recovered.is_none() {
+        c.resync = true
     }
 }
 
@@ -170,6 +178,16 @@ pub fn Client.stop(mut c: Client, target: viz.contract.Target) -> viz.contract.C
         if turn.target == target && turn.status == .Running {
             let id = turn.id
             return c.issue(target, .Stop(id))
+        }
+    }
+    for item in c.view.queue {
+        if item.target == target && item.state == .Waiting {
+            return c.issue(target, .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }))
+        }
+    }
+    for turn in c.view.turns {
+        if turn.target == target && turn.status == .Accepted {
+            return c.issue(target, .Stop(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 }))
         }
     }
     fail NotFound {}

@@ -191,11 +191,39 @@ fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link:
     }
 }
 
-fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+@derive(Copy, Eq)
+priv enum SubmitMode { Steer, Queue }
+
+fn follow(key: str, prompt: str, mode: SubmitMode, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
-    let cmd = c.send(t, prompt)
+    let cmd = match mode {
+        .Steer => c.send(t, prompt)
+        .Queue => c.queue(t, prompt)
+    }
     link.perform(mut c, cmd)?
     if detach { return 0 }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
-    follow_sent(t.project.value, t.thread.value, turn.value, false, mut link, mut c)?
+    let _ = link.refresh(mut c)?
+    let started_turn = for item in c.snapshot().turns {
+        if item.id == cmd.id { break true }
+    } else {
+        false
+    }
+    if started_turn {
+        return follow_sent(t.project.value, t.thread.value, turn.value, false, mut link, mut c)?
+    }
+    for item in c.snapshot().queue {
+        if item.operation == cmd.id {
+            if item.state == .Steering {
+                std.sys.Stdio.write_out("steered #${item.id.value}\n")?
+            } else if !item.note.is_empty() {
+                std.sys.Stdio.write_out("queued #${item.id.value} (${item.note})\n")?
+            } else {
+                std.sys.Stdio.write_out("queued #${item.id.value}\n")?
+            }
+            return 0
+        }
+    }
+    std.sys.Stdio.write_out("steered\n")?
+    0
 }

@@ -57,6 +57,9 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         for turn in s.snapshot.turns {
             if target.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
         }
+        for item in s.snapshot.queue {
+            if target.includes(item.target) && item.state == .Steering { fail .Busy }
+        }
     }
     match intent {
         .Rename(name) => {

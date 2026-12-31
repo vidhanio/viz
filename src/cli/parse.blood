@@ -98,8 +98,9 @@ pub struct UsageArgs {
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
-    Send { thread: TargetRef, prompt: PromptSource, detach: bool }
-    Stop { thread: TargetRef }
+    Send { thread: TargetRef, prompt: PromptSource, queue: bool, detach: bool }
+    Queue(QueueAction)
+    Stop { thread: TargetRef, tree: bool }
     Show(ShowArgs)
     Search(SearchArgs)
     List(ListArgs)
@@ -220,11 +221,12 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
             let selection = SelectionArgs { harness, model, effort, preset }
             .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, root, detach, json }))
         }
-        .Send { detach, thread, prompt } => {
+        .Send { queue, detach, thread, prompt } => {
             let source = resolve_prompt(move prompt)
-            .Run(.Send { thread, prompt: source, detach })
+            .Run(.Send { thread, prompt: source, queue, detach })
         }
-        .Stop { thread } => .Run(.Stop { thread })
+        .Queue { action } => .Run(.Queue(action))
+        .Stop { tree, thread } => .Run(.Stop { thread, tree })
         .Show { before, after, at, turn, limit, json, thread } => {
             let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {
                 return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")

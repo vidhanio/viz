@@ -1,0 +1,53 @@
+namespace viz.contract
+
+pub const MAX_QUEUE: u64 = 128
+pub const MAX_RECOVERED: u64 = 128
+pub const MAX_QUEUE_NOTE: u64 = 256
+
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
+pub struct QueueId { pub value: u64 }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum QueueIntent { Steer, Queue }
+
+pub fn QueueIntent.as_str(m: QueueIntent) -> str {
+    match m {
+        .Steer => "steer"
+        .Queue => "queue"
+    }
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum DeliveryState { Waiting, Steering, Confirmed, Missed, Uncertain, Halted }
+
+pub fn DeliveryState.as_str(s: DeliveryState) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Steering => "steering"
+        .Confirmed => "confirmed"
+        .Missed => "missed"
+        .Uncertain => "uncertain"
+        .Halted => "halted"
+    }
+}
+
+@derive(Eq, bind.Pack)
+pub struct QueueItem {
+    pub id: QueueId
+    pub target: Target
+    pub operation: Operation
+    pub prompt: str
+    pub mode: QueueIntent
+    pub state: DeliveryState = .Waiting
+    pub note: str = ""
+    pub accepted_at: Timestamp
+}
+
+@derive(Eq, bind.Pack)
+pub struct RecoveredPrompt {
+    pub id: QueueId
+    pub target: Target
+    pub operation: Operation
+    pub prompt: str
+    pub accepted_at: Timestamp
+}
