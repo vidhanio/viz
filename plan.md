@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — 0a and 0b are complete. Start at **1a**. Every command named
+**Current status** — 0a, 0b and 1a are complete. Start at **1b**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
@@ -161,7 +161,7 @@ bounded queues at that edge. Preserve ordered user input under pressure and repo
 
 ### Deliver in order
 
-- [ ] **1a · Make the 0a story fail.** Define create, send, observe and retry. In memory, drop the acknowledgement
+- [x] **1a · Make the 0a story fail.** Define create, send, observe and retry. In memory, drop the acknowledgement
   after committing a send. Retry with the same ID. A second client observes exactly one accepted turn. Send
   identical text with a fresh ID and observe two. Test conflicting payloads, refusals and a stale event.
 - [ ] **1b · Deterministic loop.** Run both pure packages with typed steps, a virtual clock and an explicit
