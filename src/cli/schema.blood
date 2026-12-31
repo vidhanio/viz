@@ -10,7 +10,7 @@ Examples:
   viz show 1 --limit 12
   viz search "timeout" --project local --json
   viz list --tree
-  viz harnesses --json
+  viz models --json
   viz models --harness alpha
   viz usage --thread 1 --json
   viz thread set 1 --model m2 --effort high
@@ -43,8 +43,6 @@ pub enum Action {
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
         root: bool
-        @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
-        id: Option<PositiveId>
         @cli.Command(value_name: "NAME", help: "Harness name for this thread")
         harness: Option<AgentNameArg>
         @cli.Command(value_name: "MODEL", help: "Model name for this thread")
@@ -53,25 +51,21 @@ pub enum Action {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
-        @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
-        stdin: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
         detach: bool
         @cli.Command(help: "Emit structured JSON output")
         json: bool
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
-        prompt: Option<str>
+        prompt: str
     }
     /// Send a prompt to a thread and stream output.
     Send {
-        @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
-        stdin: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
         detach: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
-        prompt: Option<str>
+        prompt: str
     }
     /// Stop the running turn on a thread.
     Stop {
@@ -121,16 +115,11 @@ pub enum Action {
         @cli.Command(help: "Emit all threads in scope as a JSON array")
         json: bool
     }
-    /// List configured harnesses and presets.
-    Harnesses {
-        @cli.Command(help: "Emit harnesses and presets as JSON")
-        json: bool
-    }
-    /// List available models and supported efforts.
+    /// List configured harnesses, models, supported efforts, and presets.
     Models {
-        @cli.Command(value_name: "NAME", help: "Filter models to one harness")
+        @cli.Command(value_name: "NAME", help: "Filter harnesses and presets to one harness")
         harness: Option<AgentNameArg>
-        @cli.Command(help: "Emit models and efforts as JSON")
+        @cli.Command(help: "Emit harnesses, models, efforts, and presets as JSON")
         json: bool
     }
     /// Show token totals, per-currency costs, and subscription quota windows.
@@ -171,10 +160,8 @@ pub enum ServerAction {
 pub enum ProjectAction {
     /// Create a project with a lead identity and working directory.
     Create {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory")
-        dir: DirArg
-        @cli.Command(value_name: "ID", help: "Optional explicit positive project ID")
-        id: Option<PositiveId>
+        @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory (defaults to current directory)")
+        dir: Option<DirArg>
         @cli.Command(help: "Emit the created project as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "NAME", help: "Project name")
@@ -187,7 +174,7 @@ pub enum ProjectAction {
     }
     /// Show one project.
     Show {
-        @cli.Command(help: "Emit the project as a JSON array")
+        @cli.Command(help: "Emit the project as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
@@ -228,8 +215,6 @@ pub enum ThreadAction {
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
         root: bool
-        @cli.Command(value_name: "ID", help: "Optional explicit positive thread ID")
-        id: Option<PositiveId>
         @cli.Command(value_name: "NAME", help: "Harness name for this thread")
         harness: Option<AgentNameArg>
         @cli.Command(value_name: "MODEL", help: "Model name for this thread")
@@ -243,18 +228,9 @@ pub enum ThreadAction {
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
     }
-    /// List threads across all projects or within one project.
-    List {
-        @cli.Command(value_name: "PROJECT", help: "Filter threads to one project")
-        project: Option<TargetRef>
-        @cli.Command(help: "Indent child threads beneath their parent")
-        tree: bool
-        @cli.Command(help: "Emit threads as a JSON array")
-        json: bool
-    }
     /// Show one thread.
     Show {
-        @cli.Command(help: "Emit the thread as a JSON array")
+        @cli.Command(help: "Emit the thread as a JSON object")
         json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
         thread: Option<TargetRef>

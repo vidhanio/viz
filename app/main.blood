@@ -23,6 +23,13 @@ priv fn parse_caller() -> Option<viz.cli.PositiveId> needs { std.sys.Env } fails
     .Some(viz.cli.PositiveId.parse(raw)?)
 }
 
+priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.resolve(".")) {
+        .Ok(resolved) => if resolved.is_empty() { .None } else { .Some(resolved) }
+        .Err(_) => .None
+    }
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let caller = match (try parse_caller()) {
@@ -34,7 +41,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         let args = std.os.args()
-        match viz.cli.parse(args, caller) {
+        let cwd = resolve_cwd()
+        match viz.cli.parse(args, caller, cwd) {
             .Serve => {
                 let state = path(.State)
                 let config = path(.Config)

@@ -11,7 +11,7 @@ target/bin/viz --help >"$out" 2>"$err"
 grep -Fq 'Usage: viz' "$out"
 grep -Fq 'Examples:' "$out"
 grep -Fq 'Exit codes:' "$out"
-for cmd in run send stop show search list harnesses models project thread completions; do
+for cmd in run send stop show search list models usage project thread completions; do
     grep -Fq "$cmd" "$out"
 done
 test ! -s "$err"
@@ -46,5 +46,10 @@ unavailable --unknown
 unavailable history 1
 unavailable page 1 latest 3
 unavailable create 1
+unavailable harnesses
+unavailable thread list
+unavailable run hello --id 1
+unavailable run --stdin
+unavailable send 1 --stdin
 test ! -e "$XDG_STATE_HOME"
 test ! -e "$XDG_CONFIG_HOME"

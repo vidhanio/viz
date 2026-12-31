@@ -29,7 +29,6 @@ priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut
         .Show(args) => show_command(args, mut link, mut client)?
         .Search(args) => search_command(args, mut link, mut client)?
         .List(args) => list_command(args, mut client)?
-        .Harnesses { json } => harnesses_command(json, mut client)?
         .Models { harness, json } => models_command(harness, json, mut client)?
         .Usage(args) => usage_command(args, mut client)?
         .Project(action) => project_command(action, mut link, mut client)?
@@ -85,8 +84,8 @@ pub fn run_action(command: ClientCommand, socket: str) -> u8 needs { std.sys.Std
 }
 
 /// Parse args and execute any client command against the given server socket path.
-pub fn run(args: Vec<str>, socket: str, caller: Option<PositiveId> = .None) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
-    match parse(args, caller) {
+pub fn run(args: Vec<str>, socket: str, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    match parse(args, caller, cwd) {
         .Serve => {
             std.sys.Stdio.eprintln("viz server run must be invoked through the viz executable")
             2

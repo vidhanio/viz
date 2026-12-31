@@ -200,7 +200,6 @@ priv fn create_thread_target(
     project: Option<TargetRef>,
     title: Option<str>,
     parent: Option<TargetRef>,
-    id: Option<PositiveId>,
     mut link: viz.connection.Connection,
     mut c: viz.client.Client,
 ) -> (u64, u64) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
@@ -217,7 +216,6 @@ priv fn create_thread_target(
     } else {
         1
     }
-    let thread_id: u64 = if id is .Some(parsed) { parsed.value } else { 0 }
     let resolved_title = match title {
         .Some(text) => {
             if text.is_empty() { fail .Refused }
@@ -226,9 +224,9 @@ priv fn create_thread_target(
         .None => ""
     }
     let cmd = if parent_thread is .Some(pt) {
-        c.start(viz.client.destination(project_id, thread_id), resolved_title, .Some(viz.client.destination(project_id, pt).thread))
+        c.start(viz.client.destination(project_id, 0), resolved_title, .Some(viz.client.destination(project_id, pt).thread))
     } else {
-        c.start(viz.client.destination(project_id, thread_id), resolved_title, .None)
+        c.start(viz.client.destination(project_id, 0), resolved_title, .None)
     }
     link.perform(mut c, cmd)?
     let _ = link.refresh(mut c)?
@@ -246,7 +244,7 @@ fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio 
 
 fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let prompt = read_prompt(args.prompt)?
-    let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, args.id, mut link, mut c)?
+    let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, mut link, mut c)?
     apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)
     let cmd = c.send(created, prompt)
@@ -269,16 +267,22 @@ fn project_command(action: ProjectAction, mut link: viz.connection.Connection, m
         .List { json } => write_projects(c, 0, json)?
         .Show { project, json } => {
             let scope = c.locate(project.as_key(), true)?
-            write_projects(c, scope.project.value, json)?
+            if json {
+                let items = project_records(c, scope.project.value)
+                if items.is_empty() { fail NotFound {} }
+                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+            } else {
+                write_projects(c, scope.project.value, false)?
+            }
         }
-        .Create { dir, id, json, name } => {
-            let n: u64 = if id is .Some(parsed) { parsed.value } else { 0 }
-            let cmd = c.new_project(n, name, dir.value)
+        .Create { dir, json, name } => {
+            let .Some(resolved_dir) = dir else { fail .Refused }
+            let cmd = c.new_project(0, name, resolved_dir.value)
             link.perform(mut c, cmd)?
             let _ = link.refresh(mut c)?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             if json {
-                let encoded = std.json.encode(Project { project: created.project.value, lead: created.project.value, name: name.clone(), cwd: dir.value.clone() })
+                let encoded = std.json.encode(Project { project: created.project.value, lead: created.project.value, name: name.clone(), cwd: resolved_dir.value.clone() })
                 std.sys.Stdio.write_out("$encoded\n")?
             } else {
                 std.sys.Stdio.write_out("${created.project.value}\n")?
@@ -300,20 +304,19 @@ fn project_command(action: ProjectAction, mut link: viz.connection.Connection, m
 
 fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List { project, tree, json } => {
-            let project_id: u64 = match project {
-                .Some(key) => c.locate(key.as_key(), true)?.project.value
-                .None => 0
-            }
-            write_threads(c, project_id, 0, tree, true, json)?
-        }
         .Show { thread, json } => {
             let .Some(target_ref) = thread else { fail NotFound {} }
             let scope = c.locate(target_ref.as_key(), false)?
-            write_threads(c, scope.project.value, scope.thread.value, false, true, json)?
+            if json {
+                let items = thread_records(c, scope.project.value, scope.thread.value)
+                if items.is_empty() { fail NotFound {} }
+                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+            } else {
+                write_threads(c, scope.project.value, scope.thread.value, false, true, false)?
+            }
         }
-        .Create { project, parent, id, harness, model, effort, preset, json, title, .. } => {
-            let (project_id, thread_id) = create_thread_target(project, title, parent, id, mut link, mut c)?
+        .Create { project, parent, harness, model, effort, preset, json, title, .. } => {
+            let (project_id, thread_id) = create_thread_target(project, title, parent, mut link, mut c)?
             apply_selection(project_id, thread_id, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
             if json {
                 let items = thread_records(c, project_id, thread_id)

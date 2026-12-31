@@ -29,18 +29,10 @@ priv struct PresetJson {
 }
 
 @derive(std.Json)
-priv struct HarnessesOutput {
+priv struct ModelsOutput {
     priv default_harness: Option<str>
     priv harnesses: Vec<HarnessJson>
     priv presets: Vec<PresetJson>
-}
-
-@derive(std.Json)
-priv struct ModelEntryJson {
-    priv harness: str
-    priv model: str
-    priv default: bool
-    priv efforts: Vec<str>
 }
 
 priv fn opt_arg_val(arg: Option<AgentNameArg>) -> Option<str> {
@@ -57,6 +49,21 @@ priv fn format_selection(sel: SelectionJson) -> str {
 
 priv fn selection_is_empty(sel: SelectionJson) -> bool {
     sel.harness.is_none() && sel.model.is_none() && sel.effort.is_none()
+}
+
+priv fn format_named_list(items: Vec<str>, default_item: Option<str>) -> str {
+    if items.is_empty() {
+        return match default_item {
+            .Some(d) => "$d *"
+            .None => "-"
+        }
+    }
+    let parts: Vec<str> = []
+    for item in items {
+        let mark = if default_item == .Some(item.clone()) { " *" } else { "" }
+        parts.push("$item$mark")
+    }
+    std.text.join(parts, ", ")
 }
 
 fn apply_selection(
@@ -78,11 +85,15 @@ fn apply_selection(
     let _ = link.refresh(mut c)?
 }
 
-fn harnesses_command(json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn models_command(harness: Option<AgentNameArg>, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+    let filter = opt_arg_val(harness)
     let agents = c.snapshot().agents
     let default_name: Option<str> = if agents.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None }
     let harnesses: Vec<HarnessJson> = []
+    let matched_harness = false
     for h in agents.harnesses {
+        if filter is .Some(name) && h.name.value != name { continue }
+        matched_harness = true
         let models: Vec<str> = []
         for m in h.models { models.push(m.value.clone()) }
         let efforts: Vec<str> = []
@@ -99,17 +110,20 @@ fn harnesses_command(json: bool, mut c: viz.client.Client) needs { std.sys.Stdio
             generation: h.generation.value,
         })
     }
+    if filter.is_some() && !matched_harness { fail NotFound {} }
     let presets: Vec<PresetJson> = []
     for p in agents.presets {
+        let p_harness: Option<str> = if p.selection.harness is .Some(h) { .Some(h.value.clone()) } else { .None }
+        if filter.is_some() && p_harness != filter { continue }
         presets.push(PresetJson {
             name: p.name.value.clone(),
-            harness: if p.selection.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+            harness: p_harness,
             model: if p.selection.model is .Some(m) { .Some(m.value.clone()) } else { .None },
             effort: if p.selection.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
         })
     }
     if json {
-        let encoded = std.json.encode(HarnessesOutput { default_harness: default_name, harnesses, presets })
+        let encoded = std.json.encode(ModelsOutput { default_harness: default_name, harnesses, presets })
         std.sys.Stdio.write_out("$encoded\n")?
         return
     }
@@ -118,9 +132,9 @@ fn harnesses_command(json: bool, mut c: viz.client.Client) needs { std.sys.Stdio
         let mark = if h.default { " *" } else { "" }
         let avail = if h.available { "available" } else { "unavailable" }
         let acp_label = if h.acp_version is .Some(v) { "v$v" } else { "auto" }
-        let def_m = h.default_model ?? "-"
-        let def_e = h.default_effort ?? "-"
-        out.write_str("${h.name}$mark  acp=$acp_label  $avail  model=$def_m  effort=$def_e\n")?
+        out.write_str("${h.name}$mark  acp=$acp_label  $avail\n")?
+        out.write_str("  models:  ${format_named_list(h.models, h.default_model)}\n")?
+        out.write_str("  efforts: ${format_named_list(h.efforts, h.default_effort)}\n")?
     }
     if !presets.is_empty() {
         out.write_str("\npresets:\n")?
@@ -128,39 +142,6 @@ fn harnesses_command(json: bool, mut c: viz.client.Client) needs { std.sys.Stdio
             let sel = format_selection(SelectionJson { harness: p.harness.clone(), model: p.model.clone(), effort: p.effort.clone() })
             out.write_str("  ${p.name}  $sel\n")?
         }
-    }
-    out.finish()?
-}
-
-fn models_command(harness: Option<AgentNameArg>, json: bool, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
-    let filter = opt_arg_val(harness)
-    let agents = c.snapshot().agents
-    let entries: Vec<ModelEntryJson> = []
-    let matched_harness = false
-    for h in agents.harnesses {
-        if filter is .Some(name) && h.name.value != name { continue }
-        matched_harness = true
-        let efforts: Vec<str> = []
-        for e in h.efforts { efforts.push(e.value.clone()) }
-        for m in h.models {
-            entries.push(ModelEntryJson {
-                harness: h.name.value.clone(),
-                model: m.value.clone(),
-                default: h.default_model == .Some(m.clone()),
-                efforts: efforts.clone(),
-            })
-        }
-    }
-    if filter.is_some() && !matched_harness { fail NotFound {} }
-    if json {
-        std.sys.Stdio.write_out("${std.json.encode(entries)}\n")?
-        return
-    }
-    let out = std.io.StdoutWriter.new()
-    for e in entries {
-        let mark = if e.default { " *" } else { "" }
-        let eff = if e.efforts.is_empty() { "-" } else { std.text.join(e.efforts, ",") }
-        out.write_str("${e.harness}  ${e.model}$mark  efforts=$eff\n")?
     }
     out.finish()?
 }

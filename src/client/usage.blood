@@ -11,78 +11,23 @@ pub struct UsageSummary {
     pub quotas: Vec<viz.contract.QuotaView> = []
 }
 
-priv fn split_decimal_parts(text: str) -> (str, str) {
-    let trimmed = text.trim()
-    let int_part = trimmed
-    let frac_part = ""
-    if (try trimmed.find(".")) is .Ok(dot) {
-        int_part = trimmed[0..dot]
-        frac_part = trimmed[(dot + 1)..trimmed.len()]
+priv fn parse_decimal(text: str) -> decimal.Decimal {
+    try { decimal.Decimal.parse(text.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO
     }
-    let start: u64 = 0
-    while start + 1 < int_part.len() && int_part.byte(start) == '0' {
-        start += 1
-    }
-    let norm_int = if int_part.is_empty() { "0" } else { int_part[start..int_part.len()].clone() }
-    (norm_int, frac_part.clone())
 }
 
-/// Exact arbitrary-precision addition of two non-negative base-10 decimal strings.
+priv fn add_decimal(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    try { a.checked_add(b)? } catch {
+        std.Overflow {} => a.saturating_add(b)
+    }
+}
+
+/// Exact base-10 addition of two decimal strings via `decimal.Decimal`.
 /// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
-/// with zero binary floating-point drift and zero integer overflow.
+/// with zero binary floating-point drift.
 pub fn add_decimal_text(a: str, b: str) -> str {
-    let (a_int, a_frac) = split_decimal_parts(a)
-    let (b_int, b_frac) = split_decimal_parts(b)
-    let frac_len = std.num.max(a_frac.len(), b_frac.len())
-
-    let a_digits = a_int.clone()
-    a_digits.push(a_frac)
-    for _ in a_frac.len()..frac_len { a_digits.push("0") }
-
-    let b_digits = b_int.clone()
-    b_digits.push(b_frac)
-    for _ in b_frac.len()..frac_len { b_digits.push("0") }
-
-    let max_len = std.num.max(a_digits.len(), b_digits.len())
-    let rev: Vec<u8> = []
-    let carry: u64 = 0
-    let idx: u64 = 0
-    while idx < max_len || carry > 0 {
-        let da: u64 = if idx < a_digits.len() {
-            (a_digits.byte(a_digits.len() - 1 - idx) - '0').to_u64()
-        } else {
-            0
-        }
-        let db: u64 = if idx < b_digits.len() {
-            (b_digits.byte(b_digits.len() - 1 - idx) - '0').to_u64()
-        } else {
-            0
-        }
-        let sum = da + db + carry
-        rev.push(('0' + (sum % 10).to_u8()))
-        carry = sum / 10
-        idx += 1
-    }
-
-    // Ensure at least `frac_len + 1` digits so the decimal point has an integer digit.
-    if frac_len + 1 > rev.len() {
-        rev.resize_u8(frac_len + 1, '0')
-    }
-
-    let out = std.bytes.Bytes.new()
-    let total_len = rev.len()
-    let int_len = total_len - frac_len
-    let start_pos: u64 = 0
-    while start_pos + 1 < int_len && rev[total_len - 1 - start_pos] == '0' {
-        start_pos += 1
-    }
-    for pos in start_pos..total_len {
-        if pos == int_len && frac_len > 0 {
-            out.push_byte('.')
-        }
-        out.push_byte(rev[total_len - 1 - pos])
-    }
-    out.to_str() catch { std.Malformed { .. } => "0" }
+    add_decimal(parse_decimal(a), parse_decimal(b)).to_str()
 }
 
 priv fn collect_scope_targets(catalog: view viz.contract.Catalog, scope: viz.contract.Target) -> Set<viz.contract.Target> {
@@ -115,8 +60,9 @@ priv fn collect_scope_targets(catalog: view viz.contract.Catalog, scope: viz.con
     visited
 }
 
+@derive(Copy)
 priv struct CurrencyAcc {
-    priv total: str
+    priv total: decimal.Decimal
     priv counted_threads: u64
 }
 
@@ -145,14 +91,15 @@ priv fn summarize_usage(
         input_tokens += entry.input_tokens
         output_tokens += entry.output_tokens
         if entry.currency is .Some(cur) && entry.amount is .Some(amt) {
+            let parsed = parse_decimal(amt)
             if by_currency.get_view(cur) is .Some(acc) {
                 by_currency.insert(cur.clone(), CurrencyAcc {
-                    total: add_decimal_text(acc.total, amt)
+                    total: add_decimal(acc.total, parsed)
                     counted_threads: acc.counted_threads + 1
                 })
             } else {
                 by_currency.insert(cur.clone(), CurrencyAcc {
-                    total: amt.clone()
+                    total: parsed
                     counted_threads: 1
                 })
             }
@@ -165,7 +112,7 @@ priv fn summarize_usage(
     by_currency.for_each { currency, acc =>
         currencies.push(viz.contract.CurrencyTotalView {
             currency: currency.clone()
-            total: acc.total.clone()
+            total: acc.total.to_str()
             counted_threads: acc.counted_threads
         })
     }

@@ -107,14 +107,13 @@ def exercise(root, version):
     server = start()
     try:
         until(sock.exists, "server socket")
-        # Server-assigned IDs with optional explicit --id.
+        # Server-assigned IDs only (--id is removed).
         assert cli("thread", "create") == "1\n"
-        t1, = data("thread", "show", "1", "--json")
-        assert t1["title"] == "Thread 1"
-        cli("thread", "create", "--id", "1", status=3)
+        t1 = data("thread", "show", "1", "--json")
+        assert isinstance(t1, dict) and t1["title"] == "Thread 1"
+        cli("thread", "create", "--id", "1", status=2)
         cli("show", "2", status=3)
-        # Explicit --id advances server counter; next auto ID skips it.
-        assert cli("thread", "create", "--id", "2") == "2\n"
+        assert cli("thread", "create") == "2\n"
         # discover-available-agents. The child reports its actual handshake.
         assert cli("send", "1", "protocol") == f"started v{version} new\n"
         first = follow("1")
@@ -180,23 +179,33 @@ def exercise(root, version):
         new.mkdir()
         source = old / "keep.txt"
         source.write_text("external")
-        # Auto-assigned project ID (gets 2 since local is 1).
+        # Project creation defaults --dir to current working directory when omitted.
+        cwd_proj_dir = root / "cwd_proj"
+        cwd_proj_dir.mkdir()
+        cwd_created = sp.run([viz, "project", "create", "cwd-demo", "--json"], cwd=cwd_proj_dir, env=env,
+                             capture_output=True, timeout=5, text=True)
+        assert cwd_created.returncode == 0 and not cwd_created.stderr, cwd_created
+        cwd_proj = json.loads(cwd_created.stdout)
+        assert cwd_proj["name"] == "cwd-demo" and cwd_proj["cwd"] == str(cwd_proj_dir) and cwd_proj["project"] == 2
+        cwd_preview = data("project", "delete", "cwd-demo", "--json")
+        cli("project", "delete", "cwd-demo", "--confirm", cwd_preview["confirm"])
+        # Auto-assigned project ID (gets 3 since 1=local and deleted 2 is never reused).
         created_proj = data("project", "create", "draft", "--dir", str(old), "--json")
-        assert created_proj == {"project": 2, "lead": 2, "name": "draft", "cwd": str(old)}
+        assert created_proj == {"project": 3, "lead": 3, "name": "draft", "cwd": str(old)}
         cli("project", "rename", "draft", "Atlas")
-        project, = data("project", "show", "Atlas", "--json")
-        assert project["lead"] == 2 and project["cwd"] == str(old)
+        project = data("project", "show", "Atlas", "--json")
+        assert isinstance(project, dict) and project["lead"] == 3 and project["cwd"] == str(old)
         assert "Atlas" in cli("project", "list") and str(old) in cli("project", "show", "Atlas")
-        # Create threads with explicit --id and auto-assigned IDs.
-        assert cli("thread", "create", "draft", "--project", "Atlas", "--id", "4") == "4\n"
-        cli("thread", "rename", "4", "Parent")
-        created_child = data("thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--id", "5", "--json")
-        assert created_child["thread"] == 5 and created_child["parent"] == 4
-        cli("thread", "create", "wrong", "--project", "local", "--parent", "Parent", "--id", "6", status=3)
-        assert cli("thread", "create", "Child", "--project", "local", "--id", "6") == "6\n"
+        # Create threads with auto-assigned IDs (3, 4, 5).
+        assert cli("thread", "create", "draft", "--project", "Atlas") == "3\n"
+        cli("thread", "rename", "3", "Parent")
+        created_child = data("thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--json")
+        assert created_child["thread"] == 4 and created_child["parent"] == 3
+        cli("thread", "create", "wrong", "--project", "local", "--parent", "Parent", status=3)
+        assert cli("thread", "create", "Child", "--project", "local") == "5\n"
         cli("send", "Child", "ambiguous", status=3)
         assert data("search", "ambiguous", "--json") == []
-        cli("thread", "rename", "6", "Other")
+        cli("thread", "rename", "5", "Other")
         assert cli("send", "Parent", "Atlas parent") == "started Atlas parent\n"
         assert last_directory() == old
         warm = children()[-1]
@@ -206,7 +215,7 @@ def exercise(root, version):
         before = cli("show", "Child")
         for invalid in ("relative", str(source), str(root / "missing")):
             cli("project", "move", "Atlas", "--dir", invalid, status=3)
-            assert data("project", "show", "2", "--json") == [project]
+            assert data("project", "show", "3", "--json") == project
         cli("project", "move", "Atlas", "--dir", str(new))
         until(lambda: not alive(warm), "worker survived move")
         cli("send", "Parent", "after move")
@@ -220,14 +229,14 @@ def exercise(root, version):
         assert last_directory() == new
         # Tree indentation and --archived filtering on top-level list.
         tree_text = cli("list", "--project", "Atlas", "--tree")
-        assert "4  Parent" in tree_text and "\n  5  Child" in tree_text
+        assert "3  Parent" in tree_text and "\n  4  Child" in tree_text
         # restore-a-conversation. Refuse sends while closed, even after restart.
         cli("thread", "archive", "Child")
         assert "Child" not in cli("list", "--project", "Atlas")
         assert "Child" in cli("list", "--project", "Atlas", "--archived")
         assert "[archived]" in cli("list", "--project", "Atlas", "--archived")
         cli("send", "Child", "ignored", status=3)
-        assert cli("show", "5") == before
+        assert cli("show", "4") == before
         cli("send", "2", "hold", "--detach")
         show_contains("2", "started\n[running]")
     finally:
@@ -247,14 +256,14 @@ def exercise(root, version):
         cli("send", "2", "refuse", status=6)
         failure = cli("show", "2")
         assert "Refused" in failure and "secret" not in failure
-        current, = data("project", "show", "2", "--json")
+        current = data("project", "show", "3", "--json")
         assert current == dict(project, cwd=str(new))
         parent, child = data("list", "--project", "Atlas", "--tree", "--json")
-        assert parent["thread"] == child["parent"] == 4
+        assert parent["thread"] == child["parent"] == 3
         assert parent["cwd"] == child["cwd"] == str(new) and child["archived"]
-        assert "Atlas parent" in cli("show", "4")
-        assert cli("show", "5") == before
-        cli("thread", "restore", "5")
+        assert "Atlas parent" in cli("show", "3")
+        assert cli("show", "4") == before
+        cli("thread", "restore", "4")
         cli("send", "Child", "continue")
         assert last_directory() == new
         child_after = cli("show", "Child")
@@ -265,18 +274,18 @@ def exercise(root, version):
         # CLI rejects --limit 49 at parse time via PageLimit (exit 2).
         cli("show", "Child", "--limit", "49", status=2)
         # VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
-        assert cli("show", extra_env={"VIZ_THREAD": "5"}) == cli("show", "5")
-        assert data("thread", "show", "--json", extra_env={"VIZ_THREAD": "5"}) == data("thread", "show", "5", "--json")
+        assert cli("show", extra_env={"VIZ_THREAD": "4"}) == cli("show", "4")
+        assert data("thread", "show", "--json", extra_env={"VIZ_THREAD": "4"}) == data("thread", "show", "4", "--json")
         cli("show", status=2, extra_env={"VIZ_THREAD": "invalid"})
-        env_child = data("run", "child from env", "--detach", "--json", extra_env={"VIZ_THREAD": "5"})
-        assert env_child["project"] == 2
-        env_child_row, = data("thread", "show", str(env_child["thread"]), "--json")
-        assert env_child_row["parent"] == 5 and env_child_row["project"] == 2
+        env_child = data("run", "child from env", "--detach", "--json", extra_env={"VIZ_THREAD": "4"})
+        assert env_child["project"] == 3
+        env_child_row = data("thread", "show", str(env_child["thread"]), "--json")
+        assert env_child_row["parent"] == 4 and env_child_row["project"] == 3
         show_contains(str(env_child["thread"]), "started child from env\n[completed]")
         assert viz_threads()[-1] == str(env_child["thread"])
-        env_root = data("run", "root from env", "--root", "--detach", "--json", extra_env={"VIZ_THREAD": "5"})
+        env_root = data("run", "root from env", "--root", "--detach", "--json", extra_env={"VIZ_THREAD": "4"})
         assert env_root["project"] == 1
-        env_root_row, = data("thread", "show", str(env_root["thread"]), "--json")
+        env_root_row = data("thread", "show", str(env_root["thread"]), "--json")
         assert env_root_row["parent"] == 0 and env_root_row["project"] == 1
         show_contains(str(env_root["thread"]), "started root from env\n[completed]")
         assert viz_threads()[-1] == str(env_root["thread"])
@@ -293,33 +302,32 @@ def exercise(root, version):
         assert not data("search", "%_", "--thread", "Parent", "--json")
         assert not data("search", "' OR 1=1 --", "--json")
         # delete-with-clear-consequences. Human preview includes confirm command.
-        human_preview = cli("project", "delete", "2")
-        assert "project 2 (Atlas)" in human_preview and "viz project delete 2 --confirm " in human_preview
-        preview = data("project", "delete", "2", "--json")
-        assert [t["thread"] for t in preview["conversations"]] == [4, 5]
+        human_preview = cli("project", "delete", "3")
+        assert "project 3 (Atlas)" in human_preview and "viz project delete 3 --confirm " in human_preview
+        preview = data("project", "delete", "3", "--json")
+        assert [t["thread"] for t in preview["conversations"]] == [3, 4]
         assert preview["projects"] == [current] and "all files" in preview["effect"]
         confirm("thread", "Parent", status=3)
-        cli("send", "5", "hold", "--detach")
-        show_contains("5", "started\n[running]")
+        cli("send", "4", "hold", "--detach")
+        show_contains("4", "started\n[running]")
         confirm("project", "Atlas", status=3)
-        confirm("thread", "5", status=3)
-        cli("thread", "archive", "5", status=3)
-        cli("project", "move", "2", "--dir", str(old), status=3)
-        cli("stop", "5")
-        show_contains("5", "[cancelled]")
-        cli("project", "delete", "2", "--confirm", preview["confirm"], status=3)
-        confirm("thread", "5")
+        confirm("thread", "4", status=3)
+        cli("thread", "archive", "4", status=3)
+        cli("project", "move", "3", "--dir", str(old), status=3)
+        cli("stop", "4")
+        show_contains("4", "[cancelled]")
+        cli("project", "delete", "3", "--confirm", preview["confirm"], status=3)
+        confirm("thread", "4")
         assert not data("search", "Atlas child", "--json")
-        assert data("thread", "list", "--project", "Atlas", "--tree", "--json") == [parent]
-        cli("thread", "create", "reused", "--project", "Atlas", "--id", "5", status=3)
-        # Auto-assigned thread skips deleted 5 and the VIZ_THREAD children.
+        assert data("list", "--project", "Atlas", "--tree", "--json") == [parent]
+        # Auto-assigned thread skips deleted 4 and the VIZ_THREAD children.
         assert cli("thread", "create", "new child", "--project", "Atlas", "--parent", "Parent") == f"{next_auto_after_env}\n"
         cli("send", str(next_auto_after_env), "Atlas gone")
         worker = children()[-1]
         surviving = cli("show", "1")
         confirm("project", "Atlas")
         until(lambda: not alive(worker), "worker survived deletion")
-        cli("show", "4", status=3)
+        cli("show", "3", status=3)
         cli("thread", "show", str(next_auto_after_env), "--json", status=3)
         assert not data("search", "Atlas", "--json")
         assert source.read_text() == "external" and new.is_dir()
@@ -348,10 +356,9 @@ def exercise(root, version):
         assert cli("show", "1") == surviving
         assert not data("search", "Atlas", "--json")
         assert [p["project"] for p in data("project", "list", "--json")] == [1]
-        assert [t["thread"] for t in data("list", "--json")] == [1, 2, 6, run_id, run_id + 1, run_id + 2]
-        # Deleted project 2 is never reused (explicit or auto).
-        cli("project", "create", "reused", "--dir", str(old), "--id", "2", status=3)
-        assert cli("project", "create", "fresh", "--dir", str(old)) == "3\n"
+        assert [t["thread"] for t in data("list", "--json")] == [1, 2, 5, run_id, run_id + 1, run_id + 2]
+        # Deleted projects 2 and 3 are never reused.
+        assert cli("project", "create", "fresh", "--dir", str(old)) == "4\n"
     finally:
         shutdown(server)
 
@@ -411,24 +418,24 @@ def exercise_multi_harness(root):
     server = sp.Popen([viz, "server", "run"], cwd=root, env=env)
     try:
         until(sock.exists, "multi-harness server socket")
-        info = data("harnesses", "--json")
+        info = data("models", "--json")
         assert info["default_harness"] == "alpha"
-        assert [(h["name"], h["acp_version"], h["default"]) for h in info["harnesses"]] == [
-            ("alpha", None, True),
-            ("beta", 1, False),
+        assert [(h["name"], h["acp_version"], h["default"], h["models"], h["default_model"], h["default_effort"]) for h in info["harnesses"]] == [
+            ("alpha", None, True, ["m1", "m2"], "m1", "low"),
+            ("beta", 1, False, ["b1"], "b1", "low"),
         ]
         assert info["presets"] == [{"name": "fast", "harness": "alpha", "model": "m1", "effort": "low"}]
-        harnesses_human = cli("harnesses")
-        assert "alpha *" in harnesses_human and "acp=auto" in harnesses_human and "acp=v1" in harnesses_human and "fast" in harnesses_human
+        models_human = cli("models")
+        assert "alpha *" in models_human and "acp=auto" in models_human and "acp=v1" in models_human and "fast" in models_human
+        assert "m1 *" in models_human and "m2" in models_human and "b1 *" in models_human
 
-        all_models = data("models", "--json")
-        assert [(m["harness"], m["model"], m["default"]) for m in all_models] == [
-            ("alpha", "m1", True),
-            ("alpha", "m2", False),
-            ("beta", "b1", True),
-        ]
-        alpha_models = data("models", "--harness", "alpha", "--json")
-        assert [m["model"] for m in alpha_models] == ["m1", "m2"]
+        alpha_info = data("models", "--harness", "alpha", "--json")
+        assert [h["name"] for h in alpha_info["harnesses"]] == ["alpha"]
+        assert alpha_info["harnesses"][0]["models"] == ["m1", "m2"]
+        assert alpha_info["presets"] == [{"name": "fast", "harness": "alpha", "model": "m1", "effort": "low"}]
+        beta_info = data("models", "--harness", "beta", "--json")
+        assert [h["name"] for h in beta_info["harnesses"]] == ["beta"]
+        assert beta_info["presets"] == []
         cli("models", "--harness", "missing", status=3)
 
         # Create a thread using preset + effort override (flags override preset).
@@ -452,17 +459,13 @@ def exercise_multi_harness(root):
 
         # Change model mid-turn: active stays on m1 while next updates to m2 and keeps effort high.
         # Also confirm unpinned alpha auto-negotiated ACP v2 and merged advertised configOptions.
-        after_start = data("harnesses", "--json")
+        after_start = data("models", "--json")
         assert [(h["name"], h["acp_version"]) for h in after_start["harnesses"]] == [("alpha", 2), ("beta", 1)]
         alpha_info = next(h for h in after_start["harnesses"] if h["name"] == "alpha")
         assert "medium" in alpha_info["efforts"], alpha_info
-        discovered_models = data("models", "--harness", "alpha", "--json")
-        assert [(m["model"], m["default"]) for m in discovered_models] == [
-            ("m1", True),
-            ("m2", False),
-            ("script-default", False),
-            ("script-fast", False),
-        ], discovered_models
+        discovered = data("models", "--harness", "alpha", "--json")
+        assert discovered["harnesses"][0]["models"] == ["m1", "m2", "script-default", "script-fast"], discovered
+        assert discovered["harnesses"][0]["default_model"] == "m1", discovered
         updated = data("thread", "set", tid, "--model", "m2", "--json")
         assert updated["active"] == {"harness": "alpha", "model": "m1", "effort": "high"}
         assert updated["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}
@@ -472,7 +475,7 @@ def exercise_multi_harness(root):
         # Stop turn -> active clears, next stays m2/high.
         cli("stop", tid)
         assert holder.wait(timeout=5) == 5
-        after_stop, = data("thread", "show", tid, "--json")
+        after_stop = data("thread", "show", tid, "--json")
         assert after_stop["active"] is None
         assert after_stop["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}
 
@@ -509,7 +512,7 @@ def exercise_multi_harness(root):
         # viz run accepts --harness/--model/--effort flags.
         run_beta = data("run", "protocol", "--harness", "beta", "--model", "b1", "--json")
         assert run_beta["output"] == "started v1 new"
-        run_beta_row, = data("thread", "show", str(run_beta["thread"]), "--json")
+        run_beta_row = data("thread", "show", str(run_beta["thread"]), "--json")
         assert run_beta_row["next"] == {"harness": "beta", "model": "b1", "effort": None}
     finally:
         for client in clients:

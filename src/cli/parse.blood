@@ -74,7 +74,6 @@ pub struct RunArgs {
     pub project: Option<TargetRef>
     pub title: Option<str>
     pub parent: Option<TargetRef>
-    pub id: Option<PositiveId>
     pub selection: SelectionArgs = SelectionArgs {}
     pub root: bool
     pub detach: bool
@@ -104,7 +103,6 @@ pub enum ClientCommand {
     Show(ShowArgs)
     Search(SearchArgs)
     List(ListArgs)
-    Harnesses { json: bool }
     Models { harness: Option<AgentNameArg>, json: bool }
     Usage(UsageArgs)
     Project(ProjectAction)
@@ -154,15 +152,8 @@ priv fn refuse_cmd(s: cli.Spec, cmd: cli.CmdId, move message: str) -> Parsed {
     Parsed.Output { code: 2, stdout: "", stderr: rendered }
 }
 
-priv fn resolve_prompt(s: cli.Spec, cmd: cli.CmdId, move prompt: Option<str>, stdin: bool) -> PromptSource fails { Parsed } {
-    if stdin {
-        return .Stdin
-    }
-    if prompt is .Some(text) {
-        if text == "-" { return .Stdin }
-        return .Text(text)
-    }
-    fail refuse_cmd(s, cmd, "missing PROMPT, '-', or --stdin")
+priv fn resolve_prompt(move prompt: str) -> PromptSource {
+    if prompt == "-" { .Stdin } else { .Text(prompt) }
 }
 
 priv fn parse_show(
@@ -200,7 +191,7 @@ priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<Targ
 }
 
 /// Parse and validate command-line arguments without performing I/O.
-pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
+pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> Parsed {
     let s = spec()
     let matched = match (try cli.matches(s, args)) {
         .Ok(m) => m
@@ -216,20 +207,14 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, id, harness, model, effort, preset, stdin, detach, json, prompt } => {
-            let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
-                .Ok(p) => p
-                .Err(err) => return err
-            }
+        .Run { project, title, parent, root, harness, model, effort, preset, detach, json, prompt } => {
+            let source = resolve_prompt(move prompt)
             let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
             let selection = SelectionArgs { harness, model, effort, preset }
-            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, id, selection, root, detach, json }))
+            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, root, detach, json }))
         }
-        .Send { stdin, detach, thread, prompt } => {
-            let source = match (try resolve_prompt(matched.spec, active_cmd, move prompt, stdin)) {
-                .Ok(p) => p
-                .Err(err) => return err
-            }
+        .Send { detach, thread, prompt } => {
+            let source = resolve_prompt(move prompt)
             .Run(.Send { thread, prompt: source, detach })
         }
         .Stop { thread } => .Run(.Stop { thread })
@@ -256,7 +241,6 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
         .List { project, tree, archived, json } => {
             .Run(.List(ListArgs { project, tree, include_archived: archived, json }))
         }
-        .Harnesses { json } => .Run(.Harnesses { json })
         .Models { harness, json } => .Run(.Models { harness, json })
         .Usage { thread, project, json } => {
             let scope: UsageScope = if thread is .Some(key) {
@@ -268,7 +252,24 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
             }
             .Run(.Usage(UsageArgs { scope, json }))
         }
-        .Project { action } => .Run(.Project(action))
+        .Project { action } => {
+            match move action {
+                .Create { dir, json, name } => {
+                    let resolved_dir: DirArg = match dir {
+                        .Some(d) => d
+                        .None => match cwd {
+                            .Some(path) => match (try DirArg.parse(path)) {
+                                .Ok(d) => d
+                                .Err(_) => return refuse_cmd(matched.spec, active_cmd, "missing --dir PATH (current directory is unavailable)")
+                            }
+                            .None => return refuse_cmd(matched.spec, active_cmd, "missing --dir PATH (current directory is unavailable)")
+                        }
+                    }
+                    .Run(.Project(.Create { dir: .Some(resolved_dir), json, name }))
+                }
+                other => .Run(.Project(move other))
+            }
+        }
         .Thread { action } => {
             match move action {
                 .Move { dir: .None, inherit: false, .. } => {
@@ -277,9 +278,9 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None) -> Parsed {
                 .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
                     refuse_cmd(matched.spec, active_cmd, "expected at least one of --harness, --model, --effort, or --as")
                 }
-                .Create { project, parent, root, id, harness, model, effort, preset, json, title } => {
+                .Create { project, parent, root, harness, model, effort, preset, json, title } => {
                     let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
-                    .Run(.Thread(.Create { project, parent: effective_parent, root, id, harness, model, effort, preset, json, title }))
+                    .Run(.Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, json, title }))
                 }
                 .Show { json, thread } => {
                     let resolved_thread: TargetRef = match thread {
