@@ -1,0 +1,195 @@
+namespace viz.cli
+
+/// A persistent workspace for coding agents.
+@derive(cli.Command)
+@cli.Command(name: "viz", after_help: """
+Use positive IDs or unique exact names. Directories must be absolute.
+Thread move accepts inherit. Delete previews the scope and confirmation key.
+Server config takes harness and optional acp_version (1 or 2, default 1).
+Send follows by default. Ctrl-C detaches. Use --stdin to read the prompt from stdin.
+""")
+pub struct Cli {
+    pub action: Action
+}
+
+/// Top-level viz commands.
+@derive(cli.Command)
+pub enum Action {
+    /// Manage the local server.
+    Server { action: ServerAction }
+    /// Manage projects and their leads.
+    Project { action: ProjectAction }
+    /// Manage conversations and hierarchy.
+    Thread { action: ThreadAction }
+    /// Start a numbered thread in project 1.
+    Create {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive thread ID")
+        id: str
+    }
+    /// Send a prompt to a thread and stream output.
+    Send {
+        @cli.Command(help: "Read prompt text from standard input", conflicts: "prompt")
+        stdin: bool
+        @cli.Command(help: "Exit after durable acceptance without waiting for completion")
+        detach: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text")
+        prompt: Option<str>
+    }
+    /// Stop the running turn on a thread.
+    Stop {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Print a thread's transcript.
+    History {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Read a bounded JSON page of transcript entries.
+    Page {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "DIRECTION", help: "Page direction: latest, before, after, or at")
+        direction: PageDirection
+        @cli.Command(positional: true, value_name: "ENTRY|LIMIT", help: "LIMIT for latest, or ENTRY for before/after/at")
+        first: str
+        @cli.Command(positional: true, value_name: "LIMIT", help: "Number of entries (1-48) for before/after/at")
+        second: Option<str>
+    }
+    /// Search transcript entries.
+    Search {
+        @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
+        term: str
+        @cli.Command(positional: true, value_name: "SCOPE", help: "Optional 'thread THREAD', 'project PROJECT', and/or 'before CURSOR LIMIT'")
+        rest: Vec<str>
+    }
+    /// Print a shell completion script.
+    Completions {
+        @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
+        shell: Shell
+    }
+    /// Open the terminal client (unavailable in this build).
+    @cli.Command(hidden: true)
+    Tui
+    /// Open the desktop client (unavailable in this build).
+    @cli.Command(hidden: true)
+    Desktop
+}
+
+/// Server subcommands.
+@derive(Copy, Eq, cli.Command)
+pub enum ServerAction {
+    /// Run the local viz server.
+    Run
+}
+
+/// Project subcommands.
+@derive(cli.Command)
+pub enum ProjectAction {
+    /// Create a project with a lead identity and working directory.
+    Create {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive project ID")
+        id: str
+        @cli.Command(positional: true, value_name: "NAME", help: "Project name")
+        name: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory")
+        directory: str
+    }
+    /// List projects as JSON.
+    List
+    /// Show one project as JSON.
+    Show {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+    /// Rename a project.
+    Rename {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "NAME", help: "New project name")
+        name: str
+    }
+    /// Change a project's working directory.
+    Move {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory")
+        directory: str
+    }
+    /// Preview or confirm deletion of a project and its conversations.
+    Delete {
+        @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
+        confirm: Option<str>
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+}
+
+/// Thread subcommands.
+@derive(cli.Command)
+pub enum ThreadAction {
+    /// Start a thread in a project, optionally under a parent thread.
+    Start {
+        @cli.Command(positional: true, value_name: "ID", help: "Positive thread ID")
+        id: str
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+        @cli.Command(positional: true, value_name: "TITLE", help: "Thread title")
+        title: str
+        @cli.Command(positional: true, value_name: "PARENT", help: "Optional parent thread ID or unique exact title")
+        parent: Option<str>
+    }
+    /// List threads as JSON.
+    List
+    /// List threads in a project as JSON.
+    Tree {
+        @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
+        project: str
+    }
+    /// Show one thread as JSON.
+    Show {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Rename a thread.
+    Rename {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
+        title: str
+    }
+    /// Override a thread's working directory or pass inherit.
+    Move {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+        @cli.Command(positional: true, value_name: "DIRECTORY", help: "Existing absolute directory or inherit")
+        directory: str
+    }
+    /// Archive a thread.
+    Archive {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Restore an archived thread.
+    Restore {
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+    /// Preview or confirm deletion of a thread.
+    Delete {
+        @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
+        confirm: Option<str>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: str
+    }
+}
+
+/// Direction for transcript paging.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum PageDirection { Latest, Before, After, At }
+
+/// Supported shells for completion scripts.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Shell { Bash, Zsh, Fish }

@@ -74,12 +74,20 @@ fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Clie
     while cursor < last {
         link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(48, last - cursor)))?
         if c.reading().entries.is_empty() { fail .Lost }
-        for e in entries(c) {
+        for e in c.reading().entries {
             match e.kind {
-                "prompt" => out.write_str("> ${e.text}\n")?
-                "assistant" => out.write_str("${e.text}\n")?
-                _ => {
-                    out.write_str("[${e.kind}]\n")?
+                .Prompt => out.write_str("> ${e.text}\n")?
+                .Assistant => out.write_str("${e.text}\n")?
+                .State(state) => {
+                    let label = match state {
+                        .Accepted => "accepted"
+                        .Running => "running"
+                        .Stopping => "stopping"
+                        .Completed => "completed"
+                        .Cancelled => "cancelled"
+                        .Interrupted => "interrupted"
+                    }
+                    out.write_str("[$label]\n")?
                     if !e.text.is_empty() { out.write_str("${e.text}\n")? }
                 }
             }

@@ -32,22 +32,36 @@ priv fn describe(c: viz.client.Client, project_id: u64, thread_id: u64, as_proje
     let projects: Vec<Project> = []
     let threads: Vec<Thread> = []
     let catalog = c.snapshot().catalog
-    for p in catalog.projects {
-        if scope.project.value != 0 && scope.project != p.id { continue }
-        projects.push(Project { project: p.id.value, lead: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() })
+    if as_project {
+        for p in catalog.projects {
+            if scope.project.value != 0 && scope.project != p.id { continue }
+            projects.push(Project { project: p.id.value, lead: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() })
+        }
     }
-    for t in catalog.threads {
-        if scope.project.value != 0 && !scope.includes(t.target) { continue }
-        threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
-            parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+    if !as_project || removal {
+        for t in catalog.threads {
+            if scope.project.value != 0 && !scope.includes(t.target) { continue }
+            threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
+                parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+        }
     }
     if removal {
-        if !as_project { projects.clear() }
         return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations: threads,
             effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
     }
     if as_project { return std.json.encode(projects) }
     std.json.encode(threads)
+}
+
+priv fn delete_target(key: str, confirm: Option<str>, as_project: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key, as_project)?
+    let .Some(token) = confirm else {
+        std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, as_project, true)}\n")?
+        return
+    }
+    if token != c.review_key(t) { fail .Refused }
+    let cmd = c.remove(t)
+    link.perform(mut c, cmd)?
 }
 
 fn project_command(action: ProjectAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
@@ -73,16 +87,7 @@ fn project_command(action: ProjectAction, mut link: viz.connection.Connection, m
             let cmd = c.relocate(t, directory)
             link.perform(mut c, cmd)?
         }
-        .Delete { project, confirm } => {
-            let t = c.locate(project, true)?
-            let .Some(key) = confirm else {
-                std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, true, true)}\n")?
-                return
-            }
-            if key != c.review_key(t) { fail .Refused }
-            let cmd = c.remove(t)
-            link.perform(mut c, cmd)?
-        }
+        .Delete { project, confirm } => delete_target(project, confirm, true, mut link, mut c)?
     }
 }
 
@@ -125,15 +130,6 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
             let cmd = c.restore(t)
             link.perform(mut c, cmd)?
         }
-        .Delete { thread, confirm } => {
-            let t = c.locate(thread)?
-            let .Some(key) = confirm else {
-                std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, false, true)}\n")?
-                return
-            }
-            if key != c.review_key(t) { fail .Refused }
-            let cmd = c.remove(t)
-            link.perform(mut c, cmd)?
-        }
+        .Delete { thread, confirm } => delete_target(thread, confirm, false, mut link, mut c)?
     }
 }

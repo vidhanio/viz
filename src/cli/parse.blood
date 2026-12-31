@@ -1,0 +1,176 @@
+namespace viz.cli
+
+/// Source of prompt text for send.
+@derive(Eq)
+pub enum PromptSource {
+    Text(str)
+    Stdin
+}
+
+/// Optional target scope for search.
+@derive(Eq)
+pub enum SearchScope {
+    All
+    Thread(str)
+    Project(str)
+}
+
+/// Pagination cursor and limit for search.
+@derive(Eq)
+pub struct SearchBefore {
+    pub cursor: str
+    pub limit: str
+}
+
+/// Validated page request.
+@derive(Eq)
+pub struct PageArgs {
+    pub thread: str
+    pub direction: PageDirection
+    pub entry: Option<str>
+    pub limit: str
+}
+
+/// Validated search request.
+@derive(Eq)
+pub struct SearchArgs {
+    pub term: str
+    pub scope: SearchScope
+    pub before: Option<SearchBefore>
+}
+
+/// Validated client command dispatched against the server socket.
+pub enum ClientCommand {
+    Project(ProjectAction)
+    Thread(ThreadAction)
+    Create { id: str }
+    Send { thread: str, prompt: PromptSource, detach: bool }
+    Stop { thread: str }
+    History { thread: str }
+    Page(PageArgs)
+    Search(SearchArgs)
+}
+
+/// Outcome of parsing a command line.
+pub enum Parsed {
+    /// Run the server process (`viz server run`).
+    Serve
+    /// Run a client command against the server socket.
+    Run(ClientCommand)
+    /// Already produced output (help, completions, or usage error) and exit code.
+    Output { code: u8, stdout: str, stderr: str }
+}
+
+/// Build the canonical CLI specification.
+pub fn spec() -> cli.Spec {
+    cli.describe<Cli>("viz")
+}
+
+/// Render help text for the root command.
+pub fn help_text(level: cli.HelpLevel = .Long) -> str {
+    cli.help(spec(), cli.ROOT_CMD, level)
+}
+
+/// Render a shell completion script from the single command definition.
+pub fn completion_script(shell: Shell) -> str {
+    let target = match shell {
+        .Bash => cli.Shell.Bash
+        .Zsh => cli.Shell.Zsh
+        .Fish => cli.Shell.Fish
+    }
+    cli.complete(spec(), target)
+}
+
+priv fn usage_output(move u: cli.Usage) -> Parsed {
+    if u.code == 0 {
+        Parsed.Output { code: 0, stdout: u.message, stderr: "" }
+    } else {
+        Parsed.Output { code: u.code, stdout: "", stderr: u.message }
+    }
+}
+
+priv fn refuse_cmd(s: cli.Spec, cmd: cli.CmdId, move message: str) -> Parsed {
+    let rendered = cli.render_error(s, .Custom { cmd, message }, .Clap)
+    Parsed.Output { code: 2, stdout: "", stderr: rendered }
+}
+
+priv fn parse_send(s: cli.Spec, cmd: cli.CmdId, move thread: str, move prompt: Option<str>, stdin: bool, detach: bool) -> Parsed {
+    let source: PromptSource = if stdin {
+        .Stdin
+    } else if prompt is .Some(text) {
+        .Text(text)
+    } else {
+        return refuse_cmd(s, cmd, "missing PROMPT or --stdin")
+    }
+    .Run(.Send { thread, prompt: source, detach })
+}
+
+priv fn parse_page(s: cli.Spec, cmd: cli.CmdId, move thread: str, direction: PageDirection, move first: str, move second: Option<str>) -> Parsed {
+    let page_args = match direction {
+        .Latest => {
+            if second.is_some() {
+                return refuse_cmd(s, cmd, "latest takes only LIMIT, not an entry cursor")
+            }
+            PageArgs { thread, direction, entry: .None, limit: first }
+        }
+        .Before | .After | .At => {
+            let .Some(limit) = second else {
+                return refuse_cmd(s, cmd, "direction requires both ENTRY and LIMIT")
+            }
+            PageArgs { thread, direction, entry: .Some(first), limit }
+        }
+    }
+    .Run(.Page(page_args))
+}
+
+priv fn parse_search(move term: str, rest: Vec<str>) -> SearchArgs fails { NotFound } {
+    let scope: SearchScope = .All
+    let i: u64 = 0
+    if rest.len() >= 2 && (rest[0] == "thread" || rest[0] == "project") {
+        if rest[1].is_empty() { fail NotFound {} }
+        scope = if rest[0] == "thread" { .Thread(rest[1].clone()) } else { .Project(rest[1].clone()) }
+        i = 2
+    }
+    let before: Option<SearchBefore> = if rest.len() == i {
+        .None
+    } else if rest.len() == i + 3 && rest[i] == "before" {
+        if rest[i + 1].is_empty() || rest[i + 2].is_empty() { fail NotFound {} }
+        .Some(SearchBefore { cursor: rest[i + 1].clone(), limit: rest[i + 2].clone() })
+    } else {
+        fail NotFound {}
+    }
+    SearchArgs { term, scope, before }
+}
+
+/// Parse and validate command-line arguments without performing I/O.
+pub fn parse(args: Vec<str>) -> Parsed {
+    let s = spec()
+    let matched = match (try cli.matches(s, args)) {
+        .Ok(m) => m
+        .Err(u) => return usage_output(move u)
+    }
+    let decoded = match (try cli.Command.decode<Cli>(matched, cli.ROOT_CMD)) {
+        .Ok(c) => c
+        .Err(u) => return usage_output(move u)
+    }
+    let active_cmd = cli.chosen(matched, cli.ROOT_CMD)
+    match decoded.action {
+        .Server { action: .Run } => .Serve
+        .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
+        .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
+        .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
+        .Project { action } => .Run(.Project(action))
+        .Thread { action } => .Run(.Thread(action))
+        .Create { id } => .Run(.Create { id })
+        .Stop { thread } => .Run(.Stop { thread })
+        .History { thread } => .Run(.History { thread })
+        .Send { stdin, detach, thread, prompt } => parse_send(matched.spec, active_cmd, move thread, move prompt, stdin, detach)
+        .Page { thread, direction, first, second } => parse_page(matched.spec, active_cmd, move thread, direction, move first, move second)
+        .Search { term, rest } => {
+            let .Ok(search_args) = try parse_search(move term, rest) else {
+                return refuse_cmd(matched.spec, active_cmd, "expected: viz search TERM [thread THREAD | project PROJECT] [before CURSOR LIMIT]")
+            }
+            .Run(.Search(search_args))
+        }
+    }
+}
