@@ -1,0 +1,291 @@
+namespace viz.server
+
+/// Monotonic server-assigned identifier for a pending or resolved question.
+@derive(Copy, Eq, Ord, Hash)
+pub struct QuestionId { pub value: u64 }
+
+/// Client-assigned attempt identifier distinguishing retries for the same `(Target, QuestionId)`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct AttemptId { pub value: u64 }
+
+/// Composite key identifying one question on a specific thread.
+@derive(Copy, Eq, Ord, Hash)
+pub struct QuestionKey { pub target: viz.contract.Target, pub id: QuestionId }
+
+/// One selectable choice offered by a permission question.
+@derive(Eq)
+pub struct PermissionChoice { pub id: str, pub label: str }
+
+/// Typed kind of interactive question raised by an agent.
+@derive(Eq)
+pub enum QuestionKind {
+    Permission { title: str, options: Vec<PermissionChoice> }
+    Form { message: str, schema_summary: str }
+    Url { message: str, url: str }
+}
+
+/// Builds a validated `QuestionKind.Url` using `std.url.parse`.
+pub fn QuestionKind.url(message: str, raw_url: str) -> QuestionKind fails { std.Malformed } {
+    let parsed = std.url.parse(raw_url)?
+    .Url { message: message.clone(), url: parsed.href() }
+}
+
+/// Typed answer submitted by a user, client, or script.
+@derive(Eq)
+pub enum AnswerValue {
+    AllowOption(str)
+    FormSubmit(Vec<(str, str)>)
+    AcceptUrl
+    Decline
+}
+
+/// Lifecycle state of a tracked question.
+@derive(Copy, Eq, Hash, Show)
+pub enum QuestionStatus { Pending, Answered, Declined, Cancelled }
+
+/// Typed errors returned when answering or approving a question.
+@derive(Copy, Eq, Show)
+pub enum QuestionError {
+    UnknownQuestion
+    AlreadyResolved
+    InvalidChoice
+    OperationConflict
+    PlainTextCannotApprove
+}
+
+/// Server-owned record of a question asked on a thread.
+@derive(Eq)
+pub struct PendingQuestion {
+    pub id: QuestionId
+    pub target: viz.contract.Target
+    pub kind: QuestionKind
+    pub status: QuestionStatus = .Pending
+    pub answer: Option<AnswerValue> = .None
+    pub answered_by: Option<viz.contract.Operation> = .None
+    pub created_at: viz.contract.Timestamp
+}
+
+/// Deterministic decision returned when a question answer is accepted (or replayed).
+@derive(Eq)
+pub enum AnswerDecision {
+    Accepted { id: QuestionId, target: viz.contract.Target, status: QuestionStatus, value: AnswerValue }
+}
+
+priv struct AnswerReceipt {
+    priv target: viz.contract.Target
+    priv id: QuestionId
+    priv value: AnswerValue
+    priv decision: AnswerDecision
+}
+
+/// Pure server-side book tracking pending and resolved questions with idempotent receipts.
+pub struct QuestionBook {
+    priv next_id: u64 = 1
+    priv questions: Vec<PendingQuestion> = []
+    priv receipts: Map<viz.contract.Operation, AnswerReceipt> = Map.new<viz.contract.Operation, AnswerReceipt>()
+}
+
+/// Creates an empty `QuestionBook`.
+pub fn QuestionBook.new() -> QuestionBook { QuestionBook {} }
+
+/// Ordinary prompt text can never grant permission or satisfy a pending question.
+pub fn reject_plain_text_approval() fails { QuestionError } {
+    fail .PlainTextCannotApprove
+}
+
+/// Formats a runnable CLI command a waiting script can invoke to answer `q`.
+pub fn format_answer_command(q: PendingQuestion) -> str {
+    let prefix = "viz answer ${q.target.thread.value} ${q.id.value}"
+    match q.kind {
+        .Permission { options, .. } => {
+            if options.is_empty() {
+                "${prefix} --decline"
+            } else if options.len() == 1 {
+                "${prefix} --choose ${options[0].id} | --decline"
+            } else {
+                let ids: Vec<str> = []
+                for opt in options { ids.push(opt.id.clone()) }
+                "${prefix} --choose <${std.text.join(ids, "|")}> | --decline"
+            }
+        }
+        .Form { .. } => "${prefix} --submit <key=value>... | --decline"
+        .Url { .. } => "${prefix} --accept | --decline"
+    }
+}
+
+/// Records a new pending question for `target` and assigns a monotonic `QuestionId`.
+pub fn QuestionBook.ask(mut b: QuestionBook, target: viz.contract.Target, kind: QuestionKind, now: viz.contract.Timestamp) -> QuestionId {
+    let id = QuestionId { value: b.next_id }
+    b.next_id += 1
+    b.questions.push(PendingQuestion { id, target, kind: kind.clone(), created_at: now })
+    id
+}
+
+/// Returns whether `target` currently has at least one `.Pending` question.
+pub fn QuestionBook.has_pending(b: QuestionBook, target: viz.contract.Target) -> bool {
+    for q in b.questions {
+        if q.target == target && q.status == .Pending { return true }
+    }
+    false
+}
+
+/// Returns the cloned question record for `id`, if known.
+pub fn QuestionBook.get_cloned(b: QuestionBook, id: QuestionId) -> Option<PendingQuestion> {
+    for q in b.questions {
+        if q.id == id { return .Some(q.clone()) }
+    }
+    .None
+}
+
+/// Returns all `.Pending` questions for `target` in creation order.
+pub fn QuestionBook.pending_for(b: QuestionBook, target: viz.contract.Target) -> Vec<PendingQuestion> {
+    let out: Vec<PendingQuestion> = []
+    for q in b.questions {
+        if q.target == target && q.status == .Pending { out.push(q.clone()) }
+    }
+    out
+}
+
+/// Returns all `.Pending` questions across all threads in creation order.
+pub fn QuestionBook.all_pending(b: QuestionBook) -> Vec<PendingQuestion> {
+    let out: Vec<PendingQuestion> = []
+    for q in b.questions {
+        if q.status == .Pending { out.push(q.clone()) }
+    }
+    out
+}
+
+/// Finds the next thread with a `.Pending` question, cycling deterministically after `after`.
+pub fn QuestionBook.next_blocked_thread(b: QuestionBook, after: Option<viz.contract.Target> = .None) -> Option<viz.contract.Target> {
+    let blocked: Vec<viz.contract.Target> = []
+    for q in b.questions {
+        if q.status == .Pending && !blocked.contains(q.target) { blocked.push(q.target) }
+    }
+    if blocked.is_empty() { return .None }
+    blocked.sort()
+    if after is .Some(cur) {
+        for t in blocked {
+            if t > cur { return .Some(t) }
+        }
+    }
+    .Some(blocked[0])
+}
+
+priv fn validate_answer(kind: QuestionKind, value: AnswerValue) -> QuestionStatus fails { QuestionError } {
+    if value is .Decline { return .Declined }
+    match kind {
+        .Permission { options, .. } => {
+            let .AllowOption(chosen) = value else { fail .InvalidChoice }
+            for opt in options {
+                if opt.id == chosen { return .Answered }
+            }
+            fail .InvalidChoice
+        }
+        .Form { .. } => if value is .FormSubmit(_) { .Answered } else { fail .InvalidChoice }
+        .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .InvalidChoice }
+    }
+}
+
+/// Resolves a pending question with idempotent operation-receipt deduplication.
+pub fn QuestionBook.answer(
+    mut b: QuestionBook,
+    op: viz.contract.Operation,
+    target: viz.contract.Target,
+    id: QuestionId,
+    value: AnswerValue,
+) -> AnswerDecision fails { QuestionError } {
+    if b.receipts.get_view(op) is .Some(rec) {
+        if rec.target == target && rec.id == id && rec.value == value { return rec.decision.clone() }
+        fail .OperationConflict
+    }
+
+    for q in mut b.questions {
+        if q.id != id { continue }
+        if q.target != target { fail .UnknownQuestion }
+        if q.status != .Pending { fail .AlreadyResolved }
+        let next_status = validate_answer(q.kind, value)?
+        q.status = next_status
+        q.answer = .Some(value.clone())
+        q.answered_by = .Some(op)
+        let decision = AnswerDecision.Accepted { id, target, status: next_status, value: value.clone() }
+        b.receipts.insert(op, AnswerReceipt { target, id, value: value.clone(), decision: decision.clone() })
+        return decision
+    }
+    fail .UnknownQuestion
+}
+
+/// Cancels a single `.Pending` question (e.g. when the agent withdraws it).
+pub fn QuestionBook.withdraw(mut b: QuestionBook, target: viz.contract.Target, id: QuestionId) -> bool {
+    for q in mut b.questions {
+        if q.id == id && q.target == target && q.status == .Pending {
+            q.status = .Cancelled
+            return true
+        }
+    }
+    false
+}
+
+/// Cancels all `.Pending` questions on `target` (e.g. on turn stop or thread deletion).
+pub fn QuestionBook.cancel_thread(mut b: QuestionBook, target: viz.contract.Target) -> u64 {
+    let cancelled: u64 = 0
+    for q in mut b.questions {
+        if q.target == target && q.status == .Pending {
+            q.status = .Cancelled
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+/// Client-side in-flight answer submission guard keyed by `(Target, QuestionId, AttemptId)`.
+/// Prevents duplicate sends while ensuring confirmations for other questions or earlier
+/// attempts can never clear an active attempt.
+pub struct AnswerTracker {
+    priv in_flight: Map<QuestionKey, AttemptId> = Map.new<QuestionKey, AttemptId>()
+}
+
+/// Creates an empty `AnswerTracker`.
+pub fn AnswerTracker.new() -> AnswerTracker { AnswerTracker {} }
+
+/// Records an in-flight submission for `(target, id)` if none is active; returns `false` if suppressed.
+pub fn AnswerTracker.submit(mut t: AnswerTracker, target: viz.contract.Target, id: QuestionId, attempt: AttemptId) -> bool {
+    let key = QuestionKey { target, id }
+    if t.in_flight.contains(key) { return false }
+    t.in_flight.insert(key, attempt)
+    true
+}
+
+/// Clears pending state only when `(target, id, attempt)` matches the active in-flight attempt.
+pub fn AnswerTracker.confirm(mut t: AnswerTracker, target: viz.contract.Target, id: QuestionId, attempt: AttemptId) -> bool {
+    let key = QuestionKey { target, id }
+    if t.in_flight.get_cloned(key) != .Some(attempt) { return false }
+    let _ = t.in_flight.remove(key)
+    true
+}
+
+/// Releases an in-flight attempt (e.g. after local transport failure) only if `attempt` is still active.
+pub fn AnswerTracker.abandon(mut t: AnswerTracker, target: viz.contract.Target, id: QuestionId, attempt: AttemptId) -> bool {
+    t.confirm(target, id, attempt)
+}
+
+/// Returns whether `(target, id)` currently has an in-flight submission.
+pub fn AnswerTracker.is_pending(t: AnswerTracker, target: viz.contract.Target, id: QuestionId) -> bool {
+    t.in_flight.contains(QuestionKey { target, id })
+}
+
+/// Returns the active in-flight `AttemptId` for `(target, id)`, if any.
+pub fn AnswerTracker.active_attempt(t: AnswerTracker, target: viz.contract.Target, id: QuestionId) -> Option<AttemptId> {
+    t.in_flight.get_cloned(QuestionKey { target, id })
+}
+
+/// Returns the total number of in-flight answer submissions across all threads.
+pub fn AnswerTracker.pending_count(t: AnswerTracker) -> u64 { t.in_flight.len() }
+
+/// Drops all in-flight entries belonging to `target`.
+pub fn AnswerTracker.clear_thread(mut t: AnswerTracker, target: viz.contract.Target) {
+    let keys: Vec<QuestionKey> = []
+    for k in t.in_flight.keys_view() {
+        if k.target == target { keys.push(k) }
+    }
+    for k in keys { let _ = t.in_flight.remove(k) }
+}
