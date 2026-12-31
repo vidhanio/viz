@@ -1,0 +1,62 @@
+namespace lab
+
+// Deliver one committed update to a subscriber and compare a fresh projection.
+priv fn apply_command(mut s: viz.server.State, mut b: viz.client.Client, cmd: viz.contract.Command) -> viz.contract.Decision needs { std.r#test.Asserts } fails { NotFound } {
+    let plan = s.decide(cmd, 1)
+    let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
+    if commit.update is .Some(update) { b.update(update) }
+    assert(b.snapshot() == s.snapshot())
+    commit.reply.result
+}
+
+test "move-a-project" {
+    let a = viz.client.local(1)
+    let b = viz.client.local(2)
+    let s = viz.server.State.new(a.snapshot().machine)
+    b.observe(s.snapshot())
+    let p = viz.client.destination(2, 0)
+    let parent = viz.client.destination(2, 8)
+    let child = viz.client.destination(2, 9)
+    assert(apply_command(mut s, mut b, a.new_project(2, "Atlas", "/a"))? == .Accepted(1))
+    assert(apply_command(mut s, mut b, a.start(parent, "root"))? == .Accepted(2))
+    assert(apply_command(mut s, mut b, a.start(child, "child", 7))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.start(child, "child", 8))? == .Accepted(3))
+    assert(apply_command(mut s, mut b, a.relocate(p, "relative"))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.relocate(p, "/b"))? == .Accepted(4))
+    assert(b.snapshot().catalog.directory(child) == "/b")
+    assert(b.snapshot().catalog.threads[1].parent == 8)
+    assert(apply_command(mut s, mut b, a.send(child, "go"))? == .Accepted(5))
+    assert(apply_command(mut s, mut b, a.relocate(p, "/c"))? == .Refused(.Busy))
+}
+
+test "restore-a-conversation" {
+    let a = viz.client.local(1)
+    let b = viz.client.local(2)
+    let s = viz.server.State.new(a.snapshot().machine)
+    b.observe(s.snapshot())
+    let t = viz.client.thread(1)
+    assert(apply_command(mut s, mut b, a.create(t))? == .Accepted(1))
+    assert(apply_command(mut s, mut b, a.archive(t))? == .Accepted(2))
+    assert(apply_command(mut s, mut b, a.send(t, "no"))? == .Refused(.Archived))
+    assert(apply_command(mut s, mut b, a.restore(t))? == .Accepted(3))
+    assert(apply_command(mut s, mut b, a.send(t, "yes"))? == .Accepted(4))
+    assert(b.snapshot().turns.len() == 1)
+}
+
+test "delete-with-clear-consequences" {
+    let a = viz.client.local(1)
+    let b = viz.client.local(2)
+    let s = viz.server.State.new(a.snapshot().machine)
+    b.observe(s.snapshot())
+    let t = viz.client.thread(1)
+    assert(apply_command(mut s, mut b, a.create(t))? == .Accepted(1))
+    a.observe(s.snapshot())
+    let stale = a.remove(t)
+    assert(apply_command(mut s, mut b, a.start(viz.client.thread(2), "child", 1))? == .Accepted(2))
+    assert(apply_command(mut s, mut b, stale)? == .Refused(.Invalid))
+    a.observe(s.snapshot())
+    assert(apply_command(mut s, mut b, a.remove(t))? == .Refused(.HasChildren))
+    assert(apply_command(mut s, mut b, a.remove(viz.client.destination(1, 0)))? == .Accepted(3))
+    assert(b.snapshot().targets.is_empty())
+    assert(apply_command(mut s, mut b, a.new_project(1, "again", "/a"))? == .Refused(.AlreadyCreated))
+}

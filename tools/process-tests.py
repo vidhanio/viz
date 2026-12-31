@@ -117,7 +117,15 @@ def exercise(root):
         cli("stop", "2")
         assert blocker.wait(timeout=5) == 5
         history("2", "started detached\n[completed]")
+        # find-an-old-turn. A detached stream cannot shift an older page.
+        page = lambda *args: json.loads(cli("page", "1", *args))
+        anchor = page("latest", "3")[0]["entry"]
+        older = page("before", str(anchor), "3")
         victim = follow("1")
+        assert older == page("before", str(anchor), "3")
+        assert [e["entry"] for e in older] == list(range(anchor - 3, anchor))
+        hit, = json.loads(cli("search", "again", "thread", "1"))[:1]
+        assert page("at", str(hit["entry"]), "1")[0] == hit
         os.kill(pid, signal.SIGKILL)
         _, diagnostic = victim.communicate(timeout=5)
         assert victim.returncode == 6 and b"signal 9" in diagnostic, diagnostic
