@@ -1,0 +1,169 @@
+namespace viz.runtime
+
+priv fn make_sample_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
+    for i in 0..count {
+        pixels.push(((i * 37) % 256).to_u8())
+        pixels.push(((i * 73) % 256).to_u8())
+        pixels.push(((i * 19) % 256).to_u8())
+        pixels.push(255u8)
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    image.png_encode(img)?
+}
+
+priv fn reconstruct_text(parts: [PromptPart]) -> str {
+    let out = ""
+    for part in parts {
+        match part {
+            .Text(s) => out.push(s)
+            .Mention { path } => {
+                out.push("@")
+                out.push(path)
+            }
+            .Attachment(_) => ()
+        }
+    }
+    move out
+}
+
+test "preserve-mixed-input" {
+    provide { std.sys.MemFs } {
+        let store = BlobStore.with_defaults("/state/blobs")
+        let png_bytes = make_sample_png(6u32, 4u32)?
+        let note_bytes = std.bytes.of_str("build log line 1\n")
+
+        let img_ref = store.put_bytes(png_bytes, "screenshot.png", .None, viz.contract.Timestamp { value: 100 })?
+        let doc_ref = store.put_bytes(note_bytes, "build.txt", .None, viz.contract.Timestamp { value: 101 })?
+
+        // Build an ordered mixed prompt interleaving text, @file mentions, a text attachment,
+        // and the SAME PNG image attached TWICE at two distinct positions.
+        let prompt = MixedPrompt.from_text("Inspect @src/runtime/blobs.blood with ")
+        prompt.push_attachment(img_ref)
+        prompt.push_text(" then compare @src/runtime/attachments.blood and ")
+        prompt.push_attachment(doc_ref)
+        prompt.push_text(" against ")
+        prompt.push_attachment(img_ref)
+
+        // Initial positions:
+        // 0: Text("Inspect ")
+        // 1: Mention("src/runtime/blobs.blood")
+        // 2: Text(" with ")
+        // 3: Attachment(img_ref)
+        // 4: Text(" then compare @src/runtime/attachments.blood and ")
+        // 5: Attachment(doc_ref)
+        // 6: Text(" against ")
+        // 7: Attachment(img_ref)
+        assert prompt.len() == 8
+        assert prompt.attachment_positions(img_ref.digest) == [3u64, 7u64]
+        assert prompt.attachment_positions(doc_ref.digest) == [5u64]
+
+        // Simulate queueing + editing: edit part 4 to parse its mention, insert a note at 0,
+        // remove and re-insert a part, and verify both repeated image attachments stay at exact positions.
+        let edited = prompt.clone()
+        assert edited.replace_part(4, .Mention { path: "src/runtime/attachments.blood" })
+        assert edited.insert_part(0, .Text("[queued] "))
+        assert edited.attachment_positions(img_ref.digest) == [4u64, 8u64]
+        assert edited.attachment_positions(doc_ref.digest) == [6u64]
+
+        // Removing a non-attachment segment preserves the relative order of both repeated images.
+        let trimmed = edited.clone()
+        assert trimmed.remove_part(0) == .Some(.Text("[queued] "))
+        assert trimmed.attachment_positions(img_ref.digest) == [3u64, 7u64]
+        assert trimmed.remove_part(99) is .None
+
+        // Referenced digest set deduplicates the repeated image while keeping both unique blobs.
+        let refs = edited.referenced_digests()
+        assert refs.len() == 2
+        assert refs.contains(img_ref.digest)
+        assert refs.contains(doc_ref.digest)
+
+        let bytes_map: Map<BlobDigest, Vec<u8>> = Map.new<BlobDigest, Vec<u8>>()
+        bytes_map.insert(img_ref.digest.clone(), store.get_bytes(img_ref.digest)?)
+        bytes_map.insert(doc_ref.digest.clone(), store.get_bytes(doc_ref.digest)?)
+
+        // 1. Image-capable harness receives .ImageBlob with decoded 6x4 PNG at BOTH positions 4 and 8.
+        let (img_delivery, img_notices) = render_for_delivery(edited.parts, bytes_map, true)
+        assert img_notices.is_empty()
+        assert img_delivery.len() == edited.len()
+        assert img_delivery[0] == .Text("[queued] ")
+        assert img_delivery[1] == .Text("Inspect ")
+        assert img_delivery[2] == .Text("@src/runtime/blobs.blood")
+        assert img_delivery[3] == .Text(" with ")
+        let expected_info = ImageInfo { width: 6u32, height: 4u32, format: "png" }
+        assert img_delivery[4] == .ImageBlob { blob: img_ref.clone(), info: expected_info.clone() }
+        assert img_delivery[5] == .Text("@src/runtime/attachments.blood")
+        assert img_delivery[6] == .FileFallback { blob: doc_ref.clone(), reason: "" }
+        assert img_delivery[7] == .Text(" against ")
+        assert img_delivery[8] == .ImageBlob { blob: img_ref.clone(), info: expected_info }
+
+        // 2. Non-image harness receives .FileFallback with clear fallback explanation BEFORE delivery.
+        let (fb_delivery, fb_notices) = render_for_delivery(edited.parts, bytes_map, false)
+        assert fb_delivery.len() == edited.len()
+        assert fb_delivery[4] == .FileFallback { blob: img_ref.clone(), reason: IMAGE_UNSUPPORTED_FALLBACK }
+        assert fb_delivery[8] == .FileFallback { blob: img_ref.clone(), reason: IMAGE_UNSUPPORTED_FALLBACK }
+        assert fb_delivery[6] == .FileFallback { blob: doc_ref.clone(), reason: "" }
+        assert fb_notices.len() == 2
+        assert fb_notices[0].contains("screenshot.png")
+        assert fb_notices[0].contains("harness does not advertise image input")
+    }
+}
+
+test "parse_mentions preserves positions and does not mangle emails or punctuation" {
+    let input = "Email user@example.com, review @src/runtime/blobs.blood and (@plan.md): done."
+    let parts = parse_mentions(input)
+    assert parts == [
+        .Text("Email user@example.com, review "),
+        .Mention { path: "src/runtime/blobs.blood" },
+        .Text(" and ("),
+        .Mention { path: "plan.md" },
+        .Text("): done."),
+    ]
+    assert reconstruct_text(parts) == input
+
+    // Bare '@' and emails alone remain untouched text; Unicode text around mentions slices safely.
+    let email_only = "send to alice+dev@sub.example.org @ end"
+    assert parse_mentions(email_only) == [.Text(email_only)]
+    let unicode_in = "café @src/a.blood — @docs/b.md."
+    let unicode_parts = parse_mentions(unicode_in)
+    assert unicode_parts == [
+        .Text("café "),
+        .Mention { path: "src/a.blood" },
+        .Text(" — "),
+        .Mention { path: "docs/b.md" },
+        .Text("."),
+    ]
+    assert reconstruct_text(unicode_parts) == unicode_in
+    assert parse_mentions("").is_empty()
+}
+
+test "inspect_image and prepare_attachment handle multi-format, corrupt, and non-image blobs" {
+    let png = make_sample_png(5u32, 7u32)?
+    assert inspect_image(png, "image/png") == .Some(ImageInfo { width: 5u32, height: 7u32, format: "png" })
+    assert inspect_image(png, "text/plain") is .None
+
+    let bmp_img = image.Image { w: 2u32, h: 3u32, pixels: Vec.filled<u8>(24u64, 128u8) }
+    let bmp = image.bmp_encode(bmp_img)?
+    assert inspect_image(bmp, "image/bmp") == .Some(ImageInfo { width: 2u32, height: 3u32, format: "bmp" })
+
+    // Corrupt image bytes fail decode cleanly and fall back with an unreadable explanation.
+    let corrupt: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8]
+    assert inspect_image(corrupt, "image/png") is .None
+
+    let corrupt_ref = BlobRef {
+        digest: BlobDigest.from_bytes(corrupt),
+        size_bytes: corrupt.len(),
+        mime: "image/png",
+        filename: "broken.png",
+    }
+    let part = prepare_attachment(corrupt_ref, corrupt, true)
+    assert part == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNREADABLE_FALLBACK }
+
+    // Missing blob bytes in render_for_delivery produce a safe fallback + notice.
+    let empty_map: Map<BlobDigest, Vec<u8>> = Map.new<BlobDigest, Vec<u8>>()
+    let (rendered, notices) = render_for_delivery([.Attachment(corrupt_ref.clone())], empty_map, true)
+    assert rendered == [.FileFallback { blob: corrupt_ref, reason: BLOB_MISSING_FALLBACK }]
+    assert notices.len() == 1
+    assert notices[0].contains("broken.png")
+}
