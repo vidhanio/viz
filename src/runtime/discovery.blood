@@ -104,20 +104,12 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
     .Some(next)
 }
 
-fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64, steering: bool, options: [std.json.Value]) {
+fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version: u64, steering: bool, options: [std.json.Value]) {
     let updated: Option<viz.contract.HarnessSpec> = {
         let s = r.snapshot_view()
-        let sel = for t in s.catalog.threads {
-            if t.target == target { break t.next_selection.clone() }
-        } else {
-            viz.contract.AgentSelection {}
-        }
-        if s.agents.effective_harness(sel) is .Some(name) {
-            if s.agents.find_harness(name) is .Some(spec) {
-                merge_discovered_harness(spec, version, options, steering)
-            } else {
-                .None
-            }
+        let name = viz.contract.HarnessName { value: harness_name.clone() }
+        if s.agents.find_harness(name) is .Some(spec) {
+            merge_discovered_harness(spec, version, options, steering)
         } else {
             .None
         }

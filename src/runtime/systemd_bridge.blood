@@ -61,6 +61,8 @@ pub fn SystemdBridge.activated_fd(b: SystemdBridge) -> Option<i32> {
     }
 }
 
+priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64
+
 pub fn build_systemd_notify_command(events: Vec<systemd.NotifyEvent>) -> Option<std.sys.Command> {
     if events.is_empty() { return .None }
     let args: Vec<str> = []
@@ -80,6 +82,7 @@ pub fn build_systemd_notify_command(events: Vec<systemd.NotifyEvent>) -> Option<
     }
     let cmd = std.sys.command("systemd-notify")
     cmd.args = move args
+    cmd.timeout_ns = SYSTEMD_NOTIFY_TIMEOUT_NS
     .Some(move cmd)
 }
 

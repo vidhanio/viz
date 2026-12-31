@@ -82,6 +82,10 @@ priv struct PendingNoticeEvent {
     priv background: bool
 }
 
+priv const MAX_WORKER_STDERR_BYTES: u64 = 512
+priv const WORKER_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const MAX_WORKER_WRITE_BUF: u64 = acp.MAX_FRAME * 2
+
 // One child per thread. No task or descriptor belongs to the submitting peer.
 priv linear struct Worker {
     priv target: viz.contract.Target
@@ -118,18 +122,30 @@ priv linear struct Worker {
     priv steer_deadline: u64 = 0
     priv pending_steer_result: Option<(viz.contract.QueueId, viz.server.SteeringOutcome, str)> = .None
     priv stopping: bool = false
+    priv cancel_sent: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
     priv output: Vec<u8> = []
     priv offset: u64 = 0
+    priv write_deadline: u64 = 0
     priv stderr: str = ""
     priv deadline: u64 = 0
+}
+
+priv fn is_allowed_baseline_env(key: str) -> bool {
+    if key.starts_with("LC_") { return true }
+    match key {
+        "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM"
+        | "COLORTERM" | "TMPDIR" | "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR"
+        | "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE" => true
+        _ => false
+    }
 }
 
 priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> {
     let merged: Map<str, str> = Map.new<str, str>()
     for (key, value) in base {
-        if key != "VIZ_THREAD" {
+        if is_allowed_baseline_env(key) {
             merged.insert(key.clone(), value.clone())
         }
     }
@@ -146,6 +162,23 @@ priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overri
     }
     entries.push("VIZ_THREAD=${target.thread.value}")
     entries
+}
+
+priv fn append_rolling_tail(existing: str, chunk: str, max_bytes: u64) -> str {
+    let combined = existing.clone()
+    combined.push(chunk)
+    if combined.len() <= max_bytes { return combined }
+    let start = combined.len() - max_bytes
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1
+    }
+    combined[start..combined.len()].clone()
+}
+
+priv fn format_unknown_steer_note(other: str) -> str {
+    let raw = "steering returned unknown outcome ($other)"
+    if raw.len() <= viz.contract.MAX_QUEUE_NOTE { return raw }
+    raw[0..raw.floor_char_boundary(viz.contract.MAX_QUEUE_NOTE)].clone()
 }
 
 priv fn build_worker_env(target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
@@ -193,19 +226,128 @@ fn Worker.close(move w: Worker) needs { std.sys.Process } {
     child.abort()
 }
 
-fn Worker.queue(mut w: Worker, frame: str) fails { acp.Error } {
-    if w.offset != w.output.len() { fail .Busy }
-    w.output = std.bytes.of_str("$frame\n")
-    w.offset = 0
+struct WriteProgress {
+    priv output: Vec<u8> = []
+    priv offset: u64 = 0
+    priv deadline: u64 = 0
 }
 
-fn Worker.flush(mut w: Worker) fails { std.sys.IoError } {
-    if w.offset == w.output.len() { return }
+fn WriteProgress.has_pending(p: WriteProgress) -> bool {
+    p.offset < p.output.len()
+}
+
+fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) fails { acp.Error } {
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+    } else if p.offset > 0 {
+        p.output = p.output.slice(p.offset, p.output.len())
+        p.offset = 0
+    }
+    let bytes = std.bytes.of_str("$frame\n")
+    if p.output.len() + bytes.len() > MAX_WORKER_WRITE_BUF { fail .Busy }
+    for b in bytes { p.output.push(b) }
+}
+
+fn WriteProgress.on_write_result(mut p: WriteProgress, wrote: u64, now: u64) fails { acp.Error } {
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+        return
+    }
+    if p.deadline == 0 {
+        p.deadline = now + WORKER_WRITE_TIMEOUT_NS
+    }
+    if wrote == 0 {
+        if now > p.deadline { fail acp.Error.Transport }
+        return
+    }
+    p.offset += wrote
+    if p.offset == p.output.len() {
+        p.output.clear()
+        p.offset = 0
+        p.deadline = 0
+    } else {
+        p.deadline = now + WORKER_WRITE_TIMEOUT_NS
+    }
+}
+
+priv fn begin_stopping_deadline(mut stopping: bool, mut deadline: u64, now: u64) -> bool {
+    if !stopping {
+        stopping = true
+        deadline = now + std.time.seconds(5).ns.to_u64()
+        return true
+    }
+    false
+}
+
+priv fn respond_ticket_into_buffer(
+    mut protocol: acp.Client,
+    mut active_tickets: Vec<(viz.contract.QuestionId, acp.Ticket)>,
+    mut out: WriteProgress,
+    id: viz.contract.QuestionId,
+    val: viz.contract.AnswerValue,
+) -> bool fails { acp.Error } {
+    let found_idx: Option<u64> = .None
+    for i in 0..active_tickets.len() {
+        if active_tickets[i].0 == id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return false }
+    let ticket = active_tickets[idx].1.clone()
+    let reply: acp.Reply = match val {
+        .AllowOption(opt) => .Choose(acp.ChoiceId { value: opt.clone() })
+        .FormSubmit(fields) => .Submit(encode_form_fields_json(fields.view_of()))
+        .AcceptUrl => .AcceptUrl
+        .Decline => .Decline
+    }
+    let frame = protocol.respond(ticket, reply)?
+    out.enqueue(frame)?
+    let _removed = active_tickets.swap_remove(idx) catch { NotFound => return true }
+    true
+}
+
+fn Worker.queue(mut w: Worker, frame: str) fails { acp.Error } {
+    let wp = WriteProgress {
+        output: std.mem.replace(mut w.output, []),
+        offset: w.offset,
+        deadline: w.write_deadline,
+    }
+    let res = try wp.enqueue(frame)
+    w.output = move wp.output
+    w.offset = wp.offset
+    w.write_deadline = wp.deadline
+    res?
+}
+
+fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
+    if w.offset == w.output.len() {
+        w.output.clear()
+        w.offset = 0
+        w.write_deadline = 0
+        return
+    }
+    if w.write_deadline == 0 {
+        w.write_deadline = now + WORKER_WRITE_TIMEOUT_NS
+    }
     let count = w.child.write_some(w.output.view_of()[w.offset..w.output.len()]) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return
+        std.sys.IoError { kind: .WouldBlock, .. } => 0u64
         _ => ?
     }
-    w.offset += count
+    let wp = WriteProgress {
+        output: std.mem.replace(mut w.output, []),
+        offset: w.offset,
+        deadline: w.write_deadline,
+    }
+    let res = try wp.on_write_result(count, now)
+    w.output = move wp.output
+    w.offset = wp.offset
+    w.write_deadline = wp.deadline
+    res?
 }
 
 fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
@@ -216,8 +358,7 @@ fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
     }
     if n == 0 { return }
     let line = bytes.to_str() ?? "[invalid utf8]"
-    w.stderr.push(line)
-    if w.stderr.len() > 256 { w.stderr = w.stderr[0..w.stderr.floor_char_boundary(256)].clone() }
+    w.stderr = append_rolling_tail(w.stderr, line, MAX_WORKER_STDERR_BYTES)
 }
 
 fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
@@ -373,24 +514,16 @@ priv fn encode_form_fields_json(fields: [(str, str)]) -> str {
 }
 
 fn Worker.respond_question(mut w: Worker, id: viz.contract.QuestionId, val: viz.contract.AnswerValue) -> bool fails { acp.Error } {
-    let found: Option<acp.Ticket> = .None
-    for i in 0..w.active_tickets.len() {
-        if w.active_tickets[i].0 == id {
-            found = .Some(w.active_tickets[i].1.clone())
-            let .Ok(_) = try w.active_tickets.swap_remove(i) else { return false }
-            break
-        }
+    let wp = WriteProgress {
+        output: std.mem.replace(mut w.output, []),
+        offset: w.offset,
+        deadline: w.write_deadline,
     }
-    let .Some(ticket) = found else { return false }
-    let reply: acp.Reply = match val {
-        .AllowOption(opt) => .Choose(acp.ChoiceId { value: opt.clone() })
-        .FormSubmit(fields) => .Submit(encode_form_fields_json(fields.view_of()))
-        .AcceptUrl => .AcceptUrl
-        .Decline => .Decline
-    }
-    let frame = w.protocol.respond(ticket, reply)?
-    w.queue(frame)?
-    true
+    let res = try respond_ticket_into_buffer(mut w.protocol, mut w.active_tickets, mut wp, id, val)
+    w.output = move wp.output
+    w.offset = wp.offset
+    w.write_deadline = wp.deadline
+    res?
 }
 
 fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } {
@@ -505,6 +638,7 @@ fn Worker.begin(
     w.wire_blob_bytes = blob_bytes.clone()
     w.lost_session = false
     w.stopping = false
+    w.cancel_sent = false
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     if w.ready {
         w.send_wire_prompt()?
@@ -515,29 +649,30 @@ fn Worker.begin(
 }
 
 fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
-    // Reading one pipe can buffer bytes from its sibling. Consume already
-    // framed stdout before asking the process service for more input.
-    if w.frames.is_empty() { w.drain_errors()? }
-    w.flush()?
+    // Always pump stderr, stdin flush, and stdout together to prevent bidirectional
+    // pipe deadlocks when writing large prompts while the child writes stdout/stderr.
+    w.drain_errors()?
+    w.flush(now)?
     if w.steering is .Some((qid, _)) && now > w.steer_deadline {
         w.steering = .None
         w.pending_steer_result = .Some((qid, .Uncertain, "steering timed out; outcome unknown"))
     }
     if turn is .Some(t) {
-        if t.status == .Stopping && !w.stopping && w.offset == w.output.len() {
+        if t.status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
+            if w.request.is_none() { return .Some(.Cancelled) }
+        }
+        if w.stopping && !w.cancel_sent && w.offset == w.output.len() {
             let .Some(id) = w.request else { return .Some(.Cancelled) }
             let frame = w.protocol.cancel(id)?
             w.queue(frame)?
-            w.stopping = true
-            w.deadline = now + std.time.seconds(5).ns.to_u64()
-            w.flush()?
+            w.cancel_sent = true
+            w.flush(now)?
         }
         if (w.stopping || t.status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
         if t.status == .Accepted && w.request.is_some() && w.offset == w.output.len() {
             return .Some(.Started)
         }
     }
-    if w.offset != w.output.len() { return .None }
     let .Some(line) = w.line()? else { return .None }
     let received = try {
         w.protocol.receive(line)?
@@ -578,6 +713,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         }
         .Opened(session) => {
             w.binding = .Some(Binding {
+                harness: w.harness_name.clone(),
                 program: w.program.clone(), cwd: w.cwd.clone(),
                 version: protocol_number(w.version), session: session.clone(),
             })
@@ -631,7 +767,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                         if other == "missed" || other == "promptRequired" || other == "idle" {
                             w.pending_steer_result = .Some((qid, .Missed, viz.server.NOTE_MISSED))
                         } else {
-                            w.pending_steer_result = .Some((qid, .Uncertain, "steering returned unknown outcome ($other)"))
+                            w.pending_steer_result = .Some((qid, .Uncertain, format_unknown_steer_note(other)))
                         }
                     }
                 }
@@ -648,5 +784,6 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
         .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
+    w.flush(now)?
     .None
 }

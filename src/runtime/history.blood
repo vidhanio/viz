@@ -6,33 +6,6 @@ priv struct EntryBody {
     priv body: str
 }
 
-priv fn is_ascii_alnum(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-// Build a safe FTS5 query from ASCII alphanumeric tokens in `term`.
-// Each token is double-quoted with a trailing `*` prefix operator so reserved
-// keywords (OR/AND/NOT/NEAR), punctuation, and accented Unicode prefixes work
-// without syntax errors. The caller always pairs this with instr() for exact
-// case-insensitive substring matching.
-priv fn fts_query(term: str) -> Option<str> {
-    let out = ""
-    let i: u64 = 0
-    let len = term.len()
-    while i < len {
-        while i < len && !is_ascii_alnum(term.byte(i)) { i += 1 }
-        let start = i
-        while i < len && is_ascii_alnum(term.byte(i)) { i += 1 }
-        if i > start {
-            if !out.is_empty() { out.push(" ") }
-            out.push("\"")
-            out.push(term[start..i].clone())
-            out.push("\"*")
-        }
-    }
-    if out.is_empty() { .None } else { .Some(out) }
-}
-
 priv fn sync_catalog(
     mut tx: sql.Tx,
     cmd: viz.contract.Command,
@@ -287,15 +260,7 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
     let hits = if !term.is_empty() {
-        if fts_query(term) is .Some(fts) {
-            if thread != "0" {
-                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.thread=$thread AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            } else if project != "0" {
-                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.project=$project AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            } else {
-                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            }
-        } else if thread != "0" {
+        if thread != "0" {
             sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         } else if project != "0" {
             sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?

@@ -35,21 +35,185 @@ test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8
     assert (try trunc.finish()) is .Err(.Malformed)
 }
 
-test "merge_worker_env overlays custom env and preserves authoritative VIZ_THREAD" {
+test "merge_worker_env enforces safe baseline allowlist, overlays ep.env, and forces VIZ_THREAD" {
     let target = viz.contract.Target {
         project: viz.contract.Project { value: 1 },
         thread: viz.contract.Thread { value: 42 },
     }
     let entries = merge_worker_env(
-        [("KEEP", "1"), ("OVERRIDE", "old"), ("VIZ_THREAD", "999")],
+        [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/alice"),
+            ("USER", "alice"),
+            ("LOGNAME", "alice"),
+            ("SHELL", "/bin/sh"),
+            ("LANG", "C.UTF-8"),
+            ("LC_ALL", "C.UTF-8"),
+            ("LC_CTYPE", "en_US.UTF-8"),
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TMPDIR", "/tmp"),
+            ("XDG_CACHE_HOME", "/home/alice/.cache"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
+            ("NIX_SSL_CERT_FILE", "/nix/cert.pem"),
+            ("VIZ_STATE", "/secret/state"),
+            ("VIZ_CONFIG", "/secret/config.toml"),
+            ("NOTIFY_SOCKET", "/run/systemd/notify"),
+            ("LISTEN_PID", "1234"),
+            ("LISTEN_FDS", "1"),
+            ("LISTEN_FDNAMES", "viz"),
+            ("WATCHDOG_USEC", "30000000"),
+            ("WATCHDOG_PID", "1234"),
+            ("DISCORD_TOKEN", "discord-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-ambient"),
+            ("UNRELATED_SECRET", "do-not-leak"),
+            ("VIZ_THREAD", "999"),
+        ],
         target,
-        [("OVERRIDE", "new"), ("ADDED", "yes"), ("VIZ_THREAD", "777")],
+        [("TERM", "dumb"), ("HARNESS_TOKEN", "explicit-ok"), ("VIZ_THREAD", "777")],
     )
-    assert entries.contains("KEEP=1")
-    assert entries.contains("OVERRIDE=new")
-    assert !entries.contains("OVERRIDE=old")
-    assert entries.contains("ADDED=yes")
+    assert entries.contains("PATH=/usr/bin")
+    assert entries.contains("HOME=/home/alice")
+    assert entries.contains("USER=alice")
+    assert entries.contains("LOGNAME=alice")
+    assert entries.contains("SHELL=/bin/sh")
+    assert entries.contains("LANG=C.UTF-8")
+    assert entries.contains("LC_ALL=C.UTF-8")
+    assert entries.contains("LC_CTYPE=en_US.UTF-8")
+    assert entries.contains("TERM=dumb")
+    assert !entries.contains("TERM=xterm-256color")
+    assert entries.contains("COLORTERM=truecolor")
+    assert entries.contains("TMPDIR=/tmp")
+    assert entries.contains("XDG_CACHE_HOME=/home/alice/.cache")
+    assert entries.contains("XDG_RUNTIME_DIR=/run/user/1000")
+    assert entries.contains("SSL_CERT_FILE=/etc/ssl/cert.pem")
+    assert entries.contains("NIX_SSL_CERT_FILE=/nix/cert.pem")
+    assert entries.contains("HARNESS_TOKEN=explicit-ok")
     assert entries.contains("VIZ_THREAD=42")
+
+    assert !entries.contains("VIZ_STATE=/secret/state")
+    assert !entries.contains("VIZ_CONFIG=/secret/config.toml")
+    assert !entries.contains("NOTIFY_SOCKET=/run/systemd/notify")
+    assert !entries.contains("LISTEN_PID=1234")
+    assert !entries.contains("LISTEN_FDS=1")
+    assert !entries.contains("LISTEN_FDNAMES=viz")
+    assert !entries.contains("WATCHDOG_USEC=30000000")
+    assert !entries.contains("WATCHDOG_PID=1234")
+    assert !entries.contains("DISCORD_TOKEN=discord-secret")
+    assert !entries.contains("ANTHROPIC_API_KEY=sk-ant-ambient")
+    assert !entries.contains("UNRELATED_SECRET=do-not-leak")
     assert !entries.contains("VIZ_THREAD=999")
     assert !entries.contains("VIZ_THREAD=777")
+}
+
+test "format_unknown_steer_note truncates to MAX_QUEUE_NOTE on UTF-8 char boundary" {
+    let short_note = format_unknown_steer_note("deferred")
+    assert short_note == "steering returned unknown outcome (deferred)"
+    assert short_note.len() <= viz.contract.MAX_QUEUE_NOTE
+
+    let long_ascii = ""
+    for _ in 0..400 { long_ascii.push("x") }
+    let trunc_ascii = format_unknown_steer_note(long_ascii)
+    assert trunc_ascii.len() == viz.contract.MAX_QUEUE_NOTE
+
+    let long_utf8 = ""
+    for _ in 0..120 { long_utf8.push("é") }
+    let trunc_utf8 = format_unknown_steer_note(long_utf8)
+    assert trunc_utf8.len() <= viz.contract.MAX_QUEUE_NOTE
+    assert trunc_utf8.len() >= viz.contract.MAX_QUEUE_NOTE - 3
+    let chars: u64 = 0
+    for _ in trunc_utf8.chars() { chars += 1 }
+    assert chars > 0
+}
+
+test "append_rolling_tail retains last 512 bytes on valid UTF-8 boundary" {
+    let banner = ""
+    for _ in 0..600 { banner.push("A") }
+    let out = append_rolling_tail("", banner, MAX_WORKER_STDERR_BYTES)
+    assert out.len() == MAX_WORKER_STDERR_BYTES
+    let out2 = append_rolling_tail(out, "FATAL: crash at end", MAX_WORKER_STDERR_BYTES)
+    assert out2.len() == MAX_WORKER_STDERR_BYTES
+    assert out2.ends_with("FATAL: crash at end")
+
+    let utf8_prefix = ""
+    for _ in 0..200 { utf8_prefix.push("🔥") }
+    let out3 = append_rolling_tail("", utf8_prefix, MAX_WORKER_STDERR_BYTES)
+    assert out3.len() <= MAX_WORKER_STDERR_BYTES
+    assert out3.ends_with("🔥")
+    let out4 = append_rolling_tail(out3, "tail-é", MAX_WORKER_STDERR_BYTES)
+    assert out4.len() <= MAX_WORKER_STDERR_BYTES
+    assert out4.ends_with("tail-é")
+}
+
+test "WriteProgress enforces write-stall timeout, resets deadline on progress, and appends without Busy deadlock" {
+    let wp = WriteProgress {}
+    wp.enqueue("{\"id\":1}")?
+    assert wp.has_pending()
+    let t0: u64 = 1_000_000_000u64
+
+    // Stalled WouldBlock/0-byte write arms deadline at t0 + WORKER_WRITE_TIMEOUT_NS.
+    wp.on_write_result(0u64, t0)?
+    assert wp.deadline == t0 + WORKER_WRITE_TIMEOUT_NS
+    // Still within timeout: does not fail.
+    wp.on_write_result(0u64, t0 + WORKER_WRITE_TIMEOUT_NS)?
+
+    // Making partial progress advances offset and refreshes the write deadline.
+    let t1 = t0 + 2_000_000_000u64
+    wp.on_write_result(3u64, t1)?
+    assert wp.offset == 3u64
+    assert wp.deadline == t1 + WORKER_WRITE_TIMEOUT_NS
+
+    // Appending a second frame while first is partially flushed succeeds without Busy deadlock.
+    wp.enqueue("{\"id\":2}")?
+    assert wp.offset == 0u64
+    assert wp.has_pending()
+
+    // Exceeding the write deadline with 0 progress fails acp.Error.Transport.
+    assert (try wp.on_write_result(0u64, t1 + WORKER_WRITE_TIMEOUT_NS + 1u64)) is .Err(acp.Error.Transport)
+
+    // Draining all remaining bytes clears buffer and deadline.
+    let rem = wp.output.len() - wp.offset
+    wp.on_write_result(rem, t1 + 1_000u64)?
+    assert !wp.has_pending()
+    assert wp.deadline == 0u64
+}
+
+test "begin_stopping_deadline arms 5s kill deadline immediately regardless of buffered output" {
+    let stopping = false
+    let deadline: u64 = 0u64
+    let t0: u64 = 10_000_000_000u64
+    assert begin_stopping_deadline(mut stopping, mut deadline, t0)
+    assert stopping
+    assert deadline == t0 + 5_000_000_000u64
+    // Subsequent polls do not push out the kill deadline.
+    assert !begin_stopping_deadline(mut stopping, mut deadline, t0 + 3_000_000_000u64)
+    assert deadline == t0 + 5_000_000_000u64
+}
+
+test "respond_ticket_into_buffer removes active_tickets only after protocol.respond and queue succeed" {
+    let client = acp.Client.new()
+    let _ = client.initialize(.V2)?
+    let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{\"prompt\":{}}}}}")?
+    let _ = client.open("/work", .None)?
+    let _ = client.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+    let _ = client.prompt("hi")?
+    let asked = client.receive("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"title\":\"Run tests?\",\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}}")?
+    let .Asked(inq) = asked else {
+        assert false
+        return
+    }
+    let qid = viz.contract.QuestionId { value: 1 }
+    let tickets: Vec<(viz.contract.QuestionId, acp.Ticket)> = [(qid, inq.ticket)]
+    let out = WriteProgress {}
+
+    // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets!
+    assert (try respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("nope"))).is_err()
+    assert tickets.len() == 1
+    assert !out.has_pending()
+
+    // Valid option succeeds -> frame queued AND ticket removed from active_tickets!
+    assert respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("yes"))?
+    assert tickets.is_empty()
+    assert out.has_pending()
 }

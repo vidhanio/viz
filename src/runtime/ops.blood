@@ -7,6 +7,7 @@ namespace viz.runtime
 pub const LOG_REDACTED: str = "[REDACTED]"
 
 priv const OPS_MAX_CONFIG_BYTES: u64 = 65_536u64
+priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
 
 // ---------------------------------------------------------------------------
 // 1. Live Config Reloader
@@ -175,13 +176,20 @@ pub fn RedactionFilter.is_forbidden_key(key: str) -> bool {
     if lower.is_empty() { return false }
     if lower.contains("prompt") || lower.contains("answer") || lower.contains("secret")
         || lower.contains("token") || lower.contains("password") || lower.contains("passwd")
-        || lower.contains("api_key") || lower.contains("apikey") || lower.contains("authorization")
-        || lower.contains("credential") || lower.contains("private_key") || lower.contains("cookie")
+        || lower.contains("api_key") || lower.contains("api-key") || lower.contains("apikey")
+        || lower.contains("private_key") || lower.contains("private-key")
+        || lower.contains("authorization") || lower.contains("auth") || lower.contains("bearer")
+        || lower.contains("oauth") || lower.contains("jwt")
+        || lower.contains("credential") || lower.contains("cookie")
+        || lower.contains("assistant_text") || lower.contains("assistant-text")
+        || lower.contains("user_message") || lower.contains("user-message")
+        || lower.contains("request_body") || lower.contains("request-body")
     {
         return true
     }
     match lower {
-        "reply" | "response" | "completion" | "assistant" | "transcript" | "message_body" | "content" | "body" => true
+        "reply" | "response" | "completion" | "assistant" | "transcript"
+        | "message_body" | "message-body" | "content" | "body" => true
         _ => false
     }
 }
@@ -403,23 +411,99 @@ priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.contract.T
     LogRecord { timestamp, level, thread_id, component, event, detail }
 }
 
-priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.contract.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
-    if limit == 0u64 { return [] }
-    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail .Io }
-    if !exists { return [] }
-    let raw = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail .Io
-        std.Malformed { .. } => fail .InvalidRecord
+priv fn ops_read_log_tail_bytes(path: str, max_bytes: u64) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } fails { LogError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => fail .Io
     }
+    let read_res: Result<(Vec<u8>, bool), LogError> = try {
+        let st = std.sys.Fs.stat_fd(fd) catch { _ => fail LogError.Io }
+        if st.kind != .File { fail LogError.InvalidPath }
+        if st.len == 0u64 || max_bytes == 0u64 {
+            ([], false)
+        } else {
+            let truncated_head = st.len > max_bytes
+            let offset = if truncated_head { st.len - max_bytes } else { 0u64 }
+            let want = st.len - offset
+            let buf = std.bytes.Bytes.with_capacity(want)
+            let got: u64 = 0u64
+            while got < want {
+                let n = std.sys.Fs.read_at(fd, offset + got, want - got, mut buf) catch { _ => fail LogError.Io }
+                if n == 0u64 { break }
+                got += n
+            }
+            (std.bytes.Bytes.into_vec(move buf), truncated_head)
+        }
+    }
+    let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
+    let data = read_res?
+    if !close_ok { fail .Io }
+    .Some(data)
+}
+
+priv fn ops_read_log_file_bounded(
+    path: str,
+    fallback_thread: Option<viz.contract.Thread>,
+    limit: u64,
+    max_bytes: u64,
+) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    if limit == 0u64 { return [] }
+    let .Some((raw_bytes, truncated_head)) = ops_read_log_tail_bytes(path, max_bytes)? else { return [] }
+    if raw_bytes.is_empty() { return [] }
+
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0u64
+    for i in 0..raw_bytes.len() {
+        if raw_bytes[i] == '\n' {
+            spans.push((start, i))
+            start = i + 1u64
+        }
+    }
+    if start < raw_bytes.len() {
+        spans.push((start, raw_bytes.len()))
+    }
+
+    let first_idx: u64 = if truncated_head { 1u64 } else { 0u64 }
+    let last_nonempty: Option<u64> = .None
+    for i in first_idx..spans.len() {
+        let (a, b) = spans[i]
+        let has_non_ws = for k in a..b {
+            let ch = raw_bytes[k]
+            if ch != ' ' && ch != '\t' && ch != '\r' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_non_ws { last_nonempty = .Some(i) }
+    }
+
     let all: Vec<LogRecord> = []
-    for line in raw.lines() {
-        let trimmed = line.trim()
-        if !trimmed.is_empty() { all.push(ops_parse_jsonl_record(trimmed, fallback_thread)?) }
+    for i in first_idx..spans.len() {
+        let (a, b) = spans[i]
+        if a >= b { continue }
+        let is_last = last_nonempty == .Some(i)
+        let line_slice = raw_bytes.view_of()[a..b]
+        let .Ok(line_str) = try std.text.from_utf8_slice(line_slice) else {
+            if is_last { break }
+            fail .InvalidRecord
+        }
+        let trimmed = line_str.trim()
+        if trimmed.is_empty() { continue }
+        match try ops_parse_jsonl_record(trimmed, fallback_thread) {
+            .Ok(rec) => all.push(rec)
+            .Err(err) => {
+                if is_last { break }
+                fail err
+            }
+        }
     }
     if all.len() <= limit { return all }
     all.slice(all.len() - limit, all.len())
+}
+
+priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.contract.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    ops_read_log_file_bounded(path, fallback_thread, limit, OPS_MAX_LOG_READ_BYTES)?
 }
 
 /// Offline reader for `<state_dir>/logs/thread-<N>.jsonl`; works with the server down and

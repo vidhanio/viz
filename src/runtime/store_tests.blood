@@ -234,11 +234,12 @@ priv fn find_test_entries(store: Store, scope: viz.contract.Target, term: str) -
     read_history(store.state.snapshot_view(), viz.contract.Query { scope, term: term.clone(), limit: 10 })?.entries
 }
 
-test "relational STRICT v9 tables hydrate directly, track receipts and retired IDs without JSON" {
+test "relational STRICT v10 tables hydrate directly, track receipts and retired IDs without JSON" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 9)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 10)
+        assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql"SELECT name FROM projects WHERE id='1' AND deleted=0".scalar<str>()? == "local")
 
         let p_cmd = viz.contract.Command {
@@ -362,7 +363,7 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         let p2 = prepare(store, c2, viz.contract.Timestamp { value: 2 })?
         assert(submit(mut store, move p2, .None)?.result is .Accepted(_))
 
-        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }, intent: .Send("alpha foo-bar %_ \"quotes\" foo*bar café") }
+        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }, intent: .Send("alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar") }
         let sp1 = prepare(store, s1, viz.contract.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1, .None)?.result is .Accepted(_))
         let o1 = viz.server.Finished { machine, target: t1, id: s1.id }
@@ -392,6 +393,10 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(find_test_entries(store, all, "foo*bar")?.len() == 1)
         assert(find_test_entries(store, all, "\"quotes\"")?.len() == 1)
         assert(find_test_entries(store, all, "café")?.len() == 1)
+        assert(find_test_entries(store, all, "résumé")?.len() == 1)
+        assert(find_test_entries(store, all, "naïve")?.len() == 1)
+        assert(find_test_entries(store, all, "bar")?.len() == 1)
+        assert(find_test_entries(store, all, "oob")?.len() == 1)
         assert(find_test_entries(store, all, "stream banana")?.len() == 1)
         assert(find_test_entries(store, all, "signal 9")?.len() == 1)
         assert(find_test_entries(store, all, "%_")?.len() == 2)
@@ -646,5 +651,274 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         assert(reopened.state.commit_delivery(move cancel_plan))
         assert(reopened.state.snapshot_view().questions.is_empty())
         assert(sql"SELECT COUNT(*) FROM questions WHERE status='cancelled'".scalar<u64>()? == 2)
+    }
+}
+
+test "open_store enables PRAGMA foreign_keys = ON and rejects oversized cwd before creating schema" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 21 }
+        let too_long = ""
+        for _ in 0..1025 { too_long.push("a") }
+        assert((try open_store(false, machine, too_long)) is .Err(.Usage))
+        assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 0)
+
+        let _store = open_store(false, machine, "/work")?
+        assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
+        // Foreign key enforcement rejects orphan thread referencing non-existent project.
+        assert((try sql"INSERT INTO threads(id, project_id, title) VALUES('99', '99999', 'Orphan')".exec()).is_err())
+        // Foreign key enforcement rejects attachment_ref referencing missing blob digest.
+        assert((try sql"INSERT INTO attachment_refs(scope, owner_id, ord, position, digest) VALUES('turn', 1, 0, 0, '0000000000000000000000000000000000000000000000000000000000000000')".exec()).is_err())
+    }
+}
+
+test "hydration orders projects and threads numerically by CAST(id AS INTEGER) ASC" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 22 }
+        let store = open_store(false, machine, "/work")?
+        let seq: u64 = 1
+        // Create 11 additional threads (IDs 1..11 so '10' and '11' sort before '2' lexicographically).
+        for i in 1..12 {
+            assert(send_test_cmd(mut store, machine, seq, 1, 0, .StartThread("T$i", .None))?.result is .Accepted(_))
+            seq += 1
+        }
+        // Create 10 additional projects (IDs 2..11; each also creates a lead thread).
+        for i in 2..12 {
+            assert(send_test_cmd(mut store, machine, seq, 0, 0, .NewProject("P$i", "/p$i"))?.result is .Accepted(_))
+            seq += 1
+        }
+        let reopened = open_store(true, machine, "")?
+        let orig_p = store.state.snapshot_view().catalog.projects
+        let re_p = reopened.state.snapshot_view().catalog.projects
+        assert(orig_p.len() == re_p.len())
+        for i in 0..orig_p.len() {
+            assert(re_p[i].id == orig_p[i].id)
+            if i > 0 { assert(re_p[i].id.value > re_p[i - 1].id.value) }
+        }
+        let orig_t = store.state.snapshot_view().catalog.threads
+        let re_t = reopened.state.snapshot_view().catalog.threads
+        assert(orig_t.len() == re_t.len())
+        for i in 0..orig_t.len() {
+            assert(re_t[i].target.thread == orig_t[i].target.thread)
+            if i > 0 { assert(re_t[i].target.thread.value > re_t[i - 1].target.thread.value) }
+        }
+    }
+}
+
+test "sessions key by harness_name so harnesses sharing npx never hijack each other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 23 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, 1, 1, .StartThread("SharedRunner", .None))?.result is .Accepted(_))
+
+        let b_claude = Binding {
+            harness: "claude",
+            program: "npx",
+            cwd: "/work",
+            version: 2,
+            session: acp.SessionId { value: "sid-claude" },
+        }
+        let b_codex = Binding {
+            harness: "codex",
+            program: "npx",
+            cwd: "/work",
+            version: 2,
+            session: acp.SessionId { value: "sid-codex" },
+        }
+        sql.tx_write(|mut tx: sql.Tx| {
+            save_session(mut tx, t1, b_claude, 10)?
+            save_session(mut tx, t1, b_codex, 20)?
+        })?
+
+        let .Some(got_claude) = previous(t1, "claude", "/work")? else { assert(false); return }
+        let .Some(got_codex) = previous(t1, "codex", "/work")? else { assert(false); return }
+        assert(got_claude.session.value == "sid-claude")
+        assert(got_claude.program == "npx")
+        assert(got_codex.session.value == "sid-codex")
+        assert(got_codex.program == "npx")
+        assert(latest_session_harness(t1, "claude")? == .Some("codex"))
+        assert(latest_session_harness(t1, "codex")? == .Some("claude"))
+        delete_session(t1, "claude")?
+        assert(previous(t1, "claude", "/work")?.is_none())
+        assert(previous(t1, "codex", "/work")?.is_some())
+    }
+}
+
+test "attachment slot metadata is canonicalized from SQLite blobs before persist and commit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 24 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, 1, 1, .StartThread("BlobCanon", .None))?.result is .Accepted(_))
+
+        let digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("hello world!"))
+        let canonical = save_blob_metadata(viz.contract.BlobRef {
+            digest: digest.clone(),
+            size_bytes: 12,
+            mime: "text/plain",
+            filename: "note.txt",
+        }, viz.contract.Timestamp { value: 100 })?
+
+        let spoofed = viz.contract.BlobRef {
+            digest: digest.clone(),
+            size_bytes: 999_999,
+            mime: "application/x-evil",
+            filename: "spoofed.exe",
+        }
+        let send_cmd = viz.contract.Command {
+            machine, target: t1,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 2 },
+            intent: .SendAttached {
+                prompt: "check spoof",
+                attachments: [viz.contract.AttachmentSlot { position: 0, blob: spoofed.clone() }],
+            },
+        }
+        let proposal = prepare(store, send_cmd, viz.contract.Timestamp { value: 101 })?
+        let reply = submit(mut store, move proposal, .None)?
+        assert(reply.result is .Accepted(_))
+        assert(store.state.snapshot_view().turns.len() == 1)
+        assert(store.state.snapshot_view().turns[0].attachments[0].blob == canonical)
+        assert(sql"SELECT size_bytes FROM receipt_attachments WHERE receipt_sequence='2'".scalar<u64>()? == 12)
+        assert(sql"SELECT mime FROM receipt_attachments WHERE receipt_sequence='2'".scalar<str>()? == "text/plain")
+        assert(sql"SELECT filename FROM receipt_attachments WHERE receipt_sequence='2'".scalar<str>()? == "note.txt")
+
+        let q_cmd = viz.contract.Command {
+            machine, target: t1,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 3 },
+            intent: .QueueAttached {
+                prompt: "queued spoof",
+                attachments: [viz.contract.AttachmentSlot { position: 3, blob: spoofed }],
+            },
+        }
+        let q_prop = prepare(store, q_cmd, viz.contract.Timestamp { value: 102 })?
+        assert(submit(mut store, move q_prop, .None)?.result is .Accepted(_))
+        assert(store.state.snapshot_view().queue[0].attachments[0].blob == canonical)
+
+        let reopened = open_store(true, machine, "")?
+        assert(reopened.state.snapshot_view().turns[0].attachments[0].blob == canonical)
+        assert(reopened.state.snapshot_view().queue[0].attachments[0].blob == canonical)
+    }
+}
+
+test "undrained pending_wakeups survive crash before drain and deliver once after restart" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 25 }
+        let store = open_store(false, machine, "/work")?
+        let parent = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let child = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let watcher = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+        let ts = viz.contract.Timestamp { value: 500 }
+
+        assert(send_test_cmd(mut store, machine, 1, 1, 1, .StartThread("Parent", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, 1, 2, .StartThread("Child", .Some(parent.thread)))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 3, 1, 3, .StartThread("Watcher", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, 1, 3, .AddWatch { mode: .Any, targets: [child] })?.result is .Accepted(_))
+
+        let send_child = viz.contract.Command {
+            machine, target: child,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 },
+            intent: .Send("do work"),
+        }
+        let sp = prepare(store, send_child, ts)?
+        assert(submit(mut store, move sp, .None)?.result is .Accepted(_))
+        let owner = viz.server.Finished { machine, target: child, id: send_child.id }
+        let ap = store.state.plan_attempt(send_child.id)?
+        assert(write_store(store, .Delivery(child, send_child.id, .Attempted, "", .None, .None, false, false, .None), ap.version(), .None)?)
+        assert(store.state.commit_delivery(move ap))
+        let stp = store.state.plan_advance(owner, .Started, ts)?
+        assert(write_store(store, .Delivery(child, send_child.id, .Started, "", .None, .None, false, false, .None), stp.version(), .None)?)
+        assert(store.state.commit_delivery(move stp))
+        let dp = store.state.plan_advance(owner, .Completed, ts)?
+        assert(write_store(store, .Delivery(child, send_child.id, .Done, "", .None, dp.queue_snapshot(), dp.halts_target(), dp.cancels_thread_questions(), dp.updated_watches()), dp.version(), .None)?)
+        assert(store.state.commit_delivery(move dp))
+
+        // Crash happens BEFORE drain_store_wakeups: pending_wakeups holds both parent and watcher wakeups!
+        assert(sql"SELECT COUNT(*) FROM pending_wakeups".scalar<u64>()? == 2)
+        assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 0)
+
+        // Reboot directly from SQLite and drain recovered wakeups.
+        let reopened = open_store(true, machine, "")?
+        assert(drain_store_wakeups(mut reopened, viz.contract.Timestamp { value: 600 })? == 2)
+        assert(sql"SELECT COUNT(*) FROM pending_wakeups".scalar<u64>()? == 0)
+        assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 2)
+
+        let parent_turns = reopened.state.snapshot_view().turns.filter { t => t.target == parent }
+        let watcher_turns = reopened.state.snapshot_view().turns.filter { t => t.target == watcher }
+        assert(parent_turns.len() == 1 && parent_turns[0].prompt.contains("Thread 2 completed"))
+        assert(watcher_turns.len() == 1 && watcher_turns[0].prompt.contains("Thread 2 completed"))
+
+        // Second restart drains 0 duplicate wakeups.
+        let reopened2 = open_store(true, machine, "")?
+        assert(drain_store_wakeups(mut reopened2, viz.contract.Timestamp { value: 700 })? == 0)
+    }
+}
+
+test "tick_store_timers skips queue-full blocked timer instead of starving other threads" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 26 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let zones = Map.new<str, time.TimeZone>()
+
+        assert(send_test_cmd(mut store, machine, 1, 1, 1, .StartThread("Busy", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, 1, 2, .StartThread("Idle", .None))?.result is .Accepted(_))
+
+        // Put a pending turn on t1 and fill the global queue to MAX_QUEUE so t1's timer cannot enqueue.
+        assert(send_test_cmd(mut store, machine, 3, 1, 1, .Send("busy"))?.result is .Accepted(_))
+        let seq: u64 = 4
+        for i in 0..viz.contract.MAX_QUEUE {
+            assert(send_test_cmd(mut store, machine, seq, 1, 1, .Queue("q$i"))?.result is .Accepted(_))
+            seq += 1
+        }
+        assert(store.state.snapshot_view().queue.len() == viz.contract.MAX_QUEUE)
+
+        // Schedule earlier timer on blocked t1 (due=100) and later timer on idle t2 (due=101).
+        assert(send_test_cmd(mut store, machine, seq, 1, 1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
+        seq += 1
+        assert(send_test_cmd(mut store, machine, seq, 1, 2, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
+
+        // Tick at t=200: t1's timer is skipped (preserved for retry) while t2's timer fires cleanly!
+        let fired = tick_store_timers(mut store, viz.contract.Timestamp { value: 200 }, mut zones)?
+        assert(fired == 1)
+        let t2_turns = store.state.snapshot_view().turns.filter { t => t.target == t2 }
+        assert(t2_turns.len() == 1 && t2_turns[0].prompt == "ready timer")
+        // Blocked t1 timer is still retained in both SQLite and TimerBook.
+        assert(store.timers.len() == 1)
+        assert(store.state.snapshot_view().timers.len() == 1)
+        assert(store.state.snapshot_view().timers[0].target == t1)
+    }
+}
+
+@tag("host")
+test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-order-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let blob_dir = dir.join("blobs")?
+        let machine = viz.contract.Machine { value: 1 }
+
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let store = open_store(lock.existed, machine, "/work")?
+            let blobs = BlobStore.with_defaults(blob_dir)
+            let raw = std.bytes.of_str("orphan payload")
+            let .BlobStored(info) = handle_put_blob(blobs, raw.view_of(), "orphan.txt", .None, viz.contract.Timestamp { value: 10 })? else {
+                assert(false)
+                return
+            }
+            // Remove the file manually beforehand -> DB row is still deleted cleanly (no NotFound failure)
+            // and DB never retains a dangling row pointing to a missing file.
+            std.sys.Fs.remove(blobs.blob_path(info.digest)?)?
+            let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 10u64, viz.contract.Timestamp { value: 100 })? else {
+                assert(false)
+                return
+            }
+            assert(removed == 1)
+            assert(retained == 0)
+            assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 0)
+        }
     }
 }

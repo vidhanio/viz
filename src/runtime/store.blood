@@ -1,9 +1,27 @@
 namespace viz.runtime
 
+priv struct RecoveredWakeupItem {
+    priv key: viz.server.WakeupKey
+    priv summary: str
+}
+
+priv struct RecoveredWakeupBatch {
+    priv subscriber: viz.contract.Target
+    priv items: Vec<RecoveredWakeupItem>
+}
+
+priv struct PendingWakeupDraft {
+    priv key: viz.server.WakeupKey
+    priv watch_id: Option<viz.contract.SubscriptionId>
+    priv summary: str
+    priv created_at: u64
+}
+
 priv struct Store {
     priv instance: viz.contract.StoreId
     priv state: viz.server.State
     priv timers: TimerBook
+    priv recovered_wakeups: Vec<RecoveredWakeupBatch> = []
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -11,7 +29,9 @@ priv fn migrations() -> Vec<sql.Migration> {
 }
 
 priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+    if !existed && cwd.len() > 1024 { fail .Usage }
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     if existed {
         // Check head format and machine BEFORE calling sql.migrate so we never
         // mutate an existing unversioned, incompatible, or foreign database.
@@ -20,7 +40,6 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
         let _ = sql.migrate(migrations().view_of())?
         return hydrate_store(head, machine, agents)?
     }
-    if cwd.len() > 1024 { fail .Usage }
     let state = viz.server.State.new(machine, cwd)
     state.set_agent_catalog(agents)
     let _ = sql.migrate(migrations().view_of())?
@@ -28,8 +47,10 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
-    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1)".exec()?
-    let _ = sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)".exec()?
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1)")?
+        let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)")?
+    })?
     Store { instance, state, timers: TimerBook.new() }
 }
 
@@ -69,6 +90,7 @@ priv enum Write {
     CancelAllPendingQuestions
     FireTimer(viz.server.FireTimerEffect)
     DeliverWakeup(viz.server.DeliverWakeupEffect)
+    DeliverRecoveredWakeup(CommandPersist, Vec<viz.server.WakeupKey>)
 }
 
 @derive(sql.Row)
@@ -118,48 +140,80 @@ priv fn load_blob_metadata(digest: viz.contract.BlobDigest) -> Option<viz.contra
     })
 }
 
-priv fn blobs_exist_in_db(cmd: viz.contract.Command) -> bool needs { sql.Db } {
-    let attachments: Vec<viz.contract.AttachmentSlot> = match cmd.intent {
-        .SendAttached { attachments: atts, .. } => atts
-        .QueueAttached { attachments: atts, .. } => atts
-        _ => return true
-    }
+priv fn canonicalize_attachments(attachments: [viz.contract.AttachmentSlot]) -> Option<Vec<viz.contract.AttachmentSlot>> needs { sql.Db } {
+    let out: Vec<viz.contract.AttachmentSlot> = Vec.with_capacity(attachments.len)
     for slot in attachments {
-        if !slot.blob.digest.is_valid() { return false }
-        let d = slot.blob.digest.value
-        let .Ok(count) = try sql"SELECT COUNT(*) FROM blobs WHERE digest=$d".scalar<u64>() else { return false }
-        if count == 0 { return false }
+        if !slot.blob.digest.is_valid() { return .None }
+        let .Ok(meta_opt) = try load_blob_metadata(slot.blob.digest) else { return .None }
+        let .Some(canonical_blob) = meta_opt else { return .None }
+        out.push(viz.contract.AttachmentSlot {
+            position: slot.position,
+            blob: canonical_blob,
+        })
     }
-    true
+    .Some(out)
 }
 
-priv fn load_all_blob_created_times() -> Map<viz.contract.BlobDigest, viz.contract.Timestamp> needs { sql.Db } fails { sql.Error } {
-    let times = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
-    for row in (sql"SELECT digest, size, mime, filename, created_at FROM blobs".query_as<BlobMetaRow>()?) {
-        if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
-            times.insert(move d, viz.contract.Timestamp { value: row.created_at })
+priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.Command, bool) needs { sql.Db } {
+    match cmd.intent {
+        .SendAttached { prompt, attachments } => match canonicalize_attachments(attachments.view_of()) {
+            .Some(canon) => (viz.contract.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                target: cmd.target,
+                intent: .SendAttached { prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
         }
+        .QueueAttached { prompt, attachments } => match canonicalize_attachments(attachments.view_of()) {
+            .Some(canon) => (viz.contract.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                target: cmd.target,
+                intent: .QueueAttached { prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
+        }
+        _ => (cmd.clone(), true)
     }
-    times
 }
 
-priv fn load_referenced_digests_from_db() -> Set<viz.contract.BlobDigest> needs { sql.Db } fails { sql.Error } {
-    let refs = Set.new<viz.contract.BlobDigest>()
-    for row in (sql"SELECT DISTINCT digest FROM attachment_refs".query_as<DigestRow>()?) {
-        if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
-            let _ = refs.insert(move d)
-        }
-    }
-    refs
+priv fn blobs_exist_in_db(cmd: viz.contract.Command) -> bool needs { sql.Db } {
+    let (_, ok) = canonicalize_command_blobs(cmd)
+    ok
 }
 
-priv fn delete_blob_metadata_rows(digests: [viz.contract.BlobDigest]) -> u64 needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> u64 {
-        for d in digests {
-            let dv = d.value
-            let _ = tx.exec(sql"DELETE FROM blobs WHERE digest=$dv AND NOT EXISTS (SELECT 1 FROM attachment_refs WHERE digest=$dv)")?
+// Deletes eligible unreferenced rows from SQLite `blobs` inside a single write
+// transaction FIRST, returning `(deleted_digests, remaining_count)` so the caller
+// can unlink files from disk afterward without ever leaving dangling DB rows.
+priv fn delete_eligible_unreferenced_blobs(
+    in_mem_refs: Set<viz.contract.BlobDigest>,
+    retention_ns: u64,
+    now: viz.contract.Timestamp,
+) -> (Vec<viz.contract.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (Vec<viz.contract.BlobDigest>, u64) {
+        let referenced = in_mem_refs.clone()
+        for row in (tx.query_as<DigestRow>(sql"SELECT DISTINCT digest FROM attachment_refs")?) {
+            if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
+                let _ = referenced.insert(move d)
+            }
         }
-        tx.scalar<u64>(sql"SELECT COUNT(*) FROM blobs")?
+        let rows = tx.query_as<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs")?
+        let deleted: Vec<viz.contract.BlobDigest> = []
+        for row in rows {
+            let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { continue }
+            if referenced.contains(digest) { continue }
+            if now.value < row.created_at { continue }
+            if now.value - row.created_at < retention_ns { continue }
+            let dv = digest.value
+            let n = tx.exec(sql"DELETE FROM blobs WHERE digest=$dv AND NOT EXISTS (SELECT 1 FROM attachment_refs WHERE digest=$dv)")?
+            if n > 0 {
+                deleted.push(move digest)
+            }
+        }
+        deleted.sort()
+        let retained = tx.scalar<u64>(sql"SELECT COUNT(*) FROM blobs")?
+        (deleted, retained)
     })?
 }
 
@@ -374,6 +428,7 @@ priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db 
         let _ = tx.exec(sql"DELETE FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
         let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id IN (SELECT id FROM timers WHERE project_id=$pid_u64 AND ($tid_u64=0 OR thread_id=$tid_u64))")?
         let _ = tx.exec(sql"DELETE FROM timers WHERE project_id=$pid_u64 AND ($tid_u64=0 OR thread_id=$tid_u64)")?
+        let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_project=$pid_u64 AND ($tid_u64=0 OR subscriber_thread=$tid_u64)")?
     }
     apply_halted_changes(mut tx, rec.halted_changes.view_of())?
     if rec.queue is .Some(q) {
@@ -382,11 +437,247 @@ priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db 
     insert_recovered_rows(mut tx, rec.added_recovered.view_of())?
 }
 
-priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contract.StoreId, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
+priv fn insert_pending_wakeups(mut tx: sql.Tx, drafts: [PendingWakeupDraft]) needs { sql.Db } fails { sql.Error } {
+    for d in drafts {
+        let sp = d.key.subscriber.project.value
+        let st = d.key.subscriber.thread.value
+        let src_p = d.key.source.project.value
+        let src_t = d.key.source.thread.value
+        let rev = d.key.revision.value
+        let trig = d.key.trigger.as_str()
+        let wid: Option<u64> = d.watch_id.map { move w => w.value }
+        let summary = d.summary
+        let created_at = d.created_at
+        let _ = tx.exec(sql"""
+INSERT OR IGNORE INTO pending_wakeups(
+    subscriber_project, subscriber_thread, source_project, source_thread,
+    revision, trigger_kind, watch_id, summary, created_at
+)
+SELECT $sp, $st, $src_p, $src_t, $rev, $trig, $wid, $summary, $created_at
+WHERE NOT EXISTS (
+    SELECT 1 FROM wakeup_deliveries
+    WHERE subscriber_project=$sp AND subscriber_thread=$st
+      AND source_project=$src_p AND source_thread=$src_t
+      AND revision=$rev AND trigger_kind=$trig
+)
+""")?
+    }
+}
+
+priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.server.WakeupKey]) needs { sql.Db } fails { sql.Error } {
+    for key in keys {
+        let sp = key.subscriber.project.value
+        let st = key.subscriber.thread.value
+        let src_p = key.source.project.value
+        let src_t = key.source.thread.value
+        let rev = key.revision.value
+        let trig = key.trigger.as_str()
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind) VALUES($sp,$st,$src_p,$src_t,$rev,$trig)")?
+        let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_project=$sp AND subscriber_thread=$st AND source_project=$src_p AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig")?
+    }
+}
+
+priv fn persist_record_body(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db } fails { sql.Error } {
+    let reply = rec.reply
+    let cmd = reply.command
+    let session = "${cmd.id.session.value}"
+    let sequence = "${cmd.id.sequence}"
+    let machine = "${cmd.machine.value}"
+    let project = "${cmd.target.project.value}"
+    let thread = "${cmd.target.thread.value}"
+    let prompt: Option<str> = .None
+    let name: Option<str> = .None
+    let cwd: Option<str> = .None
+    let parent_id: Option<str> = .None
+    let harness: Option<str> = .None
+    let model: Option<str> = .None
+    let effort: Option<str> = .None
+    let delete_revision: Option<u64> = .None
+    let stop_session: Option<str> = .None
+    let stop_sequence: Option<str> = .None
+    let queue_id: Option<str> = .None
+    let question_id: Option<str> = .None
+    let answer_kind: Option<str> = .None
+    let answer_option: Option<str> = .None
+    let task_id: Option<str> = .None
+    let timer_id: Option<u64> = .None
+    let timer_due_at: Option<u64> = .None
+    let timer_cron: Option<str> = .None
+    let timer_tz: Option<str> = .None
+    let instructions: Option<str> = .None
+    let watch_mode: Option<str> = .None
+    let watch_id: Option<u64> = .None
+    let relay_project: Option<str> = .None
+    let relay_thread: Option<str> = .None
+    let answer_fields: Vec<(str, str)> = []
+    let receipt_atts: Vec<viz.contract.AttachmentSlot> = []
+    let receipt_watch_targets: Vec<viz.contract.Target> = []
+    let intent_kind: ReceiptIntent = match cmd.intent {
+        .Send(text) => {
+            prompt = .Some(text.clone())
+            .Send
+        }
+        .Queue(text) => {
+            prompt = .Some(text.clone())
+            .Queue
+        }
+        .SendAttached { prompt: text, attachments } => {
+            prompt = .Some(text.clone())
+            receipt_atts = attachments.clone()
+            .SendAttached
+        }
+        .QueueAttached { prompt: text, attachments } => {
+            prompt = .Some(text.clone())
+            receipt_atts = attachments.clone()
+            .QueueAttached
+        }
+        .TakeBack(qid) => {
+            if qid is .Some(q) { queue_id = .Some("${q.value}") }
+            .TakeBack
+        }
+        .Promote(qid) => {
+            if qid is .Some(q) { queue_id = .Some("${q.value}") }
+            .Promote
+        }
+        .Stop(id) => {
+            stop_session = .Some("${id.session.value}")
+            stop_sequence = .Some("${id.sequence}")
+            .Stop
+        }
+        .StopTree => .StopTree
+        .Answer(qid, val) => {
+            question_id = .Some("${qid.value}")
+            answer_kind = .Some(answer_kind_name(val))
+            match val {
+                .AllowOption(opt) => answer_option = .Some(opt.clone())
+                .FormSubmit(fields) => answer_fields = fields.clone()
+                .AcceptUrl | .Decline => {}
+            }
+            .Answer
+        }
+        .CancelTask(tid) => {
+            task_id = .Some(tid.clone())
+            .CancelTask
+        }
+        .AddTimerOnce { due_at, prompt: text } => {
+            timer_due_at = .Some(due_at.value)
+            prompt = .Some(text.clone())
+            .AddTimerOnce
+        }
+        .SetRepeatingTimer { name: sched_name, cron, tz, prompt: text } => {
+            name = .Some(sched_name.clone())
+            timer_cron = .Some(cron.clone())
+            timer_tz = .Some(tz.clone())
+            prompt = .Some(text.clone())
+            .SetRepeatingTimer
+        }
+        .CancelTimer(tid) => {
+            timer_id = .Some(tid.value)
+            .CancelTimer
+        }
+        .CancelNamedTimer(sched_name) => {
+            name = .Some(sched_name.clone())
+            .CancelNamedTimer
+        }
+        .CreateBot { title, cwd: bot_cwd, instructions: bot_instr } => {
+            name = .Some(title.clone())
+            if !bot_cwd.is_empty() { cwd = .Some(bot_cwd.clone()) }
+            instructions = .Some(bot_instr.clone())
+            .CreateBot
+        }
+        .SetInstructions(text) => {
+            instructions = .Some(text.clone())
+            .SetInstructions
+        }
+        .Pause => .Pause
+        .Resume => .Resume
+        .Wipe => .Wipe
+        .AddWatch { mode, targets } => {
+            watch_mode = .Some(mode.as_str())
+            receipt_watch_targets = targets.clone()
+            .AddWatch
+        }
+        .CancelWatch(sid) => {
+            watch_id = .Some(sid.value)
+            .CancelWatch
+        }
+        .RelayMessage { to, body } => {
+            relay_project = .Some("${to.project.value}")
+            relay_thread = .Some("${to.thread.value}")
+            prompt = .Some(body.clone())
+            .RelayMessage
+        }
+        .NewProject(proj_name, path) => {
+            name = .Some(proj_name.clone())
+            cwd = .Some(path.clone())
+            .NewProject
+        }
+        .StartThread(title, parent) => {
+            name = .Some(title.clone())
+            if parent is .Some(p) { parent_id = .Some("${p.value}") }
+            .Start
+        }
+        .Rename(new_name) => {
+            name = .Some(new_name.clone())
+            .Rename
+        }
+        .Move(path) => {
+            if !path.is_empty() { cwd = .Some(path.clone()) }
+            .Move
+        }
+        .Select(sel) => {
+            if sel.harness is .Some(h) { harness = .Some(h.value.clone()) }
+            if sel.model is .Some(m) { model = .Some(m.value.clone()) }
+            if sel.effort is .Some(e) { effort = .Some(e.value.clone()) }
+            .Select
+        }
+        .Archive => .Archive
+        .Restore => .Restore
+        .Delete(rev) => {
+            delete_revision = .Some(rev.value)
+            .Delete
+        }
+    }
+    let intent_name = ReceiptIntent.as_str(intent_kind)
+    let rev: Option<u64> = .None
+    let reason: Option<str> = .None
+    match reply.result {
+        .Accepted(n) => rev = .Some(n.value)
+        .Refused(r) => reason = .Some(refusal_name(r))
+    }
+    let allocated_project: Option<str> = if reply.allocated is .Some(t) { .Some("${t.project.value}") } else { .None }
+    let allocated_thread: Option<str> = if reply.allocated is .Some(t) { .Some("${t.thread.value}") } else { .None }
+    let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, timer_id, timer_due_at, timer_cron, timer_tz, instructions, watch_mode, watch_id, relay_project, relay_thread, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$queue_id,$question_id,$answer_kind,$answer_option,$task_id,$timer_id,$timer_due_at,$timer_cron,$timer_tz,$instructions,$watch_mode,$watch_id,$relay_project,$relay_thread,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
+    for i in 0..answer_fields.len() {
+        let (fk, fv) = answer_fields[i]
+        let _ = tx.exec(sql"INSERT INTO receipt_answer_fields(receipt_session, receipt_sequence, position, field_key, field_value) VALUES($session,$sequence,$i,$fk,$fv)")?
+    }
+    for i in 0..receipt_atts.len() {
+        let slot = receipt_atts[i]
+        let pos = slot.position
+        let dg = slot.blob.digest.value
+        let sz = slot.blob.size_bytes
+        let mm = slot.blob.mime
+        let fn_name = slot.blob.filename
+        let _ = tx.exec(sql"INSERT INTO receipt_attachments(receipt_session, receipt_sequence, ord, position, digest, size_bytes, mime, filename) VALUES($session,$sequence,$i,$pos,$dg,$sz,$mm,$fn_name)")?
+    }
+    for i in 0..receipt_watch_targets.len() {
+        let tgt = receipt_watch_targets[i]
+        let tp = tgt.project.value
+        let tt = tgt.thread.value
+        let _ = tx.exec(sql"INSERT INTO receipt_watch_targets(receipt_session, receipt_sequence, position, target_project, target_thread) VALUES($session,$sequence,$i,$tp,$tt)")?
+    }
+    if reply.result is .Accepted(_) {
+        record_turn_command(mut tx, rec)?
+        index_command(mut tx, cmd, reply.allocated, rec.resolved_sel, rec.new_turn, rec.stopping_turns.view_of(), rec.cancelled_turns.view_of(), rec.created_lead, rec.created_bot, rec.wiped_state, rec.relayed_message)?
+    }
+}
+
+priv fn persist(mut tx: sql.Tx, write: Write, pending_wakeups: [PendingWakeupDraft], version: u64, instance: viz.contract.StoreId, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
     let token = "${instance.value}"
     let next_version = version + 1
     let changed = match write {
-        .Record(rec) => match rec.reply.result {
+        .Record(rec) | .DeliverRecoveredWakeup(rec, _) => match rec.reply.result {
             .Accepted(rev) => {
                 let r = rev.value
                 let nq = rec.next_queue
@@ -426,199 +717,11 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
     if changed == 0 { return false }
     match write {
         .Record(rec) => {
-            let reply = rec.reply
-            let cmd = reply.command
-            let session = "${cmd.id.session.value}"
-            let sequence = "${cmd.id.sequence}"
-            let machine = "${cmd.machine.value}"
-            let project = "${cmd.target.project.value}"
-            let thread = "${cmd.target.thread.value}"
-            let prompt: Option<str> = .None
-            let name: Option<str> = .None
-            let cwd: Option<str> = .None
-            let parent_id: Option<str> = .None
-            let harness: Option<str> = .None
-            let model: Option<str> = .None
-            let effort: Option<str> = .None
-            let delete_revision: Option<u64> = .None
-            let stop_session: Option<str> = .None
-            let stop_sequence: Option<str> = .None
-            let queue_id: Option<str> = .None
-            let question_id: Option<str> = .None
-            let answer_kind: Option<str> = .None
-            let answer_option: Option<str> = .None
-            let task_id: Option<str> = .None
-            let timer_id: Option<u64> = .None
-            let timer_due_at: Option<u64> = .None
-            let timer_cron: Option<str> = .None
-            let timer_tz: Option<str> = .None
-            let instructions: Option<str> = .None
-            let watch_mode: Option<str> = .None
-            let watch_id: Option<u64> = .None
-            let relay_project: Option<str> = .None
-            let relay_thread: Option<str> = .None
-            let answer_fields: Vec<(str, str)> = []
-            let receipt_atts: Vec<viz.contract.AttachmentSlot> = []
-            let receipt_watch_targets: Vec<viz.contract.Target> = []
-            let intent_kind: ReceiptIntent = match cmd.intent {
-                .Send(text) => {
-                    prompt = .Some(text.clone())
-                    .Send
-                }
-                .Queue(text) => {
-                    prompt = .Some(text.clone())
-                    .Queue
-                }
-                .SendAttached { prompt: text, attachments } => {
-                    prompt = .Some(text.clone())
-                    receipt_atts = attachments.clone()
-                    .SendAttached
-                }
-                .QueueAttached { prompt: text, attachments } => {
-                    prompt = .Some(text.clone())
-                    receipt_atts = attachments.clone()
-                    .QueueAttached
-                }
-                .TakeBack(qid) => {
-                    if qid is .Some(q) { queue_id = .Some("${q.value}") }
-                    .TakeBack
-                }
-                .Promote(qid) => {
-                    if qid is .Some(q) { queue_id = .Some("${q.value}") }
-                    .Promote
-                }
-                .Stop(id) => {
-                    stop_session = .Some("${id.session.value}")
-                    stop_sequence = .Some("${id.sequence}")
-                    .Stop
-                }
-                .StopTree => .StopTree
-                .Answer(qid, val) => {
-                    question_id = .Some("${qid.value}")
-                    answer_kind = .Some(answer_kind_name(val))
-                    match val {
-                        .AllowOption(opt) => answer_option = .Some(opt.clone())
-                        .FormSubmit(fields) => answer_fields = fields.clone()
-                        .AcceptUrl | .Decline => {}
-                    }
-                    .Answer
-                }
-                .CancelTask(tid) => {
-                    task_id = .Some(tid.clone())
-                    .CancelTask
-                }
-                .AddTimerOnce { due_at, prompt: text } => {
-                    timer_due_at = .Some(due_at.value)
-                    prompt = .Some(text.clone())
-                    .AddTimerOnce
-                }
-                .SetRepeatingTimer { name: sched_name, cron, tz, prompt: text } => {
-                    name = .Some(sched_name.clone())
-                    timer_cron = .Some(cron.clone())
-                    timer_tz = .Some(tz.clone())
-                    prompt = .Some(text.clone())
-                    .SetRepeatingTimer
-                }
-                .CancelTimer(tid) => {
-                    timer_id = .Some(tid.value)
-                    .CancelTimer
-                }
-                .CancelNamedTimer(sched_name) => {
-                    name = .Some(sched_name.clone())
-                    .CancelNamedTimer
-                }
-                .CreateBot { title, cwd: bot_cwd, instructions: bot_instr } => {
-                    name = .Some(title.clone())
-                    if !bot_cwd.is_empty() { cwd = .Some(bot_cwd.clone()) }
-                    instructions = .Some(bot_instr.clone())
-                    .CreateBot
-                }
-                .SetInstructions(text) => {
-                    instructions = .Some(text.clone())
-                    .SetInstructions
-                }
-                .Pause => .Pause
-                .Resume => .Resume
-                .Wipe => .Wipe
-                .AddWatch { mode, targets } => {
-                    watch_mode = .Some(mode.as_str())
-                    receipt_watch_targets = targets.clone()
-                    .AddWatch
-                }
-                .CancelWatch(sid) => {
-                    watch_id = .Some(sid.value)
-                    .CancelWatch
-                }
-                .RelayMessage { to, body } => {
-                    relay_project = .Some("${to.project.value}")
-                    relay_thread = .Some("${to.thread.value}")
-                    prompt = .Some(body.clone())
-                    .RelayMessage
-                }
-                .NewProject(proj_name, path) => {
-                    name = .Some(proj_name.clone())
-                    cwd = .Some(path.clone())
-                    .NewProject
-                }
-                .StartThread(title, parent) => {
-                    name = .Some(title.clone())
-                    if parent is .Some(p) { parent_id = .Some("${p.value}") }
-                    .Start
-                }
-                .Rename(new_name) => {
-                    name = .Some(new_name.clone())
-                    .Rename
-                }
-                .Move(path) => {
-                    if !path.is_empty() { cwd = .Some(path.clone()) }
-                    .Move
-                }
-                .Select(sel) => {
-                    if sel.harness is .Some(h) { harness = .Some(h.value.clone()) }
-                    if sel.model is .Some(m) { model = .Some(m.value.clone()) }
-                    if sel.effort is .Some(e) { effort = .Some(e.value.clone()) }
-                    .Select
-                }
-                .Archive => .Archive
-                .Restore => .Restore
-                .Delete(rev) => {
-                    delete_revision = .Some(rev.value)
-                    .Delete
-                }
-            }
-            let intent_name = ReceiptIntent.as_str(intent_kind)
-            let rev: Option<u64> = .None
-            let reason: Option<str> = .None
-            match reply.result {
-                .Accepted(n) => rev = .Some(n.value)
-                .Refused(r) => reason = .Some(refusal_name(r))
-            }
-            let allocated_project: Option<str> = if reply.allocated is .Some(t) { .Some("${t.project.value}") } else { .None }
-            let allocated_thread: Option<str> = if reply.allocated is .Some(t) { .Some("${t.thread.value}") } else { .None }
-            let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, timer_id, timer_due_at, timer_cron, timer_tz, instructions, watch_mode, watch_id, relay_project, relay_thread, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$queue_id,$question_id,$answer_kind,$answer_option,$task_id,$timer_id,$timer_due_at,$timer_cron,$timer_tz,$instructions,$watch_mode,$watch_id,$relay_project,$relay_thread,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
-            for i in 0..answer_fields.len() {
-                let (fk, fv) = answer_fields[i]
-                let _ = tx.exec(sql"INSERT INTO receipt_answer_fields(receipt_session, receipt_sequence, position, field_key, field_value) VALUES($session,$sequence,$i,$fk,$fv)")?
-            }
-            for i in 0..receipt_atts.len() {
-                let slot = receipt_atts[i]
-                let pos = slot.position
-                let dg = slot.blob.digest.value
-                let sz = slot.blob.size_bytes
-                let mm = slot.blob.mime
-                let fn_name = slot.blob.filename
-                let _ = tx.exec(sql"INSERT INTO receipt_attachments(receipt_session, receipt_sequence, ord, position, digest, size_bytes, mime, filename) VALUES($session,$sequence,$i,$pos,$dg,$sz,$mm,$fn_name)")?
-            }
-            for i in 0..receipt_watch_targets.len() {
-                let tgt = receipt_watch_targets[i]
-                let tp = tgt.project.value
-                let tt = tgt.thread.value
-                let _ = tx.exec(sql"INSERT INTO receipt_watch_targets(receipt_session, receipt_sequence, position, target_project, target_thread) VALUES($session,$sequence,$i,$tp,$tt)")?
-            }
-            if reply.result is .Accepted(_) {
-                record_turn_command(mut tx, rec)?
-                index_command(mut tx, cmd, reply.allocated, rec.resolved_sel, rec.new_turn, rec.stopping_turns.view_of(), rec.cancelled_turns.view_of(), rec.created_lead, rec.created_bot, rec.wiped_state, rec.relayed_message)?
-            }
+            persist_record_body(mut tx, rec)?
+        }
+        .DeliverRecoveredWakeup(rec, keys) => {
+            persist_record_body(mut tx, rec)?
+            mark_wakeups_delivered_tx(mut tx, keys.view_of())?
         }
         .Delivery(target, id, stage, body, binding, next_queue, halts_target, cancels_questions, updated_watches) => {
             let session = "${id.session.value}"
@@ -714,15 +817,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             }
         }
         .DeliverWakeup(eff) => {
-            for key in eff.keys {
-                let sp = key.subscriber.project.value
-                let st = key.subscriber.thread.value
-                let src_p = key.source.project.value
-                let src_t = key.source.thread.value
-                let rev = key.revision.value
-                let trig = key.trigger.as_str()
-                let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind) VALUES($sp,$st,$src_p,$src_t,$rev,$trig)")?
-            }
+            mark_wakeups_delivered_tx(mut tx, eff.keys.view_of())?
             if eff.clears_halted {
                 let halted_one: Vec<(viz.contract.Target, bool)> = [(eff.subscriber, false)]
                 apply_halted_changes(mut tx, halted_one.view_of())?
@@ -736,13 +831,143 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             }
         }
     }
+    insert_pending_wakeups(mut tx, pending_wakeups)?
     if fault == .BeforeCommit { fail .Interrupted }
     true
 }
 
+priv fn snapshot_thread_paused(s: view viz.contract.Snapshot, target: viz.contract.Target) -> bool {
+    for conv in s.catalog.threads {
+        if conv.target == target { return conv.paused }
+    }
+    true
+}
+
+priv fn collect_child_event_wakeups(
+    s: view viz.contract.Snapshot,
+    mut watches: Vec<viz.contract.WatchInfo>,
+    source: viz.contract.Target,
+    revision: viz.contract.Revision,
+    trigger: viz.contract.WakeupTrigger,
+    summary: str,
+    created_at: u64,
+    mut out: Vec<PendingWakeupDraft>,
+) {
+    let parent_opt: Option<viz.contract.Target> = for conv in s.catalog.threads {
+        if conv.target == source {
+            break conv.parent.map { move p => viz.contract.Target { project: source.project, thread: p } }
+        }
+    } else {
+        .None
+    }
+    if parent_opt is .Some(parent_target) && !snapshot_thread_paused(s, parent_target) {
+        out.push(PendingWakeupDraft {
+            key: viz.server.WakeupKey { subscriber: parent_target, source, revision, trigger },
+            watch_id: .None,
+            summary: summary.clone(),
+            created_at,
+        })
+    }
+    for w in mut watches {
+        if !w.active || !w.targets.contains(source) { continue }
+        if !w.observed.contains(source) { w.observed.push(source) }
+        let fires = match w.mode {
+            .Any => true
+            .All => w.observed.len() == w.targets.len()
+        }
+        if fires {
+            w.active = false
+            if !snapshot_thread_paused(s, w.subscriber) {
+                out.push(PendingWakeupDraft {
+                    key: viz.server.WakeupKey { subscriber: w.subscriber, source, revision, trigger },
+                    watch_id: .Some(w.id),
+                    summary: summary.clone(),
+                    created_at,
+                })
+            }
+        }
+    }
+}
+
+priv fn pending_wakeups_for_write(s: view viz.contract.Snapshot, write: Write) -> Vec<PendingWakeupDraft> {
+    let out: Vec<PendingWakeupDraft> = []
+    match write {
+        .Delivery(target, _, stage, body, _, _, _, _, _) => {
+            let next_rev = s.revision.next()
+            let watches = s.watches.clone()
+            match stage {
+                .Done => collect_child_event_wakeups(
+                    s, mut watches, target, next_rev, .Completed,
+                    "Thread ${target.thread.value} completed", 0u64, mut out,
+                )
+                .Cancelled => collect_child_event_wakeups(
+                    s, mut watches, target, next_rev, .Cancelled,
+                    "Thread ${target.thread.value} cancelled", 0u64, mut out,
+                )
+                .Interrupted => {
+                    let summary = if body.is_empty() {
+                        "Thread ${target.thread.value} interrupted"
+                    } else {
+                        "Thread ${target.thread.value} interrupted: $body"
+                    }
+                    collect_child_event_wakeups(
+                        s, mut watches, target, next_rev, .Interrupted,
+                        summary, 0u64, mut out,
+                    )
+                }
+                _ => {}
+            }
+        }
+        .AskQuestion(q, _, _) => {
+            let next_rev = s.revision.next()
+            let watches = s.watches.clone()
+            collect_child_event_wakeups(
+                s, mut watches, q.target, next_rev, .Question,
+                "Thread ${q.target.thread.value} asked question #${q.id.value}",
+                q.created_at.value, mut out,
+            )
+        }
+        .Record(rec) => {
+            if rec.reply.result is .Accepted(rev) {
+                if !rec.cancelled_turns.is_empty() {
+                    let watches = s.watches.clone()
+                    for cancel_op in rec.cancelled_turns {
+                        for turn in s.turns {
+                            if turn.id == cancel_op {
+                                collect_child_event_wakeups(
+                                    s, mut watches, turn.target, rev, .Cancelled,
+                                    "Thread ${turn.target.thread.value} cancelled",
+                                    0u64, mut out,
+                                )
+                                break
+                            }
+                        }
+                    }
+                }
+                if rec.relayed_message is .Some(msg) && !snapshot_thread_paused(s, msg.to) {
+                    out.push(PendingWakeupDraft {
+                        key: viz.server.WakeupKey {
+                            subscriber: msg.to,
+                            source: msg.from,
+                            revision: msg.revision,
+                            trigger: .DirectMessage,
+                        },
+                        watch_id: .None,
+                        summary: msg.body.clone(),
+                        created_at: msg.at.value,
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 priv fn write_store(s: Store, write: Write, version: u64, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    let pending_wakeups = pending_wakeups_for_write(s.state.snapshot_view(), write)
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        persist(mut tx, write, version, s.instance, fault)?
+        persist(mut tx, write, pending_wakeups.view_of(), version, s.instance, fault)?
     })?
 }
 
@@ -804,6 +1029,15 @@ priv struct SubmitEffects {
 
 priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
     let proposal = move first
+    {
+        let first_cmd = proposal.plan.reply().command
+        if first_cmd.intent is .SendAttached { .. } | .QueueAttached { .. } {
+            let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
+            if canon_cmd != first_cmd || canon_ok != proposal.blobs_ok {
+                proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_ok)?
+            }
+        }
+    }
     loop {
         let version = proposal.plan.version()
         let reply = proposal.plan.reply()
@@ -873,33 +1107,69 @@ priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: 
     for tz in needed_tzs {
         let _ = load_timezone(mut zones, tz)
     }
-    let fired_count: u64 = 0
-    loop {
-        let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, policy) else { break }
-        let .Ok(plan) = try s.state.plan_fire_timer(
-            fire_plan.key.timer,
-            fire_plan.key.scheduled_at,
-            fire_plan.next_entry,
-            now,
-            fire_plan.should_fire,
-        ) else {
-            break
+    let skipped: Vec<viz.contract.TimerInfo> = []
+    let run_res: Result<u64, Error> = try {
+        let fired_count: u64 = 0
+        loop {
+            let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, policy) else { break }
+            let .Ok(plan) = try s.state.plan_fire_timer(
+                fire_plan.key.timer,
+                fire_plan.key.scheduled_at,
+                fire_plan.next_entry,
+                now,
+                fire_plan.should_fire,
+            ) else {
+                if (try s.timers.get(fire_plan.key.timer)) is .Ok(entry) {
+                    skipped.push(entry)
+                }
+                if !s.timers.cancel(fire_plan.key.timer) { break }
+                continue
+            }
+            let .Some(eff) = plan.fire_timer_effect() else { fail .Unavailable }
+            let changed = try {
+                write_store(s, .FireTimer(eff), plan.version(), .None)?
+            } catch {
+                Error.Interrupted => fail .Interrupted
+                Error.Stale => fail .Stale
+                _ => fail .Storage
+            }
+            if !changed { fail .Stale }
+            if !s.state.commit_delivery(move plan) { fail .Stale }
+            let did_fire = fire_plan.should_fire
+            s.timers.commit_fire_plan(fire_plan)
+            if did_fire { fired_count += 1 }
         }
-        let .Some(eff) = plan.fire_timer_effect() else { fail .Unavailable }
-        let changed = try {
-            write_store(s, .FireTimer(eff), plan.version(), .None)?
-        } catch {
-            Error.Interrupted => fail .Interrupted
-            Error.Stale => fail .Stale
-            _ => fail .Storage
-        }
-        if !changed { fail .Stale }
-        if !s.state.commit_delivery(move plan) { fail .Stale }
-        let did_fire = fire_plan.should_fire
-        s.timers.commit_fire_plan(fire_plan)
-        if did_fire { fired_count += 1 }
+        fired_count
     }
-    fired_count
+    for entry in skipped {
+        if (try s.timers.apply_upsert(entry)).is_err() { fail .Storage }
+    }
+    run_res?
+}
+
+priv fn format_recovered_wakeup_prompt(items: [RecoveredWakeupItem]) -> str {
+    if items.len == 1 {
+        return "[Wakeup] ${items[0].summary}"
+    }
+    let out = "[Wakeups (${items.len})]\n"
+    for item in items {
+        out.push("- ${item.summary}\n")
+    }
+    out.trim()
+}
+
+priv fn subscriber_idle_for_wakeup(s: view viz.contract.Snapshot, pending_count: u64, subscriber: viz.contract.Target) -> bool {
+    if pending_count >= viz.contract.LIVE_TURNS { return false }
+    for t in s.turns {
+        if t.target == subscriber && (t.status is .Accepted | .Running | .Stopping) { return false }
+    }
+    for q in s.queue {
+        if q.target == subscriber && q.state == .Waiting { return false }
+    }
+    for qu in s.questions {
+        if qu.target == subscriber && qu.status == .Pending { return false }
+    }
+    true
 }
 
 priv fn drain_store_wakeups(mut s: Store, now: viz.contract.Timestamp) -> u64 needs { sql.Db } fails { Error } {
@@ -918,5 +1188,63 @@ priv fn drain_store_wakeups(mut s: Store, now: viz.contract.Timestamp) -> u64 ne
         if !s.state.commit_delivery(move plan) { fail .Stale }
         delivered += 1
     }
+    if s.recovered_wakeups.is_empty() { return delivered }
+    let batches = std.mem.replace(mut s.recovered_wakeups, [])
+    let remaining: Vec<RecoveredWakeupBatch> = []
+    for batch in batches {
+        let sub = batch.subscriber
+        let (exists, paused, archived, halted) = {
+            let snap = s.state.snapshot_view()
+            for conv in snap.catalog.threads {
+                if conv.target == sub { break (true, conv.paused, conv.archived, conv.halted) }
+            } else {
+                (false, false, false, false)
+            }
+        }
+        if paused {
+            remaining.push(batch.clone())
+            continue
+        }
+        let keys: Vec<viz.server.WakeupKey> = []
+        for item in batch.items { keys.push(item.key) }
+        if !exists || archived || halted {
+            sql.tx_write(|mut tx: sql.Tx| {
+                mark_wakeups_delivered_tx(mut tx, keys.view_of())?
+            }) catch {
+                _ => fail .Storage
+            }
+            delivered += 1
+            continue
+        }
+        let prompt = format_recovered_wakeup_prompt(batch.items.view_of())
+        let (machine, next_rev, idle) = {
+            let snap = s.state.snapshot_view()
+            (snap.machine, snap.revision.next().value, subscriber_idle_for_wakeup(snap, s.state.pending_count(), sub))
+        }
+        let intent: viz.contract.Intent = if idle { .Send(prompt) } else { .Queue(prompt) }
+        let cmd = viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: next_rev },
+            machine,
+            target: sub,
+            intent,
+        }
+        let plan = s.state.decide(cmd, now, true, .None, .Available)
+        if !(plan.reply().result is .Accepted(_)) {
+            remaining.push(batch.clone())
+            continue
+        }
+        let rec = build_command_persist(plan)
+        let changed = try {
+            write_store(s, .DeliverRecoveredWakeup(rec, keys), plan.version(), .None)?
+        } catch {
+            Error.Interrupted => fail .Interrupted
+            Error.Stale => fail .Stale
+            _ => fail .Storage
+        }
+        if !changed { fail .Stale }
+        if s.state.commit(move plan).is_none() { fail .Stale }
+        delivered += 1
+    }
+    s.recovered_wakeups = move remaining
     delivered
 }

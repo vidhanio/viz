@@ -588,15 +588,6 @@ priv struct DispatchJob {
     priv pinned: Option<acp.Version>
 }
 
-priv fn harness_name_for_program(settings: Settings, program: str) -> Option<str> {
-    for name in settings.endpoints.keys_view() {
-        if settings.endpoints.get_view(name) is .Some(ep) && ep.program == program {
-            return .Some(name.value.clone())
-        }
-    }
-    .None
-}
-
 priv fn close_retired(
     mut workers: Vec<Worker>,
     retired: [Retired],
@@ -758,7 +749,7 @@ priv fn Runtime.dispatch(
         if index < workers.len_linear() {
             let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
             let model_changed = workers[index].model_name != item.model_name
-            if workers[index].program != item.program || version_mismatch {
+            if workers[index].harness_name != item.harness_name || workers[index].program != item.program || version_mismatch {
                 session_switched = true
                 r.store.state.clear_commands(item.target)
                 let _ = pool.retire(item.target, .Stopped)
@@ -779,10 +770,13 @@ priv fn Runtime.dispatch(
         let wire_prompt = prompt.clone()
         if index == workers.len_linear() {
             let offer = item.pinned ?? acp.Version.V2
-            let .Ok(saved) = try previous(item.target, item.program, item.cwd) else { fail .Storage }
+            let .Ok(raw_saved) = try previous(item.target, item.harness_name, item.cwd) else { fail .Storage }
+            let saved: Option<Binding> = match raw_saved {
+                .Some(b) if b.program == item.program => .Some(b)
+                _ => .None
+            }
             if saved.is_none() {
-                let other_prog: Option<str> = (try latest_session_program(item.target, item.program)).ok().unwrap_or(.None)
-                let from_harness: Option<str> = other_prog.map { move prog => harness_name_for_program(settings, prog) ?? prog }
+                let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
                 let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
                 wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
             }
@@ -894,6 +888,22 @@ priv fn Runtime.evict_wiped_workers(
     }
 }
 
+fn Runtime.resolve_steering_if_active(
+    mut r: Runtime,
+    target: viz.contract.Target,
+    id: viz.contract.QueueId,
+    outcome: viz.server.SteeringOutcome,
+    note: str = "",
+) -> bool needs { sql.Db } fails { Error } {
+    try {
+        r.resolve_steering(target, id, outcome, note)?
+        true
+    } catch {
+        Error.Unavailable => false
+        _ => ?
+    }
+}
+
 priv fn Runtime.drive(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -925,8 +935,12 @@ priv fn Runtime.drive(
                         viz.contract.AgentSelection {}
                     }
                     if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
+                        let expected_harness = match s.agents.effective_harness(sel) {
+                            .Some(h) => h.value.clone()
+                            .None => ep.program.clone()
+                        }
                         let version_mismatch = if ep.version is .Some(pv) { pv != workers[index].version } else { false }
-                        if ep.program != workers[index].program || version_mismatch {
+                        if expected_harness != workers[index].harness_name || ep.program != workers[index].program || version_mismatch {
                             retire_reason = .Some(.Stopped)
                         }
                     }
@@ -974,7 +988,7 @@ priv fn Runtime.drive(
             r.store.state.clear_commands(dest)
         }
         if Worker.take_discovered_caps(mut workers[index]) {
-            r.record_discovered_version(dest, protocol_number(workers[index].version), workers[index].caps_steering, [])
+            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, [])
         }
         let harness_tag = workers[index].harness_name.clone()
         let model_tag = workers[index].model_name.clone()
@@ -1018,8 +1032,28 @@ priv fn Runtime.drive(
         for inq in Worker.take_inquiries(mut workers[index]) {
             match convert_inquiry(inq.question) {
                 .Some(kind) => {
-                    let qid = r.ask_question(dest, kind, wall_now)?
-                    Worker.register_ticket(mut workers[index], qid, inq.ticket)
+                    match try r.ask_question(dest, kind, wall_now) {
+                        .Ok(qid) => Worker.register_ticket(mut workers[index], qid, inq.ticket)
+                        .Err(Error.Unavailable) => {
+                            let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
+                            let title = if declined {
+                                "declined inquiry rejected by server state"
+                            } else {
+                                "failed to decline inquiry rejected by server state"
+                            }
+                            r.store.state.record_notice(viz.contract.NoticeEntry {
+                                target: dest,
+                                severity: "warning",
+                                title,
+                                harness: workers[index].harness_name.clone(),
+                                model: workers[index].model_name.clone(),
+                                session_gen: workers[index].session_gen,
+                                background: false,
+                                created_at: wall_now,
+                            })
+                        }
+                        .Err(err) => fail err
+                    }
                 }
                 .None => {
                     if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
@@ -1070,7 +1104,7 @@ priv fn Runtime.drive(
             }
         }
         if Worker.take_steer_result(mut workers[index]) is .Some((qid, outcome, note)) {
-            r.resolve_steering(dest, qid, outcome, note)?
+            let _resolved = r.resolve_steering_if_active(dest, qid, outcome, note)?
         }
         if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].offset == workers[index].output.len() && workers[index].ready {
             if r.store.state.next_steering_work(dest) is .Some(item) {
@@ -1095,15 +1129,15 @@ priv fn Runtime.drive(
                         plain
                     }
                     if (try Worker.steer(mut workers[index], item.id, steer_text, now)).is_err() {
-                        r.resolve_steering(dest, item.id, .Uncertain, "cannot send steering request; outcome unknown")?
+                        let _resolved = r.resolve_steering_if_active(dest, item.id, .Uncertain, "cannot send steering request; outcome unknown")?
                     }
                 } else {
-                    r.resolve_steering(dest, item.id, .Missed, viz.server.NOTE_STEERING_UNAVAILABLE)?
+                    let _resolved = r.resolve_steering_if_active(dest, item.id, .Missed, viz.server.NOTE_STEERING_UNAVAILABLE)?
                 }
             }
         }
         if Worker.take_config(mut workers[index]) is .Some(opts) {
-            r.record_discovered_version(dest, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
+            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
         }
         if Worker.take_usage(mut workers[index]) is .Some(u) {
             let rev = r.snapshot_view().revision
@@ -1127,8 +1161,8 @@ priv fn Runtime.drive(
         if Worker.take_session_lost(mut workers[index]) {
             let .Some(job) = active else { fail .Unavailable }
             let .Some(t) = turn else { fail .Unavailable }
-            let .Ok(_) = try delete_session(dest, workers[index].program) else { fail .Storage }
-            let to_harness = harness_name_for_program(settings, workers[index].program) ?? workers[index].program.clone()
+            let .Ok(_) = try delete_session(dest, workers[index].harness_name) else { fail .Storage }
+            let to_harness = workers[index].harness_name.clone()
             let ctx_since = for conv in r.snapshot_view().catalog.threads {
                 if conv.target == dest { break conv.context_since }
             } else {
@@ -1157,7 +1191,7 @@ priv fn Runtime.drive(
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
                 r.record_progress(job, change, .Some(binding.clone()), wall_now)?
-                r.record_discovered_version(dest, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
+                r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
                 r.progress(job, change, wall_now)?
@@ -1177,6 +1211,31 @@ priv fn Runtime.drive(
     if !to_close.is_empty() { close_retired(mut workers, to_close.view_of(), mut ops) }
 }
 
+priv fn is_transient_accept_io(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .WouldBlock | .BrokenPipe | .TimedOut => true
+        .Other { code } => code == std.os.EINTR
+            || code == std.os.ECONNABORTED
+            || code == std.os.ECONNRESET
+            || code == std.os.EPIPE
+            || code == std.os.EAGAIN
+            || code == std.os.EPROTO
+        _ => false
+    }
+}
+
+priv fn try_accept_peer(mut r: Runtime, mut ops: ServerOps) -> bool needs { std.sys.Unix, std.sys.Net } fails { Error } {
+    try {
+        let peer = r.accept()?
+        let _ = ops.register_peer(peer)
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if is_transient_accept_io(kind) => false
+        viz.transport.Error.Busy => false
+        _ => fail .Unavailable
+    }
+}
+
 priv fn run_serve_loop(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -1189,14 +1248,7 @@ priv fn run_serve_loop(
     ops.notify_ready(std.sys.Clock.now())
     let next_session_gen: u64 = 1
     while std.sys.Signals.try_recv(watch)?.is_none() {
-        let admitted = try {
-            let peer = r.accept()?
-            let _ = ops.register_peer(peer)
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } | viz.transport.Error.Busy => false
-            _ => fail .Unavailable
-        }
+        let admitted = try_accept_peer(mut r, mut ops)?
         let wall_now = viz.contract.Timestamp { value: std.sys.Clock.wall().ns.to_u64() }
         let live_peers = r.peer_ids()
         ops.sync_peers(live_peers.view_of())
@@ -1225,8 +1277,8 @@ priv fn run_serve_loop(
             }
             close_retired(mut workers, swept.view_of(), mut ops)
         }
-        if !workers.is_empty_linear() { r.drive(mut workers, mut pool, active_settings, now, wall_now, mut ops)? }
         r.evict_wiped_workers(mut workers, mut pool, mut ops)
+        if !workers.is_empty_linear() { r.drive(mut workers, mut pool, active_settings, now, wall_now, mut ops)? }
         let (timer_count, fired_timers) = r.tick_timers_with_targets(wall_now)?
         if !fired_timers.is_empty() {
             for (target, timer_id) in fired_timers {
@@ -1316,6 +1368,10 @@ priv fn open_store_and_serve(
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
 ) needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    if !lock.existed {
+        let .Ok(cwd) = try std.sys.Fs.resolve(".") else { fail .Storage }
+        if cwd.len() > 1024 { fail .Storage }
+    }
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             ops.mark_store_open()

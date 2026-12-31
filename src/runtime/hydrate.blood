@@ -177,6 +177,20 @@ priv struct WakeupDeliveryRow {
     priv trigger_kind: str
 }
 
+@derive(sql.Row)
+priv struct PendingWakeupRow {
+    priv id: u64
+    priv subscriber_project: u64
+    priv subscriber_thread: u64
+    priv source_project: u64
+    priv source_thread: u64
+    priv revision: u64
+    priv trigger_kind: str
+    priv watch_id: Option<u64>
+    priv summary: str
+    priv created_at: u64
+}
+
 @derive(Copy, sql.Row)
 priv struct ReceiptWatchTargetRow {
     priv target_project: u64
@@ -540,7 +554,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
 
     let catalog = viz.contract.Catalog {}
     let retired_projects: Vec<viz.contract.Project> = []
-    for row in (sql"SELECT id, name, cwd, deleted FROM projects".query_as<ProjectRow>()?) {
+    for row in (sql"SELECT id, name, cwd, deleted FROM projects ORDER BY CAST(id AS INTEGER) ASC".query_as<ProjectRow>()?) {
         let id = viz.contract.Project { value: unsigned(row.id)? }
         if row.deleted == 1 {
             retired_projects.push(id)
@@ -550,7 +564,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let retired_threads: Vec<viz.contract.Thread> = []
-    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, deleted, harness, model, effort FROM threads".query_as<ThreadRow>()?) {
+    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, deleted, harness, model, effort FROM threads ORDER BY CAST(id AS INTEGER) ASC".query_as<ThreadRow>()?) {
         let thread = viz.contract.Thread { value: unsigned(row.id)? }
         if row.deleted == 1 {
             retired_threads.push(thread)
@@ -787,8 +801,9 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let delivered_wakeups: Vec<viz.server.WakeupKey> = []
+    let delivered_set = Set.new<viz.server.WakeupKey>()
     for row in (sql"SELECT subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind FROM wakeup_deliveries".query_as<WakeupDeliveryRow>()?) {
-        delivered_wakeups.push(viz.server.WakeupKey {
+        let key = viz.server.WakeupKey {
             subscriber: viz.contract.Target {
                 project: viz.contract.Project { value: row.subscriber_project },
                 thread: viz.contract.Thread { value: row.subscriber_thread },
@@ -799,7 +814,46 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             },
             revision: viz.contract.Revision { value: row.revision },
             trigger: wakeup_trigger_from_str(row.trigger_kind)?,
-        })
+        }
+        delivered_wakeups.push(key)
+        let _ = delivered_set.insert(key)
+    }
+
+    let recovered_wakeups: Vec<RecoveredWakeupBatch> = []
+    for row in (sql"SELECT id, subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind, watch_id, summary, created_at FROM pending_wakeups ORDER BY id ASC".query_as<PendingWakeupRow>()?) {
+        let subscriber = viz.contract.Target {
+            project: viz.contract.Project { value: row.subscriber_project },
+            thread: viz.contract.Thread { value: row.subscriber_thread },
+        }
+        if !catalog.has_thread(subscriber) { continue }
+        let key = viz.server.WakeupKey {
+            subscriber,
+            source: viz.contract.Target {
+                project: viz.contract.Project { value: row.source_project },
+                thread: viz.contract.Thread { value: row.source_thread },
+            },
+            revision: viz.contract.Revision { value: row.revision },
+            trigger: wakeup_trigger_from_str(row.trigger_kind)?,
+        }
+        if delivered_set.contains(key) { continue }
+        let item = RecoveredWakeupItem {
+            key,
+            summary: row.summary.clone(),
+        }
+        let merged = for batch in mut recovered_wakeups {
+            if batch.subscriber == subscriber {
+                batch.items.push(item.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            recovered_wakeups.push(RecoveredWakeupBatch {
+                subscriber,
+                items: [move item],
+            })
+        }
     }
 
     let entry_counts: Vec<(viz.contract.Target, u64)> = []
@@ -841,5 +895,5 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         delivered_wakeups,
         entry_counts,
     )
-    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book }
+    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book, recovered_wakeups }
 }

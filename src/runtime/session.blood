@@ -1,16 +1,20 @@
 namespace viz.runtime
 
 // Private session binding persisted in the relational `sessions` table.
+// Keyed by `(project_id, thread_id, harness)` so harnesses sharing a runner
+// binary (`npx`, `uvx`, `node`) never hijack each other's persisted sessions.
 // Never copy it into the transcript index, turns, snapshots, or diagnostics.
 priv struct Binding {
     priv program: str
     priv cwd: str
     priv version: u64
     priv session: acp.SessionId
+    priv harness: str = ""
 }
 
 @derive(sql.Row)
 priv struct SessionRow {
+    priv harness: str
     priv program: str
     priv cwd: str
     priv acp_version: u64
@@ -20,14 +24,16 @@ priv struct SessionRow {
 fn save_session(mut tx: sql.Tx, target: viz.contract.Target, binding: Binding, version: u64) needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
+    let harness = if binding.harness.is_empty() { binding.program } else { binding.harness }
     let program = binding.program
     let cwd = binding.cwd
     let acp_version = binding.version
     let session_id = binding.session.value
     let _ = tx.exec(sql"""
-INSERT INTO sessions(project_id, thread_id, program, cwd, acp_version, session_id, updated_version)
-VALUES($project, $thread, $program, $cwd, $acp_version, $session_id, $version)
-ON CONFLICT(project_id, thread_id, program) DO UPDATE SET
+INSERT INTO sessions(project_id, thread_id, harness, program, cwd, acp_version, session_id, updated_version)
+VALUES($project, $thread, $harness, $program, $cwd, $acp_version, $session_id, $version)
+ON CONFLICT(project_id, thread_id, harness) DO UPDATE SET
+    program = excluded.program,
     cwd = excluded.cwd,
     acp_version = excluded.acp_version,
     session_id = excluded.session_id,
@@ -35,35 +41,36 @@ ON CONFLICT(project_id, thread_id, program) DO UPDATE SET
 """)?
 }
 
-fn previous(target: viz.contract.Target, program: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
+fn previous(target: viz.contract.Target, harness: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
-    let .Some(row) = sql"SELECT program, cwd, acp_version, session_id FROM sessions WHERE project_id=$project AND thread_id=$thread AND program=$program".query_opt<SessionRow>()? else { return .None }
+    let .Some(row) = sql"SELECT harness, program, cwd, acp_version, session_id FROM sessions WHERE project_id=$project AND thread_id=$thread AND harness=$harness".query_opt<SessionRow>()? else { return .None }
     if row.cwd != cwd { return .None }
     .Some(Binding {
         program: row.program.clone(),
         cwd: row.cwd.clone(),
         version: row.acp_version,
         session: acp.SessionId { value: row.session_id.clone() },
+        harness: row.harness.clone(),
     })
 }
 
-fn delete_session(target: viz.contract.Target, program: str) needs { sql.Db } fails { sql.Error } {
+fn delete_session(target: viz.contract.Target, harness: str) needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
-    let _ = sql"DELETE FROM sessions WHERE project_id=$project AND thread_id=$thread AND program=$program".exec()?
+    let _ = sql"DELETE FROM sessions WHERE project_id=$project AND thread_id=$thread AND harness=$harness".exec()?
 }
 
 @derive(sql.Row)
-priv struct SessionProgramRow {
-    priv program: str
+priv struct SessionHarnessRow {
+    priv harness: str
 }
 
-fn latest_session_program(target: viz.contract.Target, exclude_program: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+fn latest_session_harness(target: viz.contract.Target, exclude_harness: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
-    let .Some(row) = sql"SELECT program FROM sessions WHERE project_id=$project AND thread_id=$thread AND program<>$exclude_program ORDER BY updated_version DESC LIMIT 1".query_opt<SessionProgramRow>()? else { return .None }
-    .Some(row.program.clone())
+    let .Some(row) = sql"SELECT harness FROM sessions WHERE project_id=$project AND thread_id=$thread AND harness<>$exclude_harness ORDER BY updated_version DESC LIMIT 1".query_opt<SessionHarnessRow>()? else { return .None }
+    .Some(row.harness.clone())
 }
 
 fn protocol_number(version: acp.Version) -> u64 {

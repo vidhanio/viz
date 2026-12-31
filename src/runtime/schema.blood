@@ -1,13 +1,14 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v9. Projects, threads (with kind/instructions/
+// Direct relational STRICT SQLite schema v10. Projects, threads (with kind/instructions/
 // paused/wipe_gen/context_since and partial unique lead index), turns, queue, recovered,
-// questions, timers, timer_firings, watches, watch_targets, wakeup_deliveries, blobs,
-// attachment_refs, sessions, receipts (idempotency only), and FTS5 entries are
-// single-source tables with no chunk-replay log and no JSON blobs.
+// questions, timers, timer_firings, watches, watch_targets, wakeup_deliveries,
+// pending_wakeups, blobs, attachment_refs, sessions (keyed by harness), receipts
+// (idempotency only), and FTS5 entries are single-source tables with no
+// chunk-replay log and no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 9
-priv const MIGRATION_NAME: str = "viz_relational_v9"
+priv const SCHEMA_FORMAT: u64 = 10
+priv const MIGRATION_NAME: str = "viz_relational_v10"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -164,15 +165,30 @@ CREATE TABLE wakeup_deliveries (
     trigger_kind TEXT NOT NULL,
     PRIMARY KEY (subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind)
 ) STRICT;
+CREATE TABLE pending_wakeups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_project INTEGER NOT NULL,
+    subscriber_thread INTEGER NOT NULL,
+    source_project INTEGER NOT NULL,
+    source_thread INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','failed','cancelled','interrupted','question','direct-message','timer','connector')),
+    watch_id INTEGER,
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind)
+) STRICT;
+CREATE INDEX pending_wakeups_by_sub ON pending_wakeups(subscriber_project, subscriber_thread, id);
 CREATE TABLE sessions (
     project_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
     program TEXT NOT NULL,
     cwd TEXT NOT NULL,
     acp_version INTEGER NOT NULL,
     session_id TEXT NOT NULL,
     updated_version INTEGER NOT NULL,
-    PRIMARY KEY (project_id, thread_id, program)
+    PRIMARY KEY (project_id, thread_id, harness)
 ) STRICT;
 CREATE TABLE receipts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

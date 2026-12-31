@@ -35,6 +35,32 @@ pub linear struct Runtime {
     priv stopped: bool = false
 }
 
+priv fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(socket) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        _ => ?
+    }
+    // Only consider unlinking a Unix domain socket (FileKind.Other; S_IFSOCK when mode is populated).
+    let is_socket = st.kind == .Other && (st.mode == 0u16 || (st.mode & 0o170000u16) == 0o140000u16)
+    if !is_socket { return }
+    let _unlinked = try {
+        let fd = std.sys.Unix.connect(socket)?
+        // A live listener is accepting connections on this socket; never unlink it.
+        std.sys.Net.close_quiet(move fd)
+        false
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNREFUSED => {
+            // Stale leftover socket from an unclean exit (e.g. SIGKILL): safe to unlink.
+            std.sys.Fs.remove(socket) catch {
+                std.sys.IoError { kind: .NotFound, .. } => return
+                _ => ?
+            }
+            true
+        }
+        std.sys.IoError { .. } => false
+    }
+}
+
 // No socket operation until this process owns the store lock and has opened
 // the persistent SQLite connection under it. Teardown order must be:
 // Runtime.close, exit the sql.sqlite.Open provide block, then StoreLock.release.
@@ -68,6 +94,7 @@ pub fn Runtime.open(
     for tz in init_tzs {
         let _ = load_timezone(mut zones, tz)
     }
+    cleanup_stale_socket(socket)?
     let listener = viz.transport.Listener.bind(socket)?
     Runtime { store, blobs, listener, zones }
 }
@@ -354,23 +381,16 @@ priv fn handle_cleanup_blobs(
     now: viz.contract.Timestamp,
 ) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let referenced = store.state.referenced_blobs()
-    let .Ok(db_refs) = try load_referenced_digests_from_db() else { fail .Storage }
-    for d in db_refs.items_view() {
-        let _ = referenced.insert(d.clone())
-    }
-    let .Ok(created_times) = try load_all_blob_created_times() else { fail .Storage }
-    let gc_store = BlobStore.new(blobs.root, viz.contract.BlobLimits {
-        max_blob_bytes: blobs.limits.max_blob_bytes,
-        retention_ns,
-    })
-    match try gc_store.cleanup_unreferenced(referenced, created_times, now) {
-        .Err(err) => .Refused(err)
-        .Ok(removed_digests) => {
-            let removed = removed_digests.len()
-            let .Ok(retained) = try delete_blob_metadata_rows(removed_digests.view_of()) else { fail .Storage }
-            .BlobsCleaned { removed, retained }
+    let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
+    for digest in removed_digests {
+        let .Ok(path) = try blobs.blob_path(digest) else { continue }
+        match try std.sys.Fs.remove(path) {
+            .Ok(_) => {}
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+            .Err(_) => return .Refused(.Io)
         }
     }
+    .BlobsCleaned { removed: removed_digests.len(), retained }
 }
 
 // Pump a single peer without waiting for input or buffering output.
@@ -404,8 +424,8 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
         .Submit(cmd) => {
             let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
-            let blobs_ok = blobs_exist_in_db(cmd)
-            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd), repeating_due, blobs_ok) else {
+            let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
+            let .Ok(proposal) = try prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok) else {
                 r.listener.write(id, .Limit)?
                 return true
             }

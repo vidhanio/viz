@@ -8,9 +8,26 @@ namespace viz.runtime
 priv struct opsrt_SockState {
     priv next_fd: i32 = 100
     priv pending_accept: Vec<i32> = []
+    priv pending_accept_errors: Vec<std.sys.IoKind> = []
+    priv stale_sockets: Set<str> = Set.new()
+    priv live_sockets: Set<str> = Set.new()
     priv peers: Map<i32, i32> = Map.new()
     priv inbox: Map<i32, Vec<u8>> = Map.new()
     priv closed: Set<i32> = Set.new()
+}
+
+priv layer opsrt_MockSocketFs(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        let is_sock = state.with_mutex { s =>
+            s.stale_sockets.contains(path) || s.live_sockets.contains(path)
+        }
+        if is_sock {
+            return std.sys.Stat { kind: .Other, mode: 0o140600u16, ..st }
+        }
+        st
+    }
+    ..
 }
 
 priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Unix needs { std.sys.Fs } {
@@ -24,10 +41,16 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         std.os.from_raw(fd)
     }
     fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let busy = state.with_mutex { s => s.live_sockets.contains(path) || s.stale_sockets.contains(path) }
+        if busy && std.sys.Fs.exists(path)? {
+            fail std.sys.io_of(std.os.EADDRINUSE, path)
+        }
         std.sys.Fs.write(path, [])?
         let fd = state.with_mutex { mut s =>
             let id = s.next_fd
             s.next_fd += 1
+            let _ = s.stale_sockets.remove(path)
+            let _ = s.live_sockets.insert(path.clone())
             id
         }
         std.os.from_raw(fd)
@@ -35,6 +58,10 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
     fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
         if !(std.sys.Fs.exists(path)?) {
             fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+        }
+        let is_stale = state.with_mutex { s => s.stale_sockets.contains(path) && !s.live_sockets.contains(path) }
+        if is_stale {
+            fail std.sys.io_of(std.os.ECONNREFUSED, path)
         }
         let client_fd = state.with_mutex { mut s =>
             let cfd = s.next_fd
@@ -50,6 +77,20 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         std.os.from_raw(client_fd)
     }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let injected_err: Option<std.sys.IoKind> = state.with_mutex { mut s =>
+            if s.pending_accept_errors.is_empty() {
+                .None
+            } else {
+                let first = s.pending_accept_errors[0]
+                let rest: Vec<std.sys.IoKind> = []
+                for i in 1..s.pending_accept_errors.len() { rest.push(s.pending_accept_errors[i]) }
+                s.pending_accept_errors = move rest
+                .Some(first)
+            }
+        }
+        if injected_err is .Some(kind) {
+            fail std.sys.IoError { kind, path: "" }
+        }
         let accepted: Option<i32> = state.with_mutex { mut s =>
             if s.pending_accept.is_empty() {
                 .None
@@ -660,6 +701,156 @@ test "ops runtime: ShutdownCoordinator verifies zero leaks across workers, child
 
             let srv_logs = read_server_logs(state_dir, 20u64)?
             assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
+        }
+    }
+}
+
+@tag("host")
+test "serve loop: transient accept errors continue cleanly, discovery attributes to worker harness_name, and stale steering ignores Unavailable" {
+    assert(is_transient_accept_io(.WouldBlock))
+    assert(is_transient_accept_io(.BrokenPipe))
+    assert(is_transient_accept_io(.Other { code: std.os.EINTR }))
+    assert(is_transient_accept_io(.Other { code: std.os.ECONNABORTED }))
+    assert(is_transient_accept_io(.Other { code: std.os.ECONNRESET }))
+    assert(!is_transient_accept_io(.Invalid))
+    assert(!is_transient_accept_io(.Other { code: std.os.EBADF }))
+
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {
+            pending_accept_errors: [
+                .Other { code: std.os.EINTR },
+                .Other { code: std.os.ECONNABORTED },
+                .Other { code: std.os.ECONNRESET },
+                .BrokenPipe,
+                .WouldBlock,
+                .Other { code: std.os.EBADF },
+            ],
+        }))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-serve-fixes-")?
+            defer std.r#test.TempDir.close(move dir)?
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+            let two_harness_cfg = """
+[harnesses.alpha]
+program = "/bin/alpha"
+models = ["a1"]
+
+[harnesses.beta]
+program = "/bin/beta"
+models = ["b1"]
+"""
+            std.sys.write_text(config_path, two_harness_cfg)?
+
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                defer Runtime.close(move r)?
+
+                // 1. All 5 transient accept errors return Ok(false) without crashing the daemon.
+                for _ in 0..5 {
+                    assert(!(try_accept_peer(mut r, mut ops)?))
+                }
+                // Fatal EBADF fails Error.Unavailable.
+                assert((try try_accept_peer(mut r, mut ops)) == .Err(.Unavailable))
+
+                // 2. Stale/already-resolved steering returns false cleanly instead of failing Error.Unavailable.
+                let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+                assert(!(r.resolve_steering_if_active(t1, viz.contract.QueueId { value: 999 }, .Uncertain, "stale")?))
+
+                // 3. Discovery updates the worker's harness_name ("alpha"), NOT t.next_selection ("beta").
+                let sess = viz.contract.SessionId { value: 1 }
+                let stream = viz.transport.Stream.connect(sock_path)?
+                defer viz.transport.Stream.close(move stream)
+                let peer = r.accept()?
+                opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
+                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                    machine: viz.contract.Machine { value: 1 }, target: t1,
+                    intent: .StartThread("DiscTest", .None),
+                }, opsrt_ts(2))?.result is .Accepted(_))
+                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                    machine: viz.contract.Machine { value: 1 }, target: t1,
+                    intent: .Select(viz.contract.AgentSelection { harness: .Some(viz.contract.HarnessName { value: "beta" }) }),
+                }, opsrt_ts(3))?.result is .Accepted(_))
+
+                r.record_discovered_version("alpha", 2u64, true, [])
+                let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "alpha" }) else {
+                    assert(false)
+                    return
+                }
+                let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "beta" }) else {
+                    assert(false)
+                    return
+                }
+                assert(alpha_spec.acp_version == .Some(2u64))
+                assert(alpha_spec.steering)
+                assert(beta_spec.acp_version.is_none())
+                assert(!beta_spec.steering)
+            }
+        }
+    }
+}
+
+@tag("host")
+test "Runtime.open unlinks stale leftover socket after unclean exit and refuses live socket" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("viz-stale-sock-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let stale_sock = dir.join("stale.sock")?
+        let live_sock = dir.join("live.sock")?
+        let blob_dir = dir.join("blobs")?
+
+        std.sys.Fs.write(stale_sock, [])?
+        std.sys.Fs.write(live_sock, [])?
+        let stale_set = Set.new<str>()
+        let _ = stale_set.insert(stale_sock.clone())
+        let live_set = Set.new<str>()
+        let _ = live_set.insert(live_sock.clone())
+
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {
+            stale_sockets: move stale_set,
+            live_sockets: move live_set,
+        }))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockSocketFs(sock) } {
+            provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+                {
+                    let lock = StoreLock.acquire(db_path)?
+                    defer StoreLock.release(move lock)
+                    provide { sql.sqlite.Open(db_path, .{}) } {
+                        // 1. Stale leftover socket (ECONNREFUSED) is unlinked and Runtime.open succeeds.
+                        let r = Runtime.open(lock, stale_sock, viz.contract.Machine { value: 1 }, viz.contract.AgentCatalog {}, .Some(blob_dir.clone()))?
+                        Runtime.close(move r)?
+                    }
+                }
+                {
+                    let lock2 = StoreLock.acquire(db_path)?
+                    defer StoreLock.release(move lock2)
+                    provide { sql.sqlite.Open(db_path, .{}) } {
+                        // 2. Live socket (connect succeeds) is NOT unlinked and Runtime.open fails cleanly.
+                        let live_refused = try {
+                            let r2 = Runtime.open(lock2, live_sock, viz.contract.Machine { value: 1 }, viz.contract.AgentCatalog {}, .Some(blob_dir))?
+                            Runtime.close(move r2)?
+                            false
+                        } catch {
+                            std.sys.IoError { .. } => true
+                            _ => ?
+                        }
+                        assert(live_refused)
+                        assert(std.sys.Fs.exists(live_sock)?)
+                    }
+                }
+            }
         }
     }
 }

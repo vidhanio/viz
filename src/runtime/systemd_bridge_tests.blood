@@ -36,6 +36,7 @@ test "systemd bridge parses activation, watchdog, and formats systemd-notify arg
         }
         assert(ready_cmd.program == "systemd-notify")
         assert(ready_cmd.args == ["--ready", "--status=viz ready FAKE=1"])
+        assert(ready_cmd.timeout_ns == 2_000_000_000u64)
 
         let reload_events = bridge.session.begin_reload(5_000, .Some("reloading config"))?
         let .Some(reload_cmd) = build_systemd_notify_command(reload_events) else {
@@ -43,6 +44,7 @@ test "systemd bridge parses activation, watchdog, and formats systemd-notify arg
             return
         }
         assert(reload_cmd.args == ["--reloading", "MONOTONIC_USEC=5000", "--status=reloading config"])
+        assert(reload_cmd.timeout_ns == 2_000_000_000u64)
 
         let _ = bridge.session.finish_reload(6_000, .None)?
         assert(bridge.session.tick_watchdog(20_000_000).is_empty())
