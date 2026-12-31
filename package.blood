@@ -5,7 +5,7 @@ Package {
     entry: "viz.main"
     caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Net, .Process]
     deps: [
-        Dep { name: "viz.runtime", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "viz.cli" }
     ]
 }

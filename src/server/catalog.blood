@@ -7,7 +7,7 @@ priv fn check_name(name: str) fails { viz.contract.Refusal } {
 }
 
 priv fn check_path(path: str, valid: bool) fails { viz.contract.Refusal } {
-    if !valid || !path.starts_with("/") || path.len() > 1024 || path.contains("\0") { fail .Invalid }
+    if !valid || !std.path.is_abs_in(.Posix, path) || path.len() > 1024 || path.contains("\0") { fail .Invalid }
 }
 
 fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, valid: bool) -> viz.contract.Catalog fails { viz.contract.Refusal } {

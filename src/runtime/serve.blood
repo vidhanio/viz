@@ -92,26 +92,43 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs 
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let value: Option<str> = try std.sys.Fs.read_text(config)
-    let .Some(text) = value else { fail .Unavailable }
-    let .Ok(settings) = try toml.parse(text) else { fail .Unavailable }
-    let .Some(program) = settings.get_str("harness") else { fail .Unavailable }
-    let version: acp.Version = if settings.get("acp_version").is_none() { .V1 } else {
-        match settings.get_int("acp_version") {
-            .Some(1) => .V1
-            .Some(2) => .V2
-            _ => fail .Unavailable
-        }
+@derive(config.Config)
+struct ServerConfig {
+    priv harness: str
+    priv acp_version: u64 = 1
+}
+
+struct Settings {
+    priv program: str
+    priv version: acp.Version
+}
+
+fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
+    if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
+    let version: acp.Version = match config.acp_version {
+        1 => .V1
+        2 => .V2
+        _ => fail .Unavailable
     }
-    if program.len() > 4096 || program.is_empty() { fail .Unavailable }
+    Settings { program: config.harness.clone(), version }
+}
+
+fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let .Ok(cfg) = try config.Loader.new().with_toml_file(path).decode<ServerConfig>() else { fail .Unavailable }
+    cfg.validate()?
+}
+
+pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let settings = load_settings(config)?
+    let program = settings.program
+    let version = settings.version
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
     if !std.sys.Fs.exists(state)? {
         std.sys.Fs.make_dir_all(std.path.parent(state) ?? ".")?
         std.sys.Fs.create_dir_mode(state, 0o700)?
     }
-    let r = Runtime.start("$state/viz.db", "$state/viz.sock", viz.contract.Machine { value: 1 })?
+    let r = Runtime.start(std.path.join(state, "viz.db"), std.path.join(state, "viz.sock"), viz.contract.Machine { value: 1 })?
     defer Runtime.close(move r)?
     r.listener.polling()?
     r.recover()?

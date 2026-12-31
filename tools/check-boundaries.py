@@ -11,14 +11,14 @@ ALLOWED = {
     "viz.server": {"viz.contract"},
     "viz.client": {"viz.contract"},
     "viz.transport": {"viz.contract"},
-    "viz.runtime": {"acp", "toml", "viz.server", "viz.contract", "viz.transport"},
+    "viz.runtime": {"acp", "config", "viz.server", "viz.contract", "viz.transport"},
     "viz.connection": {"viz.client", "viz.contract", "viz.transport"},
     "viz.cli": {"viz.client", "viz.connection"},
     "viz": {"viz.runtime", "viz.cli"},
 }
 ALLOWED["lab"] = set(ALLOWED) - {"viz"}
 ALLOWED["verify"] = set()
-PINNED = {"jsonrpc": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
+PINNED = {"config": {"toml"}, "jsonrpc": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
 ALLOWED["viz.runtime"].update({"sql", "sql.sqlite"})
 PURE = {"acp", "viz.contract", "viz.client", "viz.server"}
 

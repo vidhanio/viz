@@ -150,7 +150,7 @@ priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } 
         _ => return true
     }
     if path.is_empty() { return true }
-    if !path.starts_with("/") || path.contains("\0") { return false }
+    if !std.path.is_abs_in(.Posix, path) || path.contains("\0") { return false }
     let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
     info.kind == .Dir
 }

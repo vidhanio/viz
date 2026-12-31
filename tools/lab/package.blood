@@ -4,7 +4,7 @@ Package {
     caps: [.Env, .Stdio, .Fs]
     test_caps: [.Net, .Clock, .Random]
     test_deps: [
-        Dep { name: "viz.runtime", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "viz.connection" }
         Dep { name: "viz.transport" }
     ]

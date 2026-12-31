@@ -1,0 +1,36 @@
+namespace viz.runtime
+
+test "FrameQueue reassembles partial chunks and preserves multiple NDJSON lines" {
+    let q = FrameQueue.new(acp.MAX_FRAME)
+    assert q.is_empty()
+    q.feed("{\"id\":1,")?
+    assert q.is_empty()
+    assert q.pop() is .None
+    q.feed("\"ok\":true}\n{\"id\":2,\"ok\":false}\n{\"id\":3")?
+    assert q.pop() == .Some("{\"id\":1,\"ok\":true}")
+    assert q.pop() == .Some("{\"id\":2,\"ok\":false}")
+    assert q.pop() is .None
+    assert q.is_empty()
+    q.feed("}\n")?
+    assert q.pop() == .Some("{\"id\":3}")
+    assert q.finish()? is .None
+}
+
+test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8" {
+    let small = FrameQueue.new(10)
+    small.feed("{\"a\":1234}\n")?
+    assert small.pop() == .Some("{\"a\":1234}")
+
+    let over = FrameQueue.new(10)
+    assert (try over.feed("{\"a\":12345}\n")) is .Err(.Limit)
+
+    let bad_json = FrameQueue.new(acp.MAX_FRAME)
+    assert (try bad_json.feed("{bad}\n")) is .Err(.Malformed)
+
+    let bad_utf8 = FrameQueue.new(acp.MAX_FRAME)
+    assert (try bad_utf8.feed(['{', '"', 'k', '"', ':', '"', 0xffu8, '"', '}', '\n'])) is .Err(.Malformed)
+
+    let trunc = FrameQueue.new(acp.MAX_FRAME)
+    trunc.feed("{\"a\":1")?
+    assert (try trunc.finish()) is .Err(.Malformed)
+}

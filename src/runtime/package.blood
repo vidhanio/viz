@@ -1,10 +1,9 @@
 Package {
     name: "viz.runtime"
-    caps: [.Clock, .Fs, .Random, .Stdio]
-    test_caps: [.Env]
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "acp" }
-        Dep { name: "toml", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "viz.server" }
