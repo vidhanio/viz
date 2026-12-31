@@ -72,3 +72,19 @@ test "every truncated send, invalid utf8 and overflowing prompt length fail deco
     frame.put_u64_be(end - 9, std.u64.MAX)
     assert((try decode(frame.view_of()[4..end])) is .Err(.Limit))
 }
+
+test "page scope, directions, maximum entries and limit survive private framing" {
+    let scope = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let q = viz.contract.Query { scope, cursor: 7, term: "needle" }
+    round_trip(.Ask(.Read(q.clone())))?
+    q.term = ""
+    q.direction = .After
+    round_trip(.Ask(.Read(q.clone())))?
+    let page = viz.contract.Page { revision: 9 }
+    let e = viz.contract.Entry { target: scope, turn: 8, entry: 1, cursor: 24, kind: .Prompt,
+        project_name: std.text.repeat("p", 128), title: std.text.repeat("t", 128), text: std.text.repeat("x", 1024) }
+    for _ in 0..viz.contract.PAGE_SIZE { page.entries.push(e.clone()) }
+    round_trip(.Answer(.Page(page.clone())))?
+    page.entries.push(e.clone())
+    assert((try encode(.Answer(.Page(page)))) is .Err(.Limit))
+}

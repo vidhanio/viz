@@ -1,7 +1,7 @@
 namespace viz.connection
 
 @derive(Copy, Eq, Show)
-pub enum Delivery { Connected, Reply, Snapshot, Event, Idle }
+pub enum Delivery { Connected, Reply, Snapshot, Event, Idle, Page }
 
 @derive(Copy, Show)
 pub enum Replaced { Store }
@@ -76,6 +76,11 @@ pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -
             client.update(change)
             .Event
         }
+        .Page(page) => {
+            let .Read(q) = req else { fail .OutOfOrder }
+            if !client.observe_page(q, page) { fail .OutOfOrder }
+            .Page
+        }
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
             .Idle
@@ -110,4 +115,16 @@ pub fn Connection.refresh(mut link: Connection, mut client: viz.client.Client) -
     let sent: Option<()> = if client.needs_snapshot() { try link.subscribe() } else { try link.next() }
     if sent.is_none() { fail .Lost }
     link.exchange(mut client)?
+}
+
+pub fn Connection.query(mut link: Connection, q: viz.contract.Query) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.request(.Read(q.clone()))?
+}
+
+pub fn Connection.read(mut link: Connection, mut client: viz.client.Client, q: viz.contract.Query) needs { std.sys.Net } fails { Failure } {
+    try { link.query(q)? } catch {
+        viz.transport.Error.Limit => fail .Capacity
+        _ => fail .Lost
+    }
+    let _ = link.exchange(mut client)?
 }

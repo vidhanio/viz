@@ -8,6 +8,7 @@ pub enum Outcome {
 }
 
 pub struct Client {
+    priv page: viz.contract.Page = viz.contract.Page { revision: 0 }
     priv session: u64
     priv instance: Option<u64> = .None
     priv sequence: u64 = 0
@@ -95,6 +96,7 @@ pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
     for turn in snapshot.turns { c.confirm(turn.target, turn) }
     c.view = snapshot.clone()
+    c.refresh_labels()
     c.resync = false
 }
 
@@ -111,9 +113,13 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
                 return
             }
         }
+        if change.evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
         c.view.turns.push(turn.clone())
     } else {
-        if change.catalog is .Some(catalog) { c.view.replace_catalog(catalog) } else { c.resync = true }
+        if change.catalog is .Some(catalog) {
+            c.view.replace_catalog(catalog)
+            c.refresh_labels()
+        } else { c.resync = true }
     }
 }
 

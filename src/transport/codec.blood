@@ -88,6 +88,19 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
             }
             .Subscribe => b.push_byte(2)
             .Next => b.push_byte(3)
+            .Read(q) => {
+                b.push_byte(13)
+                put_target(mut b, q.scope)
+                put_text(mut b, q.term, 256)?
+                b.push_byte(match q.direction {
+                    .Before => 0
+                    .After => 1
+                    .At => 2
+                    .Turn => 3
+                })
+                b.push_u64_be(q.cursor)
+                b.push_u64_be(q.limit)
+            }
             .Submit(cmd) => {
                 b.push_byte(4)
                 put_command(mut b, cmd)?
@@ -103,6 +116,31 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
             .Busy => b.push_byte(7)
             .Limit => b.push_byte(8)
             .Idle => b.push_byte(9)
+            .Page(page) => {
+                if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
+                b.push_byte(14)
+                b.push_u64_be(page.revision)
+                b.push_u64_be(page.entries.len())
+                for e in page.entries {
+                    put_target(mut b, e.target)
+                    put_text(mut b, e.project_name, 128)?
+                    put_text(mut b, e.title, 128)?
+                    b.push_u64_be(e.turn)
+                    b.push_u64_be(e.entry)
+                    b.push_u64_be(e.cursor)
+                    b.push_byte(match e.kind {
+                        .Prompt => 0
+                        .Assistant => 1
+                        .State(.Accepted) => 2
+                        .State(.Running) => 3
+                        .State(.Stopping) => 4
+                        .State(.Completed) => 5
+                        .State(.Cancelled) => 6
+                        .State(.Interrupted) => 7
+                    })
+                    put_text(mut b, e.text)?
+                }
+            }
             .Reply(reply) => {
                 b.push_byte(10)
                 put_command(mut b, reply.command)?
@@ -141,6 +179,10 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 b.push_u64_be(e.machine.value)
                 b.push_u64_be(e.revision)
                 put_target(mut b, e.target)
+                if e.evicted is .Some(id) {
+                    b.push_byte(1)
+                    put_id(mut b, id)
+                } else { b.push_byte(0) }
                 if e.catalog is .Some(c) {
                     b.push_byte(2)
                     put_catalog(mut b, c)?
@@ -234,6 +276,45 @@ priv fn turn(mut r: std.bytes.Reader) -> viz.contract.Turn fails { Error } {
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
     let r = std.bytes.Reader.new(bytes)
     let msg: Message = match tag(mut r)? {
+        13 => {
+            let scope = target(mut r)?
+            let term = read_text(mut r, 256)?
+            let direction: viz.contract.Direction = match tag(mut r)? {
+                0 => .Before
+                1 => .After
+                2 => .At
+                3 => .Turn
+                _ => fail .Malformed
+            }
+            let cursor = number(mut r)?
+            .Ask(.Read(viz.contract.Query { scope, term, direction, cursor, limit: number(mut r)? }))
+        }
+        14 => {
+            let page = viz.contract.Page { revision: number(mut r)? }
+            let count = number(mut r)?
+            if count > viz.contract.PAGE_SIZE { fail .Limit }
+            for _ in 0..count {
+                let dest = target(mut r)?
+                let project_name = read_text(mut r, 128)?
+                let title = read_text(mut r, 128)?
+                let revision = number(mut r)?
+                let entry = number(mut r)?
+                let cursor = number(mut r)?
+                let kind: viz.contract.Kind = match tag(mut r)? {
+                    0 => .Prompt
+                    1 => .Assistant
+                    2 => .State(.Accepted)
+                    3 => .State(.Running)
+                    4 => .State(.Stopping)
+                    5 => .State(.Completed)
+                    6 => .State(.Cancelled)
+                    7 => .State(.Interrupted)
+                    _ => fail .Malformed
+                }
+                page.entries.push(viz.contract.Entry { target: dest, project_name, title, turn: revision, entry, cursor, kind, text: read_text(mut r)? })
+            }
+            .Answer(.Page(page))
+        }
         1 => .Ask(.Hello(number(mut r)?))
         2 => .Ask(.Subscribe)
         3 => .Ask(.Next)
@@ -281,6 +362,11 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
             let revision = number(mut r)?
             if revision == 0 { fail .Malformed }
             let dest = target(mut r)?
+            let evicted: Option<viz.contract.Operation> = match tag(mut r)? {
+                0 => .None
+                1 => .Some(operation(mut r)?)
+                _ => fail .Malformed
+            }
             let catalog: Option<viz.contract.Catalog> = .None
             let item: Option<viz.contract.Turn> = match tag(mut r)? {
                 0 => .None
@@ -291,7 +377,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
                 }
                 _ => fail .Malformed
             }
-            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item, catalog }))
+            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item, catalog, evicted }))
         }
         _ => fail .Malformed
     }

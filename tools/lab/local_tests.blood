@@ -397,7 +397,7 @@ test "writer exclusion precedes bind even for another live socket" {
     }
 }
 
-test "a full transcript stays readable and retries still resolve" {
+test "a full pending queue stays readable and retries still resolve" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -444,5 +444,58 @@ test "a full transcript stays readable and retries still resolve" {
         assert(pump(mut server, mut b, mut fresh)? == .Snapshot)
         assert(fresh.snapshot().turns.len() == viz.transport.MAX_TURNS)
         assert(fresh.snapshot() == server.snapshot())
+    }
+}
+
+test "find-an-old-turn beyond live projection during a stream over Unix and SQLite" {
+    provide { LocalHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let socket = dir.join("socket")?
+        let machine = viz.contract.Machine { value: 1 }
+        let server = viz.runtime.Runtime.start(dir.join("db")?, socket, machine)?
+        defer viz.runtime.Runtime.close(move server)?
+        let t = viz.client.thread(1)
+        let a = viz.client.local(5)
+        let peer = connect(mut server, socket, mut a)?
+        defer detach(move peer, mut a)
+        peer.link.submit(a.create(t))?
+        assert(pump(mut server, mut peer, mut a)? == .Reply)
+        for i in 0..70 {
+            let cmd = a.send(t, "message $i")
+            peer.link.submit(cmd)?
+            assert(pump(mut server, mut peer, mut a)? == .Reply)
+            let _ = server.attempt(cmd.id)?
+            let job = viz.server.Finished { id: cmd.id, target: t, machine }
+            server.progress(job, .Started)?
+            if i == 69 {
+                peer.link.query(viz.client.page(t, .Before, 0, 9))?
+                assert(pump(mut server, mut peer, mut a)? == .Page)
+                let anchor = a.reading().entries[0].entry
+                assert(anchor == 202)
+                server.progress(job, .Chunk("stream"))?
+                peer.link.subscribe()?
+                assert(pump(mut server, mut peer, mut a)? == .Snapshot)
+                assert(a.reading().entries[0].entry == anchor)
+                peer.link.query(viz.client.page(t, .Before, anchor, 5))?
+                assert(pump(mut server, mut peer, mut a)? == .Page)
+                for j in 0..5 { assert(a.reading().entries[j].entry == 197 + j) }
+                server.progress(job, .Chunk("ing"))?
+                peer.link.query(viz.client.page(t, .After, 201, 9))?
+                assert(pump(mut server, mut peer, mut a)? == .Page)
+                for j in 0..9 { assert(a.reading().entries[j].entry == anchor + j) }
+                assert(a.reading().entries[7].text == "streaming")
+            }
+            server.progress(job, .Completed)?
+        }
+        assert(server.snapshot().turns.len() == viz.contract.LIVE_TURNS)
+        peer.link.query(viz.client.search(t, "MESSAGE 0")?)?
+        assert(pump(mut server, mut peer, mut a)? == .Page)
+        let hit = a.reading().entries[0].clone()
+        assert(hit.entry == 1)
+        peer.link.query(viz.client.page(t, .At, hit.entry, 3))?
+        assert(pump(mut server, mut peer, mut a)? == .Page)
+        assert(a.reading().entries[0] == hit)
+        assert(a.reading().entries[2].kind == .State(.Completed))
     }
 }

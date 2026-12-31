@@ -15,6 +15,13 @@ CREATE TABLE IF NOT EXISTS receipts (
     prompt TEXT, accepted_at TEXT NOT NULL, revision INTEGER, refusal TEXT,
     stop_session TEXT, stop_sequence TEXT, edit TEXT, UNIQUE(session,sequence)
 );
+CREATE TABLE entries (
+    cursor INTEGER PRIMARY KEY, project TEXT NOT NULL, thread TEXT NOT NULL,
+    turn INTEGER NOT NULL, entry INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+    session TEXT NOT NULL, sequence TEXT NOT NULL, UNIQUE(thread, entry)
+);
+CREATE INDEX by_operation ON entries(session,sequence);
+CREATE INDEX by_project ON entries(project,cursor);
 CREATE TABLE IF NOT EXISTS deliveries (
     ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
     stage TEXT NOT NULL, body TEXT NOT NULL
@@ -215,11 +222,13 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
             let _ = tx.exec(sql"INSERT INTO receipts VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$stop_session,$stop_sequence,$edit)")?
+            if reply.result is .Accepted(revision) { index_command(mut tx, cmd, revision)? }
         }
         .Delivery(id, stage, body) => {
             let session = "${id.session}"
             let sequence = "${id.sequence}"
             let _ = tx.exec(sql"INSERT INTO deliveries VALUES($ordinal,$session,$sequence,$stage,$body)")?
+            index_progress(mut tx, id, stage, body)?
         }
     }
     if fault == .BeforeCommit { fail .Interrupted }
@@ -250,7 +259,7 @@ priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64, directory_ok: boo
             match cmd.intent {
                 .Edit(.NewProject(_, _)) => if snapshot.catalog.projects.len() >= viz.transport.MAX_THREADS { fail .Limit }
                 .Create | .Edit(.Start(_, _)) => if snapshot.targets.len() >= viz.transport.MAX_THREADS { fail .Limit }
-                .Send(_) => if snapshot.turns.len() >= viz.transport.MAX_TURNS { fail .Limit }
+                .Send(_) => if s.state.pending_count() >= viz.contract.LIVE_TURNS { fail .Limit }
                 .Stop(_) | .Edit(_) => {}
             }
         }

@@ -3,7 +3,7 @@ namespace viz.transport
 pub const VERSION: u64 = 3
 pub const MAX_PROMPT: u64 = 1024
 pub const MAX_THREADS: u64 = 8
-pub const MAX_TURNS: u64 = 48
+pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 priv const MAX_FRAME: u64 = 170000
 pub const MAX_STREAMS: u64 = 8
 pub const MAX_LAG: u64 = 4
@@ -16,6 +16,7 @@ pub enum Request {
     Hello(u64)
     Submit(viz.contract.Command)
     Subscribe
+    Read(viz.contract.Query)
     Next
 }
 
@@ -29,6 +30,7 @@ pub enum Response {
     Snapshot(viz.contract.Snapshot)
     Event(viz.contract.Update)
     Idle
+    Page(viz.contract.Page)
 }
 
 @derive(Eq)

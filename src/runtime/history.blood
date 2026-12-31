@@ -1,0 +1,97 @@
+namespace viz.runtime
+
+// The append-only receipt journal remains authoritative on retry. Its query
+// index has three stable slots per turn, including during partial delivery.
+fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: u64) needs { sql.Db } fails { sql.Error } {
+    let session = "${cmd.id.session}"
+    let sequence = "${cmd.id.sequence}"
+    let project = "${cmd.target.project.value}"
+    let thread = "${cmd.target.thread.value}"
+    match cmd.intent {
+        .Send(text) => {
+            let pos = revision * 3
+            let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$revision,coalesce(max(entry),0)+1,'prompt',$text,$session,$sequence FROM entries WHERE thread=$thread")?
+            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,'assistant','',session,sequence FROM entries WHERE cursor=$pos")?
+            let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,'accepted','',session,sequence FROM entries WHERE cursor=$pos")?
+        }
+        .Stop(id) => index_progress(mut tx, id, "stopping", "")?
+        .Edit(.Delete(_)) => {
+            let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
+        }
+        _ => {}
+    }
+}
+
+fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: str, body: str) needs { sql.Db } fails { sql.Error } {
+    if stage == "attempted" || stage == "completed" { return }
+    let session = "${id.session}"
+    let sequence = "${id.sequence}"
+    let n = if stage == "chunk" {
+        tx.exec(sql"UPDATE entries SET body=body||$body WHERE session=$session AND sequence=$sequence AND kind='assistant'")?
+    } else {
+        tx.exec(sql"UPDATE entries SET kind=$stage,body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ('prompt','assistant')")?
+    }
+    if n != 1 { fail .Decode }
+}
+
+@derive(sql.Row)
+priv struct Hit {
+    priv project: str
+    priv thread: str
+    priv turn: u64
+    priv entry: u64
+    priv cursor: u64
+    priv kind: str
+    priv body: str
+}
+
+priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry fails { sql.Error } {
+    let kind: viz.contract.Kind = match h.kind {
+        "prompt" => .Prompt
+        "assistant" => .Assistant
+        "accepted" => .State(.Accepted)
+        "started" => .State(.Running)
+        "stopping" => .State(.Stopping)
+        "done" => .State(.Completed)
+        "cancelled" => .State(.Cancelled)
+        "interrupted" => .State(.Interrupted)
+        _ => fail .Decode
+    }
+    for t in c.threads {
+        if "${t.target.thread.value}" != h.thread { continue }
+        for p in c.projects {
+            if p.id == t.target.project && "${p.id.value}" == h.project {
+                return viz.contract.Entry { target: t.target, title: t.title.clone(), project_name: p.name.clone(),
+                    turn: h.turn, entry: h.entry, cursor: h.cursor, kind, text: h.body.clone() }
+            }
+        }
+    }
+    fail .Decode
+}
+
+fn read_history(path: str, s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error } {
+    let project = "${q.scope.project.value}"
+    let thread = "${q.scope.thread.value}"
+    let n = q.limit
+    let pos = q.cursor
+    let term = q.term
+    let page = viz.contract.Page { revision: s.revision }
+    provide { sql.sqlite.Open(path, .{}) } {
+        let hits = if !term.is_empty() {
+            if q.direction != .Before { fail .Usage }
+            sql"SELECT * FROM entries WHERE ($project='0' OR project=$project) AND ($thread='0' OR thread=$thread) AND ($pos=0 OR cursor<$pos) AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+        } else {
+            match q.direction {
+                .Before => sql"SELECT * FROM entries WHERE thread=$thread AND ($pos=0 OR entry<$pos) ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
+                .After => sql"SELECT * FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+                .At => sql"SELECT * FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+                .Turn => sql"SELECT * FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            }
+        }
+        for i in 0..hits.len() {
+            let j = if term.is_empty() && q.direction == .Before { hits.len() - i - 1 } else { i }
+            page.entries.push(hits[j].entry_value(s.catalog)?)
+        }
+    }
+    page
+}

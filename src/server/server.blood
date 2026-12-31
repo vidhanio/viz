@@ -105,7 +105,16 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
         }
         .Send(prompt) => .Some(viz.contract.Turn { target: command.target, id: command.id, prompt: prompt.clone(), revision, accepted_at: now })
     }
-    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn, catalog }
+    let evicted: Option<viz.contract.Operation> = .None
+    if command.intent is .Send(_) && s.snapshot.turns.len() >= viz.contract.LIVE_TURNS {
+        for item in s.snapshot.turns {
+            if !s.pending.contains(item.id) {
+                evicted = .Some(item.id)
+                break
+            }
+        }
+    }
+    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn, catalog, evicted }
     let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(revision) }
     Plan { version, record: true, reply, update: .Some(update) }
 }
@@ -126,6 +135,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
             } else {
                 s.pending.insert(turn.id, plan.reply.command.clone())
+                if change.evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
                 s.snapshot.turns.push(turn.clone())
             }
         } else if change.catalog is .Some(catalog) {

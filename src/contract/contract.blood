@@ -91,6 +91,7 @@ pub struct Snapshot {
 
 @derive(Eq)
 pub struct Update {
+    pub evicted: Option<Operation> = .None
     pub catalog: Option<Catalog> = .None
     pub machine: Machine
     pub revision: u64

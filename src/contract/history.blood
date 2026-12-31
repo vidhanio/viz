@@ -1,0 +1,37 @@
+namespace viz.contract
+
+pub const PAGE_SIZE: u64 = 48
+pub const LIVE_TURNS: u64 = 48
+
+@derive(Copy, Eq)
+pub enum Direction { Before, After, At, Turn }
+
+@derive(Eq)
+pub struct Query {
+    pub scope: Target
+    pub term: str = ""
+    pub cursor: u64 = 0
+    pub direction: Direction = .Before
+    pub limit: u64 = PAGE_SIZE
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Prompt, Assistant, State(Status) }
+
+@derive(Eq)
+pub struct Entry {
+    pub target: Target
+    pub project_name: str
+    pub title: str
+    pub turn: u64
+    pub entry: u64
+    pub cursor: u64
+    pub kind: Kind
+    pub text: str
+}
+
+@derive(Eq)
+pub struct Page {
+    pub revision: u64
+    pub entries: Vec<Entry> = []
+}

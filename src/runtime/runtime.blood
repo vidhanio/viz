@@ -92,6 +92,16 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
             }
             .Welcome(r.snapshot().machine, r.store.instance)
         }
+        .Read(q) => {
+            if !r.store.state.allows(q) {
+                r.listener.write(id, .Limit)?
+                return true
+            }
+            let .Ok(page) = try read_history(r.store.path, r.snapshot(), q) else {
+                fail .Storage
+            }
+            .Page(page)
+        }
         .Subscribe => .Snapshot(r.snapshot())
         .Next => r.listener.next(id, r.snapshot())?
         .Submit(cmd) => {
@@ -116,7 +126,7 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
     true
 }
 
-fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let next = r.store.state.clone()
     if (try next.advance(owner, change)).is_err() { fail .Unavailable }
     let (stage, body) = match change {
