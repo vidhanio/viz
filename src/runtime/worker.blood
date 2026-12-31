@@ -4,6 +4,9 @@ namespace viz.runtime
 priv linear struct Worker {
     priv target: viz.contract.Target
     priv cwd: str
+    priv program: str
+    priv version: acp.Version
+    priv binding: Option<Binding>
     priv child: std.sys.IoChild
     priv protocol: acp.Client
     priv active: Option<viz.server.Finished> = .None
@@ -17,13 +20,13 @@ priv linear struct Worker {
     priv deadline: u64 = 0
 }
 
-fn Worker.launch(target: viz.contract.Target, program: str, cwd: str) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
+fn Worker.launch(target: viz.contract.Target, program: str, cwd: str, version: acp.Version, move binding: Option<Binding>) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(program)
     command.cwd = cwd.clone()
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
-    Worker { target, cwd: cwd.clone(), child, protocol: acp.Client.new(), input: std.bytes.Bytes.new() }
+    Worker { target, program: program.clone(), version, binding, cwd: cwd.clone(), child, protocol: acp.Client.new(), input: std.bytes.Bytes.new() }
 }
 
 fn Worker.close(move w: Worker) needs { std.sys.Process } {
@@ -108,7 +111,7 @@ fn Worker.begin(mut w: Worker, owner: viz.server.Finished, prompt: str, now: u64
     if w.ready {
         w.prompt(prompt)?
     } else {
-        let frame = w.protocol.initialize(.V1)?
+        let frame = w.protocol.initialize(w.version)?
         w.queue(frame)?
     }
 }
@@ -132,13 +135,23 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             return .Some(.Started)
         }
     }
+    if w.offset != w.output.len() { return .None }
     let .Some(line) = w.line()? else { return .None }
     match w.protocol.receive(line)? {
-        .Ready(_) => {
-            let frame = w.protocol.open(w.cwd)?
+        .Ready(caps) => {
+            w.version = caps.version
+            let old: Option<acp.SessionId> = .None
+            if w.binding is .Some(saved) && saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
+                old = .Some(saved.session.clone())
+            }
+            let frame = w.protocol.open(w.cwd, old)?
             w.queue(frame)?
         }
-        .Opened(_) => {
+        .Opened(session) => {
+            w.binding = .Some(Binding {
+                program: w.program.clone(), cwd: w.cwd.clone(),
+                version: protocol_number(w.version), session: session.clone(),
+            })
             let .Some(t) = turn else { fail acp.Error.Mismatch }
             w.ready = true
             w.prompt(t.prompt)?

@@ -127,10 +127,14 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
 }
 
 pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    r.record_progress(owner, change, "")?
+}
+
+fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let next = r.store.state.clone()
     if (try next.advance(owner, change)).is_err() { fail .Unavailable }
     let (stage, body) = match change {
-        .Started => ("started", "")
+        .Started => ("started", binding.clone())
         .Chunk(text) => ("chunk", text.clone())
         .Completed => ("done", "")
         .Cancelled => ("cancelled", "")

@@ -13,7 +13,7 @@ priv fn Runtime.recover(mut r: Runtime) needs { std.sys.Clock, std.sys.Random, s
     }
 }
 
-priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, version: acp.Version, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
     let snapshot = r.snapshot()
     for target in snapshot.targets {
         let .Some(id) = r.store.state.next_work(target) else { continue }
@@ -25,7 +25,9 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str,
             if workers[i].target == target { index = i }
         }
         if index == workers.len_linear() {
-            let .Ok(worker) = try Worker.launch(target, program, snapshot.catalog.directory(target)) else {
+            let cwd = snapshot.catalog.directory(target)
+            let .Ok(saved) = try previous(r.store, target, program, cwd) else { fail .Storage }
+            let .Ok(worker) = try Worker.launch(target, program, cwd, version, move saved) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
                 continue
             }
@@ -81,7 +83,10 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs 
             }
         } else if event is .Some(change) {
             let .Some(job) = active else { fail .Unavailable }
-            r.progress(job, change)?
+            if change is .Started {
+                let .Some(binding) = workers[index].binding else { fail .Unavailable }
+                r.record_progress(job, change, std.json.encode(binding))?
+            } else { r.progress(job, change)? }
             if change is .Completed | .Cancelled { workers[index].active = .None }
         }
     }
@@ -92,7 +97,14 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std
     let .Some(text) = value else { fail .Unavailable }
     let .Ok(settings) = try toml.parse(text) else { fail .Unavailable }
     let .Some(program) = settings.get_str("harness") else { fail .Unavailable }
-    if program.is_empty() { fail .Unavailable }
+    let version: acp.Version = if settings.get("acp_version").is_none() { .V1 } else {
+        match settings.get_int("acp_version") {
+            .Some(1) => .V1
+            .Some(2) => .V2
+            _ => fail .Unavailable
+        }
+    }
+    if program.len() > 4096 || program.is_empty() { fail .Unavailable }
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
     if !std.sys.Fs.exists(state)? {
@@ -119,7 +131,7 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std
         }
         let now = std.sys.Clock.now()
         r.drive(mut workers, now)?
-        r.dispatch(mut workers, program, now)?
+        r.dispatch(mut workers, program, version, now)?
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
     }
 }

@@ -234,7 +234,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
             let session = "${id.session}"
             let sequence = "${id.sequence}"
             let _ = tx.exec(sql"INSERT INTO deliveries VALUES($ordinal,$session,$sequence,$stage,$body)")?
-            index_progress(mut tx, id, stage, body)?
+            index_progress(mut tx, id, stage, if stage == "started" { "" } else { body.clone() })?
         }
     }
     if fault == .BeforeCommit { fail .Interrupted }

@@ -115,7 +115,11 @@ the local executable and the scripted harness. Run the block in Bash.
 )
 ```
 
-`viz server run` reads one TOML string, `harness`, naming an ACP v1 executable.
+`viz server run` reads a TOML string, `harness`, naming an ACP executable.
+Set `acp_version = 2` to offer v2 and accept a v1 reply. The default is 1.
+Other values fail startup. The worker declines permission, form and URL requests
+explicitly. Only assistant text chunks become transcript output. V2 insertion
+acknowledges a prompt and idle ends it. V1 ends on the prompt response.
 Use an absolute path or a program on PATH. For arguments use a wrapper executable.
 The server starts one child per thread on first use. Both the process and ACP
 session use the thread's effective working directory. All threads use the same
@@ -229,5 +233,9 @@ including the original directory validation result. A send receipt establishes
 pending work. A separate durable claim precedes external I/O. Running means the
 prompt was written to the child. Subsequent chunks and terminal outcomes advance
 the visible revision. A restart interrupts unresolved attempts with an explicit
-unknown outcome and never resends them. Unclaimed work remains eligible. A new
-child starts a fresh session. Full session restoration and discovery follow in 2b.
+unknown outcome and never resends them. Unclaimed work remains eligible. The started
+record privately saves the agent session ID, configured executable, working
+directory and negotiated version. A replacement child resumes the last session
+when these match and the agent supports resume or load. Replayed history stays
+out of the transcript. Otherwise the child opens a fresh session. A refused
+resume interrupts the attempt. Context reconstruction and discovery remain open.

@@ -43,6 +43,7 @@ priv fn help() -> str {
     for line in USAGE.lines() { text.push("       viz $line\n") }
     text.push("\nUse positive IDs or unique exact names. Directories must be absolute.\n")
     text.push("Thread move accepts inherit. Delete previews the scope and confirmation key.\n")
+    text.push("Server config takes harness and optional acp_version (1 or 2, default 1).\n")
     text.push("Send follows by default. Ctrl-C detaches. Use --stdin as PROMPT to read stdin.\n")
     text
 }

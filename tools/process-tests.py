@@ -28,7 +28,7 @@ def alive(pid):
         return False
 
 
-def exercise(root):
+def exercise(root, version):
     viz = Path("target/bin/viz").resolve(strict=True)
     agent = viz.with_name("scripted-agent").resolve(strict=True)
     state = root / "private"
@@ -40,7 +40,7 @@ def exercise(root):
     harness = root / "agent"
     harness.write_text(f'#!{shutil.which("bash")}\necho $$ >> "$HOME/children"\npwd >> "$HOME/directories"\nexec "{agent}"\n')
     harness.chmod(0o700)
-    config.write_text("harness = " + json.dumps(str(harness)))
+    config.write_text("harness = " + json.dumps(str(harness)) + f"\nacp_version = {version}\n")
     clients = []
 
     def children():
@@ -106,10 +106,16 @@ def exercise(root):
         cli("create", "1", status=3)
         cli("history", "2", status=3)
         cli("create", "2")
+        # discover-available-agents. The child reports its actual handshake.
+        assert cli("send", "1", "protocol") == f"started v{version} new\n"
         first = follow("1")
         pid, = children()
         # A has not replied to its prompt. B can still stream and finish.
         assert cli("send", "2", "hello") == "started hello\n"
+        for prompt, expected in (("events", "events"), ("permission", "cancelled"),
+                                 ("form", "decline"), ("url", "decline")):
+            assert cli("send", "2", prompt) == f"started {expected}\n"
+        assert "private" not in cli("history", "2")
         assert "[running]" in cli("history", "1")
         cli("stop", "1")
         assert first.wait(timeout=5) == 5
@@ -202,6 +208,14 @@ def exercise(root):
         assert cli("history", "1") == transcript
         assert "delivery outcome unknown" in cli("history", "2")
         assert cli("send", "1", "fresh") == "started fresh\n"
+        # resume-or-rebuild-context. A v1 load replays a synthetic history chunk.
+        method = "load" if version == 1 else "resume"
+        assert cli("send", "1", "protocol") == f"started v{version} {method}\n"
+        assert "history" not in cli("history", "1")
+        assert "sessionId" not in cli("page", "1", "latest", "48")
+        cli("send", "2", "refuse", status=6)
+        failure = cli("history", "2")
+        assert "Refused" in failure and "secret" not in failure
         current, = data("project", "show", "2")
         assert current == dict(project, cwd=str(new))
         parent, child = data("thread", "tree", "Atlas")
@@ -282,6 +296,7 @@ def exercise(root):
     assert not sock.exists() and db.read_bytes() == original
 
 
-with tempfile.TemporaryDirectory(prefix="viz-") as directory:
-    exercise(Path(directory))
-print("CLI and ACP process checks passed")
+for version in (1, 2):
+    with tempfile.TemporaryDirectory(prefix="viz-") as directory:
+        exercise(Path(directory), version)
+    print(f"CLI and ACP v{version} process checks passed")

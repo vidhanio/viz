@@ -1,0 +1,30 @@
+namespace viz.runtime
+
+// Private metadata committed with the started delivery. Never copy it into
+// the transcript index, snapshots or diagnostics. Old empty bodies are valid.
+@derive(std.Json)
+priv struct Binding {
+    priv program: str
+    priv cwd: str
+    priv version: u64
+    priv session: acp.SessionId
+}
+
+@derive(sql.Row)
+priv struct Started { priv body: str }
+
+fn previous(s: Store, target: viz.contract.Target, program: str, cwd: str) -> Option<Binding> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let project = "${target.project.value}"
+    let thread = "${target.thread.value}"
+    provide { sql.sqlite.Open(s.path, .{}) } {
+        let .Some(row) = sql"SELECT d.body AS body FROM deliveries d JOIN receipts r ON d.session=r.session AND d.sequence=r.sequence WHERE d.stage='started' AND r.project=$project AND r.thread=$thread ORDER BY d.ordinal DESC LIMIT 1".query_opt<Started>()? else { return .None }
+        if row.body.is_empty() { return .None }
+        let .Ok(saved) = try std.json.decode<Binding>(row.body) else { fail .Decode }
+        if saved.program != program || saved.cwd != cwd { return .None }
+        .Some(saved)
+    }
+}
+
+fn protocol_number(version: acp.Version) -> u64 {
+    match version { .V1 => 1, .V2 => 2 }
+}
