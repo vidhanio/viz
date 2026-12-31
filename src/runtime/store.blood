@@ -1,0 +1,205 @@
+namespace viz.runtime
+
+// One receipt row per intent, including refusals. The accepted rows in
+// revision order are the transcript. A send also owns its delivery state.
+// Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
+priv const MAX_RECEIPTS: u64 = 256
+
+priv const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS head (
+    singleton INTEGER PRIMARY KEY, machine TEXT NOT NULL, instance TEXT NOT NULL, version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS receipts (
+    ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
+    machine TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL,
+    prompt TEXT, accepted_at TEXT NOT NULL, revision INTEGER, refusal TEXT,
+    delivery TEXT, UNIQUE(session,sequence)
+);
+"""
+
+@derive(sql.Row)
+priv struct Head {
+    priv machine: str
+    priv instance: str
+    priv version: u64
+}
+
+@derive(sql.Row)
+priv struct Receipt {
+    priv session: str
+    priv sequence: str
+    priv machine: str
+    priv project: str
+    priv thread: str
+    priv prompt: Option<str>
+    priv accepted_at: str
+    priv revision: Option<u64>
+    priv refusal: Option<str>
+    priv delivery: Option<str>
+}
+
+priv fn unsigned(text: str) -> u64 fails { sql.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { fail .Decode }
+    n
+}
+
+priv fn refusal_name(reason: viz.contract.Refusal) -> str {
+    match reason {
+        .WrongMachine => "wrong-machine"
+        .UnknownThread => "unknown-thread"
+        .AlreadyCreated => "already-created"
+        .OperationConflict => "conflict"
+    }
+}
+
+priv fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error } {
+    let id = viz.contract.Operation { session: unsigned(row.session)?, sequence: unsigned(row.sequence)? }
+    let target = viz.contract.Target {
+        project: viz.contract.Project { value: unsigned(row.project)? },
+        thread: viz.contract.Thread { value: unsigned(row.thread)? },
+    }
+    let intent: viz.contract.Intent = if row.prompt is .Some(text) { .Send(text.clone()) } else { .Create }
+    let machine = viz.contract.Machine { value: unsigned(row.machine)? }
+    let cmd = viz.contract.Command { id, machine, target, intent }
+    let plan = state.decide(cmd, unsigned(row.accepted_at)?)
+    let .Some(commit) = state.commit(move plan) else { fail .Decode }
+    match commit.reply.result {
+        .Accepted(rev) => {
+            if row.revision != .Some(rev) || row.refusal.is_some() { fail .Decode }
+        }
+        .Refused(reason) => {
+            if row.refusal != .Some(refusal_name(reason)) || row.revision.is_some() { fail .Decode }
+        }
+    }
+    if row.delivery.is_some() != (try state.work(id)).is_ok() { fail .Decode }
+    if row.delivery is .Some(stage) {
+        if stage == "pending" { return }
+        let .Ok(_) = try state.attempt(id) else { fail .Decode }
+        if stage == "attempted" { return }
+        if stage != "completed" { fail .Decode }
+        state.finish(viz.server.Finished { machine, target, id })
+    }
+}
+
+priv struct Store {
+    priv path: str
+    priv instance: u64
+    priv state: viz.server.State
+}
+
+priv fn open_store(path: str, machine: viz.contract.Machine) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.exec_script(SCHEMA)?
+        let existing = sql"SELECT machine, instance, version FROM head WHERE singleton=1".query_opt<Head>()?
+        let state = viz.server.State.new(machine)
+        if existing is .Some(head) {
+            if unsigned(head.machine)? != machine.value { fail .Usage }
+            if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
+            for row in (sql"SELECT * FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
+                row.restore(mut state)?
+            }
+            if state.version() != head.version { fail .Decode }
+            return Store { path: path.clone(), instance: unsigned(head.instance)?, state }
+        }
+        let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
+        let instance = std.bytes.load_u64_be(bytes, 0)
+        let owner = "${machine.value}"
+        let token = "$instance"
+        let _ = sql"INSERT INTO head VALUES(1,$owner,$token,0)".exec()?
+        Store { path: path.clone(), instance, state }
+    }
+}
+
+priv enum Write {
+    Record(viz.contract.Reply, u64)
+    Delivery(viz.contract.Operation, str)
+}
+
+priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
+    let token = "$instance"
+    let changed = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
+    if changed == 0 { return false }
+    match write {
+        .Record(reply, now) => {
+            let cmd = reply.command
+            let session = "${cmd.id.session}"
+            let sequence = "${cmd.id.sequence}"
+            let machine = "${cmd.machine.value}"
+            let project = "${cmd.target.project.value}"
+            let thread = "${cmd.target.thread.value}"
+            let prompt: Option<str> = match cmd.intent {
+                .Send(text) => .Some(text.clone())
+                .Create => .None
+            }
+            let stamp = "$now"
+            let rev: Option<u64> = .None
+            let reason: Option<str> = .None
+            let delivery: Option<str> = .None
+            match reply.result {
+                .Accepted(n) => {
+                    rev = .Some(n)
+                    if prompt.is_some() { delivery = .Some("pending") }
+                }
+                .Refused(r) => reason = .Some(refusal_name(r))
+            }
+            let _ = tx.exec(sql"INSERT INTO receipts VALUES(NULL,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$delivery)")?
+        }
+        .Delivery(id, stage) => {
+            let session = "${id.session}"
+            let sequence = "${id.sequence}"
+            if tx.exec(sql"UPDATE receipts SET delivery=$stage WHERE session=$session AND sequence=$sequence")? != 1 {
+                fail .Decode
+            }
+        }
+    }
+    if fault == .BeforeCommit { fail .Interrupted }
+    true
+}
+
+priv fn write_store(s: Store, write: Write, version: u64, fault: Fault) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
+    provide { sql.sqlite.Open(s.path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            persist(mut tx, write, version, s.instance, fault)?
+        })?
+    }
+}
+
+priv struct Proposal {
+    priv plan: viz.server.Plan
+    priv now: u64
+}
+
+priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64) -> Proposal fails { viz.transport.Error } {
+    let plan = s.state.decide(cmd, now)
+    if plan.records() {
+        if s.state.receipt_count() >= MAX_RECEIPTS { fail .Limit }
+        if plan.reply().result is .Accepted(revision) {
+            if revision > viz.transport.MAX_TURNS + 1 { fail .Limit }
+        }
+    }
+    Proposal { plan, now }
+}
+
+priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error, viz.transport.Error } {
+    let proposal = move first
+    loop {
+        let version = proposal.plan.version()
+        let reply = proposal.plan.reply()
+        if proposal.plan.records() {
+            if write_store(s, .Record(reply.clone(), proposal.now), version, fault)? {
+                if fault == .AfterCommit { fail .Interrupted }
+                let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
+                return commit.reply
+            }
+        } else if version == s.state.version() {
+            return reply
+        }
+        // The exclusive writer owns the current committed projection.
+        // A database mismatch with no intervening local commit is fatal.
+        if version == s.state.version() { fail .Stale }
+        proposal = prepare(s, reply.command, proposal.now)?
+    }
+}

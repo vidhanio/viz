@@ -26,6 +26,10 @@ def changed():
             return ALL
         if package in PURE:
             packages.add("tools/lab")
+            if package in {"src/server", "src/contract"}:
+                packages.add("src/runtime")
+            if package == "src/contract":
+                packages.add("src/transport")
         elif package not in {"tools/lab", "src/cli"}:
             return ALL
         packages.add(package)

@@ -142,7 +142,7 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         .Attempt(slot) => {
             expect("lab.pending", true, r.pending.contains(slot))?
             let cmd = r.commands.get(slot)?
-            expect("viz.server.work", true, r.state.work(cmd.id)? == cmd)?
+            expect("viz.server.attempt", true, r.state.attempt(cmd.id)? == cmd)?
             r.attempts.push(slot)
         }
         .Finish(slot, machine, thread) => {

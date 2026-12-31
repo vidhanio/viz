@@ -1,4 +1,7 @@
 Workspace {
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
     members: [
         ".",
         "src/contract",

@@ -1,4 +1,117 @@
 namespace viz.runtime
 
-@derive(Copy)
-pub struct Runtime {}
+@derive(Copy, Eq, Show)
+pub enum Error { Locked, Interrupted, Stale, Storage, Unavailable }
+
+@derive(Copy, Eq)
+pub enum Fault { None, BeforeCommit, AfterCommit, BeforeReply }
+
+pub linear struct Runtime {
+    priv lock: std.sys.Fs.Lock
+    priv store: Store
+    priv listener: viz.transport.Listener
+    priv stopped: bool = false
+}
+
+// No socket operation until this process owns the store.
+pub fn Runtime.start(path: str, socket: str, machine: viz.contract.Machine) -> Runtime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .Locked }
+    errdefer std.sys.Fs.Lock.release(move lock)
+    let .Ok(store) = try open_store(path, machine) else { fail .Storage }
+    let listener = viz.transport.Listener.bind(socket)?
+    Runtime { lock, store, listener }
+}
+
+pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let Runtime { lock, listener, .. } = move r
+    defer std.sys.Fs.Lock.release(move lock)
+    listener.close()?
+}
+
+pub fn Runtime.accept(mut r: Runtime) -> u64 needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    if r.stopped { fail .Closed }
+    r.listener.accept()?
+}
+
+pub fn Runtime.snapshot(r: Runtime) -> viz.contract.Snapshot {
+    r.store.state.snapshot()
+}
+
+pub fn Runtime.work(r: Runtime, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    r.store.state.work(id)?
+}
+
+pub fn Runtime.pending_count(r: Runtime) -> u64 {
+    r.store.state.pending_count()
+}
+
+pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
+    r.store.state.attempted(id)
+}
+
+priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: str, move next: viz.server.State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    r.stopped = true
+    let changed = try {
+        write_store(r.store, .Delivery(id, stage.clone()), r.store.state.version(), .None)?
+    } catch {
+        Error.Interrupted => fail .Interrupted
+        Error.Stale => fail .Stale
+        e => fail .Storage
+    }
+    if !changed { fail .Stale }
+    r.store.state = move next
+    r.stopped = false
+}
+
+pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let next = r.store.state.clone()
+    let .Ok(work) = try next.attempt(id) else { fail .Unavailable }
+    r.delivery(id, "attempted", move next)?
+    work
+}
+
+pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let next = r.store.state.clone()
+    next.finish(done)
+    if next.version() == r.store.state.version() { fail .Unavailable }
+    r.delivery(done.id, "completed", move next)?
+}
+
+// Pump a single peer without waiting for input or buffering output.
+// Any framing or write failure retires that peer only.
+pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, viz.transport.Error } {
+    if r.stopped { fail .Interrupted }
+    errdefer r.listener.drop_peer(id)
+    let .Some(req) = r.listener.read(id)? else { return false }
+    let response: viz.transport.Response = match req {
+        .Hello(version) => {
+            if version != viz.transport.VERSION {
+                r.listener.write(id, .Incompatible)?
+                fail viz.transport.Error.Incompatible
+            }
+            .Welcome(r.snapshot().machine, r.store.instance)
+        }
+        .Subscribe => .Snapshot(r.snapshot())
+        .Next => r.listener.next(id, r.snapshot())?
+        .Submit(cmd) => {
+            let .Ok(proposal) = try prepare(r.store, cmd, now) else {
+                r.listener.write(id, .Limit)?
+                return true
+            }
+            r.stopped = true
+            let reply = try {
+                submit(mut r.store, move proposal, fault)?
+            } catch {
+                Error.Interrupted => fail .Interrupted
+                Error.Stale => fail .Stale
+                e => fail .Storage
+            }
+            if fault == .BeforeReply { fail .Interrupted }
+            r.stopped = false
+            .Reply(reply)
+        }
+    }
+    r.listener.write(id, response)?
+    true
+}

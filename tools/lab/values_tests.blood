@@ -1,0 +1,42 @@
+namespace lab
+
+test "retry-after-lost-reply with only client and server values" {
+    let machine = viz.contract.Machine { value: 1 }
+    let target = thread_target(atlas("retry-after-lost-reply", []), 1)
+    let a = viz.client.Client.new(11, machine)
+    let b = viz.client.Client.new(22, machine)
+    let s = viz.server.State.new(machine)
+    let create = s.decide(a.create(target), 9)
+    let .Some(created) = s.commit(move create) else { fail NotFound {} }
+    a.receive(created.reply)
+    a.observe(s.snapshot())
+    b.observe(s.snapshot())
+    let cmd = a.send(target, "Go")
+    let first = s.decide(cmd, 9)
+    let .Some(lost) = s.commit(move first) else { fail NotFound {} }
+    a.disconnect()
+    a.receive(lost.reply)
+    assert(a.outcome(cmd.id) == .Unknown)
+    a.reconnect()
+    let retry = s.decide(a.retry(cmd.id)?, 14)
+    let .Some(duplicate) = s.commit(move retry) else { fail NotFound {} }
+    assert(duplicate.reply == lost.reply)
+    assert(duplicate.update.is_none())
+    a.receive(duplicate.reply)
+    a.observe(s.snapshot())
+    b.observe(s.snapshot())
+    assert(a.snapshot().turns.len() == 1)
+    assert(a.snapshot() == b.snapshot())
+    assert(s.pending_count() == 1)
+    assert(!s.attempted(cmd.id))
+    assert(s.attempt(cmd.id)? == cmd)
+    s.finish(viz.server.Finished { machine, target, id: cmd.id })
+    let second = a.send(target, "Go")
+    assert(second.id != cmd.id)
+    let plan = s.decide(second, 14)
+    assert(s.commit(move plan).is_some())
+    a.observe(s.snapshot())
+    b.observe(s.snapshot())
+    assert(a.snapshot().turns.len() == 2)
+    assert(a.snapshot() == b.snapshot())
+}

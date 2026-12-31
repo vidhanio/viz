@@ -1,0 +1,65 @@
+namespace viz.runtime
+
+test "stale SQLite proposal rechecks a winning refusal and preserves its receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("test.db")?
+        let machine = viz.contract.Machine { value: 7 }
+        let store = open_store(path, machine)?
+        let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: std.u64.MAX, sequence: 1 }, intent: .Send("Go") }
+        let stale = prepare(store, cmd, 9)?
+        let winner = prepare(store, cmd, 10)?
+        let reply = submit(mut store, move winner, .None)?
+        assert(reply.result == .Refused(.UnknownThread))
+        assert(submit(mut store, move stale, .None)? == reply)
+        let create = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
+        let plan = prepare(store, create, 11)?
+        assert(submit(mut store, move plan, .None)?.result == .Accepted(1))
+        let restored = open_store(path, machine)?
+        assert(restored.state.version() == 2)
+        let retry = prepare(restored, cmd, 12)?
+        assert(submit(mut restored, move retry, .None)? == reply)
+    }
+}
+
+test "receipt capacity counts refusals and still allows a duplicate or conflict" {
+    let machine = viz.contract.Machine { value: 3 }
+    let store = Store { path: "", instance: 1, state: viz.server.State.new(machine) }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let cmd = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: 7, sequence: 0 }, intent: .Send("Go") }
+    for i in 0..MAX_RECEIPTS {
+        cmd.id.sequence = i
+        let plan = prepare(store, cmd, i)?.plan
+        assert(store.state.commit(move plan).is_some())
+    }
+    assert(prepare(store, cmd, 0)?.plan.reply().result == .Refused(.UnknownThread))
+    cmd.intent = .Create
+    assert(prepare(store, cmd, 0)?.plan.reply().result == .Refused(.OperationConflict))
+    cmd.id.sequence = MAX_RECEIPTS
+    assert((try prepare(store, cmd, 0)) is .Err(.Limit))
+}
+
+test "a stale create must be decided again against the durable winner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("db")?
+        let machine = viz.contract.Machine { value: 7 }
+        let store = open_store(path, machine)?
+        let target = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: 7, sequence: 1 }, intent: .Create }
+        let stale = prepare(store, cmd, 9)?
+        assert(stale.plan.reply().result == .Accepted(1))
+        cmd.id.session = 8
+        cmd.target.thread.value = 3
+        let winner = prepare(store, cmd, 10)?
+        assert(submit(mut store, move winner, .None)?.result == .Accepted(1))
+        assert(submit(mut store, move stale, .None)?.result == .Refused(.AlreadyCreated))
+        let restored = open_store(path, machine)?
+        assert(restored.state.snapshot().target == .Some(cmd.target))
+        assert(restored.state.version() == 2)
+        assert(restored.state.snapshot().revision == 1)
+    }
+}

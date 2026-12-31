@@ -17,6 +17,8 @@ ALLOWED = {
 }
 ALLOWED["lab"] = set(ALLOWED) - {"viz"}
 ALLOWED["verify"] = set()
+SQL = {"sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
+ALLOWED["viz.runtime"].update({"sql", "sql.sqlite"})
 PURE = {"viz.contract", "viz.client", "viz.server"}
 
 paths = {name: Path("src", name.removeprefix("viz.")) for name in ALLOWED}
@@ -24,7 +26,7 @@ paths.update(viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
 
 # Require explicit membership so a new package cannot silently skip review.
 workspace = re.sub(r"//[^\n]*", "", Path("workspace.blood").read_text())
-members = set(re.findall(r'"([^"]+)"', workspace))
+members = set(re.findall(r'"([^"]+)"', re.search(r"members\s*:\s*\[([^]]*)", workspace)[1]))
 if members != set(map(str, paths.values())):
     raise SystemExit("workspace.blood members disagree with the package policy")
 
@@ -66,3 +68,12 @@ for name, path in paths.items():
         )
         if blocked:
             raise SystemExit(f"{file}: host access or FFI forbidden: {blocked[0]}")
+
+# Only the runtime may import the pinned SQLite adapter and SQL interface.
+for name, deps in SQL.items():
+    info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name]))
+    source = info["source"]
+    if (source.get("url") != "https://github.com/anomalyco/blood.git"
+            or source.get("commit") != "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+            or set(info["deps"]) != deps or info["allow_ffi"]):
+        raise SystemExit(f"{name}: unexpected SQL dependency")

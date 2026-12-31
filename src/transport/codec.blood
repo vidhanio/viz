@@ -1,0 +1,200 @@
+namespace viz.transport
+
+priv fn put_target(mut b: std.bytes.Bytes, t: viz.contract.Target) {
+    b.push_u64_be(t.project.value)
+    b.push_u64_be(t.thread.value)
+}
+
+priv fn put_id(mut b: std.bytes.Bytes, id: viz.contract.Operation) {
+    b.push_u64_be(id.session)
+    b.push_u64_be(id.sequence)
+}
+
+priv fn put_prompt(mut b: std.bytes.Bytes, text: str) fails { Error } {
+    if text.len() > MAX_PROMPT { fail .Limit }
+    b.push_u64_be(text.len())
+    b.push_str(text)
+}
+
+priv fn put_command(mut b: std.bytes.Bytes, cmd: viz.contract.Command) fails { Error } {
+    put_id(mut b, cmd.id)
+    b.push_u64_be(cmd.machine.value)
+    put_target(mut b, cmd.target)
+    match cmd.intent {
+        .Create => b.push_byte(0)
+        .Send(text) => {
+            b.push_byte(1)
+            put_prompt(mut b, text)?
+        }
+    }
+}
+
+priv fn put_turn(mut b: std.bytes.Bytes, t: viz.contract.Turn) fails { Error } {
+    put_id(mut b, t.id)
+    b.push_u64_be(t.accepted_at)
+    put_prompt(mut b, t.prompt)?
+}
+
+priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
+    match msg {
+        .Ask(req) => match req {
+            .Hello(version) => {
+                b.push_byte(1)
+                b.push_u64_be(version)
+            }
+            .Subscribe => b.push_byte(2)
+            .Next => b.push_byte(3)
+            .Submit(cmd) => {
+                b.push_byte(4)
+                put_command(mut b, cmd)?
+            }
+        }
+        .Answer(res) => match res {
+            .Welcome(machine, store) => {
+                b.push_byte(5)
+                b.push_u64_be(machine.value)
+                b.push_u64_be(store)
+            }
+            .Incompatible => b.push_byte(6)
+            .Busy => b.push_byte(7)
+            .Limit => b.push_byte(8)
+            .Idle => b.push_byte(9)
+            .Reply(reply) => {
+                b.push_byte(10)
+                put_command(mut b, reply.command)?
+                match reply.result {
+                    .Accepted(rev) => {
+                        b.push_byte(0)
+                        b.push_u64_be(rev)
+                    }
+                    .Refused(reason) => b.push_byte(match reason {
+                        .WrongMachine => 1
+                        .AlreadyCreated => 2
+                        .UnknownThread => 3
+                        .OperationConflict => 4
+                    })
+                }
+            }
+            .Snapshot(s) => {
+                if s.turns.len() > MAX_TURNS { fail .Limit }
+                b.push_byte(11)
+                b.push_u64_be(s.machine.value)
+                b.push_u64_be(s.revision)
+                if s.target is .Some(target) { put_target(mut b, target) }
+                for turn in s.turns { put_turn(mut b, turn)? }
+            }
+            .Event(e) => {
+                b.push_byte(12)
+                b.push_u64_be(e.machine.value)
+                b.push_u64_be(e.revision)
+                put_target(mut b, e.target)
+                if e.turn is .Some(turn) { put_turn(mut b, turn)? }
+            }
+        }
+    }
+    let len = b.len() - 4
+    if len > MAX_FRAME { fail .Limit }
+    b.put_u32_be(0, len.to_u32())
+    b
+}
+
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u64_be() else { fail .Malformed }
+    n
+}
+
+priv fn tag(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(n) = r.u8() else { fail .Malformed }
+    n
+}
+
+priv fn target(mut r: std.bytes.Reader) -> viz.contract.Target fails { Error } {
+    let project = viz.contract.Project { value: number(mut r)? }
+    let thread = viz.contract.Thread { value: number(mut r)? }
+    viz.contract.Target { project, thread }
+}
+
+priv fn operation(mut r: std.bytes.Reader) -> viz.contract.Operation fails { Error } {
+    let session = number(mut r)?
+    viz.contract.Operation { session, sequence: number(mut r)? }
+}
+
+priv fn prompt(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = number(mut r)?
+    if n > MAX_PROMPT { fail .Limit }
+    let .Some(bytes) = r.take(n) else { fail .Malformed }
+    let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail .Malformed }
+    s
+}
+
+priv fn command(mut r: std.bytes.Reader) -> viz.contract.Command fails { Error } {
+    let id = operation(mut r)?
+    let machine = viz.contract.Machine { value: number(mut r)? }
+    let dest = target(mut r)?
+    let intent: viz.contract.Intent = match tag(mut r)? {
+        0 => .Create
+        1 => .Send(prompt(mut r)?)
+        _ => fail .Malformed
+    }
+    viz.contract.Command { id, machine, target: dest, intent }
+}
+
+priv fn turn(mut r: std.bytes.Reader, revision: u64) -> viz.contract.Turn fails { Error } {
+    let id = operation(mut r)?
+    let accepted_at = number(mut r)?
+    viz.contract.Turn { id, accepted_at, revision, prompt: prompt(mut r)? }
+}
+
+priv fn decode(bytes: [u8]) -> Message fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let msg: Message = match tag(mut r)? {
+        1 => .Ask(.Hello(number(mut r)?))
+        2 => .Ask(.Subscribe)
+        3 => .Ask(.Next)
+        4 => .Ask(.Submit(command(mut r)?))
+        5 => {
+            let machine = viz.contract.Machine { value: number(mut r)? }
+            .Answer(.Welcome(machine, number(mut r)?))
+        }
+        6 => .Answer(.Incompatible)
+        7 => .Answer(.Busy)
+        8 => .Answer(.Limit)
+        9 => .Answer(.Idle)
+        10 => {
+            let cmd = command(mut r)?
+            let result: viz.contract.Decision = match tag(mut r)? {
+                0 => .Accepted(number(mut r)?)
+                1 => .Refused(.WrongMachine)
+                2 => .Refused(.AlreadyCreated)
+                3 => .Refused(.UnknownThread)
+                4 => .Refused(.OperationConflict)
+                _ => fail .Malformed
+            }
+            .Answer(.Reply(viz.contract.Reply { command: cmd, result }))
+        }
+        11 => {
+            let machine = viz.contract.Machine { value: number(mut r)? }
+            let revision = number(mut r)?
+            if revision > MAX_TURNS + 1 { fail .Limit }
+            let s = viz.contract.Snapshot { machine, revision }
+            if revision > 0 {
+                s.target = .Some(target(mut r)?)
+                for i in 1..revision { s.turns.push(turn(mut r, i + 1)?) }
+            }
+            .Answer(.Snapshot(s))
+        }
+        12 => {
+            let machine = viz.contract.Machine { value: number(mut r)? }
+            let revision = number(mut r)?
+            if revision == 0 || revision > MAX_TURNS + 1 { fail .Malformed }
+            let dest = target(mut r)?
+            let item: Option<viz.contract.Turn> = if revision == 1 { .None } else { .Some(turn(mut r, revision)?) }
+            .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item }))
+        }
+        _ => fail .Malformed
+    }
+    if !r.is_empty() { fail .Malformed }
+    msg
+}

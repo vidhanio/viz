@@ -1,4 +1,37 @@
 namespace viz.transport
 
-@derive(Copy)
-pub struct Frame {}
+pub const VERSION: u64 = 1
+pub const MAX_PROMPT: u64 = 1024
+pub const MAX_TURNS: u64 = 64
+priv const MAX_FRAME: u64 = 70000
+pub const MAX_STREAMS: u64 = 8
+pub const MAX_LAG: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error { Malformed, Limit, Truncated, Closed, Incompatible, Busy, OutOfOrder }
+
+@derive(Eq)
+pub enum Request {
+    Hello(u64)
+    Submit(viz.contract.Command)
+    Subscribe
+    Next
+}
+
+@derive(Eq)
+pub enum Response {
+    Welcome(viz.contract.Machine, u64)
+    Incompatible
+    Busy
+    Limit
+    Reply(viz.contract.Reply)
+    Snapshot(viz.contract.Snapshot)
+    Event(viz.contract.Update)
+    Idle
+}
+
+@derive(Eq)
+priv enum Message {
+    Ask(Request)
+    Answer(Response)
+}

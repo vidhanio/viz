@@ -1,0 +1,103 @@
+namespace viz.transport
+
+test "partial reads wait for the body and coalesced frames stay ordered" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let (a,b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let input = std.bytes.Bytes.new()
+        std.sys.Net.send(a, [0,0])?
+        assert(read_frame(b, mut input)?.is_none())
+        assert(input.len() == 2)
+        std.sys.Net.send(a, [0,1])?
+        assert(read_frame(b, mut input)?.is_none())
+        std.sys.Net.send(a, [2,0,0,0,1,3])?
+        assert(read_frame(b, mut input)? == .Some(.Ask(.Subscribe)))
+        assert(read_frame(b, mut input)? == .Some(.Ask(.Next)))
+        assert(input.is_empty())
+    }
+}
+
+test "premature EOF and oversized prefix fail without reading the missing payload" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let samples: Vec<Vec<u8>> = [[0,0], [0,0,0,9,1], [255,255,255,255]]
+        for bytes in samples {
+            let (a,b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move b)
+            let sent = try std.sys.Net.send(a, bytes)
+            std.sys.Net.close_quiet(move a)
+            sent?
+            let input = std.bytes.Bytes.new()
+            let error = try {
+                let _ = read_frame(b, mut input)?
+                Error.Closed
+            } catch {
+                Error.Truncated => Error.Truncated
+                Error.Limit => Error.Limit
+                _ => ?
+            }
+            assert(error == if bytes[0] == 255 { Error.Limit } else { Error.Truncated })
+            assert(input.len() == bytes.len())
+        }
+    }
+}
+
+test "each peer has one subscription slot and excess streams get Busy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("test")?
+        let listener = Listener.bind(path)?
+        defer Listener.close(move listener)?
+        let streams = Vec.new_linear<Stream>()
+        defer close_all(move streams)
+        let machine = viz.contract.Machine { value: 1 }
+        for _ in 0..MAX_STREAMS {
+            streams.push_linear(Stream.connect(path)?)
+            let id = listener.accept()?
+            listener.write(id, .Welcome(machine, 2))?
+            listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
+            listener.write(id, .Snapshot(viz.contract.Snapshot { machine }))?
+            assert(listener.next(id, viz.contract.Snapshot { machine })? == .Idle)
+        }
+        let overflow = Stream.connect(path)?
+        defer Stream.close(move overflow)
+        let busy = try {
+            let _ = listener.accept()?
+            false
+        } catch {
+            Error.Busy => true
+            _ => ?
+        }
+        assert(busy)
+        let input = std.bytes.Bytes.new()
+        assert(read_frame(overflow.fd, mut input)? == .Some(.Answer(.Busy)))
+        listener.drop_peer(1)
+        streams.push_linear(Stream.connect(path)?)
+        assert(listener.accept()? > MAX_STREAMS)
+    }
+}
+
+priv fn close_all(move streams: Vec<Stream>) needs { std.sys.Net } {
+    std.Vec.drain_with(move streams) { move stream => stream.close() }
+}
+
+test "shutdown leaves a replacement socket at the same path alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("test")?
+        let old = Listener.bind(path)?
+        let bound = try {
+            std.sys.Fs.remove(path)?
+            Listener.bind(path)?
+        }
+        let closed = try old.close()
+        let current = bound?
+        defer Listener.close(move current)?
+        closed?
+        let client = Stream.connect(path)?
+        defer Stream.close(move client)
+        let _ = current.accept()?
+    }
+}

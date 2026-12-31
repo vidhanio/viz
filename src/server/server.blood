@@ -6,6 +6,7 @@ pub struct State {
     priv receipts: Map<viz.contract.Operation, viz.contract.Reply> = Map.new()
     priv snapshot: viz.contract.Snapshot
     priv pending: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
+    priv attempted: Set<viz.contract.Operation> = Set.new()
 }
 
 pub fn State.new(machine: viz.contract.Machine) -> State {
@@ -111,8 +112,42 @@ pub struct Finished {
 }
 
 pub fn State.finish(mut s: State, done: Finished) {
+    if !s.attempted.contains(done.id) { return }
     let .Some(work) = s.pending.lookup(done.id) else { return }
     if work.machine != done.machine || work.target != done.target { return }
     let _ = s.pending.remove(done.id)
     s.version += 1
+}
+
+pub fn State.version(s: State) -> u64 {
+    s.version
+}
+
+// Claim before leaving the server. A crash after this point needs
+// reconciliation with the external system, never an automatic redelivery.
+pub fn State.attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let cmd = s.work(id)?
+    if !s.attempted.insert(id) { fail NotFound {} }
+    s.version += 1
+    cmd
+}
+
+pub fn State.attempted(s: State, id: viz.contract.Operation) -> bool {
+    s.attempted.contains(id)
+}
+
+pub fn State.receipt_count(s: State) -> u64 {
+    s.receipts.len()
+}
+
+pub fn Plan.version(p: Plan) -> u64 {
+    p.version.number
+}
+
+pub fn Plan.records(p: Plan) -> bool {
+    p.record
+}
+
+pub fn Plan.reply(p: Plan) -> viz.contract.Reply {
+    p.reply.clone()
 }

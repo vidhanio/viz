@@ -1,0 +1,73 @@
+namespace viz.transport
+
+test "bad tags, incomplete fields and trailing bytes are malformed" {
+    assert((try decode([255])).is_err())
+    assert((try decode([1])).is_err())
+    assert((try decode([2,0])).is_err())
+}
+
+priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
+    let frame = encode(msg)?
+    assert(std.bytes.load_u32_be(frame.view_of(), 0).to_u64() == frame.len() - 4)
+    assert(decode(frame.view_of()[4..frame.len()])? == msg)
+}
+
+test "operation, owner, target, intent and result survive retries and refusals" {
+    let machine = viz.contract.Machine { value: std.u64.MAX }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 7 }, thread: viz.contract.Thread { value: 8 } }
+    let id = viz.contract.Operation { session: 12, sequence: 99 }
+    let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send("Go\n☃") }
+    round_trip(.Ask(.Submit(cmd.clone())))?
+    let cases: Vec<viz.contract.Decision> = [
+        .Accepted(3), .Refused(.WrongMachine), .Refused(.UnknownThread),
+        .Refused(.OperationConflict), .Refused(.AlreadyCreated),
+    ]
+    for result in cases {
+        round_trip(.Answer(.Reply(viz.contract.Reply { command: cmd.clone(), result })))?
+    }
+    cmd.intent = .Create
+    round_trip(.Ask(.Submit(cmd.clone())))?
+    cmd.intent = .Send("")
+    round_trip(.Ask(.Submit(cmd.clone())))?
+    round_trip(.Answer(.Event(viz.contract.Update { machine, revision: 1, target: dest, turn: .None })))?
+    round_trip(.Answer(.Limit))?
+    round_trip(.Answer(.Busy))?
+}
+
+test "maximum snapshot fits and larger prompts and histories are refused" {
+    let machine = viz.contract.Machine { value: 4 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
+    let s = viz.contract.Snapshot { machine, target: .Some(dest), revision: MAX_TURNS + 1 }
+    for i in 0..MAX_TURNS {
+        let id = viz.contract.Operation { session: i, sequence: 8 }
+        s.turns.push(viz.contract.Turn { id, revision: i + 2, accepted_at: i + 9, prompt: std.text.repeat("x", MAX_PROMPT) })
+    }
+    round_trip(.Answer(.Snapshot(s.clone())))?
+    let extra = s.turns[0].clone()
+    s.turns.push(extra.clone())
+    assert((try encode(.Answer(.Snapshot(s)))) is .Err(.Limit))
+    let cmd = viz.contract.Command { machine, target: dest, id: extra.id, intent: .Send(std.text.repeat("x", MAX_PROMPT + 1)) }
+    assert((try encode(.Ask(.Submit(cmd)))) is .Err(.Limit))
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_byte(11)
+    invalid.push_u64_be(1)
+    invalid.push_u64_be(std.u64.MAX)
+    assert((try decode(invalid.view_of())) is .Err(.Limit))
+}
+
+test "every truncated send, invalid utf8 and overflowing prompt length fail decoding" {
+    let machine = viz.contract.Machine { value: 4 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
+    let id = viz.contract.Operation { session: 1, sequence: 2 }
+    let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send("x") }
+    let frame = encode(.Ask(.Submit(cmd)))?
+    for i in 4..frame.len() {
+        assert((try decode(frame.view_of()[4..i])) is .Err(.Malformed))
+    }
+    let end = frame.len()
+    let last = frame.slice_mut(end - 1, end)
+    last[0] = 255
+    assert((try decode(frame.view_of()[4..end])) is .Err(.Malformed))
+    frame.put_u64_be(end - 9, std.u64.MAX)
+    assert((try decode(frame.view_of()[4..end])) is .Err(.Limit))
+}

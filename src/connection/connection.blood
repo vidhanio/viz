@@ -1,4 +1,84 @@
 namespace viz.connection
 
-@derive(Copy)
-pub struct Connection {}
+@derive(Copy, Eq, Show)
+pub enum Delivery { Connected, Reply, Snapshot, Event, Idle }
+
+@derive(Copy, Show)
+pub enum Replaced { Store }
+
+pub linear struct Connection {
+    priv stream: viz.transport.Stream
+    priv ready: bool = false
+    priv waiting: Option<viz.transport.Request>
+}
+
+pub fn Connection.open(path: str, version: u64 = viz.transport.VERSION) -> Connection needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.transport.Error } {
+    let stream = viz.transport.Stream.connect(path)?
+    errdefer viz.transport.Stream.close(move stream)
+    stream.send(.Hello(version))?
+    Connection { stream, waiting: .Some(.Hello(version)) }
+}
+
+pub fn Connection.close(move link: Connection, mut client: viz.client.Client) needs { std.sys.Net } {
+    let Connection { stream, .. } = move link
+    stream.close()
+    client.disconnect()
+}
+
+priv fn Connection.request(mut link: Connection, move req: viz.transport.Request) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    if !link.ready { fail .OutOfOrder }
+    link.stream.send(req.clone())?
+    link.waiting = .Some(move req)
+}
+
+pub fn Connection.submit(mut link: Connection, cmd: viz.contract.Command) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.request(.Submit(cmd.clone()))?
+}
+
+pub fn Connection.subscribe(mut link: Connection) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.request(.Subscribe)?
+}
+
+pub fn Connection.next(mut link: Connection) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    link.request(.Next)?
+}
+
+pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -> Delivery needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error, Replaced } {
+    errdefer {
+        link.ready = false
+        client.disconnect()
+    }
+    let .Some(req) = link.waiting.clone() else { fail .OutOfOrder }
+    let response = link.stream.receive()?
+    link.waiting = .None
+    match response {
+        .Incompatible => fail .Incompatible
+        .Busy => fail .Busy
+        .Limit => fail .Limit
+        .Welcome(machine, instance) => {
+            if !(req is .Hello(_)) { fail .OutOfOrder }
+            if !client.attach(machine, instance) { fail .Store }
+            link.ready = true
+            .Connected
+        }
+        .Reply(reply) => {
+            if req != .Submit(reply.command.clone()) { fail .OutOfOrder }
+            client.receive(reply)
+            .Reply
+        }
+        .Snapshot(snapshot) => {
+            if !(req is .Subscribe | .Next) { fail .OutOfOrder }
+            client.observe(snapshot)
+            .Snapshot
+        }
+        .Event(change) => {
+            if !(req is .Next) { fail .OutOfOrder }
+            client.update(change)
+            .Event
+        }
+        .Idle => {
+            if !(req is .Next) { fail .OutOfOrder }
+            .Idle
+        }
+    }
+}

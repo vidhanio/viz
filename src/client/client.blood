@@ -9,6 +9,7 @@ pub enum Outcome {
 
 pub struct Client {
     priv session: u64
+    priv instance: Option<u64> = .None
     priv sequence: u64 = 0
     priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
@@ -111,4 +112,17 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
         c.confirm(change.target, turn)
         c.view.turns.push(turn.clone())
     }
+}
+
+// A replacement store cannot vouch for the old store's receipts, even
+// when the configured machine number and visible revision happen to match.
+pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: u64) -> bool {
+    c.disconnect()
+    if machine != c.view.machine { return false }
+    if c.instance is .Some(previous) {
+        if previous != instance { return false }
+    }
+    c.instance = .Some(instance)
+    c.reconnect()
+    true
 }
