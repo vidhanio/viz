@@ -5,6 +5,7 @@ Package {
         Dep { name: "acp" }
         Dep { name: "cache", source: .Blood }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "toml", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "viz.server" }
