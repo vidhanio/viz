@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — 0a, 0b and 1a–1c are complete. Start at **1d**. Every command named
+**Current status** — Phase 0 and Phase 1 (0a, 0b, 1a–1d) are complete. Start at **2a**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
@@ -171,7 +171,7 @@ bounded queues at that edge. Preserve ordered user input under pressure and repo
   server. Exercise version refusal, limits, lagging subscribers and crash points before commit, after commit
   and before reply. Restart, resolve receipts and compare with a fresh client. Verify the store lock excludes a
   second writer without touching any existing socket.
-- [ ] **1d · First working CLI.** Run the standalone `pkg/acp` client against an isolated scripted ACP process
+- [x] **1d · First working CLI.** Run the standalone `pkg/acp` client against an isolated scripted ACP process
   through real pipes. Create a thread, stream output, stop, detach, reconnect and inspect history from another
   CLI invocation. Kill the child mid-turn, preserve diagnostics, reap it and report interruption. Verify two
   concurrent threads make independent progress.
