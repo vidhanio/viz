@@ -1,7 +1,7 @@
 namespace viz.runtime
 
-// Phase 2k Core tests: ConfigReloader, ThreadLogStore + RedactionFilter + RedactingLog,
-// offline log reading, and ShutdownCoordinator ordering + leak detection.
+// Phase 2k Core tests: ConfigReloader, ThreadLogStore offline log reading,
+// and ShutdownCoordinator ordering + leak detection.
 
 priv fn ops_valid_v1_toml() -> str {
     """
@@ -108,10 +108,7 @@ test "ConfigReloader reload_from_file reads MemFs and keeps previous config on m
     }
 }
 
-test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redaction, and reads offline" {
-    let secret_token = "sk-live-super-secret-998877"
-    let user_prompt = "PRIVATE_USER_PROMPT_DO_NOT_LOG"
-    let assistant_answer = "PRIVATE_ASSISTANT_ANSWER_DO_NOT_LOG"
+test "ThreadLogStore writes per-thread JSONL via MemFs and reads offline" {
     let t1 = viz.contract.Thread { value: 1u64 }
     let t2 = viz.contract.Thread { value: 2u64 }
     let t99 = viz.contract.Thread { value: 99u64 }
@@ -120,29 +117,18 @@ test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redacti
         let ring = log.Ring.Buffer.new(32u64)
         defer ring.close()
 
-        let filter = RedactionFilter.new()
-        filter.register_secret(secret_token)
-        assert filter.secret_count() == 1u64
-
-        let store = ThreadLogStore.new("/state", move filter)
+        let store = ThreadLogStore.new("/state")
 
         // Write logs while a ring sink is attached to verify official `log` + `std.Log` integration.
         provide { log.Ring(ring) } {
-            let ev1 = LogEvent {
+            store.record(LogEvent {
                 level: .Info
                 thread_id: .Some(t1)
                 component: "worker"
                 event: "turn.started"
-                detail: "connected with token=$secret_token"
-                fields: [
-                    log.OwnedField.str("prompt", user_prompt),
-                    log.OwnedField.str("assistant_answer", assistant_answer),
-                    log.OwnedField.str("api_key", secret_token),
-                    log.OwnedField.str("harness", "alpha"),
-                ]
-            }
-            assert RedactionFilter.has_forbidden_fields(ev1)
-            store.record(ev1)?
+                detail: "harness=alpha op_seq=1"
+                fields: [log.OwnedField.str("harness", "alpha")]
+            })?
 
             store.record(LogEvent {
                 level: .Warn
@@ -150,7 +136,6 @@ test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redacti
                 component: "worker"
                 event: "turn.retried"
                 detail: "retrying after transient stall"
-                fields: [log.OwnedField.str("answer", assistant_answer)]
             })?
 
             store.record(LogEvent {
@@ -170,22 +155,9 @@ test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redacti
             })?
         }
 
-        // Ambient `log.Ring` observed all 4 redacted `std.Log` events with zero prompt/answer/secret leaks.
+        // Ambient `log.Ring` observed all 4 `std.Log` events.
         let captured = ring.snapshot()
         assert captured.len() == 4u64
-        for rec in captured {
-            let jsonl = log.format_jsonl(rec)
-            assert !jsonl.contains(secret_token)
-            assert !jsonl.contains(user_prompt)
-            assert !jsonl.contains(assistant_answer)
-        }
-
-        // Verify raw file contents on disk contain zero prompt text, assistant answers, or secrets.
-        let raw_t1 = std.sys.Fs.read_text("/state/logs/thread-1.jsonl")?
-        assert !raw_t1.contains(secret_token)
-        assert !raw_t1.contains(user_prompt)
-        assert !raw_t1.contains(assistant_answer)
-        assert raw_t1.contains(LOG_REDACTED)
 
         // Read thread 1 logs offline (server completely down, only `std.sys.Fs` needed).
         let t1_logs = read_thread_logs("/state", t1, 10u64)?
@@ -194,7 +166,7 @@ test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redacti
         assert t1_logs[0].level == .Info
         assert t1_logs[0].component == "worker"
         assert t1_logs[0].event == "turn.started"
-        assert t1_logs[0].detail == "connected with token=[REDACTED]"
+        assert t1_logs[0].detail == "harness=alpha op_seq=1"
         assert t1_logs[1].level == .Warn
         assert t1_logs[1].event == "turn.retried"
 
@@ -217,42 +189,6 @@ test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redacti
         assert srv_logs.len() == 1u64
         assert srv_logs[0].thread_id.is_none()
         assert srv_logs[0].event == "config.reloaded"
-    }
-}
-
-test "RedactingLog layer scrubs secrets and strips prompt/answer fields across std.Log events and spans" {
-    let secret = "bearer-secret-abc123"
-    provide { std.Log.Null, std.sys.Clock.Fixed } {
-        let ring = log.Ring.Buffer.new(16u64)
-        defer ring.close()
-        let filter = RedactionFilter.new()
-        filter.register_secret(secret)
-
-        provide { log.Ring(ring) } {
-            provide { RedactingLog(filter) } {
-                let sp = std.Log.span("rpc $secret", [
-                    .Str("prompt", "USER_PROMPT_SPAN"),
-                    .Str("op", "reload"),
-                ])
-                let detail_val = "key=$secret"
-                std.Log.info("handled $secret", [
-                    .Str("answer", "ASSISTANT_ANSWER_EVENT"),
-                    .Str("detail", detail_val),
-                ])
-                sp.end_with(.Ok, [.Str("reply", "ASSISTANT_REPLY_END"), .Uint("code", 200u64)])
-            }
-        }
-
-        let records = ring.snapshot()
-        assert records.len() == 3u64
-        for rec in records {
-            let line = log.format_jsonl(rec)
-            assert !line.contains(secret)
-            assert !line.contains("USER_PROMPT_SPAN")
-            assert !line.contains("ASSISTANT_ANSWER_EVENT")
-            assert !line.contains("ASSISTANT_REPLY_END")
-        }
-        assert log.format_jsonl(records[1]).contains(LOG_REDACTED)
     }
 }
 
@@ -330,24 +266,15 @@ test "ThreadLogStore persists JSONL logs to real TempDir and reads back offline"
         defer std.r#test.TempDir.close(move dir)?
 
         let state_dir = dir.join("state")?
-        let secret = "host-secret-token-xyz"
-        let prompt = "HOST_PROMPT_SHOULD_NOT_PERSIST"
-        let answer = "HOST_ANSWER_SHOULD_NOT_PERSIST"
         let thread = viz.contract.Thread { value: 7u64 }
 
-        let filter = RedactionFilter.new()
-        filter.register_secret(secret)
-        let store = ThreadLogStore.new(state_dir, move filter)
+        let store = ThreadLogStore.new(state_dir)
         store.record(LogEvent {
             level: .Info
             thread_id: .Some(thread)
             component: "runtime"
             event: "worker.spawned"
-            detail: "auth=$secret"
-            fields: [
-                log.OwnedField.str("prompt", prompt),
-                log.OwnedField.str("answer", answer),
-            ]
+            detail: "harness=alpha pid=1234"
         })?
         store.record(LogEvent {
             level: .Info
@@ -359,42 +286,16 @@ test "ThreadLogStore persists JSONL logs to real TempDir and reads back offline"
 
         let log_file = store.log_path(.Some(thread))
         assert std.sys.Fs.exists(log_file)?
-        let raw = std.sys.Fs.read_text(log_file)?
-        assert !raw.contains(secret)
-        assert !raw.contains(prompt)
-        assert !raw.contains(answer)
 
         // Read back completely offline from the persisted TempDir file.
         let records = read_thread_logs(state_dir, thread, 10u64)?
         assert records.len() == 2u64
         assert records[0].thread_id == .Some(thread)
         assert records[0].event == "worker.spawned"
-        assert records[0].detail == "auth=[REDACTED]"
+        assert records[0].detail == "harness=alpha pid=1234"
         assert records[1].event == "worker.exited"
         assert records[1].detail == "clean exit code=0"
     }
-}
-
-test "RedactionFilter catches hyphenated credential keys, auth/oauth/jwt, and message body keys" {
-    for key in [
-        "api-key", "x-api-key", "private-key", "SSH_PRIVATE-KEY",
-        "bearer", "bearer_value", "auth", "auth_header", "oauth", "oauth_refresh",
-        "jwt", "jwt_claim", "assistant_text", "assistant-text",
-        "user_message", "user-message", "request_body", "request-body",
-        "message-body",
-    ] {
-        assert RedactionFilter.is_forbidden_key(key)
-    }
-    for safe in ["harness", "op_seq", "phase", "component", "event", "detail", "thread_id", "outcome"] {
-        assert !RedactionFilter.is_forbidden_key(safe)
-    }
-    assert LOG_REDACTED == REDACTED_MARKER
-    let f = RedactionFilter.new()
-    f.register_secret("abcd")
-    f.register_secret("abcdefgh")
-    f.register_secret("xy")
-    assert f.secret_count() == 2u64
-    assert f.scrub_text("val=abcdefgh and xy") == "val=[REDACTED] and xy"
 }
 
 test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read size" {

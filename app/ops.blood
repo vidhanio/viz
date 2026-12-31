@@ -38,14 +38,6 @@ priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
     }
 }
 
-priv fn ops_register_env_secrets(mut filter: viz.runtime.RedactionFilter) needs { std.sys.Env } {
-    for (k, v) in std.sys.Env.vars() {
-        if viz.runtime.SecretScrubber.is_secret_key(k) && v.len() >= 8u64 {
-            filter.register_secret(v)
-        }
-    }
-}
-
 priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
     let thread_num: Option<u64> = match rec.thread_id {
         .Some(t) => .Some(t.value)
@@ -117,7 +109,7 @@ fn run_server_logs(args: viz.cli.ServerLogsArgs, json: bool, state_dir: str) -> 
 }
 
 /// Validate a server configuration file offline without contacting or disturbing a running server.
-fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_config: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_config: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let config_path = match args.config {
         .Some(p) => p.value.clone()
         .None => default_config.clone()
@@ -125,12 +117,8 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
     let reloader = match (try viz.runtime.ConfigReloader.from_file(config_path)) {
         .Ok(r) => r
         .Err(err) => {
-            let filter = viz.runtime.RedactionFilter.new()
-            ops_register_env_secrets(mut filter)
             let kind = ops_reload_kind_str(err.kind)
-            let source = filter.scrub_text(err.source)
-            let detail = filter.scrub_text(err.detail)
-            std.sys.Stdio.eprintln("invalid config ($kind) in $source: $detail")
+            std.sys.Stdio.eprintln("invalid config ($kind) in ${err.source}: ${err.detail}")
             return 1
         }
     }

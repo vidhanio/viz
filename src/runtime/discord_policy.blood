@@ -5,8 +5,8 @@
 /// secret scrubbing.
 namespace viz.runtime
 
-/// Replacement marker substituted for any registered secret in outbound text and logs.
-pub const DISCORD_REDACTED_MARKER: str = REDACTED_MARKER
+/// Replacement marker substituted for registered secrets in outbound Discord text.
+pub const DISCORD_REDACTED_MARKER: str = "[REDACTED]"
 
 /// Default cap on remembered inbound `MessageId`s for gateway replay deduplication.
 pub const DISCORD_DEFAULT_MAX_SEEN_MESSAGES: u64 = 4096u64
@@ -15,7 +15,7 @@ pub const DISCORD_DEFAULT_MAX_SEEN_MESSAGES: u64 = 4096u64
 pub const DISCORD_DEFAULT_MAX_DELIVERIES: u64 = 1024u64
 
 /// Minimum byte length for a registered secret (shorter strings are ignored to avoid corrupting normal text).
-pub const DISCORD_MIN_SECRET_LEN: u64 = MIN_SECRET_LEN
+pub const DISCORD_MIN_SECRET_LEN: u64 = 4u64
 
 /// Maximum length of a `SecretRef` environment variable name.
 pub const DISCORD_MAX_SECRET_REF_LEN: u64 = 128u64
@@ -130,30 +130,46 @@ pub fn SecretProvider.register_all(p: SecretProvider, mut redactor: SecretRedact
     }
 }
 
-/// Outbound secret scrubber delegating to the canonical `SecretScrubber`.
+/// Outbound Discord text scrubber keeping registered secrets redacted in `Show`.
 pub struct SecretRedactor {
-    priv scrubber: SecretScrubber = SecretScrubber.new()
+    priv secrets: Vec<std.Redacted<str>> = []
 }
 
 impl std.Show for SecretRedactor {
     fn show(r: Self, mut out: str) {
-        out.push("SecretRedactor { count: ${r.scrubber.len()} }")
+        out.push("SecretRedactor { count: ${r.secrets.len()} }")
     }
 }
 
 pub fn SecretRedactor.new() -> SecretRedactor { SecretRedactor {} }
 
-pub fn SecretRedactor.len(r: SecretRedactor) -> u64 { r.scrubber.len() }
+pub fn SecretRedactor.len(r: SecretRedactor) -> u64 { r.secrets.len() }
 
-/// Registers a raw secret string for outbound scrubbing (longest-first ordering).
+/// Registers a raw secret string for outbound Discord scrubbing (longest-first ordering).
 /// Secrets shorter than `DISCORD_MIN_SECRET_LEN` bytes are ignored so short tokens/flags
 /// never corrupt ordinary text.
 pub fn SecretRedactor.register(mut r: SecretRedactor, secret: str) {
-    r.scrubber.register_secret(secret)
+    if secret.len() < DISCORD_MIN_SECRET_LEN { return }
+    for existing in r.secrets {
+        if existing.eq_str(secret) { return }
+    }
+    let next: Vec<std.Redacted<str>> = Vec.with_capacity(r.secrets.len() + 1u64)
+    let inserted = false
+    for existing in r.secrets {
+        if !inserted && secret.len() > existing.expose().len() {
+            next.push(std.Redacted.new<str>(secret.clone()))
+            inserted = true
+        }
+        next.push(std.Redacted.new<str>(existing.expose().to_owned()))
+    }
+    if !inserted {
+        next.push(std.Redacted.new<str>(secret.clone()))
+    }
+    r.secrets = move next
 }
 
 pub fn SecretRedactor.register_redacted(mut r: SecretRedactor, secret: std.Redacted<str>) {
-    r.scrubber.register_redacted(secret)
+    r.register(secret.expose().to_owned())
 }
 
 /// Registers both `"Bot <token>"` and the raw token string for scrubbing.
@@ -164,15 +180,17 @@ pub fn SecretRedactor.register_token(mut r: SecretRedactor, token: discord.BotTo
 
 /// Replaces all registered secret values in `text` with `DISCORD_REDACTED_MARKER`.
 pub fn SecretRedactor.scrub(r: SecretRedactor, text: str) -> str {
-    r.scrubber.scrub_str(text)
+    let out = text.clone()
+    for secret in r.secrets {
+        let needle = secret.expose()
+        if !needle.is_empty() && out.contains(needle) {
+            out = out.replace(needle, DISCORD_REDACTED_MARKER)
+        }
+    }
+    out
 }
 
-/// Replaces all registered secret values in `bytes` with `DISCORD_REDACTED_MARKER`.
-pub fn SecretRedactor.scrub_bytes(r: SecretRedactor, bytes: [u8]) -> Vec<u8> {
-    r.scrubber.scrub_bytes(bytes)
-}
-
-/// Scrubs any registered secret values from `text` prior to transmission or logging.
+/// Scrubs any registered secret values from `text` prior to Discord transmission.
 pub fn scrub_secrets(text: str, redactor: SecretRedactor) -> str {
     redactor.scrub(text)
 }
@@ -182,10 +200,14 @@ fn dc_scrub_file_upload(redactor: SecretRedactor, upload: discord.FileUpload) ->
         .Some(ct) => .Some(redactor.scrub(ct))
         .None => .None
     }
+    let safe_bytes = match try std.text.from_utf8_slice(upload.bytes.view_of()) {
+        .Ok(text) => std.bytes.of_str(redactor.scrub(text))
+        .Err(_) => upload.bytes.clone()
+    }
     discord.FileUpload {
         filename: redactor.scrub(upload.filename)
         content_type: safe_ct
-        bytes: redactor.scrub_bytes(upload.bytes.view_of())
+        bytes: safe_bytes
     }
 }
 

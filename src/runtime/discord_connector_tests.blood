@@ -858,7 +858,7 @@ test "discord connector regressions: DM recipient binding, chunk overflow/collis
     }
     assert(conn.all_deliveries().len() <= 4u64)
 
-    // 6. Scrubbing: ignores <4-char secrets, scrubs content_type and display_name!
+    // 6. Scrubbing: ignores <4-char secrets, scrubs text uploads/content_type/display_name, leaves binary bytes untouched.
     let redactor = SecretRedactor.new()
     redactor.register("a")
     redactor.register("ab")
@@ -869,21 +869,17 @@ test "discord connector regressions: DM recipient binding, chunk overflow/collis
     let scrubbed_up = dc_scrub_file_upload(redactor, discord.FileUpload {
         filename: "f-$raw_tok.txt"
         content_type: .Some("text/plain; secret=$raw_tok")
-        bytes: std.bytes.of_str("body")
+        bytes: std.bytes.of_str("body $raw_tok")
     })
     assert(scrubbed_up.content_type is .Some(ct) && !ct.contains(raw_tok))
-    let raw_bin: Vec<u8> = [0x80u8, 0xffu8]
-    for b in std.bytes.of_str(raw_tok) { raw_bin.push(b) }
-    raw_bin.push(0xfeu8)
+    assert(std.text.from_utf8_slice(scrubbed_up.bytes.view_of())? == "body $DISCORD_REDACTED_MARKER")
+    let raw_bin: Vec<u8> = [0x80u8, 0xffu8, 0x01u8, 0xfeu8]
     let scrubbed_bin_up = dc_scrub_file_upload(redactor, discord.FileUpload {
         filename: "blob.bin"
         content_type: .Some("application/octet-stream")
-        bytes: raw_bin
+        bytes: raw_bin.clone()
     })
-    let expected_bin: Vec<u8> = [0x80u8, 0xffu8]
-    for b in std.bytes.of_str(DISCORD_REDACTED_MARKER) { expected_bin.push(b) }
-    expected_bin.push(0xfeu8)
-    assert(scrubbed_bin_up.bytes == expected_bin)
+    assert(scrubbed_bin_up.bytes == raw_bin)
     let hist_msg = discord.Message {
         id: discord.MessageId.new(999)
         channel_id: allowed_ch

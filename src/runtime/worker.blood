@@ -362,9 +362,6 @@ fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
 }
 
 priv fn format_worker_diagnostic(reason: str, exit: str, stderr: str) -> str {
-    if SecretScrubber.is_secret_key(stderr) {
-        return "$reason ($exit) stderr $REDACTED_MARKER"
-    }
     "$reason ($exit) stderr ${std.json.encode(stderr.trim())}"
 }
 

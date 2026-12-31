@@ -1,10 +1,7 @@
 namespace viz.runtime
 
-// Phase 2k Core: live configuration reload, privacy-enforcing structured offline-readable
-// thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
-
-/// Redaction placeholder replacing registered secrets in diagnostic logs.
-pub const LOG_REDACTED: str = REDACTED_MARKER
+// Phase 2k Core: live configuration reload, structured offline-readable per-thread
+// diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
 
 priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
 
@@ -136,58 +133,8 @@ pub fn ConfigReloader.reload_from_file(mut r: ConfigReloader, path: str) -> Relo
 @derive(Copy, Eq, Show)
 pub enum LogError { InvalidPath, InvalidRecord, Io }
 
-/// Privacy filter enforcing that prompts, assistant answers, and registered secrets
-/// never appear in diagnostic logs. Delegates secret matching and scrubbing to `SecretScrubber`.
-pub struct RedactionFilter {
-    priv scrubber: SecretScrubber = SecretScrubber.new()
-}
-
-pub fn RedactionFilter.new() -> RedactionFilter { RedactionFilter {} }
-
-pub fn RedactionFilter.register_secret(mut f: RedactionFilter, secret: str) {
-    f.scrubber.register_secret(secret)
-}
-
-pub fn RedactionFilter.secret_count(f: RedactionFilter) -> u64 { f.scrubber.len() }
-
-/// Returns true for field keys that may carry user prompts, assistant answers, or credentials.
-pub fn RedactionFilter.is_forbidden_key(key: str) -> bool {
-    SecretScrubber.is_forbidden_log_key(key)
-}
-
-/// Replaces all registered secrets inside `text` with `LOG_REDACTED`.
-pub fn RedactionFilter.scrub_text(f: RedactionFilter, text: str) -> str {
-    f.scrubber.scrub_str(text)
-}
-
-priv fn ops_scrub_value(f: RedactionFilter, v: log.OwnedValue) -> log.OwnedValue {
-    match v {
-        .Str(s) => .Str(f.scrub_text(s))
-        .Int(x) => .Int(x)
-        .Uint(x) => .Uint(x)
-        .Float(x) => .Float(x)
-        .Bool(b) => .Bool(b)
-    }
-}
-
-/// Strips forbidden prompt/answer/secret keys and scrubs remaining string field values.
-pub fn RedactionFilter.sanitize_owned_fields(f: RedactionFilter, fields: [log.OwnedField]) -> Vec<log.OwnedField> {
-    let out: Vec<log.OwnedField> = Vec.with_capacity(fields.len())
-    for i in 0..fields.len() {
-        let field = fields[i]
-        if RedactionFilter.is_forbidden_key(field.key) { continue }
-        out.push(log.OwnedField { key: field.key.clone(), value: ops_scrub_value(f, field.value) })
-    }
-    out
-}
-
-/// Strips forbidden keys from borrowed `std.log.Field` slices and scrubs string values.
-pub fn RedactionFilter.sanitize_log_fields(f: RedactionFilter, fields: [std.log.Field]) -> Vec<log.OwnedField> {
-    let owned = log.own_fields(fields)
-    f.sanitize_owned_fields(owned.view_of())
-}
-
 /// Typed diagnostic log event submitted to `ThreadLogStore`.
+/// Callers log structured operational metadata only — never prompts, answers, or raw credentials.
 pub struct LogEvent {
     pub level: std.log.Level = .Info
     pub thread_id: Option<viz.contract.Thread> = .None
@@ -195,26 +142,6 @@ pub struct LogEvent {
     pub event: str
     pub detail: str = ""
     pub fields: Vec<log.OwnedField> = []
-}
-
-/// Returns true if `event.fields` contains any blocked prompt, answer, or secret key.
-pub fn RedactionFilter.has_forbidden_fields(event: LogEvent) -> bool {
-    for field in event.fields {
-        if RedactionFilter.is_forbidden_key(field.key) { return true }
-    }
-    false
-}
-
-/// Produces a sanitized copy of `event` with blocked fields stripped and secrets scrubbed.
-pub fn RedactionFilter.sanitize_event(f: RedactionFilter, event: LogEvent) -> LogEvent {
-    LogEvent {
-        level: event.level
-        thread_id: event.thread_id
-        component: f.scrub_text(event.component)
-        event: f.scrub_text(event.event)
-        detail: f.scrub_text(event.detail)
-        fields: f.sanitize_owned_fields(event.fields.view_of())
-    }
 }
 
 priv fn ops_owned_as_field(f: log.OwnedField) -> std.log.Field {
@@ -225,30 +152,6 @@ priv fn ops_owned_as_field(f: log.OwnedField) -> std.log.Field {
         .Float(x) => .Float(f.key, x)
         .Bool(b) => .Bool(f.key, b)
     }
-}
-
-/// `std.Log` middleware layer that strips prompt/answer/secret fields and scrubs registered
-/// secrets before forwarding records to downstream sinks (`log.File`, `log.Ring`, `log.Stderr`).
-pub layer RedactingLog(filter: RedactionFilter): std.Log needs { std.Log } {
-    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let safe_owned = filter.sanitize_log_fields(fields)
-        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
-        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
-        std.Log.emit(level, filter.scrub_text(target), ctx, filter.scrub_text(msg), safe_fields)
-    }
-    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let safe_owned = filter.sanitize_log_fields(fields)
-        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
-        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
-        std.Log.begin_span(level, filter.scrub_text(target), parent, filter.scrub_text(name), safe_fields)
-    }
-    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let safe_owned = filter.sanitize_log_fields(fields)
-        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
-        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
-        std.Log.end_span(move open, status, safe_fields)
-    }
-    ..
 }
 
 /// Typed diagnostic record decoded offline from `<state_dir>/logs/*.jsonl`.
@@ -271,20 +174,14 @@ pub fn thread_log_path(state_dir: str, thread_id: Option<viz.contract.Thread>) -
     std.path.join(std.path.join(state_dir, "logs"), leaf)
 }
 
-/// Writes sanitized structured JSONL diagnostic records per thread (or server) using `log.File`
-/// and `std.Log`.
+/// Writes structured JSONL diagnostic records per thread (or server) using `log` + `std.Log`.
 pub struct ThreadLogStore {
     priv state_dir: str
-    priv filter: RedactionFilter
     priv min_level: std.log.Level = .Trace
 }
 
-pub fn ThreadLogStore.new(state_dir: str, move filter: RedactionFilter = RedactionFilter.new(), min_level: std.log.Level = .Trace) -> ThreadLogStore {
-    ThreadLogStore { state_dir: state_dir.clone(), filter: move filter, min_level }
-}
-
-pub fn ThreadLogStore.register_secret(mut store: ThreadLogStore, secret: str) {
-    store.filter.register_secret(secret)
+pub fn ThreadLogStore.new(state_dir: str, min_level: std.log.Level = .Trace) -> ThreadLogStore {
+    ThreadLogStore { state_dir: state_dir.clone(), min_level }
 }
 
 pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.contract.Thread>) -> str {
@@ -313,39 +210,37 @@ priv fn ops_append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Lo
     }
 }
 
-/// Sanitizes `event`, appends one structured JSONL record directly to
-/// `<state_dir>/logs/thread-<N>.jsonl` (or `server.jsonl`), and emits the
-/// redacted event to ambient `std.Log`.
+/// Appends one structured JSONL record to `<state_dir>/logs/thread-<N>.jsonl` (or `server.jsonl`)
+/// and emits the event to ambient `std.Log`.
 pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std.Log, std.sys.Fs, std.sys.Clock } fails { LogError } {
     if store.state_dir.is_empty() || store.state_dir.contains("\0") { fail .InvalidPath }
     if !log.level_at_least(event.level, store.min_level) { return }
-    let clean = store.filter.sanitize_event(event)
-    let owned: Vec<log.OwnedField> = Vec.with_capacity(4u64 + clean.fields.len())
-    if clean.thread_id is .Some(t) { owned.push(log.OwnedField.uint("thread_id", t.value)) }
-    owned.push(log.OwnedField.str("component", clean.component))
-    owned.push(log.OwnedField.str("event", clean.event))
-    owned.push(log.OwnedField.str("detail", clean.detail))
-    for extra in clean.fields {
+    let owned: Vec<log.OwnedField> = Vec.with_capacity(4u64 + event.fields.len())
+    if event.thread_id is .Some(t) { owned.push(log.OwnedField.uint("thread_id", t.value)) }
+    owned.push(log.OwnedField.str("component", event.component))
+    owned.push(log.OwnedField.str("event", event.event))
+    owned.push(log.OwnedField.str("detail", event.detail))
+    for extra in event.fields {
         if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
     }
     let rec = log.OwnedRecord {
         kind: .Event,
-        level: clean.level,
-        target: clean.component.clone(),
+        level: event.level,
+        target: event.component.clone(),
         ts_ns: std.sys.Clock.wall().ns,
         ctx: .None,
         parent_id: .None,
-        msg: clean.event.clone(),
+        msg: event.event.clone(),
         fields: owned.clone(),
         duration_ns: 0u64,
         status: .Ok,
     }
     let line = std.bytes.Bytes.with_capacity(192u64)
     log.push_jsonl(mut line, rec)
-    ops_append_jsonl(thread_log_path(store.state_dir, clean.thread_id), line.view_of())?
+    ops_append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
     let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
     for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
-    std.Log.log(clean.level, clean.component, clean.event, wire_fields)
+    std.Log.log(event.level, event.component, event.event, wire_fields)
 }
 
 priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {

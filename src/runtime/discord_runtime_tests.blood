@@ -353,8 +353,7 @@ allowed_channels = ["700"]
     for line in hub.diagnostics("alpha")? { assert(!line.contains(tok_a_raw) && !line.contains(tok_b_raw)) }
 
     provide { std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed } {
-        let log_store = ThreadLogStore.new("/state", hub.redaction_filter())
-        hub.register_secrets_into_log_store(secrets, mut log_store)
+        let log_store = ThreadLogStore.new("/state")
 
         hub.log_event(
             log_store,
@@ -366,7 +365,7 @@ allowed_channels = ["700"]
         )?
 
         let raw_jsonl = std.sys.Fs.read_text("/state/logs/thread-42.jsonl")?
-        assert(!raw_jsonl.contains(tok_a_raw) && !raw_jsonl.contains(tok_b_raw) && raw_jsonl.contains(LOG_REDACTED))
+        assert(!raw_jsonl.contains(tok_a_raw) && !raw_jsonl.contains(tok_b_raw) && raw_jsonl.contains(DISCORD_REDACTED_MARKER))
 
         let recs = read_thread_logs("/state", viz.contract.Thread { value: 42u64 }, 10u64)?
         assert(recs.len() == 1u64 && recs[0].component == "discord.alpha" && recs[0].event == "secret.revoked")

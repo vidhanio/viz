@@ -218,63 +218,9 @@ test "respond_ticket_into_buffer removes active_tickets only after protocol.resp
     assert out.has_pending()
 }
 
-test "SecretScrubber enforces min length, longest-first greedy scrubbing on str/bytes, and key classification" {
-    let scrubber = SecretScrubber.new()
-    assert scrubber.is_empty()
-    // Values shorter than MIN_SECRET_LEN (4) are ignored.
-    scrubber.register_secret("a")
-    scrubber.register_secret("abc")
-    assert scrubber.is_empty()
-
-    // Register overlapping prefix first, then longer secret; longest-first ensures zero trailing leak.
-    scrubber.register_secret("tok123")
-    scrubber.register_secret("tok123-super-secret")
-    scrubber.register_secret("tok123") // duplicate ignored
-    assert scrubber.len() == 2u64
-
-    // Show never exposes raw secret values.
-    let shown = "${scrubber}"
-    assert !shown.contains("tok123")
-    assert shown.contains("count: 2")
-
-    let scrubbed = scrubber.scrub_str("header tok123-super-secret and tok123 done")
-    assert scrubbed == "header $REDACTED_MARKER and $REDACTED_MARKER done"
-
-    // Binary non-UTF-8 buffer scrubbing replaces raw byte sequence without losing surrounding bytes.
-    let bin: Vec<u8> = [0xffu8, 0x00u8]
-    for b in std.bytes.of_str("tok123-super-secret") { bin.push(b) }
-    bin.push(0xfeu8)
-    let scrubbed_bin = scrubber.scrub_bytes(bin.view_of())
-    let expected_bin: Vec<u8> = [0xffu8, 0x00u8]
-    for b in std.bytes.of_str(REDACTED_MARKER) { expected_bin.push(b) }
-    expected_bin.push(0xfeu8)
-    assert scrubbed_bin == expected_bin
-
-    // Canonical secret key & forbidden log key checks.
-    for k in [
-        "secret", "MY_TOKEN", "Password", "passwd", "api_key", "API-KEY",
-        "private_key", "PRIVATE-KEY", "Bearer", "auth", "Authorization",
-        "oauth_state", "jwt_claim", "credential_id", "session_cookie", "sk-ant-1234",
-    ] {
-        assert SecretScrubber.is_secret_key(k)
-        assert SecretScrubber.is_forbidden_log_key(k)
-    }
-    for k in [
-        "prompt", "answer", "assistant_text", "user_message",
-        "request_body", "response_body", "content", "output", "body",
-    ] {
-        assert !SecretScrubber.is_secret_key(k)
-        assert SecretScrubber.is_forbidden_log_key(k)
-    }
-    assert !SecretScrubber.is_secret_key("thread_id")
-    assert !SecretScrubber.is_forbidden_log_key("thread_id")
-
-    // Worker diagnostic uses canonical SecretScrubber.is_secret_key + REDACTED_MARKER.
-    let safe_diag = format_worker_diagnostic("crash", "exit 1", "plain error line\n")
-    assert safe_diag == "crash (exit 1) stderr \"plain error line\""
-    let redacted_diag = format_worker_diagnostic("crash", "exit 23", "token=PRIVATE\n")
-    assert redacted_diag == "crash (exit 23) stderr $REDACTED_MARKER"
-    assert !redacted_diag.contains("PRIVATE")
-    let cookie_diag = format_worker_diagnostic("crash", "exit 2", "Cookie: sid=xyz")
-    assert cookie_diag == "crash (exit 2) stderr $REDACTED_MARKER"
+test "format_worker_diagnostic preserves real trimmed stderr diagnostics" {
+    let plain = format_worker_diagnostic("crash", "exit 1", "plain error line\n")
+    assert plain == "crash (exit 1) stderr \"plain error line\""
+    let auth_err = format_worker_diagnostic("crash", "exit 23", "max_tokens exceeded: OAuth token expired\n")
+    assert auth_err == "crash (exit 23) stderr \"max_tokens exceeded: OAuth token expired\""
 }

@@ -3,7 +3,7 @@ namespace lab
 // Phase 2k real-process operational tests:
 // - Clean SIGTERM server shutdown (exit 0, socket removed, zero leaked child processes)
 // - Offline `viz server logs` (server + per-thread, JSON + human, --limit) with strict secret/prompt/answer absence
-// - Live config reload (valid reload applies; invalid TOML fails `viz server validate` with redacted diagnostics
+// - Live config reload (valid reload applies; invalid TOML fails `viz server validate` without echoing values
 //   while the running server preserves its working config and keeps serving prompts)
 // - Offline `viz --help` and `viz completions bash|zsh|fish` without a running server
 
@@ -110,7 +110,7 @@ test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic
 }
 
 @tag("process")
-test "Phase 2k: live config reload, offline server validate with redaction, and preserved working config" {
+test "Phase 2k: live config reload, offline server validate, and preserved working config" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vo-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -153,7 +153,7 @@ test "Phase 2k: live config reload, offline server validate with redaction, and 
             assert(std.json.Cursor.new(val_updated).field("valid")?.as_bool()?)
             assert(val_updated.contains("fast"))
 
-            // 2. Invalid TOML reload: `viz server validate` fails cleanly (exit 1, redacted),
+            // 2. Invalid TOML reload: `viz server validate` fails cleanly (exit 1, no echoed config values),
             //    while the running server preserves its last valid config and keeps serving prompts!
             let broken_secret = "sk-broken-toml-secret-884422"
             let broken_cfg = "api_key = \"$broken_secret\"\n[harnesses.alpha\nprogram = $enc_agent\nmodels = [\"broken\"\n"

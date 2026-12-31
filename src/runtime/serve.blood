@@ -25,30 +25,6 @@ priv fn stat_config_stamp(config_path: str) -> Option<ConfigStamp> needs { std.s
     })
 }
 
-priv fn register_configured_secrets(mut logs: ThreadLogStore, settings: Settings) needs { std.sys.Env } {
-    for name in settings.endpoints.keys_view() {
-        if settings.endpoints.get_view(name) is .Some(ep) {
-            for (k, v) in ep.env {
-                let lower = std.text.ascii_lower_str(v.trim())
-                if SecretScrubber.is_secret_key(k) && lower != "true" && lower != "false" {
-                    let secret = v.clone()
-                    logs.register_secret(secret)
-                }
-            }
-        }
-    }
-    for dc in settings.discord {
-        if std.sys.Env.var(dc.token_env.env_var) is .Some(v) && v.len() >= 8u64 {
-            logs.register_secret(v)
-        }
-    }
-    for (k, v) in std.sys.Env.vars() {
-        if SecretScrubber.is_secret_key(k) && v.len() >= 8u64 {
-            logs.register_secret(v)
-        }
-    }
-}
-
 /// Live server operational state tying together Phase 2k diagnostic logging,
 /// atomic live configuration reload, systemd readiness/watchdog, and graceful shutdown.
 pub struct ServerOps {
@@ -71,9 +47,8 @@ fn ServerOps.new(
     config_path: str,
     move settings: Settings,
     move systemd: SystemdBridge,
-) -> ServerOps needs { std.sys.Fs, std.sys.Env } {
+) -> ServerOps needs { std.sys.Fs } {
     let logs = ThreadLogStore.new(state_dir)
-    register_configured_secrets(mut logs, settings)
     let stamp = stat_config_stamp(config_path)
     ServerOps {
         config_path: config_path.clone(),
@@ -89,10 +64,9 @@ pub fn ServerOps.from_file(
     state_dir: str,
     config_path: str,
     move systemd: SystemdBridge,
-) -> ServerOps needs { std.sys.Fs, std.sys.Env } fails { ReloadError } {
+) -> ServerOps needs { std.sys.Fs } fails { ReloadError } {
     let reloader = ConfigReloader.from_file(config_path)?
     let logs = ThreadLogStore.new(state_dir)
-    register_configured_secrets(mut logs, reloader.settings_view())
     let stamp = stat_config_stamp(config_path)
     ServerOps {
         config_path: config_path.clone(),
@@ -102,10 +76,6 @@ pub fn ServerOps.from_file(
         shutdown: ShutdownCoordinator.new(),
         last_config_stamp: stamp,
     }
-}
-
-pub fn ServerOps.register_secret(mut ops: ServerOps, secret: str) {
-    ops.logs.register_secret(secret)
 }
 
 pub fn ServerOps.generation(ops: ServerOps) -> ConfigGeneration { ops.reloader.generation() }
@@ -351,7 +321,7 @@ pub fn reload_server_config(
     mut r: Runtime,
     mut pool: WarmPool,
     now_ns: u64,
-) -> (ReloadOutcome, Vec<Retired>) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+) -> (ReloadOutcome, Vec<Retired>) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let now_usec = now_ns / 1_000u64
     let began_reload = false
     if ops.systemd.session.phase() == .Ready {
@@ -365,7 +335,6 @@ pub fn reload_server_config(
     ops.last_config_check_ns = now_ns
     match outcome {
         .Reloaded { generation } => {
-            register_configured_secrets(mut ops.logs, ops.reloader.settings_view())
             r.set_agent_catalog(ops.agents().to_owned())
             let retired = pool.set_limits(ops.warm_limits(), now_ns)
             if began_reload {
@@ -415,7 +384,7 @@ pub fn check_config_reload_if_due(
     mut r: Runtime,
     mut pool: WarmPool,
     now_ns: u64,
-) -> Option<(ReloadOutcome, Vec<Retired>)> needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+) -> Option<(ReloadOutcome, Vec<Retired>)> needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if ops.config_path.is_empty() { return .None }
     if ops.last_config_check_ns != 0u64 && std.u64.saturating_sub(now_ns, ops.last_config_check_ns) < CONFIG_POLL_INTERVAL_NS {
         return .None

@@ -2,8 +2,8 @@
 ///
 /// Loads named `DiscordConnector` instances from `DiscordTomlConfig` + `SecretProvider`,
 /// enforces the explicit `live_send_opt_in` gate before live external outbound sends,
-/// exposes redacted `ConnectorStatusView` summaries, and integrates secret scrubbing with
-/// `ThreadLogStore` and `RedactionFilter`.
+/// exposes redacted `ConnectorStatusView` summaries, and writes scrubbed Discord events
+/// into `ThreadLogStore`.
 namespace viz.runtime
 
 /// Explicit execution target controlling the `live_send_opt_in` outbound guard.
@@ -161,13 +161,13 @@ pub fn DiscordBridge.next_rest_request(mut b: DiscordBridge, secrets: SecretProv
 }
 
 /// Multi-connector Discord runtime hub managing named `DiscordBridge` instances,
-/// live-send opt-in enforcement, secret revocation, and `ThreadLogStore`/`RedactionFilter` scrubbing.
+/// live-send opt-in enforcement, secret revocation, and outbound Discord secret scrubbing.
 pub struct DiscordHub {
     priv bridges: Vec<DiscordBridge> = []
     priv index: Map<str, u64> = Map.new<str, u64>()
     priv mode: DiscordTransportMode = .Live
     priv tracked_secrets: Vec<std.Redacted<str>> = []
-    priv redactor: RedactionFilter = RedactionFilter.new()
+    priv redactor: SecretRedactor = SecretRedactor.new()
 }
 
 impl std.Show for DiscordHub {
@@ -215,27 +215,6 @@ pub fn DiscordHub.check_live_send_guard(h: DiscordHub, name: str) fails { Discor
     h.bridges[idx].check_live_send_guard()?
 }
 
-/// Returns a `RedactionFilter` populated with every Discord secret observed by this hub.
-pub fn DiscordHub.redaction_filter(h: DiscordHub) -> RedactionFilter {
-    let filter = RedactionFilter.new()
-    for sec in h.tracked_secrets {
-        let raw = sec.expose().to_owned()
-        filter.register_secret("Bot $raw")
-        filter.register_secret(raw)
-    }
-    filter
-}
-
-/// Registers every tracked and currently available Discord secret into `store`.
-pub fn DiscordHub.register_secrets_into_log_store(mut h: DiscordHub, secrets: SecretProvider, mut store: ThreadLogStore) {
-    dr_sync_secrets(mut h, secrets)
-    for sec in h.tracked_secrets {
-        let raw = sec.expose().to_owned()
-        store.register_secret("Bot $raw")
-        store.register_secret(raw)
-    }
-}
-
 /// Writes a scrubbed Discord diagnostic log event into `ThreadLogStore`.
 pub fn DiscordHub.log_event(
     h: DiscordHub,
@@ -249,9 +228,9 @@ pub fn DiscordHub.log_event(
     store.record(LogEvent {
         level
         thread_id
-        component: h.redactor.scrub_text("discord.$connector")
-        event: h.redactor.scrub_text(event)
-        detail: h.redactor.scrub_text(detail)
+        component: h.redactor.scrub("discord.$connector")
+        event: h.redactor.scrub(event)
+        detail: h.redactor.scrub(detail)
     })?
 }
 
@@ -421,8 +400,8 @@ priv fn dr_sync_secrets(mut h: DiscordHub, secrets: SecretProvider) {
                 }
                 if !seen {
                     h.tracked_secrets.push(std.Redacted.new<str>(raw.clone()))
-                    h.redactor.register_secret("Bot $raw")
-                    h.redactor.register_secret(raw)
+                    h.redactor.register("Bot $raw")
+                    h.redactor.register(raw)
                 }
             }
             h.bridges[i].connector.register_secret("Bot $raw")
