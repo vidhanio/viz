@@ -54,6 +54,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 0
             }
             .Run(command) => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"))?
+            .Git(git_cmd) => run_git_command(git_cmd)?
+            .Worktree(wt_cmd) => run_worktree_command(move wt_cmd)?
+            .RunWorktree(wt_run) => {
+                let state = path(.State)
+                run_in_worktree(move wt_run, state, std.path.join(state, "viz.sock"))?
+            }
             .Output { code, stdout, stderr } => {
                 if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
                 viz.cli.write_stderr(stderr)

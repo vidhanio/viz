@@ -36,6 +36,11 @@ Examples:
   viz watch cancel 1 --json
   viz wait 3 4 --any --brief --timeout 5m
   viz message 2 "Please verify release notes" --from 1 --json
+  viz git status --json
+  viz git diff --staged
+  viz git quote src/main.blood --start 1 --end 20 --json
+  viz worktree create ../wt-feat --branch feat/demo --json
+  viz run "Implement feature" --worktree --branch feat/demo
 
 Exit codes:
   0    ok
@@ -74,6 +79,10 @@ pub enum Action {
         effort: Option<AgentNameArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<AgentNameArg>
+        @cli.Command(help: "Create a fresh linked Git worktree for this thread and run inside it")
+        worktree: bool
+        @cli.Command(value_name: "NAME", help: "Branch name for --worktree (auto-generated if omitted; requires --worktree)")
+        branch: Option<BranchNameArg>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
         attach: Vec<AttachPathArg>
         @cli.Command(help: "Route a colliding /command to the agent instead of viz")
@@ -239,6 +248,10 @@ pub enum Action {
     }
     /// Inspect and maintain content-addressed blob storage.
     Blob { action: BlobAction }
+    /// Inspect local Git repository status, branches, files, diffs, and line quotes.
+    Git { action: GitAction }
+    /// Create, copy uncommitted work into, preview, and safely remove Git worktrees.
+    Worktree { action: WorktreeAction }
     /// Print a shell completion script.
     Completions {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
@@ -560,6 +573,109 @@ pub enum WatchAction {
         json: bool
         @cli.Command(positional: true, value_name: "ID", help: "Watch subscription ID")
         id: PositiveId
+    }
+}
+
+/// Local Git repository inspection subcommands.
+@derive(cli.Command)
+pub enum GitAction {
+    /// Show repository status (branch, HEAD, staged/unstaged/untracked entries).
+    Status {
+        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
+        dir: Option<DirArg>
+        @cli.Command(help: "Emit repository status as JSON")
+        json: bool
+    }
+    /// List local branches and their HEAD commits.
+    Branches {
+        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
+        dir: Option<DirArg>
+        @cli.Command(help: "Emit branches as a JSON array")
+        json: bool
+    }
+    /// List tracked, modified, and untracked repository files.
+    Files {
+        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
+        dir: Option<DirArg>
+        @cli.Command(help: "Emit file lists as JSON")
+        json: bool
+    }
+    /// Compute a unified diff for the working tree, index, commit, or branch range.
+    Diff {
+        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
+        dir: Option<DirArg>
+        @cli.Command(conflicts: "unstaged commit base head", help: "Diff staged index changes against HEAD")
+        staged: bool
+        @cli.Command(conflicts: "staged commit base head", help: "Diff unstaged working tree changes against index")
+        unstaged: bool
+        @cli.Command(value_name: "REV", conflicts: "staged unstaged base head", help: "Diff a single commit against its first parent")
+        commit: Option<GitRefArg>
+        @cli.Command(value_name: "REF", conflicts: "staged unstaged commit", help: "Base revision for a two-ref range diff (requires --head)")
+        base: Option<GitRefArg>
+        @cli.Command(value_name: "REF", conflicts: "staged unstaged commit", help: "Head revision for a two-ref range diff (requires --base)")
+        head: Option<GitRefArg>
+        @cli.Command(help: "Emit diff files and unified patch as JSON")
+        json: bool
+    }
+    /// Quote a 1-indexed line range from a file in the repository.
+    Quote {
+        @cli.Command(value_name: "LINE", help: "First 1-indexed line number to include")
+        start: PositiveId
+        @cli.Command(value_name: "LINE", help: "Last 1-indexed line number to include")
+        end: PositiveId
+        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
+        dir: Option<DirArg>
+        @cli.Command(help: "Emit quoted excerpt and formatted prompt block as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "FILE", help: "File path relative to repository root (or inside it)")
+        file: GitPathArg
+    }
+}
+
+/// Safe Git worktree lifecycle subcommands.
+@derive(cli.Command)
+pub enum WorktreeAction {
+    /// Create a linked Git worktree on a new branch with optional viz setup command.
+    Create {
+        @cli.Command(value_name: "NAME", help: "New branch name for the linked worktree")
+        branch: BranchNameArg
+        @cli.Command(value_name: "DIR", help: "Source repository directory (defaults to current directory)")
+        repo: Option<DirArg>
+        @cli.Command(value_name: "REF", help: "Optional base commit or ref to branch from")
+        base: Option<GitRefArg>
+        @cli.Command(value_name: "CMD", help: "Optional viz-configured setup command to run in the new worktree")
+        setup: Option<str>
+        @cli.Command(value_name: "DURATION", help: "Setup command timeout (e.g. 30s, 2m; defaults to 60s)")
+        timeout: Option<DurationArg>
+        @cli.Command(help: "Emit created worktree metadata as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "PATH", help: "Destination path for the new linked worktree")
+        path: DirArg
+    }
+    /// Copy uncommitted and untracked working-tree files between worktrees without touching index or stash.
+    Copy {
+        @cli.Command(help: "Emit copied and deleted file lists as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "SRC", help: "Source repository or worktree directory")
+        src: DirArg
+        @cli.Command(positional: true, value_name: "DST", help: "Destination worktree directory")
+        dst: DirArg
+    }
+    /// Preview uncommitted files, untracked files, and unmerged commits before removing a worktree.
+    Preview {
+        @cli.Command(help: "Emit worktree removal safety preview as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to inspect")
+        path: DirArg
+    }
+    /// Remove a linked worktree when safe, or forcibly with --force.
+    Remove {
+        @cli.Command(help: "Force removal even if uncommitted, untracked, or unmerged work exists")
+        force: bool
+        @cli.Command(help: "Emit removal preview and status as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to remove")
+        path: DirArg
     }
 }
 

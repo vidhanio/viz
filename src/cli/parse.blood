@@ -74,6 +74,7 @@ pub struct RunArgs {
     pub project: Option<TargetRef>
     pub title: Option<str>
     pub parent: Option<TargetRef>
+    pub cwd: Option<DirArg> = .None
     pub selection: SelectionArgs = SelectionArgs {}
     pub attachments: Vec<AttachPathArg> = []
     pub force_agent: bool = false
@@ -226,12 +227,63 @@ pub enum ClientCommand {
     Blob(BlobCommand)
 }
 
+/// Validated diff scope for `viz git diff`.
+@derive(Eq)
+pub enum GitDiffScope {
+    WorkingTree
+    Staged
+    Unstaged
+    Commit(GitRefArg)
+    BranchRange { base: GitRefArg, head: GitRefArg }
+}
+
+/// Validated local Git inspection command.
+@derive(Eq)
+pub enum GitCommand {
+    Status { dir: DirArg, json: bool }
+    Branches { dir: DirArg, json: bool }
+    Files { dir: DirArg, json: bool }
+    Diff { dir: DirArg, scope: GitDiffScope, json: bool }
+    Quote { dir: DirArg, file: GitPathArg, start: PositiveId, end: PositiveId, json: bool }
+}
+
+/// Validated local Git worktree command.
+@derive(Eq)
+pub enum WorktreeCommand {
+    Create {
+        path: DirArg
+        branch: BranchNameArg
+        repo: DirArg
+        base: Option<GitRefArg>
+        setup: Option<str>
+        timeout_ms: Option<u64>
+        json: bool
+    }
+    Copy { src: DirArg, dst: DirArg, json: bool }
+    Preview { path: DirArg, json: bool }
+    Remove { path: DirArg, force: bool, json: bool }
+}
+
+/// Validated `viz run --worktree` request.
+@derive(Eq)
+pub struct RunWorktreeArgs {
+    pub repo: DirArg
+    pub branch: Option<BranchNameArg>
+    pub run: RunArgs
+}
+
 /// Outcome of parsing a command line.
 pub enum Parsed {
     /// Run the server process (`viz server run`).
     Serve
     /// Run a client command against the server socket.
     Run(ClientCommand)
+    /// Run a local Git inspection command.
+    Git(GitCommand)
+    /// Run a local Git worktree lifecycle command.
+    Worktree(WorktreeCommand)
+    /// Create a fresh linked worktree and run a thread inside it.
+    RunWorktree(RunWorktreeArgs)
     /// Already produced output (help, completions, or usage error) and exit code.
     Output { code: u8, stdout: str, stderr: str }
 }
@@ -314,6 +366,16 @@ priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<Targ
     parent
 }
 
+priv fn resolve_local_dir(move dir: Option<DirArg>, cwd: Option<str>) -> DirArg {
+    match move dir {
+        .Some(d) => d
+        .None => match cwd {
+            .Some(path) => if path.is_empty() { DirArg { value: "." } } else { DirArg { value: path.clone() } }
+            .None => DirArg { value: "." }
+        }
+    }
+}
+
 /// Parse and validate command-line arguments without performing I/O.
 pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> Parsed {
     let s = spec()
@@ -331,14 +393,26 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
         .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
-        .Run { project, title, parent, root, harness, model, effort, preset, attach, command, detach, json, prompt } => {
+        .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, json, prompt } => {
+            if !worktree && branch.is_some() {
+                return refuse_cmd(matched.spec, active_cmd, "--branch requires --worktree")
+            }
             if attach.len() > viz.client.MAX_ATTACHMENTS {
                 return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
             }
             let source = resolve_prompt(move prompt)
             let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
             let selection = SelectionArgs { harness, model, effort, preset }
-            .Run(.Run(RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach, json }))
+            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach, json }
+            if worktree {
+                .RunWorktree(RunWorktreeArgs {
+                    repo: resolve_local_dir(.None, cwd),
+                    branch,
+                    run: run_args,
+                })
+            } else {
+                .Run(.Run(run_args))
+            }
         }
         .Send { queue, attach, command, detach, thread, prompt } => {
             if attach.len() > viz.client.MAX_ATTACHMENTS {
@@ -551,6 +625,63 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                     }
                     .Run(.Blob(.Gc { retention_ns, json }))
                 }
+            }
+        }
+        .Git { action } => {
+            match move action {
+                .Status { dir, json } => .Git(.Status { dir: resolve_local_dir(move dir, cwd), json })
+                .Branches { dir, json } => .Git(.Branches { dir: resolve_local_dir(move dir, cwd), json })
+                .Files { dir, json } => .Git(.Files { dir: resolve_local_dir(move dir, cwd), json })
+                .Diff { dir, staged, unstaged, commit, base, head, json } => {
+                    let scope: GitDiffScope = if staged {
+                        .Staged
+                    } else if unstaged {
+                        .Unstaged
+                    } else if commit is .Some(rev) {
+                        .Commit(rev)
+                    } else {
+                        match (move base, move head) {
+                            (.Some(b), .Some(h)) => .BranchRange { base: b, head: h }
+                            (.Some(_), .None) => return refuse_cmd(matched.spec, active_cmd, "--base requires --head")
+                            (.None, .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "--head requires --base")
+                            (.None, .None) => .WorkingTree
+                        }
+                    }
+                    .Git(.Diff { dir: resolve_local_dir(move dir, cwd), scope, json })
+                }
+                .Quote { start, end, dir, json, file } => {
+                    if end.value < start.value {
+                        return refuse_cmd(matched.spec, active_cmd, "--end LINE must be greater than or equal to --start LINE")
+                    }
+                    .Git(.Quote { dir: resolve_local_dir(move dir, cwd), file, start, end, json })
+                }
+            }
+        }
+        .Worktree { action } => {
+            match move action {
+                .Create { branch, repo, base, setup, timeout, json, path } => {
+                    if setup is .Some(cmd_text) {
+                        if cmd_text.trim().is_empty() {
+                            return refuse_cmd(matched.spec, active_cmd, "--setup CMD must be non-empty")
+                        }
+                    }
+                    let timeout_ms: Option<u64> = timeout.map { move d =>
+                        let ms = d.nanos / 1_000_000u64
+                        if ms == 0u64 { 1u64 } else { ms }
+                    }
+                    .Worktree(.Create {
+                        path,
+                        branch,
+                        repo: resolve_local_dir(move repo, cwd),
+                        base,
+                        setup,
+                        timeout_ms,
+                        json,
+                    })
+                }
+                .Copy { json, src, dst } => .Worktree(.Copy { src, dst, json })
+                .Preview { json, path } => .Worktree(.Preview { path, json })
+                .Remove { force, json, path } => .Worktree(.Remove { path, force, json })
             }
         }
     }

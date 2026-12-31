@@ -300,8 +300,12 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
     }
     let batch = ingest_attachments(args.attachments.view_of(), mut link)?
     let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, mut link, mut c)?
-    apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)
+    if args.cwd is .Some(dir) {
+        let move_cmd = c.relocate(created, dir.value)
+        link.perform(mut c, move_cmd)?
+    }
+    apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
     let cmd = c.send_batch(created, prompt, batch)
     link.perform(mut c, cmd)?
     if args.detach {

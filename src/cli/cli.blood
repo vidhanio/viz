@@ -108,6 +108,10 @@ pub fn run(args: Vec<str>, socket: str, caller: Option<PositiveId> = .None, cwd:
             std.sys.Stdio.eprintln("viz server run must be invoked through the viz executable")
             2
         }
+        .Git(_) | .Worktree(_) | .RunWorktree(_) => {
+            std.sys.Stdio.eprintln("viz git and worktree commands must be invoked through the viz executable")
+            2
+        }
         .Run(command) => run_action(command, socket)?
         .Output { code, stdout, stderr } => {
             if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }

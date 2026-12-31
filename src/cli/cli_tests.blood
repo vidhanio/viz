@@ -31,6 +31,8 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(stdout.contains("thread"))
     assert(stdout.contains("timer"))
     assert(stdout.contains("blob"))
+    assert(stdout.contains("git"))
+    assert(stdout.contains("worktree"))
     assert(stdout.contains("completions"))
     assert(stdout.contains("Examples:"))
     assert(stdout.contains("Exit codes:"))
@@ -48,7 +50,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer", "blob"] {
+    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer", "blob", "git", "worktree"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -708,4 +710,157 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
     })))
     assert_usage_error(["message", "2", "hi"])
     assert_usage_error(["message", "2", "   "], caller)
+}
+
+test "git subcommands parse flags, defaults, conflicts, and line ranges" {
+    for sub in ["status", "branches", "files", "diff", "quote"] {
+        let res = parse(["git", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz git $sub"))
+    }
+
+    assert(parse(["git", "status"]) is .Git(.Status { dir: DirArg { value: "." }, json: false }))
+    assert(parse(["git", "status", "--json"], .None, .Some("/work/repo")) is .Git(.Status {
+        dir: DirArg { value: "/work/repo" }, json: true,
+    }))
+    assert(parse(["git", "status", "--dir", "/other", "--json"], .None, .Some("/work/repo")) is .Git(.Status {
+        dir: DirArg { value: "/other" }, json: true,
+    }))
+
+    assert(parse(["git", "branches"], .None, .Some("/work/repo")) is .Git(.Branches {
+        dir: DirArg { value: "/work/repo" }, json: false,
+    }))
+    assert(parse(["git", "branches", "--dir", "/r", "--json"]) is .Git(.Branches {
+        dir: DirArg { value: "/r" }, json: true,
+    }))
+
+    assert(parse(["git", "files"], .None, .Some("/work/repo")) is .Git(.Files {
+        dir: DirArg { value: "/work/repo" }, json: false,
+    }))
+    assert(parse(["git", "files", "--dir", "/r", "--json"]) is .Git(.Files {
+        dir: DirArg { value: "/r" }, json: true,
+    }))
+
+    // git diff scopes
+    assert(parse(["git", "diff"], .None, .Some("/work/repo")) is .Git(.Diff {
+        dir: DirArg { value: "/work/repo" }, scope: .WorkingTree, json: false,
+    }))
+    assert(parse(["git", "diff", "--staged", "--json"], .None, .Some("/work/repo")) is .Git(.Diff {
+        dir: DirArg { value: "/work/repo" }, scope: .Staged, json: true,
+    }))
+    assert(parse(["git", "diff", "--unstaged", "--dir", "/r"]) is .Git(.Diff {
+        dir: DirArg { value: "/r" }, scope: .Unstaged, json: false,
+    }))
+    assert(parse(["git", "diff", "--commit", "HEAD~1", "--json"]) is .Git(.Diff {
+        dir: DirArg { value: "." }, scope: .Commit(GitRefArg { value: "HEAD~1" }), json: true,
+    }))
+    assert(parse(["git", "diff", "--base", "main", "--head", "feat/x", "--dir", "/r"]) is .Git(.Diff {
+        dir: DirArg { value: "/r" },
+        scope: .BranchRange { base: GitRefArg { value: "main" }, head: GitRefArg { value: "feat/x" } },
+        json: false,
+    }))
+
+    // git diff conflicts and incomplete ranges
+    assert_usage_error(["git", "diff", "--staged", "--unstaged"])
+    assert_usage_error(["git", "diff", "--staged", "--commit", "HEAD"])
+    assert_usage_error(["git", "diff", "--unstaged", "--base", "main", "--head", "HEAD"])
+    assert_usage_error(["git", "diff", "--commit", "HEAD", "--base", "main", "--head", "feat"])
+    assert_usage_error(["git", "diff", "--base", "main"])
+    assert_usage_error(["git", "diff", "--head", "feat"])
+    assert_usage_error(["git", "diff", "--commit", "bad ref"])
+
+    // git quote
+    assert(parse(["git", "quote", "src/a.blood", "--start", "2", "--end", "5", "--dir", "/r", "--json"]) is .Git(.Quote {
+        dir: DirArg { value: "/r" },
+        file: GitPathArg { value: "src/a.blood" },
+        start: PositiveId { value: 2 },
+        end: PositiveId { value: 5 },
+        json: true,
+    }))
+    assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .None, .Some("/work/repo")) is .Git(.Quote {
+        dir: DirArg { value: "/work/repo" },
+        file: GitPathArg { value: "a.txt" },
+        start: PositiveId { value: 3 },
+        end: PositiveId { value: 3 },
+        json: false,
+    }))
+    assert_usage_error(["git", "quote", "a.txt", "--start", "0", "--end", "2"])
+    assert_usage_error(["git", "quote", "a.txt", "--start", "5", "--end", "2"])
+    assert_usage_error(["git", "quote", "a.txt", "--start", "1"])
+    assert_usage_error(["git", "quote", "", "--start", "1", "--end", "2"])
+}
+
+test "worktree subcommands and run --worktree parse flags, defaults, and validate" {
+    for sub in ["create", "copy", "preview", "remove"] {
+        let res = parse(["worktree", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz worktree $sub"))
+    }
+
+    // worktree create
+    assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .None, .Some("/work/repo")) is .Worktree(.Create {
+        path: DirArg { value: "/tmp/wt1" },
+        branch: BranchNameArg { value: "feat/demo" },
+        repo: DirArg { value: "/work/repo" },
+        base: .None,
+        setup: .None,
+        timeout_ms: .None,
+        json: false,
+    }))
+    assert(parse([
+        "worktree", "create", "/tmp/wt2", "--branch", "feat/setup",
+        "--repo", "/src/repo", "--base", "main", "--setup", "echo ok", "--timeout", "30s", "--json",
+    ]) is .Worktree(.Create {
+        path: DirArg { value: "/tmp/wt2" },
+        branch: BranchNameArg { value: "feat/setup" },
+        repo: DirArg { value: "/src/repo" },
+        base: .Some(GitRefArg { value: "main" }),
+        setup: .Some("echo ok"),
+        timeout_ms: .Some(30_000u64),
+        json: true,
+    }))
+    assert_usage_error(["worktree", "create", "/tmp/wt1"])
+    assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad..name"])
+    assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad name"])
+    assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "-leading"])
+    assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "feat/x", "--setup", "   "])
+    assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "feat/x", "--timeout", "0s"])
+
+    // worktree copy, preview, remove
+    assert(parse(["worktree", "copy", "/src", "/dst", "--json"]) is .Worktree(.Copy {
+        src: DirArg { value: "/src" }, dst: DirArg { value: "/dst" }, json: true,
+    }))
+    assert(parse(["worktree", "preview", "/dst", "--json"]) is .Worktree(.Preview {
+        path: DirArg { value: "/dst" }, json: true,
+    }))
+    assert(parse(["worktree", "remove", "/dst"]) is .Worktree(.Remove {
+        path: DirArg { value: "/dst" }, force: false, json: false,
+    }))
+    assert(parse(["worktree", "remove", "/dst", "--force", "--json"]) is .Worktree(.Remove {
+        path: DirArg { value: "/dst" }, force: true, json: true,
+    }))
+    assert_usage_error(["worktree", "copy", "/src"])
+    assert_usage_error(["worktree", "preview"])
+    assert_usage_error(["worktree", "remove"])
+
+    // viz run --worktree [--branch NAME]
+    let caller = Option.Some(PositiveId { value: 9 })
+    assert(parse(["run", "do work", "--worktree", "--branch", "feat/x", "--detach", "--json"], caller, .Some("/work/repo")) is .RunWorktree(RunWorktreeArgs {
+        repo: DirArg { value: "/work/repo" },
+        branch: .Some(BranchNameArg { value: "feat/x" }),
+        run: RunArgs {
+            prompt: .Text("do work"),
+            parent: .Some(.Id(9)),
+            detach: true,
+            json: true,
+            ..
+        },
+    }))
+    assert(parse(["run", "auto branch", "--worktree"], .None, .Some("/work/repo")) is .RunWorktree(RunWorktreeArgs {
+        repo: DirArg { value: "/work/repo" },
+        branch: .None,
+        run: RunArgs { prompt: .Text("auto branch"), .. },
+    }))
+    assert_usage_error(["run", "missing flag", "--branch", "feat/x"])
+    assert_usage_error(["run", "bad branch", "--worktree", "--branch", "bad..branch"])
 }

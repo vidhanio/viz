@@ -73,7 +73,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         for sub in [
             "run", "send", "stop", "show", "search", "list", "models", "usage",
             "project", "thread", "queue", "questions", "answer", "tasks",
-            "bot", "watch", "wait", "message", "completions",
+            "bot", "watch", "wait", "message", "git", "worktree", "completions",
         ] {
             assert(help.stdout.contains(sub))
         }

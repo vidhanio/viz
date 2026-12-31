@@ -1,0 +1,482 @@
+namespace lab
+
+// Phase 2e end-to-end real-process tests for `viz git`, `viz worktree`, and `viz run --worktree`.
+// Every private helper uses the `hgit_` prefix to avoid collisions in namespace `lab`.
+
+priv layer HgitHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+}
+
+priv struct HgitEnv {
+    priv viz_bin: str
+    priv agent_bin: str
+    priv root: str
+    priv state: str
+    priv config: str
+    priv sock: str
+    priv env: Vec<str>
+}
+
+priv linear struct HgitServer {
+    priv child: std.sys.IoChild
+}
+
+priv fn hgit_bash() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(b) = std.sys.which("bash", .BinaryOnly) else {
+        fail std.sys.io(.NotFound, "bash")
+    }
+    b
+}
+
+priv fn hgit_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn hgit_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn hgit_make_env(root: str) -> HgitEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
+    let agent_bin = std.sys.Fs.resolve("target/bin/scripted-agent")?
+    assert(std.sys.Fs.exists(viz_bin)?)
+    assert(std.sys.Fs.exists(agent_bin)?)
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let state = std.path.join(root, "private")
+    let config = std.path.join(root, "config.toml")
+    let sock = std.path.join(state, "viz.sock")
+    let xdg_state = std.path.join(root, "xdg_state")
+    let xdg_config = std.path.join(root, "xdg_config")
+    let env: Vec<str> = [
+        "HOME=$root",
+        "PATH=$path_var",
+        "VIZ_STATE=$state",
+        "VIZ_CONFIG=$config",
+        "XDG_STATE_HOME=$xdg_state",
+        "XDG_CONFIG_HOME=$xdg_config",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Viz Test",
+        "GIT_AUTHOR_EMAIL=test@viz.local",
+        "GIT_COMMITTER_NAME=Viz Test",
+        "GIT_COMMITTER_EMAIL=test@viz.local",
+    ]
+    HgitEnv { viz_bin, agent_bin, root: root.clone(), state, config, sock, env }
+}
+
+priv fn hgit_git(cfg: HgitEnv, cwd: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(cfg.env.clone())
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    let out = std.sys.Process.run_status(cmd)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    out.stdout
+}
+
+priv fn hgit_viz_raw(cfg: HgitEnv, cwd: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(cfg.viz_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(cfg.env.clone())
+    cmd.timeout_ns = std.time.seconds(15).ns.to_u64()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn hgit_viz(cfg: HgitEnv, cwd: str, args: [str], expected_code: u8 = 0) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = hgit_viz_raw(cfg, cwd, args)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: expected_code })
+    if expected_code == 0 {
+        assert(out.stderr.is_empty())
+    } else {
+        assert(out.stdout.is_empty())
+        assert(!out.stderr.is_empty())
+    }
+    out.stdout
+}
+
+priv fn hgit_json_strs(arr_cur: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let cur = arr_cur
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(el) {
+        out.push(el.as_str()?)
+    }
+    out
+}
+
+priv fn hgit_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    while !std.sys.Fs.exists(sock)? {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn hgit_start_server(cfg: HgitEnv) -> HgitServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(cfg.viz_bin)
+    cmd.args = ["server", "run"]
+    cmd.cwd = cfg.root.clone()
+    cmd.env = .Some(cfg.env.clone())
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    hgit_wait_sock(cfg.sock)?
+    HgitServer { child }
+}
+
+priv fn hgit_abort_server(move server: HgitServer) needs { std.sys.Process } {
+    let HgitServer { child } = move server
+    child.abort()
+}
+
+priv fn hgit_shutdown_server(move server: HgitServer, cfg: HgitEnv) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let HgitServer { child } = move server
+    let pid = child.pid().to_u64()
+    let _ = try std.sys.Process.kill(pid, std.sys.Signal.Term.number())
+    let waited = child.wait_within(std.time.seconds(15).ns.to_u64()) catch {
+        _ => {
+            child.abort()
+            fail std.sys.io(.TimedOut, "hgit server shutdown")
+        }
+    }
+    let .Some(exit) = waited else {
+        child.abort()
+        fail std.sys.io(.TimedOut, "hgit server shutdown")
+    }
+    let _ = child.wait()?
+    assert(exit == .Code { code: 0 })
+    assert(!std.sys.Fs.exists(cfg.sock)?)
+}
+
+priv fn hgit_show_contains(cfg: HgitEnv, thread: str, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        let shown = hgit_viz(cfg, cfg.root, ["show", thread.clone()])?
+        if shown.contains(needle) { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "show $thread contains $needle") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn hgit_read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { out.push(move trimmed) }
+    }
+    out
+}
+
+@tag("process")
+test "viz git status, branches, files, diff, and quote on real temp repo" {
+    provide { HgitHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-hgit-inspect-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = hgit_make_env(dir.path())?
+
+        let repo = std.path.join(cfg.root, "repo")
+        let non_repo = std.path.join(cfg.root, "plain")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(non_repo)?
+
+        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        hgit_write_text(std.path.join(repo, "a.txt"), "one\ntwo\nthree\n")?
+        hgit_write_text(std.path.join(repo, "b.txt"), "base-b\n")?
+        let _ = hgit_git(cfg, repo, ["add", "a.txt", "b.txt"])?
+        let _ = hgit_git(cfg, repo, ["commit", "-m", "initial commit"])?
+
+        let _ = hgit_git(cfg, repo, ["checkout", "-b", "feature"])?
+        hgit_write_text(std.path.join(repo, "b.txt"), "feature-b\n")?
+        hgit_write_text(std.path.join(repo, "c.txt"), "added-on-feature\n")?
+        let _ = hgit_git(cfg, repo, ["add", "b.txt", "c.txt"])?
+        let _ = hgit_git(cfg, repo, ["commit", "-m", "feature commit"])?
+        let feat_oid = hgit_git(cfg, repo, ["rev-parse", "HEAD"])?.trim()
+
+        let _ = hgit_git(cfg, repo, ["checkout", "main"])?
+
+        // Create staged edit, unstaged edit on same file, and untracked file.
+        hgit_write_text(std.path.join(repo, "a.txt"), "one\ntwo-staged\nthree\n")?
+        let _ = hgit_git(cfg, repo, ["add", "a.txt"])?
+        hgit_write_text(std.path.join(repo, "a.txt"), "one\ntwo-unstaged\nthree\n")?
+        hgit_write_text(std.path.join(repo, "notes.txt"), "scratch\n")?
+
+        // 1. viz git status (default cwd + explicit --dir --json)
+        let st_human = hgit_viz(cfg, repo, ["git", "status"])?
+        assert(st_human.contains("branch: main"))
+        assert(st_human.contains("a.txt"))
+        assert(st_human.contains("notes.txt"))
+
+        let st_json = hgit_viz(cfg, cfg.root, ["git", "status", "--dir", repo.clone(), "--json"])?
+        let st_cur = std.json.Cursor.new(st_json)
+        assert(st_cur.field("branch")?.as_str()? == "main")
+        assert(!st_cur.field("clean")?.as_bool()?)
+        assert(st_cur.field("has_staged")?.as_bool()?)
+        assert(st_cur.field("has_unstaged")?.as_bool()?)
+        assert(st_cur.field("has_untracked")?.as_bool()?)
+        assert(!st_cur.field("has_conflicts")?.as_bool()?)
+
+        // 2. viz git branches
+        let br_human = hgit_viz(cfg, repo, ["git", "branches"])?
+        assert(br_human.contains("* main") && br_human.contains("feature"))
+        let br_json = hgit_viz(cfg, cfg.root, ["git", "branches", "--dir", repo.clone(), "--json"])?
+        let br_cur = std.json.Cursor.new(br_json)
+        let saw_main = false
+        let saw_feat = false
+        while br_cur.next_elem()? is .Some(el) {
+            let name = el.field("name")?.as_str()?
+            if name == "main" {
+                saw_main = true
+                assert(el.field("current")?.as_bool()?)
+            } else if name == "feature" {
+                saw_feat = true
+                assert(!el.field("current")?.as_bool()?)
+                assert(el.field("head")?.as_str()? == feat_oid)
+            }
+        }
+        assert(saw_main && saw_feat)
+
+        // 3. viz git files
+        let files_human = hgit_viz(cfg, repo, ["git", "files"])?
+        assert(files_human.contains("a.txt") && files_human.contains("notes.txt"))
+        let files_json = hgit_viz(cfg, cfg.root, ["git", "files", "--dir", repo.clone(), "--json"])?
+        let f_cur = std.json.Cursor.new(files_json)
+        assert(hgit_json_strs(f_cur.field("tracked")?)? == ["a.txt", "b.txt"])
+        assert(hgit_json_strs(f_cur.field("modified")?)? == ["a.txt"])
+        assert(hgit_json_strs(f_cur.field("untracked")?)? == ["notes.txt"])
+
+        // 4. viz git diff (--staged, --unstaged, working tree, --commit, --base/--head)
+        let staged_text = hgit_viz(cfg, repo, ["git", "diff", "--staged"])?
+        assert(staged_text.contains("-two") && staged_text.contains("+two-staged") && !staged_text.contains("two-unstaged"))
+        let staged_json = hgit_viz(cfg, cfg.root, ["git", "diff", "--dir", repo.clone(), "--staged", "--json"])?
+        let sj = std.json.Cursor.new(staged_json)
+        assert(sj.field("scope")?.as_str()? == "staged")
+        assert(sj.field("files")?.index(0)?.field("path")?.as_str()? == "a.txt")
+
+        let unstaged_text = hgit_viz(cfg, repo, ["git", "diff", "--unstaged"])?
+        assert(unstaged_text.contains("-two-staged") && unstaged_text.contains("+two-unstaged"))
+
+        let wt_json = hgit_viz(cfg, cfg.root, ["git", "diff", "--dir", repo.clone(), "--json"])?
+        let wj = std.json.Cursor.new(wt_json)
+        assert(wj.field("scope")?.as_str()? == "working_tree")
+        let wt_unified = wj.field("unified")?.as_str()?
+        assert(wt_unified.contains("+two-unstaged") && wt_unified.contains("+scratch"))
+
+        let commit_text = hgit_viz(cfg, repo, ["git", "diff", "--commit", feat_oid.clone()])?
+        assert(commit_text.contains("+feature-b") && commit_text.contains("+added-on-feature"))
+
+        let range_json = hgit_viz(cfg, cfg.root, ["git", "diff", "--dir", repo.clone(), "--base", "main", "--head", "feature", "--json"])?
+        let rj = std.json.Cursor.new(range_json)
+        assert(rj.field("scope")?.as_str()? == "range:main..feature")
+        let range_unified = rj.field("unified")?.as_str()?
+        assert(range_unified.contains("-base-b") && range_unified.contains("+feature-b") && range_unified.contains("+added-on-feature"))
+
+        // 5. viz git quote (text and --json)
+        let quote_text = hgit_viz(cfg, repo, ["git", "quote", "a.txt", "--start", "2", "--end", "3"])?
+        assert(quote_text.contains("`a.txt:L2-L3`"))
+        assert(quote_text.contains("2 | two-unstaged"))
+        assert(quote_text.contains("3 | three"))
+
+        let quote_json = hgit_viz(cfg, cfg.root, ["git", "quote", "a.txt", "--start", "2", "--end", "3", "--dir", repo.clone(), "--json"])?
+        let qj = std.json.Cursor.new(quote_json)
+        assert(qj.field("path")?.as_str()? == "a.txt")
+        assert(qj.field("start_line")?.as_u64()? == 2)
+        assert(qj.field("end_line")?.as_u64()? == 3)
+        assert(qj.field("excerpt")?.as_str()?.contains("2 | two-unstaged"))
+        assert(qj.field("prompt")?.as_str()? == quote_text.trim())
+
+        // 6. Error handling (non-repo, out-of-range lines, path escape)
+        let _ = hgit_viz(cfg, cfg.root, ["git", "status", "--dir", non_repo], 1)?
+        let _ = hgit_viz(cfg, repo, ["git", "quote", "a.txt", "--start", "1", "--end", "99"], 1)?
+        let _ = hgit_viz(cfg, repo, ["git", "quote", "../escape.txt", "--start", "1", "--end", "1"], 2)?
+    }
+}
+
+@tag("process")
+test "viz worktree create, copy, preview, and remove enforce index preservation and removal guards" {
+    provide { HgitHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-hgit-wt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = hgit_make_env(dir.path())?
+
+        let repo = std.path.join(cfg.root, "main")
+        let wt1 = std.path.join(cfg.root, "wt1")
+        let wt_fail = std.path.join(cfg.root, "wt-fail")
+        let wt_force = std.path.join(cfg.root, "wt-force")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        hgit_write_text(std.path.join(repo, "keep.txt"), "base\n")?
+        hgit_write_text(std.path.join(repo, "drop.txt"), "remove-me\n")?
+        let _ = hgit_git(cfg, repo, ["add", "keep.txt", "drop.txt"])?
+        let _ = hgit_git(cfg, repo, ["commit", "-m", "base"])?
+
+        // Plant a failing repository post-checkout hook; viz worktree create must never run it.
+        let hooks_dir = std.path.join(repo, ".git/hooks")
+        std.sys.Fs.make_dir_all(hooks_dir)?
+        hgit_write_exec(std.path.join(hooks_dir, "post-checkout"), "#!/bin/sh\nexit 99\n")?
+
+        // 1. Create linked worktree with explicit viz --setup command and --timeout.
+        let created_json = hgit_viz(cfg, cfg.root, [
+            "worktree", "create", wt1.clone(),
+            "--branch", "feat/wt1",
+            "--repo", repo.clone(),
+            "--setup", "echo setup-ok",
+            "--timeout", "10s",
+            "--json",
+        ])?
+        let cj = std.json.Cursor.new(created_json)
+        assert(cj.field("branch")?.as_str()? == "feat/wt1")
+        assert(cj.field("setup_ran")?.as_bool()?)
+        assert(cj.field("setup_stdout")?.as_str()?.trim() == "setup-ok")
+        assert(std.sys.Fs.exists(std.path.join(wt1, "keep.txt"))?)
+
+        // Failed --setup cleans up the worktree automatically.
+        let _ = hgit_viz(cfg, cfg.root, [
+            "worktree", "create", wt_fail.clone(),
+            "--branch", "feat/fail",
+            "--repo", repo.clone(),
+            "--setup", "exit 7",
+            "--timeout", "10s",
+        ], 1)?
+        assert(!std.sys.Fs.exists(wt_fail)?)
+
+        // 2. Make source dirty with staged + unstaged + deleted + untracked files, snapshot index, copy to wt1.
+        hgit_write_text(std.path.join(repo, "keep.txt"), "staged-v1\n")?
+        let _ = hgit_git(cfg, repo, ["add", "keep.txt"])?
+        hgit_write_text(std.path.join(repo, "keep.txt"), "edited-in-src\n")?
+        std.sys.Fs.remove(std.path.join(repo, "drop.txt"))?
+        hgit_write_text(std.path.join(repo, "new.txt"), "untracked-data\n")?
+
+        let index_path = std.path.join(repo, ".git/index")
+        let stash_ref = std.path.join(repo, ".git/refs/stash")
+        let index_before = std.sys.Fs.read(index_path)?
+        assert(!std.sys.Fs.exists(stash_ref)?)
+
+        let copied_json = hgit_viz(cfg, cfg.root, ["worktree", "copy", repo.clone(), wt1.clone(), "--json"])?
+        let cpj = std.json.Cursor.new(copied_json)
+        let copied_files = hgit_json_strs(cpj.field("copied_files")?)?
+        let deleted_files = hgit_json_strs(cpj.field("deleted_files")?)?
+        assert(copied_files.contains("keep.txt") && copied_files.contains("new.txt"))
+        assert(deleted_files == ["drop.txt"])
+        assert(std.sys.Fs.read_text(std.path.join(wt1, "keep.txt"))? == "edited-in-src\n")
+        assert(std.sys.Fs.read_text(std.path.join(wt1, "new.txt"))? == "untracked-data\n")
+        assert(!std.sys.Fs.exists(std.path.join(wt1, "drop.txt"))?)
+
+        // Source index untouched and zero git stash created!
+        assert(std.sys.Fs.read(index_path)? == index_before)
+        assert(!std.sys.Fs.exists(stash_ref)?)
+        assert(hgit_git(cfg, repo, ["stash", "list"])?.trim().is_empty())
+
+        // 3. Overlapping dirty edit in destination refuses atomically with exit 3.
+        hgit_write_text(std.path.join(wt1, "keep.txt"), "conflicting-dst\n")?
+        hgit_write_text(std.path.join(repo, "extra.txt"), "must-not-copy\n")?
+        let conflict_out = hgit_viz_raw(cfg, cfg.root, ["worktree", "copy", repo.clone(), wt1.clone()])?
+        assert(!conflict_out.timed_out && conflict_out.status == .Code { code: 3 })
+        assert(conflict_out.stdout.is_empty() && conflict_out.stderr.contains("keep.txt"))
+        assert(!std.sys.Fs.exists(std.path.join(wt1, "extra.txt"))?)
+        assert(std.sys.Fs.read_text(std.path.join(wt1, "keep.txt"))? == "conflicting-dst\n")
+
+        // 4. Preview & guarded removal: unsafe worktree refused with exit 3, main repo refused with exit 3.
+        let prev_dirty = hgit_viz(cfg, cfg.root, ["worktree", "preview", wt1.clone(), "--json"])?
+        let pd = std.json.Cursor.new(prev_dirty)
+        assert(!pd.field("safe")?.as_bool()?)
+        assert(hgit_json_strs(pd.field("untracked_files")?)? == ["new.txt"])
+
+        let unsafe_rm = hgit_viz_raw(cfg, cfg.root, ["worktree", "remove", wt1.clone()])?
+        assert(!unsafe_rm.timed_out && unsafe_rm.status == .Code { code: 3 })
+        assert(unsafe_rm.stdout.is_empty() && unsafe_rm.stderr.contains("--force"))
+        assert(std.sys.Fs.exists(wt1)?)
+
+        let _ = hgit_viz(cfg, cfg.root, ["worktree", "remove", repo.clone()], 3)?
+
+        // 5. Clean wt1 -> preview safe == true -> remove succeeds cleanly.
+        let _ = hgit_git(cfg, wt1, ["-c", "core.hooksPath=/dev/null", "checkout", "--", "keep.txt", "drop.txt"])?
+        std.sys.Fs.remove(std.path.join(wt1, "new.txt"))?
+
+        let prev_clean = hgit_viz(cfg, cfg.root, ["worktree", "preview", wt1.clone(), "--json"])?
+        assert(std.json.Cursor.new(prev_clean).field("safe")?.as_bool()?)
+
+        let rm_ok = hgit_viz(cfg, cfg.root, ["worktree", "remove", wt1.clone(), "--json"])?
+        let rm_cur = std.json.Cursor.new(rm_ok)
+        assert(rm_cur.field("removed")?.as_bool()?)
+        assert(!rm_cur.field("forced")?.as_bool()?)
+        assert(!std.sys.Fs.exists(wt1)?)
+
+        // 6. Dirty worktree succeeds when --force is explicitly supplied.
+        let _ = hgit_viz(cfg, cfg.root, ["worktree", "create", wt_force.clone(), "--branch", "feat/force", "--repo", repo.clone()])?
+        hgit_write_text(std.path.join(wt_force, "dirty.txt"), "unsaved\n")?
+        let _ = hgit_viz(cfg, cfg.root, ["worktree", "remove", wt_force.clone()], 3)?
+        let rm_forced = hgit_viz(cfg, cfg.root, ["worktree", "remove", wt_force.clone(), "--force", "--json"])?
+        let rf_cur = std.json.Cursor.new(rm_forced)
+        assert(rf_cur.field("removed")?.as_bool()?)
+        assert(rf_cur.field("forced")?.as_bool()?)
+        assert(!std.sys.Fs.exists(wt_force)?)
+    }
+}
+
+@tag("process")
+test "viz run --worktree --branch runs worker inside the created linked worktree" {
+    provide { HgitHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-hgit-run-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = hgit_make_env(dir.path())?
+        let bash = hgit_bash()?
+
+        // Harness records worker cwd to $HOME/worker_dirs before exec'ing scripted-agent.
+        let harness = std.path.join(cfg.root, "agent")
+        hgit_write_exec(
+            harness,
+            "#!$bash\npwd >> \"$$HOME/worker_dirs\"\nexec \"${cfg.agent_bin}\"\n",
+        )?
+        let enc_harness = std.json.encode(harness)
+        hgit_write_text(cfg.config, "harness = $enc_harness\nacp_version = 2\n")?
+
+        let repo = std.path.join(cfg.root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        hgit_write_text(std.path.join(repo, "readme.txt"), "hello repo\n")?
+        let _ = hgit_git(cfg, repo, ["add", "readme.txt"])?
+        let _ = hgit_git(cfg, repo, ["commit", "-m", "init"])?
+
+        let server = {
+            let srv = hgit_start_server(cfg)?
+            errdefer hgit_abort_server(move srv)
+
+            let created = hgit_viz(cfg, repo, [
+                "run", "hello worktree",
+                "--worktree",
+                "--branch", "feat-test",
+                "--detach",
+                "--json",
+            ])?
+            let thread_id = std.json.Cursor.new(created).field("thread")?.as_u64()?
+            hgit_show_contains(cfg, "$thread_id", "started hello worktree\n[completed]")?
+
+            let expected_wt = std.sys.Fs.resolve(std.path.join(std.path.join(cfg.state, "worktrees"), "feat-test"))?
+            assert(std.sys.Fs.exists(std.path.join(expected_wt, "readme.txt"))?)
+
+            let t_json = hgit_viz(cfg, cfg.root, ["thread", "show", "$thread_id", "--json"])?
+            assert(std.json.Cursor.new(t_json).field("cwd")?.as_str()? == expected_wt)
+
+            let wt_status = hgit_viz(cfg, cfg.root, ["git", "status", "--dir", expected_wt.clone(), "--json"])?
+            assert(std.json.Cursor.new(wt_status).field("branch")?.as_str()? == "feat-test")
+
+            let dirs = hgit_read_lines(std.path.join(cfg.root, "worker_dirs"))?
+            assert(!dirs.is_empty() && dirs[dirs.len() - 1] == expected_wt)
+
+            srv
+        }
+        hgit_shutdown_server(move server, cfg)?
+    }
+}

@@ -430,3 +430,96 @@ impl cli.Value for RetentionArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Validated Git branch name argument (non-empty, safe ref syntax, <= 255 bytes).
+@derive(Eq)
+pub struct BranchNameArg { pub value: str }
+
+priv fn is_valid_branch_arg(s: str) -> bool {
+    if s.is_empty() || s.len() > 255 || s == "@" { return false }
+    if s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") {
+        return false
+    }
+    if s.contains("..") || s.contains("//") || s.contains("@{") || s.contains("\\") {
+        return false
+    }
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' {
+            return false
+        }
+    }
+    for seg in s.split("/") {
+        if seg.is_empty() || seg.starts_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+    }
+    true
+}
+
+pub fn BranchNameArg.parse(text: str) -> BranchNameArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if !is_valid_branch_arg(trimmed) {
+        fail cli.ValueError {
+            text: text.clone(),
+            expected: "a valid Git branch name (e.g. feat/worktree)",
+            detail: "",
+        }
+    }
+    BranchNameArg { value: trimmed }
+}
+
+impl cli.Value for BranchNameArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        BranchNameArg.parse(last_text(move texts, "a valid Git branch name (e.g. feat/worktree)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty Git revision or ref specifier (e.g. `HEAD`, `main`, `abc1234`, `HEAD~1`).
+@derive(Eq)
+pub struct GitRefArg { pub value: str }
+
+pub fn GitRefArg.parse(text: str) -> GitRefArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.starts_with("-") || trimmed.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a valid Git revision or ref", detail: "" }
+    }
+    let bytes: [u8] = trimmed
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 127u8 {
+            fail cli.ValueError { text: text.clone(), expected: "a valid Git revision or ref", detail: "" }
+        }
+    }
+    GitRefArg { value: trimmed }
+}
+
+impl cli.Value for GitRefArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        GitRefArg.parse(last_text(move texts, "a valid Git revision or ref")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty repository file path argument for `viz git quote`.
+@derive(Eq)
+pub struct GitPathArg { pub value: str }
+
+pub fn GitPathArg.parse(text: str) -> GitPathArg fails { cli.ValueError } {
+    if text.trim().is_empty() || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty file path", detail: "" }
+    }
+    GitPathArg { value: text.clone() }
+}
+
+impl cli.Value for GitPathArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        GitPathArg.parse(last_text(move texts, "a non-empty file path")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
