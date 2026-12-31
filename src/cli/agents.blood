@@ -10,7 +10,7 @@ priv struct SelectionJson {
 @derive(std.Json)
 priv struct HarnessJson {
     priv name: str
-    priv acp_version: u64
+    priv acp_version: Option<u64>
     priv available: bool
     priv default: bool
     priv default_model: Option<str>
@@ -117,9 +117,10 @@ fn harnesses_command(json: bool, mut c: viz.client.Client) needs { std.sys.Stdio
     for h in harnesses {
         let mark = if h.default { " *" } else { "" }
         let avail = if h.available { "available" } else { "unavailable" }
+        let acp_label = if h.acp_version is .Some(v) { "v$v" } else { "auto" }
         let def_m = h.default_model ?? "-"
         let def_e = h.default_effort ?? "-"
-        out.write_str("${h.name}$mark  acp=v${h.acp_version}  $avail  model=$def_m  effort=$def_e\n")?
+        out.write_str("${h.name}$mark  acp=$acp_label  $avail  model=$def_m  effort=$def_e\n")?
     }
     if !presets.is_empty() {
         out.write_str("\npresets:\n")?

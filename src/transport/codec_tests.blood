@@ -112,7 +112,7 @@ test "every request and response variant round-trips" {
         default_harness: .Some(viz.contract.HarnessName { value: "alpha" })
         harnesses: [viz.contract.HarnessSpec {
             name: viz.contract.HarnessName { value: "alpha" }
-            acp_version: 2
+            acp_version: .Some(2)
             models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
             efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }]
             default_model: .Some(viz.contract.ModelName { value: "m1" })
@@ -180,11 +180,15 @@ test "maximum snapshot fits and domain limits fail on encode and decode" {
 
     let too_many_harnesses: Vec<WireHarness> = []
     for i in 0..(viz.contract.MAX_HARNESSES + 1) {
-        too_many_harnesses.push(WireHarness { name: "h$i", acp_version: 1, models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 })
+        too_many_harnesses.push(WireHarness { name: "h$i", acp_version: .None, models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 })
     }
     let raw_harnesses = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 1, thread: 1 }, evicted: .None, turn: .None, catalog: .None,
         agents: .Some(WireAgentCatalog { default_harness: .None, harnesses: too_many_harnesses, presets: [] }) }))
     assert((try decode(raw_harnesses.view_of())) is .Err(.Limit))
+
+    let raw_bad_ver = pack_body(.Event(WireUpdate { machine: 1, revision: 1, target: WireTarget { project: 1, thread: 1 }, evicted: .None, turn: .None, catalog: .None,
+        agents: .Some(WireAgentCatalog { default_harness: .None, harnesses: [WireHarness { name: "bad", acp_version: .Some(3), models: [], efforts: [], default_model: .None, default_effort: .None, available: true, generation: 0 }], presets: [] }) }))
+    assert((try decode(raw_bad_ver.view_of())) is .Err(.Malformed))
 
     let raw_bad_sel = pack_body(.Submit(WireCommand { id: WireOp { session: 1, sequence: 2 }, machine: 4, target: WireTarget { project: 5, thread: 6 },
         intent: .Edit(.Select(WireSelection { harness: .Some(std.text.repeat("h", viz.contract.MAX_AGENT_NAME + 1)), model: .None, effort: .None })) }))

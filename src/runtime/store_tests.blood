@@ -373,13 +373,13 @@ test "Edit.Select persists in relational columns on threads and receipts and rep
             harnesses: [
                 viz.contract.HarnessSpec {
                     name: viz.contract.HarnessName { value: "alpha" }
-                    acp_version: 2
+                    acp_version: .Some(2)
                     models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
                     efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }, viz.contract.EffortLevel { value: "max" }]
                 },
                 viz.contract.HarnessSpec {
                     name: viz.contract.HarnessName { value: "beta" }
-                    acp_version: 1
+                    acp_version: .Some(1)
                     models: [viz.contract.ModelName { value: "b1" }]
                     efforts: [viz.contract.EffortLevel { value: "low" }]
                 },

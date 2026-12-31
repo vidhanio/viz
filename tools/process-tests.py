@@ -375,7 +375,7 @@ def exercise_multi_harness(root):
         h.chmod(0o700)
     config.write_text(
         'default_harness = "alpha"\n\n'
-        f'[harnesses.alpha]\nprogram = {json.dumps(str(alpha))}\nacp_version = 2\n'
+        f'[harnesses.alpha]\nprogram = {json.dumps(str(alpha))}\n'
         'models = ["m1", "m2"]\nefforts = ["low", "high", "max"]\n'
         'default_model = "m1"\ndefault_effort = "low"\n\n'
         f'[harnesses.beta]\nprogram = {json.dumps(str(beta))}\nacp_version = 1\n'
@@ -407,11 +407,12 @@ def exercise_multi_harness(root):
         info = data("harnesses", "--json")
         assert info["default_harness"] == "alpha"
         assert [(h["name"], h["acp_version"], h["default"]) for h in info["harnesses"]] == [
-            ("alpha", 2, True),
+            ("alpha", None, True),
             ("beta", 1, False),
         ]
         assert info["presets"] == [{"name": "fast", "harness": "alpha", "model": "m1", "effort": "low"}]
-        assert "alpha *" in cli("harnesses") and "fast" in cli("harnesses")
+        harnesses_human = cli("harnesses")
+        assert "alpha *" in harnesses_human and "acp=auto" in harnesses_human and "acp=v1" in harnesses_human and "fast" in harnesses_human
 
         all_models = data("models", "--json")
         assert [(m["harness"], m["model"], m["default"]) for m in all_models] == [
@@ -443,6 +444,9 @@ def exercise_multi_harness(root):
         assert launches()[-1][0] == "alpha"
 
         # Change model mid-turn: active stays on m1 while next updates to m2 and keeps effort high.
+        # Also confirm unpinned alpha auto-negotiated ACP v2 and recorded it via discovery.
+        after_start = data("harnesses", "--json")
+        assert [(h["name"], h["acp_version"]) for h in after_start["harnesses"]] == [("alpha", 2), ("beta", 1)]
         updated = data("thread", "set", tid, "--model", "m2", "--json")
         assert updated["active"] == {"harness": "alpha", "model": "m1", "effort": "high"}
         assert updated["next"] == {"harness": "alpha", "model": "m2", "effort": "high"}

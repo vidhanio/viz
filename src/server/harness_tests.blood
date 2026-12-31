@@ -3,7 +3,7 @@ namespace viz.server
 priv fn sample_agents() -> viz.contract.AgentCatalog {
     let alpha = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }
-        acp_version: 2
+        acp_version: .Some(2)
         models: [
             viz.contract.ModelName { value: "m1" },
             viz.contract.ModelName { value: "m2" },
@@ -20,7 +20,7 @@ priv fn sample_agents() -> viz.contract.AgentCatalog {
     }
     let beta = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "beta" }
-        acp_version: 1
+        acp_version: .Some(1)
         models: [
             viz.contract.ModelName { value: "b1" },
         ]
@@ -91,7 +91,7 @@ test "discover-available-agents fences late probes by generation" {
     // Newer generation updates existing harness.
     let gen3 = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }
-        acp_version: 2
+        acp_version: .Some(2)
         models: [viz.contract.ModelName { value: "m3" }]
         efforts: [viz.contract.EffortLevel { value: "high" }]
         available: true
@@ -106,7 +106,7 @@ test "discover-available-agents fences late probes by generation" {
     // Late probe with lower generation is ignored and mutates nothing.
     let late = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }
-        acp_version: 1
+        acp_version: .Some(1)
         models: [viz.contract.ModelName { value: "old" }]
         available: false
         generation: viz.contract.ProbeGen { value: 2 }
@@ -121,7 +121,7 @@ test "discover-available-agents fences late probes by generation" {
     // Equal generation refreshes in place.
     let gen3b = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }
-        acp_version: 2
+        acp_version: .Some(2)
         models: [viz.contract.ModelName { value: "m3" }, viz.contract.ModelName { value: "m4" }]
         efforts: [viz.contract.EffortLevel { value: "high" }]
         available: true
@@ -136,13 +136,29 @@ test "discover-available-agents fences late probes by generation" {
     // New harness is inserted cleanly.
     let gamma = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "gamma" }
-        acp_version: 2
+        acp_version: .None
         generation: viz.contract.ProbeGen { value: 1 }
     }
     let applied_ins = state.apply_discovery(gamma)
     assert(applied_ins)
     let _ = rt.sometimes("inserted_new", applied_ins)
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma))
+
+    // Negotiated handshake version replaces unprobed None with Some(2).
+    let gamma_probed = viz.contract.HarnessSpec {
+        name: viz.contract.HarnessName { value: "gamma" }
+        acp_version: .Some(2)
+        generation: viz.contract.ProbeGen { value: 2 }
+    }
+    assert(state.apply_discovery(gamma_probed))
+    assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma_probed.clone()))
+    let gamma_stale = viz.contract.HarnessSpec {
+        name: viz.contract.HarnessName { value: "gamma" }
+        acp_version: .Some(1)
+        generation: viz.contract.ProbeGen { value: 1 }
+    }
+    assert(!state.apply_discovery(gamma_stale))
+    assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma_probed))
 
     // Generation cap ignores inserts past MAX_HARNESSES.
     for i in 0..viz.contract.MAX_HARNESSES {

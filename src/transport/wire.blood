@@ -38,7 +38,7 @@ priv struct WireSelection {
 @derive(bind.Pack)
 priv struct WireHarness {
     name: str,
-    acp_version: u64,
+    acp_version: Option<u64>,
     models: Vec<str>,
     efforts: Vec<str>,
     default_model: Option<str>,
@@ -149,6 +149,7 @@ priv fn validate_agents(agents: viz.contract.AgentCatalog) fails { Error } {
     }
     for h in agents.harnesses {
         check_len(h.name.value, viz.contract.MAX_AGENT_NAME)?
+        if h.acp_version is .Some(v) && v != 1 && v != 2 { fail .Malformed }
         if h.models.len() > viz.contract.MAX_MODELS || h.efforts.len() > viz.contract.MAX_EFFORTS {
             fail .Limit
         }

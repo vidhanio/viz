@@ -1,18 +1,18 @@
 namespace viz.runtime
 
-test "ServerConfig decodes valid v1 default, explicit v1, and v2 configs" {
+test "ServerConfig decodes auto-negotiated default, pinned v1, and pinned v2 configs" {
     let d1 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\n", "config.toml").decode<ServerConfig>()?
     let s1 = d1.validate()?
     assert s1.program == "/bin/agent"
-    assert s1.version == .V1
+    assert s1.version.is_none()
 
     let d2 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\nacp_version = 1\n", "config.toml").decode<ServerConfig>()?
     let s2 = d2.validate()?
-    assert s2.version == .V1
+    assert s2.version == .Some(.V1)
 
     let d3 = config.Loader.new().with_toml_str("harness = \"/bin/agent\"\nacp_version = 2\n", "config.toml").decode<ServerConfig>()?
     let s3 = d3.validate()?
-    assert s3.version == .V2
+    assert s3.version == .Some(.V2)
 }
 
 test "load_settings reads TOML file from MemFs and rejects invalid configs" {
@@ -21,7 +21,7 @@ test "load_settings reads TOML file from MemFs and rejects invalid configs" {
         std.sys.write_text("/cfg/ok.toml", "harness = \"/bin/agent\"\nacp_version = 2\n")?
         let ok = load_settings("/cfg/ok.toml")?
         assert ok.program == "/bin/agent"
-        assert ok.version == .V2
+        assert ok.version == .Some(.V2)
 
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
         assert (try load_settings("/cfg/empty.toml")).is_err()
@@ -60,7 +60,6 @@ default_harness = "alpha"
 
 [harnesses.alpha]
 program = "/bin/alpha"
-acp_version = 2
 models = ["m1", "m2"]
 efforts = ["low", "high"]
 default_model = "m1"
@@ -83,7 +82,8 @@ model = "b1"
 """
     let s = load_settings_str(toml, "config.toml")?
     assert s.program == "/bin/alpha"
-    assert s.version == .V2
+    assert s.version.is_none()
+    assert s.agents.harnesses[0].acp_version.is_none()
     assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "alpha" })
     assert s.agents.harnesses.len() == 2
     assert s.agents.presets.len() == 2
@@ -91,7 +91,7 @@ model = "b1"
         harness: .Some(viz.contract.HarnessName { value: "beta" })
     })?
     assert beta_ep.program == "/bin/beta"
-    assert beta_ep.version == .V1
+    assert beta_ep.version == .Some(.V1)
     let .Some(fast) = s.agents.find_preset(viz.contract.PresetName { value: "fast" }) else {
         assert false
         return
@@ -133,10 +133,13 @@ program = "/bin/a"
 }
 
 test "legacy single-harness config populates default AgentCatalog entry" {
-    let s = load_settings_str("harness = \"/bin/single\"\nacp_version = 2\n", "config.toml")?
+    let s = load_settings_str("harness = \"/bin/single\"\n", "config.toml")?
     assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
     assert s.agents.harnesses.len() == 1
     assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "default" }
-    assert s.agents.harnesses[0].acp_version == 2
+    assert s.agents.harnesses[0].acp_version.is_none()
     assert s.agents.presets.is_empty()
+
+    let pinned = load_settings_str("harness = \"/bin/single\"\nacp_version = 2\n", "config.toml")?
+    assert pinned.agents.harnesses[0].acp_version == .Some(2)
 }

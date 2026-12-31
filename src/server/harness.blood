@@ -10,29 +10,39 @@ pub fn State.set_agent_catalog(mut s: State, catalog: viz.contract.AgentCatalog)
     s.snapshot.agents = catalog.clone()
 }
 
+priv fn upsert_harness(mut agents: viz.contract.AgentCatalog, spec: viz.contract.HarnessSpec) -> bool {
+    if (try check_agent_name(spec.name.value)).is_err() { return false }
+    if spec.models.len() > viz.contract.MAX_MODELS || spec.efforts.len() > viz.contract.MAX_EFFORTS {
+        return false
+    }
+    for h in mut agents.harnesses {
+        if h.name == spec.name {
+            if h.generation > spec.generation { return false }
+            h = spec.clone()
+            return true
+        }
+    }
+    if agents.harnesses.len() >= viz.contract.MAX_HARNESSES { return false }
+    agents.harnesses.push(spec.clone())
+    true
+}
+
 /// Apply an asynchronous harness discovery probe fenced by `ProbeGen`.
 /// Late probes with a strictly lower generation than the current record are
 /// ignored and return `false`. Equal or newer generations update the catalog,
 /// advance `revision` and `version`, and return `true`.
 pub fn State.apply_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bool {
-    if (try check_agent_name(spec.name.value)).is_err() { return false }
-    if spec.models.len() > viz.contract.MAX_MODELS || spec.efforts.len() > viz.contract.MAX_EFFORTS {
-        return false
-    }
-    for h in mut s.snapshot.agents.harnesses {
-        if h.name == spec.name {
-            if h.generation > spec.generation { return false }
-            h = spec.clone()
-            s.snapshot.revision = s.snapshot.revision.next()
-            s.version += 1
-            return true
-        }
-    }
-    if s.snapshot.agents.harnesses.len() >= viz.contract.MAX_HARNESSES { return false }
-    s.snapshot.agents.harnesses.push(spec.clone())
+    if !upsert_harness(mut s.snapshot.agents, spec) { return false }
     s.snapshot.revision = s.snapshot.revision.next()
     s.version += 1
     true
+}
+
+/// Update ephemeral runtime discovery metadata (such as negotiated ACP version)
+/// fenced by `ProbeGen` without advancing the durable receipt `version` or
+/// transcript `revision`.
+pub fn State.sync_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bool {
+    upsert_harness(mut s.snapshot.agents, spec)
 }
 
 priv fn resolve_selection(

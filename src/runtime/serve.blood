@@ -24,7 +24,7 @@ priv struct DispatchJob {
     priv id: viz.contract.Operation
     priv cwd: str
     priv program: str
-    priv version: acp.Version
+    priv pinned: Option<acp.Version>
 }
 
 priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Settings, now: u64) needs { sql.Db, std.sys.Process, std.sys.Env } fails { Error } {
@@ -39,7 +39,7 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Set
                 viz.contract.AgentSelection {}
             }
             let ep = settings.resolve_endpoint(sel)?
-            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target), program: ep.program, version: ep.version })
+            ready.push(DispatchJob { target, id, cwd: s.catalog.directory(target), program: ep.program, pinned: ep.version })
         }
     }
     for item in ready {
@@ -50,14 +50,18 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, settings: Set
         for i in 0..workers.len_linear() {
             if workers[i].target == item.target { index = i }
         }
-        if index < workers.len_linear() && (workers[index].program != item.program || workers[index].version != item.version) {
-            let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
-            Worker.close(move stale)
-            index = workers.len_linear()
+        if index < workers.len_linear() {
+            let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
+            if workers[index].program != item.program || version_mismatch {
+                let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
+                Worker.close(move stale)
+                index = workers.len_linear()
+            }
         }
         if index == workers.len_linear() {
+            let offer = item.pinned ?? acp.Version.V2
             let .Ok(saved) = try previous(item.target, item.program, item.cwd) else { fail .Storage }
-            let .Ok(worker) = try Worker.launch(item.target, item.program, item.cwd, item.version, move saved) else {
+            let .Ok(worker) = try Worker.launch(item.target, item.program, item.cwd, offer, move saved) else {
                 r.progress(job, .Interrupted("agent launch failed"))?
                 continue
             }
@@ -92,7 +96,8 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
                         viz.contract.AgentSelection {}
                     }
                     if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
-                        if ep.program != workers[index].program || ep.version != workers[index].version {
+                        let version_mismatch = if ep.version is .Some(pv) { pv != workers[index].version } else { false }
+                        if ep.program != workers[index].program || version_mismatch {
                             retire = true
                         }
                     }
@@ -133,27 +138,59 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, settings: Settin
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
+                let discovered_ver = protocol_number(workers[index].version)
                 r.record_progress(job, change, .Some(binding.clone()))?
+                r.record_discovered_version(dest, discovered_ver)
             } else { r.progress(job, change)? }
             if change is .Completed | .Cancelled { workers[index].active = .None }
         }
     }
 }
 
+priv fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64) {
+    let updated: Option<viz.contract.HarnessSpec> = {
+        let s = r.snapshot_view()
+        let sel = for t in s.catalog.threads {
+            if t.target == target { break t.next_selection.clone() }
+        } else {
+            viz.contract.AgentSelection {}
+        }
+        if s.agents.effective_harness(sel) is .Some(name) {
+            if s.agents.find_harness(name) is .Some(spec) {
+                if spec.acp_version != .Some(version) {
+                    let next = spec.clone()
+                    next.acp_version = .Some(version)
+                    next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
+                    .Some(next)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    }
+    if updated is .Some(spec) {
+        let _ = r.store.state.sync_discovery(spec)
+    }
+}
+
 @derive(config.Config)
 struct ServerConfig {
     priv harness: str
-    priv acp_version: u64 = 1
+    priv acp_version: Option<u64> = .None
 }
 
 struct HarnessEndpoint {
     priv program: str
-    priv version: acp.Version
+    priv version: Option<acp.Version>
 }
 
 struct Settings {
     priv program: str
-    priv version: acp.Version
+    priv version: Option<acp.Version>
     priv agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}
     priv endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
 }
@@ -284,7 +321,11 @@ priv fn parse_agent_string(snap: config.Snapshot, key: str) -> Option<str> fails
 
 fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
     if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
-    let version = parse_acp_version(config.acp_version)?
+    let version: Option<acp.Version> = if config.acp_version is .Some(v) {
+        .Some(parse_acp_version(v)?)
+    } else {
+        .None
+    }
     let default_name = viz.contract.HarnessName { value: "default" }
     let spec = viz.contract.HarnessSpec {
         name: default_name.clone()
@@ -322,8 +363,11 @@ fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
         let .Some(program) = prog_opt else { fail .Unavailable }
         if program.is_empty() || program.len() > 4096 { fail .Unavailable }
         let .Ok(ver_opt) = try snap.get<u64>("harnesses.$raw_name.acp_version") else { fail .Unavailable }
-        let acp_ver_num = ver_opt ?? 1
-        let version = parse_acp_version(acp_ver_num)?
+        let version: Option<acp.Version> = if ver_opt is .Some(v) {
+            .Some(parse_acp_version(v)?)
+        } else {
+            .None
+        }
         let model_strs = read_name_list(snap, "harnesses.$raw_name.models", viz.contract.MAX_MODELS)?
         let effort_strs = read_name_list(snap, "harnesses.$raw_name.efforts", viz.contract.MAX_EFFORTS)?
         let models: Vec<viz.contract.ModelName> = []
@@ -350,7 +394,7 @@ fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
         let available = avail_opt ?? true
         harnesses.push(viz.contract.HarnessSpec {
             name: name.clone()
-            acp_version: acp_ver_num
+            acp_version: ver_opt
             models
             efforts
             default_model
