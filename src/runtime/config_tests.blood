@@ -198,6 +198,138 @@ max_idle = "lots"
     assert (try load_settings_str(bad_type, "config.toml")).is_err()
 }
 
+test "sessions TOML supports human-readable idle_timeout and rejects invalid or conflicting values" {
+    assert parse_duration_ms("500ms")? == 500
+    assert parse_duration_ms("30s")? == 30_000
+    assert parse_duration_ms("5m")? == 300_000
+    assert parse_duration_ms("1h")? == 3_600_000
+    assert parse_duration_ms(" 2m ")? == 120_000
+
+    for bad in ["", "0ms", "0s", "0m", "0h", "5", "5d", "-5s", "+5s", "5.5s", "ms", "abc", "5_0s", "9999999999999999999h"] {
+        assert (try parse_duration_ms(bad)).is_err()
+    }
+
+    let s = load_settings_str("""
+[harnesses.alpha]
+program = "/bin/alpha"
+[sessions]
+idle_timeout = "5m"
+max_idle = 3
+max_background = 2
+""", "config.toml")?
+    assert s.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 3, max_background: 2 }
+
+    let s_ms = load_settings_str("""
+harness = "/bin/single"
+[sessions]
+idle_timeout = "500ms"
+""", "config.toml")?
+    assert s_ms.warm == WarmLimits { idle_ttl_ns: 500_000_000u64, max_idle: 8, max_background: 4 }
+
+    let s_numeric = load_settings_str("""
+harness = "/bin/single"
+[sessions]
+idle_ttl_ms = 0
+max_idle = 0
+max_background = 0
+""", "config.toml")?
+    assert s_numeric.warm == WarmLimits { idle_ttl_ns: 0, max_idle: 0, max_background: 0 }
+
+    let conflict_duration = """
+harness = "/bin/single"
+[sessions]
+idle_timeout = "5m"
+idle_ttl_ms = 1000
+"""
+    assert (try load_settings_str(conflict_duration, "config.toml")).is_err()
+
+    let conflict_alias = """
+harness = "/bin/single"
+[sessions]
+idle_timeout = "5m"
+[warm]
+max_idle = 2
+"""
+    assert (try load_settings_str(conflict_alias, "config.toml")).is_err()
+
+    let non_string_timeout = """
+harness = "/bin/single"
+[sessions]
+idle_timeout = 500
+"""
+    assert (try load_settings_str(non_string_timeout, "config.toml")).is_err()
+
+    let zero_timeout = """
+harness = "/bin/single"
+[sessions]
+idle_timeout = "0s"
+"""
+    assert (try load_settings_str(zero_timeout, "config.toml")).is_err()
+}
+
+test "harnesses parse args and env tables and reject invalid entries" {
+    let toml = """
+[harnesses.codex]
+program = "codex"
+args = ["--acp", "--model", "gpt-5"]
+[harnesses.codex.env]
+FOO = "bar"
+EMPTY_VAL = ""
+"""
+    let s = load_settings_str(toml, "config.toml")?
+    let ep = s.resolve_endpoint(viz.contract.AgentSelection {
+        harness: .Some(viz.contract.HarnessName { value: "codex" })
+    })?
+    assert ep.program == "codex"
+    assert ep.args == ["--acp", "--model", "gpt-5"]
+    assert ep.env == [("FOO", "bar"), ("EMPTY_VAL", "")]
+
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [123]\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n", "config.toml")).is_err()
+
+    let many_args = ""
+    for i in 0..65 {
+        if i > 0 { many_args.push(", ") }
+        many_args.push("\"$i\"")
+    }
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [$many_args]\n", "config.toml")).is_err()
+
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A\\u0000B\" = \"v\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = 42\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n", "config.toml")).is_err()
+}
+
+test "real TOML parsing handles comments, multiline strings, and quoted table names" {
+    let toml = """
+# [harnesses.commented]
+# program = "/bin/fake"
+default_harness = "my-agent"
+
+[harnesses."my-agent"]
+program = "/bin/agent"
+note = '''
+[harnesses.inside_string]
+program = "/bin/nope"
+'''
+models = ["fast"] # [presets.commented]
+
+[presets."fast-mode"]
+harness = "my-agent"
+model = "fast"
+"""
+    let s = load_settings_str(toml, "config.toml")?
+    assert s.agents.harnesses.len() == 1
+    assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "my-agent" }
+    assert s.agents.presets.len() == 1
+    assert s.agents.presets[0].name == viz.contract.PresetName { value: "fast-mode" }
+
+    assert (try load_settings_str("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n", "config.toml")).is_err()
+}
+
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
     let base = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }

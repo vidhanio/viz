@@ -34,3 +34,22 @@ test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8
     trunc.feed("{\"a\":1")?
     assert (try trunc.finish()) is .Err(.Malformed)
 }
+
+test "merge_worker_env overlays custom env and preserves authoritative VIZ_THREAD" {
+    let target = viz.contract.Target {
+        project: viz.contract.Project { value: 1 },
+        thread: viz.contract.Thread { value: 42 },
+    }
+    let entries = merge_worker_env(
+        [("KEEP", "1"), ("OVERRIDE", "old"), ("VIZ_THREAD", "999")],
+        target,
+        [("OVERRIDE", "new"), ("ADDED", "yes"), ("VIZ_THREAD", "777")],
+    )
+    assert entries.contains("KEEP=1")
+    assert entries.contains("OVERRIDE=new")
+    assert !entries.contains("OVERRIDE=old")
+    assert entries.contains("ADDED=yes")
+    assert entries.contains("VIZ_THREAD=42")
+    assert !entries.contains("VIZ_THREAD=999")
+    assert !entries.contains("VIZ_THREAD=777")
+}

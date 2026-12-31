@@ -93,10 +93,21 @@ priv linear struct Worker {
     priv deadline: u64 = 0
 }
 
-priv fn build_worker_env(target: viz.contract.Target) -> Vec<str> needs { std.sys.Env } {
-    let entries: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() {
+priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> {
+    let merged: Map<str, str> = Map.new<str, str>()
+    for (key, value) in base {
         if key != "VIZ_THREAD" {
+            merged.insert(key.clone(), value.clone())
+        }
+    }
+    for (key, value) in overrides {
+        if key != "VIZ_THREAD" {
+            merged.insert(key.clone(), value.clone())
+        }
+    }
+    let entries: Vec<str> = []
+    for key in merged.keys_view() {
+        if merged.get_view(key) is .Some(value) {
             entries.push("$key=$value")
         }
     }
@@ -104,10 +115,17 @@ priv fn build_worker_env(target: viz.contract.Target) -> Vec<str> needs { std.sy
     entries
 }
 
-fn Worker.launch(target: viz.contract.Target, program: str, cwd: str, version: acp.Version, move binding: Option<Binding>) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+priv fn build_worker_env(target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
+    merge_worker_env(std.sys.Env.vars().view_of(), target, overrides)
+}
+
+fn Worker.launch(target: viz.contract.Target, program: str, cwd: str, version: acp.Version, move binding: Option<Binding>, args: [str] = [], env: [(str, str)] = []) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let command = std.sys.command(program)
+    for arg in args {
+        command.args.push(arg.clone())
+    }
     command.cwd = cwd.clone()
-    command.env = .Some(build_worker_env(target))
+    command.env = .Some(build_worker_env(target, env))
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?

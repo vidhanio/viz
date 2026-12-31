@@ -1,0 +1,325 @@
+namespace viz.runtime
+
+@derive(config.Config)
+struct ServerConfig {
+    priv harness: str
+    priv acp_version: Option<u64> = .None
+}
+
+struct HarnessEndpoint {
+    priv program: str
+    priv args: Vec<str> = []
+    priv env: Vec<(str, str)> = []
+    priv version: Option<acp.Version>
+}
+
+priv const DEFAULT_WARM_IDLE_TTL_MS: u64 = 300_000u64
+priv const DEFAULT_WARM_MAX_IDLE: u64 = 8u64
+priv const DEFAULT_WARM_MAX_BACKGROUND: u64 = 4u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_HARNESS_ARGS: u64 = 64u64
+priv const MAX_ARG_LEN: u64 = 4096u64
+priv const MAX_HARNESS_ENV: u64 = 64u64
+priv const MAX_ENV_KEY_LEN: u64 = 256u64
+priv const MAX_ENV_VAL_LEN: u64 = 4096u64
+
+priv fn default_warm_limits() -> WarmLimits {
+    WarmLimits {
+        idle_ttl_ns: DEFAULT_WARM_IDLE_TTL_MS * NS_PER_MS
+        max_idle: DEFAULT_WARM_MAX_IDLE
+        max_background: DEFAULT_WARM_MAX_BACKGROUND
+    }
+}
+
+priv fn parse_duration_ms(raw: str) -> u64 fails { Error } {
+    let text = raw.trim()
+    let (digits, factor): (str, u64) = if (try std.text.strip_suffix(text, "ms")) is .Ok(d) {
+        (d, 1u64)
+    } else if (try std.text.strip_suffix(text, "s")) is .Ok(d) {
+        (d, 1_000u64)
+    } else if (try std.text.strip_suffix(text, "m")) is .Ok(d) {
+        (d, 60_000u64)
+    } else if (try std.text.strip_suffix(text, "h")) is .Ok(d) {
+        (d, 3_600_000u64)
+    } else {
+        fail .Unavailable
+    }
+    if digits.is_empty() { fail .Unavailable }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { fail .Unavailable }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(value) = parsed else { fail .Unavailable }
+    if value == 0 || value > std.u64.MAX / factor { fail .Unavailable }
+    value * factor
+}
+
+priv fn parse_table_u64(snap: config.Snapshot, table: toml.Value, section: str, field: str) -> Option<u64> fails { Error } {
+    let .Some(val) = table.get(field) else { return .None }
+    if val is toml.Value.Int { .. } {
+        let .Ok(n) = try snap.get<u64>("$section.$field") else { fail .Unavailable }
+        return n
+    }
+    fail .Unavailable
+}
+
+priv fn parse_sessions_limits(snap: config.Snapshot, root: toml.Value) -> WarmLimits fails { Error } {
+    let sessions = root.get("sessions")
+    let warm = root.get("warm")
+    if sessions.is_some() && warm.is_some() { fail .Unavailable }
+    // Temporary `[warm]` fallback alias until process-tests.py migrates to `[sessions]`.
+    let (section, tbl_opt): (str, Option<toml.Value>) = if sessions.is_some() {
+        ("sessions", sessions)
+    } else {
+        ("warm", warm)
+    }
+    let .Some(tbl) = tbl_opt else { return default_warm_limits() }
+    if !(tbl is toml.Value.Table { .. }) { fail .Unavailable }
+    let timeout_val = tbl.get("idle_timeout")
+    let ttl_ms_opt = parse_table_u64(snap, tbl, section, "idle_ttl_ms")?
+    if timeout_val.is_some() && ttl_ms_opt.is_some() { fail .Unavailable }
+    let ttl_ms = match timeout_val {
+        .Some(toml.Value.Str { v }) => parse_duration_ms(v)?
+        .Some(_) => fail .Unavailable
+        .None => ttl_ms_opt ?? DEFAULT_WARM_IDLE_TTL_MS
+    }
+    if ttl_ms > std.u64.MAX / NS_PER_MS { fail .Unavailable }
+    let idle_opt = parse_table_u64(snap, tbl, section, "max_idle")?
+    let bg_opt = parse_table_u64(snap, tbl, section, "max_background")?
+    let limits = WarmLimits {
+        idle_ttl_ns: ttl_ms * NS_PER_MS
+        max_idle: idle_opt ?? DEFAULT_WARM_MAX_IDLE
+        max_background: bg_opt ?? DEFAULT_WARM_MAX_BACKGROUND
+    }
+    let .Ok(_) = try limits.validate() else { fail .Unavailable }
+    limits
+}
+
+struct Settings {
+    priv program: str
+    priv version: Option<acp.Version>
+    priv warm: WarmLimits = default_warm_limits()
+    priv agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}
+    priv endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+}
+
+fn Settings.resolve_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> HarnessEndpoint fails { Error } {
+    if s.agents.effective_harness(sel) is .Some(name) {
+        if s.endpoints.lookup(name) is .Some(ep) { return ep }
+    }
+    if !s.program.is_empty() {
+        return HarnessEndpoint { program: s.program.clone(), version: s.version }
+    }
+    fail .Unavailable
+}
+
+priv fn parse_acp_version(raw: u64) -> acp.Version fails { Error } {
+    match raw {
+        1 => .V1
+        2 => .V2
+        _ => fail .Unavailable
+    }
+}
+
+priv fn check_config_name(raw: str) -> str fails { Error } {
+    if raw.trim().is_empty() || raw.len() > viz.contract.MAX_AGENT_NAME || raw.contains("\0") || raw.contains(".") {
+        fail .Unavailable
+    }
+    raw.clone()
+}
+
+priv fn table_child_names(root: toml.Value, key: str, limit: u64) -> Vec<str> fails { Error } {
+    let .Some(val) = root.get(key) else { return [] }
+    let toml.Value.Table { entries } = val else { fail .Unavailable }
+    if entries.len() > limit { fail .Unavailable }
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(check_config_name(entry.key)?)
+    }
+    names
+}
+
+priv fn read_name_list(snap: config.Snapshot, prefix: str, limit: u64) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..(limit + 1) {
+        let .Ok(val) = try snap.get<str>("$prefix.$i") else { fail .Unavailable }
+        let .Some(text) = val else { break }
+        if i == limit || text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+            fail .Unavailable
+        }
+        out.push(text)
+    }
+    out
+}
+
+priv fn read_harness_args(table: toml.Value) -> Vec<str> fails { Error } {
+    let .Some(val) = table.get("args") else { return [] }
+    let toml.Value.Array { items } = val else { fail .Unavailable }
+    if items.len() > MAX_HARNESS_ARGS { fail .Unavailable }
+    let out: Vec<str> = []
+    for item in items {
+        let toml.Value.Str { v } = item else { fail .Unavailable }
+        if v.len() > MAX_ARG_LEN || v.contains("\0") { fail .Unavailable }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn read_harness_env(table: toml.Value) -> Vec<(str, str)> fails { Error } {
+    let .Some(val) = table.get("env") else { return [] }
+    let toml.Value.Table { entries } = val else { fail .Unavailable }
+    if entries.len() > MAX_HARNESS_ENV { fail .Unavailable }
+    let out: Vec<(str, str)> = []
+    for entry in entries {
+        let key = entry.key
+        if key.is_empty() || key.len() > MAX_ENV_KEY_LEN || key.contains("=") || key.contains("\0") {
+            fail .Unavailable
+        }
+        let toml.Value.Str { v } = entry.value else { fail .Unavailable }
+        if v.len() > MAX_ENV_VAL_LEN || v.contains("\0") { fail .Unavailable }
+        out.push((key.clone(), v.clone()))
+    }
+    out
+}
+
+priv fn parse_agent_string(snap: config.Snapshot, key: str) -> Option<str> fails { Error } {
+    let .Ok(val) = try snap.get<str>(key) else { fail .Unavailable }
+    let .Some(text) = val else { return .None }
+    if text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+        fail .Unavailable
+    }
+    .Some(text)
+}
+
+fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
+    if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
+    let version: Option<acp.Version> = if config.acp_version is .Some(v) {
+        .Some(parse_acp_version(v)?)
+    } else {
+        .None
+    }
+    let default_name = viz.contract.HarnessName { value: "default" }
+    let spec = viz.contract.HarnessSpec {
+        name: default_name.clone()
+        acp_version: config.acp_version
+        available: true
+        generation: viz.contract.ProbeGen { value: 0 }
+    }
+    let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    endpoints.insert(default_name.clone(), HarnessEndpoint { program: config.harness.clone(), version })
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(default_name)
+        harnesses: [spec]
+        presets: []
+    }
+    Settings { program: config.harness.clone(), version, agents, endpoints }
+}
+
+fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
+    if text.len() > 65536 { fail .Unavailable }
+    let .Ok(snap) = try config.Loader.new().with_toml_str(text, source_name).finish() else { fail .Unavailable }
+    let .Ok(root) = try toml.parse(text) else { fail .Unavailable }
+    let warm = parse_sessions_limits(snap, root)?
+    let harness_names = table_child_names(root, "harnesses", viz.contract.MAX_HARNESSES)?
+    let preset_names = table_child_names(root, "presets", viz.contract.MAX_PRESETS)?
+    if harness_names.is_empty() {
+        if !preset_names.is_empty() { fail .Unavailable }
+        let .Ok(cfg) = try snap.decode<ServerConfig>() else { fail .Unavailable }
+        let s = cfg.validate()?
+        s.warm = warm
+        return s
+    }
+    if snap.contains("harness") { fail .Unavailable }
+    let .Some(harnesses_tbl) = root.get_table("harnesses") else { fail .Unavailable }
+    let harnesses: Vec<viz.contract.HarnessSpec> = []
+    let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    for raw_name in harness_names {
+        let .Some(h_tbl) = harnesses_tbl.get_table(raw_name) else { fail .Unavailable }
+        let name = viz.contract.HarnessName { value: raw_name.clone() }
+        let .Ok(prog_opt) = try snap.get<str>("harnesses.$raw_name.program") else { fail .Unavailable }
+        let .Some(program) = prog_opt else { fail .Unavailable }
+        if program.is_empty() || program.len() > 4096 { fail .Unavailable }
+        let args = read_harness_args(h_tbl)?
+        let env = read_harness_env(h_tbl)?
+        let .Ok(ver_opt) = try snap.get<u64>("harnesses.$raw_name.acp_version") else { fail .Unavailable }
+        let version: Option<acp.Version> = if ver_opt is .Some(v) { .Some(parse_acp_version(v)?) } else { .None }
+        let models: Vec<viz.contract.ModelName> = []
+        for m in read_name_list(snap, "harnesses.$raw_name.models", viz.contract.MAX_MODELS)? {
+            models.push(viz.contract.ModelName { value: m.clone() })
+        }
+        let efforts: Vec<viz.contract.EffortLevel> = []
+        for e in read_name_list(snap, "harnesses.$raw_name.efforts", viz.contract.MAX_EFFORTS)? {
+            efforts.push(viz.contract.EffortLevel { value: e.clone() })
+        }
+        let default_model: Option<viz.contract.ModelName> = match parse_agent_string(snap, "harnesses.$raw_name.default_model")? {
+            .Some(m) => {
+                let mn = viz.contract.ModelName { value: m }
+                if !models.is_empty() && !models.contains(mn) { fail .Unavailable }
+                .Some(mn)
+            }
+            .None => .None
+        }
+        let default_effort: Option<viz.contract.EffortLevel> = match parse_agent_string(snap, "harnesses.$raw_name.default_effort")? {
+            .Some(e) => {
+                let en = viz.contract.EffortLevel { value: e }
+                if !efforts.is_empty() && !efforts.contains(en) { fail .Unavailable }
+                .Some(en)
+            }
+            .None => .None
+        }
+        let .Ok(avail_opt) = try snap.get<bool>("harnesses.$raw_name.available") else { fail .Unavailable }
+        harnesses.push(viz.contract.HarnessSpec {
+            name: name.clone()
+            acp_version: ver_opt
+            models
+            efforts
+            default_model
+            default_effort
+            available: avail_opt ?? true
+            generation: viz.contract.ProbeGen { value: 0 }
+        })
+        endpoints.insert(name, HarnessEndpoint { program, args, env, version })
+    }
+    let default_harness = match parse_agent_string(snap, "default_harness")? {
+        .Some(dh) => {
+            let name = viz.contract.HarnessName { value: dh }
+            if !endpoints.contains(name) { fail .Unavailable }
+            name
+        }
+        .None => harnesses[0].name.clone()
+    }
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(default_harness.clone())
+        harnesses
+        presets: []
+    }
+    for raw_preset in preset_names {
+        let h_opt = parse_agent_string(snap, "presets.$raw_preset.harness")?
+        let m_opt = parse_agent_string(snap, "presets.$raw_preset.model")?
+        let e_opt = parse_agent_string(snap, "presets.$raw_preset.effort")?
+        if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() { fail .Unavailable }
+        let sel = viz.contract.AgentSelection {
+            harness: h_opt.map { move h => viz.contract.HarnessName { value: h } }
+            model: m_opt.map { move m => viz.contract.ModelName { value: m } }
+            effort: e_opt.map { move e => viz.contract.EffortLevel { value: e } }
+        }
+        if sel.harness is .Some(h) && agents.find_harness(h).is_none() { fail .Unavailable }
+        if agents.effective_harness(sel) is .Some(h) && agents.find_harness(h) is .Some(hs) {
+            if sel.model is .Some(m) && !hs.models.is_empty() && !hs.models.contains(m) { fail .Unavailable }
+            if sel.effort is .Some(e) && !hs.efforts.is_empty() && !hs.efforts.contains(e) { fail .Unavailable }
+        }
+        agents.presets.push(viz.contract.PresetSpec {
+            name: viz.contract.PresetName { value: raw_preset.clone() }
+            selection: sel
+        })
+    }
+    let .Some(default_ep) = endpoints.lookup(default_harness) else { fail .Unavailable }
+    Settings { program: default_ep.program, version: default_ep.version, warm, agents, endpoints }
+}
+
+fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { fail .Unavailable }
+    load_settings_str(text, path)?
+}

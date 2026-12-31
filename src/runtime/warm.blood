@@ -13,16 +13,15 @@ pub struct WarmLimits {
 }
 
 pub fn WarmLimits.default() -> WarmLimits {
-    WarmLimits {
-        idle_ttl_ns: DEFAULT_IDLE_TTL_NS,
-        max_idle: DEFAULT_MAX_IDLE,
-        max_background: DEFAULT_MAX_BACKGROUND,
-    }
+    WarmLimits { idle_ttl_ns: DEFAULT_IDLE_TTL_NS, max_idle: DEFAULT_MAX_IDLE, max_background: DEFAULT_MAX_BACKGROUND }
+}
+
+priv fn duration_ns(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { 0u64 } else { d.ns.to_u64() }
 }
 
 pub fn WarmLimits.from_durations(idle_ttl: std.time.Duration, max_idle: u64, max_background: u64) -> WarmLimits {
-    let ttl_ns = if idle_ttl.ns <= 0 { 0u64 } else { idle_ttl.ns.to_u64() }
-    WarmLimits { idle_ttl_ns: ttl_ns, max_idle, max_background }
+    WarmLimits { idle_ttl_ns: duration_ns(idle_ttl), max_idle, max_background }
 }
 
 pub fn WarmLimits.idle_ttl(limits: WarmLimits) -> std.time.Duration {
@@ -30,8 +29,7 @@ pub fn WarmLimits.idle_ttl(limits: WarmLimits) -> std.time.Duration {
 }
 
 pub fn WarmLimits.with_idle_ttl(limits: WarmLimits, idle_ttl: std.time.Duration) -> WarmLimits {
-    let ttl_ns = if idle_ttl.ns <= 0 { 0u64 } else { idle_ttl.ns.to_u64() }
-    WarmLimits { idle_ttl_ns: ttl_ns, ..limits }
+    WarmLimits { idle_ttl_ns: duration_ns(idle_ttl), ..limits }
 }
 
 pub fn WarmLimits.validate(limits: WarmLimits) fails { cache.Error } {
@@ -65,23 +63,20 @@ pub struct WarmPool {
     priv outputs: Map<viz.contract.Target, str> = Map.new<viz.contract.Target, str>()
 }
 
-priv fn capped_entries(limit: u64) -> u64 {
-    std.num.min(limit, cache.MAX_ENTRIES)
-}
+priv fn capped_entries(limit: u64) -> u64 { std.num.min(limit, cache.MAX_ENTRIES) }
 
 priv fn make_idle_cache(max_entries: u64, tti_ns: u64) -> Option<cache.Cache<viz.contract.Target, u64>> {
     if max_entries == 0 { return .None }
-    let cfg = cache.Config {
-        max_entries: capped_entries(max_entries),
-        tti_ns,
-        policy: .Lru,
-    }
-    (try cache.Cache.new<viz.contract.Target, u64>(cfg)).ok()
+    (try cache.Cache.new<viz.contract.Target, u64>(cache.Config { max_entries: capped_entries(max_entries), tti_ns, policy: .Lru })).ok()
 }
 
 priv fn make_bg_cache(max_entries: u64) -> Option<cache.Lru<viz.contract.Target, u64>> {
     if max_entries == 0 { return .None }
     (try cache.Lru.new<viz.contract.Target, u64>(capped_entries(max_entries))).ok()
+}
+
+priv fn evict_target_output(mut p: WarmPool, target: viz.contract.Target) {
+    let _ = p.outputs.remove(target)
 }
 
 priv fn drop_idle_target(mut p: WarmPool, target: viz.contract.Target) {
@@ -102,29 +97,24 @@ priv fn drop_bg_target(mut p: WarmPool, target: viz.contract.Target) {
     }
 }
 
-priv fn evict_target_output(mut p: WarmPool, target: viz.contract.Target) {
-    let _ = p.outputs.remove(target)
-}
-
 priv fn compare_targets(a: viz.contract.Target, b: viz.contract.Target) -> Ordering {
-    if a.project.value < b.project.value { return .Less }
-    if a.project.value > b.project.value { return .Greater }
-    if a.thread.value < b.thread.value { return .Less }
-    if a.thread.value > b.thread.value { return .Greater }
+    if a.project.value != b.project.value {
+        return if a.project.value < b.project.value { .Less } else { .Greater }
+    }
+    if a.thread.value != b.thread.value {
+        return if a.thread.value < b.thread.value { .Less } else { .Greater }
+    }
     .Equal
 }
 
 pub fn WarmPool.new(limits: WarmLimits) -> WarmPool {
-    WarmPool {
-        limits,
-        idle: make_idle_cache(limits.max_idle, limits.idle_ttl_ns),
-        background: make_bg_cache(limits.max_background),
-    }
+    WarmPool { limits, idle: make_idle_cache(limits.max_idle, limits.idle_ttl_ns), background: make_bg_cache(limits.max_background) }
 }
 
-pub fn WarmPool.limits(p: WarmPool) -> WarmLimits {
-    p.limits
-}
+pub fn WarmPool.limits(p: WarmPool) -> WarmLimits { p.limits }
+pub fn WarmPool.active_count(p: WarmPool) -> u64 { p.active.len() }
+pub fn WarmPool.idle_count(p: WarmPool) -> u64 { p.idle_targets.len() }
+pub fn WarmPool.background_count(p: WarmPool) -> u64 { p.bg_targets.len() }
 
 pub fn WarmPool.state_of(p: WarmPool, target: viz.contract.Target) -> Option<SessionState> {
     if p.active.contains(target) { return .Some(.Active) }
@@ -133,30 +123,12 @@ pub fn WarmPool.state_of(p: WarmPool, target: viz.contract.Target) -> Option<Ses
     .None
 }
 
-pub fn WarmPool.active_count(p: WarmPool) -> u64 {
-    p.active.len()
-}
-
-pub fn WarmPool.idle_count(p: WarmPool) -> u64 {
-    p.idle_targets.len()
-}
-
-pub fn WarmPool.background_count(p: WarmPool) -> u64 {
-    p.bg_targets.len()
-}
-
 pub fn WarmPool.idle_stats(p: WarmPool) -> Option<cache.Stats> {
-    match p.idle {
-        .Some(c) => .Some(c.stats()),
-        .None => .None,
-    }
+    match p.idle { .Some(c) => .Some(c.stats()), .None => .None }
 }
 
 pub fn WarmPool.background_stats(p: WarmPool) -> Option<cache.Stats> {
-    match p.background {
-        .Some(bg) => .Some(bg.stats()),
-        .None => .None,
-    }
+    match p.background { .Some(bg) => .Some(bg.stats()), .None => .None }
 }
 
 pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
@@ -165,9 +137,7 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
     let expired: Vec<viz.contract.Target> = []
     if p.idle is .Some(c) {
         for t in p.idle_targets.items_view() {
-            if !c.contains_at(t, now_ns) {
-                expired.push(t)
-            }
+            if !c.contains_at(t, now_ns) { expired.push(t) }
         }
     }
     if expired.is_empty() { return retired }
@@ -185,30 +155,13 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
     retired
 }
 
-pub fn WarmPool.set_limits(mut p: WarmPool, limits: WarmLimits, now_ns: u64) -> Vec<Retired> {
-    let retired: Vec<Retired> = []
-    let old_limits = p.limits
-    p.limits = limits
-
-    // Rebuild the idle cache when TTL policy changes or transitions between empty/non-empty.
-    // Popping victims yields entries strictly ordered from LRU tail to MRU head.
-    let need_rebuild = limits.idle_ttl_ns != old_limits.idle_ttl_ns
-        || (old_limits.max_idle == 0 && limits.max_idle > 0)
-        || limits.max_idle == 0
-    if need_rebuild {
-        let ordered: Vec<(viz.contract.Target, u64)> = []
-        if std.mem.replace(mut p.idle, .None) is .Some(c) {
-            let old_idle = move c
-            loop {
-                let .Some(entry) = old_idle.pop_victim() else { break }
-                ordered.push(entry)
-            }
-        }
-        let survivors: Vec<(viz.contract.Target, u64)> = []
-        for (t, last_ns) in ordered {
-            let timed_out = limits.idle_ttl_ns > 0
-                && std.u64.saturating_sub(now_ns, last_ns) >= limits.idle_ttl_ns
-            if timed_out {
+priv fn rebuild_idle(mut p: WarmPool, limits: WarmLimits, now_ns: u64, mut retired: Vec<Retired>) {
+    let survivors: Vec<(viz.contract.Target, u64)> = []
+    if std.mem.replace(mut p.idle, .None) is .Some(c) {
+        let old = move c
+        loop {
+            let .Some((t, last_ns)) = old.pop_victim() else { break }
+            if limits.idle_ttl_ns > 0 && std.u64.saturating_sub(now_ns, last_ns) >= limits.idle_ttl_ns {
                 let _ = p.idle_targets.remove(t)
                 evict_target_output(mut p, t)
                 retired.push(Retired { target: t, reason: .IdleTimeout })
@@ -216,66 +169,60 @@ pub fn WarmPool.set_limits(mut p: WarmPool, limits: WarmLimits, now_ns: u64) -> 
                 survivors.push((t, last_ns))
             }
         }
-        let max_idle_cap = capped_entries(limits.max_idle)
-        let evict_count = if survivors.len() > max_idle_cap {
-            survivors.len() - max_idle_cap
-        } else {
-            0u64
+    }
+    let cap = capped_entries(limits.max_idle)
+    let evict_count = std.u64.saturating_sub(survivors.len(), cap)
+    let next_idle = make_idle_cache(limits.max_idle, limits.idle_ttl_ns)
+    for i in 0..survivors.len() {
+        let (t, last_ns) = survivors[i]
+        if i < evict_count {
+            let _ = p.idle_targets.remove(t)
+            evict_target_output(mut p, t)
+            retired.push(Retired { target: t, reason: .IdleLru })
+        } else if std.mem.replace(mut next_idle, .None) is .Some(nc) {
+            let idle = move nc
+            let _ = idle.put_at(t, last_ns, last_ns)
+            next_idle = .Some(move idle)
         }
-        let next_idle = make_idle_cache(limits.max_idle, limits.idle_ttl_ns)
-        for i in 0..survivors.len() {
-            let (t, last_ns) = survivors[i]
-            if i < evict_count {
-                let _ = p.idle_targets.remove(t)
-                evict_target_output(mut p, t)
-                retired.push(Retired { target: t, reason: .IdleLru })
-            } else if std.mem.replace(mut next_idle, .None) is .Some(nc) {
-                let idle = move nc
-                let _ = idle.put_at(t, last_ns, last_ns)
-                next_idle = .Some(move idle)
-            }
-        }
-        p.idle = move next_idle
+    }
+    p.idle = move next_idle
+}
+
+pub fn WarmPool.set_limits(mut p: WarmPool, limits: WarmLimits, now_ns: u64) -> Vec<Retired> {
+    let retired: Vec<Retired> = []
+    let old = p.limits
+    p.limits = limits
+    let need_rebuild = limits.idle_ttl_ns != old.idle_ttl_ns || (old.max_idle == 0 && limits.max_idle > 0) || limits.max_idle == 0
+    if need_rebuild {
+        rebuild_idle(mut p, limits, now_ns, mut retired)
     } else {
         for r in p.sweep(now_ns) { retired.push(r) }
-        let max_idle_cap = capped_entries(limits.max_idle)
+        let cap = capped_entries(limits.max_idle)
         if std.mem.replace(mut p.idle, .None) is .Some(c) {
             let idle = move c
-            while idle.len() > max_idle_cap {
-                let .Some((victim, _)) = idle.pop_victim() else { break }
-                let _ = p.idle_targets.remove(victim)
-                evict_target_output(mut p, victim)
-                retired.push(Retired { target: victim, reason: .IdleLru })
+            while idle.len() > cap {
+                let .Some((v, _)) = idle.pop_victim() else { break }
+                let _ = p.idle_targets.remove(v)
+                evict_target_output(mut p, v)
+                retired.push(Retired { target: v, reason: .IdleLru })
             }
-            // max_idle_cap is clamped to 1..=cache.MAX_ENTRIES when !need_rebuild.
-            let _ = idle.resize(max_idle_cap, 0, now_ns) catch { cache.Error.InvalidConfig => 0u64 }
+            let _ = idle.resize(cap, 0, now_ns) catch { cache.Error.InvalidConfig => 0u64 }
             p.idle = .Some(move idle)
         }
     }
-
-    let max_bg_cap = capped_entries(limits.max_background)
-    if limits.max_background == 0 {
-        if std.mem.replace(mut p.background, .None) is .Some(c) {
-            let bg = move c
-            loop {
-                let .Some((victim, _)) = bg.pop_lru() else { break }
-                let _ = p.bg_targets.remove(victim)
-                evict_target_output(mut p, victim)
-                retired.push(Retired { target: victim, reason: .BackgroundLru })
-            }
-        }
-        p.background = .None
-    } else if std.mem.replace(mut p.background, .None) is .Some(c) {
+    let bg_cap = capped_entries(limits.max_background)
+    if std.mem.replace(mut p.background, .None) is .Some(c) {
         let bg = move c
-        while bg.len() > max_bg_cap {
-            let .Some((victim, _)) = bg.pop_lru() else { break }
-            let _ = p.bg_targets.remove(victim)
-            evict_target_output(mut p, victim)
-            retired.push(Retired { target: victim, reason: .BackgroundLru })
+        while bg.len() > bg_cap {
+            let .Some((v, _)) = bg.pop_lru() else { break }
+            let _ = p.bg_targets.remove(v)
+            evict_target_output(mut p, v)
+            retired.push(Retired { target: v, reason: .BackgroundLru })
         }
-        // max_bg_cap is clamped to 1..=cache.MAX_ENTRIES in this branch.
-        let _ = bg.resize(max_bg_cap) catch { cache.Error.InvalidConfig => 0u64 }
-        p.background = .Some(move bg)
+        if limits.max_background > 0 {
+            let _ = bg.resize(bg_cap) catch { cache.Error.InvalidConfig => 0u64 }
+            p.background = .Some(move bg)
+        }
     } else {
         p.background = make_bg_cache(limits.max_background)
     }
@@ -302,17 +249,13 @@ pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.contract.Target, now_ns: 
     let cap = capped_entries(p.limits.max_idle)
     if std.mem.replace(mut p.idle, .None) is .Some(c) {
         let idle = move c
-        if idle.contains_at(target, now_ns) {
-            let _ = idle.put_at(target, now_ns, now_ns)
-            let _ = p.idle_targets.insert(target)
-            p.idle = .Some(move idle)
-            return retired
-        }
-        while idle.len() >= cap {
-            let .Some((victim, _)) = idle.pop_victim() else { break }
-            let _ = p.idle_targets.remove(victim)
-            evict_target_output(mut p, victim)
-            retired.push(Retired { target: victim, reason: .IdleLru })
+        if !idle.contains_at(target, now_ns) {
+            while idle.len() >= cap {
+                let .Some((v, _)) = idle.pop_victim() else { break }
+                let _ = p.idle_targets.remove(v)
+                evict_target_output(mut p, v)
+                retired.push(Retired { target: v, reason: .IdleLru })
+            }
         }
         let _ = idle.put_at(target, now_ns, now_ns)
         let _ = p.idle_targets.insert(target)
@@ -334,17 +277,13 @@ pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.contract.Target, no
     let cap = capped_entries(p.limits.max_background)
     if std.mem.replace(mut p.background, .None) is .Some(c) {
         let bg = move c
-        if bg.contains(target) {
-            let _ = bg.put(target, now_ns)
-            let _ = p.bg_targets.insert(target)
-            p.background = .Some(move bg)
-            return retired
-        }
-        while bg.len() >= cap {
-            let .Some((victim, _)) = bg.pop_lru() else { break }
-            let _ = p.bg_targets.remove(victim)
-            evict_target_output(mut p, victim)
-            retired.push(Retired { target: victim, reason: .BackgroundLru })
+        if !bg.contains(target) {
+            while bg.len() >= cap {
+                let .Some((v, _)) = bg.pop_lru() else { break }
+                let _ = p.bg_targets.remove(v)
+                evict_target_output(mut p, v)
+                retired.push(Retired { target: v, reason: .BackgroundLru })
+            }
         }
         let _ = bg.put(target, now_ns)
         let _ = p.bg_targets.insert(target)
@@ -358,72 +297,40 @@ pub fn WarmPool.touch(mut p: WarmPool, target: viz.contract.Target, now_ns: u64)
         if std.mem.replace(mut p.idle, .None) is .Some(c) {
             let idle = move c
             if idle.contains_at(target, now_ns) {
-                let _ = idle.with_get_mut_at(target, now_ns) { mut ts =>
-                    if now_ns > ts { ts = now_ns }
-                }
+                let _ = idle.with_get_mut_at(target, now_ns) { mut ts => if now_ns > ts { ts = now_ns } }
             }
             p.idle = .Some(move idle)
         }
-        return
-    }
-    if p.bg_targets.contains(target) {
+    } else if p.bg_targets.contains(target) {
         if std.mem.replace(mut p.background, .None) is .Some(c) {
             let bg = move c
-            let _ = bg.with_get_mut(target) { mut ts =>
-                if now_ns > ts { ts = now_ns }
-            }
+            let _ = bg.with_get_mut(target) { mut ts => if now_ns > ts { ts = now_ns } }
             p.background = .Some(move bg)
         }
     }
 }
 
 pub fn WarmPool.retire(mut p: WarmPool, target: viz.contract.Target, reason: RetireReason) -> Option<Retired> {
-    let was_active = p.active.remove(target)
-    let was_idle = p.idle_targets.remove(target)
-    let was_bg = p.bg_targets.remove(target)
-    if std.mem.replace(mut p.idle, .None) is .Some(c) {
-        let idle = move c
-        let _ = idle.remove(target)
-        p.idle = .Some(move idle)
-    }
-    if std.mem.replace(mut p.background, .None) is .Some(c) {
-        let bg = move c
-        let _ = bg.remove(target)
-        p.background = .Some(move bg)
-    }
+    let seen = p.active.remove(target) || p.idle_targets.contains(target) || p.bg_targets.contains(target)
+    drop_idle_target(mut p, target)
+    drop_bg_target(mut p, target)
     evict_target_output(mut p, target)
-    if was_active || was_idle || was_bg {
-        .Some(Retired { target, reason })
-    } else {
-        .None
-    }
+    if seen { .Some(Retired { target, reason }) } else { .None }
 }
 
 pub fn WarmPool.retire_scope(mut p: WarmPool, scope: viz.contract.Target, reason: RetireReason) -> Vec<Retired> {
     let matches: Vec<viz.contract.Target> = []
-    for t in p.active.items_view() {
-        if scope.includes(t) { matches.push(t) }
-    }
-    for t in p.idle_targets.items_view() {
-        if scope.includes(t) { matches.push(t) }
-    }
-    for t in p.bg_targets.items_view() {
-        if scope.includes(t) { matches.push(t) }
-    }
+    for t in p.active.items_view() { if scope.includes(t) { matches.push(t) } }
+    for t in p.idle_targets.items_view() { if scope.includes(t) { matches.push(t) } }
+    for t in p.bg_targets.items_view() { if scope.includes(t) { matches.push(t) } }
     let stale_outputs: Vec<viz.contract.Target> = []
-    for t in p.outputs.keys_view() {
-        if scope.includes(t) { stale_outputs.push(t) }
-    }
+    for t in p.outputs.keys_view() { if scope.includes(t) { stale_outputs.push(t) } }
     matches.sort_by(compare_targets)
     let retired: Vec<Retired> = []
     for t in matches {
-        if p.retire(t, reason) is .Some(r) {
-            retired.push(r)
-        }
+        if p.retire(t, reason) is .Some(r) { retired.push(r) }
     }
-    for t in stale_outputs {
-        evict_target_output(mut p, t)
-    }
+    for t in stale_outputs { evict_target_output(mut p, t) }
     retired
 }
 
@@ -434,8 +341,7 @@ pub fn WarmPool.push_warm_output(mut p: WarmPool, target: viz.contract.Target, t
     let existing = p.outputs.remove(target) ?? ""
     existing.push(text)
     if existing.len() > viz.contract.MAX_OUTPUT {
-        let end = existing.floor_char_boundary(viz.contract.MAX_OUTPUT)
-        existing = existing[0..end].clone()
+        existing = existing[0..existing.floor_char_boundary(viz.contract.MAX_OUTPUT)].clone()
     }
     p.outputs.insert(target, move existing)
 }

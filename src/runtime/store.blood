@@ -63,7 +63,7 @@ priv fn verify_catalog(catalog: view viz.contract.Catalog) needs { sql.Db } fail
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1, name: "viz_relational_v3", up: SCHEMA }]
+    [sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }]
 }
 
 priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {

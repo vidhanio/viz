@@ -1,0 +1,124 @@
+namespace viz.runtime
+
+priv fn valid_discovered_name(text: str) -> bool {
+    !text.trim().is_empty() && text.len() <= viz.contract.MAX_AGENT_NAME && !text.contains("\0")
+}
+
+priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>, limit: u64) {
+    if !opts_val.is_array() { return }
+    for i in 0..opts_val.len() {
+        if out.len() >= limit { return }
+        let .Some(entry) = opts_val.at_view(i) else { continue }
+        if !entry.is_object() { continue }
+        if entry.get_view("options") is .Some(nested) && nested.is_array() {
+            push_option_values(nested, mut out, limit)
+            continue
+        }
+        let raw: Option<str> = match entry.get_view("value") {
+            .Some(v) => v.as_str()
+            .None => match entry.get_view("id") {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+        }
+        let .Some(text) = raw else { continue }
+        if !valid_discovered_name(text) { continue }
+        if !out.contains(text) {
+            out.push(text)
+        }
+    }
+}
+
+priv struct DiscoveredOption {
+    priv is_model: bool
+    priv values: Vec<str>
+    priv current: Option<str>
+}
+
+priv fn extract_config_options(options: [std.json.Value]) -> Vec<DiscoveredOption> {
+    let out: Vec<DiscoveredOption> = []
+    for opt in options {
+        if !opt.is_object() { continue }
+        let category = if opt.get_view("category") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let id = if opt.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let is_model = category == "model" || id == "model"
+        let is_effort = category == "thought_level" || category == "effort" || id == "effort"
+        if !is_model && !is_effort { continue }
+        let values: Vec<str> = []
+        let limit = if is_model { viz.contract.MAX_MODELS } else { viz.contract.MAX_EFFORTS }
+        if opt.get_view("options") is .Some(arr) {
+            push_option_values(arr, mut values, limit)
+        }
+        let current: Option<str> = if opt.get_view("currentValue") is .Some(v) { v.as_str() } else { .None }
+        out.push(DiscoveredOption { is_model, values, current })
+    }
+    out
+}
+
+priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value]) -> Option<viz.contract.HarnessSpec> {
+    let next = spec.clone()
+    let changed = false
+    if next.acp_version != .Some(version) {
+        next.acp_version = .Some(version)
+        changed = true
+    }
+    for opt in extract_config_options(options) {
+        if opt.is_model {
+            for val in opt.values {
+                let mn = viz.contract.ModelName { value: val.clone() }
+                if !next.models.contains(mn) && next.models.len() < viz.contract.MAX_MODELS {
+                    next.models.push(mn)
+                    changed = true
+                }
+            }
+            if next.default_model.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
+                let mn = viz.contract.ModelName { value: cur.clone() }
+                if next.models.contains(mn) {
+                    next.default_model = .Some(mn)
+                    changed = true
+                }
+            }
+        } else {
+            for val in opt.values {
+                let en = viz.contract.EffortLevel { value: val.clone() }
+                if !next.efforts.contains(en) && next.efforts.len() < viz.contract.MAX_EFFORTS {
+                    next.efforts.push(en)
+                    changed = true
+                }
+            }
+            if next.default_effort.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
+                let en = viz.contract.EffortLevel { value: cur.clone() }
+                if next.efforts.contains(en) {
+                    next.default_effort = .Some(en)
+                    changed = true
+                }
+            }
+        }
+    }
+    if !changed { return .None }
+    next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
+    .Some(next)
+}
+
+fn Runtime.record_discovered_version(mut r: Runtime, target: viz.contract.Target, version: u64, options: [std.json.Value]) {
+    let updated: Option<viz.contract.HarnessSpec> = {
+        let s = r.snapshot_view()
+        let sel = for t in s.catalog.threads {
+            if t.target == target { break t.next_selection.clone() }
+        } else {
+            viz.contract.AgentSelection {}
+        }
+        if s.agents.effective_harness(sel) is .Some(name) {
+            if s.agents.find_harness(name) is .Some(spec) {
+                merge_discovered_harness(spec, version, options)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    }
+    if updated is .Some(spec) {
+        let _ = r.store.state.sync_discovery(spec)
+    }
+}
