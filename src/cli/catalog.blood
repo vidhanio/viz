@@ -27,36 +27,140 @@ priv struct Removal {
     priv effect: str
 }
 
-priv fn describe(c: viz.client.Client, project_id: u64, thread_id: u64, as_project: bool, removal: bool) -> str {
-    let scope = viz.client.destination(project_id, thread_id)
-    let projects: Vec<Project> = []
-    let threads: Vec<Thread> = []
-    let catalog = c.snapshot().catalog
-    if as_project {
-        for p in catalog.projects {
-            if scope.project.value != 0 && scope.project != p.id { continue }
-            projects.push(Project { project: p.id.value, lead: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() })
-        }
-    }
-    if !as_project || removal {
-        for t in catalog.threads {
-            if scope.project.value != 0 && !scope.includes(t.target) { continue }
-            threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
-                parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
-        }
-    }
-    if removal {
-        return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations: threads,
-            effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
-    }
-    if as_project { return std.json.encode(projects) }
-    std.json.encode(threads)
+@derive(Copy, std.Json)
+priv struct CreatedRef {
+    priv project: u64
+    priv thread: u64
 }
 
-priv fn delete_target(key: str, confirm: Option<str>, as_project: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+priv fn project_records(c: viz.client.Client, project_id: u64) -> Vec<Project> {
+    let projects: Vec<Project> = []
+    for p in c.snapshot().catalog.projects {
+        if project_id != 0 && project_id != p.id.value { continue }
+        projects.push(Project { project: p.id.value, lead: p.id.value, name: p.name.clone(), cwd: p.cwd.clone() })
+    }
+    projects
+}
+
+priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) -> Vec<Thread> {
+    let scope = viz.client.destination(project_id, thread_id)
+    let threads: Vec<Thread> = []
+    let catalog = c.snapshot().catalog
+    for t in catalog.threads {
+        if project_id != 0 && !scope.includes(t.target) { continue }
+        threads.push(Thread { project: t.target.project.value, thread: t.target.thread.value,
+            parent: t.parent, title: t.title.clone(), archived: t.archived, cwd: catalog.directory(t.target), inherits: t.cwd.is_empty() })
+    }
+    threads
+}
+
+priv fn project_name_of(c: viz.client.Client, id: u64) -> str {
+    for p in c.snapshot().catalog.projects {
+        if p.id.value == id { return p.name.clone() }
+    }
+    "$id"
+}
+
+priv fn describe_json(c: viz.client.Client, project_id: u64, thread_id: u64, as_project: bool, removal: bool) -> str {
+    let scope = viz.client.destination(project_id, thread_id)
+    if removal {
+        let projects = if as_project { project_records(c, project_id) } else { [] }
+        let conversations = thread_records(c, project_id, thread_id)
+        return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations,
+            effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
+    }
+    if as_project { return std.json.encode(project_records(c, project_id)) }
+    std.json.encode(thread_records(c, project_id, thread_id))
+}
+
+priv fn write_projects(c: viz.client.Client, project_id: u64, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${describe_json(c, project_id, 0, true, false)}\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    for p in project_records(c, project_id) {
+        out.write_str("${p.project}  ${p.name}  ${p.cwd}\n")?
+    }
+    out.finish()?
+}
+
+priv fn write_thread_row(mut out: std.io.StdoutWriter, c: viz.client.Client, t: Thread, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for _ in 0..depth { out.write_str("  ")? }
+    let proj = project_name_of(c, t.project)
+    let state = if t.archived { " [archived]" } else { "" }
+    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$state\n")?
+}
+
+priv fn write_tree_branch(mut out: std.io.StdoutWriter, c: viz.client.Client, threads: Vec<Thread>, parent_id: u64, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for t in threads {
+        if t.parent != parent_id { continue }
+        write_thread_row(mut out, c, t, depth)?
+        write_tree_branch(mut out, c, threads, t.thread, depth + 1)?
+    }
+}
+
+priv fn write_threads(c: viz.client.Client, project_id: u64, thread_id: u64, tree: bool, include_archived: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, false, false)}\n")?
+        return
+    }
+    let threads = thread_records(c, project_id, thread_id)
+    let visible = if include_archived {
+        threads
+    } else {
+        threads.filter { t => !t.archived }
+    }
+    let out = std.io.StdoutWriter.new()
+    if tree {
+        for t in visible {
+            let has_parent = false
+            if t.parent != 0 {
+                for other in visible {
+                    if other.thread == t.parent { has_parent = true; break }
+                }
+            }
+            if !has_parent {
+                write_thread_row(mut out, c, t, 0)?
+                write_tree_branch(mut out, c, visible, t.thread, 1)?
+            }
+        }
+    } else {
+        for t in visible {
+            write_thread_row(mut out, c, t, 0)?
+        }
+    }
+    out.finish()?
+}
+
+priv fn write_removal_preview(c: viz.client.Client, project_id: u64, thread_id: u64, as_project: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, as_project, true)}\n")?
+        return
+    }
+    let scope = viz.client.destination(project_id, thread_id)
+    let confirm = c.review_key(scope)
+    let out = std.io.StdoutWriter.new()
+    if as_project {
+        for p in project_records(c, project_id) {
+            out.write_str("project ${p.project} (${p.name})  ${p.cwd}\n")?
+        }
+    }
+    for t in thread_records(c, project_id, thread_id) {
+        let state = if t.archived { " [archived]" } else { "" }
+        out.write_str("thread ${t.thread} (${t.title})$state\n")?
+    }
+    out.write_str("Effect: Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories.\n")?
+    let kind = if as_project { "project" } else { "thread" }
+    let target_num = if as_project { project_id } else { thread_id }
+    out.write_str("Confirm: viz $kind delete $target_num --confirm $confirm\n")?
+    out.finish()?
+}
+
+priv fn delete_target(key: str, confirm: Option<str>, as_project: bool, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key, as_project)?
     let .Some(token) = confirm else {
-        std.sys.Stdio.write_out("${describe(c, t.project.value, t.thread.value, as_project, true)}\n")?
+        write_removal_preview(c, t.project.value, t.thread.value, as_project, json)?
         return
     }
     if token != c.review_key(t) { fail .Refused }
@@ -64,60 +168,125 @@ priv fn delete_target(key: str, confirm: Option<str>, as_project: bool, mut link
     link.perform(mut c, cmd)?
 }
 
+priv fn create_thread_target(
+    project: Option<str>,
+    title: Option<str>,
+    parent: Option<str>,
+    id: Option<str>,
+    mut link: viz.connection.Connection,
+    mut c: viz.client.Client,
+) -> (u64, u64) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
+    let project_key = project ?? "1"
+    let p = c.locate(project_key, true)?
+    let thread_id: u64 = if id is .Some(raw) { number(raw)? } else { 0 }
+    let parent_id: u64 = if parent is .Some(parent_key) { c.locate(parent_key)?.thread.value } else { 0 }
+    let resolved_title = match title {
+        .Some(text) => {
+            if text.is_empty() { fail .Refused }
+            text
+        }
+        .None => ""
+    }
+    let cmd = c.start(viz.client.destination(p.project.value, thread_id), resolved_title, parent_id)
+    link.perform(mut c, cmd)?
+    let _ = link.refresh(mut c)?
+    let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
+    (created.project.value, created.thread.value)
+}
+
+fn list_command(args: ListArgs, mut c: viz.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+    let project_id: u64 = match args.project {
+        .Some(key) => c.locate(key, true)?.project.value
+        .None => 0
+    }
+    write_threads(c, project_id, 0, args.tree, args.include_archived, args.json)?
+}
+
+fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let prompt = read_prompt(args.prompt)?
+    let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, args.id, mut link, mut c)?
+    let created = viz.client.destination(project_id, thread_id)
+    let cmd = c.send(created, prompt)
+    link.perform(mut c, cmd)?
+    if args.detach {
+        if args.json {
+            let encoded = std.json.encode(CreatedRef { project: project_id, thread: thread_id })
+            std.sys.Stdio.write_out("$encoded\n")?
+        } else {
+            std.sys.Stdio.write_out("$thread_id\n")?
+        }
+        return 0
+    }
+    let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
+    follow_sent(project_id, thread_id, turn, args.json, mut link, mut c)?
+}
+
 fn project_command(action: ProjectAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List => std.sys.Stdio.write_out("${describe(c, 0, 0, true, false)}\n")?
-        .Show { project } => {
+        .List { json } => write_projects(c, 0, json)?
+        .Show { project, json } => {
             let scope = c.locate(project, true)?
-            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, true, false)}\n")?
+            write_projects(c, scope.project.value, json)?
         }
-        .Create { id, name, directory } => {
-            let n = number(id)?
-            let cmd = c.new_project(n, name, directory)
+        .Create { dir, id, json, name } => {
+            let n: u64 = if id is .Some(raw) { number(raw)? } else { 0 }
+            let cmd = c.new_project(n, name, dir)
             link.perform(mut c, cmd)?
-            std.sys.Stdio.write_out("$n\n")?
+            let _ = link.refresh(mut c)?
+            let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
+            if json {
+                let encoded = std.json.encode(Project { project: created.project.value, lead: created.project.value, name: name.clone(), cwd: dir.clone() })
+                std.sys.Stdio.write_out("$encoded\n")?
+            } else {
+                std.sys.Stdio.write_out("${created.project.value}\n")?
+            }
         }
         .Rename { project, name } => {
             let t = c.locate(project, true)?
             let cmd = c.rename(t, name)
             link.perform(mut c, cmd)?
         }
-        .Move { project, directory } => {
+        .Move { dir, project } => {
             let t = c.locate(project, true)?
-            let cmd = c.relocate(t, directory)
+            let cmd = c.relocate(t, dir)
             link.perform(mut c, cmd)?
         }
-        .Delete { project, confirm } => delete_target(project, confirm, true, mut link, mut c)?
+        .Delete { project, confirm, json } => delete_target(project, confirm, true, json, mut link, mut c)?
     }
 }
 
 fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List => std.sys.Stdio.write_out("${describe(c, 0, 0, false, false)}\n")?
-        .Show { thread } => {
+        .List { project, tree, json } => {
+            let project_id: u64 = match project {
+                .Some(key) => c.locate(key, true)?.project.value
+                .None => 0
+            }
+            write_threads(c, project_id, 0, tree, true, json)?
+        }
+        .Show { thread, json } => {
             let scope = c.locate(thread, false)?
-            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, false, false)}\n")?
+            write_threads(c, scope.project.value, scope.thread.value, false, true, json)?
         }
-        .Tree { project } => {
-            let scope = c.locate(project, true)?
-            std.sys.Stdio.write_out("${describe(c, scope.project.value, scope.thread.value, false, false)}\n")?
-        }
-        .Start { id, project, title, parent } => {
-            let n = number(id)?
-            let p = c.locate(project, true)?
-            let parent_id: u64 = if parent is .Some(parent_key) { c.locate(parent_key)?.thread.value } else { 0 }
-            let cmd = c.start(viz.client.destination(p.project.value, n), title, parent_id)
-            link.perform(mut c, cmd)?
-            std.sys.Stdio.write_out("$n\n")?
+        .Create { project, parent, id, json, title } => {
+            let (project_id, thread_id) = create_thread_target(project, title, parent, id, mut link, mut c)?
+            if json {
+                let items = thread_records(c, project_id, thread_id)
+                if items.is_empty() { fail .Lost }
+                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+            } else {
+                std.sys.Stdio.write_out("$thread_id\n")?
+            }
         }
         .Rename { thread, title } => {
             let t = c.locate(thread)?
             let cmd = c.rename(t, title)
             link.perform(mut c, cmd)?
         }
-        .Move { thread, directory } => {
+        .Move { dir, inherit, thread } => {
             let t = c.locate(thread)?
-            let cmd = c.relocate(t, if directory == "inherit" { "" } else { directory })
+            let cwd = if inherit { "" } else { dir ?? "" }
+            let cmd = c.relocate(t, cwd)
             link.perform(mut c, cmd)?
         }
         .Archive { thread } => {
@@ -130,6 +299,6 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
             let cmd = c.restore(t)
             link.perform(mut c, cmd)?
         }
-        .Delete { thread, confirm } => delete_target(thread, confirm, false, mut link, mut c)?
+        .Delete { thread, confirm, json } => delete_target(thread, confirm, false, json, mut link, mut c)?
     }
 }

@@ -94,23 +94,23 @@ the local executable and the scripted harness. Run the block in Bash.
   until test -S "$VIZ_STATE/viz.sock"; do kill -0 "$server"; sleep 0.01; done
   v=target/bin/viz
   mkdir "$scratch/first" "$scratch/second"
-  "$v" project create 2 Atlas "$scratch/first"
-  "$v" thread start 10 Atlas Parent
-  "$v" thread start 11 Atlas Child Parent
+  "$v" project create Atlas --dir "$scratch/first"
+  "$v" thread create Parent --project Atlas
+  "$v" thread create Child --project Atlas --parent Parent
   "$v" send Child "first question"
-  "$v" project move Atlas "$scratch/second"
-  "$v" thread tree Atlas
+  "$v" project move Atlas --dir "$scratch/second"
+  "$v" list --project Atlas --tree
   "$v" thread archive Child
   "$v" thread restore Child
   "$v" send Child hold --detach
-  until "$v" history Child | grep -Fq '[running]'; do sleep 0.01; done
-  "$v" page Child latest 3
-  "$v" page Child before 4 3
-  "$v" search question thread Child
-  "$v" page Child at 1 3
+  until "$v" show Child | grep -Fq '[running]'; do sleep 0.01; done
+  "$v" show Child --limit 3 --json
+  "$v" show Child --before 4 --limit 3
+  "$v" search question --thread Child
+  "$v" show Child --at 1 --limit 3 --json
   "$v" stop Child
-  until "$v" history Child | grep -Fq '[cancelled]'; do sleep 0.01; done
-  "$v" history Child
+  until "$v" show Child | grep -Fq '[cancelled]'; do sleep 0.01; done
+  "$v" show Child
   "$v" project delete Atlas  # Preview only
 )
 ```
@@ -139,34 +139,36 @@ state. There is no automatic migration or reset.
 
 ## CLI reference
 
-Run `viz --help` for all argument forms. Commands below follow `viz`.
-Choose fresh positive decimal IDs when creating a project or thread. Each project
-number permanently identifies its one lead. Thread numbers are global within
-the store. Neither kind of number can be reused after deletion. Project 1,
-initially named `local`, starts in the server's first working directory.
-Targets accept an ID or exact case-sensitive name. Names and titles must be
-nonblank, nonnumeric and at most 128 UTF-8 bytes. Duplicate names are allowed.
-A lookup includes archived threads and refuses multiple matches. A command
-addresses the number resolved from that snapshot, even if a name later changes.
+Run `viz --help` for all argument forms, examples and exit codes. Commands below
+follow `viz`. The server assigns positive decimal IDs automatically for new
+projects and threads; pass `--id ID` when you need a specific unused number.
+Each project number permanently identifies its one lead. Thread numbers are
+global within the store. Neither kind of number can be reused after deletion.
+Project 1, initially named `local`, starts in the server's first working
+directory. Targets accept an ID or exact case-sensitive name. Names and titles
+must be nonblank, nonnumeric and at most 128 UTF-8 bytes. Duplicate names are
+allowed. A lookup includes archived threads and refuses multiple matches. A
+command addresses the number resolved from that snapshot, even if a name later
+changes. Commands print human-readable output by default; pass `--json` for
+structured machine output. Stdout carries data only; stderr carries diagnostics.
 
 | Command | Standard output and effect |
 | --- | --- |
-| `project create ID NAME DIRECTORY` | Print the new project number. |
-| `project list`, `project show PROJECT` | JSON array of project, lead, name and working directory. |
-| `project rename PROJECT NAME`, `project move PROJECT DIRECTORY` | Update the name or working directory silently. |
-| `thread start ID PROJECT TITLE [PARENT]` | Print the new thread number. Its optional parent must already belong to this project. |
-| `create ID` | Start a numbered thread in project 1 and print the number. |
-| `thread list`, `thread show THREAD`, `thread tree PROJECT` | JSON array in creation order with project, thread, title, parent (zero for roots), archived, cwd and inherits. Parents precede children. |
-| `thread rename THREAD TITLE`, `thread move THREAD DIRECTORY` | Change title or override the working directory silently. Use `inherit` to return to the project directory. |
-| `thread archive THREAD`, `thread restore THREAD` | Change state silently. Archived threads remain readable and searchable. Restore before sending. |
-| `thread delete THREAD`, `project delete PROJECT` | Preview the removal in JSON. Append `--confirm KEY` with the returned `confirm` value to apply silently. |
-| `send THREAD [PROMPT] [--stdin] [--detach]` | Stream new answer bytes followed by a newline on completion. Pass `--stdin` instead of `PROMPT` to read UTF-8 stdin. With `--detach`, exit silently after durable acceptance. Ctrl-C also leaves work running. |
+| `run [PROMPT \| -] [--project PROJECT] [--title TITLE] [--parent THREAD] [--id ID] [--stdin] [--detach] [--json]` | Create a thread (auto-assigned ID unless `--id`, project defaults to `1`/`local`, title to `Thread <id>`) and send the prompt in one step. Pass `-` or `--stdin` to read UTF-8 stdin. With `--detach`, print the new thread ID (or JSON `{"project":...,"thread":...}`) after durable acceptance. Without `--detach`, stream answer bytes followed by a newline (or a JSON result object with `--json`). |
+| `send THREAD [PROMPT \| -] [--stdin] [--detach]` | Stream new answer bytes followed by a newline on completion. Pass `-` or `--stdin` instead of `PROMPT` to read UTF-8 stdin. With `--detach`, exit silently after durable acceptance. Ctrl-C also leaves work running. |
 | `stop THREAD` | Silently request cancellation of the observed running turn. A completion can win the race. |
-| `history THREAD` | Print prompts, output, statuses and diagnostics through the last entry observed at the start. |
-| `page THREAD latest LIMIT` | JSON array of the latest entries, oldest first. |
-| `page THREAD before ENTRY LIMIT`, `page THREAD after ENTRY LIMIT` | Read strictly before the first or after the last entry on the current page, oldest first. |
-| `page THREAD at ENTRY LIMIT` | Start at the selected entry, including a search match. |
-| `search TERM [thread THREAD or project PROJECT] [before CURSOR LIMIT]` | JSON matches across all conversations or the specified scope, newest first. Use the last result's cursor to continue. Zero starts a fresh search. |
+| `show THREAD [--before ENTRY \| --after ENTRY \| --at ENTRY \| --turn TURN] [--limit N] [--json]` | Read the full readable transcript (default) or a bounded page (oldest first; default limit 48 for latest JSON, 24 with a cursor flag). With `--json`, emit a JSON array of entries. |
+| `search TERM [--thread THREAD \| --project PROJECT] [--before CURSOR] [--limit N] [--json]` | Search all conversations or the specified scope, newest first. Use the last result's cursor with `--before` to continue (`0` starts fresh). |
+| `list [--project PROJECT] [--tree] [--archived] [--json]` | List threads as a readable table or indented tree (`--tree`). Human output hides archived threads unless `--archived` is passed; `--json` always emits all threads in scope in creation/parent-first order. |
+| `project create NAME --dir PATH [--id ID] [--json]` | Create a project (auto-assigned ID unless `--id`) and print the new project number (or JSON object with `--json`). |
+| `project list [--json]`, `project show PROJECT [--json]` | List or inspect projects. `--json` emits a JSON array of `project`, `lead`, `name` and `cwd`. |
+| `project rename PROJECT NAME`, `project move PROJECT --dir PATH` | Update the name or working directory silently. |
+| `project delete PROJECT [--confirm KEY] [--json]` | Print a human summary with the confirmation command (or JSON preview with `--json`). Pass `--confirm KEY` to apply silently. |
+| `thread create [TITLE] [--project PROJECT] [--parent THREAD] [--id ID] [--json]` | Create a thread (auto-assigned ID unless `--id`, project defaults to `1`/`local`, title to `Thread <id>` if omitted) and print the new thread number (or JSON object with `--json`). |
+| `thread list [--project PROJECT] [--tree] [--json]`, `thread show THREAD [--json]` | List or inspect threads (including archived) with `project`, `thread`, `title`, `parent`, `archived`, `cwd` and `inherits`. |
+| `thread rename THREAD TITLE`, `thread move THREAD [--dir PATH \| --inherit]` | Change title, override the working directory (`--dir`), or return to the project directory (`--inherit`). |
+| `thread archive THREAD`, `thread restore THREAD` | Change state silently. Archived threads remain readable and searchable. Restore before sending. |
+| `thread delete THREAD [--confirm KEY] [--json]` | Preview removal (human summary or JSON with `--json`). Pass `--confirm KEY` to apply silently. |
 | `completions SHELL` | Print a shell completion script for `bash`, `zsh`, or `fish`. |
 
 **Moves and removal.** Directories must already exist and be absolute paths

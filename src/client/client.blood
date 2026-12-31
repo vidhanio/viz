@@ -14,6 +14,7 @@ pub struct Client {
     priv sequence: u64 = 0
     priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
+    priv allocated_targets: Map<viz.contract.Operation, viz.contract.Target> = Map.new()
     priv connected: bool = true
     priv resync: bool = true
     priv latest: u64 = 0
@@ -58,6 +59,10 @@ pub fn Client.outcome(c: Client, id: viz.contract.Operation) -> Outcome {
     c.resolved.lookup(id) ?? .Unknown
 }
 
+pub fn Client.allocated(c: Client, id: viz.contract.Operation) -> Option<viz.contract.Target> {
+    c.allocated_targets.lookup(id)
+}
+
 priv fn Client.resolve(mut c: Client, id: viz.contract.Operation, outcome: Outcome) {
     let _ = c.outstanding.remove(id)
     c.resolved.insert(id, outcome)
@@ -71,6 +76,9 @@ pub fn Client.receive(mut c: Client, reply: viz.contract.Reply) {
     match reply.result {
         .Accepted(revision) => {
             c.latest = std.num.max(c.latest, revision)
+            if reply.allocated is .Some(t) {
+                c.allocated_targets.insert(id, t)
+            }
             c.resolve(id, .Accepted(revision))
         }
         .Refused(reason) => c.resolve(id, .Refused(reason))

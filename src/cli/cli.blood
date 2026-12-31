@@ -7,38 +7,37 @@ fn number(text: str) -> u64 fails { NotFound } {
     value
 }
 
+priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+    match prompt {
+        .Stdin => {
+            let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
+            let .Some(read) = value else { fail .Refused }
+            if read.is_empty() { fail .Refused }
+            read
+        }
+        .Text(value) => value.clone()
+    }
+}
+
 priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let _ = link.exchange(mut client)?
     let _ = link.refresh(mut client)?
     match command {
-        .Project(action) => project_command(action, mut link, mut client)?
-        .Thread(action) => thread_command(action, mut link, mut client)?
-        .Create { id } => {
-            let n = number(id)?
-            let cmd = client.create(viz.client.thread(n))
-            link.perform(mut client, cmd)?
-            std.sys.Stdio.write_out("$n\n")?
+        .Run(args) => return run_command(args, mut link, mut client)?
+        .Send { thread, prompt, detach } => {
+            let text = read_prompt(prompt)?
+            return follow(thread, text, detach, mut link, mut client)?
         }
         .Stop { thread } => {
             let t = client.locate(thread)?
             let .Ok(cmd) = try client.stop(t) else { fail .Refused }
             link.perform(mut client, cmd)?
         }
-        .History { thread } => history(thread, mut link, mut client)?
-        .Page(args) => page_command(args, mut link, mut client)?
+        .Show(args) => show_command(args, mut link, mut client)?
         .Search(args) => search_command(args, mut link, mut client)?
-        .Send { thread, prompt, detach } => {
-            let text = match prompt {
-                .Stdin => {
-                    let value: Option<str> = try std.sys.Stdio.read_all_bytes(1025)?.to_str()
-                    let .Some(read) = value else { fail .Refused }
-                    if read.is_empty() { fail .Refused }
-                    read
-                }
-                .Text(value) => value
-            }
-            return follow(thread, text, detach, mut link, mut client)?
-        }
+        .List(args) => list_command(args, mut client)?
+        .Project(action) => project_command(action, mut link, mut client)?
+        .Thread(action) => thread_command(action, mut link, mut client)?
     }
     0
 }

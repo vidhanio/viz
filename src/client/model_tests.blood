@@ -88,3 +88,18 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
     }
     rt.assert_all()
 }
+
+test "client records server-assigned target only on accepted matching replies" {
+    let c = local(7)
+    let cmd = c.create(thread(0))
+    assert(c.allocated(cmd.id) == .None)
+    let assigned = thread(12)
+    c.receive(viz.contract.Reply { allocated: .Some(assigned), command: cmd.clone(), result: .Accepted(1) })
+    assert(c.outcome(cmd.id) == .Accepted(1))
+    assert(c.allocated(cmd.id) == .Some(assigned))
+
+    let refused = c.new_project(0, "bad", "relative")
+    c.receive(viz.contract.Reply { allocated: .Some(destination(9, 0)), command: refused.clone(), result: .Refused(.Invalid) })
+    assert(c.outcome(refused.id) == .Refused(.Invalid))
+    assert(c.allocated(refused.id) == .None)
+}

@@ -56,11 +56,11 @@ def exercise(root, version):
             assert not result.stderr, (args, result)
         return result.stdout
 
-    def data(*args):
-        return json.loads(cli(*args))
+    def data(*args, stdin=None):
+        return json.loads(cli(*args, stdin=stdin))
 
     def confirm(kind, key, status=0):
-        preview = data(kind, "delete", key)
+        preview = data(kind, "delete", key, "--json")
         cli(kind, "delete", key, "--confirm", preview["confirm"], status=status)
 
     def last_directory():
@@ -71,13 +71,13 @@ def exercise(root, version):
                           stdout=sp.PIPE, stderr=sp.PIPE)
         clients.append(client)
         assert select.select([client.stdout], [], [], 5)[0], "no incremental output"
-        data = os.read(client.stdout.fileno(), 64)
-        assert data == b"started", (data, client.communicate(timeout=1))
+        chunk = os.read(client.stdout.fileno(), 64)
+        assert chunk == b"started", (chunk, client.communicate(timeout=1))
         assert client.poll() is None
         return client
 
-    def history(thread, contains):
-        until(lambda: contains in cli("history", thread), (thread, contains))
+    def show_contains(thread, contains):
+        until(lambda: contains in cli("show", thread), (thread, contains))
 
     def start():
         return sp.Popen([viz, "server", "run"], cwd=root, env=env)
@@ -102,10 +102,14 @@ def exercise(root, version):
     server = start()
     try:
         until(sock.exists, "server socket")
-        assert cli("create", "1") == "1\n"
-        cli("create", "1", status=3)
-        cli("history", "2", status=3)
-        cli("create", "2")
+        # Server-assigned IDs with optional explicit --id.
+        assert cli("thread", "create") == "1\n"
+        t1, = data("thread", "show", "1", "--json")
+        assert t1["title"] == "Thread 1"
+        cli("thread", "create", "--id", "1", status=3)
+        cli("show", "2", status=3)
+        # Explicit --id advances server counter; next auto ID skips it.
+        assert cli("thread", "create", "--id", "2") == "2\n"
         # discover-available-agents. The child reports its actual handshake.
         assert cli("send", "1", "protocol") == f"started v{version} new\n"
         first = follow("1")
@@ -115,11 +119,11 @@ def exercise(root, version):
         for prompt, expected in (("events", "events"), ("permission", "cancelled"),
                                  ("form", "decline"), ("url", "decline")):
             assert cli("send", "2", prompt) == f"started {expected}\n"
-        assert "private" not in cli("history", "2")
-        assert "[running]" in cli("history", "1")
+        assert "private" not in cli("show", "2")
+        assert "[running]" in cli("show", "1")
         cli("stop", "1")
         assert first.wait(timeout=5) == 5
-        assert "[cancelled]" in cli("history", "1")
+        assert "[cancelled]" in cli("show", "1")
         assert cli("send", "1", "again") == "started again\n"
         assert alive(pid) and len(children()) == 2
         cli("stop", "1", status=3)
@@ -128,30 +132,37 @@ def exercise(root, version):
         reader = follow("1")
         reader.kill()
         reader.wait()
-        assert "[running]" in cli("history", "1") and alive(pid)
+        assert "[running]" in cli("show", "1") and alive(pid)
         cli("stop", "1")
-        history("1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")
+        show_contains("1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")
         # Fence delivery behind another turn until the submitter has exited.
         blocker = follow("2")
         cli("send", "2", "detached", "--detach")
-        assert "> detached\n\n[accepted]" in cli("history", "2")
+        assert "> detached\n\n[accepted]" in cli("show", "2")
         cli("stop", "2")
         assert blocker.wait(timeout=5) == 5
-        history("2", "started detached\n[completed]")
+        show_contains("2", "started detached\n[completed]")
         # find-an-old-turn. A detached stream cannot shift an older page.
-        page = lambda *args: json.loads(cli("page", "1", *args))
-        anchor = page("latest", "3")[0]["entry"]
-        older = page("before", str(anchor), "3")
+        anchor = data("show", "1", "--limit", "3", "--json")[0]["entry"]
+        older = data("show", "1", "--before", str(anchor), "--limit", "3", "--json")
+        # Human-readable bounded page output contains the entries without JSON syntax.
+        older_text = cli("show", "1", "--before", str(anchor), "--limit", "3")
+        assert older_text and not older_text.lstrip().startswith("[{")
         victim = follow("1")
-        assert older == page("before", str(anchor), "3")
+        assert older == data("show", "1", "--before", str(anchor), "--limit", "3", "--json")
         assert [e["entry"] for e in older] == list(range(anchor - 3, anchor))
-        hit, = json.loads(cli("search", "again", "thread", "1"))[:1]
-        assert page("at", str(hit["entry"]), "1")[0] == hit
+        # Human-readable search and JSON search agree.
+        search_human = cli("search", "again", "--thread", "1")
+        assert "#1 " in search_human and "again" in search_human
+        hit, = data("search", "again", "--thread", "1", "--json")[:1]
+        assert data("show", "1", "--at", str(hit["entry"]), "--limit", "1", "--json")[0] == hit
+        turn_entries = data("show", "1", "--turn", str(hit["turn"]), "--json")
+        assert len(turn_entries) == 3 and turn_entries[0]["kind"] == "prompt"
         os.kill(pid, signal.SIGKILL)
         _, diagnostic = victim.communicate(timeout=5)
         assert victim.returncode == 6 and b"signal 9" in diagnostic, diagnostic
         assert not alive(pid), "unreaped child"
-        transcript = cli("history", "1")
+        transcript = cli("show", "1")
         assert "[interrupted]" in transcript and "scripted agent ready" in transcript, transcript
         assert cli("send", "2", "healthy") == "started healthy\n"
         # move-a-project. Record actual child launch directories, including the
@@ -161,115 +172,137 @@ def exercise(root, version):
         new.mkdir()
         source = old / "keep.txt"
         source.write_text("external")
-        cli("project", "create", "2", "draft", str(old))
+        # Auto-assigned project ID (gets 2 since local is 1).
+        created_proj = data("project", "create", "draft", "--dir", str(old), "--json")
+        assert created_proj == {"project": 2, "lead": 2, "name": "draft", "cwd": str(old)}
         cli("project", "rename", "draft", "Atlas")
-        project, = data("project", "show", "Atlas")
+        project, = data("project", "show", "Atlas", "--json")
         assert project["lead"] == 2 and project["cwd"] == str(old)
-        cli("thread", "start", "4", "Atlas", "draft")
+        assert "Atlas" in cli("project", "list") and str(old) in cli("project", "show", "Atlas")
+        # Create threads with explicit --id and auto-assigned IDs.
+        assert cli("thread", "create", "draft", "--project", "Atlas", "--id", "4") == "4\n"
         cli("thread", "rename", "4", "Parent")
-        cli("thread", "start", "5", "Atlas", "Child", "Parent")
-        cli("thread", "start", "6", "local", "wrong", "Parent", status=3)
-        cli("thread", "start", "6", "local", "Child")
+        created_child = data("thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--id", "5", "--json")
+        assert created_child["thread"] == 5 and created_child["parent"] == 4
+        cli("thread", "create", "wrong", "--project", "local", "--parent", "Parent", "--id", "6", status=3)
+        assert cli("thread", "create", "Child", "--project", "local", "--id", "6") == "6\n"
         cli("send", "Child", "ambiguous", status=3)
-        assert data("search", "ambiguous") == []
+        assert data("search", "ambiguous", "--json") == []
         cli("thread", "rename", "6", "Other")
         assert cli("send", "Parent", "Atlas parent") == "started Atlas parent\n"
         assert last_directory() == old
         warm = children()[-1]
-        cli("send", "Child", "--stdin", stdin="Atlas child %_")
+        # Test '-' stdin alias on send.
+        cli("send", "Child", "-", stdin="Atlas child %_")
         assert last_directory() == old
-        before = cli("history", "Child")
+        before = cli("show", "Child")
         for invalid in ("relative", str(source), str(root / "missing")):
-            cli("project", "move", "Atlas", invalid, status=3)
-            assert data("project", "show", "2") == [project]
-        cli("project", "move", "Atlas", str(new))
+            cli("project", "move", "Atlas", "--dir", invalid, status=3)
+            assert data("project", "show", "2", "--json") == [project]
+        cli("project", "move", "Atlas", "--dir", str(new))
         until(lambda: not alive(warm), "worker survived move")
         cli("send", "Parent", "after move")
         assert last_directory() == new
-        assert cli("history", "Child") == before
-        cli("thread", "move", "Parent", str(old))
+        assert cli("show", "Child") == before
+        cli("thread", "move", "Parent", "--dir", str(old))
         cli("send", "Parent", "override")
         assert last_directory() == old
-        cli("thread", "move", "Parent", "inherit")
+        cli("thread", "move", "Parent", "--inherit")
         cli("send", "Parent", "inherited")
         assert last_directory() == new
+        # Tree indentation and --archived filtering on top-level list.
+        tree_text = cli("list", "--project", "Atlas", "--tree")
+        assert "4  Parent" in tree_text and "\n  5  Child" in tree_text
         # restore-a-conversation. Refuse sends while closed, even after restart.
         cli("thread", "archive", "Child")
+        assert "Child" not in cli("list", "--project", "Atlas")
+        assert "Child" in cli("list", "--project", "Atlas", "--archived")
+        assert "[archived]" in cli("list", "--project", "Atlas", "--archived")
         cli("send", "Child", "ignored", status=3)
-        assert cli("history", "5") == before
+        assert cli("show", "5") == before
         cli("send", "2", "hold", "--detach")
-        history("2", "started\n[running]")
+        show_contains("2", "started\n[running]")
     finally:
         shutdown(server)
 
     server = start()
     try:
         until(sock.exists, "restart")
-        assert cli("history", "1") == transcript
-        assert "delivery outcome unknown" in cli("history", "2")
+        assert cli("show", "1") == transcript
+        assert "delivery outcome unknown" in cli("show", "2")
         assert cli("send", "1", "fresh") == "started fresh\n"
         # resume-or-rebuild-context. A v1 load replays a synthetic history chunk.
         method = "load" if version == 1 else "resume"
         assert cli("send", "1", "protocol") == f"started v{version} {method}\n"
-        assert "history" not in cli("history", "1")
-        assert "sessionId" not in cli("page", "1", "latest", "48")
+        assert "history" not in cli("show", "1")
+        assert "sessionId" not in cli("show", "1", "--limit", "48", "--json")
         cli("send", "2", "refuse", status=6)
-        failure = cli("history", "2")
+        failure = cli("show", "2")
         assert "Refused" in failure and "secret" not in failure
-        current, = data("project", "show", "2")
+        current, = data("project", "show", "2", "--json")
         assert current == dict(project, cwd=str(new))
-        parent, child = data("thread", "tree", "Atlas")
+        parent, child = data("list", "--project", "Atlas", "--tree", "--json")
         assert parent["thread"] == child["parent"] == 4
         assert parent["cwd"] == child["cwd"] == str(new) and child["archived"]
-        assert "Atlas parent" in cli("history", "4")
-        assert cli("history", "5") == before
+        assert "Atlas parent" in cli("show", "4")
+        assert cli("show", "5") == before
         cli("thread", "restore", "5")
         cli("send", "Child", "continue")
         assert last_directory() == new
-        assert cli("history", "Child") == before + "> continue\nstarted continue\n[completed]\n"
-        cli("page", "Child", "latest", "49", status=3)
-        hits = data("search", "%_", "project", "Atlas")
+        assert cli("show", "Child") == before + "> continue\nstarted continue\n[completed]\n"
+        cli("show", "Child", "--limit", "49", status=3)
+        hits = data("search", "%_", "--project", "Atlas", "--json")
         assert [h["kind"] for h in hits] == ["assistant", "prompt"]
-        assert data("search", "%_", "before", "0", "1") == hits[:1]
+        assert data("search", "%_", "--before", "0", "--limit", "1", "--json") == hits[:1]
         assert all(h["title"] == "Child" and h["name"] == "Atlas" for h in hits)
-        assert data("search", "%_", "before", str(hits[0]["cursor"]), "1") == hits[1:]
-        assert not data("search", "%_", "thread", "Parent")
-        assert not data("search", "' OR 1=1 --")
-        # delete-with-clear-consequences. Reject a changed scope, a non-leaf
-        # and any target with pending work. Never remove external files.
-        preview = data("project", "delete", "2")
+        assert data("search", "%_", "--before", str(hits[0]["cursor"]), "--limit", "1", "--json") == hits[1:]
+        assert not data("search", "%_", "--thread", "Parent", "--json")
+        assert not data("search", "' OR 1=1 --", "--json")
+        # delete-with-clear-consequences. Human preview includes confirm command.
+        human_preview = cli("project", "delete", "2")
+        assert "project 2 (Atlas)" in human_preview and "viz project delete 2 --confirm " in human_preview
+        preview = data("project", "delete", "2", "--json")
         assert [t["thread"] for t in preview["conversations"]] == [4, 5]
         assert preview["projects"] == [current] and "all files" in preview["effect"]
         confirm("thread", "Parent", status=3)
         cli("send", "5", "hold", "--detach")
-        history("5", "started\n[running]")
+        show_contains("5", "started\n[running]")
         confirm("project", "Atlas", status=3)
         confirm("thread", "5", status=3)
         cli("thread", "archive", "5", status=3)
-        cli("project", "move", "2", str(old), status=3)
+        cli("project", "move", "2", "--dir", str(old), status=3)
         cli("stop", "5")
-        history("5", "[cancelled]")
+        show_contains("5", "[cancelled]")
         cli("project", "delete", "2", "--confirm", preview["confirm"], status=3)
         confirm("thread", "5")
-        assert not data("search", "Atlas child")
-        assert data("thread", "tree", "Atlas") == [parent]
-        cli("thread", "start", "5", "Atlas", "reused", status=3)
-        cli("thread", "start", "7", "Atlas", "new child", "Parent")
+        assert not data("search", "Atlas child", "--json")
+        assert data("thread", "list", "--project", "Atlas", "--tree", "--json") == [parent]
+        cli("thread", "create", "reused", "--project", "Atlas", "--id", "5", status=3)
+        # Auto-assigned thread gets 7 (after max seen 6, skipping deleted 5).
+        assert cli("thread", "create", "new child", "--project", "Atlas", "--parent", "Parent") == "7\n"
         cli("send", "7", "Atlas gone")
         worker = children()[-1]
-        surviving = cli("history", "1")
+        surviving = cli("show", "1")
         confirm("project", "Atlas")
         until(lambda: not alive(worker), "worker survived deletion")
-        cli("history", "4", status=3)
-        cli("thread", "show", "7", status=3)
-        assert not data("search", "Atlas")
+        cli("show", "4", status=3)
+        cli("thread", "show", "7", "--json", status=3)
+        assert not data("search", "Atlas", "--json")
         assert source.read_text() == "external" and new.is_dir()
-        assert cli("history", "1") == surviving
+        assert cli("show", "1") == surviving
+        # viz run creates an auto-assigned thread (8) and sends in one step.
+        run_json = data("run", "one shot", "--json")
+        assert run_json["project"] == 1 and run_json["thread"] == 8
+        assert run_json["status"] == "completed" and run_json["output"] == "started one shot"
+        # viz run - --detach reads prompt from stdin and prints the new thread ID (9).
+        run_detach = data("run", "-", "--detach", "--json", stdin="from stdin")
+        assert run_detach == {"project": 1, "thread": 9}
+        show_contains("9", "started from stdin\n[completed]")
         # A child that exits during negotiation still owns a failure record.
         harness.write_text(f'#!{shutil.which("bash")}\necho "token=PRIVATE" >&2\nexit 23\n')
-        cli("create", "3")
-        cli("send", "3", "fail", status=6)
-        failure = cli("history", "3")
+        assert cli("run", "fail", "--detach") == "10\n"
+        show_contains("10", "[interrupted]")
+        failure = cli("show", "10")
         assert "exit 23" in failure and "[redacted]" in failure and "PRIVATE" not in failure, failure
     finally:
         shutdown(server)
@@ -277,11 +310,13 @@ def exercise(root, version):
     server = start()
     try:
         until(sock.exists, "reopen after deletion")
-        assert cli("history", "1") == surviving
-        assert not data("search", "Atlas")
-        assert [p["project"] for p in data("project", "list")] == [1]
-        assert [t["thread"] for t in data("thread", "list")] == [1, 2, 6, 3]
-        cli("project", "create", "2", "reused", str(old), status=3)
+        assert cli("show", "1") == surviving
+        assert not data("search", "Atlas", "--json")
+        assert [p["project"] for p in data("project", "list", "--json")] == [1]
+        assert [t["thread"] for t in data("list", "--json")] == [1, 2, 6, 8, 9, 10]
+        # Deleted project 2 is never reused (explicit or auto).
+        cli("project", "create", "reused", "--dir", str(old), "--id", "2", status=3)
+        assert cli("project", "create", "fresh", "--dir", str(old)) == "3\n"
     finally:
         shutdown(server)
 

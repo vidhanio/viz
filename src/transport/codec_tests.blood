@@ -81,6 +81,7 @@ test "every request and response variant round-trips" {
     ]
     for result in decisions {
         round_trip(.Answer(.Reply(viz.contract.Reply { command: cmd.clone(), result })))?
+        round_trip(.Answer(.Reply(viz.contract.Reply { allocated: .Some(dest), command: cmd.clone(), result })))?
     }
 
     round_trip(.Answer(.Event(viz.contract.Update { machine, revision: 1, target: dest, turn: .None })))?

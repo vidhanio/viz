@@ -62,6 +62,7 @@ pub enum Decision {
 
 @derive(Eq)
 pub struct Reply {
+    pub allocated: Option<Target> = .None
     pub command: Command
     pub result: Decision
 }

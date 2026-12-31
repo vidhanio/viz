@@ -10,35 +10,48 @@ priv fn check_path(path: str, valid: bool) fails { viz.contract.Refusal } {
     if !valid || !std.path.is_abs_in(.Posix, path) || path.len() > 1024 || path.contains("\0") { fail .Invalid }
 }
 
-fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, valid: bool) -> viz.contract.Catalog fails { viz.contract.Refusal } {
+fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, valid: bool) -> (viz.contract.Target, viz.contract.Catalog) fails { viz.contract.Refusal } {
     let c = s.snapshot.catalog.clone()
-    let id = target.project
     let number = target.thread.value
     let project = number == 0
-    if id.value == 0 { fail .Invalid }
     if edit is .NewProject(name, cwd) {
         if !project { fail .Invalid }
-        if s.projects.contains(id.value) { fail .AlreadyCreated }
+        let id = if target.project.value == 0 {
+            if s.next_project == std.u64.MAX { fail .Capacity }
+            viz.contract.Project { value: s.next_project }
+        } else {
+            if s.projects.contains(target.project.value) { fail .AlreadyCreated }
+            target.project
+        }
         check_name(name)?
         check_path(cwd, valid)?
         if c.projects.len() >= viz.contract.CATALOG_LIMIT { fail .Capacity }
         c.projects.push(viz.contract.Workspace { id, name: name.clone(), cwd: cwd.clone() })
-        return c
+        return (viz.contract.Target { project: id, thread: viz.contract.Thread { value: 0 } }, c)
     }
+    let id = target.project
+    if id.value == 0 { fail .Invalid }
     let exists = false
     for p in c.projects { if p.id == id { exists = true } }
     if !exists { fail .Invalid }
     if edit is .Start(title, parent) {
-        if project { fail .Invalid }
-        if s.threads.contains(number) { fail .AlreadyCreated }
-        check_name(title)?
+        let resolved_number = if number == 0 {
+            if s.next_thread == std.u64.MAX { fail .Capacity }
+            s.next_thread
+        } else {
+            if s.threads.contains(number) { fail .AlreadyCreated }
+            number
+        }
+        let resolved = viz.contract.Target { project: id, thread: viz.contract.Thread { value: resolved_number } }
+        let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
+        check_name(resolved_title)?
         if parent != 0 {
             let dest = viz.contract.Target { project: id, thread: viz.contract.Thread { value: parent } }
             if !s.snapshot.targets.contains(dest) { fail .Invalid }
         }
         if c.threads.len() >= viz.contract.CATALOG_LIMIT { fail .Capacity }
-        c.threads.push(viz.contract.Conversation { target, title: title.clone(), parent })
-        return c
+        c.threads.push(viz.contract.Conversation { target: resolved, title: resolved_title, parent })
+        return (resolved, c)
     }
     if !project && !s.snapshot.targets.contains(target) { fail .UnknownThread }
     if edit is .Delete(_) | .Move(_) | .Archive {
@@ -83,5 +96,5 @@ fn State.edit(s: State, target: viz.contract.Target, edit: viz.contract.Edit, va
             c.threads = c.threads.filter { t => !target.includes(t.target) }
         }
     }
-    c
+    (target, c)
 }

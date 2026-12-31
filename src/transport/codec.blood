@@ -145,7 +145,11 @@ priv fn to_wire(msg: Message) -> WireMessage {
             }
             .Page(WirePage { revision: page.revision, entries })
         }
-        .Answer(.Reply(reply)) => .Reply(WireReply { command: wire_command(reply.command), result: wire_decision(reply.result) })
+        .Answer(.Reply(reply)) => .Reply(WireReply {
+            command: wire_command(reply.command),
+            result: wire_decision(reply.result),
+            allocated: if reply.allocated is .Some(t) { .Some(wire_target(t)) } else { .None },
+        })
         .Answer(.Snapshot(s)) => {
             let turns: Vec<WireTurn> = []
             for t in s.turns { turns.push(wire_turn(t)) }
@@ -183,8 +187,9 @@ priv fn from_wire(move wire: WireMessage) -> Message {
             .Answer(.Page(out))
         }
         .Reply(reply) => {
-            let WireReply { command, result } = move reply
-            .Answer(.Reply(viz.contract.Reply { command: from_command(move command), result: from_decision(result) }))
+            let WireReply { command, result, allocated } = move reply
+            let resolved: Option<viz.contract.Target> = if allocated is .Some(t) { .Some(from_target(t)) } else { .None }
+            .Answer(.Reply(viz.contract.Reply { allocated: resolved, command: from_command(move command), result: from_decision(result) }))
         }
         .Snapshot(s) => {
             let snap = viz.contract.Snapshot { machine: viz.contract.Machine { value: s.machine }, revision: s.revision }

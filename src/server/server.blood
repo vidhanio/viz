@@ -4,6 +4,8 @@ pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
     priv projects: Set<u64> = Set.new()
     priv threads: Set<u64> = Set.new()
+    priv next_project: u64 = 2
+    priv next_thread: u64 = 1
     priv version: u64 = 0
     priv receipts: Map<viz.contract.Operation, viz.contract.Reply> = Map.new()
     priv snapshot: viz.contract.Snapshot
@@ -56,17 +58,32 @@ pub struct Committed {
     pub update: Option<viz.contract.Update>
 }
 
-priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Option<viz.contract.Catalog> fails { viz.contract.Refusal } {
+priv struct Validated {
+    priv target: viz.contract.Target
+    priv allocated: Option<viz.contract.Target> = .None
+    priv catalog: Option<viz.contract.Catalog> = .None
+}
+
+priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Validated fails { viz.contract.Refusal } {
     let s = state.snapshot
     if command.machine != s.machine {
         fail .WrongMachine
     }
     match command.intent {
-        .Create => return .Some(state.edit(command.target, .Start("Thread ${command.target.thread.value}", 0), valid)?)
-        .Edit(edit) => return .Some(state.edit(command.target, edit, valid)?)
+        .Create => {
+            let (resolved, catalog) = state.edit(command.target, .Start("", 0), valid)?
+            return Validated { target: resolved, allocated: .Some(resolved), catalog: .Some(catalog) }
+        }
+        .Edit(edit) => {
+            let (resolved, catalog) = state.edit(command.target, edit, valid)?
+            let allocated: Option<viz.contract.Target> = if edit is .NewProject(_, _) | .Start(_, _) { .Some(resolved) } else { .None }
+            return Validated { target: resolved, allocated, catalog: .Some(catalog) }
+        }
         .Stop(id) => {
             for turn in s.turns {
-                if turn.id == id && turn.target == command.target && turn.status == .Running { return .None }
+                if turn.id == id && turn.target == command.target && turn.status == .Running {
+                    return Validated { target: command.target }
+                }
             }
             fail .NotRunning
         }
@@ -76,7 +93,7 @@ priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Op
             if state.pending_count() >= viz.contract.LIVE_TURNS { fail .Capacity }
         }
     }
-    .None
+    Validated { target: command.target }
 }
 
 pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory_ok: bool = true) -> Plan {
@@ -88,7 +105,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
         let reply = viz.contract.Reply { command: command.clone(), result: .Refused(.OperationConflict) }
         return Plan { version, record: false, reply }
     }
-    let catalog = try { validate(s, command, directory_ok)? } catch {
+    let checked = try { validate(s, command, directory_ok)? } catch {
         reason => {
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
             return Plan { version, record: reason != .Capacity, reply }
@@ -119,8 +136,8 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory
             }
         }
     }
-    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn, catalog, evicted }
-    let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(revision) }
+    let update = viz.contract.Update { machine: command.machine, target: checked.target, revision, turn, catalog: checked.catalog, evicted }
+    let reply = viz.contract.Reply { allocated: checked.allocated, command: command.clone(), result: .Accepted(revision) }
     Plan { version, record: true, reply, update: .Some(update) }
 }
 
@@ -146,7 +163,15 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
         } else if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
             let _ = s.projects.insert(change.target.project.value)
-            let _ = s.threads.insert(change.target.thread.value)
+            if change.target.project.value < std.u64.MAX {
+                s.next_project = std.num.max(s.next_project, change.target.project.value + 1)
+            }
+            if change.target.thread.value != 0 {
+                let _ = s.threads.insert(change.target.thread.value)
+                if change.target.thread.value < std.u64.MAX {
+                    s.next_thread = std.num.max(s.next_thread, change.target.thread.value + 1)
+                }
+            }
         }
     }
     .Some(Committed { reply: plan.reply, update: plan.update })

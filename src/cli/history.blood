@@ -1,5 +1,7 @@
 namespace viz.cli
 
+priv const DEFAULT_PAGE_LIMIT: u64 = 48
+
 @derive(std.Json)
 priv struct Entry {
     priv project: u64
@@ -11,6 +13,16 @@ priv struct Entry {
     priv cursor: u64
     priv kind: str
     priv text: str
+}
+
+@derive(std.Json)
+priv struct RunResult {
+    priv project: u64
+    priv thread: u64
+    priv turn: u64
+    priv status: str
+    priv output: str
+    priv diagnostic: str
 }
 
 priv fn entries(c: viz.client.Client) -> Vec<Entry> {
@@ -32,17 +44,53 @@ priv fn entries(c: viz.client.Client) -> Vec<Entry> {
     result
 }
 
-fn page_command(args: PageArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+priv fn write_transcript(c: viz.client.Client, mut out: std.io.StdoutWriter) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let last: u64 = 0
+    for e in c.reading().entries {
+        match e.kind {
+            .Prompt => out.write_str("> ${e.text}\n")?
+            .Assistant => out.write_str("${e.text}\n")?
+            .State(state) => {
+                let label = match state {
+                    .Accepted => "accepted"
+                    .Running => "running"
+                    .Stopping => "stopping"
+                    .Completed => "completed"
+                    .Cancelled => "cancelled"
+                    .Interrupted => "interrupted"
+                }
+                out.write_str("[$label]\n")?
+                if !e.text.is_empty() { out.write_str("${e.text}\n")? }
+            }
+        }
+        last = e.entry
+    }
+    last
+}
+
+fn show_command(args: ShowArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    if args.mode is .Full {
+        history(args.thread, mut link, mut c)?
+        return
+    }
     let t = c.locate(args.thread)?
-    let limit = number(args.limit)?
-    let query = match args.direction {
-        .Latest => viz.client.page(t, .Before, 0, limit)
-        .Before => viz.client.page(t, .Before, number(args.entry ?? "")?, limit)
-        .After => viz.client.page(t, .After, number(args.entry ?? "")?, limit)
-        .At => viz.client.page(t, .At, number(args.entry ?? "")?, limit)
+    let default_limit: u64 = if args.mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
+    let limit = if args.limit is .Some(raw) { number(raw)? } else { default_limit }
+    let query = match args.mode {
+        .Full | .Latest => viz.client.page(t, .Before, 0, limit)
+        .Before(entry) => viz.client.page(t, .Before, number(entry)?, limit)
+        .After(entry) => viz.client.page(t, .After, number(entry)?, limit)
+        .At(entry) => viz.client.page(t, .At, number(entry)?, limit)
+        .Turn(rev) => viz.client.page(t, .Turn, number(rev)?, limit)
     }
     link.read(mut c, query)?
-    std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+    if args.json {
+        std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    let _ = write_transcript(c, mut out)?
+    out.finish()?
 }
 
 fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
@@ -51,15 +99,22 @@ fn search_command(args: SearchArgs, mut link: viz.connection.Connection, mut c: 
         .Thread(key) => c.locate(key)?
         .Project(key) => c.locate(key, true)?
     }
-    let query = match args.before {
-        .None => viz.client.search(scope, args.term)?
-        .Some(before) => {
-            let cursor: u64 = if before.cursor == "0" { 0 } else { number(before.cursor)? }
-            viz.client.search(scope, args.term, cursor, number(before.limit)?)?
-        }
+    let cursor: u64 = match args.before {
+        .None => 0
+        .Some(raw) => if raw == "0" { 0 } else { number(raw)? }
     }
+    let limit: u64 = if args.limit is .Some(raw) { number(raw)? } else { 24 }
+    let query = viz.client.search(scope, args.term, cursor, limit)?
     link.read(mut c, query)?
-    std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+    if args.json {
+        std.sys.Stdio.write_out("${std.json.encode(entries(c))}\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    for e in entries(c) {
+        out.write_str("[${e.name}/${e.title} #${e.thread} e${e.entry} c${e.cursor} ${e.kind}] ${e.text}\n")?
+    }
+    out.finish()?
 }
 
 // Fix the final entry before walking forward so a busy conversation cannot
@@ -72,37 +127,15 @@ fn history(key: str, mut link: viz.connection.Connection, mut c: viz.client.Clie
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(48, last - cursor)))?
+        link.read(mut c, viz.client.page(t, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
         if c.reading().entries.is_empty() { fail .Lost }
-        for e in c.reading().entries {
-            match e.kind {
-                .Prompt => out.write_str("> ${e.text}\n")?
-                .Assistant => out.write_str("${e.text}\n")?
-                .State(state) => {
-                    let label = match state {
-                        .Accepted => "accepted"
-                        .Running => "running"
-                        .Stopping => "stopping"
-                        .Completed => "completed"
-                        .Cancelled => "cancelled"
-                        .Interrupted => "interrupted"
-                    }
-                    out.write_str("[$label]\n")?
-                    if !e.text.is_empty() { out.write_str("${e.text}\n")? }
-                }
-            }
-            cursor = e.entry
-        }
+        cursor = write_transcript(c, mut out)?
     }
     out.finish()?
 }
 
-fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let t = c.locate(key)?
-    let cmd = c.send(t, prompt)
-    link.perform(mut c, cmd)?
-    if detach { return 0 }
-    let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
+fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
+    let t = viz.client.destination(project_id, thread_id)
     let offset: u64 = 0
     loop {
         if link.refresh(mut c)? == .Idle {
@@ -113,25 +146,47 @@ fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connecti
         let page = c.reading()
         if page.entries.len() != 3 { fail .Lost }
         let output = page.entries[1].text
-        if output.len() > offset {
+        if !json && output.len() > offset {
             std.sys.Stdio.write_out(output[offset..output.len()])?
             offset = output.len()
         }
         match page.entries[2].kind {
             .State(.Accepted) | .State(.Running) | .State(.Stopping) => {}
             .State(.Completed) => {
-                std.sys.Stdio.write_out("\n")?
+                if json {
+                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: "completed", output: output.clone(), diagnostic: page.entries[2].text.clone() })
+                    std.sys.Stdio.write_out("$encoded\n")?
+                } else {
+                    std.sys.Stdio.write_out("\n")?
+                }
                 return 0
             }
             .State(.Cancelled) => {
+                if json {
+                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: "cancelled", output: output.clone(), diagnostic: page.entries[2].text.clone() })
+                    std.sys.Stdio.write_out("$encoded\n")?
+                }
                 std.sys.Stdio.eprintln("turn cancelled")
                 return 5
             }
             .State(.Interrupted) => {
+                if json {
+                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: "interrupted", output: output.clone(), diagnostic: page.entries[2].text.clone() })
+                    std.sys.Stdio.write_out("$encoded\n")?
+                }
                 std.sys.Stdio.eprintln("turn interrupted: ${page.entries[2].text}")
                 return 6
             }
             _ => fail .Lost
         }
     }
+}
+
+fn follow(key: str, prompt: str, detach: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key)?
+    let cmd = c.send(t, prompt)
+    link.perform(mut c, cmd)?
+    if detach { return 0 }
+    let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
+    follow_sent(t.project.value, t.thread.value, turn, false, mut link, mut c)?
 }

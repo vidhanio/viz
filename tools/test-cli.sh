@@ -9,6 +9,11 @@ err="$scratch/err"
 
 target/bin/viz --help >"$out" 2>"$err"
 grep -Fq 'Usage: viz' "$out"
+grep -Fq 'Examples:' "$out"
+grep -Fq 'Exit codes:' "$out"
+for cmd in run send stop show search list project thread completions; do
+    grep -Fq "$cmd" "$out"
+done
 test ! -s "$err"
 
 for shell in bash zsh fish; do
@@ -38,5 +43,8 @@ exact_unavailable tui
 exact_unavailable desktop
 unavailable unknown
 unavailable --unknown
+unavailable history 1
+unavailable page 1 latest 3
+unavailable create 1
 test ! -e "$XDG_STATE_HOME"
 test ! -e "$XDG_CONFIG_HOME"

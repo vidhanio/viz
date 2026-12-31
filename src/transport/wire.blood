@@ -67,7 +67,7 @@ priv struct WireEntry {
 priv struct WirePage { revision: u64, entries: Vec<WireEntry> }
 
 @derive(bind.Pack)
-priv struct WireReply { command: WireCommand, result: WireDecision }
+priv struct WireReply { command: WireCommand, result: WireDecision, allocated: Option<WireTarget> }
 
 @derive(bind.Pack)
 priv struct WireSnapshot { machine: u64, revision: u64, catalog: WireCatalog, turns: Vec<WireTurn> }
