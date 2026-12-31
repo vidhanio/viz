@@ -1,4 +1,80 @@
 namespace viz.contract
 
 @derive(Copy, Eq)
-pub struct Snapshot {}
+pub struct Machine { pub value: u64 }
+
+@derive(Copy, Eq)
+pub struct Project { pub value: u64 }
+
+@derive(Copy, Eq)
+pub struct Thread { pub value: u64 }
+
+@derive(Copy, Eq)
+pub struct Target {
+    pub project: Project
+    pub thread: Thread
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Operation {
+    pub session: u64
+    pub sequence: u64
+}
+
+@derive(Eq)
+pub enum Intent {
+    Create
+    Send(str)
+}
+
+@derive(Eq)
+pub struct Command {
+    pub id: Operation
+    pub machine: Machine
+    pub target: Target
+    pub intent: Intent
+}
+
+@derive(Copy, Eq)
+pub enum Refusal {
+    WrongMachine
+    AlreadyCreated
+    UnknownThread
+    OperationConflict
+}
+
+@derive(Copy, Eq)
+pub enum Decision {
+    Accepted(u64)
+    Refused(Refusal)
+}
+
+@derive(Eq)
+pub struct Reply {
+    pub command: Command
+    pub result: Decision
+}
+
+@derive(Eq)
+pub struct Turn {
+    pub id: Operation
+    pub prompt: str
+    pub revision: u64
+    pub accepted_at: u64
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub machine: Machine
+    pub revision: u64 = 0
+    pub target: Option<Target> = .None
+    pub turns: Vec<Turn> = []
+}
+
+@derive(Eq)
+pub struct Update {
+    pub machine: Machine
+    pub revision: u64
+    pub target: Target
+    pub turn: Option<Turn>
+}

@@ -1,6 +1,114 @@
 namespace viz.client
 
-@derive(Copy)
-pub struct View {
-    pub snapshot: viz.contract.Snapshot
+@derive(Copy, Eq)
+pub enum Outcome {
+    Unknown
+    Accepted(u64)
+    Refused(viz.contract.Refusal)
+}
+
+pub struct Client {
+    priv session: u64
+    priv sequence: u64 = 0
+    priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
+    priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
+    priv connected: bool = true
+    priv resync: bool = true
+    priv latest: u64 = 0
+    priv view: viz.contract.Snapshot
+}
+
+/// The caller supplies a fresh session ID for each independent client.
+pub fn Client.new(session: u64, machine: viz.contract.Machine) -> Client {
+    Client { session, view: viz.contract.Snapshot { machine } }
+}
+
+priv fn Client.issue(mut c: Client, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
+    c.sequence += 1
+    let id = viz.contract.Operation { session: c.session, sequence: c.sequence }
+    let command = viz.contract.Command { id, machine: c.view.machine, target, intent }
+    c.outstanding.insert(id, command.clone())
+    command
+}
+
+pub fn Client.create(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
+    c.issue(target, .Create)
+}
+
+pub fn Client.send(mut c: Client, target: viz.contract.Target, prompt: str) -> viz.contract.Command {
+    c.issue(target, .Send(prompt.clone()))
+}
+
+pub fn Client.disconnect(mut c: Client) {
+    c.connected = false
+    c.resync = true
+}
+
+pub fn Client.reconnect(mut c: Client) {
+    c.connected = true
+}
+
+pub fn Client.retry(c: Client, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    c.outstanding.get(id)?
+}
+
+pub fn Client.outcome(c: Client, id: viz.contract.Operation) -> Outcome {
+    c.resolved.lookup(id) ?? .Unknown
+}
+
+priv fn Client.resolve(mut c: Client, id: viz.contract.Operation, outcome: Outcome) {
+    let _ = c.outstanding.remove(id)
+    c.resolved.insert(id, outcome)
+}
+
+pub fn Client.receive(mut c: Client, reply: viz.contract.Reply) {
+    if !c.connected { return }
+    let id = reply.command.id
+    let .Some(original) = c.outstanding.lookup(id) else { return }
+    if original != reply.command { return }
+    match reply.result {
+        .Accepted(revision) => {
+            c.latest = std.num.max(c.latest, revision)
+            c.resolve(id, .Accepted(revision))
+        }
+        .Refused(reason) => c.resolve(id, .Refused(reason))
+    }
+}
+
+priv fn Client.confirm(mut c: Client, target: viz.contract.Target, turn: viz.contract.Turn) {
+    let .Some(command) = c.outstanding.lookup(turn.id) else { return }
+    if command.target == target && command.intent == .Send(turn.prompt.clone()) {
+        c.resolve(turn.id, .Accepted(turn.revision))
+    }
+}
+
+pub fn Client.snapshot(c: Client) -> view viz.contract.Snapshot from { c } {
+    c.view
+}
+
+pub fn Client.needs_snapshot(c: Client) -> bool {
+    c.resync || c.latest > c.view.revision
+}
+
+pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
+    if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
+    if snapshot.target is .Some(target) {
+        for turn in snapshot.turns {
+            c.confirm(target, turn)
+        }
+    }
+    c.view = snapshot.clone()
+    c.resync = false
+}
+
+pub fn Client.update(mut c: Client, change: viz.contract.Update) {
+    if !c.connected || change.machine != c.view.machine || change.revision <= c.view.revision { return }
+    c.latest = std.num.max(c.latest, change.revision)
+    if change.revision != c.view.revision + 1 { return }
+    c.view.revision = change.revision
+    c.view.target = .Some(change.target)
+    if change.turn is .Some(turn) {
+        c.confirm(change.target, turn)
+        c.view.turns.push(turn.clone())
+    }
 }

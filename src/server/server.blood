@@ -1,6 +1,118 @@
 namespace viz.server
 
-@derive(Copy)
 pub struct State {
-    pub snapshot: viz.contract.Snapshot
+    // Includes receipt-only writes and work completions invisible to observers.
+    priv version: u64 = 0
+    priv receipts: Map<viz.contract.Operation, viz.contract.Reply> = Map.new()
+    priv snapshot: viz.contract.Snapshot
+    priv pending: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
+}
+
+pub fn State.new(machine: viz.contract.Machine) -> State {
+    State { snapshot: viz.contract.Snapshot { machine } }
+}
+
+pub fn State.snapshot(s: State) -> viz.contract.Snapshot {
+    s.snapshot.clone()
+}
+
+pub fn State.pending_count(s: State) -> u64 {
+    s.pending.len()
+}
+
+pub fn State.work(s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    s.pending.get(id)?
+}
+
+@derive(Copy, Eq)
+priv struct Version {
+    priv machine: viz.contract.Machine
+    priv number: u64
+}
+
+priv fn State.read_version(s: State) -> Version {
+    Version { machine: s.snapshot.machine, number: s.version }
+}
+
+pub struct Plan {
+    priv version: Version
+    priv record: bool
+    priv reply: viz.contract.Reply
+    priv update: Option<viz.contract.Update> = .None
+}
+
+pub struct Committed {
+    pub reply: viz.contract.Reply
+    pub update: Option<viz.contract.Update>
+}
+
+priv fn validate(s: viz.contract.Snapshot, command: viz.contract.Command) fails { viz.contract.Refusal } {
+    if command.machine != s.machine {
+        fail .WrongMachine
+    }
+    match command.intent {
+        .Create => {
+            if s.target.is_some() { fail .AlreadyCreated }
+        }
+        .Send(_) => {
+            if s.target != .Some(command.target) { fail .UnknownThread }
+        }
+    }
+}
+
+pub fn State.decide(s: State, command: viz.contract.Command, now: u64) -> Plan {
+    let version = s.read_version()
+    if s.receipts.lookup(command.id) is .Some(original) {
+        if original.command == command {
+            return Plan { version, record: false, reply: original }
+        }
+        let reply = viz.contract.Reply { command: command.clone(), result: .Refused(.OperationConflict) }
+        return Plan { version, record: false, reply }
+    }
+    let valid = try validate(s.snapshot, command)
+    if valid is .Err(reason) {
+        let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
+        return Plan { version, record: true, reply }
+    }
+    let revision = s.snapshot.revision + 1
+    let turn: Option<viz.contract.Turn> = match command.intent {
+        .Create => .None
+        .Send(prompt) => .Some(viz.contract.Turn { id: command.id, prompt: prompt.clone(), revision, accepted_at: now })
+    }
+    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn }
+    let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(revision) }
+    Plan { version, record: true, reply, update: .Some(update) }
+}
+
+// A stale plan publishes nothing. Read the current facts and decide again.
+pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
+    if s.read_version() != plan.version { return .None }
+    if plan.record {
+        s.version += 1
+        s.receipts.insert(plan.reply.command.id, plan.reply.clone())
+    }
+    if plan.update is .Some(change) {
+        s.snapshot.target = .Some(change.target)
+        s.snapshot.revision = change.revision
+        if change.turn is .Some(turn) {
+            s.pending.insert(turn.id, plan.reply.command.clone())
+            s.snapshot.turns.push(turn.clone())
+        }
+    }
+    .Some(Committed { reply: plan.reply, update: plan.update })
+}
+
+// Each send has one unit of work in this slice. Only its completion retires it.
+@derive(Copy)
+pub struct Finished {
+    pub machine: viz.contract.Machine
+    pub target: viz.contract.Target
+    pub id: viz.contract.Operation
+}
+
+pub fn State.finish(mut s: State, done: Finished) {
+    let .Some(work) = s.pending.lookup(done.id) else { return }
+    if work.machine != done.machine || work.target != done.target { return }
+    let _ = s.pending.remove(done.id)
+    s.version += 1
 }

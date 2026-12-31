@@ -1,7 +1,229 @@
 namespace lab
 
-test "both sides accept the same contract type" {
-    let server = viz.server.State { snapshot: viz.contract.Snapshot {} }
-    let client = viz.client.View { snapshot: server.snapshot }
-    assert(client.snapshot == server.snapshot)
+test "retry-after-lost-reply" {
+    let machine = viz.contract.Machine { value: 1 }
+    let a = viz.client.Client.new(1, machine)
+    let b = viz.client.Client.new(2, machine)
+    let link = Link.new(machine)
+    let thread = atlas()
+    let create = a.create(thread)
+    a.receive(link.submit(create))
+    a.observe(link.snapshot())
+    b.observe(link.snapshot())
+    assert(a.snapshot().target == .Some(thread))
+    assert(a.snapshot().turns.is_empty())
+    assert(b.snapshot() == a.snapshot())
+
+    let first = a.send(thread, "Go")
+    link.drop_reply(mut a, first)
+    assert(a.outcome(first.id) is .Unknown)
+    assert(a.snapshot().turns.is_empty())
+    assert(link.snapshot().turns.len() == 1)
+    assert(link.state.pending_count() == 1)
+    assert(link.attempts == 0)
+
+    a.reconnect()
+    assert(a.needs_snapshot())
+    let retry = a.retry(first.id)?
+    assert(retry == first)
+    a.receive(link.submit(retry))
+    a.observe(link.snapshot())
+    b.update(link.updates[1])
+    assert(a.outcome(first.id) == .Accepted(2))
+    assert(link.updates.len() == 2)
+    assert(a.snapshot() == b.snapshot())
+    assert(a.snapshot().turns.len() == 1)
+    assert(a.snapshot().turns[0].prompt == "Go")
+    assert(a.snapshot().turns[0].id == first.id)
+    assert(link.state.pending_count() == 1)
+    link.finish(first.id)?
+    assert(link.attempts == 1)
+    assert(link.state.pending_count() == 0)
+
+    let second = a.send(thread, "Go")
+    assert(second.id != first.id)
+    a.receive(link.submit(second))
+    a.update(link.updates[2])
+    b.update(link.updates[2])
+    assert(a.snapshot() == b.snapshot())
+    assert(a.snapshot().turns.len() == 2)
+    assert(a.snapshot().turns[0].prompt == "Go")
+    assert(a.snapshot().turns[1].prompt == "Go")
+    assert(a.snapshot().turns[1].id == second.id)
+}
+
+priv fn atlas() -> viz.contract.Target {
+    viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+}
+
+priv struct Link {
+    priv state: viz.server.State
+    priv updates: Vec<viz.contract.Update> = []
+    priv attempts: u64 = 0
+}
+
+priv fn Link.new(machine: viz.contract.Machine) -> Link {
+    Link { state: viz.server.State.new(machine) }
+}
+
+priv fn Link.snapshot(link: Link) -> viz.contract.Snapshot {
+    link.state.snapshot()
+}
+
+priv fn Link.submit(mut link: Link, command: viz.contract.Command) -> viz.contract.Reply {
+    loop {
+        let plan = link.state.decide(command, 10)
+        if link.state.commit(move plan) is .Some(committed) {
+            if committed.update is .Some(change) {
+                link.updates.push(change.clone())
+            }
+            return committed.reply
+        }
+    }
+}
+
+priv fn Link.drop_reply(mut link: Link, mut client: viz.client.Client, command: viz.contract.Command) {
+    let _ = link.submit(command)
+    client.disconnect()
+}
+
+priv fn Link.finish(mut link: Link, id: viz.contract.Operation) fails { NotFound } {
+    let work = link.state.work(id)?
+    link.attempts += 1
+    link.state.finish(viz.server.Finished { machine: work.machine, target: work.target, id: work.id })
+}
+
+test "conflicting payload preserves both histories and the original receipt" {
+    let machine = viz.contract.Machine { value: 1 }
+    let link = Link.new(machine)
+    let a = viz.client.Client.new(1, machine)
+    let b = viz.client.Client.new(2, machine)
+    let thread = atlas()
+    let create = a.create(thread)
+    a.receive(link.submit(create))
+    let send = a.send(thread, "Go")
+    let original = link.submit(send)
+    let before = link.snapshot()
+    a.observe(before)
+    b.observe(before)
+    let changed = send.clone()
+    changed.intent = .Send("Stop")
+    let refusal = link.submit(changed)
+    assert(refusal.result == .Refused(.OperationConflict))
+    a.receive(refusal)
+    assert(link.submit(send) == original)
+    a.observe(link.snapshot())
+    b.observe(link.snapshot())
+    assert(a.snapshot() == before)
+    assert(b.snapshot() == before)
+    assert(link.updates.len() == 2)
+    assert(link.state.pending_count() == 1)
+}
+
+test "unknown thread refusal survives creation and retry" {
+    let machine = viz.contract.Machine { value: 1 }
+    let link = Link.new(machine)
+    let a = viz.client.Client.new(1, machine)
+    let thread = atlas()
+    let send = a.send(thread, "Go")
+    link.drop_reply(mut a, send)
+    a.reconnect()
+    let create = a.create(thread)
+    a.receive(link.submit(create))
+    a.receive(link.submit(a.retry(send.id)?))
+    assert(a.outcome(send.id) == .Refused(.UnknownThread))
+    assert(link.snapshot().revision == 1)
+    assert(link.snapshot().turns.is_empty())
+    assert(link.state.pending_count() == 0)
+}
+
+test "gap requires resync and stale deliveries cannot settle an identical prompt" {
+    let machine = viz.contract.Machine { value: 1 }
+    let link = Link.new(machine)
+    let a = viz.client.Client.new(1, machine)
+    let b = viz.client.Client.new(2, machine)
+    let thread = atlas()
+    let create = a.create(thread)
+    a.receive(link.submit(create))
+    let empty = link.snapshot()
+    a.observe(empty)
+    b.observe(empty)
+    let first = a.send(thread, "Go")
+    let late = link.submit(first)
+    a.update(link.updates[1])
+    assert(a.outcome(first.id) == .Accepted(2))
+    let second = a.send(thread, "Go")
+    a.receive(late)
+    a.observe(link.snapshot())
+    a.update(link.updates[1])
+    a.observe(empty)
+    assert(a.outcome(second.id) is .Unknown)
+    assert(a.snapshot().revision == 2)
+    assert(a.snapshot().turns.len() == 1)
+    let reply = link.submit(second)
+    b.update(link.updates[2])
+    assert(b.needs_snapshot())
+    assert(b.snapshot() == empty)
+    let current = link.snapshot()
+    b.observe(current)
+    assert(!b.needs_snapshot())
+    b.update(link.updates[1])
+    b.update(link.updates[2])
+    assert(b.snapshot() == current)
+    a.observe(current)
+    assert(a.outcome(second.id) == .Accepted(3))
+    a.receive(reply)
+    assert(a.snapshot() == b.snapshot())
+}
+
+test "stale commit rechecks the receipt before publishing" {
+    let machine = viz.contract.Machine { value: 1 }
+    let link = Link.new(machine)
+    let a = viz.client.Client.new(1, machine)
+    let create = a.create(atlas())
+    a.receive(link.submit(create))
+    let send = a.send(atlas(), "Go")
+    let stale = link.state.decide(send, 9)
+    let winner = link.submit(send)
+    assert(link.state.commit(move stale).is_none())
+    link.finish(send.id)?
+    assert(link.submit(send) == winner)
+    assert(link.updates.len() == 2)
+    assert(link.snapshot().turns.len() == 1)
+    assert(link.snapshot().turns[0].accepted_at == 10)
+    assert(link.state.pending_count() == 0)
+    assert(link.attempts == 1)
+}
+
+test "work finishes while disconnected and a retry cannot restart it" {
+    let machine = viz.contract.Machine { value: 1 }
+    let other = viz.contract.Machine { value: 2 }
+    let link = Link.new(machine)
+    let a = viz.client.Client.new(1, machine)
+    let b = viz.client.Client.new(2, machine)
+    let thread = atlas()
+    let create = a.create(thread)
+    let foreign = viz.server.State.new(other)
+    let plan = link.state.decide(create, 10)
+    assert(foreign.commit(move plan).is_none())
+    a.receive(link.submit(create))
+    b.observe(link.snapshot())
+    let send = b.send(thread, "Go")
+    assert(send.id != create.id)
+    link.drop_reply(mut b, send)
+    b.update(link.updates[1])
+    assert(b.outcome(send.id) is .Unknown)
+    link.state.finish(viz.server.Finished { machine: other, target: thread, id: send.id })
+    assert(link.state.pending_count() == 1)
+    link.finish(send.id)?
+    a.observe(link.snapshot())
+    assert(a.snapshot().turns[0].id == send.id)
+    b.reconnect()
+    let retry = b.retry(send.id)?
+    b.receive(link.submit(retry))
+    b.observe(link.snapshot())
+    assert(b.snapshot() == a.snapshot())
+    assert(b.outcome(send.id) == .Accepted(2))
+    assert(link.attempts == 1)
+    assert(link.state.pending_count() == 0)
 }
