@@ -1,0 +1,652 @@
+namespace viz.runtime
+
+// Phase 2k host runtime integration tests:
+// - Structured redacted diagnostic logs written during live runtime operations and read offline
+// - Live ConfigReloader file update (valid reload + invalid TOML preservation) + SystemdBridge
+// - Orderly ShutdownCoordinator teardown with zero leaked workers, children, peers, store, socket, lock
+
+priv struct opsrt_SockState {
+    priv next_fd: i32 = 100
+    priv pending_accept: Vec<i32> = []
+    priv peers: Map<i32, i32> = Map.new()
+    priv inbox: Map<i32, Vec<u8>> = Map.new()
+    priv closed: Set<i32> = Set.new()
+}
+
+priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Unix needs { std.sys.Fs } {
+    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.write(path, [])?
+        let fd = state.with_mutex { mut s =>
+            let id = s.next_fd
+            s.next_fd += 1
+            id
+        }
+        std.os.from_raw(fd)
+    }
+    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.write(path, [])?
+        let fd = state.with_mutex { mut s =>
+            let id = s.next_fd
+            s.next_fd += 1
+            id
+        }
+        std.os.from_raw(fd)
+    }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        if !(std.sys.Fs.exists(path)?) {
+            fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+        }
+        let client_fd = state.with_mutex { mut s =>
+            let cfd = s.next_fd
+            let sfd = s.next_fd + 1
+            s.next_fd += 2
+            s.peers.insert(cfd, sfd)
+            s.peers.insert(sfd, cfd)
+            s.inbox.insert(cfd, [])
+            s.inbox.insert(sfd, [])
+            s.pending_accept.push(sfd)
+            cfd
+        }
+        std.os.from_raw(client_fd)
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let accepted: Option<i32> = state.with_mutex { mut s =>
+            if s.pending_accept.is_empty() {
+                .None
+            } else {
+                let first = s.pending_accept[0]
+                let rest: Vec<i32> = []
+                for i in 1..s.pending_accept.len() { rest.push(s.pending_accept[i]) }
+                s.pending_accept = move rest
+                .Some(first)
+            }
+        }
+        let .Some(fd) = accepted else {
+            fail std.sys.IoError { kind: .WouldBlock, path: "" }
+        }
+        std.os.from_raw(fd)
+    }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+}
+
+priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let ok = state.with_mutex { mut s =>
+            let .Some(peer) = s.peers.lookup(raw) else { return false }
+            if s.closed.contains(peer) { return false }
+            let buf = s.inbox.remove(peer) ?? []
+            for i in 0..bytes.len() { buf.push(bytes[i]) }
+            s.inbox.insert(peer, move buf)
+            true
+        }
+        if !ok { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+    }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        .None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 { return 0u64 }
+        let raw = fd.borrow().raw_fd()
+        let (chunk, eof): (Vec<u8>, bool) = state.with_mutex { mut s =>
+            let buf = s.inbox.remove(raw) ?? []
+            if buf.is_empty() {
+                let peer_closed = match s.peers.lookup(raw) {
+                    .Some(p) => s.closed.contains(p)
+                    .None => true
+                }
+                ([], peer_closed)
+            } else {
+                let take = std.num.min(max_bytes, buf.len())
+                let out = buf.slice(0u64, take)
+                let rem = buf.slice(take, buf.len())
+                s.inbox.insert(raw, move rem)
+                (out, false)
+            }
+        }
+        if !chunk.is_empty() {
+            into.push_bytes(chunk.view_of())
+            return chunk.len()
+        }
+        if eof { return 0u64 }
+        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        state.with_mutex { mut s =>
+            match s.inbox.get_view(raw) {
+                .Some(buf) => buf.len()
+                .None => 0u64
+            }
+        }
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        state.with_mutex { mut s =>
+            let _ = s.closed.insert(raw)
+        }
+    }
+}
+
+priv fn opsrt_config_v1(api_secret: str, quota_token: str) -> str {
+    """
+[harnesses.alpha]
+program = "/bin/alpha"
+acp_version = 2
+models = ["a1"]
+default_model = "a1"
+
+[harnesses.alpha.env]
+API_KEY = "$api_secret"
+QUOTA_TOKEN = "$quota_token"
+
+[sessions]
+idle_timeout = "5m"
+max_idle = 4
+max_background = 2
+"""
+}
+
+priv fn opsrt_config_v2(v2_secret: str) -> str {
+    """
+[harnesses.beta]
+program = "/bin/beta"
+acp_version = 2
+models = ["b1", "b2"]
+default_model = "b2"
+
+[harnesses.beta.env]
+API_KEY = "$v2_secret"
+
+[sessions]
+idle_timeout = "30s"
+max_idle = 1
+max_background = 1
+"""
+}
+
+priv fn opsrt_ts(seconds: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: seconds * 1_000_000_000u64 }
+}
+
+priv fn opsrt_hello_via_socket(
+    mut stream: viz.transport.Stream,
+    mut r: Runtime,
+    peer: viz.transport.PeerId,
+    now: viz.contract.Timestamp,
+) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
+    stream.send(.Hello(viz.transport.VERSION))?
+    let handled = r.step(peer, now)?
+    assert(handled)
+    let .Welcome(_, _) = stream.receive()? else { fail .Unavailable }
+}
+
+priv fn opsrt_submit_via_socket(
+    mut stream: viz.transport.Stream,
+    mut r: Runtime,
+    peer: viz.transport.PeerId,
+    move cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
+    stream.send(.Submit(move cmd))?
+    let handled = r.step(peer, now)?
+    assert(handled)
+    let .Reply(reply) = stream.receive()? else { fail .Unavailable }
+    reply
+}
+
+priv fn opsrt_has_event(records: [LogRecord], event_name: str) -> bool {
+    for rec in records {
+        if rec.event == event_name { return true }
+    }
+    false
+}
+
+priv fn opsrt_assert_no_leaks_in_log_dir(state_dir: str, forbidden: [str]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let logs_dir = std.path.join(state_dir, "logs")
+    assert(std.sys.Fs.exists(logs_dir)?)
+    let entries = std.sys.Fs.list(logs_dir)?
+    assert(!entries.is_empty())
+    for entry in entries {
+        if entry.name.ends_with(".jsonl") {
+            let raw = std.sys.Fs.read_text(std.path.join(logs_dir, entry.name))?
+            for secret in forbidden {
+                assert(!raw.contains(secret))
+            }
+        }
+    }
+}
+
+@tag("host")
+test "ops runtime: structured server and per-thread logs persist offline with zero prompt, answer, or secret leaks" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-logs-")?
+            defer std.r#test.TempDir.close(move dir)?
+
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+
+            let api_secret = "sk-harness-env-secret-778899"
+            let quota_token = "qt-live-token-665544"
+            let extra_secret = "quota-extra-secret-112233"
+            let user_prompt = "PRIVATE_USER_PROMPT_BODY_NEVER_IN_LOGS"
+            let timer_prompt = "PRIVATE_TIMER_PROMPT_BODY_NEVER_IN_LOGS"
+            let assistant_answer = "PRIVATE_ASSISTANT_ANSWER_NEVER_IN_LOGS"
+
+            std.sys.write_text(config_path, opsrt_config_v1(api_secret, quota_token))?
+
+            let machine = viz.contract.Machine { value: 1 }
+            let sess = viz.contract.SessionId { value: 42 }
+            let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+            let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            ops.register_secret(extra_secret)
+
+            {
+                let lock = StoreLock.acquire(db_path)?
+                defer StoreLock.release(move lock)
+                ops.mark_lock_held()
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ops.mark_store_open()
+                    let r = Runtime.open(lock, sock_path, machine, ops.agents().to_owned(), .Some(blob_dir))?
+                    defer Runtime.close(move r)?
+                    ops.mark_socket_bound()
+                    ops.notify_ready(1_000_000u64)
+
+                    {
+                        let stream = viz.transport.Stream.connect(sock_path)?
+                        defer viz.transport.Stream.close(move stream)
+                        let peer = r.accept()?
+                        let _ = ops.register_peer(peer)
+                        opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(99))?
+
+                        let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                            id: viz.contract.Operation { session: sess, sequence: 1 },
+                            machine, target: t1, intent: .StartThread("Alpha", .None),
+                        }, opsrt_ts(100))?
+                        assert(r_t1.result is .Accepted(_))
+
+                        let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                            id: viz.contract.Operation { session: sess, sequence: 2 },
+                            machine, target: t2, intent: .StartThread("Watcher", .None),
+                        }, opsrt_ts(101))?
+                        assert(r_t2.result is .Accepted(_))
+
+                        let r_watch = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                            id: viz.contract.Operation { session: sess, sequence: 3 },
+                            machine, target: t2, intent: .AddWatch { mode: .Any, targets: [t1] },
+                        }, opsrt_ts(102))?
+                        assert(r_watch.result is .Accepted(_))
+
+                        let send_op = viz.contract.Operation { session: sess, sequence: 4 }
+                        let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                            id: send_op, machine, target: t1, intent: .Send(user_prompt.clone()),
+                        }, opsrt_ts(103))?
+                        assert(r_send.result is .Accepted(_))
+
+                        let r_timer = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                            id: viz.contract.Operation { session: sess, sequence: 5 },
+                            machine, target: t1, intent: .AddTimerOnce { due_at: opsrt_ts(200), prompt: timer_prompt.clone() },
+                        }, opsrt_ts(104))?
+                        assert(r_timer.result is .Accepted(_))
+
+                        let _ = r.attempt(send_op)?
+                        let _ = ops.register_worker(t1, 5101u32)
+                        ops.log_worker_spawned(t1, "alpha", 1u64, 5101u32)
+                        let owner = viz.server.Finished { machine, target: t1, id: send_op }
+                        r.progress(owner, .Started, opsrt_ts(105))?
+                        ops.log_turn_started(t1, send_op, "alpha")
+
+                        // Deliberately supply raw secrets and forbidden prompt/answer keys to prove redaction.
+                        assert(ops.log_event(LogEvent {
+                            level: .Info,
+                            thread_id: .Some(t1.thread),
+                            component: "worker",
+                            event: "worker_probe",
+                            detail: "auth=$api_secret quota=$quota_token extra=$extra_secret",
+                            fields: [
+                                log.OwnedField.str("prompt", user_prompt),
+                                log.OwnedField.str("answer", assistant_answer),
+                                log.OwnedField.str("api_key", api_secret),
+                            ],
+                        }))
+
+                        r.progress(owner, .Chunk(assistant_answer.clone()), opsrt_ts(106))?
+                        r.progress(owner, .Completed, opsrt_ts(107))?
+                        ops.log_turn_finished(t1, send_op, "completed")
+                        ops.log_worker_evicted(t1, "IdleTimeout")
+                        ops.unregister_worker(t1)
+
+                        let (timer_count, fired_timers) = r.tick_timers_with_targets(opsrt_ts(200))?
+                        assert(timer_count == 1u64)
+                        assert(fired_timers.len() == 1u64)
+                        for (target, tid) in fired_timers {
+                            ops.log_timer_fired(target, tid)
+                        }
+
+                        let (wakeup_count, wakeup_targets) = r.drain_wakeups_with_targets(opsrt_ts(201))?
+                        assert(wakeup_count == 1u64)
+                        assert(wakeup_targets == [t2])
+                        for target in wakeup_targets {
+                            ops.log_wakeup_delivered(target)
+                        }
+                    }
+
+                    begin_server_shutdown(mut ops, mut r)?
+                    ops.complete_worker_shutdown()?
+                }
+                ops.complete_store_and_socket_shutdown()?
+            }
+            let shutdown_report = ops.complete_lock_shutdown()?
+            assert(shutdown_report.phases == ShutdownPhase.all())
+
+            // Runtime is completely closed: read server and per-thread logs offline.
+            let srv_logs = read_server_logs(state_dir, 50u64)?
+            assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
+            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
+
+            let t1_logs = read_thread_logs(state_dir, t1.thread, 50u64)?
+            assert(opsrt_has_event(t1_logs.view_of(), "worker_spawned"))
+            assert(opsrt_has_event(t1_logs.view_of(), "turn_started"))
+            assert(opsrt_has_event(t1_logs.view_of(), "turn_finished"))
+            assert(opsrt_has_event(t1_logs.view_of(), "worker_evicted"))
+            assert(opsrt_has_event(t1_logs.view_of(), "timer_fired"))
+            let probe_redacted = for rec in t1_logs {
+                if rec.event == "worker_probe" {
+                    break rec.detail == "auth=[REDACTED] quota=[REDACTED] extra=[REDACTED]"
+                }
+            } else {
+                false
+            }
+            assert(probe_redacted)
+
+            let t2_logs = read_thread_logs(state_dir, t2.thread, 50u64)?
+            assert(opsrt_has_event(t2_logs.view_of(), "wakeup_delivered"))
+
+            opsrt_assert_no_leaks_in_log_dir(state_dir, [
+                user_prompt,
+                timer_prompt,
+                assistant_answer,
+                api_secret,
+                quota_token,
+                extra_secret,
+            ])?
+        }
+    }
+}
+
+@tag("host")
+test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML intact, and drives systemd lifecycle" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-reload-")?
+            defer std.r#test.TempDir.close(move dir)?
+
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+
+            let v1_secret = "sk-v1-initial-secret-101010"
+            let v1_quota = "qt-v1-quota-secret-202020"
+            let v2_secret = "sk-v2-reloaded-secret-303030"
+            std.sys.write_text(config_path, opsrt_config_v1(v1_secret, v1_quota))?
+
+            let bridge = SystemdBridge {
+                session: systemd.Session.new(
+                    .None,
+                    .Some(systemd.WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
+                ),
+                activation: .None,
+            }
+            let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
+            assert(ops.generation() == ConfigGeneration { value: 1u64 })
+            assert(ops.program() == "/bin/alpha")
+            assert(ops.warm_limits().max_idle == 4u64)
+
+            let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+            let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+            {
+                let lock = StoreLock.acquire(db_path)?
+                defer StoreLock.release(move lock)
+                ops.mark_lock_held()
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ops.mark_store_open()
+                    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    defer Runtime.close(move r)?
+                    ops.mark_socket_bound()
+                    let pool = WarmPool.new(ops.warm_limits())
+
+                    let base_ns = 1_000_000_000u64
+                    ops.notify_ready(base_ns)
+                    assert(ops.systemd_bridge().session.phase() == .Ready)
+
+                    let _ = ops.tick_watchdog(base_ns + 5_000_000_000u64)
+                    assert(ops.systemd_bridge().session.watchdog_ping_count() == 0u64)
+                    let _ = ops.tick_watchdog(base_ns + 11_000_000_000u64)
+                    assert(ops.systemd_bridge().session.watchdog_ping_count() == 1u64)
+
+                    let _ = pool.mark_idle(t1, base_ns + 100u64)
+                    let _ = pool.mark_idle(t2, base_ns + 200u64)
+                    assert(pool.idle_count() == 2u64)
+
+                    assert(check_config_reload_if_due(mut ops, mut r, mut pool, base_ns + 500_000_000u64).is_none())
+
+                    std.sys.write_text(config_path, opsrt_config_v2(v2_secret))?
+                    let .Some((ok_outcome, retired)) = check_config_reload_if_due(mut ops, mut r, mut pool, base_ns + 900_000_000u64) else {
+                        assert(false)
+                        return
+                    }
+                    assert(ok_outcome == .Reloaded { generation: ConfigGeneration { value: 2u64 } })
+                    assert(retired.len() == 1u64)
+                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
+                    assert(ops.program() == "/bin/beta")
+                    assert(ops.warm_limits().max_idle == 1u64)
+                    assert(pool.limits().max_idle == 1u64)
+                    assert(r.snapshot_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "beta" }))
+                    assert(ops.systemd_bridge().session.phase() == .Ready)
+                    assert(ops.systemd_bridge().session.reload_count() == 1u64)
+
+                    assert(ops.log_event(LogEvent {
+                        level: .Info,
+                        thread_id: .None,
+                        component: "config",
+                        event: "secret_check",
+                        detail: "token=$v2_secret",
+                    }))
+
+                    // Invalid TOML syntax logs config_reload_failed and preserves active v2 Settings untouched.
+                    std.sys.write_text(config_path, "harness = \"$v2_secret\n")?
+                    let (bad_syntax, bad_retired) = reload_server_config(mut ops, mut r, mut pool, base_ns + 1_300_000_000u64)
+                    let .Rejected { generation: bad_gen, error: syntax_err } = bad_syntax else {
+                        assert(false)
+                        return
+                    }
+                    assert(bad_gen == ConfigGeneration { value: 2u64 })
+                    assert(syntax_err.kind == .InvalidToml)
+                    assert(bad_retired.is_empty())
+                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
+                    assert(ops.program() == "/bin/beta")
+                    assert(ops.warm_limits().max_idle == 1u64)
+                    assert(r.snapshot_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "beta" }))
+                    assert(ops.systemd_bridge().session.phase() == .Ready)
+
+                    // Semantically invalid config also preserves active v2 Settings untouched.
+                    std.sys.write_text(config_path, "harness = \"/bin/bad\"\nacp_version = 99\n")?
+                    let (bad_sem, _) = reload_server_config(mut ops, mut r, mut pool, base_ns + 1_700_000_000u64)
+                    let .Rejected { error: sem_err, .. } = bad_sem else {
+                        assert(false)
+                        return
+                    }
+                    assert(sem_err.kind == .InvalidConfig)
+                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
+                    assert(ops.program() == "/bin/beta")
+
+                    begin_server_shutdown(mut ops, mut r)?
+                    ops.complete_worker_shutdown()?
+                }
+                ops.complete_store_and_socket_shutdown()?
+            }
+            let report = ops.complete_lock_shutdown()?
+            assert(report.phases == ShutdownPhase.all())
+
+            let srv_logs = read_server_logs(state_dir, 50u64)?
+            assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
+            assert(opsrt_has_event(srv_logs.view_of(), "config_reloaded"))
+            let fail_count: u64 = 0u64
+            for rec in srv_logs {
+                if rec.event == "config_reload_failed" { fail_count += 1u64 }
+            }
+            assert(fail_count == 2u64)
+            opsrt_assert_no_leaks_in_log_dir(state_dir, [v1_secret, v1_quota, v2_secret])?
+        }
+    }
+}
+
+@tag("host")
+test "ops runtime: ShutdownCoordinator verifies zero leaks across workers, children, peers, store, socket, and lock" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-shutdown-")?
+            defer std.r#test.TempDir.close(move dir)?
+
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+            std.sys.write_text(config_path, opsrt_config_v1("sk-shutdown-1", "qt-shutdown-2"))?
+
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+            let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+
+            {
+                let lock = StoreLock.acquire(db_path)?
+                defer StoreLock.release(move lock)
+                ops.mark_lock_held()
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ops.mark_store_open()
+                    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    defer Runtime.close(move r)?
+                    ops.mark_socket_bound()
+                    ops.notify_ready(5_000_000u64)
+
+                    {
+                        let client1 = viz.transport.Stream.connect(sock_path)?
+                        defer viz.transport.Stream.close(move client1)
+                        let peer1 = r.accept()?
+                        let _ = ops.register_peer(peer1)
+                        r.drop_peer(peer1)
+                    }
+                    ops.sync_peers(r.peer_ids().view_of())
+
+                    let client2 = viz.transport.Stream.connect(sock_path)?
+                    defer viz.transport.Stream.close(move client2)
+                    let peer2 = r.accept()?
+                    let _ = ops.register_peer(peer2)
+
+                    let _ = ops.register_worker(t1, 8101u32)
+                    let _ = ops.register_worker(t2, 8102u32)
+                    ops.unregister_worker(t1)
+
+                    let active_leaks = ops.leak_report()
+                    assert(!active_leaks.is_clean())
+                    assert(active_leaks.lock_held)
+                    assert(active_leaks.store_open)
+                    assert(active_leaks.socket_bound)
+                    assert(active_leaks.accepting)
+                    assert(active_leaks.workers.len() == 1u64)
+                    assert(active_leaks.children.len() == 1u64)
+                    assert(active_leaks.subscriptions.len() == 1u64)
+
+                    begin_server_shutdown(mut ops, mut r)?
+                    assert(ops.systemd_bridge().session.phase() == .Stopping)
+                    assert(r.peer_ids().is_empty())
+
+                    ops.complete_worker_shutdown()?
+                }
+                ops.complete_store_and_socket_shutdown()?
+            }
+            let report = ops.complete_lock_shutdown()?
+
+            assert(report.phases == ShutdownPhase.all())
+            assert(report.dropped_subscriptions == 2u64)
+            assert(report.cancelled_workers == 2u64)
+            assert(report.drained_children == 2u64)
+            assert(ops.leak_report().is_clean())
+            assert(ops.shutdown_next_phase().is_none())
+
+            assert(!(std.sys.Fs.exists(sock_path)?))
+            let relock = StoreLock.acquire(db_path)?
+            StoreLock.release(move relock)
+
+            let srv_logs = read_server_logs(state_dir, 20u64)?
+            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
+        }
+    }
+}

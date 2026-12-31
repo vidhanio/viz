@@ -80,6 +80,18 @@ pub fn Runtime.register_zone(mut r: Runtime, name: str, zone: time.TimeZone) {
     r.zones.insert(name.clone(), zone.clone())
 }
 
+pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCatalog) {
+    r.store.state.set_agent_catalog(catalog)
+}
+
+pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.transport.PeerId> {
+    r.listener.connections()
+}
+
+pub fn Runtime.drop_peer(mut r: Runtime, id: viz.transport.PeerId) needs { std.sys.Net } {
+    r.listener.drop_peer(id)
+}
+
 pub fn Runtime.tick_timers(mut r: Runtime, now: viz.contract.Timestamp, policy: MissedPolicy = .CatchUpOnce) -> u64 needs { sql.Db, std.sys.Fs } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
@@ -88,12 +100,68 @@ pub fn Runtime.tick_timers(mut r: Runtime, now: viz.contract.Timestamp, policy: 
     count
 }
 
+pub fn Runtime.tick_timers_with_targets(
+    mut r: Runtime,
+    now: viz.contract.Timestamp,
+    policy: MissedPolicy = .CatchUpOnce,
+) -> (u64, Vec<(viz.contract.Target, viz.contract.TimerId)>) needs { sql.Db, std.sys.Fs } fails { Error } {
+    let before: Vec<(viz.contract.TimerId, viz.contract.Target, Option<viz.contract.Timestamp>)> = []
+    for t in r.snapshot_view().timers {
+        before.push((t.id, t.target, t.last_fired))
+    }
+    let count = r.tick_timers(now, policy)?
+    let fired: Vec<(viz.contract.Target, viz.contract.TimerId)> = []
+    if count > 0 {
+        let after = r.snapshot_view().timers
+        for (id, target, prev_fired) in before {
+            let found = false
+            let changed = false
+            for cur in after {
+                if cur.id == id {
+                    found = true
+                    if cur.last_fired != prev_fired { changed = true }
+                    break
+                }
+            }
+            if !found || changed { fired.push((target, id)) }
+        }
+    }
+    (count, fired)
+}
+
 pub fn Runtime.drain_wakeups(mut r: Runtime, now: viz.contract.Timestamp) -> u64 needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let count = drain_store_wakeups(mut r.store, now)?
     r.stopped = false
     count
+}
+
+pub fn Runtime.drain_wakeups_with_targets(
+    mut r: Runtime,
+    now: viz.contract.Timestamp,
+) -> (u64, Vec<viz.contract.Target>) needs { sql.Db } fails { Error } {
+    let before_rev = r.snapshot_view().revision
+    let before_queue: Vec<viz.contract.QueueId> = []
+    for item in r.snapshot_view().queue {
+        before_queue.push(item.id)
+    }
+    let count = r.drain_wakeups(now)?
+    let targets: Vec<viz.contract.Target> = []
+    if count > 0 {
+        let snap = r.snapshot_view()
+        for t in snap.turns {
+            if t.revision.value > before_rev.value && t.id.session.value == 0 {
+                targets.push(t.target)
+            }
+        }
+        for q in snap.queue {
+            if q.operation.session.value == 0 && !before_queue.contains(q.id) {
+                targets.push(q.target)
+            }
+        }
+    }
+    (count, targets)
 }
 
 pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {

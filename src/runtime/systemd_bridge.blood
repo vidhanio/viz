@@ -34,9 +34,20 @@ pub fn SystemdBridge.from_env(current_pid: u64) -> SystemdBridge needs { std.sys
     }
 }
 
+pub fn SystemdBridge.disabled() -> SystemdBridge {
+    SystemdBridge {
+        session: systemd.Session.new(.None, .None),
+        activation: .None,
+    }
+}
+
 pub fn SystemdBridge.from_current_process() -> SystemdBridge needs { std.sys.Env, std.sys.Process } fails { systemd.Error } {
     let pid: u64 = std.sys.Process.pid().to_u64()
     SystemdBridge.from_env(pid)?
+}
+
+pub fn SystemdBridge.from_current_process_or_disabled() -> SystemdBridge needs { std.sys.Env, std.sys.Process } {
+    (try SystemdBridge.from_current_process()).ok() ?? SystemdBridge.disabled()
 }
 
 pub fn SystemdBridge.is_notify_enabled(b: SystemdBridge) -> bool {
