@@ -8,6 +8,15 @@ pub const SD_LISTEN_FDS_START: i32 = 3
 /// Upper bound on socket-activated file descriptors accepted by `parse_activation`.
 pub const MAX_LISTEN_FDS: u64 = 64
 
+/// Maximum byte length of a Unix `sockaddr_un.sun_path` endpoint (`< 108` bytes).
+pub const MAX_SUN_PATH_BYTES: u64 = 107
+
+/// Maximum byte length of a sanitized `STATUS=...` value.
+pub const MAX_STATUS_BYTES: u64 = 1024
+
+/// Maximum byte length of a formatted `sd_notify` datagram payload.
+pub const MAX_PAYLOAD_BYTES: u64 = 4096
+
 /// Lifecycle phase of a `Type=notify` / `Type=notify-reload` systemd service.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum LifecyclePhase {
@@ -23,6 +32,7 @@ pub enum Error {
     EmptyEndpoint
     InvalidEndpoint { reason: str }
     InvalidPid { raw: str }
+    InvalidErrno { code: u32 }
     InvalidListenFds { raw: str }
     TooManyListenFds { count: u64, max: u64 }
     MismatchedFdNames { expected: u64, actual: u64 }
@@ -34,15 +44,25 @@ pub enum Error {
 /// Validated `NOTIFY_SOCKET` endpoint (filesystem Unix socket path or Linux abstract socket).
 @derive(Eq, Ord, Hash, Show)
 pub struct NotifyEndpoint {
-    pub raw: str
-    pub is_abstract: bool
+    priv raw: str
+    priv is_abstract: bool
 }
 
+/// Returns the raw validated `NOTIFY_SOCKET` string.
+pub fn NotifyEndpoint.raw(ep: NotifyEndpoint) -> str { ep.raw.clone() }
+
+/// Returns whether this endpoint uses the Linux abstract Unix socket namespace (`@...`).
+pub fn NotifyEndpoint.is_abstract(ep: NotifyEndpoint) -> bool { ep.is_abstract }
+
 /// Validates a `NOTIFY_SOCKET` value according to `sd_notify(3)` rules:
-/// must start with `'/'` or `'@'`, have length `>= 2`, and contain no NUL bytes.
+/// must start with `'/'` or `'@'`, have length `2..=MAX_SUN_PATH_BYTES` (`< 108` bytes),
+/// and contain no NUL bytes.
 pub fn NotifyEndpoint.parse(raw: str) -> NotifyEndpoint fails { Error } {
     if raw.is_empty() { fail .EmptyEndpoint }
     let bytes: [u8] = raw
+    if bytes.len() > MAX_SUN_PATH_BYTES {
+        fail .InvalidEndpoint { reason: "endpoint exceeds Unix sun_path limit (< 108 bytes)" }
+    }
     for i in 0u64..bytes.len() {
         if bytes[i] == 0u8 {
             fail .InvalidEndpoint { reason: "endpoint contains NUL byte" }
@@ -68,7 +88,11 @@ pub fn NotifyEndpoint.parse_opt(raw: Option<str>) -> Option<NotifyEndpoint> fail
 
 /// Returns the socket address name (stripping the leading `'@'` for abstract sockets).
 pub fn NotifyEndpoint.socket_name(ep: NotifyEndpoint) -> str {
-    if ep.is_abstract { ep.raw[1..ep.raw.len()].clone() } else { ep.raw.clone() }
+    if ep.is_abstract && ep.raw.starts_with("@") {
+        ep.raw[1..ep.raw.len()].clone()
+    } else {
+        ep.raw.clone()
+    }
 }
 
 /// Structured notification assignment emitted over `NOTIFY_SOCKET`.
@@ -83,50 +107,84 @@ pub enum NotifyEvent {
     Errno(u32)
 }
 
-/// Sanitizes an untrusted status string for single-line `STATUS=...` payloads.
+priv fn utf8_char_len(u: u32) -> u64 {
+    if u < 0x80u32 {
+        1u64
+    } else if u < 0x800u32 {
+        2u64
+    } else if u < 0x10000u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+/// Sanitizes an untrusted status string for single-line `STATUS=...` payloads (capped to `MAX_STATUS_BYTES`).
 /// Replaces line/tab separators (`\r\n`, `\n`, `\r`, `\t`, U+2028, U+2029) with a single space
 /// and strips all other ASCII C0/DEL and Unicode C1 control characters so `KEY=VALUE` injection is impossible.
 pub fn sanitize_status(text: str) -> str {
     let out = std.text.Builder.new()
+    let written: u64 = 0u64
     let prev_cr = false
     for ch in text.chars() {
         let u: u32 = ch
         if u == 13u32 {
+            if written + 1u64 > MAX_STATUS_BYTES { break }
             out.push_byte(32u8)
+            written += 1u64
             prev_cr = true
         } else if u == 10u32 {
-            if !prev_cr { out.push_byte(32u8) }
+            if !prev_cr {
+                if written + 1u64 > MAX_STATUS_BYTES { break }
+                out.push_byte(32u8)
+                written += 1u64
+            }
             prev_cr = false
         } else {
             prev_cr = false
             if u == 9u32 || u == 0x2028u32 || u == 0x2029u32 {
+                if written + 1u64 > MAX_STATUS_BYTES { break }
                 out.push_byte(32u8)
+                written += 1u64
             } else if u < 32u32 || u == 127u32 || (u >= 0x80u32 && u <= 0x9Fu32) {
                 // Drop control characters.
             } else {
+                let add_len = utf8_char_len(u)
+                if written + add_len > MAX_STATUS_BYTES { break }
                 out.push_char(ch)
+                written += add_len
             }
         }
     }
     out.finish()
 }
 
-/// Formats a batch of `NotifyEvent` values as a newline-separated systemd `sd_notify` payload.
+/// Formats a batch of `NotifyEvent` values as a newline-separated systemd `sd_notify` payload,
+/// omitting invalid zero `MAINPID=0`/`ERRNO=0` events and capping total output to `MAX_PAYLOAD_BYTES`.
 pub fn format_payload(events: Vec<NotifyEvent>) -> str {
     let lines: Vec<str> = []
+    let total_bytes: u64 = 0u64
     for ev in events {
-        match ev {
-            .Ready => lines.push("READY=1"),
-            .Reloading { monotonic_usec } => {
-                lines.push("RELOADING=1")
-                lines.push("MONOTONIC_USEC=${monotonic_usec}")
-            }
-            .Stopping => lines.push("STOPPING=1"),
-            .Watchdog => lines.push("WATCHDOG=1"),
-            .Status(text) => lines.push("STATUS=${sanitize_status(text)}"),
-            .MainPid(pid) => lines.push("MAINPID=${pid}"),
-            .Errno(code) => lines.push("ERRNO=${code}"),
+        let batch: Vec<str> = match ev {
+            .Ready => ["READY=1"],
+            .Reloading { monotonic_usec } => ["RELOADING=1", "MONOTONIC_USEC=${monotonic_usec}"],
+            .Stopping => ["STOPPING=1"],
+            .Watchdog => ["WATCHDOG=1"],
+            .Status(text) => ["STATUS=${sanitize_status(text)}"],
+            .MainPid(pid) => if pid == 0u64 { [] } else { ["MAINPID=${pid}"] },
+            .Errno(code) => if code == 0u32 { [] } else { ["ERRNO=${code}"] },
         }
+        if batch.is_empty() { continue }
+        let added_bytes: u64 = 0u64
+        for j in 0u64..batch.len() {
+            if total_bytes + added_bytes > 0u64 { added_bytes += 1u64 }
+            added_bytes += batch[j].len()
+        }
+        if total_bytes + added_bytes > MAX_PAYLOAD_BYTES { break }
+        for line in batch {
+            lines.push(line.clone())
+        }
+        total_bytes += added_bytes
     }
     std.text.join(lines, "\n")
 }
@@ -149,6 +207,16 @@ pub fn SocketActivation.fd_by_name(a: SocketActivation, name: str) -> Option<i32
         if a.names[i] == name { return .Some(a.fds[i]) }
     }
     .None
+}
+
+/// Looks up all activated file descriptors matching `name` (avoiding multi-FD leaks when multiple sockets share a name).
+pub fn SocketActivation.fds_by_name(a: SocketActivation, name: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let limit = std.num.min(a.fds.len(), a.names.len())
+    for i in 0u64..limit {
+        if a.names[i] == name { out.push(a.fds[i]) }
+    }
+    out
 }
 
 priv fn parse_strict_u64(raw: str) -> Option<u64> {
@@ -203,7 +271,7 @@ pub fn parse_activation(
         fail .InvalidListenFds { raw: fds_raw.clone() }
     }
     if count == 0 {
-        fail .InvalidListenFds { raw: fds_raw.clone() }
+        return .None
     }
     if count > MAX_LISTEN_FDS {
         fail .TooManyListenFds { count, max: MAX_LISTEN_FDS }
@@ -268,10 +336,6 @@ pub fn parse_watchdog(
     .Some(WatchdogSchedule { timeout_usec, heartbeat_usec })
 }
 
-priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
-    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
-}
-
 /// Pure sans-I/O state machine tracking systemd service lifecycle (`Starting -> Ready -> Reloading -> Ready -> Stopping`)
 /// and watchdog heartbeat timing from explicit monotonic microsecond timestamps.
 @derive(Eq, Show)
@@ -311,13 +375,16 @@ pub fn Session.watchdog_ping_count(s: Session) -> u64 { s.watchdog_ping_count }
 pub fn Session.last_status(s: Session) -> Option<str> { s.last_status.clone() }
 
 /// Returns the monotonic timestamp (in microseconds) when the next watchdog heartbeat is due,
-/// or `.None` when watchdog is disabled or the service is stopping.
+/// or `.None` when watchdog is disabled, stopping, or the next deadline overflows `u64::MAX`.
 pub fn Session.next_watchdog_due_usec(s: Session) -> Option<u64> {
     if s.phase == .Stopping { return .None }
     let .Some(sched) = s.watchdog else { return .None }
     match s.last_watchdog_ping_usec {
         .None => .Some(0),
-        .Some(last) => .Some(saturating_add_u64(last, sched.heartbeat_usec)),
+        .Some(last) => {
+            if std.u64.MAX - last < sched.heartbeat_usec { return .None }
+            .Some(last + sched.heartbeat_usec)
+        }
     }
 }
 
@@ -410,13 +477,14 @@ pub fn Session.set_status(mut s: Session, status: str) -> Vec<NotifyEvent> {
     [.Status(status.clone())]
 }
 
-/// Produces an `ERRNO=...` notification batch (with optional `STATUS=...`).
+/// Produces an `ERRNO=...` notification batch (with optional `STATUS=...`), rejecting `ERRNO=0`.
 pub fn Session.report_errno(
     s: Session,
     code: u32,
     status: Option<str> = .None,
-) -> Vec<NotifyEvent> {
+) -> Vec<NotifyEvent> fails { Error } {
     let _ = s.phase
+    if code == 0u32 { fail .InvalidErrno { code } }
     let events: Vec<NotifyEvent> = [.Errno(code)]
     if status is .Some(msg) {
         events.push(.Status(msg.clone()))
@@ -424,9 +492,10 @@ pub fn Session.report_errno(
     events
 }
 
-/// Produces a `MAINPID=...` notification batch.
-pub fn Session.announce_main_pid(s: Session, pid: u64) -> Vec<NotifyEvent> {
+/// Produces a `MAINPID=...` notification batch, rejecting `MAINPID=0`.
+pub fn Session.announce_main_pid(s: Session, pid: u64) -> Vec<NotifyEvent> fails { Error } {
     let _ = s.phase
+    if pid == 0u64 { fail .InvalidPid { raw: "0" } }
     [.MainPid(pid)]
 }
 

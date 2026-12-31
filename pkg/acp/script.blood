@@ -9,7 +9,7 @@ pub struct Script {
     priv steering: bool = false
 }
 
-fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
+priv fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
     jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), body.clone())?)?
 }
 

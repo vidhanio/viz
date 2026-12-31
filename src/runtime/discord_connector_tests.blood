@@ -45,7 +45,7 @@ priv fn dc_handshake(
         events.push(ev)
     }
     for out_frame in conn.take_gateway_output() {
-        let reply = server.handle_gateway_frame(out_frame)
+        let reply = server.handle_gateway_frame(out_frame.expose().to_owned())
         assert(reply.close_code.is_none())
         for in_frame in reply.frames {
             if conn.receive_gateway_frame(in_frame, secrets, now_ns + 1_000, 1)? is .Some(ev) {
@@ -754,7 +754,7 @@ test "discord connector: heartbeat zombie detection, 502 uncertain outcome, fata
     assert(conn.tick(secrets, t_hb1, 2).is_none())
     let hb1_frames = conn.take_gateway_output()
     assert(hb1_frames.len() == 1)
-    let ack1 = server.handle_gateway_frame(hb1_frames[0]).frames[0].clone()
+    let ack1 = server.handle_gateway_frame(hb1_frames[0].expose().to_owned()).frames[0].clone()
     assert(conn.receive_gateway_frame(ack1, secrets, t_hb1 + 50 * DC_TEST_MS, 3)?.is_none())
 
     // Upstream 502 server error on mutating send becomes `.Uncertain` (never auto-duplicated).
@@ -773,7 +773,7 @@ test "discord connector: heartbeat zombie detection, 502 uncertain outcome, fata
     let t_hb2 = 15_000 * DC_TEST_MS
     assert(conn.tick(secrets, t_hb2, 4).is_none())
     let hb2 = conn.take_gateway_output()
-    assert(server.handle_gateway_frame(hb2[0]).frames.is_empty())
+    assert(server.handle_gateway_frame(hb2[0].expose().to_owned()).frames.is_empty())
 
     let d_hold = DeliveryId { value: 2 }
     assert(conn.enqueue_send(d_hold, ch, "hold until ready") == .Pending)
@@ -787,4 +787,124 @@ test "discord connector: heartbeat zombie detection, 502 uncertain outcome, fata
     let fatal_ev = conn.on_gateway_closed(.Some(4004), t_hb3 + 20 * DC_TEST_MS, 6)
     assert(fatal_ev is .Some(.Disconnected { resumable: false, .. }))
     assert(conn.phase() == .Stopped(.FatalGateway(.InvalidToken)))
+}
+
+test "discord connector regressions: DM recipient binding, chunk overflow/collision, concurrent bot-chain, delivery cap, backoff, scrubbing" {
+    let bot_id = discord.UserId.new(1100)
+    let owner = discord.UserId.new(1101)
+    let stranger = discord.UserId.new(1102)
+    let other_bot = discord.UserId.new(1103)
+    let allowed_ch = discord.ChannelId.new(1200)
+    let dm_owner = discord.ChannelId.new(1201)
+    let dm_stranger = discord.ChannelId.new(1202)
+    let unbound_ch = discord.ChannelId.new(1203)
+    let raw_tok = "connector-regression-secret-token"
+    let token = discord.BotToken.parse(raw_tok)?
+    let token_ref = SecretRef.parse("DC_REG_TOKEN")?
+    let secrets = dc_secrets_with("DC_REG_TOKEN", raw_tok)?
+
+    // 1. Rejects ws:// gateway_url in DiscordConnector.new.
+    assert((try DiscordConnector.new(DiscordConnectorConfig {
+        token_secret: token_ref.clone()
+        gateway_url: "ws://gateway.discord.gg/?v=10"
+    })) is .Err(.InvalidConfig(_)))
+
+    let server = discord.LocalDiscord.new()
+    server.add_bot(bot_id, "reg-bot", token)
+    server.add_user(owner, "owner", .Some("Owner $raw_tok"))
+    server.add_user(stranger, "stranger", .Some("Stranger"))
+    server.add_bot(other_bot, "other-bot", discord.BotToken.parse("other-bot-token")?)
+    server.add_channel(allowed_ch, "general")
+    server.add_direct_channel(dm_owner, owner, bot_id)
+    server.add_direct_channel(dm_stranger, stranger, bot_id)
+
+    let policy = dc_policy([owner], [other_bot], [allowed_ch], true, 2)
+    let conn = DiscordConnector.new(DiscordConnectorConfig {
+        token_secret: token_ref.clone()
+        policy
+        max_deliveries: 4u64
+    })?
+    let _ = dc_handshake(mut conn, mut server, secrets, 0)?
+
+    // 2. Unbound DM channel refused even when allow_dm == true!
+    assert(conn.enqueue_send(DeliveryId { value: 1 }, unbound_ch, "sneaky", true) is .Refused(_))
+    // Bound DM channel to unauthorized user is also refused!
+    conn.bind_dm_channel(dm_stranger, stranger)
+    assert(conn.enqueue_send(DeliveryId { value: 2 }, dm_stranger, "to stranger", true) is .Refused(_))
+    // Bound DM channel to authorized owner is allowed!
+    conn.bind_dm_channel(dm_owner, owner)
+    assert(conn.enqueue_send(DeliveryId { value: 3 }, dm_owner, "to owner", true) == .Pending)
+
+    // 3. enqueue_send_chunks rejects overflow and pre-checks DeliveryId collisions atomically!
+    let two_chunks_text = std.text.repeat("a", 2100)
+    assert(conn.enqueue_send_chunks(DeliveryId { value: std.u64.MAX }, allowed_ch, two_chunks_text).is_empty())
+    // DeliveryId 3 already exists -> starting at 2 for 2 chunks collides at 3 -> returns empty without adding 2!
+    assert(conn.enqueue_send_chunks(DeliveryId { value: 2 }, allowed_ch, two_chunks_text).is_empty())
+
+    // 4. BotChainGuard blocks concurrent reply enqueue bypass before REST completes!
+    let _ = server.script_message(other_bot, allowed_ch, "bot ping <@1100>")?
+    let bot_frames = server.drain_gateway_frames()
+    let .Some(.InboundMessage(im_bot)) = conn.receive_gateway_frame(bot_frames[0], secrets, 100 * DC_TEST_MS, 1)? else {
+        assert(false)
+        return
+    }
+    // hops == 1 from receiving other_bot's message; max_bot_hops == 2 -> 1st reply reserves hop 2, 2nd concurrent reply refused!
+    assert(conn.enqueue_reply_to_inbound(DeliveryId { value: 10 }, im_bot, "first reply") == .Pending)
+    assert(conn.enqueue_reply_to_inbound(DeliveryId { value: 11 }, im_bot, "concurrent bypass") is .Refused(_))
+
+    // 5. Bounded deliveries history (max_deliveries == 4) never exceeds cap!
+    for n in 20u64..30u64 {
+        let _ = conn.enqueue_send(DeliveryId { value: n }, unbound_ch, "refused-$n", false)
+    }
+    assert(conn.all_deliveries().len() <= 4u64)
+
+    // 6. Scrubbing: ignores <4-char secrets, scrubs content_type and display_name!
+    let redactor = SecretRedactor.new()
+    redactor.register("a")
+    redactor.register("ab")
+    redactor.register("abc")
+    assert(redactor.len() == 0u64)
+    assert(redactor.scrub("abc hello a") == "abc hello a")
+    redactor.register(raw_tok)
+    let scrubbed_up = dc_scrub_file_upload(redactor, discord.FileUpload {
+        filename: "f-$raw_tok.txt"
+        content_type: .Some("text/plain; secret=$raw_tok")
+        bytes: std.bytes.of_str("body")
+    })
+    assert(scrubbed_up.content_type is .Some(ct) && !ct.contains(raw_tok))
+    let hist_msg = discord.Message {
+        id: discord.MessageId.new(999)
+        channel_id: allowed_ch
+        author: discord.User { id: owner, username: "owner", global_name: .Some("Owner $raw_tok") }
+        content: "hi"
+    }
+    let formatted_hist = format_untrusted_history([hist_msg], redactor)
+    assert(!formatted_hist.contains(raw_tok))
+
+    // 7. Backoff preserved across connect() on fresh (non-resumable) reconnects!
+    let .Some(.ReconnectScheduled { fresh: true, .. }) = conn.receive_gateway_frame(
+        server.emit_invalid_session(false),
+        secrets,
+        500 * DC_TEST_MS,
+        1,
+    )? else {
+        assert(false)
+        return
+    }
+    assert(!conn.can_resume())
+    conn.connect(secrets, 6_000 * DC_TEST_MS)?
+    // Receive Hello (still not Ready) then another non-resumable op 9 -> backoff attempts must be preserved (not reset to 0)!
+    let _ = conn.receive_gateway_frame(server.connect_gateway(10_000), secrets, 6_000 * DC_TEST_MS, 2)?
+    let _ = conn.take_gateway_output()
+    let .Some(.ReconnectScheduled { after_ms: after2, .. }) = conn.receive_gateway_frame(
+        server.emit_invalid_session(false),
+        secrets,
+        6_100 * DC_TEST_MS,
+        0,
+    )? else {
+        assert(false)
+        return
+    }
+    // With preserved reconnect_attempts >= 1, exponential backoff keeps growing cleanly.
+    assert(after2 >= 1_000)
 }

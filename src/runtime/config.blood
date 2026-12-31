@@ -184,8 +184,13 @@ priv fn parse_agent_string(snap: config.Snapshot, key: str) -> Option<str> fails
     .Some(text)
 }
 
+priv fn check_program_path(raw: str) -> str fails { Error } {
+    if raw.trim().is_empty() || raw.len() > 4096 || raw.contains("\0") { fail .Unavailable }
+    raw.clone()
+}
+
 fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
-    if config.harness.is_empty() || config.harness.len() > 4096 { fail .Unavailable }
+    let program = check_program_path(config.harness)?
     let version: Option<acp.Version> = if config.acp_version is .Some(v) {
         .Some(parse_acp_version(v)?)
     } else {
@@ -199,13 +204,13 @@ fn ServerConfig.validate(config: ServerConfig) -> Settings fails { Error } {
         generation: viz.contract.ProbeGen { value: 0 }
     }
     let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
-    endpoints.insert(default_name.clone(), HarnessEndpoint { program: config.harness.clone(), version })
+    endpoints.insert(default_name.clone(), HarnessEndpoint { program: program.clone(), version })
     let agents = viz.contract.AgentCatalog {
         default_harness: .Some(default_name)
         harnesses: [spec]
         presets: []
     }
-    Settings { program: config.harness.clone(), version, agents, endpoints }
+    Settings { program, version, agents, endpoints }
 }
 
 fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
@@ -230,8 +235,8 @@ fn load_settings_str(text: str, source_name: str) -> Settings fails { Error } {
         let .Some(h_tbl) = harnesses_tbl.get_table(raw_name) else { fail .Unavailable }
         let name = viz.contract.HarnessName { value: raw_name.clone() }
         let .Ok(prog_opt) = try snap.get<str>("harnesses.$raw_name.program") else { fail .Unavailable }
-        let .Some(program) = prog_opt else { fail .Unavailable }
-        if program.is_empty() || program.len() > 4096 { fail .Unavailable }
+        let .Some(raw_program) = prog_opt else { fail .Unavailable }
+        let program = check_program_path(raw_program)?
         let args = read_harness_args(h_tbl)?
         let env = read_harness_env(h_tbl)?
         let .Ok(ver_opt) = try snap.get<u64>("harnesses.$raw_name.acp_version") else { fail .Unavailable }

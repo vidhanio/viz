@@ -2,25 +2,27 @@ namespace systemd
 
 test "NotifyEndpoint parses filesystem and abstract sockets and rejects malformed values" {
     let fs_ep = NotifyEndpoint.parse("/run/systemd/notify")?
-    assert(fs_ep.raw == "/run/systemd/notify")
-    assert(!fs_ep.is_abstract)
+    assert(fs_ep.raw() == "/run/systemd/notify")
+    assert(!fs_ep.is_abstract())
     assert(fs_ep.socket_name() == "/run/systemd/notify")
 
     let abs_ep = NotifyEndpoint.parse("@/org/freedesktop/systemd1/notify")?
-    assert(abs_ep.raw == "@/org/freedesktop/systemd1/notify")
-    assert(abs_ep.is_abstract)
+    assert(abs_ep.raw() == "@/org/freedesktop/systemd1/notify")
+    assert(abs_ep.is_abstract())
     assert(abs_ep.socket_name() == "/org/freedesktop/systemd1/notify")
 
     assert(NotifyEndpoint.parse_opt(.None)? is .None)
-    assert(NotifyEndpoint.parse_opt(.Some("/run/notify"))? == .Some(NotifyEndpoint {
-        raw: "/run/notify",
-        is_abstract: false,
-    }))
+    assert(NotifyEndpoint.parse_opt(.Some("/run/notify"))? == .Some(NotifyEndpoint.parse("/run/notify")?))
 
     assert((try NotifyEndpoint.parse("")) is .Err(.EmptyEndpoint))
     assert((try NotifyEndpoint.parse("relative/notify")) is .Err(.InvalidEndpoint { .. }))
     assert((try NotifyEndpoint.parse("/")) is .Err(.InvalidEndpoint { .. }))
     assert((try NotifyEndpoint.parse("@")) is .Err(.InvalidEndpoint { .. }))
+    // sun_path limit (< 108 bytes): 107 bytes accepted, 108 bytes rejected.
+    let ok_107 = "/${std.text.repeat("a", 106)}"
+    assert(NotifyEndpoint.parse(ok_107)?.raw().len() == 107)
+    let too_long_108 = "/${std.text.repeat("a", 107)}"
+    assert((try NotifyEndpoint.parse(too_long_108)) is .Err(.InvalidEndpoint { .. }))
 
     let with_nul = std.bytes.Bytes.new()
     with_nul.push_str("/run/notify")
@@ -105,11 +107,22 @@ test "parse_activation handles matching PID, non-matching PID, named fds, and er
     assert(act64.fds[0] == SD_LISTEN_FDS_START)
     assert(act64.fds[63] == SD_LISTEN_FDS_START + 63)
 
+    // LISTEN_FDS=0 treated as .None per sd_listen_fds(3).
+    assert(parse_activation(10, .Some("10"), .Some("0"), .None)?.is_none())
+
+    // Multi-FD fds_by_name returns all FDs sharing a name (avoiding multi-FD leak).
+    let .Some(multi) = parse_activation(501, .Some("501"), .Some("3"), .Some("http:metrics:http"))? else {
+        assert(false)
+        return
+    }
+    assert(multi.fds_by_name("http") == [3, 5])
+    assert(multi.fds_by_name("metrics") == [4])
+    assert(multi.fds_by_name("missing").is_empty())
+
     // Malformed / invalid values fail with specific Error variants.
     assert((try parse_activation(10, .Some("abc"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
     assert((try parse_activation(10, .Some("0"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
     assert((try parse_activation(10, .Some("+10"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
-    assert((try parse_activation(10, .Some("10"), .Some("0"), .None)) is .Err(.InvalidListenFds { .. }))
     assert((try parse_activation(10, .Some("10"), .Some("-2"), .None)) is .Err(.InvalidListenFds { .. }))
     assert((try parse_activation(10, .Some("10"), .Some("nope"), .None)) is .Err(.InvalidListenFds { .. }))
     assert((try parse_activation(10, .Some("10"), .Some("65"), .None)) is .Err(.TooManyListenFds { count: 65, max: 64 }))
@@ -206,9 +219,12 @@ test "Session enforces notify-reload lifecycle transitions and watchdog schedule
     assert(ev_reloaded == [.Ready, .Status("Reloaded")])
     assert(s.next_watchdog_due_usec() == .Some(13_500_000))
 
-    // Auxiliary events.
-    assert(format_payload(s.announce_main_pid(777)) == "MAINPID=777")
-    assert(format_payload(s.report_errno(13, .Some("EACCES"))) == "ERRNO=13\nSTATUS=EACCES")
+    // Auxiliary events (and rejection of MAINPID=0 / ERRNO=0).
+    assert(format_payload(s.announce_main_pid(777)?) == "MAINPID=777")
+    assert(format_payload(s.report_errno(13, .Some("EACCES"))?) == "ERRNO=13\nSTATUS=EACCES")
+    assert((try s.announce_main_pid(0)) is .Err(.InvalidPid { .. }))
+    assert((try s.report_errno(0)) is .Err(.InvalidErrno { code: 0 }))
+    assert(format_payload([.MainPid(0), .Errno(0)]).is_empty())
     assert(format_payload(s.set_status("Idle")) == "STATUS=Idle")
 
     // Ready -> Stopping; terminal state rejects further transitions and disables watchdog.
@@ -235,7 +251,7 @@ test "FakeSystemd captures payloads, watchdog heartbeats, and lifecycle transiti
 
     let fake = FakeSystemd.with_endpoint(ep, wd, act)
     assert(fake.phase() == .Starting)
-    assert(fake.endpoint().is_abstract)
+    assert(fake.endpoint().is_abstract())
     assert(fake.activation() == act)
 
     let p1 = fake.mark_ready(1_000_000, .Some("Ready\non unix"))?
@@ -285,9 +301,25 @@ test "Session and FakeSystemd handle startup/reload stops, slow-start watchdog, 
     assert(s.watchdog_ping_count() == 1)
     assert(s.next_watchdog_due_usec() == .Some(1_500))
 
+    // Near u64::MAX: overflowing next deadline returns .None to prevent a tight loop at u64::MAX!
     let near_max = std.u64.MAX - 10
     assert(s.mark_ready(near_max)? == [.Ready])
-    assert(s.next_watchdog_due_usec() == .Some(std.u64.MAX))
+    assert(s.next_watchdog_due_usec().is_none())
+    assert(!s.watchdog_overdue(std.u64.MAX))
+    assert(s.tick_watchdog(std.u64.MAX).is_empty())
+
+    // Status and payload size bounds (1024B status cap, 4096B payload cap).
+    let long_status = std.text.repeat("é", 600) // 1200 UTF-8 bytes
+    let sanitized = sanitize_status(long_status)
+    assert(sanitized.len() <= MAX_STATUS_BYTES)
+    assert(sanitized.len() == 1024)
+    let many_events: Vec<NotifyEvent> = []
+    for _ in 0u64..10u64 {
+        many_events.push(.Status(std.text.repeat("x", 1024)))
+    }
+    let capped_payload = format_payload(many_events)
+    assert(capped_payload.len() <= MAX_PAYLOAD_BYTES)
+    assert(!capped_payload.is_empty())
 
     // Stopping directly from Starting and from Reloading are both valid.
     let abort_start = FakeSystemd.new()

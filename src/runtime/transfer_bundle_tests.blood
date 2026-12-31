@@ -342,3 +342,110 @@ test "transfer bundle host TempDir pack and unpack restores byte-exact workspace
         assert std.sys.Fs.read(std.path.join(dest_dir, "snapshot.bin"))? == file_b
     }
 }
+
+test "transfer bundle rejects .git segments, symlinks on disk, manifest smuggling, excessive dirs, and redacts Show" {
+    provide { std.sys.MemFs } {
+        // 1. Case-insensitive .git segments rejected in SafeRelPath.
+        assert (try SafeRelPath.parse(".git")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse(".git/config")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse(".GIT/hooks/pre-commit")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("nested/.Git/HEAD")) is .Err(.UnsafePath(_))
+
+        // 2. Pack rejects symlinks on disk (both leaf symlink and intermediate directory symlink).
+        std.sys.Fs.make_dir_all("/sym-src/sub")?
+        std.sys.Fs.make_dir_all("/outside-dir")?
+        std.sys.Fs.write("/outside-dir/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("/outside-dir/secret.txt", "/sym-src/leaf-link.txt")?
+        std.sys.Fs.symlink("/outside-dir", "/sym-src/dir-link")?
+        let meta = tb_sample_metadata()
+        assert (try pack_transfer_bundle("/sym-src", meta, ["leaf-link.txt"], BundleLimits.default())) is .Err(.UnsafePath(_))
+        assert (try pack_transfer_bundle("/sym-src", meta, ["dir-link/secret.txt"], BundleLimits.default())) is .Err(.UnsafePath(_))
+
+        // 3. Unpack rejects pre-existing symlink at destination component without following it.
+        std.sys.Fs.write("/sym-src/ok.txt", std.bytes.of_str("hello"))?
+        let packed = pack_transfer_bundle("/sym-src", meta, ["ok.txt"], BundleLimits.default())?
+        std.sys.Fs.make_dir_all("/sym-dst")?
+        std.sys.Fs.symlink("/outside-dir/secret.txt", "/sym-dst/ok.txt")?
+        assert (try unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, "/sym-dst", BundleLimits.default())) is .Err(.UnsafePath(_))
+        assert std.sys.Fs.read("/outside-dir/secret.txt")? == std.bytes.of_str("secret")
+
+        // 4. Exact set equality between files/* tar entries and meta.dirty_files (rejects smuggling and missing entries).
+        let smuggle_meta = BundleMetadata {
+            transfer_id: "xfer-smuggle",
+            source_machine: 1u64,
+            source_project: 1u64,
+            source_thread: 1u64,
+            dest_machine: 2u64,
+            harness: "claude",
+            dirty_files: ["declared.txt"],
+        }
+        let smuggle_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, tb_meta_json_bytes(smuggle_meta)),
+            ("files/declared.txt", std.bytes.of_str("ok")),
+            ("files/smuggled.txt", std.bytes.of_str("sneaky")),
+        ])?
+        let smuggle_digest = BundleDigest.from_bytes(smuggle_tar.view_of())
+        assert (try unpack_transfer_bundle(smuggle_tar.view_of(), smuggle_digest, "/dst-smuggle", BundleLimits.default())) is .Err(.CorruptArchive(_))
+        assert !(std.sys.Fs.exists("/dst-smuggle")?)
+
+        let missing_entry_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, tb_meta_json_bytes(smuggle_meta)),
+        ])?
+        let missing_digest = BundleDigest.from_bytes(missing_entry_tar.view_of())
+        assert (try unpack_transfer_bundle(missing_entry_tar.view_of(), missing_digest, "/dst-missing", BundleLimits.default())) is .Err(.CorruptArchive(_))
+        assert !(std.sys.Fs.exists("/dst-missing")?)
+
+        // 5. Truncated tar with huge claimed header.size fails cleanly without pre-allocating header.size.
+        let fake_hdr_writer = tar.Writer.with_options(tar.Options.raw())
+        let fake_tar: Vec<u8> = []
+        let huge_hdr = tar.Header.file("files/giant.bin", 32_000_000u64)
+        let _ = try fake_hdr_writer.write_entry(huge_hdr, [], mut fake_tar)
+        // Craft a raw 512-byte USTAR header claiming 32 MiB followed by zero data bytes.
+        let raw_hdr = Vec.filled<u8>(512u64, 0u8)
+        let name_bytes = std.bytes.of_str("files/giant.bin")
+        for i in 0u64..name_bytes.len() { raw_hdr[i] = name_bytes[i] }
+        let mode_bytes = std.bytes.of_str("0000644\0")
+        for i in 0u64..mode_bytes.len() { raw_hdr[100u64 + i] = mode_bytes[i] }
+        let size_octal = std.bytes.of_str("00172053400\0") // ~32 MiB in octal
+        for i in 0u64..size_octal.len() { raw_hdr[124u64 + i] = size_octal[i] }
+        raw_hdr[156u64] = '0'
+        let magic = std.bytes.of_str("ustar\000")
+        for i in 0u64..magic.len() { raw_hdr[257u64 + i] = magic[i] }
+        for i in 148u64..156u64 { raw_hdr[i] = ' ' }
+        let csum: u64 = 0u64
+        for b in raw_hdr { csum += b.to_u64() }
+        let oct_buf: Vec<u8> = Vec.filled<u8>(6u64, '0')
+        let tmp = csum
+        let pos: u64 = 6u64
+        while pos > 0u64 {
+            pos -= 1u64
+            oct_buf[pos] = (48u64 + (tmp & 7u64)).to_u8()
+            tmp = tmp >> 3u64
+        }
+        for i in 0u64..6u64 { raw_hdr[148u64 + i] = oct_buf[i] }
+        raw_hdr[154u64] = 0u8
+        raw_hdr[155u64] = ' '
+        let trunc_digest = BundleDigest.from_bytes(raw_hdr.view_of())
+        assert (try unpack_transfer_bundle(raw_hdr.view_of(), trunc_digest, "/dst-trunc", BundleLimits.default())) is .Err(.CorruptArchive(_))
+
+        // 6. Excessive directory entries are bounded.
+        let dir_writer = tar.Writer.with_options(tar.Options.raw())
+        let dir_tar: Vec<u8> = []
+        let tiny_limits = BundleLimits { max_total_bytes: 1_048_576u64, max_files: 1u64 }
+        // max_dir_entries = 1*4 + 16 = 20; emit 25 directory entries.
+        for i in 0u64..25u64 {
+            let dh = tar.Header.dir("files/d${i}/")
+            dir_writer.write_entry(dh, [], mut dir_tar)?
+        }
+        dir_writer.finish(mut dir_tar)?
+        let dir_digest = BundleDigest.from_bytes(dir_tar.view_of())
+        assert (try unpack_transfer_bundle(dir_tar.view_of(), dir_digest, "/dst-dirs", tiny_limits)) == .Err(.TooManyFiles)
+
+        // 7. Show output redacts tar_bytes and timer prompts.
+        let shown = "${packed}"
+        assert !shown.contains("check deploy status")
+        assert !shown.contains("post standup summary")
+        assert shown.contains("<redacted")
+        assert shown.contains("bytes>")
+    }
+}

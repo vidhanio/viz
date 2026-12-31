@@ -245,3 +245,64 @@ test "resume session-loss errors surface as SessionLost and keep client Ready" {
     let _ = c2.open("/work", .Some(SessionId { value: "bad" }))?
     assert (try c2.receive(err_resp(RequestId { value: 3 }, -32602, "invalid cwd")?)) is .Err(.Refused)
 }
+
+test "acp state wedges, cancel_request on Closed, session/close cleanup, prompt_blocks caps, and control ID validation" {
+    // 1. Side-call decode error clears c.side (does not wedge future calls).
+    let c = Client.new()
+    let _ = init_with_caps(
+        mut c,
+        .V2,
+        "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"prompt\":{\"image\":{}},\"title\":{}}}}",
+    )?
+    let _ = c.open("/work")?
+    let _ = c.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"m\"}]}")?)?
+    assert !c.offers.config_options.is_empty()
+
+    let bad_side = c.control(.AuthStatus)?
+    // Return malformed result (array instead of object) -> fails Malformed, but clears c.side!
+    assert (try c.receive(ok_resp(bad_side.id, "[]")?)) is .Err(.Malformed)
+    let ok_side = c.control(.AuthStatus)?
+    assert c.receive(ok_resp(ok_side.id, "{\"state\":\"signed_in\"}")?)? is .Controlled(_, .Status(_))
+
+    // 2. Non-empty control IDs enforced.
+    assert (try c.control(.Login(MethodId { value: "" }))) is .Err(.Malformed)
+    assert (try c.control(.Set(ConfigId { value: "" }, .Boolean(true)))) is .Err(.Malformed)
+    assert (try c.control(.Set(ConfigId { value: "k" }, .Id("")))) is .Err(.Malformed)
+    assert (try c.control(.CancelTool(ToolId { value: "" }))) is .Err(.Malformed)
+    assert (try c.control(.CancelTerminal(TerminalId { value: "" }))) is .Err(.Malformed)
+
+    // 3. prompt_blocks caps block count and image payload size before encoding.
+    let too_many: Vec<PromptBlock> = []
+    for _ in 0u64..MAX_PROMPT_BLOCKS + 1u64 {
+        too_many.push(.Text("x"))
+    }
+    assert (try c.prompt_blocks(too_many.view_of())) is .Err(.Limit)
+    let huge_img = std.text.repeat("A", MAX_FRAME + 1u64)
+    assert (try c.prompt_blocks([.Image { data: huge_img, mime_type: "image/png" }])) is .Err(.Limit)
+
+    // 4. v2 state_update: idle with error transitions cleanly out of .Inserted (no wedge!).
+    let p1 = c.prompt("run")?
+    assert c.receive(ok_resp(p1.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
+    let err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"
+    assert (try c.receive(err_idle)) is .Err(.Refused)
+    // Client is back in .Idle, NOT wedged in .Inserted — next prompt succeeds!
+    let p2 = c.prompt("recover")?
+    assert c.receive(ok_resp(p2.id, "{\"messageId\":\"u2\"}")?)? is .Inserted(_)
+    let null_err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":null,\"stopReason\":\"end_turn\"}}}"
+    assert c.receive(null_err_idle)? == .Ended(.Complete)
+
+    // 5. session/close clears pending, offers, last_message, tokens, and cancelling.
+    c.last_message = .Some(MessageId { value: "m-old" })
+    c.tokens = .Some(Tokens { total_tokens: 10, input_tokens: .None, output_tokens: .None, thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None })
+    let close_req = c.close()?
+    let .Ok(.Request { request: close_rpc }) = try jsonrpc.parse_message(close_req) else { assert false; return }
+    let close_id = RequestId { value: close_rpc.id.as_i64() ?? 0 }
+    assert c.receive(ok_resp(close_id, "{}")?)? == .Closed
+    assert c.offers.config_options.is_empty()
+    assert c.last_message.is_none()
+    assert c.tokens.is_none()
+
+    // 6. cancel_request checks .Closed and returns .Transport.
+    let _ = c.disconnect()
+    assert (try c.cancel_request(RequestId { value: 1 })) is .Err(.Transport)
+}

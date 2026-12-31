@@ -43,6 +43,17 @@ pub enum Reply {
     Cancel
 }
 
+priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 4096 { fail .Malformed }
+    let parsed = std.url.parse(raw) catch {
+        std.Malformed { .. } => fail .Malformed
+    }
+    if !(parsed.scheme == "http" || parsed.scheme == "https") || parsed.host.is_empty() {
+        fail .Malformed
+    }
+    raw.clone()
+}
+
 fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, std.json.Bad } {
     if c.pending.len() >= 16 || c.sequence == std.u64.MAX { fail .Limit }
     if request.id.is_null() { fail .Malformed }
@@ -85,7 +96,12 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
                     if schema.kind()? != .Object { fail .Malformed }
                     .Form(message, std.json.encode(schema.decode<std.json.Value>()?))
                 }
-                "url" => .Url(message, p.field("elicitationId")?.as_str()?, p.field("url")?.as_str()?)
+                "url" => {
+                    let elicit_id = p.field("elicitationId")?.as_str()?
+                    if elicit_id.is_empty() || elicit_id.len() > 512 { fail .Malformed }
+                    let safe_url = validate_elicitation_url(p.field("url")?.as_str()?)?
+                    .Url(message, elicit_id, safe_url)
+                }
                 _ => .Extension(request.method.clone())
             }
         }
@@ -168,6 +184,12 @@ priv fn response_frame(id: jsonrpc.Id, question: Question, reply: Reply) -> str 
         jsonrpc.Response.ok(id.clone(), body)
     }
     let .Ok(frame) = try jsonrpc.encode_response(resp) else { fail .Malformed }
+    frame
+}
+
+priv fn decline(id: jsonrpc.Id) -> str fails { Error } {
+    let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.method_not_found())) else { fail .Malformed }
+    if frame.len() > MAX_FRAME { fail .Limit }
     frame
 }
 

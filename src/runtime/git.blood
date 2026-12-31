@@ -306,12 +306,25 @@ priv fn read_blob_opt(mut store: git.object.Store, oid: Option<git.Oid>) -> Vec<
 
 priv fn read_worktree_file(root: str, rel_path: str) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { GitError } {
     let abs = std.path.join(root, rel_path)
-    let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-    if !exists { return .None }
-    let st = std.sys.Fs.lstat(abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-    let data = std.sys.Fs.read(abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-    let mode: u32 = if (st.mode.to_u32() & 0o111u32) != 0u32 { 0o100755u32 } else { 0o100644u32 }
-    .Some((mode, move data))
+    let st = match (try std.sys.Fs.lstat(abs)) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound | .NotDir, .. }) => return .None
+        .Err(std.sys.IoError { kind, path, .. }) => fail .Io { kind, path }
+    }
+    match st.kind {
+        .Symlink => {
+            let target = std.sys.Fs.read_link(abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
+            .Some((0o120000u32, std.bytes.of_str(target)))
+        }
+        .Dir | .Other => .None
+        .File => {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(abs, std.u64.MAX) catch {
+                std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+            }
+            let mode: u32 = if (st.mode.to_u32() & 0o111u32) != 0u32 { 0o100755u32 } else { 0o100644u32 }
+            .Some((mode, std.bytes.Bytes.into_vec(move data)))
+        }
+    }
 }
 
 fn assemble_diff(scope: DiffScope, move files: Vec<FilePatch>) -> DiffResult {
@@ -449,16 +462,17 @@ pub fn compute_diff(root: RepoRoot, scope: DiffScope, context: u64 = 3u64) -> Di
             }
             let patches: Vec<FilePatch> = []
             for fd in diffs {
+                if fd.old_mode == 0o160000u32 || fd.new_mode == 0o160000u32 { continue }
                 let old_data = read_blob_opt(mut store, fd.old_oid)?
-                let new_data: Vec<u8> = if fd.kind is .Deleted {
-                    []
+                let (new_mode, new_data): (u32, Vec<u8>) = if fd.kind is .Deleted {
+                    (fd.new_mode, [])
                 } else {
                     match read_worktree_file(repo.root, fd.path)? {
-                        .Some((_, d)) => move d
-                        .None => []
+                        .Some((m, d)) => (m, move d)
+                        .None => continue
                     }
                 }
-                patches.push(build_file_patch(fd.path, fd.kind, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid, old_data.view_of(), new_data.view_of(), context))
+                patches.push(build_file_patch(fd.path, fd.kind, fd.old_mode, new_mode, fd.old_oid, fd.new_oid, old_data.view_of(), new_data.view_of(), context))
             }
             assemble_diff(scope, move patches)
         }

@@ -172,3 +172,48 @@ test "blob cleanup handles empty root, clock skew, and missing creation timestam
         assert store.contains(b.digest)?
     }
 }
+
+test "blob store validates explicit_mime and filename and rejects non-regular ingest_file targets" {
+    provide { std.sys.MemFs } {
+        let store = BlobStore.with_defaults("/blobs-sec")
+        let data = std.bytes.of_str("hello blob")
+
+        // Invalid explicit MIME values rejected.
+        assert (try store.put_bytes(data, "ok.txt", .Some(""), blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("not-a-mime"), blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain\r\nX-Bad: 1"), blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain; evil"), blob_ts(1))) == .Err(.Io)
+
+        // Invalid filenames rejected.
+        assert (try store.put_bytes(data, "../escape.txt", .None, blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "sub/file.txt", .None, blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "bad\nname.txt", .None, blob_ts(1))) == .Err(.Io)
+
+        // ingest_file rejects directories and symlinks (regular files only).
+        std.sys.Fs.make_dir_all("/work/dir-target")?
+        std.sys.Fs.write("/work/real.txt", data)?
+        std.sys.Fs.symlink("/work/real.txt", "/work/link.txt")?
+        assert (try store.ingest_file("/work/dir-target", blob_ts(2))) == .Err(.Io)
+        assert (try store.ingest_file("/work/link.txt", blob_ts(2))) == .Err(.Io)
+
+        // Existing valid blob is preserved across duplicate put_bytes calls.
+        let b1 = store.put_bytes(data, "ok.txt", .Some("text/plain"), blob_ts(3))?
+        let b2 = store.put_bytes(data, "ok2.txt", .Some("text/plain"), blob_ts(3))?
+        assert b1.digest == b2.digest
+        assert store.get_bytes(b1.digest)? == data
+    }
+}
+
+@tag("host")
+test "blob store creates blobs with restrictive 0600 permissions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blob-mode-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let store = BlobStore.with_defaults(dir.join("blobs")?)
+        let saved = store.put_bytes(std.bytes.of_str("private-blob"), "secret.txt", .None, blob_ts(10))?
+        let path = store.blob_path(saved.digest)?
+        let st = std.sys.Fs.lstat(path)?
+        assert (st.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+}

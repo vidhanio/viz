@@ -217,7 +217,7 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
                     _ => fail verify.Refused {}
                 }
                 let out = sut.session.take_output()
-                if !out.is_empty() { sut.sent_resume = out[0].contains("\"op\":6") }
+                if !out.is_empty() { sut.sent_resume = out[0].expose().contains("\"op\":6") }
                 res
             }
             .Ready => {

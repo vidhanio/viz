@@ -374,3 +374,10 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
     // Re-applying identical options produces no update and does not bump generation.
     assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()
 }
+
+test "config rejects whitespace-only and NUL-containing harness program paths" {
+    assert (try load_settings_str("harness = \"   \"\n", "config.toml")).is_err()
+    assert (try load_settings_str("harness = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"\\t  \"\n", "config.toml")).is_err()
+    assert (try load_settings_str("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
+}

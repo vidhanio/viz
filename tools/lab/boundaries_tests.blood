@@ -26,40 +26,118 @@ priv fn b_bytes_to_str(bytes: Vec<u8>) -> str fails { std.Malformed } {
     str.from_utf8(bytes)?
 }
 
+priv fn b_is_ident(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// Skips a Blood string or character literal starting at `start`:
+/// - Single-quoted char literal: `'x'`, `'"'`, `'\''`, `'\u{...}'`
+/// - Block string literal: `"""..."""`
+/// - Raw string literal: `r"..."`, `r#"..."#`, `r##"..."##`, ...
+/// - Standard string literal: `"..."`
+/// Returns `.Some(end_index)` (index immediately after the closing delimiter), or `.None` if `start`
+/// does not begin a string/char literal.
+priv fn b_skip_literal(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if start >= n { return .None }
+    let b = bytes[start]
+
+    // 1. Single-quoted char literal: '...'
+    if b == 39u8 {
+        let j = start + 1u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 {
+                j += 2u64
+                continue
+            }
+            if c == 39u8 { return .Some(j + 1u64) }
+            if c == 10u8 { return .None }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    // 2. Raw string literal: r"..." or r#+"..."#+
+    if b == 114u8 && (start == 0u64 || !b_is_ident(bytes[start - 1u64])) {
+        let hashes: u64 = 0u64
+        let j = start + 1u64
+        while j < n && bytes[j] == 35u8 {
+            hashes += 1u64
+            j += 1u64
+        }
+        if j < n && bytes[j] == 34u8 {
+            j += 1u64
+            while j < n {
+                if bytes[j] == 34u8 {
+                    let k = j + 1u64
+                    let matched: u64 = 0u64
+                    while matched < hashes && k + matched < n && bytes[k + matched] == 35u8 {
+                        matched += 1u64
+                    }
+                    if matched == hashes {
+                        return .Some(k + hashes)
+                    }
+                }
+                j += 1u64
+            }
+            return .Some(n)
+        }
+    }
+
+    // 3. Block string literal: """..."""
+    if b == 34u8 && start + 2u64 < n && bytes[start + 1u64] == 34u8 && bytes[start + 2u64] == 34u8 {
+        let j = start + 3u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 && j + 1u64 < n {
+                j += 2u64
+                continue
+            }
+            if c == 34u8 && j + 2u64 < n && bytes[j + 1u64] == 34u8 && bytes[j + 2u64] == 34u8 {
+                return .Some(j + 3u64)
+            }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    // 4. Standard string literal: "..."
+    if b == 34u8 {
+        let j = start + 1u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 && j + 1u64 < n {
+                j += 2u64
+                continue
+            }
+            if c == 34u8 { return .Some(j + 1u64) }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    .None
+}
+
 priv fn b_strip_line_comments(src: str) -> str fails { std.Malformed } {
     let out: Vec<u8> = []
     let bytes: [u8] = src
     let i: u64 = 0
-    let in_str = false
-    let esc = false
     while i < bytes.len() {
-        let b = bytes[i]
-        if in_str {
-            out.push(b)
-            if esc {
-                esc = false
-            } else if b == 92u8 {
-                esc = true
-            } else if b == 34u8 {
-                in_str = false
-            }
-            i += 1
-        } else if b == 34u8 {
-            in_str = true
-            out.push(b)
-            i += 1
-        } else if b == 47u8 && i + 1 < bytes.len() && bytes[i + 1] == 47u8 {
+        if b_skip_literal(bytes, i) is .Some(end) {
+            for k in i..end { out.push(bytes[k]) }
+            i = end
+            continue
+        }
+        if bytes[i] == 47u8 && i + 1 < bytes.len() && bytes[i + 1] == 47u8 {
             while i < bytes.len() && bytes[i] != 10u8 { i += 1 }
         } else {
-            out.push(b)
+            out.push(bytes[i])
             i += 1
         }
     }
     b_bytes_to_str(out)?
-}
-
-priv fn b_is_ident(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
 }
 
 priv fn b_is_ws(b: u8) -> bool {
@@ -303,20 +381,12 @@ priv fn b_has_forbidden_pure_token(src: str) -> Option<str> fails { std.Malforme
     let clean = b_strip_line_comments(src)?
     let bytes: [u8] = clean
     let i: u64 = 0
-    let in_str = false
-    let esc = false
     while i < bytes.len() {
+        if b_skip_literal(bytes, i) is .Some(end) {
+            i = end
+            continue
+        }
         let b = bytes[i]
-        if in_str {
-            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
-            i += 1
-            continue
-        }
-        if b == 34u8 {
-            in_str = true
-            i += 1
-            continue
-        }
         for kw in ["ffi", "allow_ffi", "allow_callbacks"] {
             if b_match_word_at(bytes, i, kw) {
                 let k = b_skip_ws(bytes, i + kw.len())
@@ -336,7 +406,7 @@ priv fn b_has_forbidden_pure_token(src: str) -> Option<str> fails { std.Malforme
             let k = b_skip_ws(bytes, i + 3)
             if k < bytes.len() && bytes[k] == 46u8 {
                 let q = b_skip_ws(bytes, k + 1)
-                for seg in ["sys", "os", "tasks", "perf", "Unsafe"] {
+                for seg in ["sys", "os", "tasks", "perf", "Unsafe", "rt"] {
                     if b_match_word_at(bytes, q, seg) {
                         return .Some("std.${seg}")
                     }
@@ -344,7 +414,12 @@ priv fn b_has_forbidden_pure_token(src: str) -> Option<str> fails { std.Malforme
             }
         }
         if b_match_word_at(bytes, i, "extern") { return .Some("extern") }
-        if b == 64u8 && b_match_word_at(bytes, i + 1, "export") { return .Some("@export") }
+        if b == 64u8 {
+            let q = b_skip_ws(bytes, i + 1)
+            for attr in ["export", "c_fn", "ptr"] {
+                if b_match_word_at(bytes, q, attr) { return .Some("@${attr}") }
+            }
+        }
         if b_match_word_at(bytes, i, "dbg") {
             let k = b_skip_ws(bytes, i + 3)
             if k < bytes.len() && bytes[k] == 40u8 { return .Some("dbg(") }
@@ -550,4 +625,20 @@ test "workspace package boundaries and pure core invariants" {
         for pol in pinned { expected_pinned.push(pol.name.clone()) }
         assert(b_sets_equal(seen, expected_pinned))
     }
+}
+
+test "pure-core scanner lexes char, raw, and block strings and forbids @c_fn, @ptr, and std.rt" {
+    // Single-quoted '"' char literal must NOT blind the scanner to subsequent forbidden tokens!
+    assert(b_has_forbidden_pure_token("let q = '\"'\nextern fn evil()")? == .Some("extern"))
+    assert(b_has_forbidden_pure_token("let q = '\"'\nlet ok = 1")? is .None)
+
+    // Raw strings and block strings are lexed properly so strings don't false-positive,
+    // while forbidden tokens after them are still caught!
+    assert(b_has_forbidden_pure_token("let s = r#\"extern @ptr @c_fn std.rt\"#\nlet x = 1")? is .None)
+    assert(b_has_forbidden_pure_token("let s = r#\"hello \"world\"\"#\nstd.rt.abort()")? == .Some("std.rt"))
+    assert(b_has_forbidden_pure_token("let b = \"\"\"line \"1\"\n@c_fn\n\"\"\"\n@ptr")? == .Some("@ptr"))
+    assert(b_has_forbidden_pure_token("let b = \"\"\"ok\"\"\"\n@c_fn fn bad() {}")? == .Some("@c_fn"))
+
+    // Line comments remain ignored.
+    assert(b_has_forbidden_pure_token("// @c_fn @ptr std.rt extern\nlet x = 1")? is .None)
 }

@@ -15,7 +15,7 @@ test "readme: gateway handshake and reply via local double" {
     let hello = server.connect_gateway(40_000)
     assert(gw.receive(hello, 0, 250)?.is_none())
 
-    let identify = gw.take_output()[0].clone()
+    let identify = gw.take_output()[0].expose().to_owned()
     let ready_frame = server.handle_gateway_frame(identify).frames[0].clone()
     assert(gw.receive(ready_frame, 1_000, 1)? is .Some(.Ready(_)))
 

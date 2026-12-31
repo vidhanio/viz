@@ -48,12 +48,22 @@ pub fn QuotedChange.format_prompt(q: QuotedChange) -> str {
 // Quote builder for changed lines
 // -----------------------------------------------------------------------------
 
-priv fn parse_hunk_start(token: str) -> Option<u64> {
-    if token.len() < 2u64 { return .None }
+priv fn parse_hunk_start(token: str, expected_prefix: u8) -> Option<u64> {
+    if token.len() < 2u64 || token.byte(0u64) != expected_prefix { return .None }
     let body = token[1u64..token.len()]
-    let num_str = match (try body.find(",")) {
-        .Ok(idx) => body[0u64..idx]
-        .Err(_) => body
+    let num_str: str = match (try body.find(",")) {
+        .Ok(idx) => {
+            let count_str = body[idx + 1u64..body.len()]
+            let count_ok = try {
+                let _ = std.num.parse_u64(count_str)?
+                true
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => false
+            }
+            if !count_ok { return .None }
+            body[0u64..idx].clone()
+        }
+        .Err(_) => body.clone()
     }
     try { .Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
@@ -61,10 +71,16 @@ priv fn parse_hunk_start(token: str) -> Option<u64> {
 priv fn parse_hunk_header(line: str) -> Option<(u64, u64)> {
     if !line.starts_with("@@ ") { return .None }
     let parts = line.split(" ")
-    if parts.len() < 3u64 { return .None }
-    let .Some(old_start) = parse_hunk_start(parts[1]) else { return .None }
-    let .Some(new_start) = parse_hunk_start(parts[2]) else { return .None }
+    if parts.len() < 4u64 || parts[3] != "@@" { return .None }
+    let .Some(old_start) = parse_hunk_start(parts[1], '-') else { return .None }
+    let .Some(new_start) = parse_hunk_start(parts[2], '+') else { return .None }
     .Some((old_start, new_start))
+}
+
+priv fn checked_inc_line(n: u64) -> u64 fails { GitError } {
+    std.u64.checked_add(n, 1u64) catch {
+        std.Overflow => fail .Malformed { detail: "hunk line number overflow" }
+    }
 }
 
 pub fn quote_changed_lines(diff: DiffResult, path: str, start_line: u64, end_line: u64) -> QuotedChange fails { GitError } {
@@ -103,7 +119,7 @@ pub fn quote_changed_lines(diff: DiffResult, path: str, start_line: u64, end_lin
             if !use_old && cur >= start_line && cur <= end_line {
                 picked.push("${cur} | ${line}")
             }
-            new_line += 1u64
+            new_line = checked_inc_line(new_line)?
         } else if prefix == '-' {
             let cur = if use_old { old_line } else { new_line }
             if cur > max_seen { max_seen = cur }
@@ -114,15 +130,15 @@ pub fn quote_changed_lines(diff: DiffResult, path: str, start_line: u64, end_lin
                     picked.push("  | ${line}")
                 }
             }
-            old_line += 1u64
+            old_line = checked_inc_line(old_line)?
         } else if prefix == ' ' {
             let cur = if use_old { old_line } else { new_line }
             if cur > max_seen { max_seen = cur }
             if cur >= start_line && cur <= end_line {
                 picked.push("${cur} | ${line}")
             }
-            old_line += 1u64
-            new_line += 1u64
+            old_line = checked_inc_line(old_line)?
+            new_line = checked_inc_line(new_line)?
         }
     }
     if picked.is_empty() {
@@ -163,11 +179,17 @@ priv fn hash_snapshot_bytes(bytes: [u8]) -> str {
     std.enc.hex_str(digest)
 }
 
+@derive(Eq)
+priv enum SnapshotState {
+    Missing
+    Present(str)
+}
+
 priv struct TurnBaseline {
     priv turn_op: viz.contract.Operation
     priv before: Map<str, Vec<u8>>
     priv after: Option<Map<str, Vec<u8>>> = .None
-    priv proven_digests: Map<str, str> = Map.new<str, str>()
+    priv proven_digests: Map<str, SnapshotState> = Map.new<str, SnapshotState>()
 }
 
 pub struct ReviewSession {
@@ -215,7 +237,7 @@ pub fn ReviewSession.record_turn_baseline(mut s: ReviewSession, turn_op: viz.con
         if s.turns[i].turn_op == turn_op {
             s.turns[i].before = files.clone()
             s.turns[i].after = .None
-            s.turns[i].proven_digests = Map.new<str, str>()
+            s.turns[i].proven_digests = Map.new<str, SnapshotState>()
             return
         }
     }
@@ -245,39 +267,56 @@ pub fn ReviewSession.complete_turn(
             s.turns.len() - 1u64
         }
     }
-    let proven: Map<str, str> = Map.new<str, str>()
+    let proven: Map<str, SnapshotState> = Map.new<str, SnapshotState>()
     for p in proven_paths {
-        let before_bytes: [u8] = match s.turns[slot].before.get_view(p) {
-            .Some(v) => v.view_of()
-            .None => []
+        let before_opt = s.turns[slot].before.get_view(p)
+        let after_opt = after_files.get_view(p)
+        let changed = match (before_opt, after_opt) {
+            (.None, .None) => false
+            (.Some(b), .Some(a)) => !std.bytes.eq(b.view_of(), a.view_of())
+            _ => true
         }
-        let after_bytes: [u8] = match after_files.get_view(p) {
-            .Some(v) => v.view_of()
-            .None => []
-        }
-        if !std.bytes.eq(before_bytes, after_bytes) {
-            proven.insert(p.clone(), hash_snapshot_bytes(after_bytes))
+        if changed {
+            let state: SnapshotState = match after_opt {
+                .Some(a) => .Present(hash_snapshot_bytes(a.view_of()))
+                .None => .Missing
+            }
+            proven.insert(p.clone(), move state)
         }
     }
     s.turns[slot].after = .Some(after_files.clone())
     s.turns[slot].proven_digests = move proven
 }
 
-/// Classifies whether `path` with `current_bytes` is proven authored by a recorded turn
+/// Classifies whether `path` with optional `current_bytes` (`.None` = missing/deleted,
+/// `.Some(bytes)` = present, including empty `[]`) is proven authored by a recorded turn
 /// or is an unattributed/post-modified edit in a shared working tree.
-pub fn ReviewSession.classify_authorship(s: ReviewSession, path: str, current_bytes: [u8]) -> Authorship {
-    let cur_digest = hash_snapshot_bytes(current_bytes)
+pub fn ReviewSession.classify_snapshot_authorship(
+    s: ReviewSession,
+    path: str,
+    current_bytes: Option<[u8]>,
+) -> Authorship {
+    let cur_state: SnapshotState = match current_bytes {
+        .Some(bytes) => .Present(hash_snapshot_bytes(bytes))
+        .None => .Missing
+    }
     let i = s.turns.len()
     while i > 0u64 {
         i -= 1u64
         if s.turns[i].proven_digests.get_view(path) is .Some(expected) {
-            if expected == cur_digest {
+            if expected == cur_state {
                 return .ProvenTurn(s.turns[i].turn_op)
             }
             return .SharedWorkingTree
         }
     }
     .SharedWorkingTree
+}
+
+/// Classifies whether an existing file at `path` with `current_bytes` is proven authored
+/// by a recorded turn or is an unattributed/post-modified edit in a shared working tree.
+pub fn ReviewSession.classify_authorship(s: ReviewSession, path: str, current_bytes: [u8]) -> Authorship {
+    s.classify_snapshot_authorship(path, .Some(current_bytes))
 }
 
 /// Computes a unified diff from `turn_op`'s recorded baseline to its post-turn snapshot.

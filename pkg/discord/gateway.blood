@@ -35,7 +35,28 @@ pub struct GatewaySession {
     priv session_id: Option<str> = .None
     priv resume_url: Option<str> = .None
     priv reconnect_attempts: u64 = 0
-    priv out: Vec<str> = []
+    priv out: Vec<std.Redacted<str>> = []
+}
+
+/// Validates a Discord Gateway WebSocket URL: requires `wss://`, non-empty host,
+/// no embedded credentials, and no fragment (rejects `ws://` downgrade).
+pub fn validate_gateway_url(url: str) -> str fails { Error } {
+    let parsed = std.url.parse(url) catch {
+        std.Malformed { .. } => fail .Malformed("invalid gateway URL")
+    }
+    if parsed.scheme != "wss" {
+        fail .Malformed("gateway URL must use wss://")
+    }
+    if parsed.host.is_empty() {
+        fail .Malformed("gateway URL must include a host")
+    }
+    if !parsed.userinfo.is_empty() {
+        fail .Malformed("gateway URL must not embed credentials")
+    }
+    if parsed.fragment.is_some() {
+        fail .Malformed("gateway URL must not contain a fragment")
+    }
+    parsed.href()
 }
 
 impl std.Show for GatewaySession {
@@ -69,20 +90,23 @@ pub fn GatewaySession.next_deadline_ns(s: GatewaySession) -> Option<u64> {
 }
 
 /// Selects `resume_gateway_url` (preserving gateway query parameters via `std.url.resolve`)
-/// when resumable, otherwise `default_url`.
+/// when resumable and valid `wss://`, otherwise `default_url`.
 pub fn GatewaySession.connect_url(s: GatewaySession, default_url: str = DEFAULT_GATEWAY_URL) -> str {
     if !s.can_resume() { return default_url.clone() }
-    let .Some(resume) = s.resume_url.clone() else { return default_url.clone() }
+    let .Some(resume_raw) = s.resume_url.clone() else { return default_url.clone() }
+    let .Ok(resume) = (try validate_gateway_url(resume_raw)) else { return default_url.clone() }
     if resume.contains("?") { return resume }
     let q_idx = std.text.find(default_url, "?") catch { NotFound {} => return resume }
     let resolved = std.url.resolve(resume, default_url[q_idx..]) catch {
         std.Malformed { .. } => return resume
     }
-    resolved.href()
+    let .Ok(valid_resolved) = (try validate_gateway_url(resolved.href())) else { return default_url.clone() }
+    valid_resolved
 }
 
-/// Drains queued outbound Gateway JSON frames (Identify, Resume, Heartbeat).
-pub fn GatewaySession.take_output(mut s: GatewaySession) -> Vec<str> {
+/// Drains queued outbound Gateway JSON frames (Identify, Resume, Heartbeat),
+/// wrapped in `std.Redacted<str>` so raw bot tokens never leak casually in logs.
+pub fn GatewaySession.take_output(mut s: GatewaySession) -> Vec<std.Redacted<str>> {
     std.mem.take(mut s.out)
 }
 
@@ -102,8 +126,12 @@ pub fn GatewaySession.receive(
     }
     match f.op {
         0 => handle_dispatch(mut s, f)?
-        1 => handle_server_heartbeat(mut s)
-        7 => .Some(schedule_reconnect(mut s, false, 0, rand_u64))
+        1 => handle_server_heartbeat(mut s, now_ns)
+        7 => if s.phase is .Disconnected {
+            .None
+        } else {
+            .Some(schedule_reconnect(mut s, false, 0, rand_u64))
+        }
         9 => handle_invalid_session(mut s, f.d, rand_u64)?
         10 => {
             handle_hello(mut s, f.d, now_ns, rand_u64)?
@@ -124,7 +152,7 @@ pub fn GatewaySession.tick(mut s: GatewaySession, now_ns: u64, rand_u64: u64) ->
     if s.awaiting_ack {
         return .Some(schedule_reconnect(mut s, false, 0, rand_u64))
     }
-    s.out.push(encode_heartbeat(s.seq))
+    s.out.push(std.Redacted.new<str>(encode_heartbeat(s.seq)))
     s.awaiting_ack = true
     s.next_heartbeat_ns = now_ns.saturating_add(s.interval_ns)
     .None
@@ -142,6 +170,14 @@ pub fn GatewaySession.closed(mut s: GatewaySession, code: Option<u16>, rand_u64:
         return .Some(.Fatal(reason))
     }
     let fresh = code is .Some(4007u16) | .Some(4009u16)
+    if s.phase is .Disconnected {
+        if fresh {
+            s.session_id = .None
+            s.seq = .None
+            s.resume_url = .None
+        }
+        return .None
+    }
     .Some(schedule_reconnect(mut s, fresh, 0, rand_u64))
 }
 
@@ -185,22 +221,31 @@ priv fn handle_hello(mut s: GatewaySession, raw_d: str, now_ns: u64, rand_u64: u
     s.awaiting_ack = false
     s.phase = .Connected
     if s.session_id is .Some(sid) {
-        s.out.push(encode_resume(s.token, sid, s.seq))
+        s.out.push(std.Redacted.new<str>(encode_resume(s.token, sid, s.seq)))
     } else {
-        s.out.push(encode_identify(s.token, s.intents))
+        s.out.push(std.Redacted.new<str>(encode_identify(s.token, s.intents)))
     }
 }
 
-priv fn handle_server_heartbeat(mut s: GatewaySession) -> Option<GatewayEvent> {
+priv fn handle_server_heartbeat(mut s: GatewaySession, now_ns: u64) -> Option<GatewayEvent> {
     if !(s.phase is .Connected | .Ready) { return .None }
-    s.out.push(encode_heartbeat(s.seq))
+    s.out.push(std.Redacted.new<str>(encode_heartbeat(s.seq)))
     s.awaiting_ack = true
+    s.next_heartbeat_ns = now_ns.saturating_add(s.interval_ns)
     .None
 }
 
 priv fn handle_invalid_session(mut s: GatewaySession, raw_d: str, rand_u64: u64) -> Option<GatewayEvent> fails { Error } {
     let resumable = std.json.decode<bool>(raw_d) catch {
         std.json.Bad { .. } => fail .Malformed("invalid INVALID_SESSION payload")
+    }
+    if s.phase is .Disconnected {
+        if !resumable {
+            s.session_id = .None
+            s.seq = .None
+            s.resume_url = .None
+        }
+        return .None
     }
     if resumable {
         return .Some(schedule_reconnect(mut s, false, 0, rand_u64))
@@ -225,14 +270,19 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
                 std.json.Bad { .. } => fail .Malformed("invalid READY payload")
             }
             if data.session_id.is_empty() { fail .Malformed("READY missing session_id") }
+            let validated_resume: Option<str> = if data.resume_gateway_url.is_empty() {
+                .None
+            } else {
+                .Some(validate_gateway_url(data.resume_gateway_url)?)
+            }
             s.session_id = .Some(data.session_id.clone())
-            s.resume_url = if data.resume_gateway_url.is_empty() { .None } else { .Some(data.resume_gateway_url.clone()) }
+            s.resume_url = validated_resume.clone()
             s.phase = .Ready
             s.reconnect_attempts = 0
             .Some(.Ready(Ready {
                 user: user_of_wire(data.user)
                 session_id: data.session_id
-                resume_gateway_url: data.resume_gateway_url
+                resume_gateway_url: validated_resume ?? ""
                 v: data.v
             }))
         }
@@ -248,10 +298,13 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
             .Some(.MessageCreate(message_of_wire(wire)))
         }
         "MESSAGE_UPDATE" => {
-            let wire = std.json.decode<WireMessage>(f.d) catch {
+            let wire = std.json.decode<WireMessageUpdate>(f.d) catch {
                 std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_UPDATE payload")
             }
-            .Some(.MessageUpdate(message_of_wire(wire)))
+            match message_of_wire_update(wire) {
+                .Some(msg) => .Some(.MessageUpdate(msg))
+                .None => .None
+            }
         }
         "MESSAGE_DELETE" => {
             let wire = std.json.decode<WireMessageDelete>(f.d) catch {

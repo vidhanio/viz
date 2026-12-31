@@ -36,7 +36,7 @@ pub struct SafeRelPath {
 }
 
 /// Serializable timer state transported with a cross-machine thread move.
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 pub struct BundleTimerRecord {
     pub id: u64
     pub kind: str
@@ -46,6 +46,12 @@ pub struct BundleTimerRecord {
     pub prompt: str
     pub due_at: u64
     pub next_due: u64
+}
+
+impl std.Show for BundleTimerRecord {
+    fn show(r: BundleTimerRecord, mut s: str) {
+        s.push("BundleTimerRecord { id: ${r.id}, kind: ${r.kind}, name: ${r.name}, cron: ${r.cron}, tz: ${r.tz}, prompt: <redacted ${r.prompt.len()} bytes>, due_at: ${r.due_at}, next_due: ${r.next_due} }")
+    }
 }
 
 /// Structured manifest stored as `viz-transfer.json` inside every transfer bundle.
@@ -89,11 +95,17 @@ impl std.Show for BundleError {
 }
 
 /// Complete packed transfer archive with its SHA-256 digest and normalized metadata.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct PackedBundle {
     pub tar_bytes: Vec<u8>
     pub digest: BundleDigest
     pub metadata: BundleMetadata
+}
+
+impl std.Show for PackedBundle {
+    fn show(b: PackedBundle, mut s: str) {
+        s.push("PackedBundle { tar_bytes: <${b.tar_bytes.len()} bytes>, digest: ${b.digest}, metadata: ${b.metadata} }")
+    }
 }
 
 priv struct BundleStagedFile {
@@ -134,6 +146,13 @@ priv fn bundle_segment_safe(bytes: [u8], start: u64, end: u64) -> bool {
     let seg_len = end - start
     if seg_len == 1 && bytes[start] == '.' { return false }
     if seg_len == 2 && bytes[start] == '.' && bytes[start + 1] == '.' { return false }
+    if seg_len == 4 && bytes[start] == '.'
+        && (bytes[start + 1] == 'g' || bytes[start + 1] == 'G')
+        && (bytes[start + 2] == 'i' || bytes[start + 2] == 'I')
+        && (bytes[start + 3] == 't' || bytes[start + 3] == 'T')
+    {
+        return false
+    }
     if seg_len >= 2 && bytes[start + 1] == ':' && std.text.is_ascii_alpha(bytes[start]) { return false }
     true
 }
@@ -230,6 +249,47 @@ priv fn bundle_check_budget(current: u64, added: u64, limit: u64) -> u64 fails {
     current + added
 }
 
+priv fn bundle_verify_dir_no_symlink(dir: str, must_exist: bool) needs { std.sys.Fs } fails { BundleError } {
+    match (try std.sys.Fs.lstat(dir)) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { fail .UnsafePath(dir.clone()) }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if must_exist { fail .Io(std.sys.io(.NotFound, dir)) }
+        }
+        .Err(e) => fail .Io(e)
+    }
+}
+
+priv fn bundle_walk_no_symlinks(
+    base_dir: str,
+    rel: SafeRelPath,
+    require_regular_file: bool,
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { BundleError } {
+    let segs = rel.value.split("/")
+    let cur = base_dir.clone()
+    let last_idx = segs.len() - 1u64
+    for i in 0u64..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if i < last_idx {
+                    if !(st.kind is .Dir) { fail .UnsafePath(rel.value.clone()) }
+                } else {
+                    if !(st.kind is .File) { fail .UnsafePath(rel.value.clone()) }
+                    return .Some(st)
+                }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if require_regular_file { fail .Io(std.sys.io(.NotFound, cur)) }
+                return .None
+            }
+            .Err(e) => fail .Io(e)
+        }
+    }
+    .None
+}
+
 /// Packs `meta` as `viz-transfer.json` plus each dirty file under `files/<rel_path>`
 /// into a real USTAR/PAX tar archive, enforcing `limits` and computing its SHA-256 `BundleDigest`.
 pub fn pack_transfer_bundle(
@@ -251,13 +311,25 @@ pub fn pack_transfer_bundle(
         }
     }
 
+    if !safe_paths.is_empty() {
+        bundle_verify_dir_no_symlink(src_dir, true)?
+    }
+
     let staged: Vec<BundleStagedFile> = []
     let payload_bytes: u64 = 0
     for safe in safe_paths {
-        let full_path = safe.resolve_under(src_dir)
-        let info = std.sys.Fs.stat(full_path) catch { e => fail .Io(e) }
+        let .Some(info) = bundle_walk_no_symlinks(src_dir, safe, true)? else {
+            fail .UnsafePath(safe.value.clone())
+        }
         let _ = bundle_check_budget(payload_bytes, info.len, limits.max_total_bytes)?
-        let data = std.sys.Fs.read(full_path) catch { e => fail .Io(e) }
+        let remaining = limits.max_total_bytes - payload_bytes
+        let full_path = safe.resolve_under(src_dir)
+        let data_buf = std.sys.Fs.read_regular_bounded_nofollow(full_path, remaining) catch {
+            std.sys.IoError { kind: .Invalid, .. } => fail .UnsafePath(safe.value.clone())
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => fail .UnsafePath(safe.value.clone())
+            e => fail .Io(e)
+        }
+        let data = std.bytes.Bytes.into_vec(move data_buf)
         payload_bytes = bundle_check_budget(payload_bytes, data.len(), limits.max_total_bytes)?
         staged.push(BundleStagedFile { rel_path: safe.clone(), bytes: move data })
     }
@@ -310,10 +382,14 @@ priv fn bundle_parse_and_stage(
     reader.push(bundle_bytes)
     reader.finish()
 
+    let max_dir_entries = limits.max_files.saturating_mul(4u64).saturating_add(16u64)
+    let dir_entries: u64 = 0u64
     let staged_meta_bytes: Option<Vec<u8>> = .None
     let staged_files: Vec<BundleStagedFile> = []
     let seen_files: Set<str> = Set.new<str>()
     let total_unpacked: u64 = 0
+    let actual_unpacked: u64 = 0
+    let entry_expected_size: u64 = 0
     let entry_target: BundleEntryTarget = .None
     let entry_buf: Vec<u8> = []
 
@@ -324,8 +400,11 @@ priv fn bundle_parse_and_stage(
                 match header.kind {
                     .Symlink | .Hardlink => fail .UnsafePath(header.path.clone())
                     .Directory => {
+                        dir_entries += 1u64
+                        if dir_entries > max_dir_entries { fail .TooManyFiles }
                         bundle_check_dir_entry(header.path)?
                         entry_target = .IgnoredDir
+                        entry_expected_size = 0u64
                         entry_buf = []
                     }
                     .Regular => {
@@ -333,7 +412,8 @@ priv fn bundle_parse_and_stage(
                         if header.path == BUNDLE_METADATA_ENTRY {
                             if staged_meta_bytes is .Some(_) { fail .CorruptArchive("duplicate metadata entry") }
                             entry_target = .Metadata
-                            entry_buf = Vec.with_capacity<u8>(header.size)
+                            entry_expected_size = header.size
+                            entry_buf = []
                         } else if header.path.starts_with(BUNDLE_FILES_PREFIX) {
                             let rel_raw = header.path[BUNDLE_FILES_PREFIX.len()..header.path.len()].clone()
                             let safe = SafeRelPath.parse(rel_raw)?
@@ -342,7 +422,8 @@ priv fn bundle_parse_and_stage(
                                 fail .CorruptArchive("duplicate file entry: ${safe.value}")
                             }
                             entry_target = .File(move safe)
-                            entry_buf = Vec.with_capacity<u8>(header.size)
+                            entry_expected_size = header.size
+                            entry_buf = []
                         } else {
                             fail .UnsafePath(header.path.clone())
                         }
@@ -352,7 +433,13 @@ priv fn bundle_parse_and_stage(
             .Data { at, len } => {
                 let chunk = reader.buffer()[at..at + len]
                 match entry_target {
-                    .Metadata | .File(_) => entry_buf.push_bytes(chunk)
+                    .Metadata | .File(_) => {
+                        actual_unpacked = bundle_check_budget(actual_unpacked, len, limits.max_total_bytes)?
+                        if entry_buf.len() + len > entry_expected_size {
+                            fail .CorruptArchive("tar entry payload exceeds header size")
+                        }
+                        entry_buf.push_bytes(chunk)
+                    }
                     .IgnoredDir => if len > 0 { fail .CorruptArchive("unexpected directory payload") }
                     .None => fail .CorruptArchive("unexpected data outside entry")
                 }
@@ -379,7 +466,19 @@ priv fn bundle_parse_and_stage(
         e => fail .CorruptArchive("invalid metadata json: ${e}")
     }
     if meta.dirty_files.len() > limits.max_files { fail .TooManyFiles }
-    for dirty_path in meta.dirty_files { let _ = SafeRelPath.parse(dirty_path)? }
+    let meta_files: Set<str> = Set.new<str>()
+    for dirty_path in meta.dirty_files {
+        let safe = SafeRelPath.parse(dirty_path)?
+        if !meta_files.insert(safe.value.clone()) {
+            fail .CorruptArchive("duplicate dirty_files entry: ${safe.value}")
+        }
+        if !seen_files.contains(safe.value) {
+            fail .CorruptArchive("dirty_files entry missing from archive: ${safe.value}")
+        }
+    }
+    if meta_files.len() != seen_files.len() {
+        fail .CorruptArchive("archive contains file entries not listed in metadata dirty_files")
+    }
 
     (move meta, move staged_files)
 }
@@ -400,14 +499,22 @@ pub fn unpack_transfer_bundle(
 
     let (meta, staged_files) = bundle_parse_and_stage(bundle_bytes, limits)?
 
+    // Pre-flight symlink check on dest_dir and every target path before mutating disk.
+    bundle_verify_dir_no_symlink(dest_dir, false)?
+    for file in staged_files {
+        let _ = bundle_walk_no_symlinks(dest_dir, file.rel_path, false)?
+    }
+
     std.sys.Fs.make_dir_all(dest_dir) catch { e => fail .Io(e) }
     for file in staged_files {
+        let _ = bundle_walk_no_symlinks(dest_dir, file.rel_path, false)?
         let target_path = file.rel_path.resolve_under(dest_dir)
         if (try std.path.parent(target_path)) is .Ok(parent_dir) {
             if !parent_dir.is_empty() {
                 std.sys.Fs.make_dir_all(parent_dir) catch { e => fail .Io(e) }
             }
         }
+        let _ = bundle_walk_no_symlinks(dest_dir, file.rel_path, false)?
         std.sys.Fs.write(target_path, file.bytes) catch { e => fail .Io(e) }
     }
 

@@ -475,3 +475,49 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
     assert total_fired > 20u64
     assert all_emitted.len() == total_fired
 }
+
+test "SkipMissed fires within tolerance window and TimerBook prunes fired keys on cancel and completion" {
+    let book = TimerBook.new()
+    let zones = Map.new<str, time.TimeZone>()
+    zones.insert("UTC", time.TimeZone.utc())
+    let t = timer_target(1, 99)
+
+    // 1. One-shot timer ticked 5 seconds after due_at (within SKIP_MISSED_TOLERANCE_NS) FIRES under SkipMissed,
+    // and its fired key is pruned upon completion!
+    let due1 = utc_ts("2026-06-01T10:00:00Z")?
+    let id1 = book.add_once(t, due1, "within tolerance")?
+    let fired1 = book.tick(viz.contract.Timestamp { value: due1.value + 5_000_000_000u64 }, zones, .SkipMissed)
+    assert fired1.len() == 1u64
+    assert fired1[0].key == OccurrenceKey { timer: id1, scheduled_at: due1 }
+    assert book.fired_keys().is_empty()
+
+    // 2. One-shot timer ticked 120 seconds late (beyond SKIP_MISSED_TOLERANCE_NS) is SKIPPED under SkipMissed.
+    let due2 = utc_ts("2026-06-01T10:05:00Z")?
+    let _ = book.add_once(t, due2, "too late")?
+    let fired2 = book.tick(viz.contract.Timestamp { value: due2.value + 120_000_000_000u64 }, zones, .SkipMissed)
+    assert fired2.is_empty()
+    assert book.fired_keys().is_empty()
+
+    // 3. Repeating timer fires within tolerance when missed == 0, keeps only latest fired key,
+    // and prunes its fired key when cancelled!
+    let rep_id = book.set_repeating(
+        t,
+        parse_schedule_name("tol-job")?,
+        "0 * * * *",
+        "UTC",
+        time.TimeZone.utc(),
+        "hourly",
+        utc_ts("2026-06-01T10:30:00Z")?,
+    )?
+    // Tick at 11:00:05Z (5s after 11:00:00Z, missed == 0) -> fires under SkipMissed!
+    let rep_due1 = book.tick(utc_ts("2026-06-01T11:00:05Z")?, zones, .SkipMissed)
+    assert rep_due1.len() == 1u64
+    assert book.fired_keys().len() == 1u64
+    // Next hour fires -> older fired key pruned, still only 1 key retained!
+    let rep_due2 = book.tick(utc_ts("2026-06-01T12:00:02Z")?, zones, .SkipMissed)
+    assert rep_due2.len() == 1u64
+    assert book.fired_keys().len() == 1u64
+    // Cancel repeating timer -> fired keys pruned to empty!
+    assert book.cancel(rep_id)
+    assert book.fired_keys().is_empty()
+}

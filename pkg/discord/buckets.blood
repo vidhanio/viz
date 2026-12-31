@@ -36,6 +36,24 @@ pub enum RouteKey {
     GetChannel(ChannelId)
 }
 
+/// Returns the major-parameter channel ID scoping this route's rate-limit bucket.
+pub fn RouteKey.channel_id(r: RouteKey) -> ChannelId {
+    match r {
+        .CreateMessage(ch)
+        | .EditMessage(ch)
+        | .ReadHistory(ch)
+        | .Reaction(ch)
+        | .TriggerTyping(ch)
+        | .GetChannel(ch) => ch
+    }
+}
+
+@derive(Eq, Hash)
+priv struct ScopedBucketKey {
+    bucket: str
+    channel_id: ChannelId
+}
+
 /// Parsed Discord `X-RateLimit-*` and `Retry-After` response headers.
 @derive(Eq, Show)
 pub struct BucketHeaders {
@@ -109,10 +127,10 @@ pub struct BucketManager {
     priv global_limiter: ratelimit.Limiter
     priv route_limiters: Map<RouteKey, ratelimit.Limiter>
     priv route_buckets: Map<RouteKey, str>
-    priv shared_buckets: Map<str, ratelimit.Limiter>
+    priv shared_buckets: Map<ScopedBucketKey, ratelimit.Limiter>
     priv global_blocked_until_ns: u64 = 0
     priv route_blocked_until_ns: Map<RouteKey, u64>
-    priv bucket_blocked_until_ns: Map<str, u64>
+    priv bucket_blocked_until_ns: Map<ScopedBucketKey, u64>
 }
 
 pub fn BucketManager.new(config: BucketConfig = BucketConfig {}) -> BucketManager {
@@ -124,9 +142,9 @@ pub fn BucketManager.new(config: BucketConfig = BucketConfig {}) -> BucketManage
         global_limiter
         route_limiters: Map.new<RouteKey, ratelimit.Limiter>()
         route_buckets: Map.new<RouteKey, str>()
-        shared_buckets: Map.new<str, ratelimit.Limiter>()
+        shared_buckets: Map.new<ScopedBucketKey, ratelimit.Limiter>()
         route_blocked_until_ns: Map.new<RouteKey, u64>()
-        bucket_blocked_until_ns: Map.new<str, u64>()
+        bucket_blocked_until_ns: Map.new<ScopedBucketKey, u64>()
     }
 }
 
@@ -139,7 +157,8 @@ pub fn BucketManager.is_blocked(m: BucketManager, route: RouteKey, now_ns: u64) 
     if now_ns < m.global_blocked_until_ns { return true }
     if m.route_blocked_until_ns.lookup(route) is .Some(until) && now_ns < until { return true }
     if m.route_buckets.get_view(route) is .Some(bucket) {
-        if m.bucket_blocked_until_ns.lookup(bucket.to_owned()) is .Some(until) && now_ns < until {
+        let key = ScopedBucketKey { bucket: bucket.to_owned(), channel_id: route.channel_id() }
+        if m.bucket_blocked_until_ns.lookup(key) is .Some(until) && now_ns < until {
             return true
         }
     }
@@ -155,9 +174,12 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
     if m.route_blocked_until_ns.lookup(route) is .Some(until) && now_ns < until {
         return .Wait { wait_ns: until - now_ns, global: false }
     }
-    let bucket_opt = m.route_buckets.get_cloned(route)
-    if bucket_opt is .Some(bucket) {
-        if m.bucket_blocked_until_ns.lookup(bucket) is .Some(until) && now_ns < until {
+    let scoped_opt: Option<ScopedBucketKey> = match m.route_buckets.get_cloned(route) {
+        .Some(bucket) => .Some(ScopedBucketKey { bucket, channel_id: route.channel_id() })
+        .None => .None
+    }
+    if scoped_opt is .Some(key) {
+        if m.bucket_blocked_until_ns.lookup(key) is .Some(until) && now_ns < until {
             return .Wait { wait_ns: until - now_ns, global: false }
         }
     }
@@ -170,10 +192,10 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
         .ExceedsBurst => return .Wait { wait_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns), global: true }
     }
 
-    let route_dec: ratelimit.Decision = if bucket_opt is .Some(bucket) {
-        if m.shared_buckets.lookup(bucket) is .Some(lim) {
+    let route_dec: ratelimit.Decision = if scoped_opt is .Some(key) {
+        if m.shared_buckets.lookup(key) is .Some(lim) {
             let dec = lim.check(now_ns)
-            m.shared_buckets.insert(bucket, lim)
+            m.shared_buckets.insert(key, lim)
             dec
         } else {
             check_default_route(mut m, route, now_ns)
@@ -234,6 +256,7 @@ priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
 pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, headers: BucketHeaders, now_ns: u64) {
     if headers.bucket is .Some(bucket) && !bucket.is_empty() {
         m.route_buckets.insert(route, bucket.clone())
+        let scoped = ScopedBucketKey { bucket: bucket.clone(), channel_id: route.channel_id() }
         if headers.limit is .Some(limit) && limit > 0 {
             let period_ns = match headers.reset_after_ms {
                 .Some(ms) => clamp_retry_ms_to_ns(ms, ratelimit.NS_PER_MS, m.config.max_retry_ns)
@@ -243,18 +266,18 @@ pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, head
                 ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => ratelimit.Rate.per_second(limit)
             }
             let cfg = ratelimit.Config { rate, burst: limit }
-            if m.shared_buckets.lookup(bucket) is .Some(lim) {
+            if m.shared_buckets.lookup(scoped) is .Some(lim) {
                 lim.set_config(now_ns, cfg)
-                m.shared_buckets.insert(bucket.clone(), lim)
+                m.shared_buckets.insert(scoped.clone(), lim)
             } else {
-                m.shared_buckets.insert(bucket.clone(), ratelimit.Limiter.new(cfg))
+                m.shared_buckets.insert(scoped.clone(), ratelimit.Limiter.new(cfg))
             }
         }
         if headers.remaining is .Some(0) {
             let wait_ns = clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
             let until = now_ns.saturating_add(wait_ns)
-            let prev = m.bucket_blocked_until_ns.lookup(bucket) ?? 0
-            m.bucket_blocked_until_ns.insert(bucket.clone(), std.num.max(prev, until))
+            let prev = m.bucket_blocked_until_ns.lookup(scoped) ?? 0
+            m.bucket_blocked_until_ns.insert(scoped, std.num.max(prev, until))
         }
     } else if headers.remaining is .Some(0) {
         let wait_ns = clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
@@ -278,8 +301,9 @@ pub fn BucketManager.record_rate_limit(
     if global {
         m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
     } else if m.route_buckets.get_cloned(route) is .Some(bucket) {
-        let prev = m.bucket_blocked_until_ns.lookup(bucket) ?? 0
-        m.bucket_blocked_until_ns.insert(bucket, std.num.max(prev, until))
+        let scoped = ScopedBucketKey { bucket, channel_id: route.channel_id() }
+        let prev = m.bucket_blocked_until_ns.lookup(scoped) ?? 0
+        m.bucket_blocked_until_ns.insert(scoped, std.num.max(prev, until))
     } else {
         let prev = m.route_blocked_until_ns.lookup(route) ?? 0
         m.route_blocked_until_ns.insert(route, std.num.max(prev, until))

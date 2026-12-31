@@ -2,6 +2,7 @@ namespace acp
 
 pub const MAX_FRAME: u64 = 4_194_304
 pub const MAX_INPUT: u64 = 2_097_152
+pub const MAX_PROMPT_BLOCKS: u64 = 64
 
 @derive(Copy, Eq, Show)
 pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, SessionLost, Transport, Cancelled, Unsupported }
@@ -232,20 +233,26 @@ pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
 
 pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
-    if blocks.is_empty() { fail .Limit }
+    if blocks.is_empty() || blocks.len > MAX_PROMPT_BLOCKS { fail .Limit }
     let wire: Vec<WirePromptBlock> = Vec.with_capacity<WirePromptBlock>(blocks.len)
     let total_text: u64 = 0
+    let total_payload: u64 = 0
     for blk in blocks {
         match blk {
             .Text(text) => {
                 if text.is_empty() { continue }
                 if text.len() > MAX_INPUT || total_text > MAX_INPUT - text.len() { fail .Limit }
+                if text.len() > MAX_FRAME || total_payload > MAX_FRAME - text.len() { fail .Limit }
                 total_text += text.len()
+                total_payload += text.len()
                 wire.push(WirePromptBlock { kind: "text", text: .Some(text.clone()) })
             }
             .Image { data, mime_type } => {
                 if !c.capabilities.image { fail .Unsupported }
-                if data.is_empty() || mime_type.is_empty() { fail .Malformed }
+                if data.is_empty() || mime_type.is_empty() || mime_type.len() > 256 { fail .Malformed }
+                let img_len = data.len().saturating_add(mime_type.len())
+                if img_len > MAX_FRAME || total_payload > MAX_FRAME - img_len { fail .Limit }
+                total_payload += img_len
                 wire.push(WirePromptBlock {
                     kind: "image",
                     data: .Some(data.clone()),
@@ -273,21 +280,21 @@ pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     frame
 }
 
-fn decline(id: jsonrpc.Id) -> str fails { Error } {
-    let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.method_not_found())) else { fail .Malformed }
-    if frame.len() > MAX_FRAME { fail .Limit }
-    frame
-}
-
 pub fn Client.disconnect(mut c: Client) -> Error {
     c.pending.clear()
     c.side = .None
+    c.offers = Offers { modes: .None }
+    c.last_message = .None
+    c.tokens = .None
+    c.session = ""
+    c.cancelling = false
     c.phase = .Closed
     .Transport
 }
 
 priv fn Client.end(mut c: Client, reason: str) -> Event {
     c.pending.clear()
+    c.cancelling = false
     c.phase = .Idle
     .Ended(match reason {
         "end_turn" => .Complete
@@ -315,6 +322,11 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         .Closing | .Deleting => {
             let closed = c.phase is .Closing
             c.session = ""
+            c.pending.clear()
+            c.offers = Offers { modes: .None }
+            c.last_message = .None
+            c.tokens = .None
+            c.cancelling = false
             c.phase = .Ready
             if closed { .Closed } else { .Deleted }
         }
@@ -370,8 +382,27 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
             .Text(block.text.clone() ?? "")
         }
         .State(.Idle) if c.phase is .Inserted => {
-            if u.opt_field("error")?.is_some() { fail .Refused }
-            c.end(u.str_or("stopReason", "end_turn")?)
+            let has_err = match u.opt_field("error")? {
+                .Some(err_val) => err_val.kind()? != .Null
+                .None => false
+            }
+            if has_err {
+                c.pending.clear()
+                c.cancelling = false
+                c.phase = .Idle
+                fail .Refused
+            }
+            let reason = match (try u.opt_str("stopReason")) {
+                .Ok(.Some(r)) => r
+                .Ok(.None) => "end_turn"
+                .Err(e) => {
+                    c.pending.clear()
+                    c.cancelling = false
+                    c.phase = .Idle
+                    fail e
+                }
+            }
+            c.end(reason)
         }
         .Other(kind) => .Unknown(kind.clone(), raw.clone())
         _ => .Stream(change)
@@ -393,14 +424,14 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
     match msg {
         .Response { response } => {
             if c.side is .Some(p) && response.id.as_i64() == .Some(p.id.value) {
+                let id = p.id
+                let action = p.action
+                c.side = .None
                 let .Result { raw } = response.outcome else {
-                    c.side = .None
                     if response.error() is .Some(err) && err.code == -32800 { fail .Cancelled }
                     fail .Refused
                 }
-                let result = Action.decode(p.action, std.json.Cursor.new(raw))?
-                let id = p.id
-                c.side = .None
+                let result = Action.decode(action, std.json.Cursor.new(raw))?
                 return .Controlled(id, result)
             }
             let .Some(id) = c.outstanding() else { fail .Mismatch }
@@ -408,6 +439,8 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
             let .Result { raw } = response.outcome else {
                 let opening_saved = c.phase is .Opening(.Some(_))
                 c.pending.clear()
+                c.side = .None
+                c.cancelling = false
                 if response.error() is .Some(err) {
                     if err.code == -32800 {
                         c.phase = .Closed

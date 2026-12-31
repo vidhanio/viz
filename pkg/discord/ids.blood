@@ -169,7 +169,7 @@ pub fn BotToken.parse(raw: str) -> BotToken fails { InvalidToken } {
     if raw.is_empty() { fail InvalidToken {} }
     for i in 0..raw.len() {
         let b = raw.byte(i)
-        if b <= 32 || b == 127 { fail InvalidToken {} }
+        if b <= 32 || b >= 127 { fail InvalidToken {} }
     }
     BotToken { inner: std.Redacted.new<str>(raw.clone()) }
 }

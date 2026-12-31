@@ -32,7 +32,7 @@ test "BotToken validation and redaction across Show, Json, RestRequest, GatewayS
     assert(!token.eq_str("wrong-token"))
     assert(token.expose() == raw_secret)
 
-    for bad in ["", "   ", "has space", "line\nbreak", "cr\rhere", "tab\there"] {
+    for bad in ["", "   ", "has space", "line\nbreak", "cr\rhere", "tab\there", "tok-é-nonascii", "tok🚀"] {
         assert((try BotToken.parse(bad)) is .Err(InvalidToken {}))
     }
 

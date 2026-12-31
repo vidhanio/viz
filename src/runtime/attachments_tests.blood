@@ -167,3 +167,46 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, and non
     assert notices.len() == 1
     assert notices[0].contains("broken.png")
 }
+
+test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non-web MIME, and checks frame budget before base64" {
+    let png = make_sample_png(2u32, 2u32)?
+    let png_digest = viz.contract.BlobDigest.from_bytes(png)
+    let spoofed_ref = viz.contract.BlobRef {
+        digest: png_digest.clone(),
+        size_bytes: png.len(),
+        mime: "image/svg+xml",
+        filename: "spoof.svg",
+    }
+    let bmp_img = image.Image { w: 2u32, h: 2u32, pixels: Vec.filled<u8>(16u64, 200u8) }
+    let bmp = image.bmp_encode(bmp_img)?
+    let bmp_digest = viz.contract.BlobDigest.from_bytes(bmp)
+    let bmp_ref = viz.contract.BlobRef {
+        digest: bmp_digest.clone(),
+        size_bytes: bmp.len(),
+        mime: "image/bmp",
+        filename: "bitmap.bmp",
+    }
+
+    let bytes_map: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new<viz.contract.BlobDigest, Vec<u8>>()
+    bytes_map.insert(png_digest.clone(), png)
+    bytes_map.insert(bmp_digest.clone(), bmp)
+
+    let slots: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 0u64, blob: spoofed_ref },
+        viz.contract.AttachmentSlot { position: 1u64, blob: bmp_ref },
+    ]
+    let (blocks, notices) = render_acp_prompt("inspect", slots.view_of(), bytes_map, true)
+
+    // Spoofed SVG MIME on real PNG bytes must emit canonical "image/png", NOT "image/svg+xml"!
+    let saw_png = false
+    for blk in blocks {
+        if blk is .Image { mime_type, .. } {
+            assert mime_type == "image/png"
+            saw_png = true
+        }
+    }
+    assert saw_png
+    // Non-web BMP format falls back cleanly with a notice instead of emitting an unsupported ACP image block.
+    assert notices.len() == 1
+    assert notices[0].contains("bitmap.bmp")
+}

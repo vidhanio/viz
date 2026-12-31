@@ -11,6 +11,12 @@ pub const DISCORD_REDACTED_MARKER: str = "[REDACTED]"
 /// Default cap on remembered inbound `MessageId`s for gateway replay deduplication.
 pub const DISCORD_DEFAULT_MAX_SEEN_MESSAGES: u64 = 4096u64
 
+/// Default cap on retained outbound delivery history records per connector instance.
+pub const DISCORD_DEFAULT_MAX_DELIVERIES: u64 = 1024u64
+
+/// Minimum byte length for a registered secret (shorter strings are ignored to avoid corrupting normal text).
+pub const DISCORD_MIN_SECRET_LEN: u64 = 4u64
+
 /// Maximum length of a `SecretRef` environment variable name.
 pub const DISCORD_MAX_SECRET_REF_LEN: u64 = 128u64
 
@@ -140,8 +146,10 @@ pub fn SecretRedactor.new() -> SecretRedactor { SecretRedactor {} }
 pub fn SecretRedactor.len(r: SecretRedactor) -> u64 { r.values.len() }
 
 /// Registers a raw secret string for outbound scrubbing (longest-first ordering).
+/// Secrets shorter than `DISCORD_MIN_SECRET_LEN` bytes are ignored so short tokens/flags
+/// never corrupt ordinary text.
 pub fn SecretRedactor.register(mut r: SecretRedactor, secret: str) {
-    if secret.is_empty() { return }
+    if secret.len() < DISCORD_MIN_SECRET_LEN { return }
     for existing in r.values {
         if existing.eq_str(secret) { return }
     }
@@ -227,9 +235,13 @@ priv fn dc_bytes_match_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
 }
 
 fn dc_scrub_file_upload(redactor: SecretRedactor, upload: discord.FileUpload) -> discord.FileUpload {
+    let safe_ct: Option<str> = match upload.content_type {
+        .Some(ct) => .Some(redactor.scrub(ct))
+        .None => .None
+    }
     discord.FileUpload {
         filename: redactor.scrub(upload.filename)
-        content_type: upload.content_type.clone()
+        content_type: safe_ct
         bytes: dc_scrub_bytes(redactor, upload.bytes)
     }
 }
@@ -300,6 +312,24 @@ pub fn DiscordAccessPolicy.allows_channel(
     if p.allowed_channels.contains(channel) { .Allowed } else { .Denied(.DisallowedChannel) }
 }
 
+/// Checks whether an outbound operation targeting `channel` is permitted by `p`.
+/// For DMs (`is_dm == true`), requires `allow_dm` AND a bound authorized recipient `UserId`
+/// so callers cannot target arbitrary channel IDs by setting `is_dm = true`.
+pub fn DiscordAccessPolicy.allows_outbound_channel(
+    p: DiscordAccessPolicy,
+    channel: discord.ChannelId,
+    is_dm: bool,
+    dm_recipient: Option<discord.UserId>,
+) -> AccessDecision {
+    if is_dm {
+        if !p.allow_dm { return .Denied(.DirectMessagesDisabled) }
+        let .Some(recipient) = dm_recipient else { return .Denied(.DisallowedChannel) }
+        if !p.is_allowed_user(recipient) { return .Denied(.UnauthorizedUser) }
+        return .Allowed
+    }
+    if p.allowed_channels.contains(channel) { .Allowed } else { .Denied(.DisallowedChannel) }
+}
+
 /// Authorizes `actor` performing `action` in `channel` (`is_dm` differentiates DMs from guild channels).
 pub fn DiscordAccessPolicy.authorize(
     p: DiscordAccessPolicy,
@@ -336,6 +366,7 @@ pub struct DiscordConnectorConfig {
     pub policy: DiscordAccessPolicy = DiscordAccessPolicy {}
     pub buckets: discord.BucketConfig = discord.BucketConfig {}
     pub max_seen_messages: u64 = DISCORD_DEFAULT_MAX_SEEN_MESSAGES
+    pub max_deliveries: u64 = DISCORD_DEFAULT_MAX_DELIVERIES
 }
 
 /// Formats historical Discord messages as neutralized, scrubbed Markdown quotes so untrusted
@@ -343,8 +374,9 @@ pub struct DiscordConnectorConfig {
 pub fn format_untrusted_history(messages: [discord.Message], redactor: SecretRedactor) -> str {
     let parts: Vec<str> = []
     for msg in messages {
+        let safe_author = redactor.scrub(msg.author.display_name())
         let safe_body = redactor.scrub(msg.content)
-        parts.push(discord.quote_untrusted(msg.author.display_name(), safe_body))
+        parts.push(discord.quote_untrusted(safe_author, safe_body))
     }
     std.text.join(parts, "\n")
 }

@@ -58,15 +58,40 @@ priv fn image_format_name(fmt: image.Format) -> str {
     }
 }
 
-/// Inspect and decode raw image bytes via Blood's `image` package, validating dimensions and format.
+/// Tight image decoding limits enforced before allocating pixel buffers.
+pub const MAX_IMAGE_INPUT_BYTES: u64 = 16_777_216u64
+pub const MAX_IMAGE_DIM: u32 = 8192u32
+pub const MAX_IMAGE_PIXELS: u64 = 16_777_216u64
+pub const MAX_IMAGE_CHUNKS: u64 = 4096u64
+
+priv fn canonical_web_image_mime(format: str) -> Option<str> {
+    match format {
+        "png" => .Some("image/png")
+        "jpeg" => .Some("image/jpeg")
+        "gif" => .Some("image/gif")
+        "webp" => .Some("image/webp")
+        _ => .None
+    }
+}
+
+/// Inspect and decode raw image bytes via Blood's `image` package, enforcing tight dimension,
+/// pixel, chunk, and byte bounds before decoding.
 pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
-    if bytes.len() == 0 { return .None }
+    if bytes.len() == 0 || bytes.len() > MAX_IMAGE_INPUT_BYTES { return .None }
     if !mime.trim().is_empty() && !is_image_mime(mime) { return .None }
 
-    let caps = image.Caps.default()
+    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: MAX_IMAGE_CHUNKS }
     let .Some(header) = image.probe(bytes, caps) else { return .None }
+    if header.w == 0 || header.h == 0 || header.w > MAX_IMAGE_DIM || header.h > MAX_IMAGE_DIM {
+        return .None
+    }
+    if header.w.to_u64().saturating_mul(header.h.to_u64()) > MAX_IMAGE_PIXELS {
+        return .None
+    }
     let .Ok(decoded) = try image.decode(bytes, caps) else { return .None }
-    if decoded.w == 0 || decoded.h == 0 { return .None }
+    if decoded.w == 0 || decoded.h == 0 || decoded.w > MAX_IMAGE_DIM || decoded.h > MAX_IMAGE_DIM {
+        return .None
+    }
 
     .Some(ImageInfo {
         width: decoded.w,
@@ -344,18 +369,37 @@ pub fn render_acp_prompt(
                 text_buf.push(s)
                 approx_frame += s.len()
             }
-            .ImageBlob { blob, .. } => {
-                let b64_opt: Option<str> = match blob_bytes.get_view(blob.digest) {
-                    .Some(raw) => .Some(std.enc.base64_str(raw.view_of(), .Standard))
+            .ImageBlob { blob, info } => {
+                let .Some(canonical_mime) = canonical_web_image_mime(info.format) else {
+                    let reason = "unsupported image format (${info.format}); sent as file reference"
+                    notices.push("${blob_label(blob)}: $reason")
+                    if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
+                    text_buf.push(format_file_fallback_line(blob, reason))
+                    continue
+                }
+                let encoded_opt: Option<str> = match blob_bytes.get_view(blob.digest) {
+                    .Some(raw) => {
+                        let raw_len = raw.len()
+                        let expected_b64 = if raw_len > acp.MAX_FRAME {
+                            acp.MAX_FRAME.saturating_add(1u64)
+                        } else {
+                            ((raw_len.saturating_add(2u64)) / 3u64).saturating_mul(4u64)
+                        }
+                        if approx_frame.saturating_add(expected_b64).saturating_add(256u64) <= acp.MAX_FRAME {
+                            .Some(std.enc.base64_str(raw.view_of(), .Standard))
+                        } else {
+                            .None
+                        }
+                    }
                     .None => .None
                 }
-                match b64_opt {
-                    .Some(data) if approx_frame + data.len() + 256 <= acp.MAX_FRAME => {
+                match encoded_opt {
+                    .Some(data) if approx_frame.saturating_add(data.len()).saturating_add(256u64) <= acp.MAX_FRAME => {
                         if !text_buf.is_empty() {
                             blocks.push(.Text(std.mem.replace(mut text_buf, "")))
                         }
-                        approx_frame += data.len() + 128
-                        blocks.push(.Image { data, mime_type: blob.mime.clone() })
+                        approx_frame = approx_frame.saturating_add(data.len()).saturating_add(128u64)
+                        blocks.push(.Image { data, mime_type: canonical_mime })
                     }
                     _ => {
                         let reason = "image exceeds ACP frame limit; sent as file reference"

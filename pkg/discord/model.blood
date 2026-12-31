@@ -355,6 +355,20 @@ struct WireMessage {
 }
 
 @derive(std.Json)
+struct WireMessageUpdate {
+    id: MessageId
+    channel_id: ChannelId
+    guild_id: Option<GuildId> = .None
+    author: Option<WireUser> = .None
+    content: Option<str> = .None
+    mentions: Vec<WireUser> = []
+    attachments: Vec<WireAttachment> = []
+    reactions: Vec<WireReaction> = []
+    referenced_message: Option<WireReferenced> = .None
+    edited_timestamp: Option<str> = .None
+}
+
+@derive(std.Json)
 struct WireChannel {
     id: ChannelId
     @std.Json(rename: "type")
@@ -369,11 +383,29 @@ fn user_of_wire(raw: WireUser) -> User {
 }
 
 fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
-    let .Some(name) = raw.name.clone() else { return .None }
     match raw.id {
-        .Some(id) => .Some(.Custom { name, id })
-        .None => if name.is_empty() { .None } else { .Some(.Unicode(name)) }
+        .Some(id) => .Some(.Custom { name: raw.name.clone() ?? "", id })
+        .None => match raw.name.clone() {
+            .Some(name) if !name.is_empty() => .Some(.Unicode(name))
+            _ => .None
+        }
     }
+}
+
+fn message_of_wire_update(raw: WireMessageUpdate) -> Option<Message> {
+    let .Some(author) = raw.author.clone() else { return .None }
+    .Some(message_of_wire(WireMessage {
+        id: raw.id
+        channel_id: raw.channel_id
+        guild_id: raw.guild_id
+        author
+        content: raw.content.clone() ?? ""
+        mentions: raw.mentions.clone()
+        attachments: raw.attachments.clone()
+        reactions: raw.reactions.clone()
+        referenced_message: raw.referenced_message.clone()
+        edited_timestamp: raw.edited_timestamp.clone()
+    }))
 }
 
 fn message_of_wire(raw: WireMessage) -> Message {

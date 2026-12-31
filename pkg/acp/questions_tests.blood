@@ -53,3 +53,22 @@ test "agent withdrawal retires the ticket and unknown methods get an explicit er
     let .Asked(other) = c.receive(frame)? else { fail NotFound {} }
     assert(c.respond(other.ticket, .Decline)?.contains("-32601"))
 }
+
+test "URL elicitation rejects non-http(s) schemes and empty elicitationId" {
+    let c = Client.new()
+    let a = Script.new()
+    let _ = c.receive(a.reply(c.initialize(.V2)?)?[0])?
+    let _ = c.receive(a.reply(c.open("/")?)?[0])?
+
+    let js_url = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e1\",\"url\":\"javascript:alert(1)\"}}"
+    assert (try c.receive(js_url)) is .Err(.Malformed)
+
+    let file_url = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e2\",\"url\":\"file:///etc/passwd\"}}"
+    assert (try c.receive(file_url)) is .Err(.Malformed)
+
+    let empty_id = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"\",\"url\":\"https://example.invalid/auth\"}}"
+    assert (try c.receive(empty_id)) is .Err(.Malformed)
+
+    let ok_url = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e3\",\"url\":\"https://example.invalid/auth\"}}"
+    assert c.receive(ok_url)? is .Asked(Inquiry { question: .Url("Click", "e3", "https://example.invalid/auth"), .. })
+}

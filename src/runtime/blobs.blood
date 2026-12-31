@@ -30,12 +30,47 @@ priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> str {
-    if explicit_mime is .Some(raw) {
-        let cleaned = raw.trim()
-        if !cleaned.is_empty() {
-            return std.text.ascii_lower_str(cleaned)
+priv const BLOB_MAX_FILENAME_BYTES: u64 = 255u64
+priv const BLOB_MAX_MIME_BYTES: u64 = 255u64
+
+priv fn is_valid_mime_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '+'
+        || b == '_'
+}
+
+priv fn validate_blob_filename(filename: str) -> str fails { viz.contract.BlobError } {
+    if filename.len() > BLOB_MAX_FILENAME_BYTES { fail .Io }
+    if filename == "." || filename == ".." || filename.contains("..") { fail .Io }
+    let bytes: [u8] = filename
+    for b in bytes {
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            fail .Io
         }
+    }
+    filename.clone()
+}
+
+priv fn validate_explicit_mime(raw: str) -> str fails { viz.contract.BlobError } {
+    let cleaned = raw.trim()
+    if cleaned.is_empty() || cleaned.len() > BLOB_MAX_MIME_BYTES { fail .Io }
+    let slash_idx = std.text.find(cleaned, "/") catch { NotFound {} => fail .Io }
+    if slash_idx == 0u64 || slash_idx + 1u64 >= cleaned.len() { fail .Io }
+    let bytes: [u8] = cleaned
+    for i in 0u64..bytes.len() {
+        if i == slash_idx { continue }
+        if !is_valid_mime_token_char(bytes[i]) { fail .Io }
+    }
+    std.text.ascii_lower_str(cleaned)
+}
+
+priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> str fails { viz.contract.BlobError } {
+    if explicit_mime is .Some(raw) {
+        return validate_explicit_mime(raw)?
     }
     let sniffed = std.mime.sniff(bytes)
     if sniffed != "application/octet-stream" && sniffed != "text/plain" {
@@ -45,6 +80,36 @@ priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> s
         return by_ext
     }
     sniffed
+}
+
+priv fn write_blob_temp_0600(
+    dir: str,
+    digest: viz.contract.BlobDigest,
+    now: viz.contract.Timestamp,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { viz.contract.BlobError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(digest.value)
+    for attempt in 0u64..64u64 {
+        let tmp_path = std.path.join(dir, ".${digest.value}.tmp.${now.value}.${pid}.${nonce}.${attempt}")
+        let os_tmp = std.path.OsPath.from_str(tmp_path)
+        match (try std.sys.Fs.open_mode_os(os_tmp, .CreateNew, 0o600u32)) {
+            .Ok(fd) => {
+                errdefer { let _ = remove_if_present(tmp_path) }
+                let write_res = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, .Ordered)?
+                }
+                let close_res = try std.sys.Fs.close(move fd)
+                if write_res is .Err(_) || close_res is .Err(_) {
+                    fail .Io
+                }
+                return tmp_path
+            }
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
+            .Err(_) => fail .Io
+        }
+    }
+    fail .Io
 }
 
 pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.contract.BlobDigest) -> str fails { viz.contract.BlobError } {
@@ -72,11 +137,12 @@ pub fn BlobStore.put_bytes(
 ) -> viz.contract.BlobRef needs { std.sys.Fs } fails { viz.contract.BlobError } {
     if bytes.len() == 0 { fail .EmptyInput }
     if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
+    let safe_filename = validate_blob_filename(filename)?
+    let mime = detect_mime(bytes, safe_filename, explicit_mime)?
 
     let digest = viz.contract.BlobDigest.from_bytes(bytes)
     let dir = store.shard_dir(digest)?
     let path = std.path.join(dir, digest.value)
-    let mime = detect_mime(bytes, filename, explicit_mime)
 
     std.sys.Fs.make_dir_all(dir) catch { _ => fail .Io }
 
@@ -87,16 +153,22 @@ pub fn BlobStore.put_bytes(
             fail .DigestMismatch
         }
     } else {
-        let tmp_path = "${path}.tmp.${now.value}"
-        std.sys.Fs.write(tmp_path, bytes.to_vec()) catch { _ => fail .Io }
-        std.sys.Fs.rename(tmp_path, path) catch { _ => {
-            let _ = remove_if_present(tmp_path)
-            fail .Io
-        } }
-        let written = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-        if viz.contract.BlobDigest.from_bytes(written) != digest {
-            let _ = remove_if_present(path)
+        let tmp_path = write_blob_temp_0600(dir, digest, now, bytes)?
+        errdefer { let _ = remove_if_present(tmp_path) }
+        let staged = std.sys.Fs.read(tmp_path) catch { e => fail map_io_error(e) }
+        if viz.contract.BlobDigest.from_bytes(staged) != digest {
             fail .DigestMismatch
+        }
+        // Only publish if destination does not already exist; never unlink an existing valid blob.
+        let raced = std.sys.Fs.exists(path) catch { _ => fail .Io }
+        if raced {
+            let existing = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
+            if viz.contract.BlobDigest.from_bytes(existing) != digest {
+                fail .DigestMismatch
+            }
+            let _ = remove_if_present(tmp_path)
+        } else {
+            std.sys.Fs.rename(tmp_path, path) catch { _ => fail .Io }
         }
     }
 
@@ -104,22 +176,27 @@ pub fn BlobStore.put_bytes(
         digest,
         size_bytes: bytes.len(),
         mime,
-        filename: filename.clone(),
+        filename: safe_filename,
     }
 }
 
-/// Read a file from `source_path` and ingest its content into the blob store.
+/// Read a regular file from `source_path` with bounded no-follow I/O and ingest its content into the blob store.
 /// Deleting `source_path` afterward leaves the saved blob intact and retrievable.
 pub fn BlobStore.ingest_file(
     store: BlobStore,
     source_path: str,
     now: viz.contract.Timestamp,
 ) -> viz.contract.BlobRef needs { std.sys.Fs } fails { viz.contract.BlobError } {
-    let info = std.sys.Fs.stat(source_path) catch { e => fail map_io_error(e) }
+    let info = std.sys.Fs.lstat(source_path) catch { e => fail map_io_error(e) }
+    if info.kind != .File { fail .Io }
     if info.len == 0 { fail .EmptyInput }
     if info.len > store.limits.max_blob_bytes { fail .TooLarge }
 
-    let bytes = std.sys.Fs.read(source_path) catch { e => fail map_io_error(e) }
+    let cap = store.limits.max_blob_bytes.saturating_add(1u64)
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(source_path, cap) catch { e => fail map_io_error(e) }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() == 0 { fail .EmptyInput }
+    if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
     let name = std.path.file_name(source_path) catch { NotFound => source_path.clone() }
     store.put_bytes(bytes, name, .None, now)?
 }

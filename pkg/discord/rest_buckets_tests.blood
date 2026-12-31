@@ -28,10 +28,16 @@ test "std.url route building, query encoding, and cursor validation" {
         ReadHistoryRequest { channel_id: ch, before: .Some(msg), after: .Some(msg) },
     )) is .Err(.Malformed(_)))
 
-    // Unsafe base URLs rejected.
+    // Unsafe base URLs rejected (non-https, query/fragment, credentials, missing leading slash).
     assert((try build_api_url("ftp://discord.com/api/v10", "/channels/1")) is .Err(.Malformed(_)))
+    assert((try build_api_url("http://discord.com/api/v10", "/channels/1")) is .Err(.Malformed(_)))
+    assert((try build_api_url("https://discord.com/api/v10?foo=bar", "/channels/1")) is .Err(.Malformed(_)))
+    assert((try build_api_url("https://discord.com/api/v10#frag", "/channels/1")) is .Err(.Malformed(_)))
     assert((try build_api_url("https://user:pass@discord.com/api/v10", "/channels/1")) is .Err(.Malformed(_)))
     assert((try build_api_url("https://discord.com/api/v10", "no-leading-slash")) is .Err(.Malformed(_)))
+    // Explicit http://127.0.0.1 and http://localhost are allowed for local test doubles.
+    assert(build_api_url("http://127.0.0.1:8080/api/v10", "/channels/1")? == "http://127.0.0.1:8080/api/v10/channels/1")
+    assert(build_api_url("http://localhost:8080/api/v10", "/channels/1")? == "http://localhost:8080/api/v10/channels/1")
 
     // Reaction URL encodes custom and Unicode emoji segments.
     let react = build_add_reaction(DEFAULT_API_BASE, token, ch, msg, Emoji.parse("wave:999")?)?
@@ -80,6 +86,42 @@ test "REST send, multipart upload, edit, and response classification" {
     assert(mp_text.contains("filename=\"notes.txt\""))
     assert(mp_text.contains("Content-Type: text/plain"))
     assert(mp_text.contains("hello file"))
+
+    // Multipart boundary collision in payload_json or attachment bytes derives a collision-free suffix!
+    let collide_req = build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest {
+            channel_id: ch
+            content: "contains --test-bound in json"
+            files: [FileUpload { filename: "body.txt", bytes: std.bytes.of_str("--test-bound\r\nfake part") }]
+        },
+        "test-bound",
+    )?
+    let .Multipart { boundary: safe_b, bytes: safe_bytes } = collide_req.body else { assert false; return }
+    assert(safe_b != "test-bound")
+    assert(safe_b.len() <= 70)
+    assert(!"contains --test-bound in json".contains(safe_b))
+    assert(!"--test-bound\r\nfake part".contains(safe_b))
+    assert(collide_req.headers[0].value == "multipart/form-data; boundary=$safe_b")
+    let safe_mp_text = std.text.from_utf8_slice(safe_bytes.view_of())?
+    assert(safe_mp_text.starts_with("--$safe_b\r\n"))
+
+    // Aggregate upload size cap (25 MiB across all files in one message).
+    let half_plus = Vec.filled<u8>(13u64 * 1024u64 * 1024u64, 65u8)
+    let over_agg = try build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest {
+            channel_id: ch
+            content: "too big combined"
+            files: [
+                FileUpload { filename: "part1.bin", bytes: half_plus.clone() }
+                FileUpload { filename: "part2.bin", bytes: half_plus }
+            ]
+        },
+    )
+    assert(over_agg is .Err(.Limit(_)))
 
     // Error status classification + 429 zero/negative clamp.
     assert((try classify_response(RestResponse { status: 401, body: "{}" })) is .Err(.Unauthorized))
@@ -144,11 +186,16 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     // Unrelated route r2 is still immediately allowed.
     assert(mgr.acquire(r2, t0) == .Allowed)
 
-    // Shared X-RateLimit-Bucket exhaustion blocks both mapped routes proactively.
+    // Shared X-RateLimit-Bucket exhaustion blocks routes on the SAME channel,
+    // but does NOT throttle a DIFFERENT channel with the same bucket hash!
+    let r1_edit = RouteKey.EditMessage(ch1)
     mgr.record_response(r1, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
-    mgr.record_response(r2, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(0), reset_after_ms: .Some(500) }, t0)
+    mgr.record_response(r1_edit, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(0), reset_after_ms: .Some(500) }, t0)
+    mgr.record_response(r2, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
     assert(mgr.is_blocked(r1, t0 + 100 * ratelimit.NS_PER_MS))
     assert(mgr.acquire(r1, t0 + 100 * ratelimit.NS_PER_MS) == .Wait { wait_ns: 400 * ratelimit.NS_PER_MS, global: false })
+    assert(!mgr.is_blocked(r2, t0 + 100 * ratelimit.NS_PER_MS))
+    assert(mgr.acquire(r2, t0 + 100 * ratelimit.NS_PER_MS) == .Allowed)
     assert(!mgr.is_blocked(r1, t0 + 500 * ratelimit.NS_PER_MS))
 
     // Global 429 blocks all routes and stops retrying after max_retries.

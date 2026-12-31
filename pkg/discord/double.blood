@@ -241,7 +241,20 @@ pub fn LocalDiscord.execute_rest(mut d: LocalDiscord, req: RestRequest) -> RestR
     if d.rest_faults.try_remove(0) is .Some(fault) {
         match fault {
             .RateLimit { retry_after_ms, global } => {
-                let secs = if retry_after_ms <= 0 { "0" } else { "${retry_after_ms / 1000}.${retry_after_ms % 1000}" }
+                let secs = if retry_after_ms <= 0 {
+                    "0"
+                } else {
+                    let whole = retry_after_ms / 1000
+                    let rem = retry_after_ms % 1000
+                    let frac = if rem < 10 {
+                        "00$rem"
+                    } else if rem < 100 {
+                        "0$rem"
+                    } else {
+                        "$rem"
+                    }
+                    "$whole.$frac"
+                }
                 let gflag = if global { "true" } else { "false" }
                 return RestResponse {
                     status: 429

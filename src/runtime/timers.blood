@@ -6,6 +6,8 @@ namespace viz.runtime
 // live wall clock directly.
 
 pub const MAX_SCHEDULE_NAME_LEN: u64 = viz.contract.MAX_TIMER_NAME
+/// Grace window (60 seconds) within which `MissedPolicy.SkipMissed` still fires an on-time occurrence.
+pub const SKIP_MISSED_TOLERANCE_NS: u64 = 60_000_000_000u64
 priv const MAX_MISSED_SCAN: u64 = 10_000u64
 
 @derive(Copy, Eq, Ord, Hash)
@@ -164,9 +166,22 @@ priv fn compare_due_ids(a: (viz.contract.Timestamp, viz.contract.TimerId), b: (v
     .Equal
 }
 
+priv fn prune_fired_for_timer(mut b: TimerBook, id: viz.contract.TimerId, keep: Option<OccurrenceKey> = .None) {
+    let to_drop: Vec<OccurrenceKey> = []
+    for k in b.fired.items_view() {
+        if k.timer == id && keep != .Some(k) {
+            to_drop.push(k)
+        }
+    }
+    for k in to_drop {
+        let _ = b.fired.remove(k)
+    }
+}
+
 priv fn remove_entry_internal(mut b: TimerBook, id: viz.contract.TimerId) -> bool {
     let .Some(removed) = b.entries.remove(id) else { return false }
     let _ = b.crons.remove(id)
+    prune_fired_for_timer(mut b, id, .None)
     if removed.kind is .Repeating { name, .. } {
         let key = NamedKey { target: removed.target, name }
         if b.named.lookup(key) == .Some(id) {
@@ -423,9 +438,10 @@ pub fn TimerBook.next_fire_plan(
         match entry.kind {
             .Once { due_at } => {
                 let key = OccurrenceKey { timer: id, scheduled_at: due_at }
+                let lag_ns = now.value.saturating_sub(due_at.value)
                 let policy_allows = match policy {
                     .CatchUpOnce => true,
-                    .SkipMissed => due_at.value == now.value,
+                    .SkipMissed => lag_ns <= SKIP_MISSED_TOLERANCE_NS,
                 }
                 let should_fire = policy_allows && !b.fired.contains(key)
                 return .Some(TimerFirePlan {
@@ -448,9 +464,10 @@ pub fn TimerBook.next_fire_plan(
                     },
                 }
                 let key = OccurrenceKey { timer: id, scheduled_at: last_due }
+                let lag_ns = now.value.saturating_sub(last_due.value)
                 let policy_allows = match policy {
                     .CatchUpOnce => true,
-                    .SkipMissed => last_due.value == now.value,
+                    .SkipMissed => missed == 0u64 && lag_ns <= SKIP_MISSED_TOLERANCE_NS,
                 }
                 let should_fire = policy_allows && !b.fired.contains(key)
                 let next_last_fired: Option<viz.contract.Timestamp> = if should_fire { .Some(last_due) } else { entry.last_fired }
@@ -480,11 +497,14 @@ pub fn TimerBook.next_fire_plan(
 
 /// Applies a durably persisted `TimerFirePlan` to `b`.
 pub fn TimerBook.commit_fire_plan(mut b: TimerBook, plan: TimerFirePlan) {
-    if plan.should_fire {
-        let _ = b.fired.insert(plan.key)
-    }
     match plan.next_entry {
-        .Some(updated) => b.entries.insert(updated.id, updated.clone()),
+        .Some(updated) => {
+            if plan.should_fire {
+                prune_fired_for_timer(mut b, plan.key.timer, .Some(plan.key))
+                let _ = b.fired.insert(plan.key)
+            }
+            b.entries.insert(updated.id, updated.clone())
+        }
         .None => {
             let _ = remove_entry_internal(mut b, plan.key.timer)
         }

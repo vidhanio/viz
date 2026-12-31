@@ -96,18 +96,33 @@ priv fn parse_opt_seconds_ms(opt: Option<str>) -> Option<i64> {
 }
 
 /// Safely builds and validates a Discord REST URL using `std.url`.
+/// Requires `https://` with empty query and fragment (explicit `http://127.0.0.1` or
+/// `http://localhost` is permitted only for local test doubles).
 pub fn build_api_url(base: str, path: str) -> str fails { Error } {
     if !path.starts_with("/") { fail .Malformed("API path must start with '/'") }
     let parsed_base = std.url.parse(base) catch {
         std.Malformed { .. } => fail .Malformed("invalid API base URL")
     }
-    let href = parsed_base.href()
-    if !(href.starts_with("https://") || href.starts_with("http://")) {
-        fail .Malformed("API base URL must use http or https")
-    }
-    if !parsed_base.username().is_empty() || !parsed_base.password().is_empty() {
+    if !parsed_base.userinfo.is_empty() {
         fail .Malformed("API base URL must not embed credentials")
     }
+    if parsed_base.query.is_some() || parsed_base.fragment.is_some() {
+        fail .Malformed("API base URL must not contain query or fragment")
+    }
+    if parsed_base.host.is_empty() {
+        fail .Malformed("API base URL must include a host")
+    }
+    let scheme_ok = if parsed_base.scheme == "https" {
+        true
+    } else if parsed_base.scheme == "http" {
+        parsed_base.host == "127.0.0.1" || parsed_base.host == "localhost"
+    } else {
+        false
+    }
+    if !scheme_ok {
+        fail .Malformed("API base URL must use https:// (or http://127.0.0.1 / http://localhost)")
+    }
+    let href = parsed_base.href()
     let clean_base = if href.ends_with("/") { href[0..href.len() - 1].clone() } else { href }
     let full = "$clean_base$path"
     let validated = std.url.parse(full) catch {
@@ -187,8 +202,19 @@ pub fn build_send_message(
             body: .Json(payload_json)
         }
     }
-    let safe_boundary = validate_boundary(boundary)?
-    let mp = build_multipart(payload_json, req.files, safe_boundary)?
+    let requested_boundary = validate_boundary(boundary)?
+    let validated_files: Vec<ValidatedFile> = []
+    let total_bytes: u64 = 0u64
+    for i in 0..req.files.len() {
+        let valid = validate_file(req.files[i].clone())?
+        total_bytes = total_bytes.saturating_add(valid.bytes.len())
+        if total_bytes > MAX_FILE_BYTES {
+            fail .Limit("total attachments exceed maximum size of $MAX_FILE_BYTES bytes")
+        }
+        validated_files.push(move valid)
+    }
+    let safe_boundary = derive_safe_boundary(requested_boundary, payload_json, validated_files)?
+    let mp = build_multipart(payload_json, validated_files, safe_boundary)
     RestRequest {
         method: .Post
         url
@@ -210,7 +236,61 @@ priv fn validate_boundary(boundary: str) -> str fails { Error } {
     boundary.clone()
 }
 
-priv fn build_multipart(payload_json: str, files: Vec<FileUpload>, boundary: str) -> Vec<u8> fails { Error } {
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn boundary_collides(boundary: str, payload_json: str, files: Vec<ValidatedFile>) -> bool {
+    let needle: [u8] = boundary
+    let payload_bytes: [u8] = payload_json
+    if bytes_contains(payload_bytes, needle) { return true }
+    for f in files {
+        if bytes_contains(f.bytes.view_of(), needle) { return true }
+    }
+    false
+}
+
+priv fn derive_safe_boundary(
+    requested: str,
+    payload_json: str,
+    files: Vec<ValidatedFile>,
+) -> str fails { Error } {
+    if !boundary_collides(requested, payload_json, files) {
+        return requested.clone()
+    }
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(requested)
+    seed.push_byte(0u8)
+    seed.push_str(payload_json)
+    for f in files {
+        seed.push_byte(0u8)
+        seed.push_bytes(f.bytes.view_of())
+    }
+    let digest_hex = std.enc.hex_str(std.hash.blake3(seed.view_of()))
+    let tag = digest_hex[0u64..16u64].clone()
+    let prefix_len = std.num.min(requested.len(), 40u64)
+    let prefix = requested[0u64..prefix_len].clone()
+    for n in 0u64..1024u64 {
+        let candidate = if n == 0u64 { "$prefix-$tag" } else { "$prefix-$tag-$n" }
+        if candidate.len() <= 70u64 && !boundary_collides(candidate, payload_json, files) {
+            return candidate
+        }
+    }
+    fail .Malformed("could not derive collision-free multipart boundary")
+}
+
+priv fn build_multipart(payload_json: str, files: Vec<ValidatedFile>, boundary: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("--$boundary\r\n")
     out.push_str("Content-Disposition: form-data; name=\"payload_json\"\r\n")
@@ -218,7 +298,7 @@ priv fn build_multipart(payload_json: str, files: Vec<FileUpload>, boundary: str
     out.push_str(payload_json)
     out.push_str("\r\n")
     for i in 0..files.len() {
-        let valid = validate_file(files[i].clone())?
+        let valid = files[i]
         out.push_str("--$boundary\r\n")
         out.push_str("Content-Disposition: form-data; name=\"files[$i]\"; filename=\"${valid.filename}\"\r\n")
         out.push_str("Content-Type: ${valid.content_type}\r\n\r\n")

@@ -23,8 +23,9 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
 
     let out1 = gw.take_output()
     assert(out1.len() == 1)
-    assert(out1[0].contains("\"op\":2"))
-    let reply1 = server.handle_gateway_frame(out1[0])
+    assert("${out1[0]}" == "<REDACTED>")
+    assert(out1[0].expose().contains("\"op\":2"))
+    let reply1 = server.handle_gateway_frame(out1[0].expose().to_owned())
     assert(reply1.close_code.is_none())
     let .Some(.Ready(ready)) = gw.receive(reply1.frames[0], 1_000, 1)? else { assert false; return }
     assert(ready.user.id == bot_id)
@@ -38,8 +39,8 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.awaiting_ack())
     let hb = gw.take_output()
     assert(hb.len() == 1)
-    assert(hb[0] == "{\"op\":1,\"d\":1}")
-    let ack = server.handle_gateway_frame(hb[0]).frames[0].clone()
+    assert(hb[0].expose() == "{\"op\":1,\"d\":1}")
+    let ack = server.handle_gateway_frame(hb[0].expose().to_owned()).frames[0].clone()
     assert(gw.receive(ack, 5_100 * ratelimit.NS_PER_MS, 3)?.is_none())
     assert(!gw.awaiting_ack())
 
@@ -49,7 +50,7 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.tick(t_hb2, 4).is_none())
     assert(gw.awaiting_ack())
     let zombie_hb = gw.take_output()
-    assert(server.handle_gateway_frame(zombie_hb[0]).frames.is_empty())
+    assert(server.handle_gateway_frame(zombie_hb[0].expose().to_owned()).frames.is_empty())
 
     let t_hb3 = 25_000 * ratelimit.NS_PER_MS
     let zombie_ev = gw.tick(t_hb3, 5)
@@ -67,9 +68,9 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.receive(hello2, t_hb3 + 1_000, 100)?.is_none())
     let out_resume = gw.take_output()
     assert(out_resume.len() == 1)
-    assert(out_resume[0].contains("\"op\":6"))
+    assert(out_resume[0].expose().contains("\"op\":6"))
 
-    let resumed_reply = server.handle_gateway_frame(out_resume[0])
+    let resumed_reply = server.handle_gateway_frame(out_resume[0].expose().to_owned())
     assert(resumed_reply.frames.len() >= 2)
     let saw_missed = false
     let saw_resumed = false
@@ -93,13 +94,25 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.receive(stale_dispatch, t_hb3 + 3_000, 7)? == .Some(.Unknown { event_type: "TYPING_START" }))
     assert(gw.seq() == .Some(high_seq))
 
-    // 6. Op 7 Reconnect preserves session for Resume; Op 9 resumable=true preserves; resumable=false resets fresh.
+    // 6. Op 7 Reconnect preserves session for Resume and subsequent closed() does NOT double-schedule!
     assert(gw.receive(server.emit_reconnect_op7(), t_hb3 + 4_000, 8)? is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(gw.can_resume())
+    assert(gw.reconnect_attempts() == 1)
+    assert(gw.closed(.Some(1000), 8).is_none())
+    assert(gw.reconnect_attempts() == 1)
 
+    // Reconnect (Hello -> Resumed) then Op 9 resumable=true preserves session without double-scheduling on close.
+    assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 4_500, 8)?.is_none())
+    let _ = gw.take_output()
     assert(gw.receive(server.emit_invalid_session(true), t_hb3 + 5_000, 9)? is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(gw.can_resume())
+    let attempts_after_op9_true = gw.reconnect_attempts()
+    assert(gw.closed(.Some(1000), 9).is_none())
+    assert(gw.reconnect_attempts() == attempts_after_op9_true)
 
+    // Reconnect then Op 9 resumable=false resets fresh and subsequent close does not double-schedule.
+    assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 5_500, 9)?.is_none())
+    let _ = gw.take_output()
     let .Some(.ReconnectRequired { fresh, after_ms }) = gw.receive(server.emit_invalid_session(false), t_hb3 + 6_000, 10)? else {
         assert false
         return
@@ -107,11 +120,66 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(fresh)
     assert(after_ms >= 1_000 && after_ms <= MAX_BACKOFF_MS)
     assert(!gw.can_resume())
+    assert(gw.closed(.Some(1000), 10).is_none())
 
     // 7. Fatal close code permanently stops session.
     assert(gw.closed(.Some(4004), 11) == .Some(.Fatal(.InvalidToken)))
     assert(gw.phase() == .Stopped)
     assert(gw.closed(.Some(1006), 12).is_none())
+}
+
+test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable custom emoji, op 1 ACK timing, and 3-digit ms" {
+    let token = BotToken.parse("gw-regression-token")?
+    let gw = GatewaySession.new(token, Intents.default_bot())
+
+    // 1. validate_gateway_url rejects ws:// downgrade and accepts wss://.
+    assert((try validate_gateway_url("ws://gateway.discord.gg/?v=10")) is .Err(.Malformed(_)))
+    assert((try validate_gateway_url("https://gateway.discord.gg/")) is .Err(.Malformed(_)))
+    assert((try validate_gateway_url("wss://user:pass@gateway.discord.gg/")) is .Err(.Malformed(_)))
+    assert(validate_gateway_url("wss://gateway.discord.gg/?v=10")? == "wss://gateway.discord.gg/?v=10")
+
+    // 2. READY with ws:// resume_gateway_url is rejected!
+    assert(gw.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":10000}}", 0, 500)?.is_none())
+    let _ = gw.take_output()
+    let bad_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"ws://evil.test\"}}"
+    assert((try gw.receive(bad_ready, 1_000, 1)) is .Err(.Malformed(_)))
+
+    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://resume.discord.test\"}}"
+    assert(gw.receive(ok_ready, 1_000, 1)? is .Some(.Ready(_)))
+
+    // 3. Partial MESSAGE_UPDATE (URL unfurl without author/content) does not fail!
+    let unfurl = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_UPDATE\",\"d\":{\"id\":\"500\",\"channel_id\":\"600\",\"embeds\":[{\"title\":\"link\"}]}}"
+    assert(gw.receive(unfurl, 2_000, 2)?.is_none())
+    assert(gw.seq() == .Some(2))
+
+    // 4. Reaction dispatch with nullable custom emoji name (deleted guild emoji) decodes cleanly!
+    let null_name_rx = "{\"op\":0,\"s\":3,\"t\":\"MESSAGE_REACTION_ADD\",\"d\":{\"user_id\":\"20\",\"channel_id\":\"600\",\"message_id\":\"500\",\"emoji\":{\"id\":\"9999\",\"name\":null}}}"
+    let .Some(.ReactionAdd { emoji, .. }) = gw.receive(null_name_rx, 3_000, 3)? else {
+        assert false
+        return
+    }
+    assert(emoji == .Custom { name: "", id: Snowflake.new(9999) })
+
+    // 5. Server op 1 immediate heartbeat resets next_heartbeat_ns so tick doesn't falsely zombie-kill!
+    let before_hb_ms = 4_995 * ratelimit.NS_PER_MS
+    assert(gw.receive("{\"op\":1,\"d\":null}", before_hb_ms, 4)?.is_none())
+    let hb_out = gw.take_output()
+    assert(hb_out.len() == 1)
+    assert(gw.awaiting_ack())
+    // 5ms later (at original next_heartbeat_ns = 5000ms), tick must NOT declare zombie!
+    assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 5).is_none())
+    assert(gw.phase() == .Ready)
+
+    // 6. LocalDiscord 3-digit zero-padded ms formatting: 1050ms -> "1.050" (not "1.50" = 1500ms!).
+    let ch = ChannelId.new(600)
+    let server = LocalDiscord.new()
+    server.add_bot(UserId.new(10), "bot", token)
+    server.add_channel(ch, "general")
+    server.queue_rest_fault(.RateLimit { retry_after_ms: 1050, global: false })
+    let req = build_trigger_typing(DEFAULT_API_BASE, token, ch)?
+    let resp = server.execute_rest(req)
+    assert(resp.header("Retry-After") == .Some("1.050"))
+    assert((try classify_response(resp)) == .Err(.RateLimited { retry_after_ms: 1050, global: false }))
 }
 
 test "LocalDiscord REST operations, multipart files, faults, and replayable scripts" {
