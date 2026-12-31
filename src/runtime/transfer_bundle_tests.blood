@@ -99,7 +99,7 @@ test "transfer bundle round-trip preserves nested dirty files, commits, timers, 
         let rec1 = coord.initiate_move(
             move manifest,
             false,
-            viz.server.ThreadKind.Thread,
+            viz.contract.ThreadKind.Thread,
             ["claude", "codex"],
             limits.max_total_bytes,
             ts1,

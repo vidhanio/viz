@@ -10,6 +10,23 @@ priv fn check_path(path: str, valid: bool) fails { viz.contract.Refusal } {
     if !valid || !std.path.is_abs_in(.Posix, path) || path.len() > 1024 || path.contains("\0") { fail .Invalid }
 }
 
+priv fn check_instructions(text: str) fails { viz.contract.Refusal } {
+    if text.len() > viz.contract.MAX_INSTRUCTIONS || text.contains("\0") { fail .Invalid }
+}
+
+priv fn lead_title_for(name: str) -> str {
+    if name.len() <= 120 { "$name lead" } else { name.clone() }
+}
+
+priv fn allocate_lead_thread(s: State, id: viz.contract.Project) -> viz.contract.Thread fails { viz.contract.Refusal } {
+    let preferred = viz.contract.Thread { value: id.value }
+    if id.value != 0 && !s.threads.contains(preferred) {
+        return preferred
+    }
+    if s.next_thread == std.u64.MAX { fail .Capacity }
+    viz.contract.Thread { value: s.next_thread }
+}
+
 fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent, valid: bool) -> (viz.contract.Target, viz.contract.Catalog) fails { viz.contract.Refusal } {
     let c = s.snapshot.catalog.clone()
     let number = target.thread.value
@@ -25,7 +42,14 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         }
         check_name(name)?
         check_path(cwd, valid)?
+        let lead_thread = allocate_lead_thread(s, id)?
+        let lead_target = viz.contract.Target { project: id, thread: lead_thread }
         c.projects.push(viz.contract.Workspace { id, name: name.clone(), cwd: cwd.clone() })
+        c.threads.push(viz.contract.Conversation {
+            target: lead_target,
+            title: lead_title_for(name),
+            kind: .Lead,
+        })
         return (viz.contract.Target { project: id, thread: viz.contract.Thread { value: 0 } }, c)
     }
     let id = target.project
@@ -52,8 +76,31 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         c.threads.push(viz.contract.Conversation { target: resolved, title: resolved_title, parent })
         return (resolved, c)
     }
+    if intent is .CreateBot { title, cwd, instructions } {
+        let resolved_number = if number == 0 {
+            if s.next_thread == std.u64.MAX { fail .Capacity }
+            s.next_thread
+        } else {
+            if s.threads.contains(target.thread) { fail .AlreadyCreated }
+            number
+        }
+        let resolved = viz.contract.Target { project: id, thread: viz.contract.Thread { value: resolved_number } }
+        let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
+        check_name(resolved_title)?
+        if !cwd.is_empty() { check_path(cwd, valid)? }
+        check_instructions(instructions)?
+        c.threads.push(viz.contract.Conversation {
+            target: resolved,
+            title: resolved_title,
+            parent: .None,
+            cwd: cwd.clone(),
+            kind: .Bot,
+            instructions: instructions.clone(),
+        })
+        return (resolved, c)
+    }
     if !project && !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
-    if intent is .Delete(_) | .Move(_) | .Archive {
+    if intent is .Delete(_) | .Move(_) | .Archive | .Wipe {
         for turn in s.snapshot.turns {
             if target.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
         }
@@ -78,6 +125,44 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
                 for t in mut c.threads { if t.target == target { t.cwd = cwd.clone() } }
             }
         }
+        .SetInstructions(text) => {
+            if project { fail .Invalid }
+            check_instructions(text)?
+            for t in mut c.threads {
+                if t.target == target { t.instructions = text.clone() }
+            }
+        }
+        .Pause => {
+            if project { fail .Invalid }
+            for t in mut c.threads {
+                if t.target == target {
+                    if t.paused { fail .Invalid }
+                    t.paused = true
+                }
+            }
+        }
+        .Resume => {
+            if project { fail .Invalid }
+            for t in mut c.threads {
+                if t.target == target {
+                    if !t.paused { fail .Invalid }
+                    t.paused = false
+                }
+            }
+        }
+        .Wipe => {
+            if project { fail .Invalid }
+            let count = s.entry_counts.lookup(target) ?? 0u64
+            let proposed = if count == 0u64 { 0u64 } else { count + 1u64 }
+            for t in mut c.threads {
+                if t.target == target {
+                    t.wipe_gen = t.wipe_gen.next()
+                    if proposed > t.context_since.value {
+                        t.context_since = viz.contract.EntryPos { value: proposed }
+                    }
+                }
+            }
+        }
         .Archive | .Restore => {
             if project { fail .Invalid }
             for t in mut c.threads {
@@ -92,7 +177,10 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
             if project {
                 c.projects = c.projects.filter { p => p.id != id }
             } else {
-                for t in c.threads { if t.parent == .Some(target.thread) { fail .HasChildren } }
+                for t in c.threads {
+                    if t.target == target && t.kind == .Lead { fail .Invalid }
+                    if t.parent == .Some(target.thread) { fail .HasChildren }
+                }
             }
             c.threads = c.threads.filter { t => !target.includes(t.target) }
         }

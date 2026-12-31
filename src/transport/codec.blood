@@ -142,6 +142,16 @@ priv fn validate_timers(items: [viz.contract.TimerInfo]) fails { Error } {
     }
 }
 
+priv fn validate_watches(items: [viz.contract.WatchInfo]) fails { Error } {
+    if items.len > viz.contract.MAX_WATCHES { fail .Limit }
+    for w in items {
+        if w.id.value == 0 || w.targets.is_empty() { fail .Malformed }
+        if w.targets.len() > viz.contract.MAX_WATCH_TARGETS || w.observed.len() > viz.contract.MAX_WATCH_TARGETS {
+            fail .Limit
+        }
+    }
+}
+
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     match cmd.intent {
         .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
@@ -173,7 +183,21 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
         .SendAttached { attachments, .. } | .QueueAttached { attachments, .. } => {
             validate_attachments(attachments.view_of())?
         }
-        .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
+        .CreateBot { title, cwd, instructions } => {
+            check_len(title, MAX_NAME)?
+            check_len(cwd, MAX_PATH)?
+            check_len(instructions, viz.contract.MAX_INSTRUCTIONS)?
+        }
+        .SetInstructions(text) => check_len(text, viz.contract.MAX_INSTRUCTIONS)?
+        .AddWatch { targets, .. } => {
+            if targets.is_empty() { fail .Malformed }
+            if targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Limit }
+        }
+        .CancelWatch(sid) => {
+            if sid.value == 0 { fail .Malformed }
+        }
+        .RelayMessage { body, .. } => check_len(body, viz.contract.MAX_MESSAGE_BODY)?
+        .Pause | .Resume | .Wipe | .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
     }
 }
 
@@ -204,6 +228,7 @@ priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
     for t in c.threads {
         check_len(t.title, MAX_NAME)?
         check_len(t.cwd, MAX_PATH)?
+        check_len(t.instructions, viz.contract.MAX_INSTRUCTIONS)?
         validate_selection(t.next_selection)?
         if t.active_selection is .Some(sel) { validate_selection(sel)? }
     }
@@ -264,6 +289,7 @@ priv fn validate(msg: Message) fails { Error } {
             validate_notices(s.notices.view_of())?
             validate_commands(s.commands.view_of())?
             validate_timers(s.timers.view_of())?
+            validate_watches(s.watches.view_of())?
         }
         .Answer(.Event(e)) => {
             if e.revision.value == 0 { fail .Malformed }
@@ -274,6 +300,7 @@ priv fn validate(msg: Message) fails { Error } {
             if e.recovered is .Some(r) { validate_recovered(r.view_of())? }
             if e.questions is .Some(qs) { validate_questions(qs.view_of())? }
             if e.timers is .Some(ts) { validate_timers(ts.view_of())? }
+            if e.watches is .Some(ws) { validate_watches(ws.view_of())? }
         }
         _ => {}
     }

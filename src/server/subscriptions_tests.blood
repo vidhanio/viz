@@ -21,7 +21,7 @@ priv fn sub_pos(v: u64) -> viz.contract.EntryPos {
 
 priv fn sub_policy(
     target: viz.contract.Target,
-    kind: ThreadKind,
+    kind: viz.contract.ThreadKind,
     parent: Option<viz.contract.Thread> = .None,
     cwd: str = "",
     instructions: str = "",
@@ -253,9 +253,9 @@ test "wipe-bot-context" {
 
     // Wipe context at entry position 4 -> fresh active context starts at 4.
     let gen1 = book.wipe_context(bot, sub_pos(4))?
-    assert(gen1 == WipeGeneration { value: 1 })
+    assert(gen1 == viz.contract.WipeGeneration { value: 1 })
     let .Some(p1) = book.thread_view(bot) else { assert false; return }
-    assert(p1.wipe_gen == WipeGeneration { value: 1 } && p1.context_since == sub_pos(4))
+    assert(p1.wipe_gen == viz.contract.WipeGeneration { value: 1 } && p1.context_since == sub_pos(4))
 
     history.push((sub_pos(4), "fresh turn prompt"))
     history.push((sub_pos(5), "fresh turn answer"))
@@ -278,14 +278,14 @@ test "wipe-bot-context" {
 
     // Stale smaller EntryPos still advances wipe_gen monotonically without regressing context_since.
     let gen2 = book.wipe_context(bot, sub_pos(2))?
-    assert(gen2 == WipeGeneration { value: 2 })
+    assert(gen2 == viz.contract.WipeGeneration { value: 2 })
     let .Some(p2) = book.thread_view(bot) else { assert false; return }
-    assert(p2.wipe_gen == WipeGeneration { value: 2 } && p2.context_since == sub_pos(4))
+    assert(p2.wipe_gen == viz.contract.WipeGeneration { value: 2 } && p2.context_since == sub_pos(4))
 
     // Restart preserves wipe_gen and context_since boundary.
     let restarted = hydrate_subscriptions(book.export())?
     let .Some(pr) = restarted.thread_view(bot) else { assert false; return }
-    assert(pr.wipe_gen == WipeGeneration { value: 2 } && pr.context_since == sub_pos(4))
+    assert(pr.wipe_gen == viz.contract.WipeGeneration { value: 2 } && pr.context_since == sub_pos(4))
     assert(!restarted.is_in_active_context(bot, sub_pos(3))?)
     assert(restarted.is_in_active_context(bot, sub_pos(4))?)
 }
@@ -563,8 +563,8 @@ priv enum SubMutant {
 
 priv struct SubSut {
     priv book: SubscriptionBook
-    priv w_all_id: SubscriptionId
-    priv w_any_id: SubscriptionId
+    priv w_all_id: viz.contract.SubscriptionId
+    priv w_any_id: viz.contract.SubscriptionId
     priv key_wakes: Map<WakeupKey, u8>
     priv wrong_parent_wakes: u8 = 0
     priv p1_woke_while_paused: bool = false
@@ -574,7 +574,7 @@ priv struct SubSut {
     priv mutant: SubMutant = .None
 }
 
-priv fn sub_build_sut_book() -> (SubscriptionBook, SubscriptionId, SubscriptionId) {
+priv fn sub_build_sut_book() -> (SubscriptionBook, viz.contract.SubscriptionId, viz.contract.SubscriptionId) {
     let book = SubscriptionBook.new()
     let _ = try book.register_thread(sub_policy(SUB_M_P0, .Lead, .None, "/p", "Lead"))
     let _ = try book.register_thread(sub_policy(SUB_M_P1, .Bot, .None, "/p/bot", "Bot"))
@@ -582,8 +582,8 @@ priv fn sub_build_sut_book() -> (SubscriptionBook, SubscriptionId, SubscriptionI
     let _ = try book.register_thread(sub_policy(SUB_M_C1, .Thread, .Some(SUB_M_P1.thread)))
     let _ = try book.register_thread(sub_policy(SUB_M_WALL, .Thread))
     let _ = try book.register_thread(sub_policy(SUB_M_WANY, .Thread))
-    let w_all = book.add_watch(SUB_M_WALL, .All, [SUB_M_C0, SUB_M_C1]) ?? SubscriptionId { value: 1 }
-    let w_any = book.add_watch(SUB_M_WANY, .Any, [SUB_M_C0, SUB_M_C1]) ?? SubscriptionId { value: 2 }
+    let w_all = book.add_watch(SUB_M_WALL, .All, [SUB_M_C0, SUB_M_C1]) ?? viz.contract.SubscriptionId { value: 1 }
+    let w_any = book.add_watch(SUB_M_WANY, .Any, [SUB_M_C0, SUB_M_C1]) ?? viz.contract.SubscriptionId { value: 2 }
     (book, w_all, w_any)
 }
 
@@ -608,7 +608,7 @@ priv fn sub_delivery_state(b: SubscriptionBook, key: WakeupKey) -> SubDeliverySt
     .Idle
 }
 
-priv fn sub_watch_delivery_state(b: SubscriptionBook, subscriber: viz.contract.Target, wid: SubscriptionId) -> SubDeliveryState {
+priv fn sub_watch_delivery_state(b: SubscriptionBook, subscriber: viz.contract.Target, wid: viz.contract.SubscriptionId) -> SubDeliveryState {
     if b.pending_view(subscriber) is .Some(pw) {
         for item in pw.items {
             if item.watch_id == .Some(wid) { return .Pending }

@@ -1,0 +1,465 @@
+namespace viz.runtime
+
+priv fn sub_rt_submit(
+    mut store: Store,
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+    mut zones: Map<str, time.TimeZone>,
+    dir_ok: bool = true,
+) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.transport.Error } {
+    let repeating_due = compute_repeating_due(cmd, now, mut zones)
+    let proposal = prepare(store, cmd, now, dir_ok, repeating_due)?
+    submit(mut store, move proposal, .None)?
+}
+
+priv fn sub_rt_complete_turn(
+    mut store: Store,
+    machine: viz.contract.Machine,
+    target: viz.contract.Target,
+    op: viz.contract.Operation,
+    reply_text: str,
+    now: viz.contract.Timestamp,
+) needs { sql.Db } fails { sql.Error, Error, NotFound } {
+    let owner = viz.server.Finished { machine, target, id: op }
+    let ap = store.state.plan_attempt(op)?
+    assert(write_store(store, .Delivery(target, op, .Attempted, "", .None, .None, false, false, .None), ap.version(), .None)?)
+    assert(store.state.commit_delivery(move ap))
+    let sp = store.state.plan_advance(owner, .Started, now)?
+    let binding = Binding { program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
+    assert(write_store(store, .Delivery(target, op, .Started, "", .Some(binding), .None, false, false, .None), sp.version(), .None)?)
+    assert(store.state.commit_delivery(move sp))
+    let cp = store.state.plan_advance(owner, .Chunk(reply_text.clone()), now)?
+    assert(write_store(store, .Delivery(target, op, .Chunk, reply_text.clone(), .None, .None, false, false, .None), cp.version(), .None)?)
+    assert(store.state.commit_delivery(move cp))
+    let dp = store.state.plan_advance(owner, .Completed, now)?
+    assert(write_store(store, .Delivery(target, op, .Done, "", .None, dp.queue_snapshot(), dp.halts_target(), dp.cancels_thread_questions(), dp.updated_watches()), dp.version(), .None)?)
+    assert(store.state.commit_delivery(move dp))
+}
+
+@tag("host")
+test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused/resume, and suppressed timers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let machine = viz.contract.Machine { value: 1 }
+        let sess = viz.contract.SessionId { value: 42 }
+        let t0 = utc_ts("2026-06-01T10:00:00Z")?
+        let t_due1 = utc_ts("2026-06-01T10:10:00Z")?
+        let t_due2 = utc_ts("2026-06-01T10:20:00Z")?
+
+        let lead_target = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 2 } }
+        let bot_target = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 3 } }
+        let child_target = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 4 } }
+
+        // Boot 1: create project with permanent lead, create bot with distinct cwd/instructions,
+        // verify lead deletion refusal & SQLite threads_one_lead index, pause bot & add timer.
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "/work")?
+                let zones = Map.new<str, time.TimeZone>()
+
+                let proj_reply = sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                    machine,
+                    target: viz.contract.Target { project: viz.contract.Project { value: 0 }, thread: viz.contract.Thread { value: 0 } },
+                    intent: .NewProject("Atlas", "/work/atlas"),
+                }, t0, mut zones)?
+                assert(proj_reply.result is .Accepted(_))
+                assert(store.state.project_lead(viz.contract.Project { value: 2 }) == .Some(lead_target))
+                assert(sql"SELECT kind FROM threads WHERE id='2' AND project_id='2'".scalar<str>()? == "lead")
+
+                // Permanent lead cannot be deleted individually.
+                let rev = store.state.snapshot_view().revision
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                    machine,
+                    target: lead_target,
+                    intent: .Delete(rev),
+                }, t0, mut zones)?.result == .Refused(.Invalid))
+
+                // SQLite partial unique index `threads_one_lead` rejects a second lead in the same project.
+                assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES('999', '2', 'Rogue', 'lead')".exec()).is_err())
+
+                // Create bot with distinct cwd & instructions.
+                let bot_reply = sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 3 },
+                    machine,
+                    target: viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 0 } },
+                    intent: .CreateBot { title: "Ops Bot", cwd: "/work/atlas/ops", instructions: "Monitor alerts" },
+                }, t0, mut zones)?
+                assert(bot_reply.result is .Accepted(_))
+                assert(bot_reply.allocated == .Some(bot_target))
+                assert(sql"SELECT kind FROM threads WHERE id='3'".scalar<str>()? == "bot")
+                assert(sql"SELECT instructions FROM threads WHERE id='3'".scalar<str>()? == "Monitor alerts")
+                assert(sql"SELECT cwd FROM threads WHERE id='3'".scalar<str>()? == "/work/atlas/ops")
+
+                // Create child thread parented to the bot.
+                let child_reply = sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 4 },
+                    machine,
+                    target: viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 0 } },
+                    intent: .StartThread("Ops Child", .Some(bot_target.thread)),
+                }, t0, mut zones)?
+                assert(child_reply.result is .Accepted(_))
+                assert(child_reply.allocated == .Some(child_target))
+
+                // Schedule timer due at t_due1 on the bot, then pause the bot.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 5 },
+                    machine,
+                    target: bot_target,
+                    intent: .AddTimerOnce { due_at: t_due1, prompt: "Suppressed while paused" },
+                }, t0, mut zones)?.result is .Accepted(_))
+
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 6 },
+                    machine,
+                    target: bot_target,
+                    intent: .Pause,
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(store.state.thread_paused(bot_target))
+                assert(sql"SELECT paused FROM threads WHERE id='3'".scalar<u64>()? == 1)
+
+                // Pausing again is refused.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 7 },
+                    machine,
+                    target: bot_target,
+                    intent: .Pause,
+                }, t0, mut zones)?.result == .Refused(.Invalid))
+            }
+        }
+
+        // Boot 2: restart while paused -> paused survives restart, timers & wakeups are suppressed,
+        // attributed relay message is still recorded in history without waking, then resume restores wakeups.
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "")?
+                let zones = Map.new<str, time.TimeZone>()
+                assert(store.state.thread_paused(bot_target))
+                assert(store.state.project_lead(viz.contract.Project { value: 2 }) == .Some(lead_target))
+
+                // Tick timer at t_due1: timer advances/retires without starting a turn or queuing on paused bot!
+                let _ = tick_store_timers(mut store, t_due1, mut zones)?
+                assert(store.state.snapshot_view().turns.is_empty())
+                assert(store.state.snapshot_view().queue.is_empty())
+
+                // Child completes while bot is paused -> NO wakeup delivered to paused bot.
+                let child_send = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 8 },
+                    machine,
+                    target: child_target,
+                    intent: .Send("Check disk"),
+                }
+                assert(sub_rt_submit(mut store, child_send, t_due1, mut zones)?.result is .Accepted(_))
+                sub_rt_complete_turn(mut store, machine, child_target, child_send.id, "disk ok", t_due1)?
+                assert(drain_store_wakeups(mut store, t_due1)? == 0)
+
+                // RelayMessage from lead to paused bot -> recorded in entries & searchable, does NOT wake bot.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 9 },
+                    machine,
+                    target: lead_target,
+                    intent: .RelayMessage { to: bot_target, body: "Status report requested" },
+                }, t_due1, mut zones)?.result is .Accepted(_))
+                assert(drain_store_wakeups(mut store, t_due1)? == 0)
+                let msg_hits = read_history(store.state.snapshot_view(), viz.contract.Query {
+                    scope: bot_target,
+                    term: "Status report",
+                    limit: 10,
+                })?
+                assert(msg_hits.entries.len() == 1)
+                assert(msg_hits.entries[0].text.contains("[from thread 2]"))
+
+                // Resume bot: suppressed events do NOT leak, and new timers/messages wake normally.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 10 },
+                    machine,
+                    target: bot_target,
+                    intent: .Resume,
+                }, t_due1, mut zones)?.result is .Accepted(_))
+                assert(!store.state.thread_paused(bot_target))
+                assert(drain_store_wakeups(mut store, t_due1)? == 0)
+
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 11 },
+                    machine,
+                    target: bot_target,
+                    intent: .AddTimerOnce { due_at: t_due2, prompt: "Active timer after resume" },
+                }, t_due1, mut zones)?.result is .Accepted(_))
+                assert(tick_store_timers(mut store, t_due2, mut zones)? == 1)
+                let woke_turns = store.state.snapshot_view().turns.filter { t => t.target == bot_target }
+                assert(woke_turns.len() == 1 && woke_turns[0].prompt == "Active timer after resume")
+            }
+        }
+    }
+}
+
+@tag("host")
+test "SQLite v9 bot wipe advances context_since and clears session while FTS5 search preserves pre-wipe history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let machine = viz.contract.Machine { value: 1 }
+        let sess = viz.contract.SessionId { value: 7 }
+        let t0 = utc_ts("2026-06-01T12:00:00Z")?
+        let bot = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+
+        // Boot 1: create bot, complete a turn (3 entries + saved session), then Wipe.
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "/work")?
+                let zones = Map.new<str, time.TimeZone>()
+
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                    machine,
+                    target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 0 } },
+                    intent: .CreateBot { title: "Research Bot", cwd: "", instructions: "Deep research" },
+                }, t0, mut zones)?.result is .Accepted(_))
+
+                let send1 = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                    machine,
+                    target: bot,
+                    intent: .Send("alpha legacy migration secret"),
+                }
+                assert(sub_rt_submit(mut store, send1, t0, mut zones)?.result is .Accepted(_))
+                sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
+                assert(previous(bot, "/bin/agent", "/work")?.is_some())
+
+                // Wipe context -> increments wipe_gen, advances context_since to 4, deletes saved ACP session.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 3 },
+                    machine,
+                    target: bot,
+                    intent: .Wipe,
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(previous(bot, "/bin/agent", "/work")?.is_none())
+                assert(sql"SELECT wipe_gen FROM threads WHERE id='1'".scalar<u64>()? == 1)
+                assert(sql"SELECT context_since FROM threads WHERE id='1'".scalar<u64>()? == 4)
+            }
+        }
+
+        // Boot 2: after restart, verify wipe boundary survives, handoff excludes pre-wipe entries,
+        // and FTS5 search still finds pre-wipe entries!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "")?
+                let zones = Map.new<str, time.TimeZone>()
+                let conv = store.state.snapshot_view().catalog.threads[0].clone()
+                assert(conv.wipe_gen == viz.contract.WipeGeneration { value: 1 })
+                assert(conv.context_since == viz.contract.EntryPos { value: 4 })
+
+                let send2 = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 4 },
+                    machine,
+                    target: bot,
+                    intent: .Send("fresh post-wipe task"),
+                }
+                assert(sub_rt_submit(mut store, send2, t0, mut zones)?.result is .Accepted(_))
+                let new_rev = store.state.snapshot_view().revision
+
+                // Handoff digest using context_since=4 MUST NOT see pre-wipe turn 1!
+                let (goal_before_new, digests_before_new) = load_turn_digests(bot, new_rev, conv.context_since)?
+                assert(goal_before_new.is_empty())
+                assert(digests_before_new.is_empty())
+
+                // Complete post-wipe turn, then verify next handoff sees ONLY post-wipe turn.
+                sub_rt_complete_turn(mut store, machine, bot, send2.id, "fresh answer", t0)?
+                let (goal_after, digests_after) = load_turn_digests(bot, viz.contract.Revision { value: 999 }, conv.context_since)?
+                assert(goal_after == "fresh post-wipe task")
+                assert(digests_after.len() == 1 && digests_after[0].reply == "fresh answer")
+
+                // FTS5 search STILL finds older pre-wipe history entries!
+                let legacy_hits = read_history(store.state.snapshot_view(), viz.contract.Query {
+                    scope: bot,
+                    term: "legacy baseline",
+                    limit: 10,
+                })?
+                assert(legacy_hits.entries.len() == 1)
+                assert(legacy_hits.entries[0].text == "legacy baseline 42ms")
+            }
+        }
+    }
+}
+
+@tag("host")
+test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart without double-waking" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let machine = viz.contract.Machine { value: 1 }
+        let sess = viz.contract.SessionId { value: 15 }
+        let t0 = utc_ts("2026-06-01T14:00:00Z")?
+
+        let parent_a = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let parent_b = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let child_a1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+        let child_a2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 4 } }
+        let watcher_all = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 5 } }
+        let watcher_any = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 6 } }
+
+        // Boot 1: register threads, add --all and --any watches, complete child_a1 and ask question on child_a2,
+        // verify single coalesced parent wakeup for parent_a ONLY (never parent_b), watcher_any fires and disarms,
+        // watcher_all records partial observation of child_a1 across restart!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "/work")?
+                let zones = Map.new<str, time.TimeZone>()
+
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                    machine, target: parent_a, intent: .StartThread("Parent A", .None),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                    machine, target: parent_b, intent: .StartThread("Parent B", .None),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 3 },
+                    machine, target: child_a1, intent: .StartThread("Child A1", .Some(parent_a.thread)),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 4 },
+                    machine, target: child_a2, intent: .StartThread("Child A2", .Some(parent_a.thread)),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 5 },
+                    machine, target: watcher_all, intent: .StartThread("Watcher All", .None),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 6 },
+                    machine, target: watcher_any, intent: .StartThread("Watcher Any", .None),
+                }, t0, mut zones)?.result is .Accepted(_))
+
+                // Register WatchMode.All on [child_a1, child_a2] and WatchMode.Any on [child_a1, child_a2].
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 7 },
+                    machine, target: watcher_all, intent: .AddWatch { mode: .All, targets: [child_a1, child_a2] },
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 8 },
+                    machine, target: watcher_any, intent: .AddWatch { mode: .Any, targets: [child_a1, child_a2] },
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sql"SELECT COUNT(*) FROM watches WHERE active=1".scalar<u64>()? == 2)
+                assert(sql"SELECT COUNT(*) FROM watch_targets".scalar<u64>()? == 4)
+
+                // Complete child_a1 -> enqueues parent_a wakeup + fires watcher_any + partially observes watcher_all.
+                let s_a1 = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 9 },
+                    machine, target: child_a1, intent: .Send("Run tests"),
+                }
+                assert(sub_rt_submit(mut store, s_a1, t0, mut zones)?.result is .Accepted(_))
+                sub_rt_complete_turn(mut store, machine, child_a1, s_a1.id, "all green", t0)?
+
+                // Before draining, drain_store_wakeups delivers ONE batch for parent_a and ONE for watcher_any (never parent_b, never watcher_all yet).
+                assert(drain_store_wakeups(mut store, t0)? == 2)
+                let pa_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_a }
+                let pb_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_b }
+                let wany_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_any }
+                let wall_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_all }
+                assert(pa_turns.len() == 1 && pa_turns[0].prompt.contains("Thread 3 completed"))
+                assert(pb_turns.is_empty())
+                assert(wany_turns.len() == 1)
+                assert(wall_turns.is_empty())
+
+                // Verify SQLite state before restart: watcher_all active=1 with 1 observed target; watcher_any active=0; 2 wakeup_deliveries rows.
+                assert(sql"SELECT active FROM watches WHERE id=1".scalar<u64>()? == 1)
+                assert(sql"SELECT observed FROM watch_targets WHERE watch_id=1 AND target_thread=3".scalar<u64>()? == 1)
+                assert(sql"SELECT observed FROM watch_targets WHERE watch_id=1 AND target_thread=4".scalar<u64>()? == 0)
+                assert(sql"SELECT active FROM watches WHERE id=2".scalar<u64>()? == 0)
+                assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 2)
+            }
+        }
+
+        // Boot 2: restart from SQLite v9 -> watcher_all retains partial observation, delivered wakeup keys survive,
+        // and child_a2 asking a question + completing coalesces into ONE wakeup batch for parent_a AND fires watcher_all!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "")?
+                let zones = Map.new<str, time.TimeZone>()
+
+                assert(store.state.snapshot_view().watches.len() == 2)
+                assert(store.state.snapshot_view().watches[0].active)
+                assert(store.state.snapshot_view().watches[0].observed == [child_a1])
+                assert(!store.state.snapshot_view().watches[1].active)
+                assert(store.state.delivered_wakeup_count() == 2)
+
+                // Child A2 asks a question AND completes before drain -> coalesced into ONE batch for parent_a,
+                // fires watcher_all once, and watcher_any stays disarmed (no duplicate wakeup!).
+                let q_plan = store.state.plan_ask_question(child_a2, .Permission {
+                    title: "Deploy?",
+                    options: [viz.contract.PermissionChoice { id: "yes", label: "Allow" }],
+                }, t0)?
+                let .Some(q1) = q_plan.asked_question() else { fail sql.Error.Decode }
+                let q1_id = q1.id
+                let .Some(nq1) = q_plan.next_question() else { fail sql.Error.Decode }
+                assert(write_store(store, .AskQuestion(q1, nq1, q_plan.updated_watches()), q_plan.version(), .None)?)
+                assert(store.state.commit_delivery(move q_plan))
+
+                let s_a2 = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 10 },
+                    machine, target: child_a2, intent: .Send("Deploy"),
+                }
+                assert(sub_rt_submit(mut store, s_a2, t0, mut zones)?.result is .Accepted(_))
+                // Question cancelled when child_a2 finishes; let's answer or finish child_a2 directly.
+                let ans_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 11 },
+                    machine, target: child_a2, intent: .Answer(q1_id, .AllowOption("yes")),
+                }
+                assert(sub_rt_submit(mut store, ans_cmd, t0, mut zones)?.result is .Accepted(_))
+                let dq = store.state.plan_dispatch_queued(child_a2, store.state.snapshot_view().queue[0].id, t0)?
+                let .Some((dq_id, dq_turn)) = dq.dispatched_turn() else { fail sql.Error.Decode }
+                let .Some(dq_q) = dq.queue_snapshot() else { fail sql.Error.Decode }
+                assert(write_store(store, .DispatchQueued(dq_id, dq_turn, dq_q), dq.version(), .None)?)
+                assert(store.state.commit_delivery(move dq))
+                sub_rt_complete_turn(mut store, machine, child_a2, s_a2.id, "deployed", t0)?
+
+                // Drain: parent_a gets ONE coalesced wakeup (containing both Question + Completed!) and watcher_all gets ONE wakeup!
+                assert(drain_store_wakeups(mut store, t0)? == 2)
+                assert(drain_store_wakeups(mut store, t0)? == 0)
+
+                // watcher_all is now disarmed in SQLite and watcher_any STILL has only its 1 original wakeup!
+                assert(sql"SELECT active FROM watches WHERE id=1".scalar<u64>()? == 0)
+                assert(sql"SELECT observed FROM watch_targets WHERE watch_id=1 AND target_thread=4".scalar<u64>()? == 1)
+                let wany_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_any }
+                assert(wany_turns.len() == 1)
+                let wall_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_all }
+                assert(wall_turns.len() == 1)
+                let pb_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_b }
+                assert(pb_turns.is_empty())
+
+                // Parent A received its 2nd wakeup (queued behind its uncompleted 1st wakeup) as a SINGLE coalesced item with 2 lines!
+                let pa_q = store.state.snapshot_view().queue.filter { q => q.target == parent_a }
+                assert(pa_q.len() == 1)
+                assert(pa_q[0].prompt.contains("[Wakeups (2)]"))
+                assert(pa_q[0].prompt.contains("asked question #1"))
+                assert(pa_q[0].prompt.contains("Thread 4 completed"))
+
+                // Cancel watch #2 and verify cleanup in SQLite.
+                assert(sub_rt_submit(mut store, viz.contract.Command {
+                    id: viz.contract.Operation { session: sess, sequence: 12 },
+                    machine, target: watcher_any, intent: .CancelWatch(viz.contract.SubscriptionId { value: 2 }),
+                }, t0, mut zones)?.result is .Accepted(_))
+                assert(sql"SELECT COUNT(*) FROM watches".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM watch_targets WHERE watch_id=2".scalar<u64>()? == 0)
+            }
+        }
+    }
+}

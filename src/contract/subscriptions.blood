@@ -1,0 +1,96 @@
+namespace viz.contract
+
+pub const MAX_INSTRUCTIONS: u64 = 4096
+pub const MAX_WATCHES: u64 = 256
+pub const MAX_WATCH_TARGETS: u64 = 64
+pub const MAX_MESSAGE_BODY: u64 = 16384
+pub const MAX_WAKEUP_SUMMARY: u64 = 1024
+
+/// Identity role of a thread within a project.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum ThreadKind { Thread, Lead, Bot }
+
+pub fn ThreadKind.as_str(k: ThreadKind) -> str {
+    match k {
+        .Thread => "thread"
+        .Lead => "lead"
+        .Bot => "bot"
+    }
+}
+
+/// Monotonic counter incremented each time a thread/bot's active context is wiped.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct WipeGeneration { pub value: u64 }
+
+pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
+    WipeGeneration { value: g.value + 1 }
+}
+
+/// Server-assigned identifier for an explicit watch subscription.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct SubscriptionId { pub value: u64 }
+
+/// Trigger policy for an explicit multi-target watch subscription.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum WatchMode { All, Any }
+
+pub fn WatchMode.as_str(m: WatchMode) -> str {
+    match m {
+        .All => "all"
+        .Any => "any"
+    }
+}
+
+/// Actionable event category that may produce a reactive wakeup.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum WakeupTrigger {
+    Completed
+    Failed
+    Cancelled
+    Interrupted
+    Question
+    DirectMessage
+    Timer
+    Connector
+}
+
+pub fn WakeupTrigger.as_str(t: WakeupTrigger) -> str {
+    match t {
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+        .Question => "question"
+        .DirectMessage => "direct-message"
+        .Timer => "timer"
+        .Connector => "connector"
+    }
+}
+
+/// Returns whether `t` is a child-lifecycle transition that wakes parents and watches.
+pub fn WakeupTrigger.is_child_event(t: WakeupTrigger) -> bool {
+    t is .Completed | .Failed | .Cancelled | .Interrupted | .Question
+}
+
+/// Projected explicit watch subscription shared across snapshots and updates.
+@derive(Eq, bind.Pack)
+pub struct WatchInfo {
+    pub id: SubscriptionId
+    pub subscriber: Target
+    pub mode: WatchMode
+    pub targets: Vec<Target> = []
+    pub observed: Vec<Target> = []
+    pub active: bool = true
+}
+
+/// Typed reactive wakeup notice delivered to a subscriber thread.
+@derive(Eq, bind.Pack)
+pub struct WakeupNotice {
+    pub subscriber: Target
+    pub source: Target
+    pub revision: Revision
+    pub trigger: WakeupTrigger
+    pub watch_id: Option<SubscriptionId> = .None
+    pub summary: str = ""
+    pub at: Timestamp
+}

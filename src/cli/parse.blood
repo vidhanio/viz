@@ -160,6 +160,46 @@ pub enum BlobCommand {
     Gc { retention_ns: u64, json: bool }
 }
 
+/// Condition mode for `viz watch` and `viz wait`.
+@derive(Copy, Eq)
+pub enum WaitMode { All, Any }
+
+/// Validated bot subcommand.
+@derive(Eq)
+pub enum BotCommand {
+    Create { title: str, cwd: Option<DirArg>, instructions: str, project: Option<TargetRef>, json: bool }
+    Pause { thread: TargetRef, json: bool }
+    Resume { thread: TargetRef, json: bool }
+    Wipe { thread: TargetRef, json: bool }
+}
+
+/// Validated watch subcommand.
+@derive(Eq)
+pub enum WatchCommand {
+    Add { from: TargetRef, mode: WaitMode, targets: Vec<TargetRef>, json: bool }
+    List { json: bool }
+    Cancel { id: PositiveId, json: bool }
+}
+
+/// Validated blocking wait request.
+@derive(Eq)
+pub struct WaitArgs {
+    pub targets: Vec<TargetRef>
+    pub mode: WaitMode
+    pub brief: bool
+    pub timeout_ns: Option<u64>
+    pub json: bool
+}
+
+/// Validated attributed inter-thread message request.
+@derive(Eq)
+pub struct MessageArgs {
+    pub from: TargetRef
+    pub to: TargetRef
+    pub text: str
+    pub json: bool
+}
+
 priv const DEFAULT_GC_RETENTION_NS: u64 = 86_400_000_000_000u64
 
 /// Validated client command dispatched against the server socket.
@@ -179,6 +219,10 @@ pub enum ClientCommand {
     Project(ProjectAction)
     Thread(ThreadAction)
     Timer(TimerCommand)
+    Bot(BotCommand)
+    Watch(WatchCommand)
+    Wait(WaitArgs)
+    Message(MessageArgs)
     Blob(BlobCommand)
 }
 
@@ -440,6 +484,62 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                     .Run(.Timer(.Cancel { thread, selector, json }))
                 }
             }
+        }
+        .Bot { action } => {
+            match move action {
+                .Create { cwd: bot_cwd, instructions, project, json, title } => {
+                    if title.trim().is_empty() {
+                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
+                    }
+                    let instr = instructions ?? ""
+                    if instr.len() > viz.client.MAX_INSTRUCTIONS {
+                        return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length")
+                    }
+                    .Run(.Bot(.Create { title, cwd: bot_cwd, instructions: instr, project, json }))
+                }
+                .Pause { json, thread } => .Run(.Bot(.Pause { thread, json }))
+                .Resume { json, thread } => .Run(.Bot(.Resume { thread, json }))
+                .Wipe { json, thread } => .Run(.Bot(.Wipe { thread, json }))
+            }
+        }
+        .Watch { action } => {
+            match move action {
+                .Add { any, from, json, targets, .. } => {
+                    if targets.is_empty() {
+                        return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to watch")
+                    }
+                    if targets.len() > viz.client.MAX_WATCH_TARGETS {
+                        return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_WATCH_TARGETS} target threads are allowed")
+                    }
+                    let .Some(resolved_from) = resolve_thread_target(move from, caller) else {
+                        return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
+                    }
+                    let mode: WaitMode = if any { .Any } else { .All }
+                    .Run(.Watch(.Add { from: resolved_from, mode, targets, json }))
+                }
+                .List { json } => .Run(.Watch(.List { json }))
+                .Cancel { json, id } => .Run(.Watch(.Cancel { id, json }))
+            }
+        }
+        .Wait { any, brief, timeout, json, targets, .. } => {
+            if targets.is_empty() {
+                return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to wait for")
+            }
+            let mode: WaitMode = if any { .Any } else { .All }
+            let timeout_ns: Option<u64> = timeout.map { move d => d.nanos }
+            .Run(.Wait(WaitArgs { targets, mode, brief, timeout_ns, json }))
+        }
+        .Message { from, json, to, text } => {
+            if text.trim().is_empty() {
+                return refuse_cmd(matched.spec, active_cmd, "TEXT must be non-empty")
+            }
+            if text.len() > viz.client.MAX_MESSAGE_BODY {
+                return refuse_cmd(matched.spec, active_cmd, "TEXT exceeds maximum message length")
+            }
+            let .Some(resolved_from) = resolve_thread_target(move from, caller) else {
+                return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
+            }
+            .Run(.Message(MessageArgs { from: resolved_from, to, text, json }))
         }
         .Blob { action } => {
             match move action {

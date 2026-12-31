@@ -1,17 +1,5 @@
 namespace viz.server
 
-/// Identity role of a thread within a project.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub enum ThreadKind { Thread, Lead, Bot }
-
-/// Monotonic counter incremented each time a thread/bot's active context is wiped.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct WipeGeneration { pub value: u64 }
-
-pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
-    WipeGeneration { value: g.value + 1 }
-}
-
 /// Typed refusal reasons for thread identity, pause, wipe, message, and watch operations.
 @derive(Copy, Eq, Show)
 pub enum SubscriptionError {
@@ -28,12 +16,12 @@ pub enum SubscriptionError {
 @derive(Eq)
 pub struct ThreadPolicy {
     pub target: viz.contract.Target
-    pub kind: ThreadKind = .Thread
+    pub kind: viz.contract.ThreadKind = .Thread
     pub parent: Option<viz.contract.Thread> = .None
     pub cwd: str = ""
     pub instructions: str = ""
     pub paused: bool = false
-    pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
+    pub wipe_gen: viz.contract.WipeGeneration = viz.contract.WipeGeneration { value: 0 }
     pub context_since: viz.contract.EntryPos = viz.contract.EntryPos { value: 0 }
 }
 

@@ -221,13 +221,19 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt
     })
 }
 
-// Reads prior turns for `target` strictly before `exclude_rev` from the relational
-// `entries` table, returning `(original_goal, recent_turns)` in chronological order.
-fn load_turn_digests(target: viz.contract.Target, exclude_rev: viz.contract.Revision) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
+// Reads prior turns for `target` strictly before `exclude_rev` and within active context
+// (`entry >= context_since`) from the relational `entries` table, returning
+// `(original_goal, recent_turns)` in chronological order.
+fn load_turn_digests(
+    target: viz.contract.Target,
+    exclude_rev: viz.contract.Revision,
+    context_since: viz.contract.EntryPos = viz.contract.EntryPos { value: 0 },
+) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
     let exclude = exclude_rev.value
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE project=$project AND thread=$thread AND turn < $exclude ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    let since = context_since.value
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE project=$project AND thread=$thread AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
     let digests: Vec<TurnDigest> = []
     let original_goal = ""
     let has_cur = false

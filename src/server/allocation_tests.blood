@@ -23,13 +23,15 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(proj_reply.command == new_proj)
     assert(s.snapshot().catalog.projects.len() == 2)
     assert(s.snapshot().catalog.projects[1].id.value == 2)
+    assert(s.snapshot().catalog.threads.len() == 1)
+    assert(s.snapshot().catalog.threads[0].kind == .Lead && s.snapshot().catalog.threads[0].target.thread.value == 2)
 
     // Retry with identical auto-ID command returns the exact same Reply and allocated target.
     let retry_plan = s.decide(new_proj, viz.contract.Timestamp { value: 2 })
     assert(!retry_plan.records())
     assert(retry_plan.reply() == proj_reply)
 
-    // StartThread with thread == 0 and empty title allocates thread 1 and uses "Thread 1", never "Thread 0".
+    // StartThread with thread == 0 and empty title allocates thread 3 (after project 2's lead 2) and uses "Thread 3", never "Thread 0".
     let create_cmd = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
         machine
@@ -37,17 +39,17 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
         intent: .StartThread("", .None)
     }
     let create_reply = apply(mut s, create_cmd, 3)?
-    let expected_t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let expected_t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
     assert(create_reply.result == .Accepted(viz.contract.Revision { value: 2 }))
     assert(create_reply.allocated == .Some(expected_t1))
     assert(create_reply.command == create_cmd)
-    assert(s.snapshot().catalog.threads[0].title == "Thread 1")
+    assert(s.snapshot().catalog.threads[1].title == "Thread 3")
 
     let retry_create = s.decide(create_cmd, viz.contract.Timestamp { value: 4 })
     assert(!retry_create.records())
     assert(retry_create.reply() == create_reply)
 
-    // Start with thread == 0 and empty title in project 2 allocates global thread 2 with title "Thread 2".
+    // Start with thread == 0 and empty title in project 2 allocates global thread 4 with title "Thread 4".
     let start_cmd = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }
         machine
@@ -55,11 +57,11 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
         intent: .StartThread("", .None)
     }
     let start_reply = apply(mut s, start_cmd, 5)?
-    let expected_t2 = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 2 } }
+    let expected_t2 = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 4 } }
     assert(start_reply.result == .Accepted(viz.contract.Revision { value: 3 }))
     assert(start_reply.allocated == .Some(expected_t2))
     assert(start_reply.command == start_cmd)
-    assert(s.snapshot().catalog.threads[1].title == "Thread 2")
+    assert(s.snapshot().catalog.threads[2].title == "Thread 4")
 }
 
 test "mixed explicit and auto IDs never collide or reuse deleted IDs and replay identically" {
@@ -173,5 +175,5 @@ test "more than eight projects and threads are allowed without CATALOG_LIMIT" {
         assert(apply(mut s, cmd, seq)?.result is .Accepted(_))
     }
     assert(s.snapshot_view().catalog.projects.len() == 11)
-    assert(s.snapshot_view().catalog.threads.len() == 10)
+    assert(s.snapshot_view().catalog.threads.len() == 20)
 }

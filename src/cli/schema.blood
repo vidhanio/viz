@@ -27,15 +27,25 @@ Examples:
   viz timer set 1 standup "Summarize status" --cron "0 9 * * 1-5" --tz America/New_York
   viz timer list --json
   viz timer cancel 1 --name standup
+  viz bot create "Docs Bot" --cwd /work/docs --instructions "Keep docs current" --json
+  viz bot pause 2 --json
+  viz bot resume 2 --json
+  viz bot wipe 2 --json
+  viz watch 3 4 --all --from 2 --json
+  viz watch list --json
+  viz watch cancel 1 --json
+  viz wait 3 4 --any --brief --timeout 5m
+  viz message 2 "Please verify release notes" --from 1 --json
 
 Exit codes:
-  0  ok
-  1  failure
-  2  usage or unavailable command
-  3  refused, capacity, or question pending
-  4  connection lost
-  5  cancelled
-  6  interrupted
+  0    ok
+  1    failure
+  2    usage or unavailable command
+  3    refused, capacity, or question pending
+  4    connection lost
+  5    cancelled
+  6    interrupted
+  124  timeout
 """)
 pub struct Cli {
     pub action: Action
@@ -197,6 +207,36 @@ pub enum Action {
     Thread { action: ThreadAction }
     /// Manage one-shot reminders and named repeating cron schedules.
     Timer { action: TimerAction }
+    /// Manage persistent bots (create, pause, resume, wipe).
+    Bot { action: BotAction }
+    /// Manage durable reactive watches over threads.
+    Watch { action: WatchAction }
+    /// Block until one (--any) or all (--all, default) threads settle or ask a question.
+    Wait {
+        @cli.Command(conflicts: "any", help: "Wait until all threads finish or ask a question (default)")
+        all: bool
+        @cli.Command(conflicts: "all", help: "Return as soon as any thread finishes or asks a question")
+        any: bool
+        @cli.Command(help: "Print a concise one-line status summary per thread")
+        brief: bool
+        @cli.Command(value_name: "DURATION", help: "Maximum wait duration before exiting 124 (e.g. 30s, 5m)")
+        timeout: Option<DurationArg>
+        @cli.Command(help: "Emit wait results as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "One or more thread IDs or unique exact titles")
+        targets: Vec<TargetRef>
+    }
+    /// Send an attributed message from one thread to another.
+    Message {
+        @cli.Command(value_name: "THREAD", help: "Sender thread ID or title (defaults to VIZ_THREAD)")
+        from: Option<TargetRef>
+        @cli.Command(help: "Emit the delivered message metadata as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "TO_THREAD", help: "Recipient thread ID or unique exact title")
+        to: TargetRef
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Message text")
+        text: str
+    }
     /// Inspect and maintain content-addressed blob storage.
     Blob { action: BlobAction }
     /// Print a shell completion script.
@@ -450,6 +490,76 @@ pub enum BlobAction {
         retention: Option<RetentionArg>
         @cli.Command(help: "Emit cleanup counts as JSON")
         json: bool
+    }
+}
+
+/// Bot subcommands.
+@derive(cli.Command)
+pub enum BotAction {
+    /// Create a persistent bot thread with its own working directory and instructions.
+    Create {
+        @cli.Command(value_name: "DIR", help: "Optional working directory override for this bot")
+        cwd: Option<DirArg>
+        @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
+        instructions: Option<str>
+        @cli.Command(value_name: "ID", help: "Project ID or unique exact name (defaults to local)")
+        project: Option<TargetRef>
+        @cli.Command(help: "Emit the created bot thread as a JSON object")
+        json: bool
+        @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
+        title: str
+    }
+    /// Pause automatic timers and wakeups on a bot or thread (survives restart).
+    Pause {
+        @cli.Command(help: "Emit the updated thread as a JSON object")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+    /// Resume automatic timers and wakeups on a paused bot or thread.
+    Resume {
+        @cli.Command(help: "Emit the updated thread as a JSON object")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+    /// Wipe active context on a bot or thread while preserving searchable history.
+    Wipe {
+        @cli.Command(help: "Emit the updated thread as a JSON object")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+}
+
+/// Watch subcommands.
+@derive(cli.Command)
+pub enum WatchAction {
+    /// Register a durable reactive watch on one or more threads.
+    @cli.Command(root: true)
+    Add {
+        @cli.Command(conflicts: "any", help: "Fire once all watched threads finish or ask a question (default)")
+        all: bool
+        @cli.Command(conflicts: "all", help: "Fire as soon as any watched thread finishes or asks a question")
+        any: bool
+        @cli.Command(value_name: "THREAD", help: "Subscriber thread ID or title (defaults to VIZ_THREAD)")
+        from: Option<TargetRef>
+        @cli.Command(help: "Emit the registered watch as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "One or more thread IDs or unique exact titles to watch")
+        targets: Vec<TargetRef>
+    }
+    /// List active and fired watch subscriptions.
+    List {
+        @cli.Command(help: "Emit watch subscriptions as a JSON array")
+        json: bool
+    }
+    /// Cancel a watch subscription by numeric ID.
+    Cancel {
+        @cli.Command(help: "Emit remaining watch subscriptions as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "ID", help: "Watch subscription ID")
+        id: PositiveId
     }
 }
 

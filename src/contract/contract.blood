@@ -69,6 +69,14 @@ pub enum Intent {
     SetRepeatingTimer { name: str, cron: str, tz: str, prompt: str }
     CancelTimer(TimerId)
     CancelNamedTimer(str)
+    CreateBot { title: str, cwd: str, instructions: str }
+    SetInstructions(str)
+    Pause
+    Resume
+    Wipe
+    AddWatch { mode: WatchMode, targets: Vec<Target> }
+    CancelWatch(SubscriptionId)
+    RelayMessage { to: Target, body: str }
 }
 
 @derive(Eq, bind.Pack)
@@ -148,6 +156,7 @@ pub struct Snapshot {
     pub notices: Vec<NoticeEntry> = []
     pub commands: Vec<AgentCommandInfo> = []
     pub timers: Vec<TimerInfo> = []
+    pub watches: Vec<WatchInfo> = []
 }
 
 @derive(Eq, bind.Pack)
@@ -159,6 +168,7 @@ pub struct Update {
     pub recovered: Option<Vec<RecoveredPrompt>> = .None
     pub questions: Option<Vec<PendingQuestion>> = .None
     pub timers: Option<Vec<TimerInfo>> = .None
+    pub watches: Option<Vec<WatchInfo>> = .None
     pub machine: Machine
     pub revision: Revision
     pub target: Target

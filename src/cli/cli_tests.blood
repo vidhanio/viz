@@ -617,3 +617,95 @@ test "run and send support repeatable --attach preserving order, and blob get/gc
     assert_usage_error(["blob", "gc", "--retention", "bad"])
     assert_usage_error(["blob", "gc", "--retention", ""])
 }
+
+test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and validate" {
+    let help = help_text()
+    for sub in ["bot", "watch", "wait", "message"] {
+        assert(help.contains(sub))
+    }
+    assert(help.contains("124"))
+
+    for sub in ["create", "pause", "resume", "wipe"] {
+        let res = parse(["bot", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz bot $sub"))
+    }
+    for sub in ["list", "cancel"] {
+        let res = parse(["watch", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz watch $sub"))
+    }
+
+    // bot create/pause/resume/wipe
+    assert(parse(["bot", "create", "Docs Bot", "--cwd", "/work/docs", "--instructions", "Keep docs fresh", "--project", "2", "--json"]) is .Run(.Bot(.Create {
+        title: "Docs Bot",
+        cwd: .Some(DirArg { value: "/work/docs" }),
+        instructions: "Keep docs fresh",
+        project: .Some(.Id(2)),
+        json: true,
+    })))
+    assert(parse(["bot", "create", "Ops"]) is .Run(.Bot(.Create {
+        title: "Ops",
+        cwd: .None,
+        instructions: "",
+        project: .None,
+        json: false,
+    })))
+    assert(parse(["bot", "pause", "2", "--json"]) is .Run(.Bot(.Pause { thread: .Id(2), json: true })))
+    assert(parse(["bot", "resume", "Ops"]) is .Run(.Bot(.Resume { thread: .Name("Ops"), json: false })))
+    assert(parse(["bot", "wipe", "2", "--json"]) is .Run(.Bot(.Wipe { thread: .Id(2), json: true })))
+    assert_usage_error(["bot", "create", "   "])
+    assert_usage_error(["bot", "pause"])
+    assert_usage_error(["bot", "resume"])
+    assert_usage_error(["bot", "wipe"])
+
+    // watch default action (THREAD...), watch list, watch cancel ID
+    let caller = Option.Some(PositiveId { value: 11 })
+    let .Run(.Watch(.Add { from: wf1, mode: wm1, targets: wt1, json: wj1 })) = parse(["watch", "3", "4", "--json"], caller) else {
+        assert(false)
+        return
+    }
+    assert(wf1 == .Id(11) && wm1 == .All && wt1 == [.Id(3), .Id(4)] && wj1)
+
+    let .Run(.Watch(.Add { from: wf2, mode: wm2, targets: wt2, json: wj2 })) = parse(["watch", "Worker", "--any", "--from", "2"]) else {
+        assert(false)
+        return
+    }
+    assert(wf2 == .Id(2) && wm2 == .Any && wt2 == [.Name("Worker")] && !wj2)
+
+    assert(parse(["watch", "list"]) is .Run(.Watch(.List { json: false })))
+    assert(parse(["watch", "list", "--json"]) is .Run(.Watch(.List { json: true })))
+    assert(parse(["watch", "cancel", "5", "--json"]) is .Run(.Watch(.Cancel { id: PositiveId { value: 5 }, json: true })))
+
+    assert_usage_error(["watch", "3"])
+    assert_usage_error(["watch", "--from", "2"])
+    assert_usage_error(["watch", "3", "--all", "--any", "--from", "2"])
+    assert_usage_error(["watch", "cancel", "0"])
+
+    // wait THREAD... [--all | --any] [--brief] [--timeout 5m] [--json]
+    let .Run(.Wait(wait_all)) = parse(["wait", "3", "4", "--brief", "--timeout", "5m", "--json"]) else {
+        assert(false)
+        return
+    }
+    assert(wait_all.targets == [.Id(3), .Id(4)] && wait_all.mode == .All && wait_all.brief && wait_all.timeout_ns == .Some(300_000_000_000u64) && wait_all.json)
+
+    let .Run(.Wait(wait_any)) = parse(["wait", "Worker", "--any"]) else {
+        assert(false)
+        return
+    }
+    assert(wait_any.targets == [.Name("Worker")] && wait_any.mode == .Any && !wait_any.brief && wait_any.timeout_ns.is_none() && !wait_any.json)
+
+    assert_usage_error(["wait"])
+    assert_usage_error(["wait", "3", "--all", "--any"])
+    assert_usage_error(["wait", "3", "--timeout", "0s"])
+
+    // message TO_THREAD TEXT [--from THREAD] [--json]
+    assert(parse(["message", "2", "Check metrics"], caller) is .Run(.Message(MessageArgs {
+        from: .Id(11), to: .Id(2), text: "Check metrics", json: false,
+    })))
+    assert(parse(["message", "Ops", "-leading-dash", "--from", "1", "--json"]) is .Run(.Message(MessageArgs {
+        from: .Id(1), to: .Name("Ops"), text: "-leading-dash", json: true,
+    })))
+    assert_usage_error(["message", "2", "hi"])
+    assert_usage_error(["message", "2", "   "], caller)
+}

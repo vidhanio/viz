@@ -72,7 +72,8 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         assert(help.stdout.contains("Exit codes:"))
         for sub in [
             "run", "send", "stop", "show", "search", "list", "models", "usage",
-            "project", "thread", "queue", "questions", "answer", "tasks", "completions",
+            "project", "thread", "queue", "questions", "answer", "tasks",
+            "bot", "watch", "wait", "message", "completions",
         ] {
             assert(help.stdout.contains(sub))
         }

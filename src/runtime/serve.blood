@@ -51,6 +51,7 @@ priv struct DispatchJob {
     priv target: viz.contract.Target
     priv id: viz.contract.Operation
     priv revision: viz.contract.Revision
+    priv context_since: viz.contract.EntryPos
     priv cwd: str
     priv program: str
     priv args: Vec<str>
@@ -120,6 +121,7 @@ priv fn compact_turns(turns: [TurnDigest]) -> Vec<TurnDigest> {
 priv fn build_wire_prompt(
     target: viz.contract.Target,
     revision: viz.contract.Revision,
+    context_since: viz.contract.EntryPos,
     prompt: str,
     reason: HandoffReason,
     from_harness: Option<str>,
@@ -129,7 +131,7 @@ priv fn build_wire_prompt(
     if prompt.starts_with("/") || prompt.len() + overhead >= acp.MAX_INPUT {
         return prompt.clone()
     }
-    let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision) else {
+    let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision, context_since) else {
         return prompt.clone()
     }
     if recent_turns.is_empty() { return prompt.clone() }
@@ -188,7 +190,7 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: War
             }
             let model_name: Option<str> = eff.model.map { move m => m.value }
             ready.push(DispatchJob {
-                target, id, revision, cwd: s.catalog.directory(target),
+                target, id, revision, context_since: conv.context_since, cwd: s.catalog.directory(target),
                 program: ep.program, args: ep.args, env: ep.env,
                 harness_name, model_name, pinned: ep.version,
             })
@@ -239,7 +241,7 @@ priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, mut pool: War
                 let other_prog: Option<str> = (try latest_session_program(item.target, item.program)).ok().unwrap_or(.None)
                 let from_harness: Option<str> = other_prog.map { move prog => harness_name_for_program(settings, prog) ?? prog }
                 let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
-                wire_prompt = build_wire_prompt(item.target, item.revision, prompt, reason, from_harness, item.harness_name)
+                wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
             }
             let gen = next_session_gen
             next_session_gen += 1
@@ -315,6 +317,26 @@ priv fn Runtime.drop_pending_controls_for(mut r: Runtime, target: viz.contract.T
     r.pending_cancels = r.pending_cancels.filter { p => p.0 != target }
 }
 
+priv fn Runtime.evict_wiped_workers(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool) needs { std.sys.Process } {
+    if r.pending_wipes.is_empty() { return }
+    let wiped = std.mem.replace(mut r.pending_wipes, [])
+    for target in wiped {
+        r.store.state.clear_commands(target)
+        r.drop_pending_controls_for(target)
+        let _ = pool.take_warm_output(target)
+        let _ = pool.retire(target, .Stopped)
+        let found = workers.len_linear()
+        for i in 0..workers.len_linear() {
+            if workers[i].target == target { found = i; break }
+        }
+        if found < workers.len_linear() {
+            if (try workers.swap_remove(found)) is .Ok(stale) {
+                Worker.close(move stale)
+            }
+        }
+    }
+}
+
 priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPool, settings: Settings, now: u64, wall_now: viz.contract.Timestamp) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error } {
     let to_close: Vec<Retired> = []
     let count = workers.len_linear()
@@ -374,7 +396,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
             if active is .Some(job) {
                 let message = Worker.diagnostic(mut dead, failure)
                 let end = message.floor_char_boundary(std.num.min(message.len(), viz.contract.MAX_DIAGNOSTIC))
-                r.progress(job, .Interrupted(message[0..end].clone()))?
+                r.progress(job, .Interrupted(message[0..end].clone()), wall_now)?
             }
             continue
         }
@@ -537,7 +559,12 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
             let .Some(t) = turn else { fail .Unavailable }
             let .Ok(_) = try delete_session(dest, workers[index].program) else { fail .Storage }
             let to_harness = harness_name_for_program(settings, workers[index].program) ?? workers[index].program.clone()
-            let wire_prompt = build_wire_prompt(dest, t.revision, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
+            let ctx_since = for conv in r.snapshot_view().catalog.threads {
+                if conv.target == dest { break conv.context_since }
+            } else {
+                viz.contract.EntryPos { value: 0 }
+            }
+            let wire_prompt = build_wire_prompt(dest, t.revision, ctx_since, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
             let blob_bytes = if t.attachments.is_empty() {
                 Map.new<viz.contract.BlobDigest, Vec<u8>>()
             } else {
@@ -547,7 +574,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
                 let _ = pool.retire(dest, .Stopped)
                 let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
                 defer Worker.close(move dead)
-                r.progress(job, .Interrupted("session recovery failed"))?
+                r.progress(job, .Interrupted("session recovery failed"), wall_now)?
             }
             continue
         }
@@ -556,9 +583,9 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, mut pool: WarmPo
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
-                r.record_progress(job, change, .Some(binding.clone()))?
+                r.record_progress(job, change, .Some(binding.clone()), wall_now)?
                 r.record_discovered_version(dest, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
-            } else { r.progress(job, change)? }
+            } else { r.progress(job, change, wall_now)? }
             if change is .Completed | .Cancelled {
                 workers[index].active = .None
                 for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
@@ -600,7 +627,9 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, blob_dir: str, watch: std.sy
             close_retired(mut workers, swept.view_of())
         }
         if !workers.is_empty_linear() { r.drive(mut workers, mut pool, settings, now, wall_now)? }
+        r.evict_wiped_workers(mut workers, mut pool)
         let _ = r.tick_timers(wall_now)?
+        let _ = r.drain_wakeups(wall_now)?
         r.promote_ready_queued(wall_now)?
         if r.pending_count() > 0 { r.dispatch(mut workers, mut pool, settings, now, mut next_session_gen)? }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }

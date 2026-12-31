@@ -139,9 +139,10 @@ pub fn State.plan_ask_question(
     let id = viz.contract.QuestionId { value: s.questions.next_id() }
     let next_id = id.value + 1
     let question = viz.contract.PendingQuestion { id, target, kind: kind.clone(), created_at: now }
+    let updated_watches = s.subscriptions.preview_watch_updates(target)
     DeliveryPlan {
         version: read_version(s),
-        action: .AskQuestion(question, next_id),
+        action: .AskQuestion(question, next_id, updated_watches),
     }
 }
 

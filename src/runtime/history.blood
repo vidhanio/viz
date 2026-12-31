@@ -33,18 +33,60 @@ priv fn fts_query(term: str) -> Option<str> {
     if out.is_empty() { .None } else { .Some(out) }
 }
 
-priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, resolved_sel: Option<viz.contract.AgentSelection>) needs { sql.Db } fails { sql.Error } {
+priv fn sync_catalog(
+    mut tx: sql.Tx,
+    cmd: viz.contract.Command,
+    allocated: Option<viz.contract.Target>,
+    resolved_sel: Option<viz.contract.AgentSelection>,
+    created_lead: Option<viz.contract.Conversation>,
+    created_bot: Option<viz.contract.Conversation>,
+    wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)>,
+) needs { sql.Db } fails { sql.Error } {
     let resolved = allocated ?? cmd.target
     let project = "${resolved.project.value}"
     let thread = "${resolved.thread.value}"
     match cmd.intent {
         .NewProject(name, cwd) => {
             let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, deleted) VALUES($project, $name, $cwd, 0)")?
+            if created_lead is .Some(lead) {
+                let lead_id = "${lead.target.thread.value}"
+                let lead_title = lead.title
+                let lead_instr = lead.instructions
+                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($lead_id, $project, $lead_title, NULL, NULL, 'lead', $lead_instr, 0, 0, 0, 0, 0)")?
+            }
         }
         .StartThread(title, parent) => {
             let resolved_title = if title.is_empty() { "Thread $thread" } else { title.clone() }
             let parent_id: Option<str> = if parent is .Some(p) { .Some("${p.value}") } else { .None }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 0, 0)")?
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 'thread', '', 0, 0, 0, 0, 0)")?
+        }
+        .CreateBot { .. } => {
+            let .Some(bot) = created_bot else { fail .Decode }
+            let bot_id = "${bot.target.thread.value}"
+            let bot_title = bot.title
+            let bot_cwd: Option<str> = if bot.cwd.is_empty() { .None } else { .Some(bot.cwd.clone()) }
+            let bot_instr = bot.instructions
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($bot_id, $project, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, 0, 0, 0, 0, 0)")?
+        }
+        .SetInstructions(text) => {
+            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
+        .Pause => {
+            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
+        .Resume => {
+            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
+        .Wipe => {
+            let .Some((_, wg, cs)) = wiped_state else { fail .Decode }
+            let wg_val = wg.value
+            let cs_val = cs.value
+            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND thread_id=$thread")?
         }
         .Rename(name) => {
             let n = if resolved.thread.value == 0 {
@@ -115,6 +157,19 @@ fn index_new_turn(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fail
     insert_attachment_refs(mut tx, "entry", pos, turn.attachments.view_of())?
 }
 
+fn index_relayed_message(mut tx: sql.Tx, op: viz.contract.Operation, msg: viz.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
+    let rev = msg.revision.value
+    let session = "${op.session.value}"
+    let sequence = "${op.sequence}"
+    let project = "${msg.to.project.value}"
+    let thread = "${msg.to.thread.value}"
+    let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
+    let pos = rev * 3
+    let prompt_k = EntryKind.as_str(.Prompt)
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
+    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
+}
+
 // Keeps the FTS5-backed transcript query index synchronized with relational
 // state mutations. Each turn occupies three stable slots even during partial delivery.
 fn index_command(
@@ -125,12 +180,19 @@ fn index_command(
     new_turn: Option<viz.contract.Turn>,
     stopping_turns: [viz.contract.Operation],
     cancelled_turns: [viz.contract.Operation],
+    created_lead: Option<viz.contract.Conversation> = .None,
+    created_bot: Option<viz.contract.Conversation> = .None,
+    wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)> = .None,
+    relayed_message: Option<viz.server.RelayedMessage> = .None,
 ) needs { sql.Db } fails { sql.Error } {
-    sync_catalog(mut tx, cmd, allocated, resolved_sel)?
+    sync_catalog(mut tx, cmd, allocated, resolved_sel, created_lead, created_bot, wiped_state)?
     let project = "${cmd.target.project.value}"
     let thread = "${cmd.target.thread.value}"
     if new_turn is .Some(turn) {
         index_new_turn(mut tx, turn)?
+    }
+    if relayed_message is .Some(msg) {
+        index_relayed_message(mut tx, cmd.id, msg)?
     }
     for op in stopping_turns {
         set_entry_kind(mut tx, op, .Stopping, "")?

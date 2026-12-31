@@ -31,6 +31,7 @@ pub linear struct Runtime {
     priv zones: Map<str, time.TimeZone>
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.contract.Target, str, viz.contract.TaskKind)> = []
+    priv pending_wipes: Vec<viz.contract.Target> = []
     priv stopped: bool = false
 }
 
@@ -87,6 +88,14 @@ pub fn Runtime.tick_timers(mut r: Runtime, now: viz.contract.Timestamp, policy: 
     count
 }
 
+pub fn Runtime.drain_wakeups(mut r: Runtime, now: viz.contract.Timestamp) -> u64 needs { sql.Db } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    r.stopped = true
+    let count = drain_store_wakeups(mut r.store, now)?
+    r.stopped = false
+    count
+}
+
 pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     let Runtime { listener, .. } = move r
     listener.close()?
@@ -123,8 +132,9 @@ priv fn Runtime.delivery(mut r: Runtime, target: viz.contract.Target, id: viz.co
     let next_queue = plan.queue_snapshot()
     let halts = plan.halts_target()
     let cancels_q = plan.cancels_thread_questions()
+    let updated_watches = plan.updated_watches()
     let changed = try {
-        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone(), next_queue, halts, cancels_q), plan.version(), .None)?
+        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone(), next_queue, halts, cancels_q, updated_watches), plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -140,10 +150,11 @@ pub fn Runtime.ask_question(mut r: Runtime, target: viz.contract.Target, kind: v
     let .Ok(plan) = try r.store.state.plan_ask_question(target, kind, now) else { fail .Unavailable }
     let .Some(q) = plan.asked_question() else { fail .Unavailable }
     let .Some(next_q) = plan.next_question() else { fail .Unavailable }
+    let updated_watches = plan.updated_watches()
     let qid = q.id
     r.stopped = true
     let changed = try {
-        write_store(r.store, .AskQuestion(q, next_q), plan.version(), .None)?
+        write_store(r.store, .AskQuestion(q, next_q, updated_watches), plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -345,6 +356,9 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
             if effects.cancelled_task is .Some((task_id, kind)) {
                 r.pending_cancels.push((effects.reply.command.target, task_id, kind))
             }
+            if effects.wiped_target is .Some(wt) {
+                r.pending_wipes.push(wt)
+            }
             r.stopped = false
             .Reply(effects.reply)
         }
@@ -353,12 +367,12 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
     true
 }
 
-pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { sql.Db } fails { Error } {
-    r.record_progress(owner, change, .None)?
+pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) needs { sql.Db } fails { Error } {
+    r.record_progress(owner, change, .None, now)?
 }
 
-fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: Option<Binding>) needs { sql.Db } fails { Error } {
-    let .Ok(plan) = try r.store.state.plan_advance(owner, change) else { fail .Unavailable }
+fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: Option<Binding>, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) needs { sql.Db } fails { Error } {
+    let .Ok(plan) = try r.store.state.plan_advance(owner, change, now) else { fail .Unavailable }
     let (stage, body) = match change {
         .Started => (DeliveryStage.Started, "")
         .Chunk(text) => (DeliveryStage.Chunk, text.clone())
@@ -373,6 +387,7 @@ priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } 
     let path = match cmd.intent {
         .NewProject(_, cwd) => cwd.clone()
         .Move(cwd) => cwd.clone()
+        .CreateBot { cwd, .. } => cwd.clone()
         _ => return true
     }
     if path.is_empty() { return true }

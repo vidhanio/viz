@@ -1,12 +1,13 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v8. Projects, threads, turns, queue,
-// recovered, questions, timers, timer_firings, blobs, attachment_refs, sessions,
-// receipts (idempotency only), and FTS5 entries are single-source tables with
-// no chunk-replay log and no JSON blobs.
+// Direct relational STRICT SQLite schema v9. Projects, threads (with kind/instructions/
+// paused/wipe_gen/context_since and partial unique lead index), turns, queue, recovered,
+// questions, timers, timer_firings, watches, watch_targets, wakeup_deliveries, blobs,
+// attachment_refs, sessions, receipts (idempotency only), and FTS5 entries are
+// single-source tables with no chunk-replay log and no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 8
-priv const MIGRATION_NAME: str = "viz_relational_v8"
+priv const SCHEMA_FORMAT: u64 = 9
+priv const MIGRATION_NAME: str = "viz_relational_v9"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -19,7 +20,8 @@ CREATE TABLE head (
     revision INTEGER NOT NULL,
     next_queue INTEGER NOT NULL DEFAULT 1,
     next_question INTEGER NOT NULL DEFAULT 1,
-    next_timer INTEGER NOT NULL DEFAULT 1
+    next_timer INTEGER NOT NULL DEFAULT 1,
+    next_watch INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,
@@ -33,6 +35,11 @@ CREATE TABLE threads (
     title TEXT NOT NULL CHECK (title <> ''),
     parent_id TEXT,
     cwd TEXT,
+    kind TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread','lead','bot')),
+    instructions TEXT NOT NULL DEFAULT '',
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    wipe_gen INTEGER NOT NULL DEFAULT 0,
+    context_since INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     halted INTEGER NOT NULL DEFAULT 0 CHECK (halted IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
@@ -42,6 +49,7 @@ CREATE TABLE threads (
 ) STRICT;
 CREATE INDEX threads_by_project ON threads(project_id);
 CREATE INDEX threads_by_parent ON threads(parent_id);
+CREATE UNIQUE INDEX threads_one_lead ON threads(project_id) WHERE kind = 'lead';
 CREATE TABLE turns (
     revision INTEGER PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -133,6 +141,29 @@ CREATE TABLE timer_firings (
     scheduled_at INTEGER NOT NULL,
     PRIMARY KEY (timer_id, scheduled_at)
 ) STRICT;
+CREATE TABLE watches (
+    id INTEGER PRIMARY KEY,
+    subscriber_project INTEGER NOT NULL,
+    subscriber_thread INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('all','any')),
+    active INTEGER NOT NULL CHECK (active IN (0, 1))
+) STRICT;
+CREATE TABLE watch_targets (
+    watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+    target_project INTEGER NOT NULL,
+    target_thread INTEGER NOT NULL,
+    observed INTEGER NOT NULL CHECK (observed IN (0, 1)),
+    PRIMARY KEY (watch_id, target_project, target_thread)
+) STRICT;
+CREATE TABLE wakeup_deliveries (
+    subscriber_project INTEGER NOT NULL,
+    subscriber_thread INTEGER NOT NULL,
+    source_project INTEGER NOT NULL,
+    source_thread INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    PRIMARY KEY (subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind)
+) STRICT;
 CREATE TABLE sessions (
     project_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -150,7 +181,7 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('send','queue','send-attached','queue-attached','take-back','promote','stop','stop-tree','answer','cancel-task','add-timer-once','set-repeating-timer','cancel-timer','cancel-named-timer','new-project','start','rename','move','select','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('send','queue','send-attached','queue-attached','take-back','promote','stop','stop-tree','answer','cancel-task','add-timer-once','set-repeating-timer','cancel-timer','cancel-named-timer','create-bot','set-instructions','pause','resume','wipe','add-watch','cancel-watch','relay-message','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
@@ -167,6 +198,11 @@ CREATE TABLE receipts (
     timer_due_at INTEGER,
     timer_cron TEXT,
     timer_tz TEXT,
+    instructions TEXT,
+    watch_mode TEXT,
+    watch_id INTEGER,
+    relay_project TEXT,
+    relay_thread TEXT,
     harness TEXT,
     model TEXT,
     effort TEXT,
@@ -175,6 +211,14 @@ CREATE TABLE receipts (
     allocated_project TEXT,
     allocated_thread TEXT,
     UNIQUE(session, sequence)
+) STRICT;
+CREATE TABLE receipt_watch_targets (
+    receipt_session TEXT NOT NULL,
+    receipt_sequence TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    target_project INTEGER NOT NULL,
+    target_thread INTEGER NOT NULL,
+    PRIMARY KEY (receipt_session, receipt_sequence, position)
 ) STRICT;
 CREATE TABLE receipt_answer_fields (
     receipt_session TEXT NOT NULL,
@@ -272,6 +316,37 @@ fn question_status_from_str(text: str) -> viz.contract.QuestionStatus fails { sq
     }
 }
 
+fn thread_kind_from_str(text: str) -> viz.contract.ThreadKind fails { sql.Error } {
+    match text {
+        "thread" => .Thread
+        "lead" => .Lead
+        "bot" => .Bot
+        _ => fail .Decode
+    }
+}
+
+fn watch_mode_from_str(text: str) -> viz.contract.WatchMode fails { sql.Error } {
+    match text {
+        "all" => .All
+        "any" => .Any
+        _ => fail .Decode
+    }
+}
+
+fn wakeup_trigger_from_str(text: str) -> viz.contract.WakeupTrigger fails { sql.Error } {
+    match text {
+        "completed" => .Completed
+        "failed" => .Failed
+        "cancelled" => .Cancelled
+        "interrupted" => .Interrupted
+        "question" => .Question
+        "direct-message" => .DirectMessage
+        "timer" => .Timer
+        "connector" => .Connector
+        _ => fail .Decode
+    }
+}
+
 fn answer_kind_name(val: viz.contract.AnswerValue) -> str {
     match val {
         .AllowOption(_) => "allow"
@@ -297,6 +372,14 @@ priv enum ReceiptIntent {
     SetRepeatingTimer
     CancelTimer
     CancelNamedTimer
+    CreateBot
+    SetInstructions
+    Pause
+    Resume
+    Wipe
+    AddWatch
+    CancelWatch
+    RelayMessage
     NewProject
     Start
     Rename
@@ -323,6 +406,14 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
         .SetRepeatingTimer => "set-repeating-timer"
         .CancelTimer => "cancel-timer"
         .CancelNamedTimer => "cancel-named-timer"
+        .CreateBot => "create-bot"
+        .SetInstructions => "set-instructions"
+        .Pause => "pause"
+        .Resume => "resume"
+        .Wipe => "wipe"
+        .AddWatch => "add-watch"
+        .CancelWatch => "cancel-watch"
+        .RelayMessage => "relay-message"
         .NewProject => "new-project"
         .Start => "start"
         .Rename => "rename"
@@ -350,6 +441,14 @@ fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
         "set-repeating-timer" => .SetRepeatingTimer
         "cancel-timer" => .CancelTimer
         "cancel-named-timer" => .CancelNamedTimer
+        "create-bot" => .CreateBot
+        "set-instructions" => .SetInstructions
+        "pause" => .Pause
+        "resume" => .Resume
+        "wipe" => .Wipe
+        "add-watch" => .AddWatch
+        "cancel-watch" => .CancelWatch
+        "relay-message" => .RelayMessage
         "new-project" => .NewProject
         "start" => .Start
         "rename" => .Rename

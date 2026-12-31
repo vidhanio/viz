@@ -44,6 +44,10 @@ priv fn execute(command: ClientCommand, mut link: viz.connection.Connection, mut
         .Project(action) => project_command(action, mut link, mut client)?
         .Thread(action) => thread_command(action, mut link, mut client)?
         .Timer(cmd) => timer_command(cmd, mut link, mut client)?
+        .Bot(cmd) => bot_command(cmd, mut link, mut client)?
+        .Watch(cmd) => watch_command(cmd, mut link, mut client)?
+        .Wait(args) => return wait_command(args, mut link, mut client)?
+        .Message(args) => message_command(args, mut link, mut client)?
         .Blob(cmd) => return blob_command(cmd, mut link)?
     }
     0

@@ -1,0 +1,86 @@
+namespace viz.client
+
+pub const MAX_INSTRUCTIONS: u64 = viz.contract.MAX_INSTRUCTIONS
+pub const MAX_WATCH_TARGETS: u64 = viz.contract.MAX_WATCH_TARGETS
+pub const MAX_MESSAGE_BODY: u64 = viz.contract.MAX_MESSAGE_BODY
+
+pub fn subscription_id(value: u64) -> viz.contract.SubscriptionId {
+    viz.contract.SubscriptionId { value }
+}
+
+pub fn watch_mode_all() -> viz.contract.WatchMode {
+    .All
+}
+
+pub fn watch_mode_any() -> viz.contract.WatchMode {
+    .Any
+}
+
+pub fn Client.create_bot(
+    mut c: Client,
+    target: viz.contract.Target,
+    title: str,
+    cwd: str = "",
+    instructions: str = "",
+) -> viz.contract.Command {
+    c.issue(target, .CreateBot {
+        title: title.clone(),
+        cwd: cwd.clone(),
+        instructions: instructions.clone(),
+    })
+}
+
+pub fn Client.set_instructions(
+    mut c: Client,
+    target: viz.contract.Target,
+    instructions: str,
+) -> viz.contract.Command {
+    c.issue(target, .SetInstructions(instructions.clone()))
+}
+
+pub fn Client.pause(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
+    c.issue(target, .Pause)
+}
+
+pub fn Client.resume(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
+    c.issue(target, .Resume)
+}
+
+pub fn Client.wipe(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
+    c.issue(target, .Wipe)
+}
+
+pub fn Client.add_watch(
+    mut c: Client,
+    subscriber: viz.contract.Target,
+    mode: viz.contract.WatchMode,
+    targets: Vec<viz.contract.Target>,
+) -> viz.contract.Command {
+    c.issue(subscriber, .AddWatch { mode, targets: targets.clone() })
+}
+
+pub fn Client.cancel_watch(
+    mut c: Client,
+    id: viz.contract.SubscriptionId,
+    subscriber: viz.contract.Target = destination(0, 0),
+) -> viz.contract.Command {
+    c.issue(subscriber, .CancelWatch(id))
+}
+
+pub fn Client.relay_message(
+    mut c: Client,
+    from: viz.contract.Target,
+    to: viz.contract.Target,
+    body: str,
+) -> viz.contract.Command {
+    c.issue(from, .RelayMessage { to, body: body.clone() })
+}
+
+pub fn Client.watches(c: Client, subscriber: Option<viz.contract.Target> = .None) -> Vec<viz.contract.WatchInfo> {
+    let out: Vec<viz.contract.WatchInfo> = []
+    for w in c.view.watches {
+        if subscriber is .Some(sub) && w.subscriber != sub { continue }
+        out.push(w.clone())
+    }
+    out
+}

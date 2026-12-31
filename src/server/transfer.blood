@@ -238,7 +238,7 @@ pub fn TransferCoordinator.initiate_move(
     mut c: TransferCoordinator,
     move manifest: TransferManifest,
     source_is_busy: bool,
-    source_kind: ThreadKind,
+    source_kind: viz.contract.ThreadKind,
     dest_harnesses: [str],
     max_payload_bytes: u64,
     now: viz.contract.Timestamp,

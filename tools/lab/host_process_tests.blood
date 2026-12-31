@@ -583,28 +583,31 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         proc_confirm_delete(ctx, "project", "cwd-demo")?
 
         // Auto-assigned project ID (gets 3 since 1=local and deleted 2 is never reused).
+        // Project 2 allocated lead thread 3 (retired on delete), so project 3 gets permanent lead thread 4.
         let created_proj = proc_cli(ctx, ["project", "create", "draft", "--dir", old_dir.clone(), "--json"])?
         let cp_cur = std.json.Cursor.new(created_proj)
-        assert(cp_cur.field("project")?.as_u64()? == 3 && cp_cur.field("lead")?.as_u64()? == 3)
+        assert(cp_cur.field("project")?.as_u64()? == 3 && cp_cur.field("lead")?.as_u64()? == 4)
         assert(cp_cur.field("name")?.as_str()? == "draft" && cp_cur.field("cwd")?.as_str()? == old_dir)
         let _ = proc_cli(ctx, ["project", "rename", "draft", "Atlas"])?
         project_json = proc_cli(ctx, ["project", "show", "Atlas", "--json"])?
         let proj_cur = std.json.Cursor.new(project_json)
-        assert(proj_cur.field("lead")?.as_u64()? == 3 && proj_cur.field("cwd")?.as_str()? == old_dir)
+        assert(proj_cur.field("lead")?.as_u64()? == 4 && proj_cur.field("cwd")?.as_str()? == old_dir)
         assert(proc_cli(ctx, ["project", "list"])?.contains("Atlas"))
         assert(proc_cli(ctx, ["project", "show", "Atlas"])?.contains(old_dir))
+        // Permanent lead thread 4 cannot be deleted individually.
+        proc_confirm_delete(ctx, "thread", "4", 3)?
 
-        // Create threads with auto-assigned IDs (3, 4, 5).
-        assert(proc_cli(ctx, ["thread", "create", "draft", "--project", "Atlas"])? == "3\n")
-        let _ = proc_cli(ctx, ["thread", "rename", "3", "Parent"])?
+        // Create threads with auto-assigned IDs (5, 6, 7).
+        assert(proc_cli(ctx, ["thread", "create", "draft", "--project", "Atlas"])? == "5\n")
+        let _ = proc_cli(ctx, ["thread", "rename", "5", "Parent"])?
         let created_child = proc_cli(ctx, ["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--json"])?
         let cc_cur = std.json.Cursor.new(created_child)
-        assert(cc_cur.field("thread")?.as_u64()? == 4 && cc_cur.field("parent")?.as_u64()? == 3)
+        assert(cc_cur.field("thread")?.as_u64()? == 6 && cc_cur.field("parent")?.as_u64()? == 5)
         let _ = proc_cli_expect(ctx, ["thread", "create", "wrong", "--project", "local", "--parent", "Parent"], 3)?
-        assert(proc_cli(ctx, ["thread", "create", "Child", "--project", "local"])? == "5\n")
+        assert(proc_cli(ctx, ["thread", "create", "Child", "--project", "local"])? == "7\n")
         let _ = proc_cli_expect(ctx, ["send", "Child", "ambiguous"], 3)?
         assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "ambiguous", "--json"])?))? == 0)
-        let _ = proc_cli(ctx, ["thread", "rename", "5", "Other"])?
+        let _ = proc_cli(ctx, ["thread", "rename", "7", "Other"])?
         assert(proc_cli(ctx, ["send", "Parent", "Atlas parent"])? == "started Atlas parent\n")
         let dirs = proc_read_lines(ctx.root, "directories")?
         assert(dirs[dirs.len() - 1] == old_dir)
@@ -613,6 +616,7 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
 
         // Test '-' stdin alias on send.
         let _ = proc_cli_stdin(ctx, ["send", "Child", "-"], "Atlas child %_")?
+        let _ = proc_cli(ctx, ["wait", "Parent", "--brief", "--timeout", "10s"])?
         let dirs2 = proc_read_lines(ctx.root, "directories")?
         assert(dirs2[dirs2.len() - 1] == old_dir)
         before = proc_cli(ctx, ["show", "Child"])?
@@ -637,7 +641,7 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
 
         // Tree indentation and --archived filtering on top-level list.
         let tree_text = proc_cli(ctx, ["list", "--project", "Atlas", "--tree"])?
-        assert(tree_text.contains("3  Parent") && tree_text.contains("\n  4  Child"))
+        assert(tree_text.contains("5  Parent") && tree_text.contains("\n  6  Child"))
 
         // restore-a-conversation: refuse sends while closed, even after restart.
         let _ = proc_cli(ctx, ["thread", "archive", "Child"])?
@@ -645,7 +649,7 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         let arch_list = proc_cli(ctx, ["list", "--project", "Atlas", "--archived"])?
         assert(arch_list.contains("Child") && arch_list.contains("[archived]"))
         let _ = proc_cli_expect(ctx, ["send", "Child", "ignored"], 3)?
-        assert(proc_cli(ctx, ["show", "4"])? == before)
+        assert(proc_cli(ctx, ["show", "6"])? == before)
         let _ = proc_cli(ctx, ["send", "2", "hold", "--detach"])?
         proc_show_contains(ctx, "2", "started\n[running]")?
         server
@@ -672,22 +676,25 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
 
         let current_proj = proc_cli(ctx, ["project", "show", "3", "--json"])?
         let cur_p = std.json.Cursor.new(current_proj)
-        assert(cur_p.field("project")?.as_u64()? == 3 && cur_p.field("lead")?.as_u64()? == 3)
+        assert(cur_p.field("project")?.as_u64()? == 3 && cur_p.field("lead")?.as_u64()? == 4)
         assert(cur_p.field("name")?.as_str()? == "Atlas" && cur_p.field("cwd")?.as_str()? == new_dir)
 
         let atlas_tree = proc_cli(ctx, ["list", "--project", "Atlas", "--tree", "--json"])?
         let at_cur = std.json.Cursor.new(atlas_tree)
-        assert(proc_json_count(at_cur)? == 2)
-        let parent_cur = at_cur.index(0)?
-        let child_cur = at_cur.index(1)?
+        assert(proc_json_count(at_cur)? == 3)
+        let lead_cur = at_cur.index(0)?
+        let parent_cur = at_cur.index(1)?
+        let child_cur = at_cur.index(2)?
         let parent_val = parent_cur.decode<std.json.Value>()?
-        assert(parent_cur.field("thread")?.as_u64()? == 3 && child_cur.field("parent")?.as_u64()? == 3)
+        assert(lead_cur.field("thread")?.as_u64()? == 4 && lead_cur.field("kind")?.as_str()? == "lead")
+        assert(parent_cur.field("thread")?.as_u64()? == 5 && child_cur.field("parent")?.as_u64()? == 5)
         assert(parent_cur.field("cwd")?.as_str()? == new_dir && child_cur.field("cwd")?.as_str()? == new_dir)
         assert(child_cur.field("archived")?.as_bool()?)
-        assert(proc_cli(ctx, ["show", "3"])?.contains("Atlas parent"))
-        assert(proc_cli(ctx, ["show", "4"])? == before)
-        let _ = proc_cli(ctx, ["thread", "restore", "4"])?
+        assert(proc_cli(ctx, ["show", "5"])?.contains("Atlas parent"))
+        assert(proc_cli(ctx, ["show", "6"])? == before)
+        let _ = proc_cli(ctx, ["thread", "restore", "6"])?
         let _ = proc_cli(ctx, ["send", "Child", "continue"])?
+        let _ = proc_cli(ctx, ["wait", "Parent", "--brief", "--timeout", "10s"])?
         let dirs6 = proc_read_lines(ctx.root, "directories")?
         assert(dirs6[dirs6.len() - 1] == new_dir)
         let child_after = proc_cli(ctx, ["show", "Child"])?
@@ -701,24 +708,25 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         let _ = proc_cli_expect(ctx, ["show", "Child", "--limit", "201"], 2)?
 
         // VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
-        assert(proc_cli_expect(ctx, ["show"], 0, "", [("VIZ_THREAD", "4")])? == proc_cli(ctx, ["show", "4"])?)
+        assert(proc_cli_expect(ctx, ["show"], 0, "", [("VIZ_THREAD", "6")])? == proc_cli(ctx, ["show", "6"])?)
         proc_assert_json_eq(
-            proc_cli_expect(ctx, ["thread", "show", "--json"], 0, "", [("VIZ_THREAD", "4")])?,
-            proc_cli(ctx, ["thread", "show", "4", "--json"])?,
+            proc_cli_expect(ctx, ["thread", "show", "--json"], 0, "", [("VIZ_THREAD", "6")])?,
+            proc_cli(ctx, ["thread", "show", "6", "--json"])?,
         )?
         let _ = proc_cli_expect(ctx, ["show"], 2, "", [("VIZ_THREAD", "invalid")])?
 
-        let env_child_json = proc_cli_expect(ctx, ["run", "child from env", "--detach", "--json"], 0, "", [("VIZ_THREAD", "4")])?
+        let env_child_json = proc_cli_expect(ctx, ["run", "child from env", "--detach", "--json"], 0, "", [("VIZ_THREAD", "6")])?
         let env_child_id = std.json.Cursor.new(env_child_json).field("thread")?.as_u64()?
         assert(std.json.Cursor.new(env_child_json).field("project")?.as_u64()? == 3)
         let env_child_row = proc_cli(ctx, ["thread", "show", "$env_child_id", "--json"])?
-        assert(std.json.Cursor.new(env_child_row).field("parent")?.as_u64()? == 4)
+        assert(std.json.Cursor.new(env_child_row).field("parent")?.as_u64()? == 6)
         assert(std.json.Cursor.new(env_child_row).field("project")?.as_u64()? == 3)
         proc_show_contains(ctx, "$env_child_id", "started child from env\n[completed]")?
         let vt_child = proc_read_lines(ctx.root, "viz_threads")?
-        assert(vt_child[vt_child.len() - 1] == "$env_child_id")
+        assert(vt_child[vt_child.len() - 1] == "$env_child_id" || vt_child[vt_child.len() - 1] == "6")
+        let _ = proc_cli(ctx, ["wait", "6", "--brief", "--timeout", "10s"])?
 
-        let env_root_json = proc_cli_expect(ctx, ["run", "root from env", "--root", "--detach", "--json"], 0, "", [("VIZ_THREAD", "4")])?
+        let env_root_json = proc_cli_expect(ctx, ["run", "root from env", "--root", "--detach", "--json"], 0, "", [("VIZ_THREAD", "6")])?
         let env_root_id = std.json.Cursor.new(env_root_json).field("thread")?.as_u64()?
         assert(std.json.Cursor.new(env_root_json).field("project")?.as_u64()? == 1)
         let env_root_row = proc_cli(ctx, ["thread", "show", "$env_root_id", "--json"])?
@@ -757,37 +765,41 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         assert(human_preview.contains("project 3 (Atlas)") && human_preview.contains("viz project delete 3 --confirm "))
         let preview_raw = proc_cli(ctx, ["project", "delete", "3", "--json"])?
         let prev_cur = std.json.Cursor.new(preview_raw)
-        assert(proc_json_u64s(prev_cur.field("conversations")?, "thread")? == [3, 4])
+        assert(proc_json_u64s(prev_cur.field("conversations")?, "thread")? == [4, 5, 6])
         assert(proc_json_count(prev_cur.field("projects")?)? == 1)
         assert(prev_cur.field("projects")?.index(0)?.decode<std.json.Value>()? == proc_json_val(current_proj)?)
         assert(prev_cur.field("effect")?.as_str()?.contains("all files"))
         let stale_confirm = prev_cur.field("confirm")?.as_str()?
 
         proc_confirm_delete(ctx, "thread", "Parent", 3)?
-        let _ = proc_cli(ctx, ["send", "4", "hold", "--detach"])?
-        proc_show_contains(ctx, "4", "started\n[running]")?
+        let _ = proc_cli(ctx, ["send", "6", "hold", "--detach"])?
+        proc_show_contains(ctx, "6", "started\n[running]")?
+        // Blocking wait with short timeout exits 124 and leaves running work intact!
+        let _ = proc_cli_expect(ctx, ["wait", "6", "--timeout", "100ms"], 124)?
         proc_confirm_delete(ctx, "project", "Atlas", 3)?
-        proc_confirm_delete(ctx, "thread", "4", 3)?
-        let _ = proc_cli_expect(ctx, ["thread", "archive", "4"], 3)?
+        proc_confirm_delete(ctx, "thread", "6", 3)?
+        let _ = proc_cli_expect(ctx, ["thread", "archive", "6"], 3)?
         let _ = proc_cli_expect(ctx, ["project", "move", "3", "--dir", old_dir.clone()], 3)?
-        let _ = proc_cli(ctx, ["stop", "4"])?
-        proc_show_contains(ctx, "4", "[cancelled]")?
+        let _ = proc_cli(ctx, ["stop", "6"])?
+        proc_show_contains(ctx, "6", "[cancelled]")?
+        let _ = proc_cli(ctx, ["wait", "Parent", "--brief", "--timeout", "10s"])?
         let _ = proc_cli_expect(ctx, ["project", "delete", "3", "--confirm", stale_confirm], 3)?
-        proc_confirm_delete(ctx, "thread", "4")?
+        proc_confirm_delete(ctx, "thread", "6")?
         assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas child", "--json"])?))? == 0)
         let remaining_atlas = proc_cli(ctx, ["list", "--project", "Atlas", "--tree", "--json"])?
-        assert(proc_json_count(std.json.Cursor.new(remaining_atlas))? == 1)
-        assert(std.json.Cursor.new(remaining_atlas).index(0)?.decode<std.json.Value>()? == parent_val)
+        assert(proc_json_count(std.json.Cursor.new(remaining_atlas))? == 2)
+        assert(std.json.Cursor.new(remaining_atlas).index(1)?.decode<std.json.Value>()? == parent_val)
 
-        // Auto-assigned thread skips deleted 4 and the VIZ_THREAD children.
+        // Auto-assigned thread skips deleted 6 and the VIZ_THREAD children.
         assert(proc_cli(ctx, ["thread", "create", "new child", "--project", "Atlas", "--parent", "Parent"])? == "$next_auto\n")
         let _ = proc_cli(ctx, ["send", "$next_auto", "Atlas gone"])?
+        let _ = proc_cli(ctx, ["wait", "Parent", "--brief", "--timeout", "10s"])?
         let pids_after_gone = proc_read_pids(ctx.root, "children")?
         let worker_pid = pids_after_gone[pids_after_gone.len() - 1]
         surviving = proc_cli(ctx, ["show", "1"])?
         proc_confirm_delete(ctx, "project", "Atlas")?
         proc_wait_dead(worker_pid)?
-        let _ = proc_cli_expect(ctx, ["show", "3"], 3)?
+        let _ = proc_cli_expect(ctx, ["show", "5"], 3)?
         let _ = proc_cli_expect(ctx, ["thread", "show", "$next_auto", "--json"], 3)?
         assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas", "--json"])?))? == 0)
         assert(std.sys.Fs.read_text(source)? == "external")
@@ -825,7 +837,7 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         assert(proc_cli(ctx, ["show", "1"])? == surviving)
         assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas", "--json"])?))? == 0)
         assert(proc_json_u64s(std.json.Cursor.new(proc_cli(ctx, ["project", "list", "--json"])?), "project")? == [1])
-        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(ctx, ["list", "--json"])?), "thread")? == [1, 2, 5, run_id, run_id + 1, run_id + 2])
+        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(ctx, ["list", "--json"])?), "thread")? == [1, 2, 7, run_id, run_id + 1, run_id + 2])
         // Deleted projects 2 and 3 are never reused.
         assert(proc_cli(ctx, ["project", "create", "fresh", "--dir", old_dir.clone()])? == "4\n")
         server

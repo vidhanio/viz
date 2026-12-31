@@ -593,3 +593,100 @@ test "blob RPCs and ordered attachments round-trip and reject invalid digests or
         intent: .SendAttached { prompt: "many", attachments: too_many_slots },
     })))) is .Err(.Limit))
 }
+
+test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bounds" {
+    let machine = viz.contract.Machine { value: 1 }
+    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let other = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 }
+
+    let intents: Vec<viz.contract.Intent> = [
+        .CreateBot { title: "Docs Bot", cwd: "/work/docs", instructions: "Keep docs fresh" },
+        .SetInstructions("Updated instructions"),
+        .Pause,
+        .Resume,
+        .Wipe,
+        .AddWatch { mode: .All, targets: [dest, other] },
+        .AddWatch { mode: .Any, targets: [other] },
+        .CancelWatch(viz.contract.SubscriptionId { value: 4 }),
+        .RelayMessage { to: other, body: "Please check build logs" },
+    ]
+    for intent in intents {
+        round_trip(.Ask(.Submit(viz.contract.Command { machine, target: dest, id, intent: intent.clone() })))?
+    }
+
+    let watch = viz.contract.WatchInfo {
+        id: viz.contract.SubscriptionId { value: 1 },
+        subscriber: dest,
+        mode: .All,
+        targets: [dest, other],
+        observed: [dest],
+        active: true,
+    }
+    let catalog = viz.contract.Catalog {
+        projects: [viz.contract.Workspace { id: dest.project, name: "local", cwd: "/work" }],
+        threads: [
+            viz.contract.Conversation {
+                target: dest,
+                title: "Docs Bot",
+                cwd: "/work/docs",
+                kind: .Bot,
+                instructions: "Keep docs fresh",
+                paused: true,
+                wipe_gen: viz.contract.WipeGeneration { value: 2 },
+                context_since: viz.contract.EntryPos { value: 7 },
+            },
+        ],
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine,
+        revision: viz.contract.Revision { value: 6 },
+        catalog: catalog.clone(),
+        watches: [watch.clone()],
+    })))?
+    round_trip(.Answer(.Event(viz.contract.Update {
+        machine,
+        revision: viz.contract.Revision { value: 7 },
+        target: dest,
+        turn: .None,
+        catalog: .Some(catalog),
+        watches: .Some([watch.clone()]),
+    })))?
+
+    // Validation failures for v9 intents and watch projections.
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .CreateBot { title: "Ok", cwd: "/ok", instructions: std.text.repeat("i", viz.contract.MAX_INSTRUCTIONS + 1) },
+    })))) is .Err(.Limit))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .SetInstructions(std.text.repeat("i", viz.contract.MAX_INSTRUCTIONS + 1)),
+    })))) is .Err(.Limit))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .AddWatch { mode: .All, targets: [] },
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .AddWatch { mode: .Any, targets: Vec.filled(viz.contract.MAX_WATCH_TARGETS + 1, other) },
+    })))) is .Err(.Limit))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .CancelWatch(viz.contract.SubscriptionId { value: 0 }),
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .RelayMessage { to: other, body: std.text.repeat("m", viz.contract.MAX_MESSAGE_BODY + 1) },
+    })))) is .Err(.Limit))
+
+    let bad_watch = watch.clone()
+    bad_watch.id = viz.contract.SubscriptionId { value: 0 }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: [bad_watch] })))) is .Err(.Malformed))
+
+    let empty_watch = watch.clone()
+    empty_watch.targets = []
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: [empty_watch] })))) is .Err(.Malformed))
+
+    let too_many_watches = Vec.filled(viz.contract.MAX_WATCHES + 1, watch)
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: too_many_watches })))) is .Err(.Limit))
+}

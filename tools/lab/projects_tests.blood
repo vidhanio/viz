@@ -24,7 +24,7 @@ test "move-a-project" {
     assert(apply_command(mut s, mut b, a.relocate(p, "relative"))? == .Refused(.Invalid))
     assert(apply_command(mut s, mut b, a.relocate(p, "/b"))? == .Accepted(viz.contract.Revision { value: 4 }))
     assert(b.snapshot().catalog.directory(child) == "/b")
-    assert(b.snapshot().catalog.threads[1].parent == .Some(viz.contract.Thread { value: 8 }))
+    assert(b.snapshot().catalog.threads[2].parent == .Some(viz.contract.Thread { value: 8 }))
     assert(apply_command(mut s, mut b, a.send(child, "go"))? == .Accepted(viz.contract.Revision { value: 5 }))
     assert(apply_command(mut s, mut b, a.relocate(p, "/c"))? == .Refused(.Busy))
 }

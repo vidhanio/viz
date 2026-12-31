@@ -6,7 +6,7 @@ pub struct PeerId { pub value: u64 }
 @derive(Copy, Eq, bind.Pack)
 pub struct WireVersion { pub value: u64 }
 
-pub const VERSION: WireVersion = WireVersion { value: 8 }
+pub const VERSION: WireVersion = WireVersion { value: 9 }
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 pub const MAX_FRAME: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
