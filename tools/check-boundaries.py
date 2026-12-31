@@ -12,14 +12,14 @@ ALLOWED = {
     "viz.server": {"decimal", "viz.contract"},
     "viz.client": {"decimal", "viz.contract"},
     "viz.transport": {"viz.contract"},
-    "viz.runtime": {"acp", "cache", "config", "toml", "viz.server", "viz.contract", "viz.transport"},
+    "viz.runtime": {"acp", "cache", "config", "image", "schedule", "time", "toml", "viz.server", "viz.contract", "viz.transport"},
     "viz.connection": {"viz.client", "viz.contract", "viz.transport"},
     "viz.cli": {"viz.client", "viz.connection"},
     "viz": {"viz.runtime", "viz.cli"},
 }
 ALLOWED["lab"] = (set(ALLOWED) - {"viz"}) | {"sql", "sql.sqlite"}
 ALLOWED["verify"] = set()
-PINNED = {"cache": set(), "config": {"toml"}, "decimal": set(), "jsonrpc": set(), "ratelimit": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
+PINNED = {"cache": set(), "config": {"toml"}, "decimal": set(), "image": set(), "jsonrpc": set(), "ratelimit": set(), "schedule": set(), "time": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
 ALLOWED["viz.runtime"].update({"sql", "sql.sqlite"})
 PURE = {"acp", "discord", "viz.contract", "viz.client", "viz.server"}
 
@@ -77,7 +77,7 @@ for name, path in paths.items():
 for name, deps in PINNED.items():
     info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name]))
     source = info["source"]
-    if name in {"cache", "decimal", "jsonrpc", "ratelimit", "toml"} and info["caps"]:
+    if name in {"cache", "decimal", "image", "jsonrpc", "ratelimit", "toml"} and info["caps"]:
         raise SystemExit(f"{name}: expected pure dependency")
     if (source.get("url") != "https://github.com/anomalyco/blood.git"
             or source.get("commit") != "635fdfc3b31d20361847ba01d5da6d3fd8193937"
