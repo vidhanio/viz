@@ -1,0 +1,692 @@
+namespace viz.runtime
+
+// Phase 2i + 2j runtime integration tests:
+// - [machines.*] TOML config parsing, duplicate Machine ID/name rejection, SSH option-injection rejection
+// - StdioServerLoop + StreamFramer protocol parity (Hello, Subscribe, Submit, Next, Read, Blobs, run_stdio)
+// - Multi-machine SQLite Runtime isolation (Machine 1 & Machine 2 both with Project 1 / Thread 1),
+//   partition handling (hide remote threads, missed_machines, no silent local fallback),
+//   authoritative reconnect catch-up, and incompatible WireVersion rejection
+// - Cross-machine move combining TransferCoordinator + pack_transfer_bundle / unpack_transfer_bundle
+//   with failure/retry at Prepared, PayloadStaged, and lost confirmation after Adopted
+
+priv const FEDRT_M1: viz.contract.Machine = viz.contract.Machine { value: 1u64 }
+priv const FEDRT_M2: viz.contract.Machine = viz.contract.Machine { value: 2u64 }
+priv const FEDRT_T1: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1u64 }
+    thread: viz.contract.Thread { value: 1u64 }
+}
+priv const FEDRT_P1: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1u64 }
+    thread: viz.contract.Thread { value: 0u64 }
+}
+
+priv fn fedrt_ts(secs: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: secs * 1_000_000_000u64 }
+}
+
+priv fn fedrt_cmd(
+    machine: viz.contract.Machine,
+    session: u64,
+    seq: u64,
+    target: viz.contract.Target,
+    intent: viz.contract.Intent,
+) -> viz.contract.Command {
+    viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: session }, sequence: seq }
+        machine
+        target
+        intent: intent.clone()
+    }
+}
+
+// Lightweight Unix/Net stub for Runtime.open inside viz.runtime tests (package caps omit .Net).
+priv layer fedrt_StubUnix(): std.sys.Unix needs { std.sys.Fs } {
+    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.write(path, [])?
+        std.os.from_raw(900)
+    }
+    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.write(path, [])?
+        std.os.from_raw(901)
+    }
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ECONNREFUSED, "") }
+    fn accept(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+}
+
+priv layer fedrt_StubNet(): std.sys.Net {
+    fn socket(_f: std.sys.IpFamily, _k: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn listen(_a: std.sys.SocketAddr, _o: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn accept(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn accept_nonblocking(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn connect(_a: std.sys.SocketAddr, _t: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn connect_start(_a: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn try_sendfile_os(_fd: std.os.Fd, _f: std.sys.NativeFileFd, _o: u64, _l: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _a: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn send_to(_fd: std.os.Fd, _a: std.sys.SocketAddr, _b: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _m: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.transport.Response fails { viz.transport.Error } {
+    assert(frames.len() == 1)
+    let framer = viz.transport.StreamFramer.new()
+    framer.push_bytes(frames[0].view_of())
+    let .Some(res) = framer.next_response()? else { fail .Malformed }
+    assert(framer.buffered_len() == 0)
+    res
+}
+
+priv fn fedrt_roundtrip(
+    mut bridge: StdioServerLoop,
+    mut rt: Runtime,
+    move req: viz.transport.Request,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    let raw = encode_stdio_request(move req)?
+    let out = bridge.serve_stdio_frame(mut rt, raw.view_of(), now)?
+    fedrt_decode_one(out)?
+}
+
+// Machine-scoped multi-machine client view mirroring composite (Machine, Target) isolation,
+// partition hiding, missed_machines reporting, strict no-fallback routing, and reconnect catch-up.
+@derive(Copy, Eq)
+priv enum fedrt_PeerState { Online, Partitioned, Incompatible }
+
+priv struct fedrt_PeerView {
+    priv machine: viz.contract.Machine
+    priv store_id: Option<viz.contract.StoreId> = .None
+    priv state: fedrt_PeerState = .Online
+    priv snapshot: viz.contract.Snapshot
+    priv next_seq: u64 = 1u64
+}
+
+priv struct fedrt_FedView {
+    priv peers: Map<viz.contract.Machine, fedrt_PeerView> = Map.new()
+}
+
+priv fn fedrt_FedView.new() -> fedrt_FedView { fedrt_FedView {} }
+
+priv fn fedrt_FedView.register(mut v: fedrt_FedView, machine: viz.contract.Machine) {
+    v.peers.insert(machine, fedrt_PeerView { machine, snapshot: viz.contract.Snapshot { machine } })
+}
+
+priv fn fedrt_FedView.attach_and_observe(
+    mut v: fedrt_FedView,
+    machine: viz.contract.Machine,
+    store_id: viz.contract.StoreId,
+    snap: viz.contract.Snapshot,
+) -> u64 {
+    let caught_up: u64 = 0u64
+    let _ = v.peers.modify(machine) { mut p =>
+        let prev = p.snapshot.revision.value
+        if snap.revision.value > prev { caught_up = snap.revision.value - prev }
+        p.store_id = .Some(store_id)
+        p.snapshot = snap.clone()
+        p.state = .Online
+    }
+    caught_up
+}
+
+priv fn fedrt_FedView.partition(mut v: fedrt_FedView, machine: viz.contract.Machine) {
+    let _ = v.peers.modify(machine) { mut p => p.state = .Partitioned }
+}
+
+priv fn fedrt_FedView.mark_incompatible(mut v: fedrt_FedView, machine: viz.contract.Machine) {
+    let _ = v.peers.modify(machine) { mut p => p.state = .Incompatible }
+}
+
+priv fn fedrt_FedView.visible_threads(v: fedrt_FedView) -> Vec<(viz.contract.Machine, viz.contract.Conversation)> {
+    let out: Vec<(viz.contract.Machine, viz.contract.Conversation)> = []
+    for m in v.peers.keys_view() {
+        let .Some(p) = v.peers.get_view(m) else { continue }
+        if p.state != .Online { continue }
+        for conv in p.snapshot.catalog.threads { out.push((m, conv.clone())) }
+    }
+    out
+}
+
+priv fn fedrt_FedView.route_send(
+    mut v: fedrt_FedView,
+    machine: viz.contract.Machine,
+    target: viz.contract.Target,
+    prompt: str,
+) -> Option<viz.contract.Command> {
+    let .Some(p) = v.peers.get_view(machine) else { return .None }
+    if p.state != .Online { return .None }
+    let seq: u64 = 0u64
+    let _ = v.peers.modify(machine) { mut peer =>
+        seq = peer.next_seq
+        peer.next_seq += 1u64
+    }
+    .Some(fedrt_cmd(machine, 50u64 + machine.value, seq, target, .Send(prompt.clone())))
+}
+
+priv fn fedrt_FedView.merge_search(
+    v: fedrt_FedView,
+    pages: [(viz.contract.Machine, viz.contract.Page)],
+) -> (Vec<(viz.contract.Machine, viz.contract.Entry)>, Vec<viz.contract.Machine>) {
+    let hits: Vec<(viz.contract.Machine, viz.contract.Entry)> = []
+    let missed: Vec<viz.contract.Machine> = []
+    for m in v.peers.keys_view() {
+        if v.peers.get_view(m) is .Some(p) && p.state != .Online { missed.push(m) }
+    }
+    missed.sort()
+    for (m, page) in pages {
+        if v.peers.get_view(m) is .Some(p) && p.state == .Online {
+            for e in page.entries { hits.push((m, e.clone())) }
+        }
+    }
+    (hits, missed)
+}
+
+test "fedrt: [machines.*] TOML parses valid peers and rejects duplicate IDs, names, and SSH injection" {
+    let valid_toml = """
+[machines.arm_node]
+id = 3
+host = "[::1]"
+port = "2222"
+
+[machines.gpu-box]
+id = 2
+host = "gpu-01.prod.internal"
+user = "deploy"
+port = 2200
+identity_file = "/etc/viz/id_ed25519"
+remote_bin = "/usr/local/bin/viz"
+remote_args = ["server", "stdio", "--state", "/var/lib/viz"]
+
+[machines.gpu-box.ssh_options]
+ConnectTimeout = "10"
+IdentitiesOnly = "yes"
+"""
+    let parsed = parse_machines_toml(valid_toml)?
+    assert(parsed.len() == 2)
+    assert(parsed[0].id == FEDRT_M2 && parsed[0].name == "gpu-box")
+    assert(parsed[0].default_remote_bin == "/usr/local/bin/viz")
+    assert(parsed[0].ssh.destination() == "deploy@gpu-01.prod.internal")
+    assert(parsed[0].ssh.port == .Some(viz.transport.SshPort { value: 2200u16 }))
+    let gpu_cmd = parsed[0].ssh_command()?
+    assert(gpu_cmd.program == "ssh" && gpu_cmd.args.contains("--") && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
+
+    assert(parsed[1].id == viz.contract.Machine { value: 3u64 } && parsed[1].name == "arm_node")
+    assert(parsed[1].default_remote_bin == "viz")
+    assert(parsed[1].ssh.remote_bin == "viz")
+    assert(parsed[1].ssh.remote_args == ["server", "stdio"])
+    assert(parsed[1].ssh.port == .Some(viz.transport.SshPort { value: 2222u16 }))
+
+    // Missing [machines] table yields an empty list cleanly.
+    assert(parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())
+
+    // Duplicate Machine ID rejected with offending peer names.
+    let dup_id = """
+[machines.alpha]
+id = 2
+host = "a.example.com"
+[machines.beta]
+id = 2
+host = "b.example.com"
+"""
+    assert((try parse_machines_toml(dup_id)) == .Err(.DuplicateMachineId { id: FEDRT_M2, first: "alpha", second: "beta" }))
+
+    // Duplicate name (case-insensitive) and zero/negative IDs rejected.
+    let dup_name = """
+[machines.GpuBox]
+id = 2
+host = "a.example.com"
+[machines.gpubox]
+id = 3
+host = "b.example.com"
+"""
+    assert((try parse_machines_toml(dup_name)) == .Err(.DuplicateName("gpubox")))
+    assert((try parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\n")) == .Err(.InvalidMachineId { name: "zero", raw: 0 }))
+    assert((try parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) == .Err(.InvalidName("-bad")))
+
+    // SSH option injection across host, user, port, identity_file, ssh_options, and remote_bin.
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidHost }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidUser }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"-22\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidPort }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidPort }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidOption }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidRemoteCommand }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidOption }))
+    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownField { name: "m", field: "unknown_key" }))
+
+    // File loading via MemFs.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/viz")?
+        std.sys.write_text("/etc/viz/machines.toml", valid_toml)?
+        let loaded = load_machines_config("/etc/viz/machines.toml")?
+        assert(loaded == parsed)
+    }
+}
+
+@tag("host")
+test "fedrt: StdioServerLoop serves Hello, Subscribe, Submit, Next, History, Blobs, partial/coalesced frames, and run_stdio" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-fedstdio-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("m1.db")?
+        let sock = dir.join("m1.sock")?
+        let blobs = dir.join("blobs")?
+
+        let lock = StoreLock.acquire(db)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+            let rt = Runtime.open(lock, sock, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs))?
+            defer { let _ = try rt.close() }
+
+            // 1. Out-of-order request before Hello is rejected and closes the session.
+            let bad_order = StdioServerLoop.new()
+            let sub_bytes = encode_stdio_request(.Subscribe)?
+            let got_ooo = try {
+                let _ = bad_order.serve_stdio_frame(mut rt, sub_bytes.view_of(), fedrt_ts(1))?
+                false
+            } catch {
+                viz.transport.Error.OutOfOrder => true
+                _ => ?
+            }
+            assert(got_ooo)
+            assert(bad_order.is_closed() && !bad_order.is_ready())
+
+            // 2. Partial byte-by-byte Hello + coalesced (Subscribe + Submit) frames.
+            let bridge = StdioServerLoop.new()
+            let hello_raw = encode_stdio_request(.Hello(viz.transport.VERSION))?
+            let split = hello_raw.len() / 2u64
+            let partial = bridge.serve_stdio_frame(mut rt, hello_raw.slice(0u64, split).view_of(), fedrt_ts(10))?
+            assert(partial.is_empty() && bridge.buffered_len() == split)
+            let welcome_frames = bridge.serve_stdio_frame(mut rt, hello_raw.slice(split, hello_raw.len()).view_of(), fedrt_ts(10))?
+            let welcome = fedrt_decode_one(welcome_frames)?
+            let (m_id, store_id) = viz.transport.check_welcome(welcome, .None)?
+            assert(m_id == FEDRT_M1 && bridge.is_ready())
+
+            // Coalesced Subscribe + StartThread + Send in a single buffer.
+            let coalesced: Vec<u8> = []
+            for b in encode_stdio_request(.Subscribe)? { coalesced.push(b) }
+            for b in encode_stdio_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
+            for b in encode_stdio_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("hello over stdio"))))? { coalesced.push(b) }
+            let batch_out = bridge.serve_stdio_frame(mut rt, coalesced.view_of(), fedrt_ts(11))?
+            assert(batch_out.len() == 3)
+            let rf = viz.transport.StreamFramer.new()
+            for frame in batch_out { rf.push_bytes(frame.view_of()) }
+            assert(rf.next_response()? is .Some(.Snapshot(_)))
+            assert(rf.next_response()? is .Some(.Reply(viz.contract.Reply { result: .Accepted(_), .. })))
+            assert(rf.next_response()? is .Some(.Reply(viz.contract.Reply { result: .Accepted(_), .. })))
+
+            // 3. Next catches up to new revision, then returns Idle when current.
+            let next_1 = fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))?
+            assert(next_1 is .Snapshot(_) | .Event(_))
+            assert(fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))? == .Idle)
+
+            // 4. Read (History/search) finds the submitted prompt.
+            let q = viz.contract.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.contract.Cursor { value: 0u64 }, limit: 10u64, term: "stdio" }
+            let .Page(page) = fedrt_roundtrip(mut bridge, mut rt, .Read(q), fedrt_ts(13))? else { assert(false); return }
+            assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over stdio"))
+
+            // 5. PutBlob -> GetBlob -> CleanupBlobs over stdio framing.
+            let payload = std.bytes.of_str("stdio blob bytes")
+            let .BlobStored(info) = fedrt_roundtrip(mut bridge, mut rt, .PutBlob { bytes: payload.clone(), filename: "note.txt", mime: .None }, fedrt_ts(20))? else { assert(false); return }
+            let .BlobData { info: got_info, bytes: got_bytes } = fedrt_roundtrip(mut bridge, mut rt, .GetBlob(info.digest.clone()), fedrt_ts(21))? else { assert(false); return }
+            assert(got_info == info && got_bytes == payload)
+            let .BlobsCleaned { removed, retained } = fedrt_roundtrip(mut bridge, mut rt, .CleanupBlobs { retention_ns: 0u64 }, fedrt_ts(30))? else { assert(false); return }
+            assert(removed == 1u64 && retained == 0u64)
+
+            // 6. Live run_stdio driven deterministically through std.sys.Stdio.Capture.
+            provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+                let wire_in: Vec<u8> = []
+                for b in encode_stdio_request(.Hello(viz.transport.VERSION))? { wire_in.push(b) }
+                for b in encode_stdio_request(.Subscribe)? { wire_in.push(b) }
+                std.sys.Stdio.Capture.feed(wire_in.view_of())
+                let live_loop = StdioServerLoop.new()
+                live_loop.run_stdio(mut rt)?
+                assert(live_loop.is_closed())
+                let out_bytes = std.sys.Stdio.Capture.stdout_bytes()
+                let cf = viz.transport.StreamFramer.new()
+                cf.push_bytes(out_bytes.view_of())
+                let .Some(w) = cf.next_response()? else { assert(false); return }
+                let (wm, ws) = viz.transport.check_welcome(w, .Some(store_id))?
+                assert(wm == FEDRT_M1 && ws == store_id)
+                let .Some(.Snapshot(snap)) = cf.next_response()? else { assert(false); return }
+                assert(snap.catalog.threads.len() == 1 && snap.catalog.threads[0].title == "Stdio One")
+            }
+        }
+    }
+}
+
+@tag("host")
+test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive partition, catch up, and reject bad WireVersion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-fed2m-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db1 = dir.join("m1.db")?
+        let sock1 = dir.join("m1.sock")?
+        let blobs1 = dir.join("b1")?
+        let db2 = dir.join("m2.db")?
+        let sock2 = dir.join("m2.sock")?
+        let blobs2 = dir.join("b2")?
+
+        let fed = fedrt_FedView.new()
+        fed.register(FEDRT_M1)
+        fed.register(FEDRT_M2)
+
+        let store1 = viz.contract.StoreId { value: 0u64 }
+        let store2 = viz.contract.StoreId { value: 0u64 }
+        let m1_rev_before_remote = viz.contract.Revision { value: 0u64 }
+        let m2_rev_before_partition = viz.contract.Revision { value: 0u64 }
+
+        // Phase 1: Boot Machine 1 and Machine 2 independently; both create Project 1, Thread 1.
+        {
+            let lock1 = StoreLock.acquire(db1)?
+            defer StoreLock.release(move lock1)
+            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                defer { let _ = try rt1.close() }
+                let b1 = StdioServerLoop.new()
+                let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
+                assert(m == FEDRT_M1)
+                store1 = s
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Local Thread One", .None))), fedrt_ts(2))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("shared-token local-m1"))), fedrt_ts(3))?
+                let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(4))? else { assert(false); return }
+                m1_rev_before_remote = snap1.revision
+                let _ = fed.attach_and_observe(FEDRT_M1, store1, snap1)
+            }
+        }
+        {
+            let lock2 = StoreLock.acquire(db2)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                defer { let _ = try rt2.close() }
+                let b2 = StdioServerLoop.new()
+                let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
+                assert(m == FEDRT_M2)
+                store2 = s
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Remote Thread One", .None))), fedrt_ts(2))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 2u64, FEDRT_T1, .Send("shared-token remote-m2"))), fedrt_ts(3))?
+                // Route a remote command specifically to Machine 2 Thread 1.
+                let .Some(remote_cmd) = fed.route_send(FEDRT_M2, FEDRT_T1, "remote-only-command") else { assert(false); return }
+                assert(remote_cmd.machine == FEDRT_M2 && remote_cmd.target == FEDRT_T1)
+                let .Reply(rep) = fedrt_roundtrip(mut b2, mut rt2, .Submit(remote_cmd), fedrt_ts(4))? else { assert(false); return }
+                assert(rep.result is .Accepted(_))
+                let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(5))? else { assert(false); return }
+                m2_rev_before_partition = snap2.revision
+                let _ = fed.attach_and_observe(FEDRT_M2, store2, snap2)
+            }
+        }
+
+        // Both machines have Project 1, Thread 1; verify strict separation and zero collision.
+        let both_threads = fed.visible_threads()
+        assert(both_threads.len() == 2)
+        // Machine 1 rejects any command stamped with Machine 2 (server-side machine guard too!).
+        {
+            let lock1 = StoreLock.acquire(db1)?
+            defer StoreLock.release(move lock1)
+            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                defer { let _ = try rt1.close() }
+                assert(rt1.snapshot_view().revision == m1_rev_before_remote)
+                let b1 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(6))?
+                let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send("must-not-hit-m1"))
+                let .Reply(refused) = fedrt_roundtrip(mut b1, mut rt1, .Submit(wrong), fedrt_ts(6))? else { assert(false); return }
+                assert(refused.result == .Refused(.WrongMachine))
+                assert(rt1.snapshot_view().revision == m1_rev_before_remote)
+            }
+        }
+
+        // Phase 2: Partition Machine 2 -> M2 threads hide, remote route refuses, M1 keeps working, search reports missed M2.
+        fed.partition(FEDRT_M2)
+        let vis_part = fed.visible_threads()
+        assert(vis_part.len() == 1 && vis_part[0].0 == FEDRT_M1)
+        assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-while-partitioned").is_none())
+
+        let m1_search_page = viz.contract.Page { revision: viz.contract.Revision { value: 0u64 } }
+        {
+            let lock1 = StoreLock.acquire(db1)?
+            defer StoreLock.release(move lock1)
+            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                defer { let _ = try rt1.close() }
+                let b1 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(10))?
+                let .Some(local_cmd) = fed.route_send(FEDRT_M1, FEDRT_T1, "shared-token local-during-partition") else { assert(false); return }
+                let .Reply(ok_local) = fedrt_roundtrip(mut b1, mut rt1, .Submit(local_cmd), fedrt_ts(11))? else { assert(false); return }
+                assert(ok_local.result is .Accepted(_))
+                let q = viz.contract.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.contract.Cursor { value: 0u64 }, limit: 10u64, term: "shared-token" }
+                let .Page(p1) = fedrt_roundtrip(mut b1, mut rt1, .Read(q), fedrt_ts(12))? else { assert(false); return }
+                m1_search_page = p1
+                let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(12))? else { assert(false); return }
+                let _ = fed.attach_and_observe(FEDRT_M1, store1, snap1)
+            }
+        }
+        let (hits, missed) = fed.merge_search([(FEDRT_M1, m1_search_page)])
+        assert(missed == [FEDRT_M2])
+        assert(!hits.is_empty())
+        for (hm, _) in hits { assert(hm == FEDRT_M1) }
+
+        // Meanwhile Machine 2 advances server-side while partitioned (authoritative remote work).
+        {
+            let lock2 = StoreLock.acquire(db2)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                defer { let _ = try rt2.close() }
+                let b2 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send("missed-rev-while-partitioned"))), fedrt_ts(16))?
+                assert(rt2.snapshot_view().revision.value > m2_rev_before_partition.value)
+            }
+        }
+
+        // Phase 3: Reconnect Machine 2 -> authoritative snapshot catches up missed revisions cleanly.
+        let m2_rev_after_reconnect = viz.contract.Revision { value: 0u64 }
+        {
+            let lock2 = StoreLock.acquire(db2)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                defer { let _ = try rt2.close() }
+                let b2 = StdioServerLoop.new()
+                let (rm, rs) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(20))?, .Some(store2))?
+                assert(rm == FEDRT_M2 && rs == store2)
+                let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(21))? else { assert(false); return }
+                m2_rev_after_reconnect = snap2.revision
+                let caught_up = fed.attach_and_observe(FEDRT_M2, store2, snap2)
+                assert(caught_up >= 1u64)
+            }
+        }
+        assert(fed.visible_threads().len() == 2)
+
+        // Phase 4: Incompatible WireVersion handshake rejected cleanly without corrupting state.
+        {
+            let lock2 = StoreLock.acquire(db2)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
+                defer { let _ = try rt2.close() }
+                let bad_bridge = StdioServerLoop.new()
+                let bad_ver = viz.transport.WireVersion { value: viz.transport.VERSION.value + 7u64 }
+                let res = fedrt_roundtrip(mut bad_bridge, mut rt2, .Hello(bad_ver), fedrt_ts(30))?
+                assert(res == .Incompatible)
+                assert((try viz.transport.check_welcome(res, .Some(store2))) == .Err(.Incompatible))
+                assert(bad_bridge.is_closed() && bad_bridge.is_incompatible() && !bad_bridge.is_ready())
+                let got_closed = try {
+                    let _ = bad_bridge.serve_stdio_frame(mut rt2, encode_stdio_request(.Subscribe)?.view_of(), fedrt_ts(31))?
+                    false
+                } catch {
+                    viz.transport.Error.Closed => true
+                    _ => ?
+                }
+                assert(got_closed)
+                assert(rt2.snapshot_view().revision == m2_rev_after_reconnect)
+                fed.mark_incompatible(FEDRT_M2)
+            }
+        }
+        assert(fed.visible_threads().len() == 1 && fed.visible_threads()[0].0 == FEDRT_M1)
+        assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-incompatible").is_none())
+    }
+}
+
+@tag("host")
+test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, and lost Adoption ack with single owner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-fedxfer-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db1 = dir.join("m1.db")?
+        let sock1 = dir.join("m1.sock")?
+        let blobs1 = dir.join("b1")?
+        let db2 = dir.join("m2.db")?
+        let sock2 = dir.join("m2.sock")?
+        let blobs2 = dir.join("b2")?
+        let src_ws = dir.join("src-ws")?
+        let dst_ws = dir.join("dst-ws")?
+
+        std.sys.Fs.make_dir_all("${src_ws}/src")?
+        let dirty_bytes = std.bytes.of_str("pub fn migrated() -> u64 { 2026 }\n")
+        std.sys.Fs.write("${src_ws}/src/migrated.blood", dirty_bytes)?
+
+        // Prepare source thread on Machine 1.
+        {
+            let lock1 = StoreLock.acquire(db1)?
+            defer StoreLock.release(move lock1)
+            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                defer { let _ = try rt1.close() }
+                let b1 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(2))?
+                let send_cmd = fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("work before move"))
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(send_cmd.clone()), fedrt_ts(3))?
+                // Complete the turn so source Thread 1 has finished history and is idle for safe move.
+                let _ = rt1.attempt(send_cmd.id)?
+                let owner = viz.server.Finished { machine: FEDRT_M1, target: FEDRT_T1, id: send_cmd.id }
+                rt1.progress(owner, .Started, fedrt_ts(4))?
+                rt1.progress(owner, .Chunk("done before move"), fedrt_ts(4))?
+                rt1.progress(owner, .Completed, fedrt_ts(5))?
+            }
+        }
+
+        let meta = BundleMetadata {
+            transfer_id: "xfer-m1-to-m2-001",
+            source_machine: FEDRT_M1.value,
+            source_project: 1u64,
+            source_thread: 1u64,
+            dest_machine: FEDRT_M2.value,
+            harness: "claude",
+            local_commits: ["abc1234"],
+            dirty_files: ["src/migrated.blood"],
+            timers: [BundleTimerRecord {
+                id: 1u64, kind: "once", name: "", cron: "", tz: "UTC",
+                prompt: "verify after move", due_at: 9_000_000_000u64, next_due: 9_000_000_000u64,
+            }],
+        }
+        let limits = BundleLimits.default()
+        let packed = pack_transfer_bundle(src_ws, meta, ["src/migrated.blood"], limits)?
+        // Oversized bundle rejected cleanly at pack time as well.
+        let tiny_limits = BundleLimits { max_total_bytes: 64u64, max_files: 8u64 }
+        assert((try pack_transfer_bundle(src_ws, meta, ["src/migrated.blood"], tiny_limits)) is .Err(.TooLarge { .. }))
+
+        let manifest = packed.to_transfer_manifest()?
+        let tid = manifest.id.clone()
+        let src_loc = manifest.source
+        let coord = viz.server.TransferCoordinator.new()
+
+        // Unsafe moves refused with zero coordinator state mutation (source intact).
+        assert((try coord.initiate_move(manifest.clone(), true, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.ActiveWork))
+        assert((try coord.initiate_move(manifest.clone(), false, .Thread, ["codex"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.MissingHarness("claude")))
+        assert((try coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], 16u64, fedrt_ts(10))) is .Err(.PayloadTooLarge { .. }))
+        assert((try coord.initiate_move(manifest.clone(), false, .Lead, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.LeadProtected))
+        assert((try coord.initiate_move(manifest.clone(), false, .Bot, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.BotProtected))
+        assert(coord.transfer_count() == 0u64 && !coord.is_source_archived(src_loc))
+
+        // 1. Prepared + simulated crash/retry with same TransferId.
+        let r_prep = coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(11))?
+        assert(r_prep.stage == .Prepared)
+        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(12))? == r_prep)
+        assert((try coord.archive_source_after_adoption(tid, fedrt_ts(12))) == .Err(.NotAdoptedYet))
+
+        // 2. PayloadStaged + simulated crash/retry with same TransferId.
+        let r_staged = coord.mark_payload_staged(tid, fedrt_ts(13))?
+        assert(r_staged.stage == .PayloadStaged)
+        assert(coord.mark_payload_staged(tid, fedrt_ts(14))? == r_staged)
+        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(14))?.stage == .PayloadStaged)
+        assert((try coord.archive_source_after_adoption(tid, fedrt_ts(14))) == .Err(.NotAdoptedYet))
+
+        // 3. Unpack bundle on Machine 2 and adopt destination thread via StdioServerLoop.
+        let unpacked = unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, dst_ws, limits)?
+        assert(unpacked == packed.metadata)
+        assert(std.sys.Fs.read("${dst_ws}/src/migrated.blood")? == dirty_bytes)
+
+        let dest_target = FEDRT_T1
+        {
+            let lock2 = StoreLock.acquire(db2)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
+                defer { let _ = try rt2.close() }
+                let b2 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
+                let .Reply(rep) = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(15))? else { assert(false); return }
+                assert(rep.result is .Accepted(_))
+                if rep.allocated is .Some(t) { dest_target = t }
+                assert(!rt2.snapshot_view().catalog.threads[0].archived)
+            }
+        }
+
+        let r_adopted = coord.adopt_at_destination(tid, FEDRT_M2, dest_target, fedrt_ts(16))?
+        assert(r_adopted.stage == .Adopted)
+        let dest_loc = viz.server.RemoteLocation { machine: FEDRT_M2, target: dest_target }
+        assert(coord.destination_owner(tid) == .Some(dest_loc))
+
+        // 4. Simulate lost confirmation after Adopted -> retries with same TransferId are idempotent,
+        //    rival target/machine adoption and abort are refused, and source is NOT archived yet.
+        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(17))?.stage == .Adopted)
+        assert(coord.mark_payload_staged(tid, fedrt_ts(17))?.stage == .Adopted)
+        assert(coord.adopt_at_destination(tid, FEDRT_M2, dest_target, fedrt_ts(17))? == r_adopted)
+        let rival_target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 9u64 } }
+        assert((try coord.adopt_at_destination(tid, FEDRT_M2, rival_target, fedrt_ts(17))) == .Err(.AlreadyOwnedByOther(FEDRT_M2)))
+        assert((try coord.abort_before_adoption(tid, fedrt_ts(17))) == .Err(.AlreadyOwnedByOther(FEDRT_M2)))
+        assert(!coord.is_source_archived(src_loc))
+
+        // 5. Durable adoption confirmed -> archive source on Machine 1 and record forwarding pointer.
+        let r_done = coord.archive_source_after_adoption(tid, fedrt_ts(18))?
+        assert(r_done.stage == .SourceArchived)
+        assert(coord.archive_source_after_adoption(tid, fedrt_ts(19))? == r_done)
+        assert(coord.is_source_archived(src_loc))
+        assert(coord.lookup_forwarding(src_loc) == .Some(dest_loc))
+        assert(coord.destination_owner(tid) == .Some(dest_loc))
+
+        {
+            let lock1 = StoreLock.acquire(db1)?
+            defer StoreLock.release(move lock1)
+            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1))?
+                defer { let _ = try rt1.close() }
+                let b1 = StdioServerLoop.new()
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(20))?
+                let .Reply(arch) = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 3u64, FEDRT_T1, .Archive)), fedrt_ts(20))? else { assert(false); return }
+                assert(arch.result is .Accepted(_))
+                assert(rt1.snapshot_view().catalog.threads[0].archived)
+            }
+        }
+
+        // Coordinator snapshot survives restart hydration with single owner + forwarding pointer intact.
+        let hydrated = viz.server.hydrate_transfers(coord.export())?
+        assert(hydrated.destination_owner(tid) == .Some(dest_loc))
+        assert(hydrated.lookup_forwarding(src_loc) == .Some(dest_loc))
+        assert(hydrated.is_source_archived(src_loc))
+    }
+}
