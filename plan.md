@@ -5,7 +5,7 @@ return from a second client, recover after a disconnect and delegate work across
 the same client library the interfaces use. Only after the server and client pass that test across the full
 feature set do we start the TUI. Desktop follows review of the TUI MVP.
 
-**Current status** — Phase 0 and Phase 1 (0a, 0b, 1a–1d) are complete. Start at **2a**. Every command named
+**Current status** — Phase 0, Phase 1 (0a, 0b, 1a–1d) and Phase 2 row 2a are complete. Start at **2b**. Every command named
 `just …` below describes a deliverable unless explicitly marked current. The [research and experiments](plan-evidence.md)
 are evidence from the old project and scratch workspaces.
 
