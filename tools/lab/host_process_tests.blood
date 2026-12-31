@@ -1,0 +1,1378 @@
+namespace lab
+
+priv layer ProcHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+}
+
+priv struct ProcCtx {
+    priv viz_bin: str
+    priv agent_bin: str
+    priv root: str
+    priv state: str
+    priv config: str
+    priv sock: str
+    priv env: Vec<str>
+}
+
+priv linear struct ProcServer {
+    priv child: std.sys.IoChild
+}
+
+priv linear struct ProcStream {
+    priv child: std.sys.IoChild
+}
+
+@derive(sql.Row)
+priv struct ProcSessionRow {
+    priv session_id: str
+}
+
+priv fn proc_bash() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(b) = std.sys.which("bash", .BinaryOnly) else {
+        fail std.sys.io(.NotFound, "bash")
+    }
+    b
+}
+
+priv fn proc_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn proc_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn proc_make_ctx(root: str) -> ProcCtx needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
+    let agent_bin = std.sys.Fs.resolve("target/bin/scripted-agent")?
+    assert(std.sys.Fs.exists(viz_bin)?)
+    assert(std.sys.Fs.exists(agent_bin)?)
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let state = std.path.join(root, "private")
+    let config = std.path.join(root, "config.toml")
+    let sock = std.path.join(state, "viz.sock")
+    let xdg_state = std.path.join(root, "state")
+    let xdg_config = std.path.join(root, "config")
+    let env: Vec<str> = [
+        "HOME=$root",
+        "PATH=$path_var",
+        "VIZ_STATE=$state",
+        "VIZ_CONFIG=$config",
+        "XDG_STATE_HOME=$xdg_state",
+        "XDG_CONFIG_HOME=$xdg_config",
+    ]
+    ProcCtx { viz_bin, agent_bin, root: root.clone(), state, config, sock, env }
+}
+
+priv fn proc_build_cmd(ctx: ProcCtx, args: [str], cwd: str = "", extra_env: [(str, str)] = []) -> std.sys.Command {
+    let cmd = std.sys.command(ctx.viz_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = if cwd.is_empty() { ctx.root.clone() } else { cwd.clone() }
+    let env = ctx.env.clone()
+    for (k, v) in extra_env { env.push("$k=$v") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = std.time.seconds(5).ns.to_u64()
+    cmd
+}
+
+priv fn proc_run_raw(ctx: ProcCtx, args: [str], cwd: str = "", extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = proc_build_cmd(ctx, args, cwd, extra_env)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn proc_run_stdin_raw(ctx: ProcCtx, args: [str], stdin_text: str, extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = proc_build_cmd(ctx, args, "", extra_env)
+    let ready = {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        errdefer child.abort()
+        child.write_all(std.bytes.of_str(stdin_text).view_of())?
+        child.close_stdin()
+        child
+    }
+    ready.close()?
+}
+
+priv fn proc_cli_expect(ctx: ProcCtx, args: [str], status: u8 = 0, cwd: str = "", extra_env: [(str, str)] = []) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_run_raw(ctx, args, cwd, extra_env)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: status })
+    if status != 0 {
+        assert(out.stdout.is_empty())
+        assert(!out.stderr.is_empty())
+    } else {
+        assert(out.stderr.is_empty())
+    }
+    out.stdout
+}
+
+priv fn proc_cli(ctx: ProcCtx, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    proc_cli_expect(ctx, args, 0)?
+}
+
+priv fn proc_cli_stdin(ctx: ProcCtx, args: [str], stdin_text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_run_stdin_raw(ctx, args, stdin_text)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    assert(out.stderr.is_empty())
+    out.stdout
+}
+
+priv fn proc_json_val(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(text)?
+}
+
+priv fn proc_confirm_delete(ctx: ProcCtx, kind: str, key: str, status: u8 = 0) needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let preview = proc_cli(ctx, [kind.clone(), "delete", key.clone(), "--json"])?
+    let token = std.json.Cursor.new(preview).field("confirm")?.as_str()?
+    let _ = proc_cli_expect(ctx, [kind.clone(), "delete", key.clone(), "--confirm", token], status)?
+}
+
+priv fn proc_alive(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+priv fn proc_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    while !std.sys.Fs.exists(sock)? {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_dead(pid: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    while proc_alive(pid) {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "worker pid $pid") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_show_contains(ctx: ProcCtx, thread: str, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        let shown = proc_cli(ctx, ["show", thread.clone()])?
+        if shown.contains(needle) { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "show $thread contains $needle") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_queue_len(ctx: ProcCtx, thread: str, expected: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    while proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["queue", "list", thread.clone(), "--json"])?))? != expected {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "queue len $expected on $thread") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_cancellable_tool(ctx: ProcCtx, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        let snap = proc_cli(ctx, ["tasks", thread.clone(), "--json"])?
+        let tc = std.json.Cursor.new(snap).field("tasks")?
+        while tc.next_elem()? is .Some(el) {
+            if el.field("id")?.as_str()? == tool_id && el.field("cancellable")?.as_bool()? {
+                return
+            }
+        }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "cancellable tool $tool_id") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_bg_notice(ctx: ProcCtx, thread: str, title: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        let snap = proc_cli(ctx, ["tasks", thread.clone(), "--json"])?
+        let nc = std.json.Cursor.new(snap).field("notices")?
+        while nc.next_elem()? is .Some(el) {
+            if el.field("title")?.as_str()? == title && el.field("background")?.as_bool()? {
+                return
+            }
+        }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "background notice $title") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_read_lines(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(root, rel)
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { out.push(move trimmed) }
+    }
+    out
+}
+
+priv fn proc_read_pids(root: str, rel: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for line in proc_read_lines(root, rel)? {
+        out.push(std.num.parse_u64(line)?)
+    }
+    out
+}
+
+priv fn proc_read_launches(root: str) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<(str, u64)> = []
+    for line in proc_read_lines(root, "launches")? {
+        let parts = line.split(" ")
+        assert(parts.len() == 2)
+        out.push((parts[0].clone(), std.num.parse_u64(parts[1])?))
+    }
+    out
+}
+
+priv fn proc_start_server(ctx: ProcCtx) -> ProcServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = proc_build_cmd(ctx, ["server", "run"])
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    proc_wait_sock(ctx.sock)?
+    ProcServer { child }
+}
+
+priv fn proc_abort_server(move server: ProcServer) needs { std.sys.Process } {
+    let ProcServer { child } = move server
+    child.abort()
+}
+
+priv fn proc_shutdown_server(move server: ProcServer, ctx: ProcCtx, pid_file: str = "children") needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let ProcServer { child } = move server
+    let pid = child.pid().to_u64()
+    let _ = try std.sys.Process.kill(pid, std.sys.Signal.Term.number())
+    let waited = child.wait_within(std.time.seconds(5).ns.to_u64()) catch {
+        _ => {
+            child.abort()
+            fail std.sys.io(.TimedOut, "server shutdown")
+        }
+    }
+    let .Some(exit) = waited else {
+        child.abort()
+        fail std.sys.io(.TimedOut, "server shutdown")
+    }
+    let _ = child.wait()?
+    assert(exit == .Code { code: 0 })
+    if pid_file == "launches" {
+        for (_, cpid) in proc_read_launches(ctx.root)? {
+            assert(!proc_alive(cpid))
+        }
+    } else if !pid_file.is_empty() {
+        for cpid in proc_read_pids(ctx.root, pid_file)? {
+            assert(!proc_alive(cpid))
+        }
+    }
+    assert(!std.sys.Fs.exists(ctx.sock)?)
+}
+
+priv fn proc_follow(ctx: ProcCtx, thread: str, prompt: str = "hold", expected_prefix: str = "started") -> ProcStream needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let cmd = proc_build_cmd(ctx, ["send", thread.clone(), prompt.clone()])
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    while buf.len() < expected_prefix.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "streaming output from $thread") }
+        let n = child.read_stdout_within(mut buf, deadline - now)?
+        if n == 0 { fail std.sys.io(.Other { code: 0 }, "unexpected EOF waiting for $expected_prefix") }
+    }
+    let got = buf.to_str()?
+    assert(got == expected_prefix)
+    assert(child.try_wait()? is .None)
+    ProcStream { child }
+}
+
+priv fn proc_abort_stream(move stream: ProcStream) needs { std.sys.Process } {
+    let ProcStream { child } = move stream
+    child.abort()
+}
+
+priv fn proc_wait_stream_output(move stream: ProcStream) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let ProcStream { child } = move stream
+    let waited = child.wait_within(std.time.seconds(5).ns.to_u64()) catch {
+        _ => {
+            child.abort()
+            fail std.sys.io(.TimedOut, "stream exit")
+        }
+    }
+    if waited.is_none() {
+        child.abort()
+        fail std.sys.io(.TimedOut, "stream exit")
+    }
+    child.close()?
+}
+
+priv fn proc_wait_stream_code(move stream: ProcStream, expected: u8) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_wait_stream_output(move stream)?
+    assert(out.status == .Code { code: expected })
+}
+
+priv fn proc_json_count(arr_cur: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let cur = arr_cur
+    let n: u64 = 0
+    while cur.next_elem()? is .Some(_) { n += 1 }
+    n
+}
+
+priv fn proc_json_strs(arr_cur: std.json.Cursor, field: str = "") -> Vec<str> fails { std.json.Bad } {
+    let cur = arr_cur
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(el) {
+        if field.is_empty() {
+            out.push(el.as_str()?)
+        } else {
+            out.push(el.field(field)?.as_str()?)
+        }
+    }
+    out
+}
+
+priv fn proc_json_u64s(arr_cur: std.json.Cursor, field: str) -> Vec<u64> fails { std.json.Bad } {
+    let cur = arr_cur
+    let out: Vec<u64> = []
+    while cur.next_elem()? is .Some(el) {
+        out.push(el.field(field)?.as_u64()?)
+    }
+    out
+}
+
+priv fn proc_assert_json_eq(actual: str, expected: str) fails { std.json.Bad } {
+    assert(proc_json_val(actual)? == proc_json_val(expected)?)
+}
+
+// =========================================================================
+// Suites 1 & 2: CLI and ACP v1 + ACP v2 real-process checks
+// =========================================================================
+
+priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    let bash = proc_bash()?
+
+    let harness = std.path.join(ctx.root, "agent")
+    proc_write_exec(
+        harness,
+        "#!$bash\necho $$$$ >> \"$$HOME/children\"\npwd >> \"$$HOME/directories\"\necho \"$$VIZ_THREAD\" >> \"$$HOME/viz_threads\"\nexec \"${ctx.agent_bin}\"\n",
+    )?
+    let enc_harness = std.json.encode(harness)
+    proc_write_text(ctx.config, "harness = $enc_harness\nacp_version = $version\n")?
+
+    let old_dir = std.path.join(ctx.root, "old")
+    let new_dir = std.path.join(ctx.root, "new folder")
+    let source = std.path.join(old_dir, "keep.txt")
+    let transcript = ""
+    let before = ""
+    let project_json = ""
+    let surviving = ""
+    let run_id: u64 = 0
+
+    // --- Session 1: streaming, questions, queueing, SIGKILL, move, archive ---
+    let s1 = {
+        let server = proc_start_server(ctx)?
+        errdefer proc_abort_server(move server)
+
+        // Server-assigned IDs only (--id is removed).
+        assert(proc_cli(ctx, ["thread", "create"])? == "1\n")
+        let t1_json = proc_cli(ctx, ["thread", "show", "1", "--json"])?
+        assert(std.json.Cursor.new(t1_json).field("title")?.as_str()? == "Thread 1")
+        let _ = proc_cli_expect(ctx, ["thread", "create", "--id", "1"], 2)?
+        let _ = proc_cli_expect(ctx, ["show", "2"], 3)?
+        assert(proc_cli(ctx, ["thread", "create"])? == "2\n")
+
+        // discover-available-agents: child reports its actual handshake.
+        assert(proc_cli(ctx, ["send", "1", "protocol"])? == "started v$version new\n")
+        let pid: u64 = 0
+        let first_done = {
+            let first = proc_follow(ctx, "1")?
+            errdefer proc_abort_stream(move first)
+            let pids_1 = proc_read_pids(ctx.root, "children")?
+            assert(pids_1.len() == 1)
+            pid = pids_1[0]
+
+            // Thread 1 has not replied to its prompt; thread 2 can still stream and finish.
+            assert(proc_cli(ctx, ["send", "2", "hello"])? == "started hello\n")
+            let vt = proc_read_lines(ctx.root, "viz_threads")?
+            assert(vt.len() >= 2 && vt[0] == "1" && vt[1] == "2")
+
+            // follow-background-work: events emits tool call + advertised command + usage.
+            assert(proc_cli(ctx, ["send", "2", "events"])? == "started events\n")
+            let tasks_2 = proc_cli(ctx, ["tasks", "2", "--json"])?
+            let has_tool = false
+            let t_cur = std.json.Cursor.new(tasks_2).field("tasks")?
+            while t_cur.next_elem()? is .Some(el) {
+                if el.field("id")?.as_str()? == "tool" && el.field("status")?.as_str()? == "completed" {
+                    has_tool = true
+                }
+            }
+            assert(has_tool)
+            let has_help_cmd = false
+            let c_cur = std.json.Cursor.new(tasks_2).field("commands")?
+            while c_cur.next_elem()? is .Some(el) {
+                if el.field("name")?.as_str()? == "help" { has_help_cmd = true }
+            }
+            assert(has_help_cmd)
+
+            // resolve-slash-input: literal //help, viz /help, and colliding agent /help --command.
+            assert(proc_cli(ctx, ["send", "2", "//help"])? == "started /help\n")
+            let slash_viz_help = proc_cli(ctx, ["send", "2", "/help"])?
+            assert(slash_viz_help.contains("Usage: viz") && !slash_viz_help.contains("started"))
+            assert(proc_cli(ctx, ["send", "2", "/help", "--command"])? == "started /help\n")
+
+            // defer-a-question: permission exits 3 with runnable viz answer command;
+            // ordinary send text cannot approve it; questions --next finds thread 2; answer completes turn.
+            let perm_res = proc_run_raw(ctx, ["send", "2", "permission"])?
+            assert(!perm_res.timed_out && perm_res.status == .Code { code: 3 })
+            assert(perm_res.stderr.contains("viz answer 2 ") && perm_res.stderr.contains("--choose <yes|no>"))
+            let plain_attempt = proc_cli(ctx, ["send", "2", "yes"])?
+            assert(plain_attempt.contains("question pending; ordinary text cannot approve it"))
+            let blocked_next = proc_cli(ctx, ["questions", "--next", "--json"])?
+            let bn_cur = std.json.Cursor.new(blocked_next)
+            assert(bn_cur.field("thread")?.as_u64()? == 2)
+            assert(proc_json_count(bn_cur.field("questions")?)? == 1)
+            let perm_q0 = bn_cur.field("questions")?.index(0)?
+            let perm_qid = "${perm_q0.field("id")?.as_u64()?}"
+            assert(perm_q0.field("kind")?.as_str()? == "permission")
+
+            // Remove queued plain text so completing the permission turn doesn't auto-run it.
+            let taken_plain = proc_cli(ctx, ["queue", "take", "2", "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(taken_plain), "prompt")? == ["yes"])
+
+            // Invalid option refused cleanly (exit 3), valid --choose yes approves and completes turn.
+            let _ = proc_cli_expect(ctx, ["answer", "2", perm_qid.clone(), "--choose", "bogus"], 3)?
+            let _ = proc_cli(ctx, ["answer", "2", perm_qid.clone(), "--choose", "yes"])?
+            proc_show_contains(ctx, "2", "started yes\n[completed]")?
+            let _ = proc_cli_expect(ctx, ["answer", "2", perm_qid.clone(), "--decline"], 3)?
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["questions", "2", "--json"])?))? == 0)
+
+            // Form question: exits 3, answer with --field K=V completes with "started accept".
+            let form_res = proc_run_raw(ctx, ["send", "2", "form"])?
+            assert(!form_res.timed_out && form_res.status == .Code { code: 3 })
+            assert(form_res.stderr.contains("viz answer 2 ") && form_res.stderr.contains("--field"))
+            let form_qs = proc_cli(ctx, ["questions", "2", "--json"])?
+            let form_qid = "${std.json.Cursor.new(form_qs).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(ctx, ["answer", "2", form_qid, "--field", "name=ada"])?
+            proc_show_contains(ctx, "2", "started accept\n[completed]")?
+
+            // URL question: exits 3, decline completes with "started decline".
+            let url_res = proc_run_raw(ctx, ["send", "2", "url"])?
+            assert(!url_res.timed_out && url_res.status == .Code { code: 3 })
+            assert(url_res.stderr.contains("viz answer 2 ") && url_res.stderr.contains("--accept"))
+            let url_qs = proc_cli(ctx, ["questions", "2", "--json"])?
+            let url_qid = "${std.json.Cursor.new(url_qs).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(ctx, ["answer", "2", url_qid, "--decline"])?
+            proc_show_contains(ctx, "2", "started decline\n[completed]")?
+
+            let usage = proc_cli(ctx, ["usage", "--thread", "2", "--json"])?
+            let currencies = std.json.Cursor.new(usage).field("currencies")?
+            assert(proc_json_count(currencies)? == 1)
+            let cur0 = currencies.index(0)?
+            assert(cur0.field("currency")?.as_str()? == "USD")
+            assert(cur0.field("total")?.as_str()? == "0.2")
+            assert(cur0.field("counted_threads")?.as_u64()? == 1)
+
+            assert(!proc_cli(ctx, ["show", "2"])?.contains("private"))
+            assert(proc_cli(ctx, ["show", "1"])?.contains("[running]"))
+            let _ = proc_cli(ctx, ["stop", "1"])?
+            first
+        }
+        proc_wait_stream_code(move first_done, 5)?
+        assert(proc_cli(ctx, ["show", "1"])?.contains("[cancelled]"))
+        assert(proc_cli(ctx, ["send", "1", "again"])? == "started again\n")
+        assert(proc_alive(pid) && proc_read_pids(ctx.root, "children")?.len() == 2)
+        let _ = proc_cli_expect(ctx, ["stop", "1"], 3)?
+
+        // A vanished reader cannot cancel the job.
+        let reader = proc_follow(ctx, "1")?
+        proc_abort_stream(move reader)
+        assert(proc_cli(ctx, ["show", "1"])?.contains("[running]") && proc_alive(pid))
+        let _ = proc_cli(ctx, ["stop", "1"])?
+        proc_show_contains(ctx, "1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")?
+
+        // 12 KB prompt & 12 KB streaming reply prove the old 1 KB wall is gone.
+        let big_bytes = std.bytes.Bytes.with_capacity(12 * 1024)
+        for _ in 0u64..(12 * 1024) { big_bytes.push_byte(66u8) }
+        let big = big_bytes.to_str()?
+        let big_reply = proc_cli_stdin(ctx, ["send", "1", "-"], big)?
+        assert(big_reply == "started $big\n")
+        proc_show_contains(ctx, "1", "started $big\n[completed]")?
+
+        // Busy-thread send without steering queues visibly; stopping halts dispatch and preserves recovery.
+        let blocker_done = {
+            let blocker = proc_follow(ctx, "2")?
+            errdefer proc_abort_stream(move blocker)
+            let _ = proc_cli(ctx, ["send", "2", "detached", "--detach"])?
+            let queued_2 = proc_cli(ctx, ["queue", "list", "2", "--json"])?
+            let q2_cur = std.json.Cursor.new(queued_2)
+            assert(proc_json_count(q2_cur)? == 1)
+            assert(q2_cur.index(0)?.field("prompt")?.as_str()? == "detached")
+            assert(q2_cur.index(0)?.field("state")?.as_str()? == "waiting")
+            let _ = proc_cli(ctx, ["stop", "2"])?
+            blocker
+        }
+        proc_wait_stream_code(move blocker_done, 5)?
+        let halted_2 = proc_cli(ctx, ["queue", "list", "2", "--json"])?
+        let h2_cur = std.json.Cursor.new(halted_2)
+        assert(proc_json_count(h2_cur)? == 1 && h2_cur.index(0)?.field("state")?.as_str()? == "halted")
+        let taken_2 = proc_cli(ctx, ["queue", "take", "2", "--json"])?
+        assert(proc_json_strs(std.json.Cursor.new(taken_2), "prompt")? == ["detached"])
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["queue", "list", "2", "--json"])?))? == 0)
+
+        // find-an-old-turn: a detached stream cannot shift an older page.
+        let latest_3 = proc_cli(ctx, ["show", "1", "--limit", "3", "--json"])?
+        let anchor = std.json.Cursor.new(latest_3).index(0)?.field("entry")?.as_u64()?
+        let anchor_s = "$anchor"
+        let older = proc_cli(ctx, ["show", "1", "--before", anchor_s.clone(), "--limit", "3", "--json"])?
+        let older_val = proc_json_val(older)?
+        let older_text = proc_cli(ctx, ["show", "1", "--before", anchor_s.clone(), "--limit", "3"])?
+        assert(!older_text.is_empty() && !older_text.trim().starts_with("[{"))
+        let victim_done = {
+            let victim = proc_follow(ctx, "1")?
+            errdefer proc_abort_stream(move victim)
+            assert(older_val == proc_json_val(proc_cli(ctx, ["show", "1", "--before", anchor_s.clone(), "--limit", "3", "--json"])?)?)
+            assert(proc_json_u64s(std.json.Cursor.new(older), "entry")? == [anchor - 3, anchor - 2, anchor - 1])
+
+            // Human-readable search and JSON search agree.
+            let search_human = proc_cli(ctx, ["search", "again", "--thread", "1"])?
+            assert(search_human.contains("#1 ") && search_human.contains("again"))
+            let hits_raw = proc_cli(ctx, ["search", "again", "--thread", "1", "--json"])?
+            let hit0 = std.json.Cursor.new(hits_raw).index(0)?
+            let hit_entry = "${hit0.field("entry")?.as_u64()?}"
+            let hit_turn = "${hit0.field("turn")?.as_u64()?}"
+            let hit_val = hit0.decode<std.json.Value>()?
+            let at_raw = proc_cli(ctx, ["show", "1", "--at", hit_entry, "--limit", "1", "--json"])?
+            assert(std.json.Cursor.new(at_raw).index(0)?.decode<std.json.Value>()? == hit_val)
+            let turn_raw = proc_cli(ctx, ["show", "1", "--turn", hit_turn, "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(turn_raw))? == 3)
+            assert(std.json.Cursor.new(turn_raw).index(0)?.field("kind")?.as_str()? == "prompt")
+
+            let _ = try std.sys.Process.kill(pid, std.sys.SIGKILL)
+            victim
+        }
+        let victim_out = proc_wait_stream_output(move victim_done)?
+        assert(victim_out.status == .Code { code: 6 } && victim_out.stderr.contains("signal 9"))
+        assert(!proc_alive(pid))
+        transcript = proc_cli(ctx, ["show", "1"])?
+        assert(transcript.contains("[interrupted]") && transcript.contains("scripted agent ready"))
+        assert(proc_cli(ctx, ["send", "2", "healthy"])? == "started healthy\n")
+
+        // move-a-project: record actual child launch directories, including warm worker replacement.
+        std.sys.Fs.make_dir_all(old_dir)?
+        std.sys.Fs.make_dir_all(new_dir)?
+        proc_write_text(source, "external")?
+
+        // Project creation defaults --dir to current working directory when omitted.
+        let cwd_proj_dir = std.path.join(ctx.root, "cwd_proj")
+        std.sys.Fs.make_dir_all(cwd_proj_dir)?
+        let cwd_created = proc_cli_expect(ctx, ["project", "create", "cwd-demo", "--json"], 0, cwd_proj_dir)?
+        let cwd_cur = std.json.Cursor.new(cwd_created)
+        assert(cwd_cur.field("name")?.as_str()? == "cwd-demo")
+        assert(cwd_cur.field("cwd")?.as_str()? == cwd_proj_dir)
+        assert(cwd_cur.field("project")?.as_u64()? == 2)
+        proc_confirm_delete(ctx, "project", "cwd-demo")?
+
+        // Auto-assigned project ID (gets 3 since 1=local and deleted 2 is never reused).
+        let created_proj = proc_cli(ctx, ["project", "create", "draft", "--dir", old_dir.clone(), "--json"])?
+        let cp_cur = std.json.Cursor.new(created_proj)
+        assert(cp_cur.field("project")?.as_u64()? == 3 && cp_cur.field("lead")?.as_u64()? == 3)
+        assert(cp_cur.field("name")?.as_str()? == "draft" && cp_cur.field("cwd")?.as_str()? == old_dir)
+        let _ = proc_cli(ctx, ["project", "rename", "draft", "Atlas"])?
+        project_json = proc_cli(ctx, ["project", "show", "Atlas", "--json"])?
+        let proj_cur = std.json.Cursor.new(project_json)
+        assert(proj_cur.field("lead")?.as_u64()? == 3 && proj_cur.field("cwd")?.as_str()? == old_dir)
+        assert(proc_cli(ctx, ["project", "list"])?.contains("Atlas"))
+        assert(proc_cli(ctx, ["project", "show", "Atlas"])?.contains(old_dir))
+
+        // Create threads with auto-assigned IDs (3, 4, 5).
+        assert(proc_cli(ctx, ["thread", "create", "draft", "--project", "Atlas"])? == "3\n")
+        let _ = proc_cli(ctx, ["thread", "rename", "3", "Parent"])?
+        let created_child = proc_cli(ctx, ["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--json"])?
+        let cc_cur = std.json.Cursor.new(created_child)
+        assert(cc_cur.field("thread")?.as_u64()? == 4 && cc_cur.field("parent")?.as_u64()? == 3)
+        let _ = proc_cli_expect(ctx, ["thread", "create", "wrong", "--project", "local", "--parent", "Parent"], 3)?
+        assert(proc_cli(ctx, ["thread", "create", "Child", "--project", "local"])? == "5\n")
+        let _ = proc_cli_expect(ctx, ["send", "Child", "ambiguous"], 3)?
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "ambiguous", "--json"])?))? == 0)
+        let _ = proc_cli(ctx, ["thread", "rename", "5", "Other"])?
+        assert(proc_cli(ctx, ["send", "Parent", "Atlas parent"])? == "started Atlas parent\n")
+        let dirs = proc_read_lines(ctx.root, "directories")?
+        assert(dirs[dirs.len() - 1] == old_dir)
+        let all_pids = proc_read_pids(ctx.root, "children")?
+        let warm = all_pids[all_pids.len() - 1]
+
+        // Test '-' stdin alias on send.
+        let _ = proc_cli_stdin(ctx, ["send", "Child", "-"], "Atlas child %_")?
+        let dirs2 = proc_read_lines(ctx.root, "directories")?
+        assert(dirs2[dirs2.len() - 1] == old_dir)
+        before = proc_cli(ctx, ["show", "Child"])?
+        for invalid in ["relative", source.clone(), std.path.join(ctx.root, "missing")] {
+            let _ = proc_cli_expect(ctx, ["project", "move", "Atlas", "--dir", invalid.clone()], 3)?
+            proc_assert_json_eq(proc_cli(ctx, ["project", "show", "3", "--json"])?, project_json)?
+        }
+        let _ = proc_cli(ctx, ["project", "move", "Atlas", "--dir", new_dir.clone()])?
+        proc_wait_dead(warm)?
+        let _ = proc_cli(ctx, ["send", "Parent", "after move"])?
+        let dirs3 = proc_read_lines(ctx.root, "directories")?
+        assert(dirs3[dirs3.len() - 1] == new_dir)
+        assert(proc_cli(ctx, ["show", "Child"])? == before)
+        let _ = proc_cli(ctx, ["thread", "move", "Parent", "--dir", old_dir.clone()])?
+        let _ = proc_cli(ctx, ["send", "Parent", "override"])?
+        let dirs4 = proc_read_lines(ctx.root, "directories")?
+        assert(dirs4[dirs4.len() - 1] == old_dir)
+        let _ = proc_cli(ctx, ["thread", "move", "Parent", "--inherit"])?
+        let _ = proc_cli(ctx, ["send", "Parent", "inherited"])?
+        let dirs5 = proc_read_lines(ctx.root, "directories")?
+        assert(dirs5[dirs5.len() - 1] == new_dir)
+
+        // Tree indentation and --archived filtering on top-level list.
+        let tree_text = proc_cli(ctx, ["list", "--project", "Atlas", "--tree"])?
+        assert(tree_text.contains("3  Parent") && tree_text.contains("\n  4  Child"))
+
+        // restore-a-conversation: refuse sends while closed, even after restart.
+        let _ = proc_cli(ctx, ["thread", "archive", "Child"])?
+        assert(!proc_cli(ctx, ["list", "--project", "Atlas"])?.contains("Child"))
+        let arch_list = proc_cli(ctx, ["list", "--project", "Atlas", "--archived"])?
+        assert(arch_list.contains("Child") && arch_list.contains("[archived]"))
+        let _ = proc_cli_expect(ctx, ["send", "Child", "ignored"], 3)?
+        assert(proc_cli(ctx, ["show", "4"])? == before)
+        let _ = proc_cli(ctx, ["send", "2", "hold", "--detach"])?
+        proc_show_contains(ctx, "2", "started\n[running]")?
+        server
+    }
+    proc_shutdown_server(move s1, ctx)?
+
+    // --- Session 2: restart recovery, VIZ_THREAD, search, delete safety, viz run ---
+    let s2 = {
+        let server = proc_start_server(ctx)?
+        errdefer proc_abort_server(move server)
+
+        assert(proc_cli(ctx, ["show", "1"])? == transcript)
+        assert(proc_cli(ctx, ["show", "2"])?.contains("delivery outcome unknown"))
+        assert(proc_cli(ctx, ["send", "1", "fresh"])? == "started fresh\n")
+
+        // resume-or-rebuild-context: a v1 load replays a synthetic history chunk.
+        let method = if version == 1 { "load" } else { "resume" }
+        assert(proc_cli(ctx, ["send", "1", "protocol"])? == "started v$version $method\n")
+        assert(!proc_cli(ctx, ["show", "1"])?.contains("history"))
+        assert(!proc_cli(ctx, ["show", "1", "--limit", "48", "--json"])?.contains("sessionId"))
+        let _ = proc_cli_expect(ctx, ["send", "2", "refuse"], 6)?
+        let refusal = proc_cli(ctx, ["show", "2"])?
+        assert(refusal.contains("Refused") && !refusal.contains("secret"))
+
+        let current_proj = proc_cli(ctx, ["project", "show", "3", "--json"])?
+        let cur_p = std.json.Cursor.new(current_proj)
+        assert(cur_p.field("project")?.as_u64()? == 3 && cur_p.field("lead")?.as_u64()? == 3)
+        assert(cur_p.field("name")?.as_str()? == "Atlas" && cur_p.field("cwd")?.as_str()? == new_dir)
+
+        let atlas_tree = proc_cli(ctx, ["list", "--project", "Atlas", "--tree", "--json"])?
+        let at_cur = std.json.Cursor.new(atlas_tree)
+        assert(proc_json_count(at_cur)? == 2)
+        let parent_cur = at_cur.index(0)?
+        let child_cur = at_cur.index(1)?
+        let parent_val = parent_cur.decode<std.json.Value>()?
+        assert(parent_cur.field("thread")?.as_u64()? == 3 && child_cur.field("parent")?.as_u64()? == 3)
+        assert(parent_cur.field("cwd")?.as_str()? == new_dir && child_cur.field("cwd")?.as_str()? == new_dir)
+        assert(child_cur.field("archived")?.as_bool()?)
+        assert(proc_cli(ctx, ["show", "3"])?.contains("Atlas parent"))
+        assert(proc_cli(ctx, ["show", "4"])? == before)
+        let _ = proc_cli(ctx, ["thread", "restore", "4"])?
+        let _ = proc_cli(ctx, ["send", "Child", "continue"])?
+        let dirs6 = proc_read_lines(ctx.root, "directories")?
+        assert(dirs6[dirs6.len() - 1] == new_dir)
+        let child_after = proc_cli(ctx, ["show", "Child"])?
+        assert(child_after.starts_with("${before}> continue\nstarted "))
+        let tail = child_after[before.len()..child_after.len()]
+        assert(tail.contains("Atlas child %_"))
+        assert(tail.contains("## Original Goal"))
+        assert(tail.contains("## Next Request\ncontinue\n[completed]\n"))
+
+        // CLI rejects --limit 201 at parse time via PageLimit (exit 2).
+        let _ = proc_cli_expect(ctx, ["show", "Child", "--limit", "201"], 2)?
+
+        // VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
+        assert(proc_cli_expect(ctx, ["show"], 0, "", [("VIZ_THREAD", "4")])? == proc_cli(ctx, ["show", "4"])?)
+        proc_assert_json_eq(
+            proc_cli_expect(ctx, ["thread", "show", "--json"], 0, "", [("VIZ_THREAD", "4")])?,
+            proc_cli(ctx, ["thread", "show", "4", "--json"])?,
+        )?
+        let _ = proc_cli_expect(ctx, ["show"], 2, "", [("VIZ_THREAD", "invalid")])?
+
+        let env_child_json = proc_cli_expect(ctx, ["run", "child from env", "--detach", "--json"], 0, "", [("VIZ_THREAD", "4")])?
+        let env_child_id = std.json.Cursor.new(env_child_json).field("thread")?.as_u64()?
+        assert(std.json.Cursor.new(env_child_json).field("project")?.as_u64()? == 3)
+        let env_child_row = proc_cli(ctx, ["thread", "show", "$env_child_id", "--json"])?
+        assert(std.json.Cursor.new(env_child_row).field("parent")?.as_u64()? == 4)
+        assert(std.json.Cursor.new(env_child_row).field("project")?.as_u64()? == 3)
+        proc_show_contains(ctx, "$env_child_id", "started child from env\n[completed]")?
+        let vt_child = proc_read_lines(ctx.root, "viz_threads")?
+        assert(vt_child[vt_child.len() - 1] == "$env_child_id")
+
+        let env_root_json = proc_cli_expect(ctx, ["run", "root from env", "--root", "--detach", "--json"], 0, "", [("VIZ_THREAD", "4")])?
+        let env_root_id = std.json.Cursor.new(env_root_json).field("thread")?.as_u64()?
+        assert(std.json.Cursor.new(env_root_json).field("project")?.as_u64()? == 1)
+        let env_root_row = proc_cli(ctx, ["thread", "show", "$env_root_id", "--json"])?
+        assert(std.json.Cursor.new(env_root_row).field("parent")?.as_u64()? == 0)
+        assert(std.json.Cursor.new(env_root_row).field("project")?.as_u64()? == 1)
+        proc_show_contains(ctx, "$env_root_id", "started root from env\n[completed]")?
+        let vt_root = proc_read_lines(ctx.root, "viz_threads")?
+        assert(vt_root[vt_root.len() - 1] == "$env_root_id")
+
+        proc_confirm_delete(ctx, "thread", "$env_child_id")?
+        proc_confirm_delete(ctx, "thread", "$env_root_id")?
+        let next_auto = env_root_id + 1
+
+        // Search pagination & escaping.
+        let hits_text = proc_cli(ctx, ["search", "%_", "--project", "Atlas", "--json"])?
+        let hits_cur = std.json.Cursor.new(hits_text)
+        assert(proc_json_strs(hits_cur, "kind")? == ["assistant", "assistant", "prompt"])
+        let hit0_val = hits_cur.index(0)?.decode<std.json.Value>()?
+        let hit1_val = hits_cur.index(1)?.decode<std.json.Value>()?
+        let hit0_cursor = "${hits_cur.index(0)?.field("cursor")?.as_u64()?}"
+        let page0 = proc_cli(ctx, ["search", "%_", "--before", "0", "--limit", "1", "--json"])?
+        assert(proc_json_count(std.json.Cursor.new(page0))? == 1)
+        assert(std.json.Cursor.new(page0).index(0)?.decode<std.json.Value>()? == hit0_val)
+        let hc_iter = hits_cur
+        while hc_iter.next_elem()? is .Some(el) {
+            assert(el.field("title")?.as_str()? == "Child" && el.field("name")?.as_str()? == "Atlas")
+        }
+        let page1 = proc_cli(ctx, ["search", "%_", "--before", hit0_cursor, "--limit", "1", "--json"])?
+        assert(proc_json_count(std.json.Cursor.new(page1))? == 1)
+        assert(std.json.Cursor.new(page1).index(0)?.decode<std.json.Value>()? == hit1_val)
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "%_", "--thread", "Parent", "--json"])?))? == 0)
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "' OR 1=1 --", "--json"])?))? == 0)
+
+        // delete-with-clear-consequences: human preview includes confirm command.
+        let human_preview = proc_cli(ctx, ["project", "delete", "3"])?
+        assert(human_preview.contains("project 3 (Atlas)") && human_preview.contains("viz project delete 3 --confirm "))
+        let preview_raw = proc_cli(ctx, ["project", "delete", "3", "--json"])?
+        let prev_cur = std.json.Cursor.new(preview_raw)
+        assert(proc_json_u64s(prev_cur.field("conversations")?, "thread")? == [3, 4])
+        assert(proc_json_count(prev_cur.field("projects")?)? == 1)
+        assert(prev_cur.field("projects")?.index(0)?.decode<std.json.Value>()? == proc_json_val(current_proj)?)
+        assert(prev_cur.field("effect")?.as_str()?.contains("all files"))
+        let stale_confirm = prev_cur.field("confirm")?.as_str()?
+
+        proc_confirm_delete(ctx, "thread", "Parent", 3)?
+        let _ = proc_cli(ctx, ["send", "4", "hold", "--detach"])?
+        proc_show_contains(ctx, "4", "started\n[running]")?
+        proc_confirm_delete(ctx, "project", "Atlas", 3)?
+        proc_confirm_delete(ctx, "thread", "4", 3)?
+        let _ = proc_cli_expect(ctx, ["thread", "archive", "4"], 3)?
+        let _ = proc_cli_expect(ctx, ["project", "move", "3", "--dir", old_dir.clone()], 3)?
+        let _ = proc_cli(ctx, ["stop", "4"])?
+        proc_show_contains(ctx, "4", "[cancelled]")?
+        let _ = proc_cli_expect(ctx, ["project", "delete", "3", "--confirm", stale_confirm], 3)?
+        proc_confirm_delete(ctx, "thread", "4")?
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas child", "--json"])?))? == 0)
+        let remaining_atlas = proc_cli(ctx, ["list", "--project", "Atlas", "--tree", "--json"])?
+        assert(proc_json_count(std.json.Cursor.new(remaining_atlas))? == 1)
+        assert(std.json.Cursor.new(remaining_atlas).index(0)?.decode<std.json.Value>()? == parent_val)
+
+        // Auto-assigned thread skips deleted 4 and the VIZ_THREAD children.
+        assert(proc_cli(ctx, ["thread", "create", "new child", "--project", "Atlas", "--parent", "Parent"])? == "$next_auto\n")
+        let _ = proc_cli(ctx, ["send", "$next_auto", "Atlas gone"])?
+        let pids_after_gone = proc_read_pids(ctx.root, "children")?
+        let worker_pid = pids_after_gone[pids_after_gone.len() - 1]
+        surviving = proc_cli(ctx, ["show", "1"])?
+        proc_confirm_delete(ctx, "project", "Atlas")?
+        proc_wait_dead(worker_pid)?
+        let _ = proc_cli_expect(ctx, ["show", "3"], 3)?
+        let _ = proc_cli_expect(ctx, ["thread", "show", "$next_auto", "--json"], 3)?
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas", "--json"])?))? == 0)
+        assert(std.sys.Fs.read_text(source)? == "external")
+        assert(std.sys.Fs.stat(new_dir)?.kind == .Dir)
+        assert(proc_cli(ctx, ["show", "1"])? == surviving)
+
+        run_id = next_auto + 1
+        // viz run creates an auto-assigned thread and sends in one step.
+        let run_json = proc_cli(ctx, ["run", "one shot", "--json"])?
+        let rj_cur = std.json.Cursor.new(run_json)
+        assert(rj_cur.field("project")?.as_u64()? == 1 && rj_cur.field("thread")?.as_u64()? == run_id)
+        assert(rj_cur.field("status")?.as_str()? == "completed" && rj_cur.field("output")?.as_str()? == "started one shot")
+
+        // viz run - --detach reads prompt from stdin and prints the new thread ID.
+        let run_detach = proc_cli_stdin(ctx, ["run", "-", "--detach", "--json"], "from stdin")?
+        let rd_cur = std.json.Cursor.new(run_detach)
+        assert(rd_cur.field("project")?.as_u64()? == 1 && rd_cur.field("thread")?.as_u64()? == run_id + 1)
+        proc_show_contains(ctx, "${run_id + 1}", "started from stdin\n[completed]")?
+
+        // A child that exits during negotiation still owns a failure record.
+        proc_write_exec(harness, "#!$bash\necho \"token=PRIVATE\" >&2\nexit 23\n")?
+        assert(proc_cli(ctx, ["run", "fail", "--detach"])? == "${run_id + 2}\n")
+        proc_show_contains(ctx, "${run_id + 2}", "[interrupted]")?
+        let neg_fail = proc_cli(ctx, ["show", "${run_id + 2}"])?
+        assert(neg_fail.contains("exit 23") && neg_fail.contains("[redacted]") && !neg_fail.contains("PRIVATE"))
+        server
+    }
+    proc_shutdown_server(move s2, ctx)?
+
+    // --- Session 3: reopen after deletion ---
+    let s3 = {
+        let server = proc_start_server(ctx)?
+        errdefer proc_abort_server(move server)
+
+        assert(proc_cli(ctx, ["show", "1"])? == surviving)
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["search", "Atlas", "--json"])?))? == 0)
+        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(ctx, ["project", "list", "--json"])?), "project")? == [1])
+        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(ctx, ["list", "--json"])?), "thread")? == [1, 2, 5, run_id, run_id + 1, run_id + 2])
+        // Deleted projects 2 and 3 are never reused.
+        assert(proc_cli(ctx, ["project", "create", "fresh", "--dir", old_dir.clone()])? == "4\n")
+        server
+    }
+    proc_shutdown_server(move s3, ctx)?
+}
+
+priv fn proc_assert_future_store_refused(ctx: ProcCtx, db_path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let original = std.sys.Fs.read(db_path)?
+    let refused = proc_run_raw(ctx, ["server", "run"])?
+    assert(!refused.timed_out && refused.status == .Code { code: 1 })
+    assert(refused.stderr.contains("fresh VIZ_STATE"))
+    assert(!std.sys.Fs.exists(ctx.sock)?)
+    assert(std.sys.Fs.read(db_path)? == original)
+}
+
+@tag("process")
+test "CLI and ACP v1 real-process checks" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-acp1-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        proc_exercise_acp(ctx, 1)?
+        let db_path = std.path.join(ctx.state, "viz.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = sql"UPDATE head SET format=999".exec()?
+        }
+        proc_assert_future_store_refused(ctx, db_path)?
+    }
+}
+
+@tag("process")
+test "CLI and ACP v2 real-process checks" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-acp2-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        proc_exercise_acp(ctx, 2)?
+        let db_path = std.path.join(ctx.state, "viz.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = sql"UPDATE head SET format=999".exec()?
+        }
+        proc_assert_future_store_refused(ctx, db_path)?
+    }
+}
+
+// =========================================================================
+// Suite 3: Multi-harness, handoff, session recovery, and dynamic configOptions
+// =========================================================================
+
+@tag("process")
+test "multi-harness, handoff, session recovery, and dynamic configOptions" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-multi-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        let bash = proc_bash()?
+
+        let alpha = std.path.join(ctx.root, "alpha")
+        let beta = std.path.join(ctx.root, "beta")
+        proc_write_exec(alpha, "#!$bash\necho \"alpha $$$$\" >> \"$$HOME/launches\"\nexec \"${ctx.agent_bin}\"\n")?
+        proc_write_exec(beta, "#!$bash\necho \"beta $$$$\" >> \"$$HOME/launches\"\nexec \"${ctx.agent_bin}\"\n")?
+        let enc_alpha = std.json.encode(alpha)
+        let enc_beta = std.json.encode(beta)
+        proc_write_text(
+            ctx.config,
+            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_alpha\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\", \"max\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.beta]\nprogram = $enc_beta\nacp_version = 1\nmodels = [\"b1\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"b1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m1\"\neffort = \"low\"\n",
+        )?
+
+        let tid = ""
+        let s1 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            let info = proc_cli(ctx, ["models", "--json"])?
+            let ic = std.json.Cursor.new(info)
+            assert(ic.field("default_harness")?.as_str()? == "alpha")
+            let h_arr = ic.field("harnesses")?
+            assert(proc_json_count(h_arr)? == 2)
+            let h0 = h_arr.index(0)?
+            let h1 = h_arr.index(1)?
+            assert(h0.field("name")?.as_str()? == "alpha" && h0.opt_u64("acp_version")?.is_none() && h0.field("default")?.as_bool()?)
+            assert(proc_json_strs(h0.field("models")?)? == ["m1", "m2"])
+            assert(h0.field("default_model")?.as_str()? == "m1" && h0.field("default_effort")?.as_str()? == "low")
+            assert(h1.field("name")?.as_str()? == "beta" && h1.opt_u64("acp_version")? == .Some(1) && !h1.field("default")?.as_bool()?)
+            assert(proc_json_strs(h1.field("models")?)? == ["b1"])
+            assert(h1.field("default_model")?.as_str()? == "b1" && h1.field("default_effort")?.as_str()? == "low")
+            let p_arr = ic.field("presets")?
+            assert(proc_json_count(p_arr)? == 1)
+            let p0 = p_arr.index(0)?
+            assert(p0.field("name")?.as_str()? == "fast" && p0.field("harness")?.as_str()? == "alpha")
+            assert(p0.field("model")?.as_str()? == "m1" && p0.field("effort")?.as_str()? == "low")
+
+            let models_human = proc_cli(ctx, ["models"])?
+            assert(models_human.contains("alpha *") && models_human.contains("acp=auto") && models_human.contains("acp=v1") && models_human.contains("fast"))
+            assert(models_human.contains("m1 *") && models_human.contains("m2") && models_human.contains("b1 *"))
+
+            let alpha_info = proc_cli(ctx, ["models", "--harness", "alpha", "--json"])?
+            let ai = std.json.Cursor.new(alpha_info)
+            assert(proc_json_strs(ai.field("harnesses")?, "name")? == ["alpha"])
+            assert(proc_json_strs(ai.field("harnesses")?.index(0)?.field("models")?)? == ["m1", "m2"])
+            assert(proc_json_count(ai.field("presets")?)? == 1)
+
+            let beta_info = proc_cli(ctx, ["models", "--harness", "beta", "--json"])?
+            let bi = std.json.Cursor.new(beta_info)
+            assert(proc_json_strs(bi.field("harnesses")?, "name")? == ["beta"])
+            assert(proc_json_count(bi.field("presets")?)? == 0)
+            let _ = proc_cli_expect(ctx, ["models", "--harness", "missing"], 3)?
+
+            // Create a thread using preset + effort override (flags override preset).
+            let created = proc_cli(ctx, ["thread", "create", "Switch", "--as", "fast", "--effort", "high", "--json"])?
+            let cr_cur = std.json.Cursor.new(created)
+            tid = "${cr_cur.field("thread")?.as_u64()?}"
+            assert(cr_cur.field("next")?.field("harness")?.as_str()? == "alpha")
+            assert(cr_cur.field("next")?.field("model")?.as_str()? == "m1")
+            assert(cr_cur.field("next")?.field("effort")?.as_str()? == "high")
+            assert(cr_cur.opt_field("active")?.is_none())
+
+            // Invalid model/effort rejected cleanly.
+            let _ = proc_cli_expect(ctx, ["thread", "set", tid.clone(), "--model", "nope"], 3)?
+            let _ = proc_cli_expect(ctx, ["thread", "set", tid.clone(), "--effort", "extreme"], 3)?
+
+            // Start a holding turn on alpha (v2).
+            let alpha_pid: u64 = 0
+            let holder_done = {
+                let holder = proc_follow(ctx, tid)?
+                errdefer proc_abort_stream(move holder)
+                let ls = proc_read_launches(ctx.root)?
+                let last_l = ls[ls.len() - 1]
+                assert(last_l.0 == "alpha")
+                alpha_pid = last_l.1
+
+                // Confirm unpinned alpha auto-negotiated ACP v2 and merged advertised configOptions.
+                let after_start = proc_cli(ctx, ["models", "--json"])?
+                let as_h = std.json.Cursor.new(after_start).field("harnesses")?
+                assert(as_h.index(0)?.field("name")?.as_str()? == "alpha" && as_h.index(0)?.opt_u64("acp_version")? == .Some(2))
+                assert(as_h.index(1)?.field("name")?.as_str()? == "beta" && as_h.index(1)?.opt_u64("acp_version")? == .Some(1))
+                assert(proc_json_strs(as_h.index(0)?.field("efforts")?)?.contains("medium"))
+
+                let disc = proc_cli(ctx, ["models", "--harness", "alpha", "--json"])?
+                let d0 = std.json.Cursor.new(disc).field("harnesses")?.index(0)?
+                assert(proc_json_strs(d0.field("models")?)? == ["m1", "m2", "script-default", "script-fast"])
+                assert(d0.field("default_model")?.as_str()? == "m1")
+
+                // Change model mid-turn: active stays m1 while next updates to m2 and keeps effort high.
+                let updated = proc_cli(ctx, ["thread", "set", tid.clone(), "--model", "m2", "--json"])?
+                let uc = std.json.Cursor.new(updated)
+                assert(uc.field("active")?.field("harness")?.as_str()? == "alpha")
+                assert(uc.field("active")?.field("model")?.as_str()? == "m1")
+                assert(uc.field("active")?.field("effort")?.as_str()? == "high")
+                assert(uc.field("next")?.field("harness")?.as_str()? == "alpha")
+                assert(uc.field("next")?.field("model")?.as_str()? == "m2")
+                assert(uc.field("next")?.field("effort")?.as_str()? == "high")
+                let shown_human = proc_cli(ctx, ["thread", "show", tid.clone()])?
+                assert(shown_human.contains("[active: alpha/m1/high]") && shown_human.contains("[next: alpha/m2/high]"))
+
+                let _ = proc_cli(ctx, ["stop", tid.clone()])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 5)?
+
+            let after_stop = proc_cli(ctx, ["thread", "show", tid.clone(), "--json"])?
+            let st_cur = std.json.Cursor.new(after_stop)
+            assert(st_cur.opt_field("active")?.is_none())
+            assert(st_cur.field("next")?.field("harness")?.as_str()? == "alpha")
+            assert(st_cur.field("next")?.field("model")?.as_str()? == "m2")
+            assert(st_cur.field("next")?.field("effort")?.as_str()? == "high")
+
+            // Switch harness to beta (v1): incompatible model m2 clears, supported effort high preserved.
+            let switched = proc_cli(ctx, ["thread", "set", tid.clone(), "--harness", "beta", "--json"])?
+            let sw_cur = std.json.Cursor.new(switched).field("next")?
+            assert(sw_cur.field("harness")?.as_str()? == "beta")
+            assert(sw_cur.opt_str("model")?.is_none())
+            assert(sw_cur.field("effort")?.as_str()? == "high")
+            proc_wait_dead(alpha_pid)?
+
+            // First turn on beta receives structured handoff context over the ACP wire,
+            // while the persisted transcript prompt remains clean.
+            let beta_first = proc_cli(ctx, ["send", tid.clone(), "protocol"])?
+            assert(beta_first.contains("Reason: harness switch") && beta_first.contains("From: alpha") && beta_first.contains("To: beta"))
+            assert(beta_first.contains("## Original Goal") && beta_first.contains("hold") && beta_first.contains("## Next Request\nprotocol"))
+            let ls2 = proc_read_launches(ctx.root)?
+            assert(ls2[ls2.len() - 1].0 == "beta" && ls2[ls2.len() - 1].1 != alpha_pid)
+            let shown_t = proc_cli(ctx, ["show", tid.clone()])?
+            assert(shown_t.contains("> protocol\n") && !shown_t.contains("> ## Handoff"))
+
+            // Second turn on beta reuses its warm v1 session without duplicating handoff.
+            assert(proc_cli(ctx, ["send", tid.clone(), "protocol"])? == "started v1 new\n")
+
+            // Switch back to alpha: resumes alpha's saved v2 session cleanly.
+            let _ = proc_cli(ctx, ["thread", "set", tid.clone(), "--harness", "alpha"])?
+            assert(proc_cli(ctx, ["send", tid.clone(), "protocol"])? == "started v2 resume\n")
+            let ls3 = proc_read_launches(ctx.root)?
+            assert(ls3[ls3.len() - 1].0 == "alpha")
+
+            // Switch back to beta again: cold-loads beta's saved v1 session cleanly.
+            let _ = proc_cli(ctx, ["thread", "set", tid.clone(), "--harness", "beta"])?
+            assert(proc_cli(ctx, ["send", tid.clone(), "protocol"])? == "started v1 load\n")
+            let ls4 = proc_read_launches(ctx.root)?
+            assert(ls4[ls4.len() - 1].0 == "beta")
+
+            // Return to alpha before simulating session loss on alpha.
+            let _ = proc_cli(ctx, ["thread", "set", tid.clone(), "--harness", "alpha"])?
+
+            // viz run accepts --harness/--model/--effort flags.
+            let run_beta = proc_cli(ctx, ["run", "protocol", "--harness", "beta", "--model", "b1", "--json"])?
+            let rb_cur = std.json.Cursor.new(run_beta)
+            assert(rb_cur.field("output")?.as_str()? == "started v1 new")
+            let rb_tid = "${rb_cur.field("thread")?.as_u64()?}"
+            let rb_row = proc_cli(ctx, ["thread", "show", rb_tid, "--json"])?
+            let rb_next = std.json.Cursor.new(rb_row).field("next")?
+            assert(rb_next.field("harness")?.as_str()? == "beta" && rb_next.field("model")?.as_str()? == "b1" && rb_next.opt_str("effort")?.is_none())
+            server
+        }
+        proc_shutdown_server(move s1, ctx, "launches")?
+
+        // Simulate session loss for alpha in SQLite, restart, and verify SessionLost recovery.
+        let db_path = std.path.join(ctx.state, "viz.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = sql"UPDATE sessions SET session_id='missing-session' WHERE thread_id=$tid AND program=$alpha".exec()?
+        }
+        let s2 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            let recovered = proc_cli(ctx, ["send", tid.clone(), "after loss"])?
+            assert(recovered.contains("Reason: session lost") && recovered.contains("## Original Goal") && recovered.contains("hold"))
+            assert(recovered.contains("## Next Request\nafter loss"))
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let rows = sql"SELECT session_id FROM sessions WHERE thread_id=$tid AND program=$alpha".query_as<ProcSessionRow>()?
+                assert(rows.len() == 1 && rows[0].session_id == "s")
+            }
+            // Subsequent turn reuses the freshly opened warm session cleanly.
+            assert(proc_cli(ctx, ["send", tid.clone(), "protocol"])? == "started v2 new\n")
+            server
+        }
+        proc_shutdown_server(move s2, ctx, "launches")?
+    }
+}
+
+// =========================================================================
+// Suite 4: Warm-session LRU eviction
+// =========================================================================
+
+@tag("process")
+test "warm-session LRU eviction" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-warm-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        let bash = proc_bash()?
+
+        let harness = std.path.join(ctx.root, "agent")
+        proc_write_exec(harness, "#!$bash\necho \"$$$$\" >> \"$$HOME/pids\"\nexec \"${ctx.agent_bin}\"\n")?
+        let enc_harness = std.json.encode(harness)
+        proc_write_text(ctx.config, "harness = $enc_harness\n[sessions]\nidle_timeout = \"5m\"\nmax_idle = 1\nmax_background = 1\n")?
+
+        let done_server = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            let t1 = proc_cli(ctx, ["thread", "create"])?.trim()
+            let t2 = proc_cli(ctx, ["thread", "create"])?.trim()
+            assert(proc_cli(ctx, ["send", t1.clone(), "first"])? == "started first\n")
+            let p1_list = proc_read_pids(ctx.root, "pids")?
+            let pid1 = p1_list[p1_list.len() - 1]
+            assert(proc_alive(pid1))
+
+            // Running a turn on thread 2 exceeds max_idle=1 and evicts thread 1's idle worker.
+            assert(proc_cli(ctx, ["send", t2.clone(), "second"])? == "started second\n")
+            let p2_list = proc_read_pids(ctx.root, "pids")?
+            let pid2 = p2_list[p2_list.len() - 1]
+            assert(pid2 != pid1)
+            proc_wait_dead(pid1)?
+            assert(proc_alive(pid2))
+
+            // Returning to thread 1 launches a new worker and evicts thread 2's idle worker.
+            assert(proc_cli(ctx, ["send", t1.clone(), "protocol"])? == "started v2 resume\n")
+            let p3_list = proc_read_pids(ctx.root, "pids")?
+            let pid3 = p3_list[p3_list.len() - 1]
+            assert(pid3 != pid1 && pid3 != pid2)
+            proc_wait_dead(pid2)?
+            assert(proc_alive(pid3))
+            server
+        }
+        proc_shutdown_server(move done_server, ctx, "pids")?
+    }
+}
+
+// =========================================================================
+// Suite 5: Steering, queueing, promote, takeback, and tree-stop
+// =========================================================================
+
+@tag("process")
+test "steering, queueing, promote, takeback, and tree-stop" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-queue-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        let bash = proc_bash()?
+
+        let steer_agent = std.path.join(ctx.root, "steer-agent")
+        let plain_agent = std.path.join(ctx.root, "plain-agent")
+        proc_write_exec(steer_agent, "#!$bash\nexec \"${ctx.agent_bin}\" --steer\n")?
+        proc_write_exec(plain_agent, "#!$bash\nexec \"${ctx.agent_bin}\"\n")?
+        let enc_steer = std.json.encode(steer_agent)
+        let enc_plain = std.json.encode(plain_agent)
+        proc_write_text(
+            ctx.config,
+            "default_harness = \"steerable\"\n\n[harnesses.steerable]\nprogram = $enc_steer\nacp_version = 1\n\n[harnesses.plain]\nprogram = $enc_plain\nacp_version = 1\n",
+        )?
+
+        let parent = ""
+        let child = ""
+        let s1 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Steerable thread: queue two identical follow-ups, steer active turn, finish -> auto-dispatch both.
+            let t_steer = proc_cli(ctx, ["thread", "create", "Steer", "--harness", "steerable"])?.trim()
+            let holder_done = {
+                let holder = proc_follow(ctx, t_steer)?
+                errdefer proc_abort_stream(move holder)
+                let q1_out = proc_cli(ctx, ["send", t_steer.clone(), "Write docs", "--queue"])?
+                assert(q1_out.starts_with("queued #"))
+                let q2_out = proc_cli(ctx, ["send", t_steer.clone(), "Write docs", "--queue"])?
+                assert(q2_out.starts_with("queued #"))
+                let items = proc_cli(ctx, ["queue", "list", t_steer.clone(), "--json"])?
+                let ic = std.json.Cursor.new(items)
+                assert(proc_json_count(ic)? == 2)
+                assert(ic.index(0)?.field("id")?.as_u64()? != ic.index(1)?.field("id")?.as_u64()?)
+                assert(proc_json_strs(ic, "prompt")? == ["Write docs", "Write docs"])
+
+                // Steer active turn while both queued prompts wait.
+                let steer_out = proc_cli(ctx, ["send", t_steer.clone(), "Keep public API"])?
+                assert(steer_out.starts_with("steered"))
+                proc_show_contains(ctx, t_steer, "[steered: Keep public API]")?
+                proc_wait_queue_len(ctx, t_steer, 2)?
+
+                // Send "finish" steer to complete held turn -> queued follow-ups auto-dispatch in order.
+                let _ = proc_cli(ctx, ["send", t_steer.clone(), "finish"])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0)?
+            proc_show_contains(ctx, t_steer, "[steered: finish]\n[completed]\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")?
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["queue", "list", t_steer.clone(), "--json"])?))? == 0)
+
+            // 2. Non-steering fallback + promote + takeback + stale promote refusal.
+            let t_plain = proc_cli(ctx, ["thread", "create", "Plain", "--harness", "plain"])?.trim()
+            let plain_done = {
+                let plain_holder = proc_follow(ctx, t_plain)?
+                errdefer proc_abort_stream(move plain_holder)
+                let _ = proc_cli(ctx, ["send", t_plain.clone(), "first", "--queue", "--detach"])?
+                let _ = proc_cli(ctx, ["send", t_plain.clone(), "second", "--queue", "--detach"])?
+                let fb_out = proc_cli(ctx, ["send", t_plain.clone(), "third"])?
+                assert(fb_out.contains("steering unavailable; queued to run next"))
+                let plain_q = proc_cli(ctx, ["queue", "list", t_plain.clone(), "--json"])?
+                let pq = std.json.Cursor.new(plain_q)
+                assert(proc_json_strs(pq, "prompt")? == ["first", "second", "third"])
+                assert(pq.index(2)?.field("note")?.as_str()? == "steering unavailable; queued to run next")
+                let qid_1 = "${pq.index(1)?.field("id")?.as_u64()?}"
+                let qid_2 = "${pq.index(2)?.field("id")?.as_u64()?}"
+
+                // Promote second to front without cancelling active turn.
+                let promoted = proc_cli(ctx, ["queue", "promote", t_plain.clone(), qid_1, "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(promoted).field("queue")?, "prompt")? == ["second", "first", "third"])
+                assert(plain_holder.child.try_wait()? is .None)
+
+                // Take back third, then stale promote of third MUST fail cleanly (exit 3).
+                let taken_one = proc_cli(ctx, ["queue", "take", t_plain.clone(), qid_2.clone(), "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(taken_one), "prompt")? == ["third"])
+                let _ = proc_cli_expect(ctx, ["queue", "promote", t_plain.clone(), qid_2.clone()], 3)?
+                let after_stale = proc_cli(ctx, ["queue", "list", t_plain.clone(), "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(after_stale), "prompt")? == ["second", "first"])
+
+                // Stop plain thread -> halts dispatch; take back all remaining prompts in order.
+                let _ = proc_cli(ctx, ["stop", t_plain.clone()])?
+                plain_holder
+            }
+            proc_wait_stream_code(move plain_done, 5)?
+            let taken_rest = proc_cli(ctx, ["queue", "take", t_plain.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(taken_rest), "prompt")? == ["second", "first"])
+
+            // 3. Tree stop across parent + child + restart recovery of halted prompts.
+            parent = proc_cli(ctx, ["thread", "create", "TreeParent", "--harness", "plain"])?.trim()
+            child = proc_cli(ctx, ["thread", "create", "TreeChild", "--parent", parent.clone(), "--harness", "plain"])?.trim()
+            let (p_done, c_done) = {
+                let p_hold = proc_follow(ctx, parent)?
+                errdefer proc_abort_stream(move p_hold)
+                let c_hold = proc_follow(ctx, child)?
+                errdefer proc_abort_stream(move c_hold)
+                let _ = proc_cli(ctx, ["send", parent.clone(), "parent-queued", "--queue", "--detach"])?
+                let _ = proc_cli(ctx, ["send", child.clone(), "child-queued-1", "--queue", "--detach"])?
+                let _ = proc_cli(ctx, ["send", child.clone(), "child-queued-2", "--queue", "--detach"])?
+                let _ = proc_cli(ctx, ["stop", parent.clone(), "--tree"])?
+                (p_hold, c_hold)
+            }
+            let c_ready = {
+                errdefer proc_abort_stream(move c_done)
+                proc_wait_stream_code(move p_done, 5)?
+                c_done
+            }
+            proc_wait_stream_code(move c_ready, 5)?
+
+            let grouped_human = proc_cli(ctx, ["queue", "list"])?
+            assert(grouped_human.contains("thread $parent (TreeParent) [halted]"))
+            assert(grouped_human.contains("thread $child (TreeChild) [halted]"))
+            assert(grouped_human.contains("parent-queued") && grouped_human.contains("child-queued-1"))
+            server
+        }
+        proc_shutdown_server(move s1, ctx, "")?
+
+        // Restart server: verify halted prompts survive restart and automatic dispatch stays halted.
+        let s2 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            let restarted_q = proc_cli(ctx, ["queue", "list", "--json"])?
+            let rq = std.json.Cursor.new(restarted_q)
+            assert(proc_json_count(rq)? == 3)
+            let rq_iter = rq
+            while rq_iter.next_elem()? is .Some(el) {
+                assert(el.field("state")?.as_str()? == "halted" && el.field("halted")?.as_bool()?)
+            }
+            let p_rec = proc_cli(ctx, ["queue", "take", parent.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(p_rec), "prompt")? == ["parent-queued"])
+            let c_rec = proc_cli(ctx, ["queue", "take", child.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(c_rec), "prompt")? == ["child-queued-1", "child-queued-2"])
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["queue", "list", "--json"])?))? == 0)
+            server
+        }
+        proc_shutdown_server(move s2, ctx, "")?
+    }
+}
+
+// =========================================================================
+// Suite 6: Questions, deferral, background tasks, cancellation, provenance
+// =========================================================================
+
+@tag("process")
+test "questions, deferral, background tasks, cancellation, provenance, and slash resolution" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-qbg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = proc_make_ctx(dir.path())?
+        let bash = proc_bash()?
+
+        let bg_agent = std.path.join(ctx.root, "bg-agent")
+        proc_write_exec(bg_agent, "#!$bash\nexec \"${ctx.agent_bin}\" --bg\n")?
+        let enc_bg = std.json.encode(bg_agent)
+        proc_write_text(
+            ctx.config,
+            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_bg\nacp_version = 2\nmodels = [\"m1\", \"m2\"]\ndefault_model = \"m1\"\n",
+        )?
+
+        let s1 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            let t1 = proc_cli(ctx, ["thread", "create", "BgWork", "--model", "m1"])?.trim()
+
+            // Start running tool + notice + commands; cancel tool independently via viz tasks --cancel.
+            let holder_done = {
+                let holder = proc_follow(ctx, t1, "bg-work", "working")?
+                errdefer proc_abort_stream(move holder)
+                proc_wait_cancellable_tool(ctx, t1, "tool-bg")?
+
+                let snap = proc_cli(ctx, ["tasks", t1.clone(), "--json"])?
+                let sc = std.json.Cursor.new(snap)
+                let has_warn = false
+                let nc = sc.field("notices")?
+                while nc.next_elem()? is .Some(el) {
+                    if el.field("severity")?.as_str()? == "warning" && el.field("title")?.as_str()? == "cache warming" {
+                        has_warn = true
+                    }
+                }
+                assert(has_warn)
+                let has_review = false
+                let cc = sc.field("commands")?
+                while cc.next_elem()? is .Some(el) {
+                    if el.field("name")?.as_str()? == "review" { has_review = true }
+                }
+                assert(has_review)
+
+                let _ = proc_cli(ctx, ["tasks", t1.clone(), "--cancel", "tool-bg"])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0)?
+
+            proc_show_contains(ctx, t1, "working tool-cancelled\n[completed]")?
+            let after_cancel = proc_cli(ctx, ["tasks", t1.clone(), "--json"])?
+            let cancelled_ok = false
+            let ac_tasks = std.json.Cursor.new(after_cancel).field("tasks")?
+            while ac_tasks.next_elem()? is .Some(el) {
+                if el.field("id")?.as_str()? == "tool-bg" && el.field("status")?.as_str()? == "cancelled" && !el.field("cancellable")?.as_bool()? {
+                    cancelled_ok = true
+                }
+            }
+            assert(cancelled_ok)
+
+            // Emit unsolicited background output on m1, then switch model to m2:
+            // original-session notice stays attributed to m1/s1 and MUST NOT bleed into next prompt.
+            assert(proc_cli(ctx, ["send", t1.clone(), "emit-after"])? == "done-m1\n")
+            proc_wait_bg_notice(ctx, t1, "unsolicited-from-m1")?
+
+            let _ = proc_cli(ctx, ["thread", "set", t1.clone(), "--model", "m2"])?
+            assert(proc_cli(ctx, ["send", t1.clone(), "after-switch"])? == "echo:after-switch\n")
+            let after_switch = proc_cli(ctx, ["tasks", t1.clone(), "--json"])?
+            let as_cur = std.json.Cursor.new(after_switch)
+            let provenance_ok = false
+            let as_nc = as_cur.field("notices")?
+            while as_nc.next_elem()? is .Some(el) {
+                if el.field("title")?.as_str()? == "unsolicited-from-m1" {
+                    assert(el.field("harness")?.as_str()? == "alpha")
+                    assert(el.field("model")?.as_str()? == "m1")
+                    assert(el.field("session_gen")?.as_u64()? == 1)
+                    provenance_ok = true
+                }
+            }
+            assert(provenance_ok)
+            // Stale availableCommands cleared on session switch.
+            assert(proc_json_count(as_cur.field("commands")?)? == 0)
+
+            // URL question accepted with --accept completes cleanly; second URL question left pending across restart.
+            let url_res = proc_run_raw(ctx, ["send", t1.clone(), "ask-url"])?
+            assert(!url_res.timed_out && url_res.status == .Code { code: 3 } && url_res.stderr.contains("--accept"))
+            let qs1 = proc_cli(ctx, ["questions", t1.clone(), "--json"])?
+            let qid_accept = "${std.json.Cursor.new(qs1).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(ctx, ["answer", t1.clone(), qid_accept, "--accept"])?
+            proc_show_contains(ctx, t1, "asking accept\n[completed]")?
+
+            let url_res2 = proc_run_raw(ctx, ["send", t1.clone(), "ask-url"])?
+            assert(!url_res2.timed_out && url_res2.status == .Code { code: 3 })
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["questions", t1.clone(), "--json"])?))? == 1)
+            server
+        }
+        proc_shutdown_server(move s1, ctx, "")?
+
+        // Restart server: orphaned pending question with lost ACP child is cleanly marked cancelled.
+        let s2 = {
+            let server = proc_start_server(ctx)?
+            errdefer proc_abort_server(move server)
+
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(ctx, ["questions", "--json"])?))? == 0)
+            assert(proc_json_val(proc_cli(ctx, ["questions", "--next", "--json"])?)? == .Null)
+            server
+        }
+        proc_shutdown_server(move s2, ctx, "")?
+    }
+}

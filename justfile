@@ -16,15 +16,15 @@ test target="pure":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{target}}" in
-      pure)    exec blood test --skip-tag host app pkg src tools/lab ;;
+      pure)    exec blood test --skip-tag host --skip-tag process app pkg src tools/lab ;;
       host)    exec blood test --tag host app pkg src tools/lab ;;
-      all)     exec blood test app pkg src tools/lab ;;
+      all)     exec blood test --skip-tag process app pkg src tools/lab ;;
       changed)
         mapfile -t files < <(git diff --name-only HEAD; git ls-files --others --exclude-standard)
         blood_files=()
         for f in "${files[@]}"; do [[ "$f" == *.blood ]] && blood_files+=("$f"); done
         if [ "${#blood_files[@]}" -eq 0 ]; then
-          exec blood test --skip-tag host app pkg src tools/lab
+          exec blood test --skip-tag host --skip-tag process app pkg src tools/lab
         fi
         exec blood test --all-reaching "${blood_files[@]}"
         ;;
@@ -46,8 +46,7 @@ build:
 
 # Exercise only the freshly built CLI
 test-cli: build
-    bash tools/test-cli.sh
-    python3 tools/process-tests.py
+    blood test --tag process tools/lab
 
 fmt:
     treefmt --walk filesystem flake.nix nix

@@ -29,6 +29,8 @@ buildBloodPackage {
   '';
 
   extraTestFlags = [
+    "--skip-tag"
+    "process"
     "app"
     "pkg"
     "src"

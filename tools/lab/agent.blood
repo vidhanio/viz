@@ -1,9 +1,131 @@
 namespace lab.agent
 
+priv fn write_line(line: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out("$line\n")).is_ok()
+}
+
+priv fn bg_update(body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$body}}"
+}
+
+priv fn bg_chunk(text: str) -> str {
+    let encoded = std.json.encode(text)
+    bg_update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":$encoded}}")
+}
+
+priv fn bg_idle(reason: str = "end_turn") -> str {
+    let encoded = std.json.encode(reason)
+    bg_update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":$encoded}")
+}
+
+priv fn bg_id_raw(c: std.json.Cursor) -> str {
+    let .Ok(id_cur) = try c.field("id") else { return "null" }
+    let .Ok(raw) = try id_cur.raw() else { return "null" }
+    std.text.from_utf8_slice(raw) ?? "null"
+}
+
+priv fn run_bg_agent() -> u8 needs { std.sys.Stdio } {
+    let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: acp.MAX_FRAME })
+    let held = false
+    loop {
+        let read: Option<Option<str>> = try input.next_line()
+        let .Some(line) = read else { return 1 }
+        let .Some(frame) = line else { return 0 }
+        let cur = std.json.Cursor.new(frame)
+        let rid = bg_id_raw(cur)
+        let method: Option<str> = cur.opt_str("method") catch {
+            std.json.Bad { .. } => .None
+        }
+        if method is .Some(m) {
+            match m {
+                "initialize" => {
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"bg\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}") { return 1 }
+                }
+                "session/new" => {
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"sessionId\":\"s\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"review\",\"description\":\"Review diff\"},{\"type\":\"command\",\"name\":\"help\",\"description\":\"Agent help\"}]}}") { return 1 }
+                }
+                "session/prompt" => {
+                    let text = try {
+                        cur.field("params")?.field("prompt")?.index(0)?.field("text")?.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return 1
+                    }
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"messageId\":\"u\"}}") { return 1 }
+                    if !write_line(bg_update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")) { return 1 }
+                    match text {
+                        "bg-work" => {
+                            if !write_line(bg_update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-bg\",\"title\":\"Run suite\",\"status\":\"running\"}")) { return 1 }
+                            if !write_line(bg_update("{\"sessionUpdate\":\"notice\",\"severity\":\"warning\",\"title\":\"cache warming\"}")) { return 1 }
+                            if !write_line(bg_chunk("working")) { return 1 }
+                            held = true
+                        }
+                        "emit-after" => {
+                            if !write_line(bg_chunk("done-m1")) { return 1 }
+                            if !write_line(bg_idle()) { return 1 }
+                            if !write_line(bg_update("{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"late from m1\"}")) { return 1 }
+                            if !write_line(bg_chunk("unsolicited-from-m1")) { return 1 }
+                        }
+                        "ask-url" => {
+                            if !write_line(bg_chunk("asking")) { return 1 }
+                            if !write_line("{\"jsonrpc\":\"2.0\",\"id\":\"q-url\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Approve OAuth\",\"url\":\"https://example.invalid/oauth\",\"elicitationId\":\"e1\"}}") { return 1 }
+                            held = true
+                        }
+                        _ => {
+                            if !write_line(bg_chunk("echo:$text")) { return 1 }
+                            if !write_line(bg_idle()) { return 1 }
+                        }
+                    }
+                }
+                "tool_call/cancel" => {
+                    let tool_id = try {
+                        cur.field("params")?.field("toolCallId")?.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return 1
+                    }
+                    let enc_id = std.json.encode(tool_id)
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{}}") { return 1 }
+                    if !write_line(bg_update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":$enc_id,\"status\":\"cancelled\"}")) { return 1 }
+                    if held {
+                        held = false
+                        if !write_line(bg_chunk(" tool-cancelled")) { return 1 }
+                        if !write_line(bg_idle()) { return 1 }
+                    }
+                }
+                "session/cancel" => {
+                    if held {
+                        held = false
+                        if !write_line(bg_idle("cancelled")) { return 1 }
+                    }
+                }
+                _ => {}
+            }
+        } else if rid == "\"q-url\"" {
+            let res = try {
+                cur.opt_field("result")?
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if res is .Some(r) {
+                let act = r.str_or("action", "decline") catch {
+                    std.json.Bad { .. } => "decline"
+                }
+                held = false
+                if !write_line(bg_chunk(" $act")) { return 1 }
+                if !write_line(bg_idle()) { return 1 }
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--bg" {
+            return run_bg_agent()
+        }
+        let steering = args.len() > 0 && args[0] == "--steer"
         let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: acp.MAX_FRAME })
-        let script = acp.Script.new()
+        let script = acp.Script.new(steering)
         std.sys.Stdio.eprintln("scripted agent ready")
         loop {
             let read: Option<Option<str>> = try input.next_line()
@@ -11,7 +133,7 @@ pub fn main() -> u8 {
             let .Some(frame) = line else { return 0 }
             let .Ok(replies) = try script.reply(frame) else { return 1 }
             for reply in replies {
-                if (try std.sys.Stdio.write_out("$reply\n")).is_err() { return 1 }
+                if !write_line(reply) { return 1 }
             }
         }
     }

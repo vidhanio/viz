@@ -56,7 +56,6 @@
             packages = [
               config.treefmt.build.wrapper
               pkgs.just
-              pkgs.python3
             ];
             shellHook = ''
               # Keep one compiler store per checkout, outside Blood's source tree.

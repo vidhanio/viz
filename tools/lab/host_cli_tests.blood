@@ -1,0 +1,106 @@
+namespace lab
+
+priv layer CliProcHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+}
+
+priv struct CliProcEnv {
+    priv viz_bin: str
+    priv root: str
+    priv xdg_state: str
+    priv xdg_config: str
+    priv env: Vec<str>
+}
+
+priv fn cli_proc_make_env(root: str) -> CliProcEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
+    assert(std.sys.Fs.exists(viz_bin)?)
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let xdg_state = std.path.join(root, "state")
+    let xdg_config = std.path.join(root, "config")
+    let viz_state = std.path.join(xdg_state, "viz")
+    let viz_config = std.path.join(std.path.join(xdg_config, "viz"), "config.toml")
+    let env: Vec<str> = [
+        "HOME=$root",
+        "PATH=$path_var",
+        "XDG_STATE_HOME=$xdg_state",
+        "XDG_CONFIG_HOME=$xdg_config",
+        "VIZ_STATE=$viz_state",
+        "VIZ_CONFIG=$viz_config",
+    ]
+    CliProcEnv { viz_bin, root: root.clone(), xdg_state, xdg_config, env }
+}
+
+priv fn cli_proc_run(cfg: CliProcEnv, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(cfg.viz_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cfg.root.clone()
+    cmd.env = .Some(cfg.env.clone())
+    cmd.timeout_ns = std.time.seconds(5).ns.to_u64()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn cli_proc_assert_unavailable(cfg: CliProcEnv, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = cli_proc_run(cfg, args)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 2 })
+    assert(out.stdout.is_empty())
+    assert(!out.stderr.is_empty())
+}
+
+priv fn cli_proc_assert_exact_unavailable(cfg: CliProcEnv, args: [str], expected_err: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = cli_proc_run(cfg, args)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 2 })
+    assert(out.stdout.is_empty())
+    assert(out.stderr == expected_err)
+}
+
+@tag("process")
+test "CLI help, completions, unavailable commands, and no state side effects" {
+    provide { CliProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("viz-cli-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = cli_proc_make_env(dir.path())?
+
+        let help = cli_proc_run(cfg, ["--help"])?
+        assert(!help.timed_out)
+        assert(help.status == .Code { code: 0 })
+        assert(help.stderr.is_empty())
+        assert(help.stdout.contains("Usage: viz"))
+        assert(help.stdout.contains("Examples:"))
+        assert(help.stdout.contains("Exit codes:"))
+        for sub in [
+            "run", "send", "stop", "show", "search", "list", "models", "usage",
+            "project", "thread", "queue", "questions", "answer", "tasks", "completions",
+        ] {
+            assert(help.stdout.contains(sub))
+        }
+
+        for shell in ["bash", "zsh", "fish"] {
+            let comp = cli_proc_run(cfg, ["completions", shell.clone()])?
+            assert(!comp.timed_out)
+            assert(comp.status == .Code { code: 0 })
+            assert(!comp.stdout.is_empty())
+            assert(comp.stdout.contains("viz"))
+            assert(comp.stderr.is_empty())
+        }
+
+        cli_proc_assert_unavailable(cfg, [])?
+        cli_proc_assert_exact_unavailable(cfg, ["tui"], "viz tui is unavailable in this build\n")?
+        cli_proc_assert_exact_unavailable(cfg, ["desktop"], "viz desktop is unavailable in this build\n")?
+        cli_proc_assert_unavailable(cfg, ["unknown"])?
+        cli_proc_assert_unavailable(cfg, ["--unknown"])?
+        cli_proc_assert_unavailable(cfg, ["history", "1"])?
+        cli_proc_assert_unavailable(cfg, ["page", "1", "latest", "3"])?
+        cli_proc_assert_unavailable(cfg, ["create", "1"])?
+        cli_proc_assert_unavailable(cfg, ["harnesses"])?
+        cli_proc_assert_unavailable(cfg, ["thread", "list"])?
+        cli_proc_assert_unavailable(cfg, ["run", "hello", "--id", "1"])?
+        cli_proc_assert_unavailable(cfg, ["run", "--stdin"])?
+        cli_proc_assert_unavailable(cfg, ["send", "1", "--stdin"])?
+
+        assert(!std.sys.Fs.exists(cfg.xdg_state)?)
+        assert(!std.sys.Fs.exists(cfg.xdg_config)?)
+    }
+}
