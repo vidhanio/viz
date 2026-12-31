@@ -1,0 +1,313 @@
+namespace viz.runtime
+
+@derive(Copy, Eq, Show)
+pub enum HandoffReason {
+    HarnessSwitch
+    SessionLost
+    ManualHandoff
+}
+
+@derive(Eq)
+pub struct ChangedFile {
+    pub path: str
+    pub status: str
+}
+
+@derive(Eq)
+pub struct CommandOutcome {
+    pub command: str
+    pub exit_code: i32
+    pub summary: str
+}
+
+@derive(Eq)
+pub struct TurnDigest {
+    pub revision: viz.contract.Revision
+    pub prompt: str
+    pub reply: str
+    pub status: viz.contract.Status
+}
+
+pub struct HandoffInput {
+    pub reason: HandoffReason
+    pub from_harness: Option<str>
+    pub to_harness: str
+    pub original_goal: str
+    pub recent_turns: Vec<TurnDigest>
+    pub changed_files: Vec<ChangedFile>
+    pub command_outcomes: Vec<CommandOutcome>
+    pub max_bytes: u64 = 4096
+}
+
+@derive(Eq)
+pub struct HandoffSummary {
+    pub text: str
+    pub included_turns: u64
+    pub truncated: bool
+}
+
+priv fn reason_label(reason: HandoffReason) -> str {
+    match reason {
+        .HarnessSwitch => "harness switch"
+        .SessionLost => "session lost"
+        .ManualHandoff => "manual handoff"
+    }
+}
+
+priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = text.floor_char_boundary(max_bytes)
+    text[0..end].clone()
+}
+
+priv fn truncate_with_marker(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let marker = "..."
+    if max_bytes <= marker.len() {
+        return truncate_utf8(text, max_bytes)
+    }
+    let body = truncate_utf8(text, max_bytes - marker.len())
+    "$body$marker"
+}
+
+priv fn dedup_turns(turns: [TurnDigest]) -> Vec<TurnDigest> {
+    let out: Vec<TurnDigest> = []
+    for turn in turns {
+        let seen = for prev in out {
+            if prev.revision == turn.revision
+                && prev.prompt == turn.prompt
+                && prev.reply == turn.reply
+                && prev.status == turn.status
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(TurnDigest {
+                revision: turn.revision,
+                prompt: turn.prompt.clone(),
+                reply: turn.reply.clone(),
+                status: turn.status,
+            })
+        }
+    }
+    out
+}
+
+priv fn dedup_files(files: [ChangedFile]) -> Vec<ChangedFile> {
+    let out: Vec<ChangedFile> = []
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for f in files {
+        match index.lookup(f.path) {
+            .Some(pos) => {
+                out[pos] = ChangedFile { path: f.path.clone(), status: f.status.clone() }
+            }
+            .None => {
+                let pos = out.len()
+                index.insert(f.path.clone(), pos)
+                out.push(ChangedFile { path: f.path.clone(), status: f.status.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn dedup_commands(cmds: [CommandOutcome]) -> Vec<CommandOutcome> {
+    let out: Vec<CommandOutcome> = []
+    for c in cmds {
+        let seen = for prev in out {
+            if prev.command == c.command && prev.exit_code == c.exit_code && prev.summary == c.summary {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(CommandOutcome {
+                command: c.command.clone(),
+                exit_code: c.exit_code,
+                summary: c.summary.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn format_header(reason: HandoffReason, from_harness: Option<str>, to_harness: str) -> str {
+    let from = match from_harness {
+        .Some(name) => if name.is_empty() { "none" } else { name }
+        .None => "none"
+    }
+    "## Handoff\nReason: ${reason_label(reason)}\nFrom: $from\nTo: $to_harness\n"
+}
+
+priv fn format_goal(original_goal: str) -> str {
+    if original_goal.is_empty() {
+        return "\n## Original Goal\n(none)\n"
+    }
+    "\n## Original Goal\n$original_goal\n"
+}
+
+priv fn format_turn(t: TurnDigest) -> str {
+    let line = "- [r${t.revision.value} ${std.text.show(t.status)}] ${t.prompt}"
+    if !t.reply.is_empty() {
+        line.push(" -> ${t.reply}")
+    }
+    line.push("\n")
+    line
+}
+
+priv fn format_turns_section(lines: [str]) -> str {
+    if lines.is_empty() {
+        return "\n## Recent Work\n(none)\n"
+    }
+    let out = "\n## Recent Work\n"
+    for line in lines {
+        out.push(line)
+    }
+    out
+}
+
+priv fn format_files_section(files: [ChangedFile]) -> str {
+    if files.is_empty() {
+        return "\n## Changed Files\n(none)\n"
+    }
+    let out = "\n## Changed Files\n"
+    for f in files {
+        out.push("- ${f.status}: ${f.path}\n")
+    }
+    out
+}
+
+priv fn format_commands_section(cmds: [CommandOutcome]) -> str {
+    if cmds.is_empty() {
+        return "\n## Command Outcomes\n(none)\n"
+    }
+    let out = "\n## Command Outcomes\n"
+    for c in cmds {
+        if c.summary.is_empty() {
+            out.push("- `${c.command}` (exit ${c.exit_code})\n")
+        } else {
+            out.push("- `${c.command}` (exit ${c.exit_code}): ${c.summary}\n")
+        }
+    }
+    out
+}
+
+// Builds a deterministic, strictly byte-bounded, UTF-8-safe handoff summary.
+// Prioritizes the newest turns within the remaining byte budget after structured
+// header, goal, changed-file, and command-outcome sections.
+pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
+    if input.max_bytes == 0 {
+        return HandoffSummary { text: "", included_turns: 0, truncated: true }
+    }
+    let turns = dedup_turns(input.recent_turns.view_of())
+    let files = dedup_files(input.changed_files.view_of())
+    let cmds = dedup_commands(input.command_outcomes.view_of())
+
+    let header = format_header(input.reason, input.from_harness, input.to_harness)
+    let goal = format_goal(input.original_goal)
+    let files_sec = format_files_section(files.view_of())
+    let cmds_sec = format_commands_section(cmds.view_of())
+
+    let all_turn_lines: Vec<str> = []
+    for t in turns { all_turn_lines.push(format_turn(t)) }
+    let full_turns_sec = format_turns_section(all_turn_lines.view_of())
+
+    let full_len = header.len() + goal.len() + full_turns_sec.len() + files_sec.len() + cmds_sec.len()
+    if full_len <= input.max_bytes {
+        let out = "$header$goal$full_turns_sec$files_sec$cmds_sec"
+        return HandoffSummary { text: move out, included_turns: turns.len(), truncated: false }
+    }
+
+    let fixed_len = header.len() + goal.len() + files_sec.len() + cmds_sec.len()
+    if fixed_len < input.max_bytes {
+        let budget = input.max_bytes - fixed_len
+        let heading = "\n## Recent Work\n"
+        if budget >= heading.len() {
+            let line_budget = budget - heading.len()
+            let chosen_rev: Vec<str> = []
+            let used = 0u64
+            let i = all_turn_lines.len()
+            while i > 0 {
+                i -= 1
+                let line = all_turn_lines[i]
+                if used + line.len() <= line_budget {
+                    chosen_rev.push(line.clone())
+                    used += line.len()
+                } else {
+                    break
+                }
+            }
+            if chosen_rev.is_empty() && !all_turn_lines.is_empty() && line_budget > 0 {
+                let newest = all_turn_lines[all_turn_lines.len() - 1]
+                let clipped = truncate_with_marker(newest, line_budget - 1)
+                if !clipped.is_empty() {
+                    chosen_rev.push("$clipped\n")
+                }
+            }
+            let chosen: Vec<str> = []
+            let j = chosen_rev.len()
+            while j > 0 {
+                j -= 1
+                chosen.push(chosen_rev[j].clone())
+            }
+            let turns_sec = if chosen.is_empty() {
+                heading.clone()
+            } else {
+                format_turns_section(chosen.view_of())
+            }
+            let out = "$header$goal$turns_sec$files_sec$cmds_sec"
+            if out.len() <= input.max_bytes {
+                return HandoffSummary {
+                    text: move out,
+                    included_turns: chosen.len(),
+                    truncated: true,
+                }
+            }
+        }
+    }
+
+    // Tight budget fallback: keep section headers in priority order and clip strictly at UTF-8 boundary.
+    let combined = "$header$goal$full_turns_sec$files_sec$cmds_sec"
+    let clipped = truncate_with_marker(combined, input.max_bytes)
+    let included = 0u64
+    for line in all_turn_lines {
+        if clipped.contains(line) { included += 1 }
+    }
+    HandoffSummary { text: move clipped, included_turns: included, truncated: true }
+}
+
+// Prepends an optional handoff summary cleanly ahead of the user's next prompt.
+pub fn compose_prompt(handoff: Option<HandoffSummary>, next_prompt: str) -> str {
+    match handoff {
+        .None => next_prompt.clone()
+        .Some(summary) => {
+            if summary.text.is_empty() {
+                next_prompt.clone()
+            } else {
+                "${summary.text}\n\n## Next Request\n$next_prompt"
+            }
+        }
+    }
+}
+
+// Filters out already-seen turns (revision <= already_seen_rev) and deduplicates
+// repeated revisions so resuming or rebuilding never duplicates transcript history.
+pub fn dedup_replay_turns(turns: [TurnDigest], already_seen_rev: viz.contract.Revision) -> Vec<TurnDigest> {
+    let out: Vec<TurnDigest> = []
+    let seen: Set<viz.contract.Revision> = Set.new<viz.contract.Revision>()
+    for t in turns {
+        if t.revision.value <= already_seen_rev.value { continue }
+        if !seen.insert(t.revision) { continue }
+        out.push(TurnDigest {
+            revision: t.revision,
+            prompt: t.prompt.clone(),
+            reply: t.reply.clone(),
+            status: t.status,
+        })
+    }
+    out
+}

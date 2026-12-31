@@ -1,0 +1,178 @@
+namespace viz.runtime
+
+priv fn warm_target(project: u64, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project },
+        thread: viz.contract.Thread { value: thread },
+    }
+}
+
+priv fn sec(n: i64) -> u64 {
+    std.time.seconds(n).ns.to_u64()
+}
+
+test "bound-warm-sessions" {
+    let t1 = warm_target(1, 1)
+    let t2 = warm_target(1, 2)
+    let t3 = warm_target(1, 3)
+    let t4 = warm_target(1, 4)
+    let b1 = warm_target(1, 10)
+    let b2 = warm_target(1, 11)
+    let b3 = warm_target(1, 12)
+    let act = warm_target(1, 20)
+    let p2_t1 = warm_target(2, 1)
+
+    let limits = WarmLimits.from_durations(std.time.seconds(60), 2, 2)
+    assert limits.idle_ttl().ns == std.time.seconds(60).ns
+    assert limits.with_idle_ttl(std.time.seconds(10)).idle_ttl_ns == sec(10)
+    assert (try limits.validate()).is_ok()
+    assert (try WarmLimits { idle_ttl_ns: 0, max_idle: cache.MAX_ENTRIES + 1, max_background: 0 }.validate()).is_err()
+
+    let pool = WarmPool.new(limits)
+
+    // Active sessions are never evicted by idle or background caps.
+    pool.mark_active(act, sec(0))
+    assert pool.state_of(act) == .Some(.Active)
+    assert pool.active_count() == 1
+
+    // Exceed max_idle and verify exact LRU eviction order after touching t1.
+    assert pool.mark_idle(t1, sec(1)).is_empty()
+    assert pool.mark_idle(t2, sec(2)).is_empty()
+    pool.push_warm_output(t2, "pending warm note")
+    pool.touch(t1, sec(3))
+    let evicted = pool.mark_idle(t3, sec(4))
+    assert evicted == [Retired { target: t2, reason: .IdleLru }]
+    assert pool.take_warm_output(t2) == ""
+    assert pool.state_of(t2) is .None
+    assert pool.state_of(t1) == .Some(.Idle)
+    assert pool.state_of(t3) == .Some(.Idle)
+    assert pool.state_of(act) == .Some(.Active)
+    assert pool.idle_count() == 2
+
+    // Read existing warm-session output before sending the next prompt.
+    pool.push_warm_output(t1, "background build finished; ")
+    pool.push_warm_output(t1, "all checks green")
+    assert pool.take_warm_output(t1) == "background build finished; all checks green"
+    assert pool.take_warm_output(t1) == ""
+
+    // Exceed max_background and verify exact LRU eviction order after touching b1.
+    assert pool.mark_background(b1, sec(5)).is_empty()
+    assert pool.mark_background(b2, sec(6)).is_empty()
+    pool.touch(b1, sec(7))
+    let bg_evicted = pool.mark_background(b3, sec(8))
+    assert bg_evicted == [Retired { target: b2, reason: .BackgroundLru }]
+    assert pool.state_of(b2) is .None
+    assert pool.state_of(b1) == .Some(.Background)
+    assert pool.state_of(b3) == .Some(.Background)
+    assert pool.background_count() == 2
+    assert pool.state_of(act) == .Some(.Active)
+
+    // Vary the idle period via set_limits: tightening TTL retires t1 (last touched at 3s)
+    // while keeping t3 (last touched at 4s) alive at now=10s with ttl=6s.
+    let tighter = WarmLimits.from_durations(std.time.seconds(7), 2, 1)
+    let changed = pool.set_limits(tighter, sec(10))
+    assert changed == [
+        Retired { target: t1, reason: .IdleTimeout },
+        Retired { target: b1, reason: .BackgroundLru },
+    ]
+    assert pool.state_of(t1) is .None
+    assert pool.state_of(t3) == .Some(.Idle)
+    assert pool.state_of(b1) is .None
+    assert pool.state_of(b3) == .Some(.Background)
+
+    // Advance past t3's idle deadline and sweep.
+    assert pool.sweep(sec(10)).is_empty()
+    assert pool.sweep(sec(11)) == [Retired { target: t3, reason: .IdleTimeout }]
+    assert pool.idle_count() == 0
+
+    // Moving or deleting a thread retires its session (active, idle, or background) and output.
+    assert pool.mark_idle(t4, sec(12)).is_empty()
+    pool.push_warm_output(t4, "unsent")
+    assert pool.retire(t4, .Moved) == .Some(Retired { target: t4, reason: .Moved })
+    assert pool.state_of(t4) is .None
+    assert pool.take_warm_output(t4) == ""
+    assert pool.retire(t4, .Moved) is .None
+
+    // Deleting a project scope retires every matching thread in project 1 while sparing project 2.
+    assert pool.mark_idle(p2_t1, sec(13)).is_empty()
+    pool.push_warm_output(b3, "bg output")
+    pool.push_warm_output(p2_t1, "p2 output")
+    let scope_retired = pool.retire_scope(warm_target(1, 0), .Deleted)
+    assert scope_retired == [
+        Retired { target: b3, reason: .Deleted },
+        Retired { target: act, reason: .Deleted },
+    ]
+    assert pool.active_count() == 0
+    assert pool.background_count() == 0
+    assert pool.take_warm_output(b3) == ""
+    assert pool.state_of(p2_t1) == .Some(.Idle)
+    assert pool.take_warm_output(p2_t1) == "p2 output"
+}
+
+test "warm pool output is strictly bounded on UTF-8 boundaries" {
+    let t = warm_target(1, 1)
+    let pool = WarmPool.new(WarmLimits.from_durations(std.time.seconds(30), 2, 2))
+    let chunk = std.text.repeat("a", viz.contract.MAX_OUTPUT - 1)
+    pool.push_warm_output(t, chunk)
+    pool.push_warm_output(t, "☃☃")
+    let out = pool.take_warm_output(t)
+    assert out.len() <= viz.contract.MAX_OUTPUT
+    assert out.len() == viz.contract.MAX_OUTPUT - 1
+    assert out.is_char_boundary(out.len())
+}
+
+test "warm pool simulation enforces idle/background caps and TTI expiry" {
+    let max_idle = 3u64
+    let max_bg = 2u64
+    let ttl_s = 10i64
+    let pool = WarmPool.new(WarmLimits.from_durations(std.time.seconds(ttl_s), max_idle, max_bg))
+    let now_s = 0i64
+    let idle_since: Map<viz.contract.Target, i64> = Map.new<viz.contract.Target, i64>()
+
+    for step in 0u64..40u64 {
+        now_s += 2
+        let tid = (step % 6) + 1
+        let t = warm_target(1, tid)
+        let action = step % 5
+        if action == 0 {
+            pool.mark_active(t, sec(now_s))
+            let _ = idle_since.remove(t)
+        } else if action == 1 {
+            let evicted = pool.mark_idle(t, sec(now_s))
+            for r in evicted {
+                let _ = idle_since.remove(r.target)
+            }
+            idle_since.insert(t, now_s)
+        } else if action == 2 {
+            let _ = pool.mark_background(t, sec(now_s))
+            let _ = idle_since.remove(t)
+        } else if action == 3 {
+            let before = pool.state_of(t)
+            pool.touch(t, sec(now_s))
+            if before == .Some(.Idle) {
+                let prev = idle_since.lookup(t) ?? now_s
+                if now_s - prev < ttl_s {
+                    idle_since.insert(t, now_s)
+                }
+            }
+        } else {
+            let swept = pool.sweep(sec(now_s))
+            for r in swept {
+                assert r.reason == .IdleTimeout
+                let ts = idle_since.lookup(r.target) ?? now_s
+                assert now_s - ts >= ttl_s
+                let _ = idle_since.remove(r.target)
+            }
+            for k in idle_since.keys_view() {
+                let ts = idle_since.lookup(k) ?? now_s
+                assert now_s - ts < ttl_s
+            }
+        }
+        assert pool.idle_count() <= max_idle
+        assert pool.background_count() <= max_bg
+    }
+    let _ = pool.retire_scope(warm_target(1, 0), .Stopped)
+    assert pool.active_count() == 0
+    assert pool.idle_count() == 0
+    assert pool.background_count() == 0
+}

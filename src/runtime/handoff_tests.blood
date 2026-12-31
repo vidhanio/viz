@@ -1,0 +1,135 @@
+namespace viz.runtime
+
+priv fn rev(n: u64) -> viz.contract.Revision {
+    viz.contract.Revision { value: n }
+}
+
+test "resume-or-rebuild-context" {
+    let t1 = TurnDigest {
+        revision: rev(1),
+        prompt: "inspect parser",
+        reply: "found unused branch",
+        status: .Completed,
+    }
+    let t2 = TurnDigest {
+        revision: rev(2),
+        prompt: "fix parser bug",
+        reply: "patched lexer guard",
+        status: .Completed,
+    }
+    let t3 = TurnDigest {
+        revision: rev(3),
+        prompt: "verify café ☃ handling",
+        reply: "utf-8 tests green ☃",
+        status: .Completed,
+    }
+
+    // Switch harness A -> B -> A: when resuming an intact session at revision 2,
+    // dedup_replay_turns drops already-seen turns and duplicate revisions without rebuilding.
+    let replayed = dedup_replay_turns([t1.clone(), t2.clone(), t2.clone(), t3.clone(), t3.clone()], rev(2))
+    assert replayed.len() == 1
+    assert replayed[0].revision == rev(3)
+    assert replayed[0].prompt == "verify café ☃ handling"
+    assert compose_prompt(.None, "continue work") == "continue work"
+
+    // Switch harness A -> B with a full structured handoff summary.
+    let switch_summary = build_handoff(HandoffInput {
+        reason: .HarnessSwitch,
+        from_harness: .Some("alpha"),
+        to_harness: "beta",
+        original_goal: "Ship UTF-8 safe parser fix",
+        recent_turns: [t1.clone(), t2.clone(), t2.clone(), t3.clone()],
+        changed_files: [
+            ChangedFile { path: "src/parser.blood", status: "added" },
+            ChangedFile { path: "src/parser.blood", status: "modified" },
+            ChangedFile { path: "src/lexer.blood", status: "modified" },
+        ],
+        command_outcomes: [
+            CommandOutcome { command: "just test", exit_code: 0, summary: "12 passed" },
+            CommandOutcome { command: "just test", exit_code: 0, summary: "12 passed" },
+        ],
+    })
+    assert !switch_summary.truncated
+    assert switch_summary.included_turns == 3
+    assert switch_summary.text.contains("Reason: harness switch")
+    assert switch_summary.text.contains("From: alpha")
+    assert switch_summary.text.contains("To: beta")
+    assert switch_summary.text.contains("Ship UTF-8 safe parser fix")
+    assert switch_summary.text.contains("modified: src/parser.blood")
+    assert !switch_summary.text.contains("added: src/parser.blood")
+    assert switch_summary.text.contains("modified: src/lexer.blood")
+    assert switch_summary.text.contains("`just test` (exit 0): 12 passed")
+    assert switch_summary.text.len() <= 4096
+
+    let combined = compose_prompt(.Some(switch_summary), "finish edge cases")
+    assert combined.contains("## Next Request\nfinish edge cases")
+
+    // Simulate a lost session and verify rebuild carries goal, newest turns,
+    // changed files, and command outcomes within strict byte & UTF-8 bounds.
+    let lost_summary = build_handoff(HandoffInput {
+        reason: .SessionLost,
+        from_harness: .Some("beta"),
+        to_harness: "alpha",
+        original_goal: "Ship UTF-8 safe parser fix",
+        recent_turns: [t1, t2, t3],
+        changed_files: [ChangedFile { path: "src/parser.blood", status: "modified" }],
+        command_outcomes: [CommandOutcome { command: "just gate", exit_code: 0, summary: "ok" }],
+        max_bytes: 260,
+    })
+    assert lost_summary.truncated
+    assert lost_summary.text.len() <= 260
+    assert lost_summary.text.is_char_boundary(lost_summary.text.len())
+    assert lost_summary.text.contains("Reason: session lost")
+    assert lost_summary.text.contains("Ship UTF-8 safe parser fix")
+    assert lost_summary.text.contains("modified: src/parser.blood")
+    assert lost_summary.text.contains("`just gate` (exit 0): ok")
+    // Newest turn is prioritized when older turns must be dropped.
+    assert lost_summary.included_turns == 1
+    assert lost_summary.text.contains("r3")
+    assert !lost_summary.text.contains("r1")
+}
+
+test "build_handoff handles tiny budgets and multibyte UTF-8 without panicking" {
+    let input_goal = "café ☃ 日本語"
+    for budget in 0u64..16u64 {
+        let s = build_handoff(HandoffInput {
+            reason: .ManualHandoff,
+            from_harness: .None,
+            to_harness: "agent-b",
+            original_goal: input_goal.clone(),
+            recent_turns: [TurnDigest {
+                revision: rev(1),
+                prompt: "☃ café",
+                reply: "日本語",
+                status: .Completed,
+            }],
+            changed_files: [],
+            command_outcomes: [],
+            max_bytes: budget,
+        })
+        assert s.text.len() <= budget
+        assert s.truncated
+        assert s.text.is_char_boundary(s.text.len())
+    }
+
+    // Budget hits right in the middle of multibyte characters in the newest turn.
+    let mid = build_handoff(HandoffInput {
+        reason: .SessionLost,
+        from_harness: .Some("a"),
+        to_harness: "b",
+        original_goal: "goal",
+        recent_turns: [TurnDigest {
+            revision: rev(1),
+            prompt: "☃☃☃☃☃☃☃☃☃☃ café café café",
+            reply: "☃☃☃☃☃☃",
+            status: .Interrupted,
+        }],
+        changed_files: [],
+        command_outcomes: [],
+        max_bytes: 140,
+    })
+    assert mid.text.len() <= 140
+    assert mid.truncated
+    assert mid.text.is_char_boundary(mid.text.len())
+    assert mid.included_turns == 1
+}
