@@ -1,0 +1,415 @@
+namespace viz.runtime
+
+/// Default maximum total archive / unpacked payload size (64 MiB).
+pub const DEFAULT_BUNDLE_MAX_BYTES: u64 = 67_108_864u64
+/// Default maximum number of dirty files permitted in a transfer bundle.
+pub const DEFAULT_BUNDLE_MAX_FILES: u64 = 4096u64
+/// Expected length of a lowercase hex-encoded SHA-256 digest.
+pub const BUNDLE_DIGEST_HEX_LEN: u64 = 64u64
+/// Archive entry name for the serialized `BundleMetadata` JSON document.
+pub const BUNDLE_METADATA_ENTRY: str = "viz-transfer.json"
+/// Archive directory prefix under which all dirty workspace files are stored.
+pub const BUNDLE_FILES_PREFIX: str = "files/"
+/// Maximum byte length of a single validated relative file path inside a bundle.
+pub const MAX_SAFE_REL_PATH_BYTES: u64 = 4096u64
+
+/// Size and entry-count bounds enforced during transfer bundle packing and unpacking.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BundleLimits {
+    pub max_total_bytes: u64 = DEFAULT_BUNDLE_MAX_BYTES
+    pub max_files: u64 = DEFAULT_BUNDLE_MAX_FILES
+}
+
+pub fn BundleLimits.default() -> BundleLimits { BundleLimits {} }
+
+/// Validated 64-character lowercase hexadecimal SHA-256 digest over transfer archive bytes.
+@derive(Eq, Ord, Hash, Show)
+pub struct BundleDigest {
+    pub hex: str
+}
+
+/// Validated archive-safe relative file path (no leading/trailing `/`, `.`/`..`,
+/// NUL bytes, backslashes, empty segments, or Windows drive prefixes).
+@derive(Eq, Ord, Hash, Show)
+pub struct SafeRelPath {
+    pub value: str
+}
+
+/// Serializable timer state transported with a cross-machine thread move.
+@derive(Eq, Show, std.Json)
+pub struct BundleTimerRecord {
+    pub id: u64
+    pub kind: str
+    pub name: str
+    pub cron: str
+    pub tz: str
+    pub prompt: str
+    pub due_at: u64
+    pub next_due: u64
+}
+
+/// Structured manifest stored as `viz-transfer.json` inside every transfer bundle.
+@derive(Eq, Show, std.Json)
+pub struct BundleMetadata {
+    pub transfer_id: str
+    pub source_machine: u64
+    pub source_project: u64
+    pub source_thread: u64
+    pub dest_machine: u64
+    pub harness: str
+    pub local_commits: Vec<str> = []
+    pub dirty_files: Vec<str> = []
+    pub timers: Vec<BundleTimerRecord> = []
+}
+
+/// Typed failures for transfer bundle validation, packing, verification, and unpacking.
+@derive(Eq)
+pub enum BundleError {
+    TooLarge { bytes: u64, limit: u64 }
+    TooManyFiles
+    UnsafePath(str)
+    DigestMismatch
+    CorruptArchive(str)
+    MissingMetadata
+    Io(std.sys.IoError)
+}
+
+impl std.Show for BundleError {
+    fn show(err: BundleError, mut s: str) {
+        match err {
+            .TooLarge { bytes, limit } => s.push("TooLarge(bytes=${bytes}, limit=${limit})")
+            .TooManyFiles => s.push("TooManyFiles")
+            .UnsafePath(p) => s.push("UnsafePath(${p})")
+            .DigestMismatch => s.push("DigestMismatch")
+            .CorruptArchive(msg) => s.push("CorruptArchive(${msg})")
+            .MissingMetadata => s.push("MissingMetadata")
+            .Io(io_err) => s.push("Io(${io_err.kind.message()}: ${io_err.path})")
+        }
+    }
+}
+
+/// Complete packed transfer archive with its SHA-256 digest and normalized metadata.
+@derive(Eq, Show)
+pub struct PackedBundle {
+    pub tar_bytes: Vec<u8>
+    pub digest: BundleDigest
+    pub metadata: BundleMetadata
+}
+
+priv struct BundleStagedFile {
+    priv rel_path: SafeRelPath
+    priv bytes: Vec<u8>
+}
+
+priv enum BundleEntryTarget {
+    None
+    Metadata
+    File(SafeRelPath)
+    IgnoredDir
+}
+
+/// Returns whether `d.hex` is a valid 64-character lowercase SHA-256 hex digest.
+pub fn BundleDigest.is_valid(d: BundleDigest) -> bool {
+    d.hex.len() == BUNDLE_DIGEST_HEX_LEN && std.enc.is_lower_hex(d.hex)
+}
+
+/// Parses and validates a 64-character lowercase SHA-256 hex digest.
+pub fn BundleDigest.parse(raw: str) -> BundleDigest fails { BundleError } {
+    if raw.len() != BUNDLE_DIGEST_HEX_LEN || !std.enc.is_lower_hex(raw) { fail .DigestMismatch }
+    BundleDigest { hex: raw.clone() }
+}
+
+/// Computes the lowercase SHA-256 `BundleDigest` over `data`.
+pub fn BundleDigest.from_bytes(data: [u8]) -> BundleDigest {
+    BundleDigest { hex: std.enc.hex_32(std.crypto.sha256(data)) }
+}
+
+/// Verifies that `expected` is well-formed and matches the SHA-256 digest of `data`.
+pub fn BundleDigest.verify(expected: BundleDigest, data: [u8]) fails { BundleError } {
+    if !expected.is_valid() || BundleDigest.from_bytes(data) != expected { fail .DigestMismatch }
+}
+
+priv fn bundle_segment_safe(bytes: [u8], start: u64, end: u64) -> bool {
+    if end <= start { return false }
+    let seg_len = end - start
+    if seg_len == 1 && bytes[start] == '.' { return false }
+    if seg_len == 2 && bytes[start] == '.' && bytes[start + 1] == '.' { return false }
+    if seg_len >= 2 && bytes[start + 1] == ':' && std.text.is_ascii_alpha(bytes[start]) { return false }
+    true
+}
+
+/// Parses and validates a safe archive-relative file path.
+pub fn SafeRelPath.parse(raw: str) -> SafeRelPath fails { BundleError } {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    if n == 0 || n > MAX_SAFE_REL_PATH_BYTES || bytes[0] == '/' || bytes[n - 1] == '/' {
+        fail .UnsafePath(raw.clone())
+    }
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 0u8 || b == '\\' { fail .UnsafePath(raw.clone()) }
+        if b == '/' {
+            if !bundle_segment_safe(bytes, seg_start, i) { fail .UnsafePath(raw.clone()) }
+            seg_start = i + 1
+        }
+    }
+    if !bundle_segment_safe(bytes, seg_start, n) { fail .UnsafePath(raw.clone()) }
+    SafeRelPath { value: raw.clone() }
+}
+
+/// Validates a raw relative path string into a `SafeRelPath`.
+pub fn validate_safe_rel_path(raw: str) -> SafeRelPath fails { BundleError } {
+    SafeRelPath.parse(raw)?
+}
+
+/// Returns the tar archive entry path (`files/<rel_path>`) for this validated path.
+pub fn SafeRelPath.archive_path(p: SafeRelPath) -> str { "${BUNDLE_FILES_PREFIX}${p.value}" }
+
+/// Joins this validated relative path cleanly beneath `base_dir`.
+pub fn SafeRelPath.resolve_under(p: SafeRelPath, base_dir: str) -> str {
+    std.path.join(base_dir, p.value)
+}
+
+/// Constructs a pure `viz.server.TransferManifest` directly from a `PackedBundle`
+/// so `TransferCoordinator` and `transfer_bundle` compose seamlessly.
+pub fn PackedBundle.to_transfer_manifest(
+    bundle: PackedBundle,
+) -> viz.server.TransferManifest fails { viz.server.TransferRefusal } {
+    let id = viz.server.TransferId.parse(bundle.metadata.transfer_id)?
+    viz.server.TransferManifest {
+        id,
+        source: viz.server.RemoteLocation {
+            machine: viz.contract.Machine { value: bundle.metadata.source_machine },
+            target: viz.contract.Target {
+                project: viz.contract.Project { value: bundle.metadata.source_project },
+                thread: viz.contract.Thread { value: bundle.metadata.source_thread },
+            },
+        },
+        dest_machine: viz.contract.Machine { value: bundle.metadata.dest_machine },
+        harness: bundle.metadata.harness.clone(),
+        payload_bytes: bundle.tar_bytes.len(),
+        dirty_files: bundle.metadata.dirty_files.clone(),
+        local_commits: bundle.metadata.local_commits.clone(),
+        timer_count: bundle.metadata.timers.len(),
+    }
+}
+
+priv fn bundle_tar_options(limits: BundleLimits) -> tar.Options {
+    let opts = tar.Options.extract()
+    opts.max_entry_bytes = limits.max_total_bytes
+    opts.max_path_bytes = MAX_SAFE_REL_PATH_BYTES + BUNDLE_FILES_PREFIX.len()
+    opts
+}
+
+priv fn bundle_map_tar_error(err: tar.Error) -> BundleError {
+    match err {
+        .PathRejected { at, fault } => .UnsafePath("tar path rejected (${fault}) at offset ${at}")
+        .LinkRejected { at, fault } => .UnsafePath("tar link rejected (${fault}) at offset ${at}")
+        .TooLarge { len, cap, .. } => .TooLarge { bytes: len, limit: cap }
+        other => .CorruptArchive("${other}")
+    }
+}
+
+priv fn bundle_check_dir_entry(raw_path: str) fails { BundleError } {
+    let trimmed = if raw_path.ends_with("/") && raw_path.len() > 1 {
+        raw_path[0..raw_path.len() - 1].clone()
+    } else {
+        raw_path.clone()
+    }
+    if trimmed == "files" { return }
+    if !trimmed.starts_with(BUNDLE_FILES_PREFIX) { fail .UnsafePath(raw_path.clone()) }
+    let rel = trimmed[BUNDLE_FILES_PREFIX.len()..trimmed.len()].clone()
+    let _ = SafeRelPath.parse(rel)?
+}
+
+priv fn bundle_check_budget(current: u64, added: u64, limit: u64) -> u64 fails { BundleError } {
+    if added > limit || current > limit - added {
+        fail .TooLarge { bytes: current.saturating_add(added), limit }
+    }
+    current + added
+}
+
+/// Packs `meta` as `viz-transfer.json` plus each dirty file under `files/<rel_path>`
+/// into a real USTAR/PAX tar archive, enforcing `limits` and computing its SHA-256 `BundleDigest`.
+pub fn pack_transfer_bundle(
+    src_dir: str,
+    meta: BundleMetadata,
+    dirty_rel_paths: Vec<str>,
+    limits: BundleLimits,
+) -> PackedBundle needs { std.sys.Fs } fails { BundleError } {
+    if dirty_rel_paths.len() > limits.max_files { fail .TooManyFiles }
+
+    let safe_paths: Vec<SafeRelPath> = []
+    let seen: Set<str> = Set.new<str>()
+    let dirty_names: Vec<str> = []
+    for raw_path in dirty_rel_paths {
+        let safe = SafeRelPath.parse(raw_path)?
+        if seen.insert(safe.value.clone()) {
+            dirty_names.push(safe.value.clone())
+            safe_paths.push(move safe)
+        }
+    }
+
+    let staged: Vec<BundleStagedFile> = []
+    let payload_bytes: u64 = 0
+    for safe in safe_paths {
+        let full_path = safe.resolve_under(src_dir)
+        let info = std.sys.Fs.stat(full_path) catch { e => fail .Io(e) }
+        let _ = bundle_check_budget(payload_bytes, info.len, limits.max_total_bytes)?
+        let data = std.sys.Fs.read(full_path) catch { e => fail .Io(e) }
+        payload_bytes = bundle_check_budget(payload_bytes, data.len(), limits.max_total_bytes)?
+        staged.push(BundleStagedFile { rel_path: safe.clone(), bytes: move data })
+    }
+
+    let packed_meta = BundleMetadata {
+        transfer_id: meta.transfer_id.clone(),
+        source_machine: meta.source_machine,
+        source_project: meta.source_project,
+        source_thread: meta.source_thread,
+        dest_machine: meta.dest_machine,
+        harness: meta.harness.clone(),
+        local_commits: meta.local_commits.clone(),
+        dirty_files: move dirty_names,
+        timers: meta.timers.clone(),
+    }
+
+    let meta_bytes = std.bytes.of_str(std.json.encode(packed_meta))
+    let _ = bundle_check_budget(payload_bytes, meta_bytes.len(), limits.max_total_bytes)?
+
+    let writer = tar.Writer.with_options(bundle_tar_options(limits))
+    let out: Vec<u8> = []
+    let meta_hdr = tar.Header.file(BUNDLE_METADATA_ENTRY, meta_bytes.len())
+    writer.write_entry(meta_hdr, meta_bytes.view_of(), mut out) catch { e => fail bundle_map_tar_error(e) }
+    if out.len() > limits.max_total_bytes {
+        fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
+    }
+
+    for file in staged {
+        let hdr = tar.Header.file(file.rel_path.archive_path(), file.bytes.len())
+        writer.write_entry(hdr, file.bytes.view_of(), mut out) catch { e => fail bundle_map_tar_error(e) }
+        if out.len() > limits.max_total_bytes {
+            fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
+        }
+    }
+
+    writer.finish(mut out) catch { e => fail bundle_map_tar_error(e) }
+    if out.len() > limits.max_total_bytes {
+        fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
+    }
+
+    let digest = BundleDigest.from_bytes(out.view_of())
+    PackedBundle { tar_bytes: move out, digest, metadata: move packed_meta }
+}
+
+priv fn bundle_parse_and_stage(
+    bundle_bytes: [u8],
+    limits: BundleLimits,
+) -> (BundleMetadata, Vec<BundleStagedFile>) fails { BundleError } {
+    let reader = tar.Reader.with_options(bundle_tar_options(limits))
+    reader.push(bundle_bytes)
+    reader.finish()
+
+    let staged_meta_bytes: Option<Vec<u8>> = .None
+    let staged_files: Vec<BundleStagedFile> = []
+    let seen_files: Set<str> = Set.new<str>()
+    let total_unpacked: u64 = 0
+    let entry_target: BundleEntryTarget = .None
+    let entry_buf: Vec<u8> = []
+
+    loop {
+        match reader.next() catch { e => fail bundle_map_tar_error(e) } {
+            .Entry { header } => {
+                if !(entry_target is .None) { fail .CorruptArchive("nested tar entry") }
+                match header.kind {
+                    .Symlink | .Hardlink => fail .UnsafePath(header.path.clone())
+                    .Directory => {
+                        bundle_check_dir_entry(header.path)?
+                        entry_target = .IgnoredDir
+                        entry_buf = []
+                    }
+                    .Regular => {
+                        total_unpacked = bundle_check_budget(total_unpacked, header.size, limits.max_total_bytes)?
+                        if header.path == BUNDLE_METADATA_ENTRY {
+                            if staged_meta_bytes is .Some(_) { fail .CorruptArchive("duplicate metadata entry") }
+                            entry_target = .Metadata
+                            entry_buf = Vec.with_capacity<u8>(header.size)
+                        } else if header.path.starts_with(BUNDLE_FILES_PREFIX) {
+                            let rel_raw = header.path[BUNDLE_FILES_PREFIX.len()..header.path.len()].clone()
+                            let safe = SafeRelPath.parse(rel_raw)?
+                            if staged_files.len() >= limits.max_files { fail .TooManyFiles }
+                            if !seen_files.insert(safe.value.clone()) {
+                                fail .CorruptArchive("duplicate file entry: ${safe.value}")
+                            }
+                            entry_target = .File(move safe)
+                            entry_buf = Vec.with_capacity<u8>(header.size)
+                        } else {
+                            fail .UnsafePath(header.path.clone())
+                        }
+                    }
+                }
+            }
+            .Data { at, len } => {
+                let chunk = reader.buffer()[at..at + len]
+                match entry_target {
+                    .Metadata | .File(_) => entry_buf.push_bytes(chunk)
+                    .IgnoredDir => if len > 0 { fail .CorruptArchive("unexpected directory payload") }
+                    .None => fail .CorruptArchive("unexpected data outside entry")
+                }
+            }
+            .EntryEnd => {
+                let target = std.mem.replace(mut entry_target, .None)
+                let data = std.mem.replace(mut entry_buf, [])
+                match move target {
+                    .Metadata => staged_meta_bytes = .Some(move data)
+                    .File(rel_path) => staged_files.push(BundleStagedFile { rel_path: move rel_path, bytes: move data })
+                    .IgnoredDir => {}
+                    .None => fail .CorruptArchive("unexpected entry end")
+                }
+            }
+            .End => break
+            .NeedMore => fail .CorruptArchive("truncated tar archive")
+        }
+    }
+
+    reader.expect_end() catch { e => fail bundle_map_tar_error(e) }
+
+    let .Some(meta_bytes) = move staged_meta_bytes else { fail .MissingMetadata }
+    let meta = std.json.decode_bytes<BundleMetadata>(meta_bytes.view_of()) catch {
+        e => fail .CorruptArchive("invalid metadata json: ${e}")
+    }
+    if meta.dirty_files.len() > limits.max_files { fail .TooManyFiles }
+    for dirty_path in meta.dirty_files { let _ = SafeRelPath.parse(dirty_path)? }
+
+    (move meta, move staged_files)
+}
+
+/// Verifies archive size and SHA-256 digest before touching disk, then performs an atomic
+/// two-phase tar unpack: every entry path, size, and metadata record is validated in memory
+/// before creating `dest_dir` or writing any file.
+pub fn unpack_transfer_bundle(
+    bundle_bytes: [u8],
+    expected_digest: BundleDigest,
+    dest_dir: str,
+    limits: BundleLimits,
+) -> BundleMetadata needs { std.sys.Fs } fails { BundleError } {
+    if bundle_bytes.len() > limits.max_total_bytes {
+        fail .TooLarge { bytes: bundle_bytes.len(), limit: limits.max_total_bytes }
+    }
+    expected_digest.verify(bundle_bytes)?
+
+    let (meta, staged_files) = bundle_parse_and_stage(bundle_bytes, limits)?
+
+    std.sys.Fs.make_dir_all(dest_dir) catch { e => fail .Io(e) }
+    for file in staged_files {
+        let target_path = file.rel_path.resolve_under(dest_dir)
+        if (try std.path.parent(target_path)) is .Ok(parent_dir) {
+            if !parent_dir.is_empty() {
+                std.sys.Fs.make_dir_all(parent_dir) catch { e => fail .Io(e) }
+            }
+        }
+        std.sys.Fs.write(target_path, file.bytes) catch { e => fail .Io(e) }
+    }
+
+    move meta
+}

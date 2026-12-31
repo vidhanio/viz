@@ -1,0 +1,344 @@
+namespace viz.runtime
+
+priv fn tb_sample_timers() -> Vec<BundleTimerRecord> {
+    [
+        BundleTimerRecord {
+            id: 11u64,
+            kind: "once",
+            name: "",
+            cron: "",
+            tz: "UTC",
+            prompt: "check deploy status",
+            due_at: 1_700_000_600_000_000_000u64,
+            next_due: 1_700_000_600_000_000_000u64,
+        },
+        BundleTimerRecord {
+            id: 12u64,
+            kind: "cron",
+            name: "daily-standup",
+            cron: "0 9 * * 1-5",
+            tz: "America/New_York",
+            prompt: "post standup summary",
+            due_at: 0u64,
+            next_due: 1_700_050_000_000_000_000u64,
+        },
+    ]
+}
+
+priv fn tb_sample_metadata() -> BundleMetadata {
+    BundleMetadata {
+        transfer_id: "xfer-2j-0001",
+        source_machine: 1u64,
+        source_project: 7u64,
+        source_thread: 42u64,
+        dest_machine: 2u64,
+        harness: "claude",
+        local_commits: ["1111aaaa", "2222bbbb", "3333cccc"],
+        dirty_files: ["README.md", "src/nested/deep/module.blood", "assets/data.bin"],
+        timers: tb_sample_timers(),
+    }
+}
+
+priv fn tb_craft_raw_tar(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { tar.Error } {
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let out: Vec<u8> = []
+    for (path, data) in entries {
+        let hdr = tar.Header.file(path, data.len())
+        writer.write_entry(hdr, data.view_of(), mut out)?
+    }
+    writer.finish(mut out)?
+    move out
+}
+
+priv fn tb_meta_json_bytes(meta: BundleMetadata) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(meta))
+}
+
+test "transfer bundle round-trip preserves nested dirty files, commits, timers, and coordinator manifest" {
+    provide { std.sys.MemFs } {
+        let src = "/src-workspace"
+        let dst = "/dst-workspace"
+        std.sys.Fs.make_dir_all("${src}/src/nested/deep")?
+        std.sys.Fs.make_dir_all("${src}/assets")?
+
+        let readme_bytes = std.bytes.of_str("# transfer notes\nline 2\n")
+        let nested_bytes = std.bytes.of_str("namespace demo\npub fn answer() -> u64 { 42 }\n")
+        let bin_bytes: Vec<u8> = [0u8, 1u8, 2u8, 127u8, 128u8, 254u8, 255u8]
+
+        std.sys.Fs.write("${src}/README.md", readme_bytes)?
+        std.sys.Fs.write("${src}/src/nested/deep/module.blood", nested_bytes)?
+        std.sys.Fs.write("${src}/assets/data.bin", bin_bytes)?
+
+        let meta = tb_sample_metadata()
+        let dirty: Vec<str> = ["README.md", "src/nested/deep/module.blood", "assets/data.bin"]
+        let limits = BundleLimits.default()
+
+        let packed = pack_transfer_bundle(src, meta, dirty, limits)?
+        assert packed.digest.is_valid()
+        assert packed.digest == BundleDigest.from_bytes(packed.tar_bytes.view_of())
+        assert packed.tar_bytes.len() >= 1024u64
+        assert packed.metadata == meta
+
+        // Compose cleanly with pure viz.server.TransferCoordinator via to_transfer_manifest.
+        let manifest = packed.to_transfer_manifest()?
+        assert manifest.id == viz.server.TransferId.parse("xfer-2j-0001")?
+        assert manifest.source.machine == viz.contract.Machine { value: 1u64 }
+        assert manifest.source.target == viz.contract.Target {
+            project: viz.contract.Project { value: 7u64 },
+            thread: viz.contract.Thread { value: 42u64 },
+        }
+        assert manifest.dest_machine == viz.contract.Machine { value: 2u64 }
+        assert manifest.harness == "claude"
+        assert manifest.payload_bytes == packed.tar_bytes.len()
+        assert manifest.dirty_files == dirty
+        assert manifest.local_commits == meta.local_commits
+        assert manifest.timer_count == 2u64
+
+        let coord = viz.server.TransferCoordinator.new()
+        let ts1 = viz.contract.Timestamp { value: 100u64 }
+        let rec1 = coord.initiate_move(
+            move manifest,
+            false,
+            viz.server.ThreadKind.Thread,
+            ["claude", "codex"],
+            limits.max_total_bytes,
+            ts1,
+        )?
+        assert rec1.stage == .Prepared
+        let rec2 = coord.mark_payload_staged(rec1.manifest.id, viz.contract.Timestamp { value: 101u64 })?
+        assert rec2.stage == .PayloadStaged
+
+        // Unpack into a fresh destination directory and verify byte-exact restoration.
+        let unpacked = unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, dst, limits)?
+        assert unpacked == packed.metadata
+        assert unpacked.local_commits == ["1111aaaa", "2222bbbb", "3333cccc"]
+        assert unpacked.timers == tb_sample_timers()
+        assert std.sys.Fs.read("${dst}/README.md")? == readme_bytes
+        assert std.sys.Fs.read("${dst}/src/nested/deep/module.blood")? == nested_bytes
+        assert std.sys.Fs.read("${dst}/assets/data.bin")? == bin_bytes
+
+        // Complete adoption and source archival after unpack succeeds.
+        let dest_target = viz.contract.Target {
+            project: viz.contract.Project { value: 7u64 },
+            thread: viz.contract.Thread { value: 99u64 },
+        }
+        let rec3 = coord.adopt_at_destination(
+            rec2.manifest.id,
+            viz.contract.Machine { value: 2u64 },
+            dest_target,
+            viz.contract.Timestamp { value: 102u64 },
+        )?
+        assert rec3.stage == .Adopted
+        let rec4 = coord.archive_source_after_adoption(rec3.manifest.id, viz.contract.Timestamp { value: 103u64 })?
+        assert rec4.stage == .SourceArchived
+    }
+}
+
+test "transfer bundle rejects corrupted digest without writing anything to destination" {
+    provide { std.sys.MemFs } {
+        let src = "/digest-src"
+        let dst = "/digest-dst"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write("${src}/note.txt", std.bytes.of_str("important work"))?
+
+        let meta = tb_sample_metadata()
+        let packed = pack_transfer_bundle(src, meta, ["note.txt"], BundleLimits.default())?
+
+        let tampered = packed.tar_bytes.clone()
+        tampered[0] = tampered[0] ^ 0x01u8
+
+        let res = try unpack_transfer_bundle(tampered.view_of(), packed.digest, dst, BundleLimits.default())
+        assert res == .Err(.DigestMismatch)
+        assert !(std.sys.Fs.exists(dst)?)
+
+        // Invalid digest format is also rejected before touching disk.
+        let bad_digest = BundleDigest { hex: "NOT-A-VALID-SHA256" }
+        let res2 = try unpack_transfer_bundle(packed.tar_bytes.view_of(), bad_digest, dst, BundleLimits.default())
+        assert res2 == .Err(.DigestMismatch)
+        assert !(std.sys.Fs.exists(dst)?)
+    }
+}
+
+test "transfer bundle rejects path traversal and absolute paths with zero disk writes" {
+    provide { std.sys.MemFs } {
+        let meta_bytes = tb_meta_json_bytes(tb_sample_metadata())
+        let benign_bytes = std.bytes.of_str("should never hit disk")
+        let evil_bytes = std.bytes.of_str("pwned")
+
+        // Case 1: valid entry followed by '../escape' — atomic two-phase ensures benign file is NOT written.
+        let traversal_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, meta_bytes.clone()),
+            ("files/safe.txt", benign_bytes.clone()),
+            ("../escape", evil_bytes.clone()),
+        ])?
+        let traversal_digest = BundleDigest.from_bytes(traversal_tar.view_of())
+        let dst1 = "/dst-traversal"
+        let res1 = try unpack_transfer_bundle(traversal_tar.view_of(), traversal_digest, dst1, BundleLimits.default())
+        assert res1 is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(dst1)?)
+        assert !(std.sys.Fs.exists("/escape")?)
+
+        // Case 2: absolute path '/etc/passwd' — rejected with UnsafePath and zero writes.
+        let abs_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, meta_bytes.clone()),
+            ("files/safe.txt", benign_bytes.clone()),
+            ("/etc/passwd", evil_bytes.clone()),
+        ])?
+        let abs_digest = BundleDigest.from_bytes(abs_tar.view_of())
+        let dst2 = "/dst-absolute"
+        let res2 = try unpack_transfer_bundle(abs_tar.view_of(), abs_digest, dst2, BundleLimits.default())
+        assert res2 is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(dst2)?)
+        assert !(std.sys.Fs.exists("/etc/passwd")?)
+
+        // Case 3: traversal nested under files/ ('files/../escape') — rejected with UnsafePath.
+        let nested_esc_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, meta_bytes.clone()),
+            ("files/../escape", evil_bytes.clone()),
+        ])?
+        let nested_esc_digest = BundleDigest.from_bytes(nested_esc_tar.view_of())
+        let dst3 = "/dst-nested-escape"
+        let res3 = try unpack_transfer_bundle(nested_esc_tar.view_of(), nested_esc_digest, dst3, BundleLimits.default())
+        assert res3 is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(dst3)?)
+
+        // Case 4: backslash and symlink entries — both rejected with UnsafePath.
+        let backslash_tar = tb_craft_raw_tar([
+            (BUNDLE_METADATA_ENTRY, meta_bytes.clone()),
+            ("files/sub\\evil.txt", evil_bytes.clone()),
+        ])?
+        let bs_digest = BundleDigest.from_bytes(backslash_tar.view_of())
+        let dst4 = "/dst-backslash"
+        assert (try unpack_transfer_bundle(backslash_tar.view_of(), bs_digest, dst4, BundleLimits.default())) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(dst4)?)
+
+        let sym_writer = tar.Writer.with_options(tar.Options.raw())
+        let sym_tar: Vec<u8> = []
+        sym_writer.write_entry(tar.Header.file(BUNDLE_METADATA_ENTRY, meta_bytes.len()), meta_bytes.view_of(), mut sym_tar)?
+        sym_writer.write_entry(tar.Header.file("files/safe.txt", benign_bytes.len()), benign_bytes.view_of(), mut sym_tar)?
+        sym_writer.write_entry(tar.Header.symlink("files/escape-link", "../outside"), [], mut sym_tar)?
+        sym_writer.finish(mut sym_tar)?
+        let sym_digest = BundleDigest.from_bytes(sym_tar.view_of())
+        let dst5 = "/dst-symlink"
+        assert (try unpack_transfer_bundle(sym_tar.view_of(), sym_digest, dst5, BundleLimits.default())) is .Err(.UnsafePath(_))
+        assert !(std.sys.Fs.exists(dst5)?)
+
+        // Case 5: pack refuses unsafe dirty_rel_paths before touching disk.
+        assert (try pack_transfer_bundle("/nonexistent", tb_sample_metadata(), ["../secret"], BundleLimits.default())) is .Err(.UnsafePath(_))
+
+        // Direct SafeRelPath validation covers empty, absolute, '..', backslash, NUL, and drive prefix.
+        assert (try SafeRelPath.parse("")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("/etc/passwd")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("../escape")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("a/../b")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("a\\b")) is .Err(.UnsafePath(_))
+        assert (try SafeRelPath.parse("C:secret.txt")) is .Err(.UnsafePath(_))
+        let nul_str = str.from_utf8([97u8, 0u8, 98u8])?
+        assert (try SafeRelPath.parse(nul_str)) is .Err(.UnsafePath(_))
+    }
+}
+
+test "transfer bundle rejects oversized payloads, too many files, corrupt archives, and missing metadata" {
+    provide { std.sys.MemFs } {
+        let src = "/limit-src"
+        let dst = "/limit-dst"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write("${src}/a.bin", Vec.filled<u8>(2048u64, 65u8))?
+        std.sys.Fs.write("${src}/b.bin", Vec.filled<u8>(32u64, 66u8))?
+
+        let meta = tb_sample_metadata()
+
+        // Pack enforces max_total_bytes.
+        let tight_bytes = BundleLimits { max_total_bytes: 1024u64, max_files: 16u64 }
+        assert (try pack_transfer_bundle(src, meta, ["a.bin"], tight_bytes)) is .Err(.TooLarge { .. })
+
+        // Pack enforces max_files.
+        let tight_files = BundleLimits { max_total_bytes: 65_536u64, max_files: 1u64 }
+        assert (try pack_transfer_bundle(src, meta, ["a.bin", "b.bin"], tight_files)) == .Err(.TooManyFiles)
+
+        // Unpack enforces max_total_bytes BEFORE touching disk.
+        let packed = pack_transfer_bundle(src, meta, ["a.bin"], BundleLimits.default())?
+        let too_small = BundleLimits { max_total_bytes: packed.tar_bytes.len() - 1u64, max_files: 16u64 }
+        let unpack_res = try unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, dst, too_small)
+        assert unpack_res == .Err(.TooLarge { bytes: packed.tar_bytes.len(), limit: packed.tar_bytes.len() - 1u64 })
+        assert !(std.sys.Fs.exists(dst)?)
+
+        // Unpack rejects archives missing viz-transfer.json without writing files.
+        let no_meta_tar = tb_craft_raw_tar([("files/orphan.txt", std.bytes.of_str("orphan"))])?
+        let no_meta_digest = BundleDigest.from_bytes(no_meta_tar.view_of())
+        let missing_res = try unpack_transfer_bundle(no_meta_tar.view_of(), no_meta_digest, dst, BundleLimits.default())
+        assert missing_res == .Err(.MissingMetadata)
+        assert !(std.sys.Fs.exists(dst)?)
+
+        // Unpack rejects corrupt non-tar bytes with matching digest without touching disk.
+        let garbage = std.bytes.of_str("definitely not a tar archive")
+        let garbage_digest = BundleDigest.from_bytes(garbage.view_of())
+        assert (try unpack_transfer_bundle(garbage.view_of(), garbage_digest, dst, BundleLimits.default())) is .Err(.CorruptArchive(_))
+        assert !(std.sys.Fs.exists(dst)?)
+
+        // Metadata-only bundle (zero dirty files) and PAX long (>100B) paths round-trip cleanly.
+        let long_rel = "very/deeply/nested/workspace/directory/segment_one/segment_two/segment_three/segment_four/long_filename_over_100_bytes.blood"
+        std.sys.Fs.make_dir_all("${src}/very/deeply/nested/workspace/directory/segment_one/segment_two/segment_three/segment_four")?
+        let long_bytes = std.bytes.of_str("// pax long path payload\n")
+        std.sys.Fs.write("${src}/${long_rel}", long_bytes)?
+        let pax_packed = pack_transfer_bundle(src, meta, [long_rel.clone()], BundleLimits.default())?
+        let pax_dst = "/pax-dst"
+        let pax_unpacked = unpack_transfer_bundle(pax_packed.tar_bytes.view_of(), pax_packed.digest, pax_dst, BundleLimits.default())?
+        assert pax_unpacked.dirty_files == [long_rel.clone()]
+        assert std.sys.Fs.read("${pax_dst}/${long_rel}")? == long_bytes
+
+        let empty_packed = pack_transfer_bundle(src, meta, [], BundleLimits.default())?
+        let empty_dst = "/empty-files-dst"
+        let empty_unpacked = unpack_transfer_bundle(empty_packed.tar_bytes.view_of(), empty_packed.digest, empty_dst, BundleLimits.default())?
+        assert empty_unpacked.dirty_files.is_empty()
+        assert empty_unpacked.local_commits == meta.local_commits
+    }
+}
+
+@tag("host")
+test "transfer bundle host TempDir pack and unpack restores byte-exact workspace and metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("viz-transfer-bundle-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let src_dir = dir.join("source-ws")?
+        let dest_dir = dir.join("dest-ws")?
+        let nested_dir = std.path.join(src_dir, "src/feature/sub")
+        std.sys.Fs.make_dir_all(nested_dir)?
+
+        let file_a = std.bytes.of_str("pub fn hello() -> str { \"cross-machine\" }\n")
+        let file_b: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x00u8, 0x10u8, 0x20u8, 0xffu8]
+        std.sys.Fs.write(std.path.join(src_dir, "src/feature/sub/mod.blood"), file_a)?
+        std.sys.Fs.write(std.path.join(src_dir, "snapshot.bin"), file_b)?
+
+        let meta = BundleMetadata {
+            transfer_id: "550e8400-e29b-41d4-a716-446655440000",
+            source_machine: 10u64,
+            source_project: 3u64,
+            source_thread: 88u64,
+            dest_machine: 20u64,
+            harness: "codex",
+            local_commits: ["abc1234", "def5678"],
+            dirty_files: ["src/feature/sub/mod.blood", "snapshot.bin"],
+            timers: tb_sample_timers(),
+        }
+
+        let packed = pack_transfer_bundle(
+            src_dir,
+            meta,
+            ["src/feature/sub/mod.blood", "snapshot.bin"],
+            BundleLimits.default(),
+        )?
+        assert packed.digest.is_valid()
+
+        let unpacked = unpack_transfer_bundle(
+            packed.tar_bytes.view_of(),
+            packed.digest,
+            dest_dir,
+            BundleLimits.default(),
+        )?
+        assert unpacked == packed.metadata
+        assert std.sys.Fs.read(std.path.join(dest_dir, "src/feature/sub/mod.blood"))? == file_a
+        assert std.sys.Fs.read(std.path.join(dest_dir, "snapshot.bin"))? == file_b
+    }
+}
