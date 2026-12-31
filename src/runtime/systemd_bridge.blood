@@ -1,0 +1,110 @@
+namespace viz.runtime
+
+// Thin runtime bridge connecting pure `pkg/systemd` with host `std.sys.Env`
+// and `std.sys.Process` (`systemd-notify`). No-op when `NOTIFY_SOCKET` is unset.
+
+priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(move v) },
+        .None => .None,
+    }
+}
+
+pub struct SystemdBridge {
+    pub session: systemd.Session
+    pub activation: Option<systemd.SocketActivation>
+}
+
+pub fn SystemdBridge.from_env(current_pid: u64) -> SystemdBridge needs { std.sys.Env } fails { systemd.Error } {
+    let endpoint = systemd.NotifyEndpoint.parse_opt(env_opt("NOTIFY_SOCKET"))?
+    let activation = systemd.parse_activation(
+        current_pid,
+        env_opt("LISTEN_PID"),
+        env_opt("LISTEN_FDS"),
+        env_opt("LISTEN_FDNAMES"),
+    )?
+    let watchdog = systemd.parse_watchdog(
+        current_pid,
+        env_opt("WATCHDOG_USEC"),
+        env_opt("WATCHDOG_PID"),
+    )?
+    SystemdBridge {
+        session: systemd.Session.new(endpoint, watchdog),
+        activation,
+    }
+}
+
+pub fn SystemdBridge.from_current_process() -> SystemdBridge needs { std.sys.Env, std.sys.Process } fails { systemd.Error } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    SystemdBridge.from_env(pid)?
+}
+
+pub fn SystemdBridge.is_notify_enabled(b: SystemdBridge) -> bool {
+    b.session.is_notify_enabled()
+}
+
+pub fn SystemdBridge.activated_fd(b: SystemdBridge) -> Option<i32> {
+    match b.activation {
+        .Some(act) => if act.fds.is_empty() { .None } else { .Some(act.fds[0]) },
+        .None => .None,
+    }
+}
+
+pub fn build_systemd_notify_command(events: Vec<systemd.NotifyEvent>) -> Option<std.sys.Command> {
+    if events.is_empty() { return .None }
+    let args: Vec<str> = []
+    for ev in events {
+        match ev {
+            .Ready => args.push("--ready"),
+            .Reloading { monotonic_usec } => {
+                args.push("--reloading")
+                args.push("MONOTONIC_USEC=${monotonic_usec}")
+            }
+            .Stopping => args.push("--stopping"),
+            .Watchdog => args.push("WATCHDOG=1"),
+            .Status(text) => args.push("--status=${systemd.sanitize_status(text)}"),
+            .MainPid(pid) => args.push("--pid=${pid}"),
+            .Errno(code) => args.push("ERRNO=${code}"),
+        }
+    }
+    let cmd = std.sys.command("systemd-notify")
+    cmd.args = move args
+    .Some(move cmd)
+}
+
+priv fn dispatch_notify(b: SystemdBridge, events: Vec<systemd.NotifyEvent>) -> bool needs { std.sys.Process } {
+    if !b.session.is_notify_enabled() { return false }
+    let .Some(cmd) = build_systemd_notify_command(events) else { return false }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status == .Code(0)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
+    let events = b.session.mark_ready(now_usec, status)?
+    dispatch_notify(b, events)
+}
+
+pub fn SystemdBridge.notify_begin_reload(mut b: SystemdBridge, monotonic_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
+    let events = b.session.begin_reload(monotonic_usec, status)?
+    dispatch_notify(b, events)
+}
+
+pub fn SystemdBridge.notify_finish_reload(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
+    let events = b.session.finish_reload(now_usec, status)?
+    dispatch_notify(b, events)
+}
+
+pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
+    let events = b.session.begin_stop(status)?
+    dispatch_notify(b, events)
+}
+
+pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {
+    let events = b.session.tick_watchdog(now_usec)
+    if events.is_empty() { return false }
+    dispatch_notify(b, events)
+}

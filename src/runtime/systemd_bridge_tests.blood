@@ -1,0 +1,52 @@
+namespace viz.runtime
+
+test "systemd bridge is a clean no-op when systemd env vars are absent" {
+    let empty_pairs: Vec<(str, str)> = []
+    let env_map = std.sys.EnvMap.from(empty_pairs)?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let bridge = SystemdBridge.from_env(4242)?
+        assert(!bridge.is_notify_enabled())
+        assert(bridge.activated_fd().is_none())
+        assert(bridge.session.watchdog().is_none())
+    }
+}
+
+test "systemd bridge parses activation, watchdog, and formats systemd-notify args" {
+    let env_map = std.sys.EnvMap.from([
+        ("NOTIFY_SOCKET", "/run/user/1000/systemd/notify"),
+        ("LISTEN_PID", "777"),
+        ("LISTEN_FDS", "1"),
+        ("LISTEN_FDNAMES", "viz.socket"),
+        ("WATCHDOG_USEC", "60000000"),
+        ("WATCHDOG_PID", "777"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let bridge = SystemdBridge.from_env(777)?
+        assert(bridge.is_notify_enabled())
+        assert(bridge.activated_fd() == .Some(3))
+        assert(bridge.session.watchdog() == .Some(systemd.WatchdogSchedule {
+            timeout_usec: 60_000_000,
+            heartbeat_usec: 30_000_000,
+        }))
+
+        let ready_events = bridge.session.mark_ready(1_000, .Some("viz ready\nFAKE=1"))?
+        let .Some(ready_cmd) = build_systemd_notify_command(ready_events) else {
+            assert(false)
+            return
+        }
+        assert(ready_cmd.program == "systemd-notify")
+        assert(ready_cmd.args == ["--ready", "--status=viz ready FAKE=1"])
+
+        let reload_events = bridge.session.begin_reload(5_000, .Some("reloading config"))?
+        let .Some(reload_cmd) = build_systemd_notify_command(reload_events) else {
+            assert(false)
+            return
+        }
+        assert(reload_cmd.args == ["--reloading", "MONOTONIC_USEC=5000", "--status=reloading config"])
+
+        let _ = bridge.session.finish_reload(6_000, .None)?
+        assert(bridge.session.tick_watchdog(20_000_000).is_empty())
+        let wd = bridge.session.tick_watchdog(31_000_000)
+        assert(wd == [.Watchdog])
+    }
+}

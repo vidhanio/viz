@@ -369,7 +369,7 @@ priv fn b_member_policies() -> Vec<MemberPolicy> {
             pure: false,
             check_sources: false,
             local_sources_only: false,
-            allowed_deps: ["acp", "cache", "config", "discord", "git", "image", "log", "schedule", "tar", "time", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
+            allowed_deps: ["acp", "cache", "config", "discord", "git", "image", "log", "schedule", "systemd", "tar", "time", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
         },
         MemberPolicy { name: "viz.connection", path: "src/connection", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.contract", "viz.transport"] },
         MemberPolicy { name: "viz.cli", path: "src/cli", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.connection"] },
