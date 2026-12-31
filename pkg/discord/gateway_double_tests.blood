@@ -1,0 +1,206 @@
+namespace discord
+
+test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, op7, op9, and fatal close" {
+    let token = BotToken.parse("gw-lifecycle-token")?
+    let bot_id = UserId.new(10)
+    let alice = UserId.new(20)
+    let ch = ChannelId.new(30)
+
+    let server = LocalDiscord.new()
+    server.add_bot(bot_id, "bot", token)
+    server.add_user(alice, "alice", .Some("Alice"))
+    server.add_channel(ch, "general")
+
+    let gw = GatewaySession.new(token, Intents.default_bot())
+    assert(gw.phase() == .Disconnected)
+    assert(gw.connect_url() == DEFAULT_GATEWAY_URL)
+
+    // 1. Hello -> Identify -> Ready.
+    let hello = server.connect_gateway(10_000)
+    assert(gw.receive(hello, 0, 500)?.is_none())
+    assert(gw.phase() == .Connected)
+    assert(gw.next_deadline_ns() == .Some(5_000 * ratelimit.NS_PER_MS))
+
+    let out1 = gw.take_output()
+    assert(out1.len() == 1)
+    assert(out1[0].contains("\"op\":2"))
+    let reply1 = server.handle_gateway_frame(out1[0])
+    assert(reply1.close_code.is_none())
+    let .Some(.Ready(ready)) = gw.receive(reply1.frames[0], 1_000, 1)? else { assert false; return }
+    assert(ready.user.id == bot_id)
+    assert(gw.phase() == .Ready)
+    assert(gw.seq() == .Some(1))
+    assert(gw.can_resume())
+    assert(gw.connect_url() == "wss://resume.discord.test/?v=10&encoding=json")
+
+    // 2. Heartbeat -> ACK keeps session healthy.
+    assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 2).is_none())
+    assert(gw.awaiting_ack())
+    let hb = gw.take_output()
+    assert(hb.len() == 1)
+    assert(hb[0] == "{\"op\":1,\"d\":1}")
+    let ack = server.handle_gateway_frame(hb[0]).frames[0].clone()
+    assert(gw.receive(ack, 5_100 * ratelimit.NS_PER_MS, 3)?.is_none())
+    assert(!gw.awaiting_ack())
+
+    // 3. Zombie detection when server stops ACKing heartbeats.
+    server.set_zombie_mode(true)
+    let t_hb2 = 15_000 * ratelimit.NS_PER_MS
+    assert(gw.tick(t_hb2, 4).is_none())
+    assert(gw.awaiting_ack())
+    let zombie_hb = gw.take_output()
+    assert(server.handle_gateway_frame(zombie_hb[0]).frames.is_empty())
+
+    let t_hb3 = 25_000 * ratelimit.NS_PER_MS
+    let zombie_ev = gw.tick(t_hb3, 5)
+    assert(zombie_ev is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(gw.phase() == .Disconnected)
+    assert(gw.can_resume())
+
+    // 4. Missed message arrives while disconnected; Resume replays it (plus duplicate) without regressing seq!
+    server.set_zombie_mode(false)
+    server.set_duplicate_on_resume(true)
+    let missed_id = server.script_message(alice, ch, "missed while offline <@10>")?
+    let _ = server.drain_gateway_frames()
+
+    let hello2 = server.connect_gateway(10_000)
+    assert(gw.receive(hello2, t_hb3 + 1_000, 100)?.is_none())
+    let out_resume = gw.take_output()
+    assert(out_resume.len() == 1)
+    assert(out_resume[0].contains("\"op\":6"))
+
+    let resumed_reply = server.handle_gateway_frame(out_resume[0])
+    assert(resumed_reply.frames.len() >= 2)
+    let saw_missed = false
+    let saw_resumed = false
+    for frame in resumed_reply.frames {
+        let ev = gw.receive(frame, t_hb3 + 2_000, 6)?
+        if ev is .Some(.MessageCreate(m)) && m.id == missed_id {
+            saw_missed = true
+            assert(m.is_for(bot_id))
+            assert(m.readable() == "missed while offline @Alice" || m.readable() == "missed while offline @bot")
+        }
+        if ev is .Some(.Resumed) { saw_resumed = true }
+    }
+    assert(saw_missed && saw_resumed)
+    assert(gw.phase() == .Ready)
+    assert(gw.reconnect_attempts() == 0)
+    let high_seq = gw.seq() ?? 0
+    assert(high_seq >= 2)
+
+    // 5. Out-of-order lower sequence number never regresses `gw.seq()`.
+    let stale_dispatch = "{\"op\":0,\"s\":1,\"t\":\"TYPING_START\",\"d\":{}}"
+    assert(gw.receive(stale_dispatch, t_hb3 + 3_000, 7)? == .Some(.Unknown { event_type: "TYPING_START" }))
+    assert(gw.seq() == .Some(high_seq))
+
+    // 6. Op 7 Reconnect preserves session for Resume; Op 9 resumable=true preserves; resumable=false resets fresh.
+    assert(gw.receive(server.emit_reconnect_op7(), t_hb3 + 4_000, 8)? is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(gw.can_resume())
+
+    assert(gw.receive(server.emit_invalid_session(true), t_hb3 + 5_000, 9)? is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(gw.can_resume())
+
+    let .Some(.ReconnectRequired { fresh, after_ms }) = gw.receive(server.emit_invalid_session(false), t_hb3 + 6_000, 10)? else {
+        assert false
+        return
+    }
+    assert(fresh)
+    assert(after_ms >= 1_000 && after_ms <= MAX_BACKOFF_MS)
+    assert(!gw.can_resume())
+
+    // 7. Fatal close code permanently stops session.
+    assert(gw.closed(.Some(4004), 11) == .Some(.Fatal(.InvalidToken)))
+    assert(gw.phase() == .Stopped)
+    assert(gw.closed(.Some(1006), 12).is_none())
+}
+
+test "LocalDiscord REST operations, multipart files, faults, and replayable scripts" {
+    let token = BotToken.parse("double-rest-token")?
+    let wrong_token = BotToken.parse("wrong-bot-token")?
+    let bot_id = UserId.new(100)
+    let alice = UserId.new(200)
+    let ch = ChannelId.new(300)
+    let dm = ChannelId.new(301)
+
+    let server = LocalDiscord.new()
+    server.add_bot(bot_id, "helper", token)
+    server.add_user(alice, "alice", .Some("Alice"))
+    server.add_channel(ch, "dev")
+    server.add_direct_channel(dm, alice, bot_id)
+
+    // Bad token rejected with 401.
+    let bad_req = build_trigger_typing(DEFAULT_API_BASE, wrong_token, ch)?
+    assert((try decode_empty_response(server.execute_rest(bad_req))) is .Err(.Unauthorized))
+
+    // Normal send + reply + edit + reaction + unreaction + typing + multipart upload + history + get_channel.
+    let m1 = decode_message_response(server.execute_rest(build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest { channel_id: ch, content: "first message" },
+    )?))?
+    let m2 = decode_message_response(server.execute_rest(build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest {
+            channel_id: ch
+            content: "reply with file"
+            reply_to: .Some(m1.id)
+            files: [FileUpload { filename: "log.txt", bytes: std.bytes.of_str("line1\nline2") }]
+        },
+    )?))?
+    assert(m2.reply_to is .Some(ref_msg) && ref_msg.id == m1.id)
+    assert(m2.attachments.len() == 1)
+    assert(m2.attachments[0].filename == "log.txt")
+    assert(m2.attachments[0].content_type == .Some("text/plain"))
+
+    let edited = decode_message_response(server.execute_rest(build_edit_message(
+        DEFAULT_API_BASE,
+        token,
+        EditRequest { channel_id: ch, message_id: m1.id, content: "first message (edited)" },
+    )?))?
+    assert(edited.edited && edited.content == "first message (edited)")
+
+    decode_empty_response(server.execute_rest(build_add_reaction(DEFAULT_API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
+    decode_empty_response(server.execute_rest(build_remove_reaction(DEFAULT_API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
+    decode_empty_response(server.execute_rest(build_trigger_typing(DEFAULT_API_BASE, token, ch)?))?
+
+    let hist = decode_history_response(server.execute_rest(build_read_history(
+        DEFAULT_API_BASE,
+        token,
+        ReadHistoryRequest { channel_id: ch, limit: 10 },
+    )?))?
+    assert(hist.len() == 2)
+    assert(hist[0].id == m1.id && hist[1].id == m2.id)
+    assert(hist[0].guild_id.is_none())
+
+    let dm_chan = decode_channel_response(server.execute_rest(build_get_channel(DEFAULT_API_BASE, token, dm)?))?
+    assert(dm_chan.kind == .Direct)
+    assert(dm_chan.recipients == [alice])
+
+    let deeds = server.take_deeds()
+    assert(deeds.len() == 6)
+
+    // Fault injection: 0ms 429, 500, 403, Delay, and replayable script.
+    let script_frames = server.run_script([
+        .Say { author: alice, channel: ch, content: "ping <@100>" }
+        .DuplicateLast
+        .ReconnectOp7
+        .InvalidSession { resumable: true }
+        .QueueRestFault(.RateLimit { retry_after_ms: 0, global: false })
+        .QueueRestFault(.ServerError { status: 502 })
+        .QueueRestFault(.Refuse { status: 403, code: .Some(50013) })
+        .QueueRestFault(.Delay { extra_ms: 150 })
+    ])?
+    assert(script_frames.len() == 4)
+    assert(script_frames[0] == script_frames[1])
+    assert(script_frames[2].contains("\"op\":7"))
+    assert(script_frames[3].contains("\"op\":9"))
+
+    let typing_req = build_trigger_typing(DEFAULT_API_BASE, token, ch)?
+    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: false }))
+    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Refused { status: 502, code: .None }))
+    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Forbidden { code: .Some(50013) }))
+    let delayed = server.execute_rest(typing_req)
+    assert(delayed.header("X-Test-Delay-Ms") == .Some("150"))
+    decode_empty_response(delayed)?
+}

@@ -1,0 +1,440 @@
+/// Pure Sans-I/O Discord v10 REST request builder and response decoder (`caps: []`).
+namespace discord
+
+/// Default Discord v10 REST API base URL.
+pub const DEFAULT_API_BASE: str = "https://discord.com/api/v10"
+
+/// Maximum accepted REST response body size (32 MiB).
+pub const MAX_REST_BODY_BYTES: u64 = 32 * 1024 * 1024
+
+/// HTTP methods used by Discord v10 REST endpoints.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Put
+    Patch
+    Delete
+}
+
+/// One non-secret HTTP header.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Outbound REST request body.
+@derive(Eq, Show)
+pub enum RestBody {
+    Empty
+    Json(str)
+    Multipart { boundary: str, bytes: Vec<u8> }
+}
+
+/// A pure Discord v10 REST request ready for any HTTP transport.
+/// `Show` never exposes the bot token.
+@derive(Eq, Show)
+pub struct RestRequest {
+    pub method: HttpMethod
+    pub url: str
+    pub path: str
+    pub route: RouteKey
+    pub headers: Vec<Header>
+    pub token: BotToken
+    pub body: RestBody
+}
+
+/// Returns the redacted `"Bot <token>"` `Authorization` header value for transport layers.
+pub fn RestRequest.authorization(r: RestRequest) -> std.Redacted<str> { r.token.authorization() }
+
+/// A raw HTTP response fed back into pure REST decoders.
+@derive(Eq, Show)
+pub struct RestResponse {
+    pub status: u16
+    pub headers: Vec<Header> = []
+    pub body: str = ""
+}
+
+/// Looks up the first response header matching `name` ASCII case-insensitively.
+pub fn RestResponse.header(r: RestResponse, name: str) -> Option<str> {
+    for h in r.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// Extracts Discord rate-limit headers from `r`.
+pub fn RestResponse.rate_limit_headers(r: RestResponse) -> BucketHeaders {
+    let bucket = r.header("x-ratelimit-bucket")
+    let limit = parse_opt_u64(r.header("x-ratelimit-limit"))
+    let remaining = parse_opt_u64(r.header("x-ratelimit-remaining"))
+    let reset_after_ms = parse_opt_seconds_ms(r.header("x-ratelimit-reset-after"))
+    let retry_after_ms = parse_opt_seconds_ms(r.header("retry-after"))
+    let global = match r.header("x-ratelimit-global") {
+        .Some(v) => std.text.eq_ignore_ascii_case(v.trim(), "true")
+        .None => false
+    }
+    BucketHeaders { bucket, limit, remaining, reset_after_ms, retry_after_ms, global }
+}
+
+priv fn parse_opt_u64(opt: Option<str>) -> Option<u64> {
+    let .Some(text) = opt else { return .None }
+    let trimmed = text.trim()
+    let parsed = std.num.parse_u64(trimmed) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some(parsed)
+}
+
+priv fn parse_opt_seconds_ms(opt: Option<str>) -> Option<i64> {
+    let .Some(text) = opt else { return .None }
+    let trimmed = text.trim()
+    let secs = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(secs) { return .Some(0) }
+    if secs <= 0.0 { return .Some(0) }
+    let ms_f = secs * 1000.0
+    if ms_f >= 60_000.0 { .Some(60_000) } else { .Some(ms_f.to_u64().to_i64()) }
+}
+
+/// Safely builds and validates a Discord REST URL using `std.url`.
+pub fn build_api_url(base: str, path: str) -> str fails { Error } {
+    if !path.starts_with("/") { fail .Malformed("API path must start with '/'") }
+    let parsed_base = std.url.parse(base) catch {
+        std.Malformed { .. } => fail .Malformed("invalid API base URL")
+    }
+    let href = parsed_base.href()
+    if !(href.starts_with("https://") || href.starts_with("http://")) {
+        fail .Malformed("API base URL must use http or https")
+    }
+    if !parsed_base.username().is_empty() || !parsed_base.password().is_empty() {
+        fail .Malformed("API base URL must not embed credentials")
+    }
+    let clean_base = if href.ends_with("/") { href[0..href.len() - 1].clone() } else { href }
+    let full = "$clean_base$path"
+    let validated = std.url.parse(full) catch {
+        std.Malformed { .. } => fail .Malformed("invalid API request URL")
+    }
+    validated.href()
+}
+
+@derive(std.Json)
+priv struct WireAllowedMentions {
+    parse: Vec<str>
+    replied_user: bool
+}
+
+@derive(Copy, std.Json)
+priv struct WireMessageRef {
+    message_id: MessageId
+}
+
+@derive(std.Json)
+priv struct WireCreateMessage {
+    content: str
+    allowed_mentions: WireAllowedMentions
+    @std.Json(omit_empty)
+    message_reference: Option<WireMessageRef> = .None
+}
+
+@derive(std.Json)
+priv struct WireEditMessage {
+    content: str
+    allowed_mentions: WireAllowedMentions
+}
+
+priv fn wire_allowed_mentions(m: AllowedMentions) -> WireAllowedMentions {
+    let parse: Vec<str> = []
+    if m.parse_users { parse.push("users") }
+    if m.parse_roles { parse.push("roles") }
+    if m.parse_everyone { parse.push("everyone") }
+    WireAllowedMentions { parse, replied_user: m.replied_user }
+}
+
+/// Builds a `POST /channels/{id}/messages` request (JSON or multipart/form-data with files).
+pub fn build_send_message(
+    base: str,
+    token: BotToken,
+    req: SendRequest,
+    boundary: str = "discord-blood-boundary",
+) -> RestRequest fails { Error } {
+    if req.content.is_empty() && req.files.is_empty() {
+        fail .Malformed("message must contain text or at least one attachment")
+    }
+    if std.text.char_count(req.content) > MAX_MESSAGE_CHARS {
+        fail .Limit("message exceeds $MAX_MESSAGE_CHARS characters")
+    }
+    if req.files.len() > MAX_FILES_PER_MESSAGE {
+        fail .Limit("cannot attach more than $MAX_FILES_PER_MESSAGE files")
+    }
+    let message_reference: Option<WireMessageRef> = match req.reply_to {
+        .Some(message_id) => .Some(WireMessageRef { message_id })
+        .None => .None
+    }
+    let payload_json = std.json.encode(WireCreateMessage {
+        content: req.content.clone()
+        allowed_mentions: wire_allowed_mentions(req.allowed_mentions)
+        message_reference
+    })
+    let path = "/channels/${req.channel_id}/messages"
+    let url = build_api_url(base, path)?
+    if req.files.is_empty() {
+        return RestRequest {
+            method: .Post
+            url
+            path
+            route: .CreateMessage(req.channel_id)
+            headers: [Header { name: "Content-Type", value: "application/json" }]
+            token: token.clone()
+            body: .Json(payload_json)
+        }
+    }
+    let safe_boundary = validate_boundary(boundary)?
+    let mp = build_multipart(payload_json, req.files, safe_boundary)?
+    RestRequest {
+        method: .Post
+        url
+        path
+        route: .CreateMessage(req.channel_id)
+        headers: [Header { name: "Content-Type", value: "multipart/form-data; boundary=$safe_boundary" }]
+        token: token.clone()
+        body: .Multipart { boundary: safe_boundary, bytes: mp }
+    }
+}
+
+priv fn validate_boundary(boundary: str) -> str fails { Error } {
+    if boundary.is_empty() || boundary.len() > 70 { fail .Malformed("invalid multipart boundary") }
+    for i in 0..boundary.len() {
+        let b = boundary.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { fail .Malformed("invalid multipart boundary character") }
+    }
+    boundary.clone()
+}
+
+priv fn build_multipart(payload_json: str, files: Vec<FileUpload>, boundary: str) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$boundary\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"payload_json\"\r\n")
+    out.push_str("Content-Type: application/json\r\n\r\n")
+    out.push_str(payload_json)
+    out.push_str("\r\n")
+    for i in 0..files.len() {
+        let valid = validate_file(files[i].clone())?
+        out.push_str("--$boundary\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"files[$i]\"; filename=\"${valid.filename}\"\r\n")
+        out.push_str("Content-Type: ${valid.content_type}\r\n\r\n")
+        out.push_bytes(valid.bytes.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a `PATCH /channels/{id}/messages/{msg}` request.
+pub fn build_edit_message(base: str, token: BotToken, req: EditRequest) -> RestRequest fails { Error } {
+    if std.text.char_count(req.content) > MAX_MESSAGE_CHARS {
+        fail .Limit("message exceeds $MAX_MESSAGE_CHARS characters")
+    }
+    let payload_json = std.json.encode(WireEditMessage {
+        content: req.content.clone()
+        allowed_mentions: wire_allowed_mentions(req.allowed_mentions)
+    })
+    let path = "/channels/${req.channel_id}/messages/${req.message_id}"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Patch
+        url
+        path
+        route: .EditMessage(req.channel_id)
+        headers: [Header { name: "Content-Type", value: "application/json" }]
+        token: token.clone()
+        body: .Json(payload_json)
+    }
+}
+
+/// Builds a `GET /channels/{id}/messages` request using `std.url.push_with_query`.
+pub fn build_read_history(base: str, token: BotToken, req: ReadHistoryRequest) -> RestRequest fails { Error } {
+    let cursors = (if req.before.is_some() { 1u64 } else { 0u64 })
+        + (if req.after.is_some() { 1u64 } else { 0u64 })
+        + (if req.around.is_some() { 1u64 } else { 0u64 })
+    if cursors > 1 {
+        fail .Malformed("history query accepts at most one of before, after, or around")
+    }
+    let limit = std.num.clamp(req.limit, 1, 100)
+    let path = ""
+    std.url.push_with_query(mut path, "/channels/${req.channel_id}/messages", "limit", "$limit", .Percent)
+    if req.before is .Some(id) {
+        let next = ""
+        std.url.push_with_query(mut next, path, "before", "$id", .Percent)
+        path = next
+    }
+    if req.after is .Some(id) {
+        let next = ""
+        std.url.push_with_query(mut next, path, "after", "$id", .Percent)
+        path = next
+    }
+    if req.around is .Some(id) {
+        let next = ""
+        std.url.push_with_query(mut next, path, "around", "$id", .Percent)
+        path = next
+    }
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Get
+        url
+        path
+        route: .ReadHistory(req.channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
+/// Builds a `PUT /channels/{id}/messages/{msg}/reactions/{emoji}/@me` request.
+pub fn build_add_reaction(
+    base: str,
+    token: BotToken,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    emoji: Emoji,
+) -> RestRequest fails { Error } {
+    let encoded = encode_emoji_path(emoji)
+    let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Put
+        url
+        path
+        route: .Reaction(channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
+/// Builds a `DELETE /channels/{id}/messages/{msg}/reactions/{emoji}/@me` request.
+pub fn build_remove_reaction(
+    base: str,
+    token: BotToken,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    emoji: Emoji,
+) -> RestRequest fails { Error } {
+    let encoded = encode_emoji_path(emoji)
+    let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Delete
+        url
+        path
+        route: .Reaction(channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
+/// Builds a `POST /channels/{id}/typing` request.
+pub fn build_trigger_typing(base: str, token: BotToken, channel_id: ChannelId) -> RestRequest fails { Error } {
+    let path = "/channels/$channel_id/typing"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Post
+        url
+        path
+        route: .TriggerTyping(channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
+/// Builds a `GET /channels/{id}` request.
+pub fn build_get_channel(base: str, token: BotToken, channel_id: ChannelId) -> RestRequest fails { Error } {
+    let path = "/channels/$channel_id"
+    let url = build_api_url(base, path)?
+    RestRequest {
+        method: .Get
+        url
+        path
+        route: .GetChannel(channel_id)
+        headers: []
+        token: token.clone()
+        body: .Empty
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct WireErrorCode {
+    code: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct WireRateLimitBody {
+    retry_after: Option<f64> = .None
+    global: bool = false
+}
+
+/// Classifies a REST response into an ok body or a structured `Error` (omitting raw private payloads).
+pub fn classify_response(resp: RestResponse) -> str fails { Error } {
+    if resp.body.len() > MAX_REST_BODY_BYTES {
+        fail .Limit("REST response exceeds $MAX_REST_BODY_BYTES bytes")
+    }
+    if resp.status >= 200 && resp.status < 300 {
+        return resp.body.clone()
+    }
+    if resp.status == 401 { fail .Unauthorized }
+    let parsed_code = (std.json.decode<WireErrorCode>(resp.body) catch {
+        std.json.Bad { .. } => WireErrorCode {}
+    }).code
+    if resp.status == 403 { fail .Forbidden { code: parsed_code } }
+    if resp.status == 404 { fail .NotFound { code: parsed_code } }
+    if resp.status == 429 {
+        let rl = std.json.decode<WireRateLimitBody>(resp.body) catch {
+            std.json.Bad { .. } => WireRateLimitBody {}
+        }
+        let headers = resp.rate_limit_headers()
+        let retry_after_ms = match rl.retry_after {
+            .Some(secs) => clamp_retry_seconds_to_ms(secs)
+            .None => match headers.retry_after_ms {
+                .Some(ms) => clamp_retry_ms_to_ns(ms) / ratelimit.NS_PER_MS
+                .None => MIN_RETRY_DELAY_NS / ratelimit.NS_PER_MS
+            }
+        }
+        fail .RateLimited { retry_after_ms, global: rl.global || headers.global }
+    }
+    fail .Refused { status: resp.status, code: parsed_code }
+}
+
+/// Decodes a message response from send or edit endpoints.
+pub fn decode_message_response(resp: RestResponse) -> Message fails { Error } {
+    let body = classify_response(resp)?
+    let wire = std.json.decode<WireMessage>(body) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid message JSON")
+    }
+    message_of_wire(wire)
+}
+
+/// Decodes a channel history response, returning messages oldest-first.
+pub fn decode_history_response(resp: RestResponse) -> Vec<Message> fails { Error } {
+    let body = classify_response(resp)?
+    let wires = std.json.decode<Vec<WireMessage>>(body) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid history JSON")
+    }
+    let out = [message_of_wire(w) for w in wires]
+    out.reverse()
+    out
+}
+
+/// Decodes a channel response from `GET /channels/{id}`.
+pub fn decode_channel_response(resp: RestResponse) -> Channel fails { Error } {
+    let body = classify_response(resp)?
+    let wire = std.json.decode<WireChannel>(body) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid channel JSON")
+    }
+    channel_of_wire(wire)
+}
+
+/// Validates a 2xx response whose body is ignored (such as reactions or typing indicators).
+pub fn decode_empty_response(resp: RestResponse) fails { Error } {
+    let _ = classify_response(resp)?
+}

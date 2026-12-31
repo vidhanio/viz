@@ -1,0 +1,419 @@
+/// Typed Discord v10 domain models, requests, gateway events, and error classifications.
+namespace discord
+
+/// Returned when an emoji string is neither a single Unicode grapheme nor `name:id`.
+@derive(Copy, Eq, Show)
+pub struct InvalidEmoji {}
+
+/// A Discord reaction emoji: a single Unicode grapheme or a custom guild `name:id`.
+@derive(Eq)
+pub enum Emoji {
+    Unicode(str)
+    Custom { name: str, id: Snowflake }
+}
+
+pub fn Emoji.parse(text: str) -> Emoji fails { InvalidEmoji } {
+    if (try std.text.split_once(text, ":")) is .Ok(pair) {
+        if pair.before.is_empty() { fail InvalidEmoji {} }
+        for i in 0..pair.before.len() {
+            let b = pair.before.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+            if !ok { fail InvalidEmoji {} }
+        }
+        let id = Snowflake.from_str(pair.after) catch { InvalidId {} => fail InvalidEmoji {} }
+        return .Custom { name: pair.before, id }
+    }
+    if text.trim_view().is_empty() || std.text.grapheme_count(text) != 1 { fail InvalidEmoji {} }
+    .Unicode(text.clone())
+}
+
+impl std.Show for Emoji {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Unicode(text) => s.push(text)
+            .Custom { name, id } => s.push("$name:$id")
+        }
+    }
+}
+
+impl cli.Value for Emoji {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        Emoji.parse(text) catch { InvalidEmoji {} => fail cli.ValueError { text, expected: "an emoji or name:id" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl std.Json for Emoji {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { "$x".to_json(mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Emoji.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Emoji.parse(text) catch {
+            InvalidEmoji {} => fail std.json.Bad { at: start, field: .None, expected: "an emoji or name:id", found: .Str }
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "an emoji or name:id", found: .Missing }
+    }
+}
+
+/// A Discord user or bot account.
+@derive(Eq, Show)
+pub struct User {
+    pub id: UserId
+    pub username: str
+    pub global_name: Option<str> = .None
+    pub bot: bool = false
+}
+
+/// Preferred human-visible display name (`global_name` falling back to `username`).
+pub fn User.display_name(u: User) -> str { u.global_name.clone() ?? u.username.clone() }
+
+/// A file attached to a Discord message.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub id: AttachmentId
+    pub filename: str
+    pub content_type: Option<str> = .None
+    pub size: u64 = 0
+    pub url: str = ""
+}
+
+/// An aggregated reaction entry on a Discord message.
+@derive(Eq, Show)
+pub struct Reaction {
+    pub emoji: Emoji
+    pub count: u64
+    pub me: bool = false
+}
+
+/// Reference target when sending a reply.
+@derive(Copy, Eq, Show)
+pub struct MessageReference {
+    pub message_id: MessageId
+    pub channel_id: Option<ChannelId> = .None
+    pub guild_id: Option<GuildId> = .None
+}
+
+/// Summary of the message being replied to.
+@derive(Eq, Show)
+pub struct ReferencedMessage {
+    pub id: MessageId
+    pub author: User
+    pub content: str
+}
+
+/// A Discord v10 channel or DM message.
+@derive(Eq, Show)
+pub struct Message {
+    pub id: MessageId
+    pub channel_id: ChannelId
+    pub guild_id: Option<GuildId> = .None
+    pub author: User
+    pub content: str
+    pub mentions: Vec<User> = []
+    pub attachments: Vec<Attachment> = []
+    pub reactions: Vec<Reaction> = []
+    pub reply_to: Option<ReferencedMessage> = .None
+    pub edited: bool = false
+}
+
+/// Whether `m` mentions `user` or directly replies to a message authored by `user`.
+pub fn Message.is_for(m: Message, user: UserId) -> bool {
+    m.mentions.any({ mentioned => mentioned.id == user }) || (m.reply_to is .Some(replied) && replied.author.id == user)
+}
+
+/// Replaces raw `<@id>` / `<@!id>` mention tags with `@display_name` for resolved users.
+pub fn Message.readable(m: Message) -> str {
+    let text = m.content.clone()
+    for user in m.mentions {
+        let label = "@${user.display_name()}"
+        text = text.replace("<@${user.id}>", label)
+        text = text.replace("<@!${user.id}>", label)
+    }
+    text
+}
+
+/// Returns the canonical Discord web link for a message (`@me` when outside a guild).
+pub fn message_link(guild: Option<GuildId>, channel: ChannelId, message: MessageId) -> str {
+    let place = if guild is .Some(id) { "$id" } else { "@me" }
+    "https://discord.com/channels/$place/$channel/$message"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelKind {
+    Direct
+    GuildText
+    Thread
+    Other(u64)
+}
+
+@derive(Eq, Show)
+pub struct Channel {
+    pub id: ChannelId
+    pub kind: ChannelKind
+    pub name: Option<str> = .None
+    pub guild_id: Option<GuildId> = .None
+    pub recipients: Vec<UserId> = []
+}
+
+/// Gateway v10 intent flags.
+@derive(Copy, Eq, Show)
+pub struct Intents {
+    pub guild_messages: bool = false
+    pub guild_message_reactions: bool = false
+    pub direct_messages: bool = false
+    pub direct_message_reactions: bool = false
+    /// Privileged intent; must be enabled in the Discord developer portal.
+    pub message_content: bool = false
+}
+
+/// Common bot intents for guild + DM messages, reactions, and message content.
+pub fn Intents.default_bot() -> Intents {
+    Intents {
+        guild_messages: true
+        guild_message_reactions: true
+        direct_messages: true
+        direct_message_reactions: true
+        message_content: true
+    }
+}
+
+/// Encodes `Intents` into Discord's gateway bitmask.
+pub fn Intents.bits(i: Intents) -> u64 {
+    let mask = 0u64
+    if i.guild_messages { mask |= 1 << 9 }
+    if i.guild_message_reactions { mask |= 1 << 10 }
+    if i.direct_messages { mask |= 1 << 12 }
+    if i.direct_message_reactions { mask |= 1 << 13 }
+    if i.message_content { mask |= 1 << 15 }
+    mask
+}
+
+/// Session metadata delivered by Discord's `READY` dispatch.
+@derive(Eq, Show)
+pub struct Ready {
+    pub user: User
+    pub session_id: str
+    pub resume_gateway_url: str
+    pub v: u64 = 10
+}
+
+/// Non-recoverable Gateway close reasons.
+@derive(Copy, Eq)
+pub enum FatalReason {
+    InvalidToken
+    InvalidShard
+    ShardingRequired
+    InvalidVersion
+    InvalidIntents
+    DisallowedIntents
+}
+
+impl std.Show for FatalReason {
+    fn show(reason: Self, mut s: str) {
+        s.push(match reason {
+            .InvalidToken => "Discord rejected the bot token"
+            .InvalidShard => "Discord rejected the shard"
+            .ShardingRequired => "Discord requires sharding"
+            .InvalidVersion => "Discord rejected the gateway API version"
+            .InvalidIntents => "Discord rejected the gateway intents"
+            .DisallowedIntents => "disallowed privileged gateway intents"
+        })
+    }
+}
+
+/// Typed events emitted by `GatewaySession`.
+@derive(Eq, Show)
+pub enum GatewayEvent {
+    Ready(Ready)
+    Resumed
+    MessageCreate(Message)
+    MessageUpdate(Message)
+    MessageDelete { id: MessageId, channel_id: ChannelId, guild_id: Option<GuildId> }
+    ReactionAdd { user_id: UserId, channel_id: ChannelId, message_id: MessageId, guild_id: Option<GuildId>, emoji: Emoji }
+    ReactionRemove { user_id: UserId, channel_id: ChannelId, message_id: MessageId, guild_id: Option<GuildId>, emoji: Emoji }
+    ReconnectRequired { fresh: bool, after_ms: u64 }
+    Fatal(FatalReason)
+    Unknown { event_type: str }
+}
+
+/// Outbound ping policy; defaults to allowing user mentions only (never `@everyone` or roles).
+@derive(Copy, Eq, Show)
+pub struct AllowedMentions {
+    pub parse_users: bool = true
+    pub parse_roles: bool = false
+    pub parse_everyone: bool = false
+    pub replied_user: bool = true
+}
+
+/// A file payload to upload with a message.
+@derive(Eq, Show)
+pub struct FileUpload {
+    pub filename: str
+    pub content_type: Option<str> = .None
+    pub bytes: Vec<u8>
+}
+
+/// Outbound message creation request.
+@derive(Eq, Show)
+pub struct SendRequest {
+    pub channel_id: ChannelId
+    pub content: str = ""
+    pub reply_to: Option<MessageId> = .None
+    pub allowed_mentions: AllowedMentions = AllowedMentions {}
+    pub files: Vec<FileUpload> = []
+}
+
+/// Outbound message edit request.
+@derive(Eq, Show)
+pub struct EditRequest {
+    pub channel_id: ChannelId
+    pub message_id: MessageId
+    pub content: str
+    pub allowed_mentions: AllowedMentions = AllowedMentions {}
+}
+
+/// Channel history query parameters (`limit` clamped to `1..=100`; at most one cursor).
+@derive(Copy, Eq, Show)
+pub struct ReadHistoryRequest {
+    pub channel_id: ChannelId
+    pub limit: u64 = 50
+    pub before: Option<MessageId> = .None
+    pub after: Option<MessageId> = .None
+    pub around: Option<MessageId> = .None
+}
+
+/// Structured Discord SDK errors. Never carries bot tokens or raw private payloads.
+@derive(Eq, Show)
+pub enum Error {
+    Malformed(str)
+    RateLimited { retry_after_ms: u64, global: bool }
+    Unauthorized
+    Forbidden { code: Option<u64> }
+    NotFound { code: Option<u64> }
+    Refused { status: u16, code: Option<u64> }
+    Transport(str)
+    Limit(str)
+    ReconnectRequired { fresh: bool, after_ms: u64 }
+}
+
+// --- Package-private Discord v10 JSON wire DTOs ---
+
+@derive(std.Json)
+struct WireUser {
+    id: UserId
+    username: str = ""
+    global_name: Option<str> = .None
+    bot: bool = false
+}
+
+@derive(std.Json)
+struct WireAttachment {
+    id: AttachmentId
+    filename: str = ""
+    content_type: Option<str> = .None
+    size: u64 = 0
+    url: str = ""
+}
+
+@derive(std.Json)
+struct WireEmoji {
+    id: Option<Snowflake> = .None
+    name: Option<str> = .None
+}
+
+@derive(std.Json)
+struct WireReaction {
+    count: u64 = 0
+    me: bool = false
+    emoji: WireEmoji
+}
+
+@derive(std.Json)
+struct WireReferenced {
+    id: MessageId
+    author: WireUser
+    content: str = ""
+}
+
+@derive(std.Json)
+struct WireMessage {
+    id: MessageId
+    channel_id: ChannelId
+    guild_id: Option<GuildId> = .None
+    author: WireUser
+    content: str = ""
+    mentions: Vec<WireUser> = []
+    attachments: Vec<WireAttachment> = []
+    reactions: Vec<WireReaction> = []
+    referenced_message: Option<WireReferenced> = .None
+    edited_timestamp: Option<str> = .None
+}
+
+@derive(std.Json)
+struct WireChannel {
+    id: ChannelId
+    @std.Json(rename: "type")
+    kind: u64 = 0
+    name: Option<str> = .None
+    guild_id: Option<GuildId> = .None
+    recipients: Vec<WireUser> = []
+}
+
+fn user_of_wire(raw: WireUser) -> User {
+    User { id: raw.id, username: raw.username.clone(), global_name: raw.global_name.clone(), bot: raw.bot }
+}
+
+fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
+    let .Some(name) = raw.name.clone() else { return .None }
+    match raw.id {
+        .Some(id) => .Some(.Custom { name, id })
+        .None => if name.is_empty() { .None } else { .Some(.Unicode(name)) }
+    }
+}
+
+fn message_of_wire(raw: WireMessage) -> Message {
+    let reply_to: Option<ReferencedMessage> = if raw.referenced_message is .Some(r) {
+        .Some(ReferencedMessage { id: r.id, author: user_of_wire(r.author), content: r.content.clone() })
+    } else {
+        .None
+    }
+    let reactions: Vec<Reaction> = []
+    for rx in raw.reactions {
+        if emoji_of_wire(rx.emoji) is .Some(emoji) {
+            reactions.push(Reaction { emoji, count: rx.count, me: rx.me })
+        }
+    }
+    Message {
+        id: raw.id
+        channel_id: raw.channel_id
+        guild_id: raw.guild_id
+        author: user_of_wire(raw.author)
+        content: raw.content.clone()
+        mentions: [user_of_wire(u) for u in raw.mentions]
+        attachments: [Attachment { id: a.id, filename: a.filename.clone(), content_type: a.content_type.clone(), size: a.size, url: a.url.clone() } for a in raw.attachments]
+        reactions
+        reply_to
+        edited: raw.edited_timestamp.is_some()
+    }
+}
+
+fn channel_of_wire(raw: WireChannel) -> Channel {
+    let kind: ChannelKind = match raw.kind {
+        0 => .GuildText
+        1 => .Direct
+        10 | 11 | 12 => .Thread
+        other => .Other(other)
+    }
+    Channel {
+        id: raw.id
+        kind
+        name: raw.name.clone()
+        guild_id: raw.guild_id
+        recipients: [u.id for u in raw.recipients]
+    }
+}

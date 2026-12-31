@@ -7,6 +7,7 @@ import subprocess
 
 ALLOWED = {
     "acp": {"jsonrpc"},
+    "discord": {"ratelimit"},
     "viz.contract": set(),
     "viz.server": {"decimal", "viz.contract"},
     "viz.client": {"decimal", "viz.contract"},
@@ -18,12 +19,12 @@ ALLOWED = {
 }
 ALLOWED["lab"] = (set(ALLOWED) - {"viz"}) | {"sql", "sql.sqlite"}
 ALLOWED["verify"] = set()
-PINNED = {"cache": set(), "config": {"toml"}, "decimal": set(), "jsonrpc": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
+PINNED = {"cache": set(), "config": {"toml"}, "decimal": set(), "jsonrpc": set(), "ratelimit": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
 ALLOWED["viz.runtime"].update({"sql", "sql.sqlite"})
-PURE = {"acp", "viz.contract", "viz.client", "viz.server"}
+PURE = {"acp", "discord", "viz.contract", "viz.client", "viz.server"}
 
 paths = {name: Path("src", name.removeprefix("viz.")) for name in ALLOWED}
-paths.update(acp=Path("pkg/acp"), viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
+paths.update(acp=Path("pkg/acp"), discord=Path("pkg/discord"), viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
 
 # Require explicit membership so a new package cannot silently skip review.
 workspace = re.sub(r"//[^\n]*", "", Path("workspace.blood").read_text())
@@ -52,8 +53,8 @@ for name, path in paths.items():
     # access. Check the package field separately from nested Dep fields.
     manifest = re.sub(r"//[^\n]*", "", (path / "package.blood").read_text())
     package_fields = re.sub(r"Dep\s*\{[^{}]*\}", "", manifest)
-    if name == "acp" and re.search(r"\bsrc\s*:", package_fields):
-        raise SystemExit("acp sources must be local to pkg/acp")
+    if name in {"acp", "discord"} and re.search(r"\bsrc\s*:", package_fields):
+        raise SystemExit(f"{name} sources must be local to {path}")
     explicit = re.search(r"\bcaps\s*:\s*\[\s*\]", package_fields)
     if not explicit or info.get("caps") != [] or info["allow_ffi"]:
         raise SystemExit(f"{name}: expected caps: [] and no FFI")
@@ -76,7 +77,7 @@ for name, path in paths.items():
 for name, deps in PINNED.items():
     info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name]))
     source = info["source"]
-    if name in {"cache", "decimal", "jsonrpc", "toml"} and info["caps"]:
+    if name in {"cache", "decimal", "jsonrpc", "ratelimit", "toml"} and info["caps"]:
         raise SystemExit(f"{name}: expected pure dependency")
     if (source.get("url") != "https://github.com/anomalyco/blood.git"
             or source.get("commit") != "635fdfc3b31d20361847ba01d5da6d3fd8193937"

@@ -1,0 +1,405 @@
+/// Pure Sans-I/O Discord v10 Gateway state machine (`caps: []`, explicit clock & RNG).
+namespace discord
+
+/// Default Discord v10 Gateway WebSocket URL.
+pub const DEFAULT_GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+
+/// Maximum accepted inbound Gateway JSON frame size (4 MiB).
+pub const MAX_GATEWAY_FRAME_BYTES: u64 = 4 * 1024 * 1024
+
+/// Base reconnect backoff delay (1 second).
+pub const MIN_BACKOFF_MS: u64 = 1_000
+
+/// Maximum reconnect backoff delay (60 seconds).
+pub const MAX_BACKOFF_MS: u64 = 60_000
+
+/// Current lifecycle phase of a `GatewaySession`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GatewayPhase {
+    Disconnected
+    Connected
+    Ready
+    Stopped
+}
+
+/// Pure Discord v10 Gateway protocol state machine, reusable across reconnects.
+/// Takes explicit `now_ns: u64` and `rand_u64: u64`; `Show` never leaks `token`.
+pub struct GatewaySession {
+    priv token: BotToken
+    priv intents: Intents
+    priv phase: GatewayPhase = .Disconnected
+    priv interval_ns: u64 = 0
+    priv next_heartbeat_ns: u64 = 0
+    priv awaiting_ack: bool = false
+    priv seq: Option<u64> = .None
+    priv session_id: Option<str> = .None
+    priv resume_url: Option<str> = .None
+    priv reconnect_attempts: u64 = 0
+    priv out: Vec<str> = []
+}
+
+impl std.Show for GatewaySession {
+    fn show(s: Self, mut out: str) {
+        out.push("GatewaySession { phase: ${s.phase}, seq: ${s.seq}, awaiting_ack: ${s.awaiting_ack}, reconnect_attempts: ${s.reconnect_attempts} }")
+    }
+}
+
+pub fn GatewaySession.new(token: BotToken, intents: Intents) -> GatewaySession {
+    GatewaySession { token: token.clone(), intents }
+}
+
+pub fn GatewaySession.phase(s: GatewaySession) -> GatewayPhase { s.phase }
+pub fn GatewaySession.seq(s: GatewaySession) -> Option<u64> { s.seq }
+pub fn GatewaySession.session_id(s: GatewaySession) -> Option<str> { s.session_id.clone() }
+pub fn GatewaySession.resume_url(s: GatewaySession) -> Option<str> { s.resume_url.clone() }
+pub fn GatewaySession.awaiting_ack(s: GatewaySession) -> bool { s.awaiting_ack }
+pub fn GatewaySession.reconnect_attempts(s: GatewaySession) -> u64 { s.reconnect_attempts }
+
+/// Whether the session currently holds credentials for Gateway Resume (op 6).
+pub fn GatewaySession.can_resume(s: GatewaySession) -> bool {
+    s.session_id.is_some() && s.seq.is_some()
+}
+
+/// Next monotonic timestamp (ns) when the caller should invoke `tick`, if active.
+pub fn GatewaySession.next_deadline_ns(s: GatewaySession) -> Option<u64> {
+    match s.phase {
+        .Connected | .Ready => .Some(s.next_heartbeat_ns)
+        .Disconnected | .Stopped => .None
+    }
+}
+
+/// Selects `resume_gateway_url` (preserving gateway query parameters via `std.url.resolve`)
+/// when resumable, otherwise `default_url`.
+pub fn GatewaySession.connect_url(s: GatewaySession, default_url: str = DEFAULT_GATEWAY_URL) -> str {
+    if !s.can_resume() { return default_url.clone() }
+    let .Some(resume) = s.resume_url.clone() else { return default_url.clone() }
+    if resume.contains("?") { return resume }
+    let q_idx = std.text.find(default_url, "?") catch { NotFound {} => return resume }
+    let resolved = std.url.resolve(resume, default_url[q_idx..]) catch {
+        std.Malformed { .. } => return resume
+    }
+    resolved.href()
+}
+
+/// Drains queued outbound Gateway JSON frames (Identify, Resume, Heartbeat).
+pub fn GatewaySession.take_output(mut s: GatewaySession) -> Vec<str> {
+    std.mem.take(mut s.out)
+}
+
+/// Feeds one inbound Gateway JSON text frame at `now_ns` with deterministic `rand_u64`.
+pub fn GatewaySession.receive(
+    mut s: GatewaySession,
+    frame: str,
+    now_ns: u64,
+    rand_u64: u64,
+) -> Option<GatewayEvent> fails { Error } {
+    if frame.len() > MAX_GATEWAY_FRAME_BYTES {
+        fail .Limit("gateway frame exceeds $MAX_GATEWAY_FRAME_BYTES bytes")
+    }
+    if s.phase is .Stopped { return .None }
+    let f = std.json.decode<GatewayFrame>(frame) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid gateway JSON frame")
+    }
+    match f.op {
+        0 => handle_dispatch(mut s, f)?
+        1 => handle_server_heartbeat(mut s)
+        7 => .Some(schedule_reconnect(mut s, false, 0, rand_u64))
+        9 => handle_invalid_session(mut s, f.d, rand_u64)?
+        10 => {
+            handle_hello(mut s, f.d, now_ns, rand_u64)?
+            .None
+        }
+        11 => {
+            if s.phase is .Connected | .Ready { s.awaiting_ack = false }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Advances the heartbeat timer to `now_ns`: sends op 1 Heartbeat or flags a zombie connection.
+pub fn GatewaySession.tick(mut s: GatewaySession, now_ns: u64, rand_u64: u64) -> Option<GatewayEvent> {
+    if !(s.phase is .Connected | .Ready) { return .None }
+    if now_ns < s.next_heartbeat_ns { return .None }
+    if s.awaiting_ack {
+        return .Some(schedule_reconnect(mut s, false, 0, rand_u64))
+    }
+    s.out.push(encode_heartbeat(s.seq))
+    s.awaiting_ack = true
+    s.next_heartbeat_ns = now_ns.saturating_add(s.interval_ns)
+    .None
+}
+
+/// Processes a WebSocket close event (with optional RFC 6455 / Discord close code).
+pub fn GatewaySession.closed(mut s: GatewaySession, code: Option<u16>, rand_u64: u64) -> Option<GatewayEvent> {
+    if s.phase is .Stopped { return .None }
+    if fatal_close_reason(code) is .Some(reason) {
+        s.phase = .Stopped
+        s.awaiting_ack = false
+        s.session_id = .None
+        s.seq = .None
+        s.resume_url = .None
+        return .Some(.Fatal(reason))
+    }
+    let fresh = code is .Some(4007u16) | .Some(4009u16)
+    .Some(schedule_reconnect(mut s, fresh, 0, rand_u64))
+}
+
+/// Computes bounded exponential backoff with equal jitter in `[MIN_BACKOFF_MS / 2, MAX_BACKOFF_MS]`.
+pub fn compute_backoff_ms(attempts: u64, rand_u64: u64) -> u64 {
+    let shift = std.num.min(attempts, 6)
+    let raw = MIN_BACKOFF_MS.saturating_mul(1u64 << shift)
+    let cap = std.num.min(raw, MAX_BACKOFF_MS)
+    let half = cap / 2
+    let spread = (cap - half) + 1
+    let delay = half + (rand_u64 % spread)
+    std.num.clamp(delay, MIN_BACKOFF_MS / 2, MAX_BACKOFF_MS)
+}
+
+priv fn schedule_reconnect(mut s: GatewaySession, fresh: bool, min_wait_ms: u64, rand_u64: u64) -> GatewayEvent {
+    s.phase = .Disconnected
+    s.awaiting_ack = false
+    if fresh {
+        s.session_id = .None
+        s.seq = .None
+        s.resume_url = .None
+    }
+    let backoff = compute_backoff_ms(s.reconnect_attempts, rand_u64)
+    s.reconnect_attempts = std.num.min(s.reconnect_attempts.saturating_add(1), 64)
+    let after_ms = std.num.clamp(std.num.max(backoff, min_wait_ms), MIN_BACKOFF_MS / 2, MAX_BACKOFF_MS)
+    .ReconnectRequired { fresh, after_ms }
+}
+
+priv fn handle_hello(mut s: GatewaySession, raw_d: str, now_ns: u64, rand_u64: u64) fails { Error } {
+    let hello = std.json.decode<WireHello>(raw_d) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid gateway HELLO payload")
+    }
+    if hello.heartbeat_interval == 0 {
+        fail .Malformed("gateway heartbeat_interval must be positive")
+    }
+    let interval_ns = hello.heartbeat_interval.saturating_mul(ratelimit.NS_PER_MS)
+    let permille = rand_u64 % 1000
+    let jitter_ns = (interval_ns / 1000).saturating_mul(permille)
+    s.interval_ns = interval_ns
+    s.next_heartbeat_ns = now_ns.saturating_add(jitter_ns)
+    s.awaiting_ack = false
+    s.phase = .Connected
+    if s.session_id is .Some(sid) {
+        s.out.push(encode_resume(s.token, sid, s.seq))
+    } else {
+        s.out.push(encode_identify(s.token, s.intents))
+    }
+}
+
+priv fn handle_server_heartbeat(mut s: GatewaySession) -> Option<GatewayEvent> {
+    if !(s.phase is .Connected | .Ready) { return .None }
+    s.out.push(encode_heartbeat(s.seq))
+    s.awaiting_ack = true
+    .None
+}
+
+priv fn handle_invalid_session(mut s: GatewaySession, raw_d: str, rand_u64: u64) -> Option<GatewayEvent> fails { Error } {
+    let resumable = std.json.decode<bool>(raw_d) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid INVALID_SESSION payload")
+    }
+    if resumable {
+        return .Some(schedule_reconnect(mut s, false, 0, rand_u64))
+    }
+    // Discord recommends waiting 1-5 seconds before fresh Identify after non-resumable op 9.
+    let min_wait_ms = 1_000 + (rand_u64 % 4_001)
+    .Some(schedule_reconnect(mut s, true, min_wait_ms, rand_u64))
+}
+
+priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<GatewayEvent> fails { Error } {
+    if f.s is .Some(seq) {
+        let should_advance = match s.seq {
+            .None => true
+            .Some(prev) => seq > prev
+        }
+        if should_advance { s.seq = .Some(seq) }
+    }
+    let .Some(kind) = f.t else { return .None }
+    match kind {
+        "READY" => {
+            let data = std.json.decode<WireReady>(f.d) catch {
+                std.json.Bad { .. } => fail .Malformed("invalid READY payload")
+            }
+            if data.session_id.is_empty() { fail .Malformed("READY missing session_id") }
+            s.session_id = .Some(data.session_id.clone())
+            s.resume_url = if data.resume_gateway_url.is_empty() { .None } else { .Some(data.resume_gateway_url.clone()) }
+            s.phase = .Ready
+            s.reconnect_attempts = 0
+            .Some(.Ready(Ready {
+                user: user_of_wire(data.user)
+                session_id: data.session_id
+                resume_gateway_url: data.resume_gateway_url
+                v: data.v
+            }))
+        }
+        "RESUMED" => {
+            s.phase = .Ready
+            s.reconnect_attempts = 0
+            .Some(.Resumed)
+        }
+        "MESSAGE_CREATE" => {
+            let wire = std.json.decode<WireMessage>(f.d) catch {
+                std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_CREATE payload")
+            }
+            .Some(.MessageCreate(message_of_wire(wire)))
+        }
+        "MESSAGE_UPDATE" => {
+            let wire = std.json.decode<WireMessage>(f.d) catch {
+                std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_UPDATE payload")
+            }
+            .Some(.MessageUpdate(message_of_wire(wire)))
+        }
+        "MESSAGE_DELETE" => {
+            let wire = std.json.decode<WireMessageDelete>(f.d) catch {
+                std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_DELETE payload")
+            }
+            .Some(.MessageDelete { id: wire.id, channel_id: wire.channel_id, guild_id: wire.guild_id })
+        }
+        "MESSAGE_REACTION_ADD" => decode_reaction_event(f.d, true)?
+        "MESSAGE_REACTION_REMOVE" => decode_reaction_event(f.d, false)?
+        other => .Some(.Unknown { event_type: other.clone() })
+    }
+}
+
+priv fn decode_reaction_event(raw_d: str, added: bool) -> Option<GatewayEvent> fails { Error } {
+    let wire = std.json.decode<WireReactionDispatch>(raw_d) catch {
+        std.json.Bad { .. } => fail .Malformed("invalid reaction dispatch payload")
+    }
+    let .Some(emoji) = emoji_of_wire(wire.emoji) else {
+        fail .Malformed("reaction dispatch missing emoji")
+    }
+    if added {
+        .Some(.ReactionAdd {
+            user_id: wire.user_id
+            channel_id: wire.channel_id
+            message_id: wire.message_id
+            guild_id: wire.guild_id
+            emoji
+        })
+    } else {
+        .Some(.ReactionRemove {
+            user_id: wire.user_id
+            channel_id: wire.channel_id
+            message_id: wire.message_id
+            guild_id: wire.guild_id
+            emoji
+        })
+    }
+}
+
+priv fn fatal_close_reason(code: Option<u16>) -> Option<FatalReason> {
+    match code {
+        .Some(4004) => .Some(.InvalidToken)
+        .Some(4010) => .Some(.InvalidShard)
+        .Some(4011) => .Some(.ShardingRequired)
+        .Some(4012) => .Some(.InvalidVersion)
+        .Some(4013) => .Some(.InvalidIntents)
+        .Some(4014) => .Some(.DisallowedIntents)
+        _ => .None
+    }
+}
+
+// --- Gateway JSON wire frames ---
+
+@derive(std.Json)
+priv struct GatewayFrame {
+    op: u64
+    s: Option<u64> = .None
+    t: Option<str> = .None
+    @std.Json(raw: true)
+    d: str = "null"
+}
+
+@derive(Copy, std.Json)
+priv struct WireHello {
+    heartbeat_interval: u64
+}
+
+@derive(std.Json)
+priv struct WireReady {
+    v: u64 = 10
+    user: WireUser
+    session_id: str = ""
+    resume_gateway_url: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct WireMessageDelete {
+    id: MessageId
+    channel_id: ChannelId
+    guild_id: Option<GuildId> = .None
+}
+
+@derive(std.Json)
+priv struct WireReactionDispatch {
+    user_id: UserId
+    channel_id: ChannelId
+    message_id: MessageId
+    guild_id: Option<GuildId> = .None
+    emoji: WireEmoji
+}
+
+@derive(std.Json)
+priv struct WireProperties {
+    os: str
+    browser: str
+    device: str
+}
+
+@derive(std.Json)
+priv struct WireIdentifyData {
+    token: str
+    intents: u64
+    properties: WireProperties
+}
+
+@derive(std.Json)
+priv struct WireIdentifyFrame {
+    op: u64
+    d: WireIdentifyData
+}
+
+@derive(std.Json)
+priv struct WireResumeData {
+    token: str
+    session_id: str
+    seq: Option<u64>
+}
+
+@derive(std.Json)
+priv struct WireResumeFrame {
+    op: u64
+    d: WireResumeData
+}
+
+@derive(Copy, std.Json)
+priv struct WireHeartbeatFrame {
+    op: u64
+    d: Option<u64>
+}
+
+priv fn encode_identify(token: BotToken, intents: Intents) -> str {
+    std.json.encode(WireIdentifyFrame {
+        op: 2
+        d: WireIdentifyData {
+            token: token.expose().to_owned()
+            intents: intents.bits()
+            properties: WireProperties { os: "linux", browser: "blood-discord", device: "blood-discord" }
+        }
+    })
+}
+
+priv fn encode_resume(token: BotToken, session_id: str, seq: Option<u64>) -> str {
+    std.json.encode(WireResumeFrame {
+        op: 6
+        d: WireResumeData { token: token.expose().to_owned(), session_id: session_id.clone(), seq }
+    })
+}
+
+priv fn encode_heartbeat(seq: Option<u64>) -> str {
+    std.json.encode(WireHeartbeatFrame { op: 1, d: seq })
+}

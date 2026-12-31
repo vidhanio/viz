@@ -1,0 +1,202 @@
+/// Message chunking, mention/quote sanitization, emoji encoding, and file/MIME validation.
+namespace discord
+
+/// Discord's maximum message length in Unicode code points.
+pub const MAX_MESSAGE_CHARS: u64 = 2000
+
+/// Default maximum upload size per file (25 MiB).
+pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024
+
+/// Maximum number of attachments allowed on a single Discord message.
+pub const MAX_FILES_PER_MESSAGE: u64 = 10
+
+/// Maximum allowed attachment filename length in bytes.
+pub const MAX_FILENAME_BYTES: u64 = 255
+
+/// Zero-width space used to neutralize accidental or spoofed mentions.
+priv const ZWS: str = "\u{200B}"
+
+/// A validated outgoing message chunk guaranteed to fit within `MAX_MESSAGE_CHARS` code points.
+@derive(Eq, Show)
+pub struct Content {
+    priv text: str
+}
+
+pub fn Content.parse(text: str) -> Content fails { Error } {
+    if std.text.char_count(text) > MAX_MESSAGE_CHARS {
+        fail .Limit("message exceeds $MAX_MESSAGE_CHARS characters")
+    }
+    Content { text: text.clone() }
+}
+
+pub fn Content.as_str(c: Content) -> view str from { c } { c.text }
+
+/// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
+pub fn is_silent(text: str) -> bool {
+    let trimmed = text.trim_view()
+    trimmed.is_empty() || trimmed == "NO_REPLY"
+}
+
+/// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
+/// respecting UTF-8 char boundaries and closing/reopening Markdown code fences across splits.
+pub fn split_message(text: str) -> Vec<Content> {
+    [Content { text: part.chunk() } for part in split_parts(text) if !part.said.trim_view().is_empty()]
+}
+
+priv struct Part {
+    reopen: str
+    said: str
+    close: str
+}
+
+priv fn Part.chunk(p: Part) -> str ensures { r => std.text.char_count(r) <= MAX_MESSAGE_CHARS } {
+    "${p.reopen}${p.said}${p.close}"
+}
+
+priv struct Place {
+    at: u64
+    fence: Option<str>
+}
+
+priv fn split_parts(text: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let from = Place { at: 0, fence: .None }
+    while from.at < text.len() {
+        let reopen = if from.fence is .Some(language) { "```$language\n" } else { "" }
+        let room = MAX_MESSAGE_CHARS - std.text.char_count(reopen)
+        let to = from.reach(text, room)
+        parts.push(Part {
+            reopen
+            said: text[from.at..to.at].clone()
+            close: to.close(text).clone()
+        })
+        from = to
+    }
+    parts
+}
+
+priv fn Place.reach(start: Place, text: str, room: u64) -> Place {
+    let here = start.clone()
+    let line_end: Option<Place> = .None
+    let used = 0u64
+    while here.at < text.len() {
+        let next = here.after_fence(text) ?? here.after_char(text)
+        let more = std.text.char_count(text[here.at..next.at])
+        let close_len = std.text.char_count(next.close(text))
+        if used + more + close_len > room {
+            if here.at > start.at { return line_end ?? here }
+            // Guarantee forward progress by taking at least one UTF-8 scalar value.
+            next = here.after_char(text)
+            more = 1
+            if 1 + std.text.char_count(next.close(text)) > room { return next }
+        }
+        let is_opening_fence = here.fence.is_none() && next.fence.is_some()
+        used += more
+        here = next.clone()
+        if text.byte(here.at - 1) == '\n' && !(is_opening_fence && used == more) {
+            line_end = .Some(next)
+        }
+    }
+    here
+}
+
+priv fn Place.after_fence(p: Place, text: str) -> Option<Place> {
+    if (p.at > 0 && text.byte(p.at - 1) != '\n') || !std.text.matches_at(text, p.at, "```") {
+        return .None
+    }
+    let end = std.text.find_from(text, "\n", p.at) catch { NotFound {} => text.len() }
+    let at = std.num.min(end + 1, text.len())
+    if p.fence is .Some(_) { return .Some(Place { at, fence: .None }) }
+    let language = std.text.trim(text[p.at + 3..end])
+    if std.text.char_count(language) + 9 > MAX_MESSAGE_CHARS { return .None }
+    .Some(Place { at, fence: .Some(language) })
+}
+
+priv fn Place.after_char(p: Place, text: str) -> Place {
+    let decoded = std.text.decode_char(text, p.at)
+    Place { at: p.at + decoded.len, fence: p.fence.clone() }
+}
+
+priv fn Place.close(p: Place, text: str) -> str {
+    if p.fence is .None || p.at == text.len() {
+        ""
+    } else if text.byte(p.at - 1) == '\n' {
+        "```"
+    } else {
+        "\n```"
+    }
+}
+
+/// Neutralizes `@everyone`, `@here`, and raw `<@...>` mentions so untrusted text cannot trigger pings.
+pub fn sanitize_mentions(text: str) -> str {
+    let out = text.replace("@everyone", "@${ZWS}everyone")
+    out = out.replace("@here", "@${ZWS}here")
+    out = out.replace("<@", "<${ZWS}@")
+    out
+}
+
+/// Formats untrusted message content as a safe Markdown quote with neutralized mentions and code fences.
+pub fn quote_untrusted(author: str, text: str) -> str {
+    let safe_author = sanitize_mentions(author).replace("\r", " ").replace("\n", " ")
+    let safe_body = sanitize_mentions(text).replace("```", "`${ZWS}`${ZWS}`")
+    let out = "> $safe_author:"
+    for line in safe_body.lines() {
+        out.push("\n> ")
+        out.push(line)
+    }
+    out
+}
+
+/// Percent-encodes an emoji (`name:id` or Unicode grapheme) for Discord reaction REST paths.
+pub fn encode_emoji_path(emoji: Emoji) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, "$emoji")
+    encoded
+}
+
+/// A validated upload with a safe filename and resolved MIME content type.
+@derive(Eq, Show)
+pub struct ValidatedFile {
+    pub filename: str
+    pub content_type: str
+    pub bytes: Vec<u8>
+}
+
+/// Validates attachment filename, size limit, and resolves MIME type via `std.mime`.
+pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> ValidatedFile fails { Error } {
+    if upload.bytes.len() > max_bytes {
+        fail .Limit("attachment exceeds maximum size of $max_bytes bytes")
+    }
+    let name = upload.filename.trim()
+    if name.is_empty() || name.len() > MAX_FILENAME_BYTES {
+        fail .Malformed("invalid attachment filename")
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        fail .Malformed("attachment filename cannot contain path traversal")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == '"' {
+            fail .Malformed("attachment filename contains forbidden character")
+        }
+    }
+    let mime = match upload.content_type {
+        .Some(ct) => {
+            let trimmed = ct.trim()
+            if trimmed.is_empty() || has_control_bytes(trimmed) || !trimmed.contains("/") {
+                fail .Malformed("invalid attachment content type")
+            }
+            trimmed
+        }
+        .None => std.mime.from_path(name) ?? std.mime.sniff(upload.bytes.view_of())
+    }
+    ValidatedFile { filename: name, content_type: mime, bytes: upload.bytes.clone() }
+}
+
+priv fn has_control_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}

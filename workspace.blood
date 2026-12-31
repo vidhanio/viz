@@ -5,6 +5,7 @@ Workspace {
     members: [
         ".",
         "pkg/acp",
+        "pkg/discord",
         "src/contract",
         "src/server",
         "src/client",

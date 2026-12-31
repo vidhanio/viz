@@ -1,0 +1,165 @@
+namespace discord
+
+test "std.url route building, query encoding, and cursor validation" {
+    let token = BotToken.parse("rest-test-token")?
+    let ch = ChannelId.new(555)
+    let msg = MessageId.new(777)
+
+    // Trailing slash normalized and query params encoded cleanly.
+    let hist = build_read_history(
+        "https://discord.com/api/v10/",
+        token,
+        ReadHistoryRequest { channel_id: ch, limit: 250, before: .Some(msg) },
+    )?
+    assert(hist.method == .Get)
+    assert(hist.url == "https://discord.com/api/v10/channels/555/messages?limit=100&before=777")
+
+    let hist_min = build_read_history(
+        DEFAULT_API_BASE,
+        token,
+        ReadHistoryRequest { channel_id: ch, limit: 0 },
+    )?
+    assert(hist_min.url == "https://discord.com/api/v10/channels/555/messages?limit=1")
+
+    // Conflicting pagination cursors rejected.
+    assert((try build_read_history(
+        DEFAULT_API_BASE,
+        token,
+        ReadHistoryRequest { channel_id: ch, before: .Some(msg), after: .Some(msg) },
+    )) is .Err(.Malformed(_)))
+
+    // Unsafe base URLs rejected.
+    assert((try build_api_url("ftp://discord.com/api/v10", "/channels/1")) is .Err(.Malformed(_)))
+    assert((try build_api_url("https://user:pass@discord.com/api/v10", "/channels/1")) is .Err(.Malformed(_)))
+    assert((try build_api_url("https://discord.com/api/v10", "no-leading-slash")) is .Err(.Malformed(_)))
+
+    // Reaction URL encodes custom and Unicode emoji segments.
+    let react = build_add_reaction(DEFAULT_API_BASE, token, ch, msg, Emoji.parse("wave:999")?)?
+    assert(react.method == .Put)
+    assert(react.url == "https://discord.com/api/v10/channels/555/messages/777/reactions/wave%3A999/@me")
+
+    let unreact = build_remove_reaction(DEFAULT_API_BASE, token, ch, msg, Emoji.parse("🔥")?)?
+    assert(unreact.method == .Delete)
+    assert(unreact.url == "https://discord.com/api/v10/channels/555/messages/777/reactions/%F0%9F%94%A5/@me")
+}
+
+test "REST send, multipart upload, edit, and response classification" {
+    let token = BotToken.parse("rest-send-token")?
+    let ch = ChannelId.new(42)
+
+    // Empty content + no files rejected.
+    assert((try build_send_message(DEFAULT_API_BASE, token, SendRequest { channel_id: ch })) is .Err(.Malformed(_)))
+
+    // Default allowed_mentions never pings @everyone or roles.
+    let send = build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest { channel_id: ch, content: "hello", reply_to: .Some(MessageId.new(10)) },
+    )?
+    assert(send.method == .Post)
+    let .Json(body_json) = send.body else { assert false; return }
+    assert(body_json.contains("\"parse\":[\"users\"]"))
+    assert(!body_json.contains("everyone"))
+    assert(body_json.contains("\"message_reference\":{\"message_id\":\"10\"}"))
+
+    // Multipart upload encodes payload_json and file MIME parts.
+    let mp = build_send_message(
+        DEFAULT_API_BASE,
+        token,
+        SendRequest {
+            channel_id: ch
+            content: "see attached"
+            files: [FileUpload { filename: "notes.txt", bytes: std.bytes.of_str("hello file") }]
+        },
+        "test-bound",
+    )?
+    let .Multipart { boundary, bytes } = mp.body else { assert false; return }
+    assert(boundary == "test-bound")
+    let mp_text = std.text.from_utf8_slice(bytes.view_of())?
+    assert(mp_text.contains("name=\"payload_json\""))
+    assert(mp_text.contains("filename=\"notes.txt\""))
+    assert(mp_text.contains("Content-Type: text/plain"))
+    assert(mp_text.contains("hello file"))
+
+    // Error status classification + 429 zero/negative clamp.
+    assert((try classify_response(RestResponse { status: 401, body: "{}" })) is .Err(.Unauthorized))
+    assert((try classify_response(RestResponse { status: 403, body: "{\"code\":50013}" })) is .Err(.Forbidden { code: .Some(50013) }))
+    assert((try classify_response(RestResponse { status: 404, body: "{\"code\":10003}" })) is .Err(.NotFound { code: .Some(10003) }))
+    assert((try classify_response(RestResponse { status: 503, body: "{}" })) is .Err(.Refused { status: 503, code: .None }))
+
+    let rl_zero = try classify_response(RestResponse {
+        status: 429
+        body: "{\"retry_after\":0.0,\"global\":false}"
+    })
+    assert(rl_zero == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: false }))
+
+    let rl_neg = try classify_response(RestResponse {
+        status: 429
+        body: "{\"retry_after\":-5.0,\"global\":true}"
+    })
+    assert(rl_neg == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: true }))
+
+    let rl_header = try classify_response(RestResponse {
+        status: 429
+        headers: [
+            Header { name: "Retry-After", value: "1.5" }
+            Header { name: "X-RateLimit-Global", value: "true" }
+        ]
+        body: "not json"
+    })
+    assert(rl_header == .Err(.RateLimited { retry_after_ms: 1500, global: true }))
+}
+
+test "BucketManager clamps 0/negative retry delays, enforces global/shared buckets, and bounds retries" {
+    let ch1 = ChannelId.new(100)
+    let ch2 = ChannelId.new(200)
+    let r1 = RouteKey.CreateMessage(ch1)
+    let r2 = RouteKey.CreateMessage(ch2)
+
+    // Zero, negative, and excessive retry delays clamp into [MIN_RETRY_DELAY_NS, MAX_RETRY_DELAY_NS].
+    assert(clamp_retry_ms_to_ns(0) == MIN_RETRY_DELAY_NS)
+    assert(clamp_retry_ms_to_ns(-500) == MIN_RETRY_DELAY_NS)
+    assert(clamp_retry_ms_to_ns(10) == MIN_RETRY_DELAY_NS)
+    assert(clamp_retry_ms_to_ns(5_000) == 5_000 * ratelimit.NS_PER_MS)
+    assert(clamp_retry_ms_to_ns(999_999) == MAX_RETRY_DELAY_NS)
+
+    assert(clamp_retry_seconds_to_ms(0.0) == MIN_RETRY_DELAY_MS)
+    assert(clamp_retry_seconds_to_ms(-1.5) == MIN_RETRY_DELAY_MS)
+    assert(clamp_retry_seconds_to_ms(1.25) == 1250)
+    assert(clamp_retry_seconds_to_ms(999.0) == MAX_RETRY_DELAY_MS)
+
+    let mgr = BucketManager.new(BucketConfig {
+        global_per_sec: 10
+        global_burst: 10
+        default_route_per_sec: 2
+        default_route_burst: 2
+        max_retries: 3
+    })
+
+    // Per-route default burst of 2 admits 2 requests, then asks to wait without leaking global tokens.
+    let t0 = 1_000_000_000u64
+    assert(mgr.acquire(r1, t0) == .Allowed)
+    assert(mgr.acquire(r1, t0) == .Allowed)
+    assert(mgr.acquire(r1, t0) is .Wait { global: false, .. })
+    // Unrelated route r2 is still immediately allowed.
+    assert(mgr.acquire(r2, t0) == .Allowed)
+
+    // Shared X-RateLimit-Bucket exhaustion blocks both mapped routes proactively.
+    mgr.record_response(r1, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
+    mgr.record_response(r2, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(0), reset_after_ms: .Some(500) }, t0)
+    assert(mgr.is_blocked(r1, t0 + 100 * ratelimit.NS_PER_MS))
+    assert(mgr.acquire(r1, t0 + 100 * ratelimit.NS_PER_MS) == .Wait { wait_ns: 400 * ratelimit.NS_PER_MS, global: false })
+    assert(!mgr.is_blocked(r1, t0 + 500 * ratelimit.NS_PER_MS))
+
+    // Global 429 blocks all routes and stops retrying after max_retries.
+    let t1 = t0 + 2_000_000_000
+    assert(mgr.record_rate_limit(r1, 0, true, 0, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 1, global: true })
+    assert(mgr.acquire(r2, t1 + 10_000_000) == .Wait { wait_ns: MIN_RETRY_DELAY_NS - 10_000_000, global: true })
+    assert(mgr.record_rate_limit(r1, 0, true, 1, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 2, global: true })
+    assert(mgr.record_rate_limit(r1, 0, true, 2, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 3, global: true })
+    assert(mgr.record_rate_limit(r1, 0, true, 3, t1) == .Exhausted)
+
+    // Idle pruning cleans expired windows.
+    let pruned = mgr.prune_idle(t1 + 10_000_000_000)
+    assert(pruned >= 1)
+}
