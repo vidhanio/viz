@@ -129,6 +129,29 @@ pub struct UsageArgs {
     pub json: bool
 }
 
+/// Target fire time for a one-shot reminder (`--at` vs `--in`).
+@derive(Copy, Eq)
+pub enum TimerWhen {
+    At(u64)
+    In(u64)
+}
+
+/// Target selector for cancelling a timer (`--id` vs `--name`).
+@derive(Eq)
+pub enum TimerCancelBy {
+    Id(PositiveId)
+    Name(TimerNameArg)
+}
+
+/// Validated timer subcommand.
+@derive(Eq)
+pub enum TimerCommand {
+    Add { thread: TargetRef, prompt: str, when: TimerWhen, json: bool }
+    Set { thread: TargetRef, name: TimerNameArg, prompt: str, cron: str, tz: str, json: bool }
+    List { thread: Option<TargetRef>, json: bool }
+    Cancel { thread: TargetRef, selector: TimerCancelBy, json: bool }
+}
+
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
@@ -145,6 +168,7 @@ pub enum ClientCommand {
     Usage(UsageArgs)
     Project(ProjectAction)
     Thread(ThreadAction)
+    Timer(TimerCommand)
 }
 
 /// Outcome of parsing a command line.
@@ -362,6 +386,42 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                     .Run(.Thread(.Show { json, thread: .Some(resolved_thread) }))
                 }
                 other => .Run(.Thread(move other))
+            }
+        }
+        .Timer { action } => {
+            match move action {
+                .Add { at, after, json, thread, prompt } => {
+                    if prompt.trim().is_empty() {
+                        return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
+                    }
+                    let when: TimerWhen = match (at, after) {
+                        (.Some(ts), .None) => .At(ts.nanos)
+                        (.None, .Some(dur)) => .In(dur.nanos)
+                        (.Some(_), .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "cannot combine --at and --in")
+                        (.None, .None) => return refuse_cmd(matched.spec, active_cmd, "expected either --at WHEN or --in DURATION")
+                    }
+                    .Run(.Timer(.Add { thread, prompt, when, json }))
+                }
+                .Set { cron, tz, json, thread, name, prompt } => {
+                    if prompt.trim().is_empty() {
+                        return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
+                    }
+                    let tz_name = match tz {
+                        .Some(z) => z.value
+                        .None => "UTC"
+                    }
+                    .Run(.Timer(.Set { thread, name, prompt, cron: cron.value, tz: tz_name, json }))
+                }
+                .List { json, thread } => .Run(.Timer(.List { thread, json }))
+                .Cancel { id, name, json, thread } => {
+                    let selector: TimerCancelBy = match (id, name) {
+                        (.Some(tid), .None) => .Id(tid)
+                        (.None, .Some(tname)) => .Name(tname)
+                        (.Some(_), .Some(_)) => return refuse_cmd(matched.spec, active_cmd, "cannot combine --id and --name")
+                        (.None, .None) => return refuse_cmd(matched.spec, active_cmd, "expected either --id ID or --name NAME")
+                    }
+                    .Run(.Timer(.Cancel { thread, selector, json }))
+                }
             }
         }
     }

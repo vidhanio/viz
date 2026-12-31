@@ -3,6 +3,7 @@ namespace viz.runtime
 priv struct Store {
     priv instance: viz.contract.StoreId
     priv state: viz.server.State
+    priv timers: TimerBook
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -14,7 +15,7 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     if existed {
         // Check head format and machine BEFORE calling sql.migrate so we never
         // mutate an existing unversioned, incompatible, or foreign database.
-        let .Some(head) = sql"SELECT machine, instance, version, revision, cwd, next_queue, next_question FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
+        let .Some(head) = sql"SELECT machine, instance, version, revision, cwd, next_queue, next_question, next_timer FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
         if unsigned(head.machine)? != machine.value { fail .Usage }
         let _ = sql.migrate(migrations().view_of())?
         return hydrate_store(head, machine, agents)?
@@ -27,9 +28,9 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
-    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_queue, next_question) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1)".exec()?
+    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_queue, next_question, next_timer) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1)".exec()?
     let _ = sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)".exec()?
-    Store { instance, state }
+    Store { instance, state, timers: TimerBook.new() }
 }
 
 priv struct CommandPersist {
@@ -43,6 +44,9 @@ priv struct CommandPersist {
     priv added_recovered: Vec<viz.contract.RecoveredPrompt>
     priv halted_changes: Vec<(viz.contract.Target, bool)>
     priv next_queue: u64
+    priv next_timer: u64
+    priv added_timer: Option<viz.contract.TimerInfo>
+    priv removed_timer: Option<viz.contract.TimerId>
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)>
 }
 
@@ -55,6 +59,7 @@ priv enum Write {
     WithdrawQuestion(viz.contract.Target, viz.contract.QuestionId)
     CancelThreadQuestions(viz.contract.Target)
     CancelAllPendingQuestions
+    FireTimer(viz.server.FireTimerEffect)
 }
 
 priv fn insert_turn_row(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
@@ -166,10 +171,26 @@ priv fn persist_question_answer(
     }
 }
 
+priv fn insert_timer_row(mut tx: sql.Tx, timer: viz.contract.TimerInfo) needs { sql.Db } fails { sql.Error } {
+    let id = timer.id.value
+    let pid = timer.target.project.value
+    let tid = timer.target.thread.value
+    let (kind, name, cron, tz, due_at): (str, str, str, str, u64) = match timer.kind {
+        .Once { due_at } => ("once", "", "", "", due_at.value)
+        .Repeating { name, cron, tz } => ("repeating", name.value.clone(), cron.clone(), tz.clone(), 0u64)
+    }
+    let prompt = timer.prompt
+    let next_due = timer.next_due.value
+    let last_fired: Option<u64> = timer.last_fired.map { move ts => ts.value }
+    let _ = tx.exec(sql"INSERT INTO timers(id, project_id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired) VALUES($id,$pid,$tid,$kind,$name,$cron,$tz,$prompt,$due_at,$next_due,$last_fired)")?
+}
+
 priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db } fails { sql.Error } {
     let cmd = rec.reply.command
     let project = "${cmd.target.project.value}"
     let thread = "${cmd.target.thread.value}"
+    let pid_u64 = cmd.target.project.value
+    let tid_u64 = cmd.target.thread.value
     if rec.new_turn is .Some(turn) {
         insert_turn_row(mut tx, turn)?
     }
@@ -189,11 +210,20 @@ priv fn record_turn_command(mut tx: sql.Tx, rec: CommandPersist) needs { sql.Db 
     if rec.answered_question is .Some((qid, status, val)) {
         persist_question_answer(mut tx, cmd.id, qid, status, val)?
     }
+    if rec.removed_timer is .Some(old_id) {
+        let oid = old_id.value
+        let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
+    }
+    if rec.added_timer is .Some(timer) {
+        insert_timer_row(mut tx, timer)?
+    }
     if cmd.intent is .Delete(_) {
         let _ = tx.exec(sql"DELETE FROM turns WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
         let _ = tx.exec(sql"DELETE FROM question_choices WHERE question_id IN (SELECT id FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
         let _ = tx.exec(sql"DELETE FROM question_answer_fields WHERE question_id IN (SELECT id FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread))")?
         let _ = tx.exec(sql"DELETE FROM questions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
+        let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id IN (SELECT id FROM timers WHERE project_id=$pid_u64 AND ($tid_u64=0 OR thread_id=$tid_u64))")?
+        let _ = tx.exec(sql"DELETE FROM timers WHERE project_id=$pid_u64 AND ($tid_u64=0 OR thread_id=$tid_u64)")?
     }
     apply_halted_changes(mut tx, rec.halted_changes.view_of())?
     if rec.queue is .Some(q) {
@@ -210,7 +240,8 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             .Accepted(rev) => {
                 let r = rev.value
                 let nq = rec.next_queue
-                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_queue=$nq WHERE singleton=1 AND version=$version AND instance=$token")?
+                let nt = rec.next_timer
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_queue=$nq, next_timer=$nt WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .Refused(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
         }
@@ -229,6 +260,11 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
         .AskQuestion(_, next_q) => tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1, next_question=$next_q WHERE singleton=1 AND version=$version AND instance=$token")?
         .WithdrawQuestion(_, _) | .CancelThreadQuestions(_) | .CancelAllPendingQuestions => {
             tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
+        }
+        .FireTimer(eff) => {
+            let r = eff.revision.value
+            let nq = eff.next_queue_id
+            tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_queue=$nq WHERE singleton=1 AND version=$version AND instance=$token")?
         }
     }
     if changed == 0 { return false }
@@ -256,6 +292,10 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             let answer_kind: Option<str> = .None
             let answer_option: Option<str> = .None
             let task_id: Option<str> = .None
+            let timer_id: Option<u64> = .None
+            let timer_due_at: Option<u64> = .None
+            let timer_cron: Option<str> = .None
+            let timer_tz: Option<str> = .None
             let answer_fields: Vec<(str, str)> = []
             let intent_kind: ReceiptIntent = match cmd.intent {
                 .Send(text) => {
@@ -293,6 +333,26 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
                 .CancelTask(tid) => {
                     task_id = .Some(tid.clone())
                     .CancelTask
+                }
+                .AddTimerOnce { due_at, prompt: text } => {
+                    timer_due_at = .Some(due_at.value)
+                    prompt = .Some(text.clone())
+                    .AddTimerOnce
+                }
+                .SetRepeatingTimer { name: sched_name, cron, tz, prompt: text } => {
+                    name = .Some(sched_name.clone())
+                    timer_cron = .Some(cron.clone())
+                    timer_tz = .Some(tz.clone())
+                    prompt = .Some(text.clone())
+                    .SetRepeatingTimer
+                }
+                .CancelTimer(tid) => {
+                    timer_id = .Some(tid.value)
+                    .CancelTimer
+                }
+                .CancelNamedTimer(sched_name) => {
+                    name = .Some(sched_name.clone())
+                    .CancelNamedTimer
                 }
                 .NewProject(proj_name, path) => {
                     name = .Some(proj_name.clone())
@@ -334,7 +394,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
             }
             let allocated_project: Option<str> = if reply.allocated is .Some(t) { .Some("${t.project.value}") } else { .None }
             let allocated_thread: Option<str> = if reply.allocated is .Some(t) { .Some("${t.thread.value}") } else { .None }
-            let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$queue_id,$question_id,$answer_kind,$answer_option,$task_id,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
+            let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, timer_id, timer_due_at, timer_cron, timer_tz, harness, model, effort, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$queue_id,$question_id,$answer_kind,$answer_option,$task_id,$timer_id,$timer_due_at,$timer_cron,$timer_tz,$harness,$model,$effort,$rev,$reason,$allocated_project,$allocated_thread)")?
             for i in 0..answer_fields.len() {
                 let (fk, fv) = answer_fields[i]
                 let _ = tx.exec(sql"INSERT INTO receipt_answer_fields(receipt_session, receipt_sequence, position, field_key, field_value) VALUES($session,$sequence,$i,$fk,$fv)")?
@@ -400,6 +460,37 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: viz.contra
         .CancelAllPendingQuestions => {
             let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
         }
+        .FireTimer(eff) => {
+            let tid = eff.timer_id.value
+            let sched = eff.scheduled_at.value
+            if eff.record_firing {
+                let inserted = tx.exec(sql"INSERT OR IGNORE INTO timer_firings(timer_id, scheduled_at) VALUES($tid, $sched)")?
+                if inserted != 1 { fail .Decode }
+            }
+            match eff.next_entry {
+                .Some(updated) => {
+                    let nd = updated.next_due.value
+                    let lf: Option<u64> = updated.last_fired.map { move ts => ts.value }
+                    let updated_rows = tx.exec(sql"UPDATE timers SET next_due=$nd, last_fired=$lf WHERE id=$tid")?
+                    if updated_rows != 1 { fail .Decode }
+                }
+                .None => {
+                    let deleted_rows = tx.exec(sql"DELETE FROM timers WHERE id=$tid")?
+                    if deleted_rows != 1 { fail .Decode }
+                }
+            }
+            if eff.clears_halted {
+                let halted_one: Vec<(viz.contract.Target, bool)> = [(eff.target, false)]
+                apply_halted_changes(mut tx, halted_one.view_of())?
+            }
+            if eff.new_turn is .Some(turn) {
+                insert_turn_row(mut tx, turn)?
+                index_new_turn(mut tx, turn)?
+            }
+            if eff.next_queue is .Some(q) {
+                sync_queue_rows(mut tx, q.view_of(), .None)?
+            }
+        }
     }
     if fault == .BeforeCommit { fail .Interrupted }
     true
@@ -415,12 +506,19 @@ priv struct Proposal {
     priv plan: viz.server.Plan
     priv now: viz.contract.Timestamp
     priv directory_ok: bool
+    priv repeating_next_due: Option<viz.contract.Timestamp> = .None
 }
 
-priv fn prepare(s: Store, cmd: viz.contract.Command, now: viz.contract.Timestamp, directory_ok: bool = true) -> Proposal fails { viz.transport.Error } {
-    let plan = s.state.decide(cmd, now, directory_ok)
+priv fn prepare(
+    s: Store,
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+    directory_ok: bool = true,
+    repeating_next_due: Option<viz.contract.Timestamp> = .None,
+) -> Proposal fails { viz.transport.Error } {
+    let plan = s.state.decide(cmd, now, directory_ok, repeating_next_due)
     if plan.reply().result == .Refused(.Capacity) { fail .Limit }
-    Proposal { plan, now, directory_ok }
+    Proposal { plan, now, directory_ok, repeating_next_due }
 }
 
 priv fn build_command_persist(plan: viz.server.Plan) -> CommandPersist {
@@ -435,6 +533,9 @@ priv fn build_command_persist(plan: viz.server.Plan) -> CommandPersist {
         added_recovered: plan.added_recovered(),
         halted_changes: plan.halted_changes(),
         next_queue: plan.next_queue(),
+        next_timer: plan.next_timer(),
+        added_timer: plan.added_timer(),
+        removed_timer: plan.removed_timer(),
         answered_question: plan.answered_question(),
     }
 }
@@ -452,6 +553,8 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
         let reply = proposal.plan.reply()
         if proposal.plan.records() {
             let rec = build_command_persist(proposal.plan)
+            let added_timer = rec.added_timer.clone()
+            let removed_timer = rec.removed_timer
             let answered: Option<(viz.contract.QuestionId, viz.contract.AnswerValue)> = match proposal.plan.answered_question() {
                 .Some((qid, _, val)) => .Some((qid, val))
                 .None => .None
@@ -461,6 +564,15 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
                 if fault == .AfterCommit { fail .Interrupted }
                 let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
                 if commit.reply.result is .Accepted(_) {
+                    if commit.reply.command.intent is .Delete(_) {
+                        s.timers.cancel_scope(commit.reply.command.target)
+                    }
+                    if removed_timer is .Some(old_id) {
+                        let _ = s.timers.cancel(old_id)
+                    }
+                    if added_timer is .Some(timer) {
+                        s.timers.apply_upsert(timer) catch { _ => fail .Stale }
+                    }
                     return SubmitEffects { reply: commit.reply, answered, cancelled_task }
                 }
                 return SubmitEffects { reply: commit.reply }
@@ -471,10 +583,61 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
         // The exclusive writer owns the current committed projection.
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
-        proposal = prepare(s, reply.command, proposal.now, proposal.directory_ok)?
+        proposal = prepare(s, reply.command, proposal.now, proposal.directory_ok, proposal.repeating_next_due)?
     }
 }
 
 priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
     submit_with_effects(mut s, move first, fault)?.reply
+}
+
+priv fn compute_repeating_due(cmd: viz.contract.Command, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
+    match cmd.intent {
+        .SetRepeatingTimer { name, cron, tz, .. } => match load_timezone(mut zones, tz) {
+            .Some(zone) => compute_repeating_next_due(name, cron, tz, zone, now)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>, policy: MissedPolicy = .CatchUpOnce) -> u64 needs { sql.Db, std.sys.Fs } fails { Error } {
+    let needed_tzs: Vec<str> = []
+    for timer in s.state.snapshot_view().timers {
+        if timer.kind is .Repeating { tz, .. } {
+            if tz != "UTC" && tz != "Etc/UTC" && !zones.contains(tz) && !needed_tzs.contains(tz) {
+                needed_tzs.push(tz.clone())
+            }
+        }
+    }
+    for tz in needed_tzs {
+        let _ = load_timezone(mut zones, tz)
+    }
+    let fired_count: u64 = 0
+    loop {
+        let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, policy) else { break }
+        let .Ok(plan) = try s.state.plan_fire_timer(
+            fire_plan.key.timer,
+            fire_plan.key.scheduled_at,
+            fire_plan.next_entry,
+            now,
+            fire_plan.should_fire,
+        ) else {
+            break
+        }
+        let .Some(eff) = plan.fire_timer_effect() else { fail .Unavailable }
+        let changed = try {
+            write_store(s, .FireTimer(eff), plan.version(), .None)?
+        } catch {
+            Error.Interrupted => fail .Interrupted
+            Error.Stale => fail .Stale
+            _ => fail .Storage
+        }
+        if !changed { fail .Stale }
+        if !s.state.commit_delivery(move plan) { fail .Stale }
+        let did_fire = fire_plan.should_fire
+        s.timers.commit_fire_plan(fire_plan)
+        if did_fire { fired_count += 1 }
+    }
+    fired_count
 }

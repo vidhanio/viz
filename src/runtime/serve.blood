@@ -556,6 +556,7 @@ priv fn serve_loop(lock: StoreLock, sock_path: str, watch: std.sys.SignalWatcher
             close_retired(mut workers, swept.view_of())
         }
         if !workers.is_empty_linear() { r.drive(mut workers, mut pool, settings, now, wall_now)? }
+        let _ = r.tick_timers(wall_now)?
         r.promote_ready_queued(wall_now)?
         if r.pending_count() > 0 { r.dispatch(mut workers, mut pool, settings, now, mut next_session_gen)? }
         if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }

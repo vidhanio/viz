@@ -63,6 +63,10 @@ pub enum Intent {
     StopTree
     Answer(QuestionId, AnswerValue)
     CancelTask(str)
+    AddTimerOnce { due_at: Timestamp, prompt: str }
+    SetRepeatingTimer { name: str, cron: str, tz: str, prompt: str }
+    CancelTimer(TimerId)
+    CancelNamedTimer(str)
 }
 
 @derive(Eq, bind.Pack)
@@ -140,6 +144,7 @@ pub struct Snapshot {
     pub tasks: Vec<BackgroundTask> = []
     pub notices: Vec<NoticeEntry> = []
     pub commands: Vec<AgentCommandInfo> = []
+    pub timers: Vec<TimerInfo> = []
 }
 
 @derive(Eq, bind.Pack)
@@ -150,6 +155,7 @@ pub struct Update {
     pub queue: Option<Vec<QueueItem>> = .None
     pub recovered: Option<Vec<RecoveredPrompt>> = .None
     pub questions: Option<Vec<PendingQuestion>> = .None
+    pub timers: Option<Vec<TimerInfo>> = .None
     pub machine: Machine
     pub revision: Revision
     pub target: Target

@@ -9,6 +9,7 @@ priv struct Head {
     priv revision: u64
     priv next_queue: u64
     priv next_question: u64
+    priv next_timer: u64
 }
 
 @derive(sql.Row)
@@ -105,6 +106,27 @@ priv struct FieldPairRow {
 }
 
 @derive(sql.Row)
+priv struct TimerRow {
+    priv id: u64
+    priv project_id: u64
+    priv thread_id: u64
+    priv kind: str
+    priv name: str
+    priv cron: str
+    priv tz: str
+    priv prompt: str
+    priv due_at: u64
+    priv next_due: u64
+    priv last_fired: Option<u64>
+}
+
+@derive(Copy, sql.Row)
+priv struct TimerFiringRow {
+    priv timer_id: u64
+    priv scheduled_at: u64
+}
+
+@derive(sql.Row)
 priv struct ReceiptRow {
     priv session: str
     priv sequence: str
@@ -124,6 +146,10 @@ priv struct ReceiptRow {
     priv answer_kind: Option<str>
     priv answer_option: Option<str>
     priv task_id: Option<str>
+    priv timer_id: Option<u64>
+    priv timer_due_at: Option<u64>
+    priv timer_cron: Option<str>
+    priv timer_tz: Option<str>
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
@@ -242,6 +268,26 @@ priv fn decode_receipt(row: ReceiptRow) -> viz.contract.Reply needs { sql.Db } f
         .CancelTask => {
             let .Some(tid) = row.task_id else { fail .Decode }
             .CancelTask(tid.clone())
+        }
+        .AddTimerOnce => {
+            let .Some(due_at) = row.timer_due_at else { fail .Decode }
+            let .Some(prompt) = row.prompt else { fail .Decode }
+            .AddTimerOnce { due_at: viz.contract.Timestamp { value: due_at }, prompt: prompt.clone() }
+        }
+        .SetRepeatingTimer => {
+            let .Some(name) = row.name else { fail .Decode }
+            let .Some(cron) = row.timer_cron else { fail .Decode }
+            let .Some(tz) = row.timer_tz else { fail .Decode }
+            let .Some(prompt) = row.prompt else { fail .Decode }
+            .SetRepeatingTimer { name: name.clone(), cron: cron.clone(), tz: tz.clone(), prompt: prompt.clone() }
+        }
+        .CancelTimer => {
+            let .Some(tid) = row.timer_id else { fail .Decode }
+            .CancelTimer(viz.contract.TimerId { value: tid })
+        }
+        .CancelNamedTimer => {
+            let .Some(name) = row.name else { fail .Decode }
+            .CancelNamedTimer(name.clone())
         }
         .NewProject => {
             let .Some(name) = row.name else { fail .Decode }
@@ -508,8 +554,43 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         })
     }
 
+    let timers: Vec<viz.contract.TimerInfo> = []
+    for row in (sql"SELECT id, project_id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired FROM timers ORDER BY next_due ASC, id ASC".query_as<TimerRow>()?) {
+        let target = viz.contract.Target {
+            project: viz.contract.Project { value: row.project_id },
+            thread: viz.contract.Thread { value: row.thread_id },
+        }
+        let kind: viz.contract.TimerKind = match row.kind {
+            "once" => .Once { due_at: viz.contract.Timestamp { value: row.due_at } }
+            "repeating" => .Repeating {
+                name: viz.contract.ScheduleName { value: row.name.clone() },
+                cron: row.cron.clone(),
+                tz: row.tz.clone(),
+            }
+            _ => fail .Decode
+        }
+        let last_fired: Option<viz.contract.Timestamp> = row.last_fired.map { move v => viz.contract.Timestamp { value: v } }
+        timers.push(viz.contract.TimerInfo {
+            id: viz.contract.TimerId { value: row.id },
+            target,
+            kind,
+            prompt: row.prompt.clone(),
+            next_due: viz.contract.Timestamp { value: row.next_due },
+            last_fired,
+        })
+    }
+
+    let fired_keys: Vec<OccurrenceKey> = []
+    for row in (sql"SELECT timer_id, scheduled_at FROM timer_firings ORDER BY scheduled_at ASC, timer_id ASC".query_as<TimerFiringRow>()?) {
+        fired_keys.push(OccurrenceKey {
+            timer: viz.contract.TimerId { value: row.timer_id },
+            scheduled_at: viz.contract.Timestamp { value: row.scheduled_at },
+        })
+    }
+    let .Ok(timer_book) = try hydrate_timers(timers, fired_keys) else { fail .Decode }
+
     let receipts: Vec<viz.contract.Reply> = []
-    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
+    for row in (sql"SELECT session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, queue_id, question_id, answer_kind, answer_option, task_id, timer_id, timer_due_at, timer_cron, timer_tz, harness, model, effort, revision, refusal, allocated_project, allocated_thread FROM receipts ORDER BY id ASC".query_as<ReceiptRow>()?) {
         receipts.push(decode_receipt(row)?)
     }
 
@@ -531,6 +612,8 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         started_queue,
         head.next_question,
         move questions,
+        head.next_timer,
+        move timers,
     )
-    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state }
+    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book }
 }

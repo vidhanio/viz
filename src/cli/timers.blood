@@ -1,0 +1,186 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct TimerJson {
+    priv id: u64
+    priv project: u64
+    priv thread: u64
+    priv kind: str
+    priv name: Option<str>
+    priv cron: Option<str>
+    priv tz: Option<str>
+    priv due_at: Option<str>
+    priv next_due: str
+    priv next_due_ns: u64
+    priv last_fired: Option<str>
+    priv prompt: str
+}
+
+@derive(std.Json)
+priv struct TimerCancelJson {
+    priv project: u64
+    priv thread: u64
+    priv timers: Vec<TimerJson>
+}
+
+priv fn collect_timers(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> Vec<TimerJson> {
+    let scope = if filter {
+        viz.client.timer_scope_thread(viz.client.destination(project_id, thread_id))
+    } else {
+        viz.client.timer_scope_all()
+    }
+    let raw = c.timers(scope)
+    let out: Vec<TimerJson> = []
+    for item in raw {
+        let (kind, name, cron, tz, due_at): (str, Option<str>, Option<str>, Option<str>, Option<str>) = match item.kind {
+            .Once { due_at: ts } => ("once", .None, .None, .None, .Some(format_unix_ns_rfc3339(ts.value)))
+            .Repeating { name: n, cron: expr, tz: zone } => (
+                "repeating",
+                .Some(n.value.clone()),
+                .Some(expr.clone()),
+                .Some(zone.clone()),
+                .None,
+            )
+        }
+        let last_fired: Option<str> = item.last_fired.map { move ts => format_unix_ns_rfc3339(ts.value) }
+        out.push(TimerJson {
+            id: item.id.value,
+            project: item.target.project.value,
+            thread: item.target.thread.value,
+            kind,
+            name,
+            cron,
+            tz,
+            due_at,
+            next_due: format_unix_ns_rfc3339(item.next_due.value),
+            next_due_ns: item.next_due.value,
+            last_fired,
+            prompt: item.prompt.clone(),
+        })
+    }
+    out
+}
+
+priv fn format_timer_line(t: TimerJson) -> str {
+    match t.kind {
+        "repeating" => {
+            let name = t.name.clone() ?? ""
+            let cron = t.cron.clone() ?? ""
+            let tz = t.tz.clone() ?? "UTC"
+            "#${t.id}  thread ${t.thread}  [repeating:$name]  $cron ($tz)  next ${t.next_due}  ${t.prompt}\n"
+        }
+        _ => "#${t.id}  thread ${t.thread}  [once]  due ${t.next_due}  ${t.prompt}\n"
+    }
+}
+
+priv fn write_timers_list(items: [TimerJson], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(items.to_vec())}\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    for t in items {
+        out.write_str(format_timer_line(t))?
+    }
+    out.finish()?
+}
+
+priv fn write_single_timer(item: TimerJson, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(item)}\n")?
+    } else {
+        std.sys.Stdio.write_out(format_timer_line(item))?
+    }
+}
+
+fn timer_command(
+    command: TimerCommand,
+    mut link: viz.connection.Connection,
+    mut c: viz.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    match command {
+        .Add { thread, prompt, when, json } => {
+            let t = c.locate(thread.as_key())?
+            let due_ns: u64 = match when {
+                .At(ns) => ns
+                .In(delta) => {
+                    let now_i64 = std.sys.Clock.wall().ns
+                    let now_ns: u64 = if now_i64 < 0i64 { 0u64 } else { now_i64.to_u64() }
+                    let max_ns = std.i64.MAX.to_u64()
+                    if delta > max_ns - now_ns { fail .Refused }
+                    now_ns + delta
+                }
+            }
+            let cmd = c.add_timer_once(t, viz.client.timestamp(due_ns), prompt)
+            link.perform(mut c, cmd)?
+            let _ = link.refresh(mut c)?
+            let timers = collect_timers(c, t.project.value, t.thread.value, true)
+            let created: Option<TimerJson> = .None
+            for item in timers {
+                if item.kind == "once" && item.next_due_ns == due_ns && item.prompt == prompt {
+                    let take = match created {
+                        .Some(prev) => item.id > prev.id
+                        .None => true
+                    }
+                    if take { created = .Some(item.clone()) }
+                }
+            }
+            if created is .Some(found) {
+                write_single_timer(found, json)?
+            } else if json {
+                std.sys.Stdio.write_out("null\n")?
+            }
+        }
+        .Set { thread, name, prompt, cron, tz, json } => {
+            let t = c.locate(thread.as_key())?
+            let cmd = c.set_repeating_timer(t, viz.client.RepeatingTimerSpec {
+                name: name.value.clone(),
+                cron: cron.clone(),
+                tz: tz.clone(),
+                prompt: prompt.clone(),
+            })
+            link.perform(mut c, cmd)?
+            let _ = link.refresh(mut c)?
+            let timers = collect_timers(c, t.project.value, t.thread.value, true)
+            let updated: Option<TimerJson> = .None
+            for item in timers {
+                if item.kind == "repeating" && item.name == .Some(name.value.clone()) {
+                    updated = .Some(item.clone())
+                }
+            }
+            if updated is .Some(found) {
+                write_single_timer(found, json)?
+            } else if json {
+                std.sys.Stdio.write_out("null\n")?
+            }
+        }
+        .List { thread, json } => {
+            let items = match thread {
+                .Some(key) => {
+                    let t = c.locate(key.as_key())?
+                    collect_timers(c, t.project.value, t.thread.value, true)
+                }
+                .None => collect_timers(c, 0, 0, false)
+            }
+            write_timers_list(items.view_of(), json)?
+        }
+        .Cancel { thread, selector, json } => {
+            let t = c.locate(thread.as_key())?
+            let cmd = match selector {
+                .Id(tid) => c.cancel_timer(t, viz.client.timer_id(tid.value))
+                .Name(tname) => c.cancel_named_timer(t, tname.value)
+            }
+            link.perform(mut c, cmd)?
+            let _ = link.refresh(mut c)?
+            if json {
+                let remaining = collect_timers(c, t.project.value, t.thread.value, true)
+                let body = std.json.encode(TimerCancelJson {
+                    project: t.project.value,
+                    thread: t.thread.value,
+                    timers: remaining,
+                })
+                std.sys.Stdio.write_out("$body\n")?
+            }
+        }
+    }
+}

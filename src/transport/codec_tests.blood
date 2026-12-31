@@ -76,6 +76,10 @@ test "every request and response variant round-trips" {
         .Answer(viz.contract.QuestionId { value: 3 }, .AcceptUrl),
         .Answer(viz.contract.QuestionId { value: 4 }, .Decline),
         .CancelTask("tool-42"),
+        .AddTimerOnce { due_at: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 }, prompt: "Check deploy" },
+        .SetRepeatingTimer { name: "standup", cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily summary" },
+        .CancelTimer(viz.contract.TimerId { value: 7 }),
+        .CancelNamedTimer("standup"),
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
@@ -319,6 +323,52 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
     assert((try encode(.Ask(.Submit(viz.contract.Command {
         machine, target: dest, id, intent: .CancelTask(""),
     })))) is .Err(.Malformed))
+
+    // Timers round-trip in snapshots and updates and enforce ID / string / count bounds.
+    let once_timer = viz.contract.TimerInfo {
+        id: viz.contract.TimerId { value: 1 },
+        target: dest,
+        kind: .Once { due_at: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 } },
+        prompt: "Check deploy",
+        next_due: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 },
+        last_fired: .None,
+    }
+    let rep_timer = viz.contract.TimerInfo {
+        id: viz.contract.TimerId { value: 2 },
+        target: dest,
+        kind: .Repeating { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC" },
+        prompt: "Standup",
+        next_due: viz.contract.Timestamp { value: 1_772_960_400_000_000_000 },
+        last_fired: .Some(viz.contract.Timestamp { value: 1_772_874_000_000_000_000 }),
+    }
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
+        machine, revision: viz.contract.Revision { value: 4 },
+        timers: [once_timer.clone(), rep_timer.clone()],
+    })))?
+    round_trip(.Answer(.Event(viz.contract.Update {
+        machine, revision: viz.contract.Revision { value: 5 }, target: dest, turn: .None,
+        timers: .Some([rep_timer.clone()]),
+    })))?
+
+    let bad_timer = once_timer.clone()
+    bad_timer.id = viz.contract.TimerId { value: 0 }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [bad_timer] })))) is .Err(.Malformed))
+    let bad_rep = rep_timer.clone()
+    bad_rep.kind = .Repeating { name: viz.contract.ScheduleName { value: "" }, cron: "0 * * * *", tz: "UTC" }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [bad_rep] })))) is .Err(.Malformed))
+    let long_cron = rep_timer.clone()
+    long_cron.kind = .Repeating { name: viz.contract.ScheduleName { value: "ok" }, cron: std.text.repeat("*", viz.contract.MAX_TIMER_CRON + 1), tz: "UTC" }
+    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [long_cron] })))) is .Err(.Limit))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id, intent: .CancelTimer(viz.contract.TimerId { value: 0 }),
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id, intent: .CancelNamedTimer(""),
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .SetRepeatingTimer { name: std.text.repeat("n", viz.contract.MAX_TIMER_NAME + 1), cron: "* * * * *", tz: "UTC", prompt: "hi" },
+    })))) is .Err(.Limit))
 }
 
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {

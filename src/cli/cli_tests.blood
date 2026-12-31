@@ -29,6 +29,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     assert(stdout.contains("usage"))
     assert(stdout.contains("project"))
     assert(stdout.contains("thread"))
+    assert(stdout.contains("timer"))
     assert(stdout.contains("completions"))
     assert(stdout.contains("Examples:"))
     assert(stdout.contains("Exit codes:"))
@@ -46,7 +47,7 @@ test "help prints usage, examples, exit codes, and lists new commands" {
 }
 
 test "subcommand help prints usage for each command" {
-    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread"] {
+    for sub in ["server", "run", "send", "queue", "questions", "answer", "tasks", "stop", "show", "search", "list", "models", "usage", "project", "thread", "timer"] {
         let res = parse([sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz $sub"))
@@ -487,4 +488,77 @@ test "questions, answer, tasks, and --command parse flags and enforce validation
     assert(parse(["run", "/review", "--command"]) is .Run(.Run(RunArgs {
         prompt: .Text("/review"), force_agent: true, ..
     })))
+}
+
+test "timer add, set, list, and cancel parse flags, durations, timestamps, and enforce validation" {
+    for sub in ["add", "set", "list", "cancel"] {
+        let res = parse(["timer", sub.clone(), "--help"])
+        let .Output { code, stdout, stderr } = res else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz timer $sub"))
+    }
+
+    // One-shot reminders with --at (epoch seconds and RFC 3339) and --in (durations).
+    assert(parse(["timer", "add", "1", "Check deploy", "--at", "1772953200"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64), json: false,
+    })))
+    assert(parse(["timer", "add", "Main", "Check deploy", "--at", "2026-03-08T07:00:00Z", "--json"]) is .Run(.Timer(.Add {
+        thread: .Name("Main"), prompt: "Check deploy", when: .At(1_772_953_200_000_000_000u64), json: true,
+    })))
+    assert(parse(["timer", "add", "1", "Remind", "--in", "5m"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "Remind", when: .In(300_000_000_000u64), json: false,
+    })))
+    assert(parse(["timer", "add", "1", "Remind", "--in", "30s", "--json"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "Remind", when: .In(30_000_000_000u64), json: true,
+    })))
+    assert(parse(["timer", "add", "1", "Remind", "--in", "2h"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "Remind", when: .In(7_200_000_000_000u64), json: false,
+    })))
+    assert(parse(["timer", "add", "1", "Remind", "--in", "1h30m"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "Remind", when: .In(5_400_000_000_000u64), json: false,
+    })))
+    assert(parse(["timer", "add", "1", "-leading-dash", "--in", "10s"]) is .Run(.Timer(.Add {
+        thread: .Id(1), prompt: "-leading-dash", when: .In(10_000_000_000u64), json: false,
+    })))
+
+    assert_usage_error(["timer", "add", "1", "hi"])
+    assert_usage_error(["timer", "add", "1", "hi", "--at", "100", "--in", "5m"])
+    assert_usage_error(["timer", "add", "1", "   ", "--in", "5m"])
+    assert_usage_error(["timer", "add", "1", "hi", "--in", "0s"])
+    assert_usage_error(["timer", "add", "1", "hi", "--in", "5w"])
+    assert_usage_error(["timer", "add", "1", "hi", "--at", "not-a-time"])
+    assert_usage_error(["timer", "add", "0", "hi", "--in", "5m"])
+
+    // Repeating named cron schedules with default UTC and explicit --tz.
+    assert(parse(["timer", "set", "1", "standup", "Daily update", "--cron", "0 9 * * 1-5"]) is .Run(.Timer(.Set {
+        thread: .Id(1), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "UTC", json: false,
+    })))
+    assert(parse(["timer", "set", "Main", "standup", "Daily update", "--cron", "0 9 * * 1-5", "--tz", "America/New_York", "--json"]) is .Run(.Timer(.Set {
+        thread: .Name("Main"), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: "0 9 * * 1-5", tz: "America/New_York", json: true,
+    })))
+
+    assert_usage_error(["timer", "set", "1", "standup", "Daily"])
+    assert_usage_error(["timer", "set", "1", "standup", "   ", "--cron", "0 * * * *"])
+    assert_usage_error(["timer", "set", "1", "  bad ", "Daily", "--cron", "0 * * * *"])
+    assert_usage_error(["timer", "set", "1", "standup", "Daily", "--cron", ""])
+    assert_usage_error(["timer", "set", "1", "standup", "Daily", "--cron", "0 * * * *", "--tz", "bad zone"])
+
+    // List all or by thread.
+    assert(parse(["timer", "list"]) is .Run(.Timer(.List { thread: .None, json: false })))
+    assert(parse(["timer", "list", "--json"]) is .Run(.Timer(.List { thread: .None, json: true })))
+    assert(parse(["timer", "list", "2", "--json"]) is .Run(.Timer(.List { thread: .Some(.Id(2)), json: true })))
+
+    // Cancel by --id or --name; enforce mutual exclusion and explicit THREAD even with VIZ_THREAD.
+    assert(parse(["timer", "cancel", "1", "--id", "4"]) is .Run(.Timer(.Cancel {
+        thread: .Id(1), selector: .Id(PositiveId { value: 4 }), json: false,
+    })))
+    assert(parse(["timer", "cancel", "Main", "--name", "standup", "--json"]) is .Run(.Timer(.Cancel {
+        thread: .Name("Main"), selector: .Name(TimerNameArg { value: "standup" }), json: true,
+    })))
+
+    let caller = Option.Some(PositiveId { value: 42 })
+    assert_usage_error(["timer", "cancel", "1"])
+    assert_usage_error(["timer", "cancel", "1", "--id", "4", "--name", "standup"])
+    assert_usage_error(["timer", "cancel", "1", "--id", "0"])
+    assert_usage_error(["timer", "cancel", "--id", "4"], caller)
+    assert_usage_error(["timer", "add", "Check", "--in", "5m"], caller)
 }

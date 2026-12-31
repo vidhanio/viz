@@ -1,11 +1,12 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v6. Projects, threads, turns, queue,
-// recovered, questions, sessions, receipts (idempotency only), and FTS5 entries
-// are single-source tables with no chunk-replay log and no JSON blobs.
+// Direct relational STRICT SQLite schema v7. Projects, threads, turns, queue,
+// recovered, questions, timers, timer_firings, sessions, receipts (idempotency
+// only), and FTS5 entries are single-source tables with no chunk-replay log and
+// no JSON blobs.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
-priv const SCHEMA_FORMAT: u64 = 6
-priv const MIGRATION_NAME: str = "viz_relational_v6"
+priv const SCHEMA_FORMAT: u64 = 7
+priv const MIGRATION_NAME: str = "viz_relational_v7"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -17,7 +18,8 @@ CREATE TABLE head (
     version INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     next_queue INTEGER NOT NULL DEFAULT 1,
-    next_question INTEGER NOT NULL DEFAULT 1
+    next_question INTEGER NOT NULL DEFAULT 1,
+    next_timer INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE TABLE projects (
     id TEXT PRIMARY KEY,
@@ -111,6 +113,26 @@ CREATE TABLE question_answer_fields (
     field_value TEXT NOT NULL,
     PRIMARY KEY (question_id, position)
 ) STRICT;
+CREATE TABLE timers (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('once','repeating')),
+    name TEXT NOT NULL,
+    cron TEXT NOT NULL,
+    tz TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    next_due INTEGER NOT NULL,
+    last_fired INTEGER
+) STRICT;
+CREATE INDEX timers_by_thread ON timers(project_id, thread_id, next_due, id);
+CREATE UNIQUE INDEX timers_repeating_name ON timers(project_id, thread_id, name) WHERE kind = 'repeating';
+CREATE TABLE timer_firings (
+    timer_id INTEGER NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    PRIMARY KEY (timer_id, scheduled_at)
+) STRICT;
 CREATE TABLE sessions (
     project_id TEXT NOT NULL,
     thread_id TEXT NOT NULL,
@@ -128,7 +150,7 @@ CREATE TABLE receipts (
     machine TEXT NOT NULL,
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
-    intent TEXT NOT NULL CHECK (intent IN ('send','queue','take-back','promote','stop','stop-tree','answer','cancel-task','new-project','start','rename','move','select','archive','restore','delete')),
+    intent TEXT NOT NULL CHECK (intent IN ('send','queue','take-back','promote','stop','stop-tree','answer','cancel-task','add-timer-once','set-repeating-timer','cancel-timer','cancel-named-timer','new-project','start','rename','move','select','archive','restore','delete')),
     prompt TEXT,
     name TEXT,
     cwd TEXT,
@@ -141,6 +163,10 @@ CREATE TABLE receipts (
     answer_kind TEXT,
     answer_option TEXT,
     task_id TEXT,
+    timer_id INTEGER,
+    timer_due_at INTEGER,
+    timer_cron TEXT,
+    timer_tz TEXT,
     harness TEXT,
     model TEXT,
     effort TEXT,
@@ -238,6 +264,10 @@ priv enum ReceiptIntent {
     StopTree
     Answer
     CancelTask
+    AddTimerOnce
+    SetRepeatingTimer
+    CancelTimer
+    CancelNamedTimer
     NewProject
     Start
     Rename
@@ -258,6 +288,10 @@ fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
         .StopTree => "stop-tree"
         .Answer => "answer"
         .CancelTask => "cancel-task"
+        .AddTimerOnce => "add-timer-once"
+        .SetRepeatingTimer => "set-repeating-timer"
+        .CancelTimer => "cancel-timer"
+        .CancelNamedTimer => "cancel-named-timer"
         .NewProject => "new-project"
         .Start => "start"
         .Rename => "rename"
@@ -279,6 +313,10 @@ fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
         "stop-tree" => .StopTree
         "answer" => .Answer
         "cancel-task" => .CancelTask
+        "add-timer-once" => .AddTimerOnce
+        "set-repeating-timer" => .SetRepeatingTimer
+        "cancel-timer" => .CancelTimer
+        "cancel-named-timer" => .CancelNamedTimer
         "new-project" => .NewProject
         "start" => .Start
         "rename" => .Rename

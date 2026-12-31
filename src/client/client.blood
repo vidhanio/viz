@@ -152,7 +152,10 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     if change.questions is .Some(questions) {
         c.view.questions = questions.clone()
     }
-    if change.turn.is_none() && change.catalog.is_none() && change.agents.is_none() && change.queue.is_none() && change.recovered.is_none() && change.questions.is_none() {
+    if change.timers is .Some(timers) {
+        c.view.timers = timers.clone()
+    }
+    if change.turn.is_none() && change.catalog.is_none() && change.agents.is_none() && change.queue.is_none() && change.recovered.is_none() && change.questions.is_none() && change.timers.is_none() {
         c.resync = true
     }
 }

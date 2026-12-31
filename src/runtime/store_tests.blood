@@ -176,7 +176,7 @@ test "in-memory store persists turns, history, and private session bindings with
 }
 
 test "ReceiptIntent, DeliveryStage, EntryKind, Status, and Refusal round-trip exhaustively" {
-    let intents: Vec<ReceiptIntent> = [.Send, .Queue, .TakeBack, .Promote, .Stop, .StopTree, .Answer, .CancelTask, .NewProject, .Start, .Rename, .Move, .Select, .Archive, .Restore, .Delete]
+    let intents: Vec<ReceiptIntent> = [.Send, .Queue, .TakeBack, .Promote, .Stop, .StopTree, .Answer, .CancelTask, .AddTimerOnce, .SetRepeatingTimer, .CancelTimer, .CancelNamedTimer, .NewProject, .Start, .Rename, .Move, .Select, .Archive, .Restore, .Delete]
     for intent in intents {
         assert(ReceiptIntent.from_str(ReceiptIntent.as_str(intent))? == intent)
     }
@@ -234,11 +234,11 @@ priv fn find_test_entries(store: Store, scope: viz.contract.Target, term: str) -
     read_history(store.state.snapshot_view(), viz.contract.Query { scope, term: term.clone(), limit: 10 })?.entries
 }
 
-test "relational STRICT v6 tables hydrate directly, track receipts and retired IDs without JSON" {
+test "relational STRICT v7 tables hydrate directly, track receipts and retired IDs without JSON" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 6)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 7)
         assert(sql"SELECT name FROM projects WHERE id='1' AND deleted=0".scalar<str>()? == "local")
 
         let p_cmd = viz.contract.Command {

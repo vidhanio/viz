@@ -7,6 +7,7 @@ pub struct State {
     priv next_project: u64 = 2
     priv next_thread: u64 = 1
     priv next_queue: u64 = 1
+    priv next_timer: u64 = 1
     priv version: u64 = 0
     priv receipts: Map<viz.contract.Operation, viz.contract.Reply> = Map.new()
     priv snapshot: viz.contract.Snapshot
@@ -43,14 +44,24 @@ pub fn State.hydrate(
     started_queue: Vec<viz.contract.QueueId> = [],
     next_question: u64 = 1,
     move questions: Vec<viz.contract.PendingQuestion> = [],
+    next_timer: u64 = 1,
+    move timers: Vec<viz.contract.TimerInfo> = [],
 ) -> State {
     let book = QuestionBook.hydrate(next_question, move questions)
     let pending_questions = book.all_pending()
+    let sorted_timers = move timers
+    sort_timers(mut sorted_timers)
     let s = State {
         next_queue: std.num.max(1u64, next_queue),
+        next_timer: std.num.max(1u64, next_timer),
         version,
         questions: book,
-        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns, queue, recovered, questions: pending_questions },
+        snapshot: viz.contract.Snapshot { machine, revision, catalog, agents, turns, queue, recovered, questions: pending_questions, timers: sorted_timers },
+    }
+    for timer in s.snapshot.timers {
+        if timer.id.value < std.u64.MAX {
+            s.next_timer = std.num.max(s.next_timer, timer.id.value + 1)
+        }
     }
     for item in s.snapshot.queue {
         if item.id.value < std.u64.MAX {
@@ -153,6 +164,9 @@ pub struct Plan {
     priv confirmed_queue: Option<viz.contract.QueueId> = .None
     priv halted_changes: Vec<(viz.contract.Target, bool)> = []
     priv next_queue: u64 = 1
+    priv next_timer: u64 = 1
+    priv added_timer: Option<viz.contract.TimerInfo> = .None
+    priv removed_timer: Option<viz.contract.TimerId> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
     priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
 }
@@ -167,13 +181,15 @@ priv struct Validated {
     priv allocated: Option<viz.contract.Target> = .None
     priv catalog: Option<viz.contract.Catalog> = .None
     priv queue_decision: Option<QueueDecision> = .None
+    priv timer_decision: Option<TimerDecision> = .None
+    priv timers: Option<Vec<viz.contract.TimerInfo>> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
     priv questions: Option<Vec<viz.contract.PendingQuestion>> = .None
     priv cancelled_task: Option<(str, viz.contract.TaskKind)> = .None
     priv noop: bool = false
 }
 
-priv fn validate(state: State, command: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp, valid: bool) -> Validated fails { viz.contract.Refusal } {
+priv fn validate(state: State, command: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp, valid: bool, repeating_next_due: Option<viz.contract.Timestamp>) -> Validated fails { viz.contract.Refusal } {
     let s = state.snapshot
     if command.machine != s.machine {
         fail .WrongMachine
@@ -244,33 +260,62 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
                 cancelled_task: .Some((task_id.clone(), kind)),
             }
         }
+        .AddTimerOnce { due_at, prompt } => {
+            let dec = decide_add_timer_once(state, command, due_at, prompt)?
+            return Validated { target: command.target, timer_decision: .Some(dec) }
+        }
+        .SetRepeatingTimer { name, cron, tz, prompt } => {
+            let spec = RepeatingTimerInput { name: name.clone(), cron: cron.clone(), tz: tz.clone(), prompt: prompt.clone() }
+            let dec = decide_set_repeating_timer(state, command, spec, repeating_next_due)?
+            return Validated { target: command.target, timer_decision: .Some(dec) }
+        }
+        .CancelTimer(tid) => {
+            let dec = decide_cancel_timer(state, command, tid)?
+            return Validated { target: command.target, timer_decision: .Some(dec) }
+        }
+        .CancelNamedTimer(name) => {
+            let dec = decide_cancel_named_timer(state, command, name)?
+            return Validated { target: command.target, timer_decision: .Some(dec) }
+        }
         intent => {
             let (resolved, catalog) = state.edit(command.target, intent, valid)?
             let allocated: Option<viz.contract.Target> = if intent is .NewProject(_, _) | .StartThread(_, _) { .Some(resolved) } else { .None }
-            return Validated { target: resolved, allocated, catalog: .Some(catalog) }
+            let timers: Option<Vec<viz.contract.TimerInfo>> = if intent is .Delete(_) {
+                let remaining = s.timers.filter { t => !resolved.includes(t.target) }
+                if remaining.len() != s.timers.len() { .Some(remaining) } else { .None }
+            } else {
+                .None
+            }
+            return Validated { target: resolved, allocated, catalog: .Some(catalog), timers }
         }
     }
 }
 
-pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.Timestamp, directory_ok: bool = true) -> Plan {
+pub fn State.decide(
+    s: State,
+    command: viz.contract.Command,
+    now: viz.contract.Timestamp,
+    directory_ok: bool = true,
+    repeating_next_due: Option<viz.contract.Timestamp> = .None,
+) -> Plan {
     let version = read_version(s)
     if s.receipts.lookup(command.id) is .Some(original) {
         if original.command == command {
-            return Plan { version, record: false, reply: original, next_queue: s.next_queue }
+            return Plan { version, record: false, reply: original, next_queue: s.next_queue, next_timer: s.next_timer }
         }
         let reply = viz.contract.Reply { command: command.clone(), result: .Refused(.OperationConflict) }
-        return Plan { version, record: false, reply, next_queue: s.next_queue }
+        return Plan { version, record: false, reply, next_queue: s.next_queue, next_timer: s.next_timer }
     }
     let revision = s.snapshot.revision.next()
-    let checked = try { validate(s, command, revision, now, directory_ok)? } catch {
+    let checked = try { validate(s, command, revision, now, directory_ok, repeating_next_due)? } catch {
         reason => {
             let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
-            return Plan { version, record: reason != .Capacity, reply, next_queue: s.next_queue }
+            return Plan { version, record: reason != .Capacity, reply, next_queue: s.next_queue, next_timer: s.next_timer }
         }
     }
     if checked.noop {
         let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(s.snapshot.revision) }
-        return Plan { version, record: false, reply, update: .None, next_queue: s.next_queue }
+        return Plan { version, record: false, reply, update: .None, next_queue: s.next_queue, next_timer: s.next_timer }
     }
     let reply = viz.contract.Reply { allocated: checked.allocated, command: command.clone(), result: .Accepted(revision) }
     if checked.queue_decision is .Some(dec) {
@@ -296,6 +341,26 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
             confirmed_queue: dec.confirmed_queue,
             halted_changes: dec.halted_changes,
             next_queue: dec.next_queue,
+            next_timer: s.next_timer,
+        }
+    }
+    if checked.timer_decision is .Some(dec) {
+        let update = viz.contract.Update {
+            machine: command.machine,
+            target: checked.target,
+            revision,
+            turn: .None,
+            timers: .Some(dec.timers),
+        }
+        return Plan {
+            version,
+            record: true,
+            reply,
+            update: .Some(update),
+            next_queue: s.next_queue,
+            next_timer: dec.next_timer,
+            added_timer: dec.added_timer,
+            removed_timer: dec.removed_timer,
         }
     }
     let update = viz.contract.Update {
@@ -305,6 +370,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
         turn: .None,
         catalog: checked.catalog,
         questions: checked.questions,
+        timers: checked.timers,
     }
     Plan {
         version,
@@ -312,6 +378,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: viz.contract.T
         reply,
         update: .Some(update),
         next_queue: s.next_queue,
+        next_timer: s.next_timer,
         answered_question: checked.answered_question,
         cancelled_task: checked.cancelled_task,
     }
@@ -327,11 +394,13 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
     if plan.update is .Some(change) {
         s.snapshot.revision = change.revision
         s.next_queue = std.num.max(s.next_queue, plan.next_queue)
+        s.next_timer = std.num.max(s.next_timer, plan.next_timer)
         if change.catalog is .Some(catalog) {
             s.snapshot.replace_catalog(catalog)
             if plan.reply.command.intent is .Delete(_) {
                 s.questions.delete_scope(change.target)
                 s.snapshot.questions = s.questions.all_pending()
+                s.snapshot.timers = s.snapshot.timers.filter { t => !change.target.includes(t.target) }
                 s.clear_activity_for_scope(change.target)
             }
             if s.costs.retain_catalog(s.snapshot.catalog) {
@@ -401,6 +470,9 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
         }
         if change.recovered is .Some(recovered) {
             s.snapshot.recovered = recovered.clone()
+        }
+        if change.timers is .Some(timers) {
+            s.snapshot.timers = timers.clone()
         }
     }
     .Some(Committed { reply: plan.reply, update: plan.update })
@@ -488,6 +560,18 @@ pub fn Plan.halted_changes(p: Plan) -> Vec<(viz.contract.Target, bool)> {
 
 pub fn Plan.next_queue(p: Plan) -> u64 {
     p.next_queue
+}
+
+pub fn Plan.next_timer(p: Plan) -> u64 {
+    p.next_timer
+}
+
+pub fn Plan.added_timer(p: Plan) -> Option<viz.contract.TimerInfo> {
+    p.added_timer.clone()
+}
+
+pub fn Plan.removed_timer(p: Plan) -> Option<viz.contract.TimerId> {
+    p.removed_timer
 }
 
 pub fn Plan.answered_question(p: Plan) -> Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> {

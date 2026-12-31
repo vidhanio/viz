@@ -20,6 +20,10 @@ Examples:
   viz models --harness alpha
   viz usage --thread 1 --json
   viz thread set 1 --model m2 --effort high
+  viz timer add 1 "Check deploy" --in 5m
+  viz timer set 1 standup "Summarize status" --cron "0 9 * * 1-5" --tz America/New_York
+  viz timer list --json
+  viz timer cancel 1 --name standup
 
 Exit codes:
   0  ok
@@ -184,6 +188,8 @@ pub enum Action {
     Project { action: ProjectAction }
     /// Manage conversations and hierarchy.
     Thread { action: ThreadAction }
+    /// Manage one-shot reminders and named repeating cron schedules.
+    Timer { action: TimerAction }
     /// Print a shell completion script.
     Completions {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
@@ -360,6 +366,57 @@ pub enum ThreadAction {
         @cli.Command(value_name: "KEY", help: "Confirmation key from the delete preview")
         confirm: Option<ConfirmKey>
         @cli.Command(help: "Emit the delete preview as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+    }
+}
+
+/// Timer subcommands.
+@derive(cli.Command)
+pub enum TimerAction {
+    /// Schedule a one-shot reminder on a thread.
+    Add {
+        @cli.Command(value_name: "WHEN", conflicts: "after", help: "Fire at Unix epoch seconds or RFC 3339 timestamp")
+        at: Option<TimestampArg>
+        @cli.Command(long: "in", value_name: "DURATION", conflicts: "at", help: "Fire after a relative duration (e.g. 30s, 5m, 2h, 1d)")
+        after: Option<DurationArg>
+        @cli.Command(help: "Emit the scheduled timer as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text to enqueue when due")
+        prompt: str
+    }
+    /// Create or atomically replace a named repeating cron schedule on a thread.
+    Set {
+        @cli.Command(value_name: "EXPR", help: "5-field cron expression (e.g. \"0 9 * * 1-5\")")
+        cron: CronArg
+        @cli.Command(value_name: "TZ", help: "IANA timezone name (defaults to UTC)")
+        tz: Option<TzArg>
+        @cli.Command(help: "Emit the scheduled timer as JSON")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "NAME", help: "Schedule name (replaces an existing schedule of the same name on this thread)")
+        name: TimerNameArg
+        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text to enqueue on each firing")
+        prompt: str
+    }
+    /// List scheduled timers across all threads or for one thread.
+    List {
+        @cli.Command(help: "Emit scheduled timers as a JSON array")
+        json: bool
+        @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
+        thread: Option<TargetRef>
+    }
+    /// Cancel a timer by numeric ID or a repeating schedule by name.
+    Cancel {
+        @cli.Command(value_name: "ID", conflicts: "name", help: "Cancel a timer by numeric ID")
+        id: Option<PositiveId>
+        @cli.Command(value_name: "NAME", conflicts: "id", help: "Cancel a repeating schedule by name")
+        name: Option<TimerNameArg>
+        @cli.Command(help: "Emit remaining thread timers as JSON")
         json: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef

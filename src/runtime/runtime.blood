@@ -27,6 +27,7 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
 pub linear struct Runtime {
     priv store: Store
     priv listener: viz.transport.Listener
+    priv zones: Map<str, time.TimeZone>
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.contract.Target, str, viz.contract.TaskKind)> = []
     priv stopped: bool = false
@@ -43,8 +44,30 @@ pub fn Runtime.open(lock: StoreLock, socket: str, machine: viz.contract.Machine,
         resolved
     }
     let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
+    let zones = Map.new<str, time.TimeZone>()
+    let init_tzs: Vec<str> = []
+    for timer in store.state.snapshot_view().timers {
+        if timer.kind is .Repeating { tz, .. } {
+            if !init_tzs.contains(tz) { init_tzs.push(tz.clone()) }
+        }
+    }
+    for tz in init_tzs {
+        let _ = load_timezone(mut zones, tz)
+    }
     let listener = viz.transport.Listener.bind(socket)?
-    Runtime { store, listener }
+    Runtime { store, listener, zones }
+}
+
+pub fn Runtime.register_zone(mut r: Runtime, name: str, zone: time.TimeZone) {
+    r.zones.insert(name.clone(), zone.clone())
+}
+
+pub fn Runtime.tick_timers(mut r: Runtime, now: viz.contract.Timestamp, policy: MissedPolicy = .CatchUpOnce) -> u64 needs { sql.Db, std.sys.Fs } fails { Error } {
+    if r.stopped { fail .Interrupted }
+    r.stopped = true
+    let count = tick_store_timers(mut r.store, now, mut r.zones, policy)?
+    r.stopped = false
+    count
 }
 
 pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -222,7 +245,8 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
         .Subscribe => .Snapshot(r.snapshot())
         .Next => r.listener.next(id, r.snapshot_view())?
         .Submit(cmd) => {
-            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd)) else {
+            let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
+            let .Ok(proposal) = try prepare(r.store, cmd, now, valid_directory(cmd), repeating_due) else {
                 r.listener.write(id, .Limit)?
                 return true
             }

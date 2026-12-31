@@ -197,3 +197,168 @@ impl cli.Value for FieldArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const MAX_EPOCH_SECS: u64 = 9_223_372_036u64
+
+/// Absolute timestamp argument: Unix epoch seconds or RFC 3339 / ISO-8601 timestamp.
+@derive(Copy, Eq)
+pub struct TimestampArg { pub nanos: u64 }
+
+pub fn TimestampArg.parse(text: str) -> TimestampArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "" }
+    }
+    let all_digits = true
+    let bytes: [u8] = trimmed
+    for i in 0u64..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        let secs = parse_unsigned(trimmed, "Unix epoch seconds or RFC 3339 timestamp")?
+        if secs > MAX_EPOCH_SECS {
+            fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "timestamp is too large" }
+        }
+        return TimestampArg { nanos: secs * NS_PER_SEC }
+    }
+    let parsed = std.time.parse_rfc3339(trimmed) catch {
+        std.Malformed { .. } => fail cli.ValueError {
+            text: text.clone(),
+            expected: "Unix epoch seconds or RFC 3339 timestamp (e.g. 2026-06-01T10:15:00Z)",
+            detail: "",
+        }
+    }
+    if parsed.ns < 0i64 {
+        fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "timestamp must not precede Unix epoch" }
+    }
+    TimestampArg { nanos: parsed.ns.to_u64() }
+}
+
+impl cli.Value for TimestampArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        TimestampArg.parse(last_text(move texts, "Unix epoch seconds or RFC 3339 timestamp")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Positive relative duration argument (e.g. `30s`, `5m`, `2h`, `1d`, `1h30m`).
+@derive(Copy, Eq)
+pub struct DurationArg { pub nanos: u64 }
+
+pub fn DurationArg.parse(text: str) -> DurationArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    let expected = "a positive duration (e.g. 30s, 5m, 2h, 1d, 1h30m)"
+    if trimmed.is_empty() {
+        fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    let bytes: [u8] = trimmed
+    let i: u64 = 0
+    let total: u64 = 0
+    let segments: u64 = 0
+    let max_ns = std.i64.MAX.to_u64()
+    while i < bytes.len() {
+        let num_start = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i == num_start || i >= bytes.len() {
+            fail cli.ValueError { text: text.clone(), expected, detail: "" }
+        }
+        let amount = parse_unsigned(trimmed[num_start..i].clone(), expected)?
+        let unit_start = i
+        while i < bytes.len() && !(bytes[i] >= '0' && bytes[i] <= '9') { i += 1 }
+        let unit = trimmed[unit_start..i].clone()
+        let mult: u64 = match unit {
+            "ms" => NS_PER_MS
+            "s" => NS_PER_SEC
+            "m" => 60u64 * NS_PER_SEC
+            "h" => 3600u64 * NS_PER_SEC
+            "d" => 86400u64 * NS_PER_SEC
+            _ => fail cli.ValueError { text: text.clone(), expected, detail: "unsupported duration unit '$unit'" }
+        }
+        if amount > max_ns / mult {
+            fail cli.ValueError { text: text.clone(), expected, detail: "duration is too large" }
+        }
+        let part = amount * mult
+        if part > max_ns - total {
+            fail cli.ValueError { text: text.clone(), expected, detail: "duration is too large" }
+        }
+        total += part
+        segments += 1
+    }
+    if segments == 0 || total == 0 {
+        fail cli.ValueError { text: text.clone(), expected, detail: "duration must be greater than zero" }
+    }
+    DurationArg { nanos: total }
+}
+
+impl cli.Value for DurationArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DurationArg.parse(last_text(move texts, "a positive duration (e.g. 30s, 5m, 2h, 1d)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Validated schedule name argument (1..=128 bytes, no leading/trailing whitespace or control bytes).
+@derive(Eq)
+pub struct TimerNameArg { pub value: str }
+
+pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
+    if !viz.client.is_valid_schedule_name(text) {
+        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (1-128 printable bytes, no leading/trailing spaces)", detail: "" }
+    }
+    TimerNameArg { value: text.clone() }
+}
+
+impl cli.Value for TimerNameArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        TimerNameArg.parse(last_text(move texts, "a valid schedule name")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty 5-field cron expression argument (at most 128 bytes).
+@derive(Eq)
+pub struct CronArg { pub value: str }
+
+pub fn CronArg.parse(text: str) -> CronArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty 5-field cron expression", detail: "" }
+    }
+    CronArg { value: trimmed }
+}
+
+impl cli.Value for CronArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        CronArg.parse(last_text(move texts, "a non-empty 5-field cron expression")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Non-empty IANA timezone argument (at most 128 bytes).
+@derive(Eq)
+pub struct TzArg { pub value: str }
+
+pub fn TzArg.parse(text: str) -> TzArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("\0") || trimmed.contains(" ") {
+        fail cli.ValueError { text: text.clone(), expected: "an IANA timezone name (e.g. UTC or America/New_York)", detail: "" }
+    }
+    TzArg { value: trimmed }
+}
+
+impl cli.Value for TzArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        TzArg.parse(last_text(move texts, "an IANA timezone name (e.g. UTC or America/New_York)")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

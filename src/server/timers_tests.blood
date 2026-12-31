@@ -1,0 +1,150 @@
+namespace viz.server
+
+priv fn t_apply(
+    mut s: State,
+    seq: u64,
+    target: viz.contract.Target,
+    move intent: viz.contract.Intent,
+    now: u64 = 100,
+    repeating_next_due: Option<viz.contract.Timestamp> = .None,
+) -> Committed fails { NotFound } {
+    let cmd = viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq },
+        machine: s.snapshot_view().machine,
+        target,
+        intent,
+    }
+    let plan = s.decide(cmd, viz.contract.Timestamp { value: now }, true, repeating_next_due)
+    let .Some(done) = s.commit(move plan) else { fail NotFound {} }
+    done
+}
+
+test "pure server admits, replaces, cancels, and cleans up timers with idempotent receipts" {
+    let m = viz.contract.Machine { value: 1 }
+    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let s = State.new(m)
+
+    assert(t_apply(mut s, 1, t1, .StartThread("One", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 2, t2, .StartThread("Two", .None))?.reply.result is .Accepted(_))
+
+    // Empty prompt refused.
+    assert(t_apply(mut s, 3, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "   " })?.reply.result == .Refused(.Invalid))
+
+    // Add one-shot timer on t1.
+    let add_cmd = viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 4 },
+        machine: m,
+        target: t1,
+        intent: .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Check build" },
+    }
+    let p1 = s.decide(add_cmd, viz.contract.Timestamp { value: 100 })
+    let .Some(c1) = s.commit(move p1) else { assert(false); return }
+    assert(c1.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.len() == 1)
+    assert(s.snapshot_view().timers[0].id == viz.contract.TimerId { value: 1 })
+    assert(s.next_timer_id() == 2)
+
+    // Idempotent retry of same Operation returns identical receipt without allocating a second timer.
+    let p1_retry = s.decide(add_cmd, viz.contract.Timestamp { value: 200 })
+    assert(!p1_retry.records())
+    assert(p1_retry.reply() == c1.reply)
+    assert(s.snapshot_view().timers.len() == 1)
+
+    // SetRepeatingTimer without computed next_due is refused cleanly.
+    assert(t_apply(mut s, 5, t1, .SetRepeatingTimer { name: "standup", cron: "bad", tz: "UTC", prompt: "hi" })?.reply.result == .Refused(.Invalid))
+
+    // SetRepeatingTimer with valid next_due succeeds; same name replaces atomically with monotonic ID.
+    let set1 = t_apply(
+        mut s, 6, t1,
+        .SetRepeatingTimer { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Old" },
+        100,
+        .Some(viz.contract.Timestamp { value: 900 }),
+    )?
+    assert(set1.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.len() == 2)
+
+    let set2 = t_apply(
+        mut s, 7, t1,
+        .SetRepeatingTimer { name: "standup", cron: "30 9 * * *", tz: "UTC", prompt: "New" },
+        100,
+        .Some(viz.contract.Timestamp { value: 930 }),
+    )?
+    assert(set2.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.len() == 2)
+    assert(s.snapshot_view().timers[1].id == viz.contract.TimerId { value: 3 })
+    assert(s.snapshot_view().timers[1].prompt == "New")
+
+    // Cancel by ID and by name; unknown IDs/names refused.
+    assert(t_apply(mut s, 8, t1, .CancelTimer(viz.contract.TimerId { value: 99 }))?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 9, t2, .CancelTimer(viz.contract.TimerId { value: 1 }))?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 10, t1, .CancelTimer(viz.contract.TimerId { value: 1 }))?.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.len() == 1)
+    assert(t_apply(mut s, 11, t1, .CancelNamedTimer("standup"))?.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.is_empty())
+    assert(t_apply(mut s, 12, t1, .CancelNamedTimer("standup"))?.reply.result == .Refused(.Invalid))
+
+    // Archived thread rejects creating timers.
+    assert(t_apply(mut s, 13, t2, .Archive)?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 14, t2, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 600 }, prompt: "nope" })?.reply.result == .Refused(.Archived))
+
+    // Thread deletion removes its timers and publishes updated timers list.
+    assert(t_apply(mut s, 15, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 700 }, prompt: "bye" })?.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.len() == 1)
+    let rev = s.snapshot_view().revision
+    let del = t_apply(mut s, 16, t1, .Delete(rev))?
+    assert(del.reply.result is .Accepted(_))
+    assert(s.snapshot_view().timers.is_empty())
+    if del.update is .Some(upd) {
+        assert(upd.timers == .Some([]))
+    } else {
+        assert(false)
+    }
+}
+
+test "plan_fire_timer starts turn when idle, queues when busy, and refuses cancelled timer" {
+    let m = viz.contract.Machine { value: 2 }
+    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let s = State.new(m)
+    assert(t_apply(mut s, 1, t1, .StartThread("Work", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 2, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Wake up" })?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 3, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 501 }, prompt: "Second wake" })?.reply.result is .Accepted(_))
+
+    // Fire timer 1 on idle thread -> starts turn immediately and removes one-shot timer.
+    let plan1 = s.plan_fire_timer(
+        viz.contract.TimerId { value: 1 },
+        viz.contract.Timestamp { value: 500 },
+        .None,
+        viz.contract.Timestamp { value: 500 },
+    )?
+    let .Some(eff1) = plan1.fire_timer_effect() else { assert(false); return }
+    assert(eff1.new_turn.is_some())
+    assert(eff1.next_queue.is_none())
+    assert(s.commit_delivery(move plan1))
+    assert(s.snapshot_view().timers.len() == 1)
+    assert(s.snapshot_view().turns.len() == 1)
+    assert(s.snapshot_view().turns[0].prompt == "Wake up")
+
+    // Fire timer 2 while thread is busy -> queues prompt cleanly.
+    let plan2 = s.plan_fire_timer(
+        viz.contract.TimerId { value: 2 },
+        viz.contract.Timestamp { value: 501 },
+        .None,
+        viz.contract.Timestamp { value: 501 },
+    )?
+    let .Some(eff2) = plan2.fire_timer_effect() else { assert(false); return }
+    assert(eff2.new_turn.is_none())
+    assert(eff2.next_queue.is_some())
+    assert(s.commit_delivery(move plan2))
+    assert(s.snapshot_view().timers.is_empty())
+    assert(s.snapshot_view().queue.len() == 1)
+    assert(s.snapshot_view().queue[0].prompt == "Second wake")
+
+    // Firing an already-removed timer fails cleanly.
+    assert((try s.plan_fire_timer(
+        viz.contract.TimerId { value: 1 },
+        viz.contract.Timestamp { value: 500 },
+        .None,
+        viz.contract.Timestamp { value: 505 },
+    )).is_err())
+}

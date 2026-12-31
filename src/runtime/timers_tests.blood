@@ -92,7 +92,7 @@ test "replace-a-schedule" {
     let once_due = utc_ts("2026-06-01T10:15:00Z")?
     let once_id = book.add_once(target, once_due, "Check deploy")?
 
-    let standup = ScheduleName.parse("standup")?
+    let standup = parse_schedule_name("standup")?
     let old_id = book.set_repeating(
         target,
         standup,
@@ -207,7 +207,7 @@ test "cross-a-deadline" {
     // 1. Spring-forward gap: 02:30 America/New_York on 2026-03-08 shifts to 03:00 EDT (07:00Z).
     let spring_id = book.set_repeating(
         t1,
-        ScheduleName.parse("spring-job")?,
+        parse_schedule_name("spring-job")?,
         "30 2 * * *",
         "America/New_York",
         ny,
@@ -228,7 +228,7 @@ test "cross-a-deadline" {
     // 2. Fall-back ambiguity: 01:30 America/New_York on 2026-11-01 fires once at first 01:30 EDT (05:30Z).
     let fall_id = book.set_repeating(
         t2,
-        ScheduleName.parse("fall-job")?,
+        parse_schedule_name("fall-job")?,
         "30 1 * * *",
         "America/New_York",
         ny,
@@ -294,8 +294,8 @@ test "cross-a-deadline" {
 
     // cancel_named and cancel_thread clean up remaining schedules cleanly.
     let extra = restarted.add_once(t2, utc_ts("2026-11-10T00:00:00Z")?, "Thread cleanup")?
-    assert restarted.cancel_named(t2, ScheduleName.parse("fall-job")?)
-    assert !restarted.cancel_named(t2, ScheduleName.parse("fall-job")?)
+    assert restarted.cancel_named(t2, parse_schedule_name("fall-job")?)
+    assert !restarted.cancel_named(t2, parse_schedule_name("fall-job")?)
     restarted.cancel_thread(t2)
     assert !restarted.cancel(extra)
     assert restarted.is_empty()
@@ -308,7 +308,7 @@ test "dst gap Skip and fold Second/Both policies match pkg/schedule" {
     let skip_book = TimerBook.with_dst_policy(.Skip, .First)
     let skip_id = skip_book.set_repeating(
         t,
-        ScheduleName.parse("skip-gap")?,
+        parse_schedule_name("skip-gap")?,
         "30 2 * * *",
         "America/New_York",
         ny,
@@ -321,7 +321,7 @@ test "dst gap Skip and fold Second/Both policies match pkg/schedule" {
     let second_book = TimerBook.with_dst_policy(.ShiftForward, .Second)
     let second_id = second_book.set_repeating(
         t,
-        ScheduleName.parse("second-fold")?,
+        parse_schedule_name("second-fold")?,
         "30 1 * * *",
         "America/New_York",
         ny,
@@ -338,14 +338,14 @@ test "validation rejects invalid cron, timezone, name, prompt, and unknown id" {
     let now = utc_ts("2026-06-01T00:00:00Z")?
     let utc = time.TimeZone.utc()
 
-    assert (try ScheduleName.parse("")) == .Err(.InvalidName)
-    assert (try ScheduleName.parse("  padded ")) == .Err(.InvalidName)
-    assert (try ScheduleName.parse("bad\nname")) == .Err(.InvalidName)
+    assert (try parse_schedule_name("")) == .Err(.InvalidName)
+    assert (try parse_schedule_name("  padded ")) == .Err(.InvalidName)
+    assert (try parse_schedule_name("bad\nname")) == .Err(.InvalidName)
     assert (try book.add_once(t, now, "   ")) == .Err(.EmptyPrompt)
-    assert (try book.get(TimerId { value: 42u64 })) == .Err(.UnknownTimer)
+    assert (try book.get(viz.contract.TimerId { value: 42u64 })) == .Err(.UnknownTimer)
 
-    let ok_name = ScheduleName.parse("nightly")?
-    assert (try book.set_repeating(t, ScheduleName { value: "" }, "0 * * * *", "UTC", utc, "hi", now)) == .Err(.InvalidName)
+    let ok_name = parse_schedule_name("nightly")?
+    assert (try book.set_repeating(t, viz.contract.ScheduleName { value: "" }, "0 * * * *", "UTC", utc, "hi", now)) == .Err(.InvalidName)
     assert (try book.set_repeating(t, ok_name, "0 * * * *", "../UTC", utc, "hi", now)) == .Err(.InvalidTimezone)
     assert (try book.set_repeating(t, ok_name, "0 * * * *", "", utc, "hi", now)) == .Err(.InvalidTimezone)
     assert (try book.set_repeating(t, ok_name, "0 * * * *", "UTC", utc, "", now)) == .Err(.EmptyPrompt)
@@ -360,7 +360,7 @@ test "huge forward wall-clock jump terminates cleanly and advances past now" {
     let t = timer_target(1, 1)
     let id = book.set_repeating(
         t,
-        ScheduleName.parse("every-minute")?,
+        parse_schedule_name("every-minute")?,
         "* * * * *",
         "UTC",
         time.TimeZone.utc(),
@@ -387,7 +387,7 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
     let zones = eastern_zones()?
     let book = TimerBook.new()
     let all_emitted = Set.new<OccurrenceKey>()
-    let prev_next_due = Map.new<TimerId, viz.contract.Timestamp>()
+    let prev_next_due = Map.new<viz.contract.TimerId, viz.contract.Timestamp>()
 
     let seed: u64 = 0x51a7_2f00_dead_beefu64
     let min_ns = utc_ts("2026-03-07T00:00:00Z")?.value
@@ -416,7 +416,7 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
             let use_ny = ((r >> 12u64) & 1u64) == 1u64
             let tz = if use_ny { "America/New_York" } else { "UTC" }
             let cron_expr = crons[(r >> 16u64) % 4u64]
-            let sched_name = ScheduleName.parse(names[(r >> 20u64) % 3u64])?
+            let sched_name = parse_schedule_name(names[(r >> 20u64) % 3u64])?
             let id = if use_ny {
                 book.set_repeating(t, sched_name, cron_expr, tz, ny, "rep", now)?
             } else {
@@ -427,7 +427,7 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
             prev_next_due.insert(id, book.get(id)?.next_due)
         } else if action == 4u64 {
             // Cancel by name.
-            let sched_name = ScheduleName.parse(names[(r >> 20u64) % 3u64])?
+            let sched_name = parse_schedule_name(names[(r >> 20u64) % 3u64])?
             let _ = book.cancel_named(t, sched_name)
         } else if action == 5u64 && step % 15u64 == 0u64 {
             // Simulate daemon restart via hydrate_timers.

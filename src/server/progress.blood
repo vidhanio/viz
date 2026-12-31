@@ -8,6 +8,34 @@ pub enum Progress {
     Interrupted(str)
 }
 
+pub struct FireTimerEffect {
+    pub timer_id: viz.contract.TimerId
+    pub target: viz.contract.Target
+    pub scheduled_at: viz.contract.Timestamp
+    pub revision: viz.contract.Revision
+    pub record_firing: bool
+    pub next_entry: Option<viz.contract.TimerInfo>
+    pub new_turn: Option<viz.contract.Turn>
+    pub next_queue: Option<Vec<viz.contract.QueueItem>>
+    pub next_queue_id: u64
+    pub clears_halted: bool
+}
+
+priv struct FireTimerAction {
+    priv timer_id: viz.contract.TimerId
+    priv target: viz.contract.Target
+    priv scheduled_at: viz.contract.Timestamp
+    priv revision: viz.contract.Revision
+    priv record_firing: bool
+    priv next_entry: Option<viz.contract.TimerInfo>
+    priv next_timers: Vec<viz.contract.TimerInfo>
+    priv new_turn: Option<viz.contract.Turn>
+    priv evicted: Option<viz.contract.Operation>
+    priv next_queue: Option<Vec<viz.contract.QueueItem>>
+    priv next_queue_id: u64
+    priv clears_halted: bool
+}
+
 priv enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
@@ -18,6 +46,7 @@ priv enum DeliveryAction {
     WithdrawQuestion(viz.contract.Target, viz.contract.QuestionId)
     CancelThreadQuestions(viz.contract.Target)
     CancelAllPendingQuestions
+    FireTimer(FireTimerAction)
 }
 
 pub struct DeliveryPlan {
@@ -92,6 +121,24 @@ pub fn DeliveryPlan.confirmed_queue(p: DeliveryPlan) -> Option<viz.contract.Queu
     match p.action {
         .DispatchQueued(_, qid, _, _, _) => .Some(qid)
         .ResolveSteering(_, qid, .Confirmed, _) => .Some(qid)
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.fire_timer_effect(p: DeliveryPlan) -> Option<FireTimerEffect> {
+    match p.action {
+        .FireTimer(act) => .Some(FireTimerEffect {
+            timer_id: act.timer_id,
+            target: act.target,
+            scheduled_at: act.scheduled_at,
+            revision: act.revision,
+            record_firing: act.record_firing,
+            next_entry: act.next_entry.clone(),
+            new_turn: act.new_turn.clone(),
+            next_queue: act.next_queue.clone(),
+            next_queue_id: act.next_queue_id,
+            clears_halted: act.clears_halted,
+        })
         _ => .None
     }
 }
@@ -270,6 +317,31 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.questions.cancel_all_pending()
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
+            s.version += 1
+        }
+        .FireTimer(act) => {
+            s.snapshot.timers = act.next_timers
+            s.snapshot.revision = act.revision
+            s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
+            if act.clears_halted {
+                for conv in mut s.snapshot.catalog.threads {
+                    if conv.target == act.target { conv.halted = false; break }
+                }
+            }
+            if act.new_turn is .Some(turn) {
+                let work_cmd = viz.contract.Command {
+                    id: turn.id,
+                    machine: s.snapshot.machine,
+                    target: turn.target,
+                    intent: .Send(turn.prompt.clone()),
+                }
+                s.pending.insert(turn.id, work_cmd)
+                if act.evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
+                s.snapshot.turns.push(turn)
+            }
+            if act.next_queue is .Some(q) {
+                s.snapshot.queue = q
+            }
             s.version += 1
         }
     }

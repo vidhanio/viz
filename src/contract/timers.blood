@@ -1,0 +1,52 @@
+namespace viz.contract
+
+pub const MAX_TIMERS: u64 = 256
+pub const MAX_TIMER_NAME: u64 = 128
+pub const MAX_TIMER_CRON: u64 = 128
+pub const MAX_TIMER_TZ: u64 = 128
+
+/// Monotonic server-assigned identifier for a scheduled timer.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct TimerId { pub value: u64 }
+
+/// Validated per-thread name for a repeating cron schedule.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct ScheduleName { pub value: str }
+
+/// Validates a repeating schedule name (1..=128 bytes, no leading/trailing whitespace or control bytes).
+pub fn is_valid_schedule_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_TIMER_NAME { return false }
+    if raw.trim().len() != raw.len() { return false }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Kind of scheduled timer: one-shot reminder or named repeating cron schedule.
+@derive(Eq, bind.Pack)
+pub enum TimerKind {
+    Once { due_at: Timestamp }
+    Repeating { name: ScheduleName, cron: str, tz: str }
+}
+
+/// Durable server-owned timer record projected in snapshots and updates.
+@derive(Eq, bind.Pack)
+pub struct TimerInfo {
+    pub id: TimerId
+    pub target: Target
+    pub kind: TimerKind
+    pub prompt: str
+    pub next_due: Timestamp
+    pub last_fired: Option<Timestamp> = .None
+}
+
+/// Filter scope for querying timers on a client.
+@derive(Copy, Eq, bind.Pack)
+pub enum TimerScope {
+    All
+    Project(Project)
+    Thread(Target)
+}

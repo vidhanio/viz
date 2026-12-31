@@ -111,6 +111,19 @@ priv fn validate_commands(items: [viz.contract.AgentCommandInfo]) fails { Error 
     }
 }
 
+priv fn validate_timers(items: [viz.contract.TimerInfo]) fails { Error } {
+    if items.len > viz.contract.MAX_TIMERS { fail .Limit }
+    for item in items {
+        if item.id.value == 0 { fail .Malformed }
+        if item.kind is .Repeating { name, cron, tz } {
+            if name.value.is_empty() || cron.is_empty() || tz.is_empty() { fail .Malformed }
+            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
+            check_len(cron, viz.contract.MAX_TIMER_CRON)?
+            check_len(tz, viz.contract.MAX_TIMER_TZ)?
+        }
+    }
+}
+
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     match cmd.intent {
         .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
@@ -125,6 +138,19 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
         .CancelTask(id) => {
             if id.is_empty() { fail .Malformed }
             check_len(id, viz.contract.MAX_ACTIVITY_TEXT)?
+        }
+        .AddTimerOnce { .. } => {}
+        .SetRepeatingTimer { name, cron, tz, .. } => {
+            check_len(name, viz.contract.MAX_TIMER_NAME)?
+            check_len(cron, viz.contract.MAX_TIMER_CRON)?
+            check_len(tz, viz.contract.MAX_TIMER_TZ)?
+        }
+        .CancelTimer(tid) => {
+            if tid.value == 0 { fail .Malformed }
+        }
+        .CancelNamedTimer(name) => {
+            if name.is_empty() { fail .Malformed }
+            check_len(name, viz.contract.MAX_TIMER_NAME)?
         }
         .Archive | .Restore | .Delete(_) | .Send(_) | .Queue(_) | .TakeBack(_) | .Promote(_) | .Stop(_) | .StopTree => {}
     }
@@ -199,6 +225,7 @@ priv fn validate(msg: Message) fails { Error } {
             validate_tasks(s.tasks.view_of())?
             validate_notices(s.notices.view_of())?
             validate_commands(s.commands.view_of())?
+            validate_timers(s.timers.view_of())?
         }
         .Answer(.Event(e)) => {
             if e.revision.value == 0 { fail .Malformed }
@@ -208,6 +235,7 @@ priv fn validate(msg: Message) fails { Error } {
             if e.queue is .Some(q) { validate_queue(q.view_of())? }
             if e.recovered is .Some(r) { validate_recovered(r.view_of())? }
             if e.questions is .Some(qs) { validate_questions(qs.view_of())? }
+            if e.timers is .Some(ts) { validate_timers(ts.view_of())? }
         }
         _ => {}
     }
