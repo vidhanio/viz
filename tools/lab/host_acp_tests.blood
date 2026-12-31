@@ -704,8 +704,9 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
 
         // Simulate session loss for alpha in SQLite, restart, and verify SessionLost recovery.
         let db_path = std.path.join(cfg.state, "viz.db")
+        let tid_num = std.num.parse_u64(tid)?
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let _ = sql"UPDATE sessions SET session_id='missing-session' WHERE thread_id=$tid AND program=$alpha".exec()?
+            let _ = sql"UPDATE sessions SET session_id='missing-session' WHERE thread_id=$tid_num AND program=$alpha".exec()?
         }
         let s2 = {
             let server = proc_start_server(cfg)?
@@ -715,7 +716,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             assert(recovered.contains("Reason: session lost") && recovered.contains("## Original Goal") && recovered.contains("hold"))
             assert(recovered.contains("## Next Request\nafter loss"))
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let rows = sql"SELECT session_id FROM sessions WHERE thread_id=$tid AND program=$alpha".query_as<ProcSessionRow>()?
+                let rows = sql"SELECT session_id FROM sessions WHERE thread_id=$tid_num AND program=$alpha".query_as<ProcSessionRow>()?
                 assert(rows.len() == 1 && rows[0].session_id == "s")
             }
             // Subsequent turn reuses the freshly opened warm session cleanly.

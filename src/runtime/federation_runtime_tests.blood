@@ -2,7 +2,7 @@ namespace viz.runtime
 
 // Phase 2i + 2j runtime integration tests:
 // - [machines.*] TOML config parsing, duplicate Machine ID/name rejection, SSH option-injection rejection
-// - StdioServerLoop + StreamFramer protocol parity (Hello, Subscribe, Submit, Next, Read, Blobs, run_stdio)
+// - Runtime.handle_request + StreamFramer protocol parity (Hello, Subscribe, Submit, Next, Read, Blobs)
 // - Multi-machine SQLite Runtime isolation (Machine 1 & Machine 2 both with Project 1 / Thread 1),
 //   partition handling (hide remote threads, missed_machines, no silent local fallback),
 //   authoritative reconnect catch-up, and incompatible WireVersion rejection
@@ -80,6 +80,48 @@ priv layer fedrt_StubNet(): std.sys.Net {
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
 }
 
+priv struct fedrt_Session {
+    priv framer: viz.transport.StreamFramer
+    priv ready: bool = false
+    priv closed: bool = false
+    priv incompatible: bool = false
+    priv cursor: Option<viz.contract.Revision> = .None
+}
+
+priv fn fedrt_Session.new() -> fedrt_Session {
+    fedrt_Session { framer: viz.transport.StreamFramer.new() }
+}
+
+priv fn fedrt_Session.serve_bytes(
+    mut s: fedrt_Session,
+    mut rt: Runtime,
+    bytes: [u8],
+    now: viz.contract.Timestamp,
+) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    if s.closed { fail viz.transport.Error.Closed }
+    s.framer.push_bytes(bytes)
+    let out: Vec<Vec<u8>> = []
+    loop {
+        if s.closed { break }
+        let next_req = s.framer.next_request() catch { err => { s.closed = true; fail err } }
+        let .Some(req) = next_req else { break }
+        if s.ready == (req is .Hello(_)) {
+            s.closed = true
+            fail viz.transport.Error.OutOfOrder
+        }
+        let res = rt.handle_request(req, now, s.cursor) catch { err => { s.closed = true; fail err } }
+        match res {
+            .Welcome(_, _) => s.ready = true
+            .Incompatible => { s.closed = true; s.incompatible = true }
+            .Snapshot(snap) => s.cursor = .Some(snap.revision)
+            .Event(ev) => s.cursor = .Some(ev.revision)
+            _ => {}
+        }
+        out.push(viz.transport.encode_response(move res)?)
+    }
+    out
+}
+
 priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.transport.Response fails { viz.transport.Error } {
     assert(frames.len() == 1)
     let framer = viz.transport.StreamFramer.new()
@@ -90,13 +132,13 @@ priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.transport.Response fails {
 }
 
 priv fn fedrt_roundtrip(
-    mut bridge: StdioServerLoop,
+    mut bridge: fedrt_Session,
     mut rt: Runtime,
     move req: viz.transport.Request,
     now: viz.contract.Timestamp,
 ) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
-    let raw = encode_stdio_request(move req)?
-    let out = bridge.serve_stdio_frame(mut rt, raw.view_of(), now)?
+    let raw = viz.transport.encode_request(move req)?
+    let out = bridge.serve_bytes(mut rt, raw.view_of(), now)?
     fedrt_decode_one(out)?
 }
 
@@ -274,7 +316,7 @@ host = "b.example.com"
 }
 
 @tag("host")
-test "fedrt: StdioServerLoop serves Hello, Subscribe, Submit, Next, History, Blobs, partial/coalesced frames, and run_stdio" {
+test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Submit, Next, History, Blobs, and partial/coalesced frames" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-fedstdio-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -289,35 +331,35 @@ test "fedrt: StdioServerLoop serves Hello, Subscribe, Submit, Next, History, Blo
             defer { let _ = try rt.close() }
 
             // 1. Out-of-order request before Hello is rejected and closes the session.
-            let bad_order = StdioServerLoop.new()
-            let sub_bytes = encode_stdio_request(.Subscribe)?
+            let bad_order = fedrt_Session.new()
+            let sub_bytes = viz.transport.encode_request(.Subscribe)?
             let got_ooo = try {
-                let _ = bad_order.serve_stdio_frame(mut rt, sub_bytes.view_of(), fedrt_ts(1))?
+                let _ = bad_order.serve_bytes(mut rt, sub_bytes.view_of(), fedrt_ts(1))?
                 false
             } catch {
                 viz.transport.Error.OutOfOrder => true
                 _ => ?
             }
             assert(got_ooo)
-            assert(bad_order.is_closed() && !bad_order.is_ready())
+            assert(bad_order.closed && !bad_order.ready)
 
             // 2. Partial byte-by-byte Hello + coalesced (Subscribe + Submit) frames.
-            let bridge = StdioServerLoop.new()
-            let hello_raw = encode_stdio_request(.Hello(viz.transport.VERSION))?
+            let bridge = fedrt_Session.new()
+            let hello_raw = viz.transport.encode_request(.Hello(viz.transport.VERSION))?
             let split = hello_raw.len() / 2u64
-            let partial = bridge.serve_stdio_frame(mut rt, hello_raw.slice(0u64, split).view_of(), fedrt_ts(10))?
-            assert(partial.is_empty() && bridge.buffered_len() == split)
-            let welcome_frames = bridge.serve_stdio_frame(mut rt, hello_raw.slice(split, hello_raw.len()).view_of(), fedrt_ts(10))?
+            let partial = bridge.serve_bytes(mut rt, hello_raw.slice(0u64, split).view_of(), fedrt_ts(10))?
+            assert(partial.is_empty() && bridge.framer.buffered_len() == split)
+            let welcome_frames = bridge.serve_bytes(mut rt, hello_raw.slice(split, hello_raw.len()).view_of(), fedrt_ts(10))?
             let welcome = fedrt_decode_one(welcome_frames)?
-            let (m_id, store_id) = viz.transport.check_welcome(welcome, .None)?
-            assert(m_id == FEDRT_M1 && bridge.is_ready())
+            let (m_id, _) = viz.transport.check_welcome(welcome, .None)?
+            assert(m_id == FEDRT_M1 && bridge.ready)
 
             // Coalesced Subscribe + StartThread + Send in a single buffer.
             let coalesced: Vec<u8> = []
-            for b in encode_stdio_request(.Subscribe)? { coalesced.push(b) }
-            for b in encode_stdio_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
-            for b in encode_stdio_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("hello over stdio"))))? { coalesced.push(b) }
-            let batch_out = bridge.serve_stdio_frame(mut rt, coalesced.view_of(), fedrt_ts(11))?
+            for b in viz.transport.encode_request(.Subscribe)? { coalesced.push(b) }
+            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
+            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("hello over stdio"))))? { coalesced.push(b) }
+            let batch_out = bridge.serve_bytes(mut rt, coalesced.view_of(), fedrt_ts(11))?
             assert(batch_out.len() == 3)
             let rf = viz.transport.StreamFramer.new()
             for frame in batch_out { rf.push_bytes(frame.view_of()) }
@@ -335,38 +377,19 @@ test "fedrt: StdioServerLoop serves Hello, Subscribe, Submit, Next, History, Blo
             let .Page(page) = fedrt_roundtrip(mut bridge, mut rt, .Read(q), fedrt_ts(13))? else { assert(false); return }
             assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over stdio"))
 
-            // 5. PutBlob -> GetBlob -> CleanupBlobs over stdio framing.
+            // 5. PutBlob -> GetBlob -> CleanupBlobs over framed transport.
             let payload = std.bytes.of_str("stdio blob bytes")
             let .BlobStored(info) = fedrt_roundtrip(mut bridge, mut rt, .PutBlob { bytes: payload.clone(), filename: "note.txt", mime: .None }, fedrt_ts(20))? else { assert(false); return }
             let .BlobData { info: got_info, bytes: got_bytes } = fedrt_roundtrip(mut bridge, mut rt, .GetBlob(info.digest.clone()), fedrt_ts(21))? else { assert(false); return }
             assert(got_info == info && got_bytes == payload)
             let .BlobsCleaned { removed, retained } = fedrt_roundtrip(mut bridge, mut rt, .CleanupBlobs { retention_ns: 0u64 }, fedrt_ts(30))? else { assert(false); return }
             assert(removed == 1u64 && retained == 0u64)
-
-            // 6. Live run_stdio driven deterministically through std.sys.Stdio.Capture.
-            provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
-                let wire_in: Vec<u8> = []
-                for b in encode_stdio_request(.Hello(viz.transport.VERSION))? { wire_in.push(b) }
-                for b in encode_stdio_request(.Subscribe)? { wire_in.push(b) }
-                std.sys.Stdio.Capture.feed(wire_in.view_of())
-                let live_loop = StdioServerLoop.new()
-                live_loop.run_stdio(mut rt)?
-                assert(live_loop.is_closed())
-                let out_bytes = std.sys.Stdio.Capture.stdout_bytes()
-                let cf = viz.transport.StreamFramer.new()
-                cf.push_bytes(out_bytes.view_of())
-                let .Some(w) = cf.next_response()? else { assert(false); return }
-                let (wm, ws) = viz.transport.check_welcome(w, .Some(store_id))?
-                assert(wm == FEDRT_M1 && ws == store_id)
-                let .Some(.Snapshot(snap)) = cf.next_response()? else { assert(false); return }
-                assert(snap.catalog.threads.len() == 1 && snap.catalog.threads[0].title == "Stdio One")
-            }
         }
     }
 }
 
 @tag("host")
-test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive partition, catch up, and reject bad WireVersion" {
+test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive partition, catch up, and reject bad WireVersion" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-fed2m-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -393,7 +416,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
-                let b1 = StdioServerLoop.new()
+                let b1 = fedrt_Session.new()
                 let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M1)
                 store1 = s
@@ -410,7 +433,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
-                let b2 = StdioServerLoop.new()
+                let b2 = fedrt_Session.new()
                 let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M2)
                 store2 = s
@@ -438,7 +461,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
-                let b1 = StdioServerLoop.new()
+                let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(6))?
                 let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send("must-not-hit-m1"))
                 let .Reply(refused) = fedrt_roundtrip(mut b1, mut rt1, .Submit(wrong), fedrt_ts(6))? else { assert(false); return }
@@ -460,7 +483,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
-                let b1 = StdioServerLoop.new()
+                let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(10))?
                 let .Some(local_cmd) = fed.route_send(FEDRT_M1, FEDRT_T1, "shared-token local-during-partition") else { assert(false); return }
                 let .Reply(ok_local) = fedrt_roundtrip(mut b1, mut rt1, .Submit(local_cmd), fedrt_ts(11))? else { assert(false); return }
@@ -484,7 +507,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
-                let b2 = StdioServerLoop.new()
+                let b2 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send("missed-rev-while-partitioned"))), fedrt_ts(16))?
                 assert(rt2.snapshot_view().revision.value > m2_rev_before_partition.value)
@@ -499,7 +522,7 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
-                let b2 = StdioServerLoop.new()
+                let b2 = fedrt_Session.new()
                 let (rm, rs) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(20))?, .Some(store2))?
                 assert(rm == FEDRT_M2 && rs == store2)
                 let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(21))? else { assert(false); return }
@@ -517,14 +540,14 @@ test "fedrt: two SQLite Runtimes over StdioServerLoop isolate Thread 1, survive 
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
                 defer { let _ = try rt2.close() }
-                let bad_bridge = StdioServerLoop.new()
+                let bad_bridge = fedrt_Session.new()
                 let bad_ver = viz.transport.WireVersion { value: viz.transport.VERSION.value + 7u64 }
                 let res = fedrt_roundtrip(mut bad_bridge, mut rt2, .Hello(bad_ver), fedrt_ts(30))?
                 assert(res == .Incompatible)
                 assert((try viz.transport.check_welcome(res, .Some(store2))) == .Err(.Incompatible))
-                assert(bad_bridge.is_closed() && bad_bridge.is_incompatible() && !bad_bridge.is_ready())
+                assert(bad_bridge.closed && bad_bridge.incompatible && !bad_bridge.ready)
                 let got_closed = try {
-                    let _ = bad_bridge.serve_stdio_frame(mut rt2, encode_stdio_request(.Subscribe)?.view_of(), fedrt_ts(31))?
+                    let _ = bad_bridge.serve_bytes(mut rt2, viz.transport.encode_request(.Subscribe)?.view_of(), fedrt_ts(31))?
                     false
                 } catch {
                     viz.transport.Error.Closed => true
@@ -565,7 +588,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
-                let b1 = StdioServerLoop.new()
+                let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(2))?
                 let send_cmd = fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send("work before move"))
@@ -637,7 +660,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
                 defer { let _ = try rt2.close() }
-                let b2 = StdioServerLoop.new()
+                let b2 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
                 let .Reply(rep) = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(15))? else { assert(false); return }
                 assert(rep.result is .Accepted(_))
@@ -675,7 +698,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1))?
                 defer { let _ = try rt1.close() }
-                let b1 = StdioServerLoop.new()
+                let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(20))?
                 let .Reply(arch) = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 3u64, FEDRT_T1, .Archive)), fedrt_ts(20))? else { assert(false); return }
                 assert(arch.result is .Accepted(_))

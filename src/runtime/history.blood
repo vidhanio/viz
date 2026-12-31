@@ -1,230 +1,245 @@
 namespace viz.runtime
 
 @derive(sql.Row)
-priv struct EntryBody {
+priv struct EntryBodyRow {
     priv cursor: u64
     priv body: str
+    priv indexed: u64
 }
 
-priv fn sync_catalog(
-    mut tx: sql.Tx,
-    cmd: viz.contract.Command,
-    allocated: Option<viz.contract.Target>,
-    resolved_sel: Option<viz.contract.AgentSelection>,
-    created_lead: Option<viz.contract.Conversation>,
-    created_bot: Option<viz.contract.Conversation>,
-    wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)>,
-) needs { sql.Db } fails { sql.Error } {
-    let resolved = allocated ?? cmd.target
-    let project = "${resolved.project.value}"
-    let thread = "${resolved.thread.value}"
+@derive(sql.Row)
+priv struct EntryAttachmentRow {
+    priv owner_id: u64
+    priv position: u64
+    priv digest: str
+    priv size: u64
+    priv mime: str
+    priv filename: str
+}
+
+priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.contract.Target) needs { sql.Db } fails { sql.Error } {
+    let pid = scope.project.value
+    let tid = scope.thread.value
+    // 1. Clean FTS5 index for indexed entries in the deleted scope before cascade deletes `entries`.
+    let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid) AND indexed=1")?
+    // 2. Clean polymorphic attachment_refs for the deleted scope before cascade deletes owners.
+    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
+    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
+    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
+    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
+    // 3. Delete project or thread; SQLite ON DELETE CASCADE wipes all dependent child tables.
+    let n = if tid == 0 {
+        tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
+    } else {
+        tx.exec(sql"DELETE FROM threads WHERE project_id=$pid AND id=$tid")?
+    }
+    if n != 1 { fail .Decode }
+    // 4. Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
+    let _ = tx.exec(sql"DELETE FROM watches WHERE NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id)")?
+    let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE mode='all' AND active=1 AND NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id AND observed=0)")?
+}
+
+priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fails { sql.Error } {
+    let reply = plan.reply_view()
+    let cmd = reply.command
+    let resolved = reply.allocated ?? cmd.target
+    let pid = resolved.project.value
+    let tid = resolved.thread.value
     match cmd.intent {
         .NewProject(name, cwd) => {
-            let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, deleted) VALUES($project, $name, $cwd, 0)")?
-            if created_lead is .Some(lead) {
-                let lead_id = "${lead.target.thread.value}"
+            let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES($pid, $name, $cwd)")?
+            if plan.created_lead_view() is .Some(lead) {
+                let lead_id = lead.target.thread.value
                 let lead_title = lead.title
                 let lead_instr = lead.instructions
-                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($lead_id, $project, $lead_title, NULL, NULL, 'lead', $lead_instr, 0, 0, 0, 0, 0)")?
+                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($lead_id, $pid, $lead_title, NULL, NULL, 'lead', $lead_instr)")?
             }
         }
         .StartThread(title, parent) => {
-            let resolved_title = if title.is_empty() { "Thread $thread" } else { title.clone() }
-            let parent_id: Option<str> = if parent is .Some(p) { .Some("${p.value}") } else { .None }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 'thread', '', 0, 0, 0, 0, 0)")?
+            let resolved_title = if title.is_empty() { "Thread $tid" } else { title.clone() }
+            let parent_id: Option<u64> = parent.map { move p => p.value }
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($tid, $pid, $resolved_title, $parent_id, NULL, 'thread', '')")?
         }
         .CreateBot { .. } => {
-            let .Some(bot) = created_bot else { fail .Decode }
-            let bot_id = "${bot.target.thread.value}"
+            let .Some(bot) = plan.created_bot_view() else { fail .Decode }
+            let bot_id = bot.target.thread.value
             let bot_title = bot.title
             let bot_cwd: Option<str> = if bot.cwd.is_empty() { .None } else { .Some(bot.cwd.clone()) }
             let bot_instr = bot.instructions
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, deleted) VALUES($bot_id, $project, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, 0, 0, 0, 0, 0)")?
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($bot_id, $pid, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr)")?
         }
         .SetInstructions(text) => {
-            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Pause => {
-            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Resume => {
-            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Wipe => {
-            let .Some((_, wg, cs)) = wiped_state else { fail .Decode }
+            let .Some((_, wg, cs)) = plan.wiped_state() else { fail .Decode }
             let wg_val = wg.value
             let cs_val = cs.value
-            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
-            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND thread_id=$thread")?
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$pid AND thread_id=$tid")?
         }
         .Rename(name) => {
-            let n = if resolved.thread.value == 0 {
-                tx.exec(sql"UPDATE projects SET name=$name WHERE id=$project AND deleted=0")?
+            let n = if tid == 0 {
+                tx.exec(sql"UPDATE projects SET name=$name WHERE id=$pid")?
             } else {
-                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$thread AND project_id=$project AND deleted=0")?
+                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$tid AND project_id=$pid")?
             }
             if n != 1 { fail .Decode }
         }
         .Move(cwd) => {
-            let n = if resolved.thread.value == 0 {
-                tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$project AND deleted=0")?
+            let n = if tid == 0 {
+                tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$pid")?
             } else {
                 let new_cwd: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd.clone()) }
-                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$thread AND project_id=$project AND deleted=0")?
+                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$tid AND project_id=$pid")?
             }
             if n != 1 { fail .Decode }
         }
         .Select(_) => {
-            let .Some(sel) = resolved_sel else { fail .Decode }
+            let .Some(sel) = plan.selected() else { fail .Decode }
             let h: Option<str> = if sel.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
             let m: Option<str> = if sel.model is .Some(v) { .Some(v.value.clone()) } else { .None }
             let e: Option<str> = if sel.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
-            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Archive => {
-            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Restore => {
-            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Delete(_) => {
-            if resolved.thread.value == 0 {
-                let n = tx.exec(sql"UPDATE projects SET deleted=1 WHERE id=$project AND deleted=0")?
-                if n != 1 { fail .Decode }
-                let _ = tx.exec(sql"UPDATE threads SET deleted=1 WHERE project_id=$project AND deleted=0")?
-            } else {
-                let n = tx.exec(sql"UPDATE threads SET deleted=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
-                if n != 1 { fail .Decode }
-            }
+            delete_scope_tx(mut tx, resolved)?
         }
         _ => {}
     }
 }
 
-fn index_new_turn(mut tx: sql.Tx, turn: viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
+fn index_new_turn(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
     let rev = turn.revision.value
     let session = "${turn.id.session.value}"
     let sequence = "${turn.id.sequence}"
-    let project = "${turn.target.project.value}"
-    let thread = "${turn.target.thread.value}"
+    let pid = turn.target.project.value
+    let tid = turn.target.thread.value
     let text = turn.prompt
     let pos = rev * 3
-    let p1 = pos + 1
-    let p2 = pos + 2
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
     let accepted_k = EntryKind.as_str(.Accepted)
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
-    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
-    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p1, '')")?
-    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
+    let prompt_indexed: u64 = if text.is_empty() { 0 } else { 1 }
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$pid,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,$prompt_indexed FROM entries WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project_id,thread_id,turn,entry+1,$assistant_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project_id,thread_id,turn,entry+2,$accepted_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
+    if !text.is_empty() {
+        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
+    }
     insert_attachment_refs(mut tx, "entry", pos, turn.attachments.view_of())?
 }
 
-fn index_relayed_message(mut tx: sql.Tx, op: viz.contract.Operation, msg: viz.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
+fn index_relayed_message(mut tx: sql.Tx, op: viz.contract.Operation, msg: view viz.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
     let rev = msg.revision.value
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
-    let project = "${msg.to.project.value}"
-    let thread = "${msg.to.thread.value}"
+    let pid = msg.to.project.value
+    let tid = msg.to.thread.value
     let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
     let pos = rev * 3
     let prompt_k = EntryKind.as_str(.Prompt)
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$pid,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,1 FROM entries WHERE thread_id=$tid")?
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
 }
 
-// Keeps the FTS5-backed transcript query index synchronized with relational
-// state mutations. Each turn occupies three stable slots even during partial delivery.
-fn index_command(
-    mut tx: sql.Tx,
-    cmd: viz.contract.Command,
-    allocated: Option<viz.contract.Target>,
-    resolved_sel: Option<viz.contract.AgentSelection>,
-    new_turn: Option<viz.contract.Turn>,
-    stopping_turns: [viz.contract.Operation],
-    cancelled_turns: [viz.contract.Operation],
-    created_lead: Option<viz.contract.Conversation> = .None,
-    created_bot: Option<viz.contract.Conversation> = .None,
-    wiped_state: Option<(viz.contract.Target, viz.contract.WipeGeneration, viz.contract.EntryPos)> = .None,
-    relayed_message: Option<viz.server.RelayedMessage> = .None,
-) needs { sql.Db } fails { sql.Error } {
-    sync_catalog(mut tx, cmd, allocated, resolved_sel, created_lead, created_bot, wiped_state)?
-    let project = "${cmd.target.project.value}"
-    let thread = "${cmd.target.thread.value}"
-    if new_turn is .Some(turn) {
-        index_new_turn(mut tx, turn)?
-    }
-    if relayed_message is .Some(msg) {
-        index_relayed_message(mut tx, cmd.id, msg)?
-    }
-    for op in stopping_turns {
-        set_entry_kind(mut tx, op, .Stopping, "")?
-    }
-    for op in cancelled_turns {
-        set_entry_kind(mut tx, op, .Cancelled, "")?
-    }
-    if cmd.intent is .Delete(_) {
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread))")?
-        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
-        let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
-        let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
-        let _ = tx.exec(sql"DELETE FROM queue WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
-        let _ = tx.exec(sql"DELETE FROM recovered WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
+priv fn finalize_assistant_fts(mut tx: sql.Tx, session: str, sequence: str) needs { sql.Db } fails { sql.Error } {
+    let assistant_k = EntryKind.as_str(.Assistant)
+    let .Some(row) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
+    if row.indexed == 0 && !row.body.is_empty() {
+        let cursor = row.cursor
+        let body = row.body
+        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
+        let n = tx.exec(sql"UPDATE entries SET indexed=1 WHERE cursor=$cursor")?
+        if n != 1 { fail .Decode }
     }
 }
 
-priv fn set_entry_kind(mut tx: sql.Tx, id: viz.contract.Operation, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
-    let session = "${id.session.value}"
-    let sequence = "${id.sequence}"
+priv fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(old) = tx.query_opt<EntryBody>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
+    let .Some(old) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
     let cursor = old.cursor
-    let old_body = old.body
-    let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
-    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE cursor=$cursor")?
+    if old.indexed == 1 {
+        let old_body = old.body
+        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
+    }
+    let next_indexed: u64 = if body.is_empty() { 0 } else { 1 }
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body, indexed=$next_indexed WHERE cursor=$cursor")?
     if n != 1 { fail .Decode }
-    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
+    if next_indexed == 1 {
+        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
+    }
 }
 
-fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: DeliveryStage, body: str) needs { sql.Db } fails { sql.Error } {
-    match stage {
-        .Attempted | .Completed => return
-        .Chunk => {
-            let session = "${id.session.value}"
-            let sequence = "${id.sequence}"
+fn index_command_entries(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fails { sql.Error } {
+    if plan.new_turn_view() is .Some(turn) {
+        index_new_turn(mut tx, turn)?
+    }
+    if plan.relayed_message_view() is .Some(msg) {
+        index_relayed_message(mut tx, plan.reply_view().command.id, msg)?
+    }
+    for op in plan.stopping_turns_view() {
+        set_state_entry(mut tx, "${op.session.value}", "${op.sequence}", .Stopping, "")?
+    }
+    for op in plan.cancelled_turns_view() {
+        let session = "${op.session.value}"
+        let sequence = "${op.sequence}"
+        finalize_assistant_fts(mut tx, session, sequence)?
+        set_state_entry(mut tx, session, sequence, .Cancelled, "")?
+    }
+}
+
+// Updates transcript entries for turn progress without touching entries_fts on streaming chunks.
+fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, change: view viz.server.Progress) needs { sql.Db } fails { sql.Error } {
+    let session = "${id.session.value}"
+    let sequence = "${id.sequence}"
+    match change {
+        .Started => set_state_entry(mut tx, session, sequence, .Started, "")?
+        .Chunk(text) => {
             let assistant_k = EntryKind.as_str(.Assistant)
-            let .Some(old) = tx.query_opt<EntryBody>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
-            let cursor = old.cursor
-            let old_body = old.body
-            let new_body = "${old.body}$body"
-            let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
-            let n = tx.exec(sql"UPDATE entries SET body=$new_body WHERE cursor=$cursor")?
+            let n = tx.exec(sql"UPDATE entries SET body = body || $text WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
             if n != 1 { fail .Decode }
-            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $new_body)")?
         }
-        _ => {
-            let .Some(kind) = DeliveryStage.entry_kind(stage) else { return }
-            set_entry_kind(mut tx, id, kind, body)?
+        .Completed => {
+            finalize_assistant_fts(mut tx, session, sequence)?
+            set_state_entry(mut tx, session, sequence, .Done, "")?
+        }
+        .Cancelled => {
+            finalize_assistant_fts(mut tx, session, sequence)?
+            set_state_entry(mut tx, session, sequence, .Cancelled, "")?
+        }
+        .Interrupted(reason) => {
+            finalize_assistant_fts(mut tx, session, sequence)?
+            set_state_entry(mut tx, session, sequence, .Interrupted, reason)?
         }
     }
 }
 
 @derive(sql.Row)
 priv struct Hit {
-    priv project: str
-    priv thread: str
+    priv project_id: u64
+    priv thread_id: u64
     priv turn: u64
     priv entry: u64
     priv cursor: u64
@@ -232,19 +247,114 @@ priv struct Hit {
     priv body: str
 }
 
-priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry needs { sql.Db } fails { sql.Error } {
+priv fn is_fts_token_char(cp: u32) -> bool {
+    if cp < 128u32 {
+        return (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    }
+    // Unicode letters/marks (exclude Latin-1 punctuation/symbols and general punctuation U+2000..U+206F).
+    cp >= 0x00C0u32 && cp != 0x00D7u32 && cp != 0x00F7u32 && !(cp >= 0x2000u32 && cp <= 0x206Fu32)
+}
+
+// Extracts safe quoted FTS5 prefix tokens (`"tok"*`) so FTS5 operators (`OR`/`AND`/`NOT`/`NEAR`)
+// and quotes never inject. Returns `(fts_match_expr, needs_exact_substring_refinement)`.
+priv fn build_fts_query(term: str) -> (Option<str>, bool) {
+    let tokens: Vec<str> = []
+    let needs_exact = false
+    let i: u64 = 0
+    let n = term.len()
+    while i < n {
+        let dec = std.text.decode_char(term, i)
+        let cp: u32 = dec.c
+        if is_fts_token_char(cp) {
+            let start = i
+            i += dec.len
+            while i < n {
+                let d2 = std.text.decode_char(term, i)
+                let cp2: u32 = d2.c
+                if is_fts_token_char(cp2) {
+                    i += d2.len
+                } else {
+                    break
+                }
+            }
+            tokens.push(term[start..i].clone())
+        } else {
+            if cp != 32u32 && cp != 9u32 && cp != 10u32 && cp != 13u32 {
+                needs_exact = true
+            }
+            i += dec.len
+        }
+    }
+    if tokens.is_empty() { return (.None, true) }
+    let out = ""
+    for idx in 0..tokens.len() {
+        if idx > 0 { out.push(" ") }
+        out.push("\"${tokens[idx]}\"*")
+    }
+    (.Some(out), needs_exact)
+}
+
+priv fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.contract.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+    let by_cursor = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
+    let has_prompt = false
+    let min_c: u64 = std.u64.MAX
+    let max_c: u64 = 0
+    for h in hits {
+        if h.kind == "prompt" {
+            has_prompt = true
+            if h.cursor < min_c { min_c = h.cursor }
+            if h.cursor > max_c { max_c = h.cursor }
+        }
+    }
+    if !has_prompt { return by_cursor }
+    for row in (sql"SELECT r.owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope='entry' AND r.owner_id BETWEEN $min_c AND $max_c ORDER BY r.owner_id ASC, r.ord ASC".query_as<EntryAttachmentRow>()?) {
+        let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
+        let slot = viz.contract.AttachmentSlot {
+            position: row.position,
+            blob: viz.contract.BlobRef {
+                digest,
+                size_bytes: row.size,
+                mime: row.mime.clone(),
+                filename: row.filename.clone(),
+            },
+        }
+        let list = by_cursor.remove(row.owner_id) ?? []
+        list.push(move slot)
+        by_cursor.insert(row.owner_id, move list)
+    }
+    by_cursor
+}
+
+priv fn Hit.entry_value(
+    h: Hit,
+    c: viz.contract.Catalog,
+    atts_by_cursor: Map<u64, Vec<viz.contract.AttachmentSlot>>,
+) -> viz.contract.Entry fails { sql.Error } {
     let kind = EntryKind.to_contract(EntryKind.from_str(h.kind)?)
     let attachments: Vec<viz.contract.AttachmentSlot> = if kind == .Prompt {
-        load_attachments("entry", h.cursor)?
+        atts_by_cursor.lookup(h.cursor) ?? []
     } else {
         []
     }
+    let target = viz.contract.Target {
+        project: viz.contract.Project { value: h.project_id },
+        thread: viz.contract.Thread { value: h.thread_id },
+    }
     for t in c.threads {
-        if "${t.target.thread.value}" != h.thread { continue }
+        if t.target != target { continue }
         for p in c.projects {
-            if p.id == t.target.project && "${p.id.value}" == h.project {
-                return viz.contract.Entry { target: t.target, title: t.title.clone(), project_name: p.name.clone(),
-                    turn: viz.contract.Revision { value: h.turn }, entry: viz.contract.EntryPos { value: h.entry }, cursor: viz.contract.Cursor { value: h.cursor }, kind, text: h.body.clone(), attachments }
+            if p.id == t.target.project {
+                return viz.contract.Entry {
+                    target,
+                    title: t.title.clone(),
+                    project_name: p.name.clone(),
+                    turn: viz.contract.Revision { value: h.turn },
+                    entry: viz.contract.EntryPos { value: h.entry },
+                    cursor: viz.contract.Cursor { value: h.cursor },
+                    kind,
+                    text: h.body.clone(),
+                    attachments,
+                }
             }
         }
     }
@@ -252,32 +362,57 @@ priv fn Hit.entry_value(h: Hit, c: viz.contract.Catalog) -> viz.contract.Entry n
 }
 
 fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { sql.Db } fails { sql.Error } {
-    let project = "${q.scope.project.value}"
-    let thread = "${q.scope.thread.value}"
+    let pid = q.scope.project.value
+    let tid = q.scope.thread.value
     let n = q.limit
     let pos = q.cursor.value
     let end: u64 = if pos == 0 { 9223372036854775807 } else { pos }
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
     let hits = if !term.is_empty() {
-        if thread != "0" {
-            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-        } else if project != "0" {
-            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-        } else {
-            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+        let (fts_opt, needs_exact) = build_fts_query(term)
+        match fts_opt {
+            .Some(fts_q) => {
+                if needs_exact {
+                    if tid != 0 {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.thread_id=$tid AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    } else if pid != 0 {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.project_id=$pid AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    } else {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    }
+                } else {
+                    if tid != 0 {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.thread_id=$tid AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    } else if pid != 0 {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.project_id=$pid AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    } else {
+                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                    }
+                }
+            }
+            .None => {
+                if tid != 0 {
+                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+                } else if pid != 0 {
+                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE project_id=$pid AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+                } else {
+                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+                }
+            }
         }
     } else {
         match q.direction {
-            .Before => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
-            .After => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .At => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .Turn => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Before => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
+            .After => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .At => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Turn => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
         }
     }
+    let atts_by_cursor = batch_load_entry_attachments(hits.view_of())?
     for i in 0..hits.len() {
         let j = if term.is_empty() && q.direction == .Before { hits.len() - i - 1 } else { i }
-        page.entries.push(hits[j].entry_value(s.catalog)?)
+        page.entries.push(hits[j].entry_value(s.catalog, atts_by_cursor)?)
     }
     page
 }

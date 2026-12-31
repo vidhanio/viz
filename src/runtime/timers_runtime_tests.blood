@@ -84,7 +84,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().turns[0].prompt == "Check deploy")
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 0)
                 assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once'".scalar<u64>()? == 0)
 
                 // Tick again at 10:15Z -> nothing fires twice.
@@ -97,7 +97,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].next_due == utc_ts("2026-06-01T12:00:00Z")?)
                 assert(store.state.snapshot_view().timers[0].last_fired == .Some(rep_due))
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 2)
+                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
             }
         }
 
@@ -117,7 +117,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(tick_store_timers(mut store, rep_due, mut zones)? == 0)
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().queue.len() == 1)
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 2)
+                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
             }
         }
     }

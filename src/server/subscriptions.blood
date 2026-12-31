@@ -57,7 +57,7 @@ impl Eq for Watch {
     }
 }
 
-/// Single deduplicated event inside a coalesced `PendingWakeup`.
+/// Single deduplicated event inside a coalesced `PendingWakeup` or planned for persistence.
 @derive(Eq)
 pub struct WakeupItem {
     pub key: WakeupKey
@@ -92,320 +92,85 @@ pub fn PendingWakeup.to_notices(pw: PendingWakeup) -> Vec<viz.contract.WakeupNot
     out
 }
 
-/// Recorded inter-thread message preserving sender/receiver attribution.
-@derive(Eq)
-pub struct AttributedMessage {
-    pub from: viz.contract.Target
-    pub to: viz.contract.Target
-    pub revision: viz.contract.Revision
-    pub body: str
-    pub at: viz.contract.Timestamp
-    pub woke_receiver: bool
+priv fn catalog_thread(catalog: viz.contract.Catalog, target: viz.contract.Target) -> Option<view viz.contract.Conversation> from { catalog } {
+    for i in 0..catalog.threads.len() {
+        if catalog.threads[i].target == target {
+            return catalog.threads.get_view(i)
+        }
+    }
+    .None
 }
 
-/// Deterministic serializable state snapshot for restart hydration.
-@derive(Eq)
-pub struct SubscriptionSnapshot {
-    pub threads: Vec<ThreadPolicy> = []
-    pub watches: Vec<Watch> = []
-    pub delivered: Vec<WakeupKey> = []
-    pub pending: Vec<PendingWakeup> = []
-    pub messages: Vec<AttributedMessage> = []
-    pub next_watch_id: u64 = 1
-    pub next_wakeup_id: u64 = 1
+priv fn catalog_is_paused(catalog: viz.contract.Catalog, target: viz.contract.Target) -> bool {
+    match catalog_thread(catalog, target) {
+        .Some(conv) => conv.paused
+        .None => true
+    }
 }
 
-/// Pure server-side coordinator for lead/bot identity policies, pause/resume,
-/// context wipe boundaries, inter-thread attributed messages, and durable wakeups.
+priv fn catalog_parent(catalog: viz.contract.Catalog, target: viz.contract.Target) -> Option<viz.contract.Target> {
+    let .Some(conv) = catalog_thread(catalog, target) else { return .None }
+    match conv.parent {
+        .Some(p) => .Some(viz.contract.Target { project: target.project, thread: p })
+        .None => .None
+    }
+}
+
+priv fn compare_watch_by_id(a: Watch, b: Watch) -> Ordering {
+    if a.id.value < b.id.value { .Less }
+    else if a.id.value > b.id.value { .Greater }
+    else { .Equal }
+}
+
+priv fn compare_pending_by_id(a: PendingWakeup, b: PendingWakeup) -> Ordering {
+    if a.id.value < b.id.value { .Less }
+    else if a.id.value > b.id.value { .Greater }
+    else { .Equal }
+}
+
+/// Pure coordinator for explicit watches and deduplicated, coalesced wakeups.
+/// Borrows `viz.contract.Catalog` whenever it needs thread existence, pause state, or parentage.
 pub struct SubscriptionBook {
-    priv threads: Map<viz.contract.Target, ThreadPolicy>
-    priv leads: Map<viz.contract.Project, viz.contract.Target>
     priv watches: std.OrderedMap<viz.contract.SubscriptionId, Watch>
     priv pending: std.OrderedMap<viz.contract.Target, PendingWakeup>
     priv pending_keys: Set<WakeupKey>
     priv delivered: Set<WakeupKey>
-    priv messages: Vec<AttributedMessage>
     priv next_watch_id: u64
     priv next_wakeup_id: u64
 }
 
-/// Creates an empty `SubscriptionBook`.
 pub fn SubscriptionBook.new() -> SubscriptionBook {
     SubscriptionBook {
-        threads: Map.new<viz.contract.Target, ThreadPolicy>()
-        leads: Map.new<viz.contract.Project, viz.contract.Target>()
         watches: std.OrderedMap.new<viz.contract.SubscriptionId, Watch>()
         pending: std.OrderedMap.new<viz.contract.Target, PendingWakeup>()
         pending_keys: Set.new<WakeupKey>()
         delivered: Set.new<WakeupKey>()
-        messages: []
         next_watch_id: 1
         next_wakeup_id: 1
     }
 }
 
-pub fn SubscriptionBook.thread_count(b: SubscriptionBook) -> u64 { b.threads.len() }
-
-pub fn SubscriptionBook.watch_count(b: SubscriptionBook) -> u64 { b.watches.len() }
-
-pub fn SubscriptionBook.pending_count(b: SubscriptionBook) -> u64 { b.pending.len() }
-
-pub fn SubscriptionBook.delivered_count(b: SubscriptionBook) -> u64 { b.delivered.len() }
-
-pub fn SubscriptionBook.next_watch_id_value(b: SubscriptionBook) -> u64 { b.next_watch_id }
-
-/// Projects all watches in deterministic `SubscriptionId` order.
-pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.contract.WatchInfo> {
-    let raw = b.watches.values()
-    raw.sort_by(compare_watch_by_id)
-    let out: Vec<viz.contract.WatchInfo> = []
-    for w in raw {
-        out.push(w.to_info())
-    }
-    out
-}
-
-/// Purely previews the updated `WatchInfo` list if actionable child events from `sources`
-/// were recorded in order, returning `.None` if no active watch references any target in `sources`.
-pub fn SubscriptionBook.preview_watch_updates_for(b: SubscriptionBook, sources: [viz.contract.Target]) -> Option<Vec<viz.contract.WatchInfo>> {
-    if sources.is_empty() { return .None }
-    let raw = b.watches.values()
-    raw.sort_by(compare_watch_by_id)
-    let affected = false
-    let out: Vec<viz.contract.WatchInfo> = []
-    for w in raw {
-        let info = w.to_info()
-        for source in sources {
-            if info.active && info.targets.contains(source) {
-                affected = true
-                if !info.observed.contains(source) {
-                    info.observed.push(source)
-                    info.observed.sort()
-                }
-                match info.mode {
-                    .Any => info.active = false
-                    .All => if info.observed.len() == info.targets.len() { info.active = false }
-                }
-            }
-        }
-        out.push(move info)
-    }
-    if affected { .Some(out) } else { .None }
-}
-
-/// Purely previews the updated `WatchInfo` list if an actionable child event from `source`
-/// were recorded, returning `.None` if no active watch references `source`.
-pub fn SubscriptionBook.preview_watch_updates(b: SubscriptionBook, source: viz.contract.Target) -> Option<Vec<viz.contract.WatchInfo>> {
-    b.preview_watch_updates_for([source])
-}
-
-/// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
-pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook) -> Option<PendingWakeup> {
-    let best: Option<PendingWakeup> = .None
-    for sub in b.pending.keys() {
-        let .Some(policy) = b.threads.get_view(sub) else { continue }
-        if policy.paused { continue }
-        let .Some(pw) = b.pending.get_cloned(sub) else { continue }
-        let take = match best {
-            .Some(prev) => pw.id.value < prev.id.value
-            .None => true
-        }
-        if take { best = .Some(move pw) }
-    }
-    best
-}
-
-/// Inserts a pre-allocated watch subscription (used by two-phase State commit).
-fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.contract.WatchInfo, next_watch_id: u64) {
-    let targets = Set.new<viz.contract.Target>()
-    for t in info.targets { let _ = targets.insert(t) }
-    let observed = Set.new<viz.contract.Target>()
-    for o in info.observed { let _ = observed.insert(o) }
-    b.watches.insert(
-        info.id,
-        Watch {
-            id: info.id,
-            subscriber: info.subscriber,
-            mode: info.mode,
-            targets,
-            observed,
-            active: info.active,
-        },
-    )
-    b.next_watch_id = std.num.max(b.next_watch_id, next_watch_id)
-}
-
-fn SubscriptionBook.commit_register_thread(mut b: SubscriptionBook, move policy: ThreadPolicy) {
-    let target = policy.target
-    if policy.kind == .Lead {
-        b.leads.insert(target.project, target)
-    }
-    b.threads.insert(target, move policy)
-}
-
-fn SubscriptionBook.commit_update_identity(mut b: SubscriptionBook, target: viz.contract.Target, cwd: str, instructions: str) {
-    let .Some(policy) = b.threads.remove(target) else { return }
-    policy.cwd = cwd.clone()
-    policy.instructions = instructions.clone()
-    b.threads.insert(target, move policy)
-}
-
-fn SubscriptionBook.commit_set_paused(mut b: SubscriptionBook, target: viz.contract.Target, paused: bool) {
-    let .Some(policy) = b.threads.remove(target) else { return }
-    policy.paused = paused
-    b.threads.insert(target, move policy)
-}
-
-fn SubscriptionBook.commit_wipe(mut b: SubscriptionBook, target: viz.contract.Target, since: viz.contract.EntryPos) {
-    let .Some(policy) = b.threads.remove(target) else { return }
-    policy.wipe_gen = policy.wipe_gen.next()
-    if since.value > policy.context_since.value {
-        policy.context_since = since
-    }
-    b.threads.insert(target, move policy)
-}
-
-fn SubscriptionBook.commit_remove_thread(mut b: SubscriptionBook, target: viz.contract.Target) {
-    let .Some(existing) = b.threads.get_view(target) else { return }
-    if existing.kind == .Lead { return }
-    let _ = b.threads.remove(target)
-    if b.pending.remove(target) is .Some(pw) {
-        for item in pw.items {
-            let _ = b.pending_keys.remove(item.key)
-        }
-    }
-    let orphaned: Vec<viz.contract.Target> = []
-    for k in b.threads.keys_view() {
-        if b.threads.get_view(k) is .Some(p) {
-            if p.target.project == target.project && p.parent == .Some(target.thread) {
-                orphaned.push(k)
-            }
-        }
-    }
-    for child in orphaned {
-        if b.threads.remove(child) is .Some(p) {
-            p.parent = .None
-            b.threads.insert(child, move p)
-        }
-    }
-    let watch_ids = b.watches.keys()
-    for wid in watch_ids {
-        let .Some(w) = b.watches.remove(wid) else { continue }
-        if w.subscriber == target { continue }
-        let _ = w.targets.remove(target)
-        let _ = w.observed.remove(target)
-        if !w.targets.is_empty() {
-            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
-                w.active = false
-            }
-            b.watches.insert(wid, move w)
-        }
-    }
-}
-
-fn SubscriptionBook.commit_cancel_watch(mut b: SubscriptionBook, id: viz.contract.SubscriptionId) {
-    let _ = b.watches.remove(id)
-}
-
-fn SubscriptionBook.commit_child_event(
-    mut b: SubscriptionBook,
-    source: viz.contract.Target,
-    revision: viz.contract.Revision,
-    trigger: viz.contract.WakeupTrigger,
-    summary: str,
-    at: viz.contract.Timestamp,
-) {
-    let .Some(src_policy) = b.threads.get_view(source) else { return }
-    let parent_opt = src_policy.parent_target()
-    if !trigger.is_child_event() {
-        let key = WakeupKey { subscriber: source, source, revision, trigger }
-        let _ = try_enqueue_wakeup(mut b, key, .None, summary, at)
-        return
-    }
-    if parent_opt is .Some(parent_target) {
-        let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
-        let _ = try_enqueue_wakeup(mut b, key, .None, summary, at)
-    }
-    let fired: Vec<(viz.contract.SubscriptionId, viz.contract.Target)> = []
-    let watch_ids = b.watches.keys()
-    watch_ids.sort()
-    for wid in watch_ids {
-        let .Some(w) = b.watches.remove(wid) else { continue }
-        let subscriber = w.subscriber
-        let should_fire = false
-        if w.active && w.targets.contains(source) {
-            let _ = w.observed.insert(source)
-            match w.mode {
-                .Any => {
-                    w.active = false
-                    should_fire = true
-                }
-                .All => {
-                    if w.observed.len() == w.targets.len() {
-                        w.active = false
-                        should_fire = true
-                    }
-                }
-            }
-        }
-        b.watches.insert(wid, move w)
-        if should_fire { fired.push((wid, subscriber)) }
-    }
-    for (wid, subscriber) in fired {
-        let key = WakeupKey { subscriber, source, revision, trigger }
-        let _ = try_enqueue_wakeup(mut b, key, .Some(wid), summary, at)
-    }
-}
-
-fn SubscriptionBook.commit_attributed_message(
-    mut b: SubscriptionBook,
-    from: viz.contract.Target,
-    to: viz.contract.Target,
-    revision: viz.contract.Revision,
-    body: str,
-    at: viz.contract.Timestamp,
-) {
-    if !b.threads.contains(from) || !b.threads.contains(to) || body.trim().is_empty() { return }
-    let key = WakeupKey { subscriber: to, source: from, revision, trigger: .DirectMessage }
-    let woke = try_enqueue_wakeup(mut b, key, .None, body, at)
-    let msg = AttributedMessage {
-        from,
-        to,
-        revision,
-        body: body.clone(),
-        at,
-        woke_receiver: woke,
-    }
-    let duplicate = for existing in b.messages {
-        if existing.from == from && existing.to == to && existing.revision == revision { break true }
-    } else { false }
-    if !duplicate {
-        b.messages.push(msg)
-    }
-}
-
-fn hydrate_subscriptions_lenient(snapshot: SubscriptionSnapshot) -> SubscriptionBook {
+pub fn SubscriptionBook.hydrate(
+    catalog: viz.contract.Catalog,
+    watches: [viz.contract.WatchInfo],
+    delivered: [WakeupKey],
+    next_watch_id: u64 = 1,
+    pending: [WakeupItem] = [],
+) -> SubscriptionBook {
     let book = SubscriptionBook.new()
-    for policy in snapshot.threads {
-        let target = policy.target
-        if policy.kind == .Lead && !book.leads.contains(target.project) {
-            book.leads.insert(target.project, target)
-        }
-        book.threads.insert(target, policy.clone())
-    }
-    for key in snapshot.delivered {
+    for key in delivered {
         let _ = book.delivered.insert(key)
     }
     let max_watch_id: u64 = 0
-    for w in snapshot.watches {
-        if w.id.value == 0 || !book.threads.contains(w.subscriber) || w.targets.is_empty() { continue }
+    for w in watches {
+        if w.id.value == 0 || !catalog.has_thread(w.subscriber) || w.targets.is_empty() { continue }
         let valid_targets = Set.new<viz.contract.Target>()
-        for t in w.targets.items_view() {
-            if book.threads.contains(t) { let _ = valid_targets.insert(t) }
+        for t in w.targets {
+            if catalog.has_thread(t) { let _ = valid_targets.insert(t) }
         }
         if valid_targets.is_empty() { continue }
         let observed = Set.new<viz.contract.Target>()
-        for o in w.observed.items_view() {
+        for o in w.observed {
             if valid_targets.contains(o) { let _ = observed.insert(o) }
         }
         let active = if w.active && w.mode == .All && observed.len() == valid_targets.len() { false } else { w.active }
@@ -420,21 +185,208 @@ fn hydrate_subscriptions_lenient(snapshot: SubscriptionSnapshot) -> Subscription
         })
     }
     let min_watch = max_watch_id + 1
-    book.next_watch_id = if snapshot.next_watch_id > min_watch { snapshot.next_watch_id } else { min_watch }
+    book.next_watch_id = if next_watch_id > min_watch { next_watch_id } else { min_watch }
+    for item in pending {
+        if !catalog.has_thread(item.key.subscriber) { continue }
+        let _ = book.insert_pending_item(item.key, item.watch_id, item.summary, item.at)
+    }
     book
 }
 
-/// Removes an entire project, including its permanent lead, all member threads,
-/// watches owned by or referencing those threads, and any pending wakeups for them.
-pub fn SubscriptionBook.remove_project(mut b: SubscriptionBook, project: viz.contract.Project) {
-    let _ = b.leads.remove(project)
-    let drop_targets: Vec<viz.contract.Target> = []
-    for k in b.threads.keys_view() {
-        if k.project == project { drop_targets.push(k) }
+pub fn SubscriptionBook.watch_count(b: SubscriptionBook) -> u64 { b.watches.len() }
+
+pub fn SubscriptionBook.pending_count(b: SubscriptionBook) -> u64 { b.pending.len() }
+
+pub fn SubscriptionBook.delivered_count(b: SubscriptionBook) -> u64 { b.delivered.len() }
+
+pub fn SubscriptionBook.next_watch_id_value(b: SubscriptionBook) -> u64 { b.next_watch_id }
+
+pub fn SubscriptionBook.watch_view(b: SubscriptionBook, id: viz.contract.SubscriptionId) -> Option<view Watch> from { b } {
+    b.watches.get_view(id)
+}
+
+pub fn SubscriptionBook.pending_view(b: SubscriptionBook, subscriber: viz.contract.Target) -> Option<view PendingWakeup> from { b } {
+    b.pending.get_view(subscriber)
+}
+
+pub fn SubscriptionBook.has_delivered(b: SubscriptionBook, key: WakeupKey) -> bool {
+    b.delivered.contains(key)
+}
+
+pub fn SubscriptionBook.has_pending(b: SubscriptionBook, subscriber: viz.contract.Target) -> bool {
+    b.pending.contains(subscriber)
+}
+
+pub fn SubscriptionBook.delivered_keys(b: SubscriptionBook) -> Vec<WakeupKey> {
+    let keys = b.delivered.items()
+    keys.sort()
+    keys
+}
+
+pub fn SubscriptionBook.pending_items(b: SubscriptionBook) -> Vec<WakeupItem> {
+    let batches = b.pending.values()
+    batches.sort_by(compare_pending_by_id)
+    let out: Vec<WakeupItem> = []
+    for pw in batches {
+        for item in pw.items {
+            out.push(item.clone())
+        }
     }
-    for t in drop_targets {
-        let _ = b.threads.remove(t)
-        if b.pending.remove(t) is .Some(pw) {
+    out
+}
+
+/// Projects all watches in deterministic `SubscriptionId` order.
+pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.contract.WatchInfo> {
+    let raw = b.watches.values()
+    raw.sort_by(compare_watch_by_id)
+    let out: Vec<viz.contract.WatchInfo> = []
+    for w in raw {
+        out.push(w.to_info())
+    }
+    out
+}
+
+/// Purely plans watch mutations and deduplicated pending wakeups for a batch of child events.
+pub fn SubscriptionBook.plan_child_events(
+    b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    events: [(viz.contract.Target, viz.contract.Revision, viz.contract.WakeupTrigger, str, viz.contract.Timestamp)],
+) -> (Option<Vec<viz.contract.WatchInfo>>, Vec<WakeupItem>) {
+    if events.is_empty() { return (.None, []) }
+    let watches = b.watch_infos()
+    let watches_changed = false
+    let planned: Vec<WakeupItem> = []
+    let seen = Set.new<WakeupKey>()
+
+    for (source, revision, trigger, summary, at) in events {
+        if !catalog.has_thread(source) { continue }
+        if !trigger.is_child_event() {
+            let key = WakeupKey { subscriber: source, source, revision, trigger }
+            if !catalog_is_paused(catalog, source) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
+            }
+            continue
+        }
+        if catalog_parent(catalog, source) is .Some(parent_target) {
+            let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
+            if !catalog_is_paused(catalog, parent_target) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
+            }
+        }
+        for w in mut watches {
+            if !w.active || !w.targets.contains(source) { continue }
+            watches_changed = true
+            if !w.observed.contains(source) {
+                w.observed.push(source)
+                w.observed.sort()
+            }
+            let fires = match w.mode {
+                .Any => true
+                .All => w.observed.len() == w.targets.len()
+            }
+            if fires {
+                w.active = false
+                let key = WakeupKey { subscriber: w.subscriber, source, revision, trigger }
+                if !catalog_is_paused(catalog, w.subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                    planned.push(WakeupItem { key, watch_id: .Some(w.id), summary: summary.clone(), at })
+                }
+            }
+        }
+    }
+    let updated_watches: Option<Vec<viz.contract.WatchInfo>> = if watches_changed { .Some(watches) } else { .None }
+    (updated_watches, planned)
+}
+
+/// Purely plans watch mutations and pending wakeups for a single child event.
+pub fn SubscriptionBook.plan_child_event(
+    b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    source: viz.contract.Target,
+    revision: viz.contract.Revision,
+    trigger: viz.contract.WakeupTrigger,
+    summary: str,
+    at: viz.contract.Timestamp,
+) -> (Option<Vec<viz.contract.WatchInfo>>, Vec<WakeupItem>) {
+    b.plan_child_events(catalog, [(source, revision, trigger, summary.clone(), at)])
+}
+
+/// Purely plans a direct (non-child) wakeup if the subscriber is active, unpaused, and unduplicated.
+pub fn SubscriptionBook.plan_direct_wakeup(
+    b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    subscriber: viz.contract.Target,
+    source: viz.contract.Target,
+    revision: viz.contract.Revision,
+    trigger: viz.contract.WakeupTrigger,
+    summary: str,
+    at: viz.contract.Timestamp,
+) -> Option<WakeupItem> {
+    if catalog_is_paused(catalog, subscriber) { return .None }
+    let key = WakeupKey { subscriber, source, revision, trigger }
+    if b.delivered.contains(key) || b.pending_keys.contains(key) { return .None }
+    .Some(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
+}
+
+/// Registers an explicit `Watch` (`WatchMode.All` or `WatchMode.Any`) over `targets`.
+pub fn SubscriptionBook.add_watch(
+    mut b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    subscriber: viz.contract.Target,
+    mode: viz.contract.WatchMode,
+    targets: [viz.contract.Target],
+) -> viz.contract.SubscriptionId fails { viz.contract.Refusal } {
+    if !catalog.has_thread(subscriber) { fail .UnknownThread }
+    if targets.is_empty() || targets.len > viz.contract.MAX_WATCH_TARGETS { fail .Invalid }
+    let target_set = Set.new<viz.contract.Target>()
+    for t in targets {
+        if t.thread.value == 0 || !catalog.has_thread(t) { fail .UnknownThread }
+        if t == subscriber { fail .Invalid }
+        let _ = target_set.insert(t)
+    }
+    if b.watches.len() >= viz.contract.MAX_WATCHES || b.next_watch_id == std.u64.MAX { fail .Capacity }
+    let id = viz.contract.SubscriptionId { value: b.next_watch_id }
+    b.next_watch_id += 1
+    b.watches.insert(id, Watch {
+        id,
+        subscriber,
+        mode,
+        targets: move target_set,
+        observed: Set.new<viz.contract.Target>(),
+        active: true,
+    })
+    id
+}
+
+/// Inserts a pre-allocated watch subscription (used by two-phase State commit).
+fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.contract.WatchInfo, next_watch_id: u64) {
+    let targets = Set.new<viz.contract.Target>()
+    for t in info.targets { let _ = targets.insert(t) }
+    let observed = Set.new<viz.contract.Target>()
+    for o in info.observed { let _ = observed.insert(o) }
+    b.watches.insert(info.id, Watch {
+        id: info.id,
+        subscriber: info.subscriber,
+        mode: info.mode,
+        targets,
+        observed,
+        active: info.active,
+    })
+    b.next_watch_id = std.num.max(b.next_watch_id, next_watch_id)
+}
+
+/// Cancels and removes an explicit watch subscription by `SubscriptionId`.
+pub fn SubscriptionBook.cancel_watch(mut b: SubscriptionBook, id: viz.contract.SubscriptionId) -> bool {
+    b.watches.remove(id).is_some()
+}
+
+/// Removes watches and pending wakeups affected by deleting a thread or entire project scope.
+pub fn SubscriptionBook.remove_scope(mut b: SubscriptionBook, scope: viz.contract.Target) {
+    let drop_subs: Vec<viz.contract.Target> = []
+    for sub in b.pending.keys() {
+        if scope.includes(sub) { drop_subs.push(sub) }
+    }
+    for sub in drop_subs {
+        if b.pending.remove(sub) is .Some(pw) {
             for item in pw.items {
                 let _ = b.pending_keys.remove(item.key)
             }
@@ -443,7 +395,11 @@ pub fn SubscriptionBook.remove_project(mut b: SubscriptionBook, project: viz.con
     let watch_ids = b.watches.keys()
     for wid in watch_ids {
         let .Some(w) = b.watches.remove(wid) else { continue }
-        if w.subscriber.project == project { continue }
+        if scope.includes(w.subscriber) { continue }
+        let drop_targets: Vec<viz.contract.Target> = []
+        for t in w.targets.items_view() {
+            if scope.includes(t) { drop_targets.push(t) }
+        }
         for t in drop_targets {
             let _ = w.targets.remove(t)
             let _ = w.observed.remove(t)
@@ -457,312 +413,71 @@ pub fn SubscriptionBook.remove_project(mut b: SubscriptionBook, project: viz.con
     }
 }
 
-/// Returns the permanent lead target for `project`, if registered.
-pub fn SubscriptionBook.project_lead(b: SubscriptionBook, project: viz.contract.Project) -> Option<viz.contract.Target> {
-    b.leads.get_cloned(project)
-}
-
-/// Borrows the registered `ThreadPolicy` for `target`.
-pub fn SubscriptionBook.thread_view(b: SubscriptionBook, target: viz.contract.Target) -> Option<view ThreadPolicy> from { b } {
-    b.threads.get_view(target)
-}
-
-/// Borrows an explicit `Watch` by `SubscriptionId`.
-pub fn SubscriptionBook.watch_view(b: SubscriptionBook, id: viz.contract.SubscriptionId) -> Option<view Watch> from { b } {
-    b.watches.get_view(id)
-}
-
-/// Borrows the open coalesced `PendingWakeup` for `subscriber`, if any.
-pub fn SubscriptionBook.pending_view(b: SubscriptionBook, subscriber: viz.contract.Target) -> Option<view PendingWakeup> from { b } {
-    b.pending.get_view(subscriber)
-}
-
-/// Borrows all recorded inter-thread attributed messages in delivery order.
-pub fn SubscriptionBook.messages_view(b: SubscriptionBook) -> [AttributedMessage] from { b } {
-    b.messages.view_of()
-}
-
-/// Returns all recorded attributed messages addressed to `receiver`.
-pub fn SubscriptionBook.messages_for(b: SubscriptionBook, receiver: viz.contract.Target) -> Vec<AttributedMessage> {
-    let out: Vec<AttributedMessage> = []
-    for msg in b.messages {
-        if msg.to == receiver { out.push(msg.clone()) }
-    }
-    out
-}
-
-/// Returns whether `target` is registered and currently paused.
-pub fn SubscriptionBook.is_paused(b: SubscriptionBook, target: viz.contract.Target) -> bool {
-    match b.threads.get_view(target) {
-        .Some(p) => p.paused
-        .None => false
-    }
-}
-
-/// Returns whether `key` has already been delivered in a drained wakeup.
-pub fn SubscriptionBook.has_delivered(b: SubscriptionBook, key: WakeupKey) -> bool {
-    b.delivered.contains(key)
-}
-
-/// Returns whether `subscriber` currently has an undrained wakeup batch.
-pub fn SubscriptionBook.has_pending(b: SubscriptionBook, subscriber: viz.contract.Target) -> bool {
-    b.pending.contains(subscriber)
-}
-
-priv fn validate_parent_exists(b: SubscriptionBook, target: viz.contract.Target, parent: Option<viz.contract.Thread>) fails { SubscriptionError } {
-    let .Some(parent_thread) = parent else { return }
-    if parent_thread == target.thread { fail .UnknownThread }
-    let parent_target = viz.contract.Target { project: target.project, thread: parent_thread }
-    if !b.threads.contains(parent_target) { fail .UnknownThread }
-}
-
-/// Registers a thread, lead, or bot policy while enforcing one permanent lead per project.
-/// Refuses a second lead in the same project (`DuplicateLead`), demoting a lead (`LeadProtected`),
-/// or referencing an unknown parent (`UnknownThread`).
-pub fn SubscriptionBook.register_thread(mut b: SubscriptionBook, move policy: ThreadPolicy) fails { SubscriptionError } {
-    let target = policy.target
-    if b.threads.get_view(target) is .Some(existing) {
-        if existing.kind == .Lead && policy.kind != .Lead { fail .LeadProtected }
-        if policy.kind == .Lead { fail .DuplicateLead }
-    } else if policy.kind == .Lead {
-        if b.leads.contains(target.project) { fail .DuplicateLead }
-    }
-    validate_parent_exists(b, target, policy.parent)?
-    if policy.kind == .Lead {
-        b.leads.insert(target.project, target)
-    }
-    b.threads.insert(target, move policy)
-}
-
-/// Updates `cwd` and `instructions` for an existing thread, lead, or bot without altering its kind or pause state.
-pub fn SubscriptionBook.update_identity(
-    mut b: SubscriptionBook,
-    target: viz.contract.Target,
-    cwd: str,
-    instructions: str,
-) fails { SubscriptionError } {
-    let .Some(policy) = b.threads.remove(target) else { fail .UnknownThread }
-    policy.cwd = cwd.clone()
-    policy.instructions = instructions.clone()
-    b.threads.insert(target, move policy)
-}
-
-/// Changes a thread's `ThreadKind`, refusing lead demotion (`LeadProtected`) and duplicate leads (`DuplicateLead`).
-pub fn SubscriptionBook.set_kind(mut b: SubscriptionBook, target: viz.contract.Target, kind: viz.contract.ThreadKind) fails { SubscriptionError } {
-    let .Some(view_p) = b.threads.get_view(target) else { fail .UnknownThread }
-    if view_p.kind == .Lead && kind != .Lead { fail .LeadProtected }
-    if view_p.kind != .Lead && kind == .Lead {
-        if b.leads.contains(target.project) { fail .DuplicateLead }
-        b.leads.insert(target.project, target)
-    }
-    let .Some(policy) = b.threads.remove(target) else { fail .UnknownThread }
-    policy.kind = kind
-    b.threads.insert(target, move policy)
-}
-
-/// Removes a non-lead thread or bot and cleans up its watches, pending wakeup batch,
-/// and references from children or other watches. Refuses removing a permanent lead (`LeadProtected`).
-pub fn SubscriptionBook.remove_thread(mut b: SubscriptionBook, target: viz.contract.Target) fails { SubscriptionError } {
-    let .Some(existing) = b.threads.get_view(target) else { fail .UnknownThread }
-    if existing.kind == .Lead { fail .LeadProtected }
-    let _ = b.threads.remove(target)
-
-    if b.pending.remove(target) is .Some(pw) {
-        for item in pw.items {
-            let _ = b.pending_keys.remove(item.key)
-        }
-    }
-
-    // Clear parent link on any direct children so restart hydration stays valid.
-    let orphaned: Vec<viz.contract.Target> = []
-    for k in b.threads.keys_view() {
-        if b.threads.get_view(k) is .Some(p) {
-            if p.target.project == target.project && p.parent == .Some(target.thread) {
-                orphaned.push(k)
-            }
-        }
-    }
-    for child in orphaned {
-        if b.threads.remove(child) is .Some(p) {
-            p.parent = .None
-            b.threads.insert(child, move p)
-        }
-    }
-
-    // Drop watches owned by `target` and prune `target` from other watches.
-    let watch_ids = b.watches.keys()
-    for wid in watch_ids {
-        let .Some(w) = b.watches.remove(wid) else { continue }
-        if w.subscriber == target { continue }
-        let _ = w.targets.remove(target)
-        let _ = w.observed.remove(target)
-        if !w.targets.is_empty() {
-            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
-                w.active = false
-            }
-            b.watches.insert(wid, move w)
-        }
-    }
-}
-
-/// Pauses automatic wakeups for `target`; fails `InvalidPauseState` if already paused.
-pub fn SubscriptionBook.pause(mut b: SubscriptionBook, target: viz.contract.Target) fails { SubscriptionError } {
-    let .Some(view_p) = b.threads.get_view(target) else { fail .UnknownThread }
-    if view_p.paused { fail .InvalidPauseState }
-    let .Some(policy) = b.threads.remove(target) else { fail .UnknownThread }
-    policy.paused = true
-    b.threads.insert(target, move policy)
-}
-
-/// Resumes automatic wakeups for `target`; fails `InvalidPauseState` if not paused.
-pub fn SubscriptionBook.resume(mut b: SubscriptionBook, target: viz.contract.Target) fails { SubscriptionError } {
-    let .Some(view_p) = b.threads.get_view(target) else { fail .UnknownThread }
-    if !view_p.paused { fail .InvalidPauseState }
-    let .Some(policy) = b.threads.remove(target) else { fail .UnknownThread }
-    policy.paused = false
-    b.threads.insert(target, move policy)
-}
-
-/// Increments `wipe_gen` and monotonically advances `context_since` so new turns
-/// see only entries at or after `current_entry_pos` while older entries stay searchable.
-pub fn SubscriptionBook.wipe_context(
-    mut b: SubscriptionBook,
-    target: viz.contract.Target,
-    current_entry_pos: viz.contract.EntryPos,
-) -> viz.contract.WipeGeneration fails { SubscriptionError } {
-    let .Some(policy) = b.threads.remove(target) else { fail .UnknownThread }
-    let next_gen = policy.wipe_gen.next()
-    policy.wipe_gen = next_gen
-    if current_entry_pos.value > policy.context_since.value {
-        policy.context_since = current_entry_pos
-    }
-    b.threads.insert(target, move policy)
-    next_gen
-}
-
-/// Returns whether transcript position `pos` falls within `target`'s active context window.
-pub fn SubscriptionBook.is_in_active_context(
-    b: SubscriptionBook,
-    target: viz.contract.Target,
-    pos: viz.contract.EntryPos,
-) -> bool fails { SubscriptionError } {
-    let .Some(policy) = b.threads.get_view(target) else { fail .UnknownThread }
-    policy.in_active_context(pos)
-}
-
-/// Registers an explicit `Watch` (`WatchMode.All` or `WatchMode.Any`) over `targets`.
-pub fn SubscriptionBook.add_watch(
-    mut b: SubscriptionBook,
-    subscriber: viz.contract.Target,
-    mode: viz.contract.WatchMode,
-    targets: Vec<viz.contract.Target>,
-) -> viz.contract.SubscriptionId fails { SubscriptionError } {
-    if !b.threads.contains(subscriber) { fail .UnknownThread }
-    if targets.is_empty() { fail .EmptyTargets }
-    let target_set = Set.new<viz.contract.Target>()
-    for t in targets {
-        if !b.threads.contains(t) { fail .UnknownThread }
-        if t == subscriber { fail .EmptyTargets }
-        let _ = target_set.insert(t)
-    }
-    let id = viz.contract.SubscriptionId { value: b.next_watch_id }
-    b.next_watch_id += 1
-    let watch = Watch {
-        id
-        subscriber
-        mode
-        targets: move target_set
-        observed: Set.new<viz.contract.Target>()
-        active: true
-    }
-    b.watches.insert(id, move watch)
-    id
-}
-
-/// Cancels and removes an explicit watch subscription by `SubscriptionId`.
-pub fn SubscriptionBook.cancel_watch(mut b: SubscriptionBook, id: viz.contract.SubscriptionId) fails { SubscriptionError } {
-    if b.watches.remove(id).is_none() { fail .UnknownSubscription }
-}
-
-/// Restores a persisted pending wakeup item during startup hydration.
-pub fn SubscriptionBook.restore_pending_item(
+priv fn SubscriptionBook.insert_pending_item(
     mut b: SubscriptionBook,
     key: WakeupKey,
     watch_id: Option<viz.contract.SubscriptionId>,
     summary: str,
     at: viz.contract.Timestamp,
 ) -> bool {
-    try_enqueue_wakeup(mut b, key, watch_id, summary, at)
-}
-
-priv fn try_enqueue_wakeup(
-    mut b: SubscriptionBook,
-    key: WakeupKey,
-    watch_id: Option<viz.contract.SubscriptionId>,
-    summary: str,
-    at: viz.contract.Timestamp,
-) -> bool {
-    let .Some(policy) = b.threads.get_view(key.subscriber) else { return false }
-    if policy.paused { return false }
     if b.delivered.contains(key) || b.pending_keys.contains(key) { return false }
-
     let item = WakeupItem { key, watch_id, summary: summary.clone(), at }
     let _ = b.pending_keys.insert(key)
     if b.pending.remove(key.subscriber) is .Some(existing) {
         let items = existing.items
         items.push(move item)
-        b.pending.insert(
-            key.subscriber,
-            PendingWakeup {
-                id: existing.id
-                subscriber: existing.subscriber
-                items
-                created_at: existing.created_at
-            },
-        )
+        b.pending.insert(key.subscriber, PendingWakeup {
+            id: existing.id,
+            subscriber: existing.subscriber,
+            items,
+            created_at: existing.created_at,
+        })
     } else {
         let id = WakeupId { value: b.next_wakeup_id }
         b.next_wakeup_id += 1
-        b.pending.insert(
-            key.subscriber,
-            PendingWakeup {
-                id
-                subscriber: key.subscriber
-                items: [move item]
-                created_at: at
-            },
-        )
+        b.pending.insert(key.subscriber, PendingWakeup {
+            id,
+            subscriber: key.subscriber,
+            items: [move item],
+            created_at: at,
+        })
     }
     true
 }
 
-/// Records an actionable child/thread event, routing to the child's responsible parent
-/// and evaluating all active explicit watches. Returns the number of newly enqueued wakeup items.
+/// Enqueues a single deduplicated wakeup item if `key.subscriber` exists, is unpaused, and is unseen.
+pub fn SubscriptionBook.enqueue_wakeup(
+    mut b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    key: WakeupKey,
+    watch_id: Option<viz.contract.SubscriptionId>,
+    summary: str,
+    at: viz.contract.Timestamp,
+) -> bool {
+    if catalog_is_paused(catalog, key.subscriber) { return false }
+    b.insert_pending_item(key, watch_id, summary, at)
+}
+
+/// Records an actionable child/thread event, routing to the child's parent and evaluating watches.
 pub fn SubscriptionBook.record_child_event(
     mut b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
     source: viz.contract.Target,
     revision: viz.contract.Revision,
     trigger: viz.contract.WakeupTrigger,
     summary: str,
     at: viz.contract.Timestamp,
-) -> u64 fails { SubscriptionError } {
-    let .Some(src_policy) = b.threads.get_view(source) else { fail .UnknownThread }
-    let parent_opt = src_policy.parent_target()
-    let enqueued: u64 = 0
-
+) -> u64 {
+    if !catalog.has_thread(source) { return 0 }
     if !trigger.is_child_event() {
         let key = WakeupKey { subscriber: source, source, revision, trigger }
-        if try_enqueue_wakeup(mut b, key, .None, summary, at) { enqueued += 1 }
-        return enqueued
+        return if b.enqueue_wakeup(catalog, key, .None, summary, at) { 1 } else { 0 }
     }
-
-    // 1. Automatic parent subscription: wake ONLY the responsible parent.
-    if parent_opt is .Some(parent_target) {
+    let enqueued: u64 = 0
+    if catalog_parent(catalog, source) is .Some(parent_target) {
         let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
-        if try_enqueue_wakeup(mut b, key, .None, summary, at) { enqueued += 1 }
+        if b.enqueue_wakeup(catalog, key, .None, summary, at) { enqueued += 1 }
     }
-
-    // 2. Explicit watches in deterministic SubscriptionId order.
     let fired: Vec<(viz.contract.SubscriptionId, viz.contract.Target)> = []
     let watch_ids = b.watches.keys()
     watch_ids.sort()
@@ -788,88 +503,33 @@ pub fn SubscriptionBook.record_child_event(
         b.watches.insert(wid, move w)
         if should_fire { fired.push((wid, subscriber)) }
     }
-
     for (wid, subscriber) in fired {
         let key = WakeupKey { subscriber, source, revision, trigger }
-        if try_enqueue_wakeup(mut b, key, .Some(wid), summary, at) { enqueued += 1 }
+        if b.enqueue_wakeup(catalog, key, .Some(wid), summary, at) { enqueued += 1 }
     }
     enqueued
 }
 
-/// Delivers an automatic timer wakeup for `target`, respecting pause state and WakeupKey dedup.
-pub fn SubscriptionBook.notify_timer(
-    mut b: SubscriptionBook,
-    target: viz.contract.Target,
-    revision: viz.contract.Revision,
-    summary: str,
-    at: viz.contract.Timestamp,
-) -> bool fails { SubscriptionError } {
-    if !b.threads.contains(target) { fail .UnknownThread }
-    let key = WakeupKey { subscriber: target, source: target, revision, trigger: .Timer }
-    try_enqueue_wakeup(mut b, key, .None, summary, at)
-}
-
-/// Delivers an automatic connector wakeup for `target`, respecting pause state and WakeupKey dedup.
-pub fn SubscriptionBook.notify_connector(
-    mut b: SubscriptionBook,
-    target: viz.contract.Target,
-    source: viz.contract.Target,
-    revision: viz.contract.Revision,
-    summary: str,
-    at: viz.contract.Timestamp,
-) -> bool fails { SubscriptionError } {
-    if !b.threads.contains(target) { fail .UnknownThread }
-    let key = WakeupKey { subscriber: target, source, revision, trigger: .Connector }
-    try_enqueue_wakeup(mut b, key, .None, summary, at)
-}
-
-/// Routes an attributed message from `from` to `to`, validating both threads and non-empty body,
-/// recording attribution, and suppressing automatic wakeup if `to` is paused.
-pub fn SubscriptionBook.send_attributed_message(
-    mut b: SubscriptionBook,
-    from: viz.contract.Target,
-    to: viz.contract.Target,
-    revision: viz.contract.Revision,
-    body: str,
-    at: viz.contract.Timestamp,
-) -> AttributedMessage fails { SubscriptionError } {
-    if !b.threads.contains(from) || !b.threads.contains(to) { fail .UnknownThread }
-    if body.trim().is_empty() { fail .EmptyMessage }
-
-    let key = WakeupKey { subscriber: to, source: from, revision, trigger: .DirectMessage }
-    let woke = try_enqueue_wakeup(mut b, key, .None, body, at)
-    let msg = AttributedMessage {
-        from
-        to
-        revision
-        body: body.clone()
-        at
-        woke_receiver: woke
+/// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
+pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.contract.Catalog) -> Option<PendingWakeup> {
+    let best: Option<PendingWakeup> = .None
+    for sub in b.pending.keys() {
+        if catalog_is_paused(catalog, sub) { continue }
+        let .Some(pw) = b.pending.get_cloned(sub) else { continue }
+        let take = match best {
+            .Some(prev) => pw.id.value < prev.id.value
+            .None => true
+        }
+        if take { best = .Some(move pw) }
     }
-
-    let duplicate = for existing in b.messages {
-        if existing.from == from && existing.to == to && existing.revision == revision { break true }
-    } else { false }
-    if !duplicate {
-        b.messages.push(msg.clone())
-    }
-    msg
-}
-
-priv fn compare_pending_by_id(a: PendingWakeup, b: PendingWakeup) -> Ordering {
-    if a.id.value < b.id.value { .Less }
-    else if a.id.value > b.id.value { .Greater }
-    else { .Equal }
+    best
 }
 
 /// Drains all due coalesced wakeup batches for non-paused subscribers in deterministic `WakeupId` order.
-/// Paused subscribers never receive automatic wakeups.
-pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook) -> Vec<PendingWakeup> {
+pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook, catalog: viz.contract.Catalog) -> Vec<PendingWakeup> {
     let eligible: Vec<viz.contract.Target> = []
     for sub in b.pending.keys() {
-        if b.threads.get_view(sub) is .Some(policy) {
-            if !policy.paused { eligible.push(sub) }
-        }
+        if !catalog_is_paused(catalog, sub) { eligible.push(sub) }
     }
     let out: Vec<PendingWakeup> = []
     for sub in eligible {
@@ -885,154 +545,12 @@ pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook) -> Vec<PendingWak
 }
 
 /// Drains the pending wakeup batch for one non-paused `subscriber`, if present.
-pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, subscriber: viz.contract.Target) -> Option<PendingWakeup> {
-    let .Some(policy) = b.threads.get_view(subscriber) else { return .None }
-    if policy.paused { return .None }
+pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, catalog: viz.contract.Catalog, subscriber: viz.contract.Target) -> Option<PendingWakeup> {
+    if catalog_is_paused(catalog, subscriber) { return .None }
     let .Some(pw) = b.pending.remove(subscriber) else { return .None }
     for item in pw.items {
         let _ = b.pending_keys.remove(item.key)
         let _ = b.delivered.insert(item.key)
     }
     .Some(move pw)
-}
-
-priv fn compare_watch_by_id(a: Watch, b: Watch) -> Ordering {
-    if a.id.value < b.id.value { .Less }
-    else if a.id.value > b.id.value { .Greater }
-    else { .Equal }
-}
-
-/// Exports a deterministic snapshot of all threads, leads, bots, pause flags, wipe boundaries,
-/// watches, delivered deduplication keys, pending wakeups, and attributed messages.
-pub fn SubscriptionBook.export(b: SubscriptionBook) -> SubscriptionSnapshot {
-    let threads: Vec<ThreadPolicy> = []
-    for k in b.threads.keys_view() {
-        if b.threads.lookup(k) is .Some(p) { threads.push(move p) }
-    }
-    threads.sort_by(compare_policy_by_target)
-
-    let watches = b.watches.values()
-    watches.sort_by(compare_watch_by_id)
-
-    let delivered = b.delivered.items()
-    delivered.sort()
-
-    let pending = b.pending.values()
-    pending.sort_by(compare_pending_by_id)
-
-    SubscriptionSnapshot {
-        threads
-        watches
-        delivered
-        pending
-        messages: b.messages.clone()
-        next_watch_id: b.next_watch_id
-        next_wakeup_id: b.next_wakeup_id
-    }
-}
-
-/// Reconstructs a `SubscriptionBook` from a persisted `SubscriptionSnapshot`, validating
-/// lead uniqueness, parent references, watch invariants, and deduplication keys.
-pub fn hydrate_subscriptions(snapshot: SubscriptionSnapshot) -> SubscriptionBook fails { SubscriptionError } {
-    let book = SubscriptionBook.new()
-
-    // 1. Restore thread policies and enforce one permanent lead per project.
-    for policy in snapshot.threads {
-        let target = policy.target
-        if policy.kind == .Lead {
-            if book.leads.get_cloned(target.project) is .Some(existing_lead) {
-                if existing_lead != target { fail .DuplicateLead }
-            }
-            book.leads.insert(target.project, target)
-        }
-        book.threads.insert(target, policy.clone())
-    }
-    for k in book.threads.keys_view() {
-        if book.threads.get_view(k) is .Some(p) {
-            validate_parent_exists(book, p.target, p.parent)?
-        }
-    }
-
-    // 2. Restore delivered wakeup deduplication keys before pending wakeups.
-    for key in snapshot.delivered {
-        let _ = book.delivered.insert(key)
-    }
-
-    // 3. Restore explicit watches.
-    let max_watch_id: u64 = 0
-    for w in snapshot.watches {
-        if w.id.value == 0 { fail .UnknownSubscription }
-        if !book.threads.contains(w.subscriber) { fail .UnknownThread }
-        if w.targets.is_empty() { fail .EmptyTargets }
-        for t in w.targets.items_view() {
-            if !book.threads.contains(t) { fail .UnknownThread }
-        }
-        let observed = Set.new<viz.contract.Target>()
-        for o in w.observed.items_view() {
-            if w.targets.contains(o) { let _ = observed.insert(o) }
-        }
-        let active = if w.active && w.mode == .All && observed.len() == w.targets.len() { false } else { w.active }
-        if w.id.value > max_watch_id { max_watch_id = w.id.value }
-        book.watches.insert(
-            w.id,
-            Watch {
-                id: w.id
-                subscriber: w.subscriber
-                mode: w.mode
-                targets: w.targets.clone()
-                observed
-                active
-            },
-        )
-    }
-
-    // 4. Restore undrained pending wakeups, preserving pause suppression and dedup keys.
-    let max_wakeup_id: u64 = 0
-    for pw in snapshot.pending {
-        if !book.threads.contains(pw.subscriber) { fail .UnknownThread }
-        if pw.id.value > max_wakeup_id { max_wakeup_id = pw.id.value }
-        if book.pending.remove(pw.subscriber) is .Some(existing) {
-            let merged = existing.items
-            for item in pw.items {
-                if book.delivered.contains(item.key) || book.pending_keys.contains(item.key) { continue }
-                let _ = book.pending_keys.insert(item.key)
-                merged.push(item.clone())
-            }
-            book.pending.insert(
-                pw.subscriber,
-                PendingWakeup {
-                    id: existing.id
-                    subscriber: existing.subscriber
-                    items: merged
-                    created_at: existing.created_at
-                },
-            )
-        } else {
-            let kept: Vec<WakeupItem> = []
-            for item in pw.items {
-                if book.delivered.contains(item.key) || book.pending_keys.contains(item.key) { continue }
-                let _ = book.pending_keys.insert(item.key)
-                kept.push(item.clone())
-            }
-            if !kept.is_empty() {
-                book.pending.insert(
-                    pw.subscriber,
-                    PendingWakeup {
-                        id: pw.id
-                        subscriber: pw.subscriber
-                        items: kept
-                        created_at: pw.created_at
-                    },
-                )
-            }
-        }
-    }
-
-    // 5. Restore attributed message log and monotonic counters.
-    book.messages = snapshot.messages.clone()
-    let min_watch = max_watch_id + 1
-    let min_wakeup = max_wakeup_id + 1
-    book.next_watch_id = if snapshot.next_watch_id > min_watch { snapshot.next_watch_id } else { min_watch }
-    book.next_wakeup_id = if snapshot.next_wakeup_id > min_wakeup { snapshot.next_wakeup_id } else { min_wakeup }
-    book
 }

@@ -22,17 +22,17 @@ priv fn sub_rt_complete_turn(
 ) needs { sql.Db } fails { sql.Error, Error, NotFound } {
     let owner = viz.server.Finished { machine, target, id: op }
     let ap = store.state.plan_attempt(op)?
-    assert(write_store(store, .Delivery(target, op, .Attempted, "", .None, .None, false, false, .None), ap.version(), .None)?)
+    assert(persist_delivery_plan(store, ap)?)
     assert(store.state.commit_delivery(move ap))
     let sp = store.state.plan_advance(owner, .Started, now)?
     let binding = Binding { program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
-    assert(write_store(store, .Delivery(target, op, .Started, "", .Some(binding), .None, false, false, .None), sp.version(), .None)?)
+    assert(persist_delivery_plan(store, sp, .Some(binding))?)
     assert(store.state.commit_delivery(move sp))
     let cp = store.state.plan_advance(owner, .Chunk(reply_text.clone()), now)?
-    assert(write_store(store, .Delivery(target, op, .Chunk, reply_text.clone(), .None, .None, false, false, .None), cp.version(), .None)?)
+    assert(persist_delivery_plan(store, cp)?)
     assert(store.state.commit_delivery(move cp))
     let dp = store.state.plan_advance(owner, .Completed, now)?
-    assert(write_store(store, .Delivery(target, op, .Done, "", .None, dp.queue_snapshot(), dp.halts_target(), dp.cancels_thread_questions(), dp.updated_watches()), dp.version(), .None)?)
+    assert(persist_delivery_plan(store, dp)?)
     assert(store.state.commit_delivery(move dp))
 }
 
@@ -69,7 +69,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 }, t0, mut zones)?
                 assert(proj_reply.result is .Accepted(_))
                 assert(store.state.project_lead(viz.contract.Project { value: 2 }) == .Some(lead_target))
-                assert(sql"SELECT kind FROM threads WHERE id='2' AND project_id='2'".scalar<str>()? == "lead")
+                assert(sql"SELECT kind FROM threads WHERE id=2 AND project_id=2".scalar<str>()? == "lead")
 
                 // Permanent lead cannot be deleted individually.
                 let rev = store.state.snapshot_view().revision
@@ -81,7 +81,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 }, t0, mut zones)?.result == .Refused(.Invalid))
 
                 // SQLite partial unique index `threads_one_lead` rejects a second lead in the same project.
-                assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES('999', '2', 'Rogue', 'lead')".exec()).is_err())
+                assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES(999, 2, 'Rogue', 'lead')".exec()).is_err())
 
                 // Create bot with distinct cwd & instructions.
                 let bot_reply = sub_rt_submit(mut store, viz.contract.Command {
@@ -92,9 +92,9 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 }, t0, mut zones)?
                 assert(bot_reply.result is .Accepted(_))
                 assert(bot_reply.allocated == .Some(bot_target))
-                assert(sql"SELECT kind FROM threads WHERE id='3'".scalar<str>()? == "bot")
-                assert(sql"SELECT instructions FROM threads WHERE id='3'".scalar<str>()? == "Monitor alerts")
-                assert(sql"SELECT cwd FROM threads WHERE id='3'".scalar<str>()? == "/work/atlas/ops")
+                assert(sql"SELECT kind FROM threads WHERE id=3".scalar<str>()? == "bot")
+                assert(sql"SELECT instructions FROM threads WHERE id=3".scalar<str>()? == "Monitor alerts")
+                assert(sql"SELECT cwd FROM threads WHERE id=3".scalar<str>()? == "/work/atlas/ops")
 
                 // Create child thread parented to the bot.
                 let child_reply = sub_rt_submit(mut store, viz.contract.Command {
@@ -121,7 +121,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .Pause,
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(store.state.thread_paused(bot_target))
-                assert(sql"SELECT paused FROM threads WHERE id='3'".scalar<u64>()? == 1)
+                assert(sql"SELECT paused FROM threads WHERE id=3".scalar<u64>()? == 1)
 
                 // Pausing again is refused.
                 assert(sub_rt_submit(mut store, viz.contract.Command {
@@ -244,8 +244,8 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                     intent: .Wipe,
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(previous(bot, "/bin/agent", "/work")?.is_none())
-                assert(sql"SELECT wipe_gen FROM threads WHERE id='1'".scalar<u64>()? == 1)
-                assert(sql"SELECT context_since FROM threads WHERE id='1'".scalar<u64>()? == 4)
+                assert(sql"SELECT wipe_gen FROM threads WHERE id=1".scalar<u64>()? == 1)
+                assert(sql"SELECT context_since FROM threads WHERE id=1".scalar<u64>()? == 4)
             }
         }
 
@@ -409,8 +409,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 }, t0)?
                 let .Some(q1) = q_plan.asked_question() else { fail sql.Error.Decode }
                 let q1_id = q1.id
-                let .Some(nq1) = q_plan.next_question() else { fail sql.Error.Decode }
-                assert(write_store(store, .AskQuestion(q1, nq1, q_plan.updated_watches()), q_plan.version(), .None)?)
+                assert(persist_delivery_plan(store, q_plan)?)
                 assert(store.state.commit_delivery(move q_plan))
 
                 let s_a2 = viz.contract.Command {
@@ -425,9 +424,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 }
                 assert(sub_rt_submit(mut store, ans_cmd, t0, mut zones)?.result is .Accepted(_))
                 let dq = store.state.plan_dispatch_queued(child_a2, store.state.snapshot_view().queue[0].id, t0)?
-                let .Some((dq_id, dq_turn)) = dq.dispatched_turn() else { fail sql.Error.Decode }
-                let .Some(dq_q) = dq.queue_snapshot() else { fail sql.Error.Decode }
-                assert(write_store(store, .DispatchQueued(dq_id, dq_turn, dq_q), dq.version(), .None)?)
+                assert(persist_delivery_plan(store, dq)?)
                 assert(store.state.commit_delivery(move dq))
                 sub_rt_complete_turn(mut store, machine, child_a2, s_a2.id, "deployed", t0)?
 

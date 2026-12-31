@@ -229,11 +229,11 @@ fn load_turn_digests(
     exclude_rev: viz.contract.Revision,
     context_since: viz.contract.EntryPos = viz.contract.EntryPos { value: 0 },
 ) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
-    let project = "${target.project.value}"
-    let thread = "${target.thread.value}"
+    let pid = target.project.value
+    let tid = target.thread.value
     let exclude = exclude_rev.value
     let since = context_since.value
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE project=$project AND thread=$thread AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE project_id=$pid AND thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
     let digests: Vec<TurnDigest> = []
     let original_goal = ""
     let has_cur = false

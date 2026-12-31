@@ -152,6 +152,7 @@ priv struct QueueDecision {
     priv recovered: Option<Vec<viz.contract.RecoveredPrompt>> = .None
     priv updated_questions: Option<Vec<viz.contract.PendingQuestion>> = .None
     priv updated_watches: Option<Vec<viz.contract.WatchInfo>> = .None
+    priv planned_wakeups: Vec<WakeupItem> = []
     priv added_recovered: Vec<viz.contract.RecoveredPrompt> = []
     priv confirmed_queue: Option<viz.contract.QueueId> = .None
     priv halted_changes: Vec<(viz.contract.Target, bool)> = []
@@ -422,9 +423,15 @@ fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contra
 priv fn preview_cancelled_effects(
     s: State,
     cancelled_targets: [viz.contract.Target],
-) -> (Option<Vec<viz.contract.PendingQuestion>>, Option<Vec<viz.contract.WatchInfo>>) {
-    if cancelled_targets.is_empty() { return (.None, .None) }
-    let updated_watches = s.subscriptions.preview_watch_updates_for(cancelled_targets)
+    revision: viz.contract.Revision,
+    now: viz.contract.Timestamp,
+) -> (Option<Vec<viz.contract.PendingQuestion>>, Option<Vec<viz.contract.WatchInfo>>, Vec<WakeupItem>) {
+    if cancelled_targets.is_empty() { return (.None, .None, []) }
+    let events: Vec<(viz.contract.Target, viz.contract.Revision, viz.contract.WakeupTrigger, str, viz.contract.Timestamp)> = []
+    for t in cancelled_targets {
+        events.push((t, revision, .Cancelled, "Thread ${t.thread.value} cancelled", now))
+    }
+    let (updated_watches, planned_wakeups) = s.subscriptions.plan_child_events(s.snapshot.catalog, events.view_of())
     let cancels_q = for t in cancelled_targets {
         if s.questions.has_pending(t) { break true }
     } else {
@@ -440,10 +447,10 @@ priv fn preview_cancelled_effects(
     } else {
         .None
     }
-    (updated_questions, updated_watches)
+    (updated_questions, updated_watches, planned_wakeups)
 }
 
-fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operation) -> QueueDecision fails { viz.contract.Refusal } {
+fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operation, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
     let stopping_turns: Vec<viz.contract.Operation> = []
     let cancelled_turns: Vec<viz.contract.Operation> = []
@@ -517,7 +524,7 @@ fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operat
     }
     let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, true)
     let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(cmd.target, true)] } else { [] }
-    let (updated_questions, updated_watches) = preview_cancelled_effects(s, cancelled_targets.view_of())
+    let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
     QueueDecision {
         stopping_turns,
         cancelled_turns,
@@ -526,12 +533,13 @@ fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: viz.contract.Operat
         queue: if queue_changed { .Some(next_queue) } else { .None },
         updated_questions,
         updated_watches,
+        planned_wakeups,
         halted_changes,
         next_queue: s.next_queue,
     }
 }
 
-fn decide_stop_tree(s: State, cmd: viz.contract.Command) -> QueueDecision fails { viz.contract.Refusal } {
+fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
     let subtree = queue_subtree(s.snapshot.catalog, cmd.target)
     let next_catalog = s.snapshot.catalog.clone()
@@ -568,7 +576,7 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command) -> QueueDecision fails 
             queue_changed = true
         }
     }
-    let (updated_questions, updated_watches) = preview_cancelled_effects(s, cancelled_targets.view_of())
+    let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
     QueueDecision {
         stopping_turns,
         cancelled_turns,
@@ -576,6 +584,7 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command) -> QueueDecision fails 
         queue: if queue_changed { .Some(next_queue) } else { .None },
         updated_questions,
         updated_watches,
+        planned_wakeups,
         halted_changes,
         next_queue: s.next_queue,
     }

@@ -215,19 +215,23 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sy
 
 // Append events can be reconstructed by acceptance revision. A progress
 // change or a later creation requires the current replacement projection.
+pub fn next_response(cursor_opt: Option<viz.contract.Revision>, s: viz.contract.Snapshot) -> Response fails { Error } {
+    let .Some(cursor) = cursor_opt else { fail .OutOfOrder }
+    if cursor == s.revision { return .Idle }
+    if cursor > s.revision || s.revision.value - cursor.value > MAX_LAG { return .Snapshot(s.clone()) }
+    if s.turns.len() >= MAX_TURNS || !s.queue.is_empty() || !s.recovered.is_empty() || !s.questions.is_empty() || !s.tasks.is_empty() || !s.notices.is_empty() || !s.commands.is_empty() || !s.timers.is_empty() || !s.watches.is_empty() { return .Snapshot(s.clone()) }
+    for turn in s.turns {
+        if turn.revision == cursor.next() && turn.status == .Accepted && turn.id.session.value != 0 {
+            return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })
+        }
+    }
+    .Snapshot(s.clone())
+}
+
 pub fn Listener.next(l: Listener, id: PeerId, s: viz.contract.Snapshot) -> Response fails { Error } {
     for p in l.peers {
         if p.id != id { continue }
-        let .Some(cursor) = p.cursor else { fail .OutOfOrder }
-        if cursor == s.revision { return .Idle }
-        if cursor > s.revision || s.revision.value - cursor.value > MAX_LAG { return .Snapshot(s.clone()) }
-        if s.turns.len() >= MAX_TURNS || !s.queue.is_empty() || !s.recovered.is_empty() || !s.questions.is_empty() || !s.tasks.is_empty() || !s.notices.is_empty() || !s.commands.is_empty() || !s.timers.is_empty() || !s.watches.is_empty() { return .Snapshot(s.clone()) }
-        for turn in s.turns {
-            if turn.revision == cursor.next() && turn.status == .Accepted && turn.id.session.value != 0 {
-                return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })
-            }
-        }
-        return .Snapshot(s.clone())
+        return next_response(p.cursor, s)?
     }
     fail .Closed
 }

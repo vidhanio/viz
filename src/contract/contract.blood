@@ -45,6 +45,28 @@ pub struct Operation {
     pub sequence: u64
 }
 
+@derive(Copy, Eq, Ord, Hash)
+pub struct CommandHash {
+    pub bytes: [u8; 32]
+}
+
+pub fn CommandHash.to_vec(h: CommandHash) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        out.push(h.bytes[i])
+    }
+    out
+}
+
+pub fn CommandHash.from_bytes(raw: [u8]) -> Option<CommandHash> {
+    if raw.len != 32 { return .None }
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        bytes[i] = raw[i]
+    }
+    .Some(CommandHash { bytes })
+}
+
 @derive(Eq, bind.Pack)
 pub enum Intent {
     NewProject(str, str)
@@ -85,6 +107,12 @@ pub struct Command {
     pub machine: Machine
     pub target: Target
     pub intent: Intent
+}
+
+pub fn Command.hash(cmd: Command) -> CommandHash {
+    let b = std.bytes.Bytes.new()
+    b.with_vec { mut v => bind.Pack.pack(cmd, mut v.items) }
+    CommandHash { bytes: std.crypto.sha256(b.view_of()) }
 }
 
 @derive(Copy, Eq, Show, bind.Pack)

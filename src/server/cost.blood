@@ -59,6 +59,20 @@ pub fn CostAmount.from_f64(currency_raw: str, amount: f64) -> CostAmount fails {
     CostAmount.new(currency, parsed.normalize())?
 }
 
+pub fn CostAmount.parse_str(currency_raw: str, amount_raw: str) -> CostAmount fails { CostError } {
+    let currency = Currency.parse(currency_raw)?
+    let parsed = try {
+        decimal.Decimal.parse_exact(amount_raw)?
+    } catch {
+        _ => fail .Overflow
+    }
+    CostAmount.new(currency, parsed.normalize())?
+}
+
+pub fn CostAmount.amount_str(c: CostAmount) -> str {
+    c.amount.to_str()
+}
+
 /// A thread's usage report at a specific server revision.
 /// Missing cost is represented strictly as `.None`, never as `0.00`.
 @derive(Eq)

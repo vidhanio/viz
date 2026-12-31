@@ -1164,10 +1164,11 @@ priv fn Runtime.drive(
                 .Some(c) => (try viz.server.CostAmount.from_f64(c.currency, c.amount)).ok()
                 .None => .None
             }
-            let _ = r.store.state.record_usage(dest, viz.server.UsageReport {
+            let _ = r.record_usage(dest, viz.server.UsageReport {
                 revision: rev, input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost,
             }) catch {
                 viz.server.CostError.InvalidCurrency | viz.server.CostError.NegativeAmount | viz.server.CostError.Overflow => false
+                Error.Locked | Error.Interrupted | Error.Stale | Error.Storage | Error.Unavailable => false
             }
         }
         let bg = Worker.take_bg(mut workers[index])

@@ -8,56 +8,33 @@ pub enum Progress {
     Interrupted(str)
 }
 
-pub struct FireTimerEffect {
+pub struct FireTimerAction {
     pub timer_id: viz.contract.TimerId
     pub target: viz.contract.Target
     pub scheduled_at: viz.contract.Timestamp
     pub revision: viz.contract.Revision
     pub record_firing: bool
     pub next_entry: Option<viz.contract.TimerInfo>
+    priv next_timers: Vec<viz.contract.TimerInfo>
     pub new_turn: Option<viz.contract.Turn>
+    priv evicted: Option<viz.contract.Operation>
     pub next_queue: Option<Vec<viz.contract.QueueItem>>
     pub next_queue_id: u64
     pub clears_halted: bool
 }
 
-priv struct FireTimerAction {
-    priv timer_id: viz.contract.TimerId
-    priv target: viz.contract.Target
-    priv scheduled_at: viz.contract.Timestamp
-    priv revision: viz.contract.Revision
-    priv record_firing: bool
-    priv next_entry: Option<viz.contract.TimerInfo>
-    priv next_timers: Vec<viz.contract.TimerInfo>
-    priv new_turn: Option<viz.contract.Turn>
-    priv evicted: Option<viz.contract.Operation>
-    priv next_queue: Option<Vec<viz.contract.QueueItem>>
-    priv next_queue_id: u64
-    priv clears_halted: bool
-}
-
-pub struct DeliverWakeupEffect {
+pub struct DeliverWakeupAction {
     pub subscriber: viz.contract.Target
     pub revision: viz.contract.Revision
     pub keys: Vec<WakeupKey>
     pub new_turn: Option<viz.contract.Turn>
+    priv evicted: Option<viz.contract.Operation>
     pub next_queue: Option<Vec<viz.contract.QueueItem>>
     pub next_queue_id: u64
     pub clears_halted: bool
 }
 
-priv struct DeliverWakeupAction {
-    priv subscriber: viz.contract.Target
-    priv revision: viz.contract.Revision
-    priv keys: Vec<WakeupKey>
-    priv new_turn: Option<viz.contract.Turn>
-    priv evicted: Option<viz.contract.Operation>
-    priv next_queue: Option<Vec<viz.contract.QueueItem>>
-    priv next_queue_id: u64
-    priv clears_halted: bool
-}
-
-priv enum DeliveryAction {
+pub enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
     Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool, bool, viz.contract.Timestamp, Option<Vec<viz.contract.WatchInfo>>)
@@ -74,10 +51,19 @@ priv enum DeliveryAction {
 pub struct DeliveryPlan {
     priv version: Version
     priv action: DeliveryAction
+    priv planned_wakeups: Vec<WakeupItem> = []
 }
 
 pub fn DeliveryPlan.version(p: DeliveryPlan) -> u64 {
     p.version.number
+}
+
+pub fn DeliveryPlan.action_view(p: DeliveryPlan) -> view DeliveryAction from { p } {
+    p.action
+}
+
+pub fn DeliveryPlan.planned_wakeups_view(p: DeliveryPlan) -> [WakeupItem] from { p } {
+    p.planned_wakeups.view_of()
 }
 
 pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.contract.Command> {
@@ -94,96 +80,9 @@ pub fn DeliveryPlan.dispatched_turn(p: DeliveryPlan) -> Option<(viz.contract.Que
     }
 }
 
-pub fn DeliveryPlan.queue_snapshot(p: DeliveryPlan) -> Option<Vec<viz.contract.QueueItem>> {
-    match p.action {
-        .Advance(_, _, q, _, _, _, _) => q.clone()
-        .DispatchQueued(_, _, _, _, q) => .Some(q.clone())
-        .ResolveSteering(_, _, _, q) => .Some(q.clone())
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.halts_target(p: DeliveryPlan) -> bool {
-    match p.action {
-        .Advance(_, _, _, halts, _, _, _) => halts
-        _ => false
-    }
-}
-
-pub fn DeliveryPlan.cancels_thread_questions(p: DeliveryPlan) -> bool {
-    match p.action {
-        .Advance(_, _, _, _, cancels_q, _, _) => cancels_q
-        .CancelThreadQuestions(_) => true
-        _ => false
-    }
-}
-
 pub fn DeliveryPlan.asked_question(p: DeliveryPlan) -> Option<viz.contract.PendingQuestion> {
     match p.action {
         .AskQuestion(q, _, _) => .Some(q.clone())
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.next_question(p: DeliveryPlan) -> Option<u64> {
-    match p.action {
-        .AskQuestion(_, next_id, _) => .Some(next_id)
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.updated_watches(p: DeliveryPlan) -> Option<Vec<viz.contract.WatchInfo>> {
-    match p.action {
-        .Advance(_, _, _, _, _, _, ws) => ws.clone()
-        .AskQuestion(_, _, ws) => ws.clone()
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.withdrawn_question(p: DeliveryPlan) -> Option<(viz.contract.Target, viz.contract.QuestionId)> {
-    match p.action {
-        .WithdrawQuestion(target, id) => .Some((target, id))
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.confirmed_queue(p: DeliveryPlan) -> Option<viz.contract.QueueId> {
-    match p.action {
-        .DispatchQueued(_, qid, _, _, _) => .Some(qid)
-        .ResolveSteering(_, qid, .Confirmed, _) => .Some(qid)
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.fire_timer_effect(p: DeliveryPlan) -> Option<FireTimerEffect> {
-    match p.action {
-        .FireTimer(act) => .Some(FireTimerEffect {
-            timer_id: act.timer_id,
-            target: act.target,
-            scheduled_at: act.scheduled_at,
-            revision: act.revision,
-            record_firing: act.record_firing,
-            next_entry: act.next_entry.clone(),
-            new_turn: act.new_turn.clone(),
-            next_queue: act.next_queue.clone(),
-            next_queue_id: act.next_queue_id,
-            clears_halted: act.clears_halted,
-        })
-        _ => .None
-    }
-}
-
-pub fn DeliveryPlan.deliver_wakeup_effect(p: DeliveryPlan) -> Option<DeliverWakeupEffect> {
-    match p.action {
-        .DeliverWakeup(act) => .Some(DeliverWakeupEffect {
-            subscriber: act.subscriber,
-            revision: act.revision,
-            keys: act.keys.clone(),
-            new_turn: act.new_turn.clone(),
-            next_queue: act.next_queue.clone(),
-            next_queue_id: act.next_queue_id,
-            clears_halted: act.clears_halted,
-        })
         _ => .None
     }
 }
@@ -203,6 +102,22 @@ pub fn State.plan_attempt(s: State, id: viz.contract.Operation) -> DeliveryPlan 
 pub fn State.plan_finish(s: State, done: Finished) -> DeliveryPlan fails { NotFound } {
     s.check_owner(done)?
     DeliveryPlan { version: read_version(s), action: .Finish(done) }
+}
+
+priv fn terminal_wakeup_info(target: viz.contract.Target, change: Progress) -> Option<(viz.contract.WakeupTrigger, str)> {
+    match change {
+        .Completed => .Some((.Completed, "Thread ${target.thread.value} completed"))
+        .Cancelled => .Some((.Cancelled, "Thread ${target.thread.value} cancelled"))
+        .Interrupted(reason) => {
+            let summary = if reason.is_empty() {
+                "Thread ${target.thread.value} interrupted"
+            } else {
+                "Thread ${target.thread.value} interrupted: $reason"
+            }
+            .Some((.Interrupted, summary))
+        }
+        _ => .None
+    }
 }
 
 pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) -> DeliveryPlan fails { NotFound } {
@@ -230,7 +145,9 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
     let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
     let halts = false
     let cancels_q = false
-    if change is .Completed | .Cancelled | .Interrupted(_) {
+    let updated_watches: Option<Vec<viz.contract.WatchInfo>> = .None
+    let planned_wakeups: Vec<WakeupItem> = []
+    if terminal_wakeup_info(owner.target, change) is .Some((trig, summary)) {
         cancels_q = s.questions.has_pending(owner.target)
         let updated = s.snapshot.queue.clone()
         let changed = false
@@ -251,13 +168,22 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
         if (change is .Cancelled || halted_waiting) && !s.thread_halted(owner.target) {
             halts = true
         }
+        let (ws, wakes) = s.subscriptions.plan_child_event(
+            s.snapshot.catalog,
+            owner.target,
+            s.snapshot.revision.next(),
+            trig,
+            summary,
+            now,
+        )
+        updated_watches = ws
+        planned_wakeups = wakes
     }
-    let updated_watches: Option<Vec<viz.contract.WatchInfo>> = if change is .Completed | .Cancelled | .Interrupted(_) {
-        s.subscriptions.preview_watch_updates(owner.target)
-    } else {
-        .None
+    DeliveryPlan {
+        version: read_version(s),
+        action: .Advance(owner, change.clone(), next_queue, halts, cancels_q, now, updated_watches),
+        planned_wakeups,
     }
-    DeliveryPlan { version: read_version(s), action: .Advance(owner, change.clone(), next_queue, halts, cancels_q, now, updated_watches) }
 }
 
 priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
@@ -274,7 +200,7 @@ priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
 
 /// Plans atomic delivery of the next coalesced pending wakeup for a non-paused subscriber.
 pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> DeliveryPlan fails { NotFound } {
-    let .Some(pw) = s.subscriptions.peek_next_wakeup() else { fail NotFound {} }
+    let .Some(pw) = s.subscriptions.peek_next_wakeup(s.snapshot.catalog) else { fail NotFound {} }
     let subscriber = pw.subscriber
     let keys: Vec<WakeupKey> = []
     for item in pw.items { keys.push(item.key) }
@@ -351,41 +277,21 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         }
         .Advance(owner, change, next_queue, halts, cancels_q, now, _) => {
             let started = false
-            let terminal = false
-            let wakeup_trigger: Option<viz.contract.WakeupTrigger> = .None
-            let wakeup_summary = ""
+            let wakeup = terminal_wakeup_info(owner.target, change)
+            let terminal = wakeup.is_some()
             for turn in mut s.snapshot.turns {
                 if turn.id != owner.id { continue }
                 match move change {
                     .Started => {
-                        if turn.status == .Accepted {
-                            turn.status = .Running
-                        }
+                        if turn.status == .Accepted { turn.status = .Running }
                         started = true
                     }
                     .Chunk(text) => turn.output.push(text)
-                    .Completed => {
-                        turn.status = .Completed
-                        terminal = true
-                        wakeup_trigger = .Some(.Completed)
-                        wakeup_summary = "Thread ${owner.target.thread.value} completed"
-                    }
-                    .Cancelled => {
-                        turn.status = .Cancelled
-                        terminal = true
-                        wakeup_trigger = .Some(.Cancelled)
-                        wakeup_summary = "Thread ${owner.target.thread.value} cancelled"
-                    }
+                    .Completed => turn.status = .Completed
+                    .Cancelled => turn.status = .Cancelled
                     .Interrupted(reason) => {
                         turn.status = .Interrupted
-                        wakeup_summary = if reason.is_empty() {
-                            "Thread ${owner.target.thread.value} interrupted"
-                        } else {
-                            "Thread ${owner.target.thread.value} interrupted: $reason"
-                        }
                         turn.diagnostic = move reason
-                        terminal = true
-                        wakeup_trigger = .Some(.Interrupted)
                     }
                 }
                 break
@@ -409,8 +315,8 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             if terminal {
                 s.set_active_selection(owner.target, false)
                 let _ = s.pending.remove(owner.id)
-                if wakeup_trigger is .Some(trig) {
-                    s.subscriptions.commit_child_event(owner.target, s.snapshot.revision, trig, wakeup_summary, now)
+                if wakeup is .Some((trig, summary)) {
+                    let _ = s.subscriptions.record_child_event(s.snapshot.catalog, owner.target, s.snapshot.revision, trig, summary, now)
                     s.snapshot.watches = s.subscriptions.watch_infos()
                 }
             }
@@ -452,7 +358,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.questions.insert_planned(move q, next_id)
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
-            s.subscriptions.commit_child_event(q_target, s.snapshot.revision, .Question, "Thread ${q_target.thread.value} asked question #${q_id.value}", q_at)
+            let _ = s.subscriptions.record_child_event(s.snapshot.catalog, q_target, s.snapshot.revision, .Question, "Thread ${q_target.thread.value} asked question #${q_id.value}", q_at)
             s.snapshot.watches = s.subscriptions.watch_infos()
             s.version += 1
         }
@@ -501,7 +407,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .DeliverWakeup(act) => {
-            let _ = s.subscriptions.drain_wakeups_for(act.subscriber)
+            let _ = s.subscriptions.drain_wakeups_for(s.snapshot.catalog, act.subscriber)
             s.snapshot.revision = act.revision
             s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
             if act.clears_halted {

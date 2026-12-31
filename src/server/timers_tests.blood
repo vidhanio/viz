@@ -117,7 +117,7 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
         .None,
         viz.contract.Timestamp { value: 500 },
     )?
-    let .Some(eff1) = plan1.fire_timer_effect() else { assert(false); return }
+    let .FireTimer(eff1) = plan1.action_view() else { assert(false); return }
     assert(eff1.new_turn.is_some())
     assert(eff1.next_queue.is_none())
     assert(s.commit_delivery(move plan1))
@@ -132,7 +132,7 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
         .None,
         viz.contract.Timestamp { value: 501 },
     )?
-    let .Some(eff2) = plan2.fire_timer_effect() else { assert(false); return }
+    let .FireTimer(eff2) = plan2.action_view() else { assert(false); return }
     assert(eff2.new_turn.is_none())
     assert(eff2.next_queue.is_some())
     assert(s.commit_delivery(move plan2))
@@ -166,7 +166,7 @@ test "plan_fire_timer skips delivery on halted thread without clearing halted or
         .None,
         viz.contract.Timestamp { value: 500 },
     )?
-    let .Some(eff) = plan.fire_timer_effect() else { assert false; return }
+    let .FireTimer(eff) = plan.action_view() else { assert false; return }
     assert(eff.new_turn.is_none())
     assert(eff.next_queue.is_none())
     assert(!eff.clears_halted)

@@ -111,6 +111,20 @@ pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCata
     r.store.state.set_agent_catalog(catalog)
 }
 
+pub fn Runtime.record_usage(
+    mut r: Runtime,
+    target: viz.contract.Target,
+    move report: viz.server.UsageReport,
+) -> bool needs { sql.Db } fails { viz.server.CostError, Error } {
+    if r.stopped { fail Error.Interrupted }
+    if !r.store.state.snapshot_view().catalog.has_thread(target) { return false }
+    let applied = r.store.state.record_usage(target, report.clone())?
+    if applied {
+        let .Ok(_) = try persist_thread_usage(target, report) else { fail Error.Storage }
+    }
+    applied
+}
+
 pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.transport.PeerId> {
     r.listener.connections()
 }
@@ -161,10 +175,11 @@ pub fn Runtime.tick_timers_with_targets(
                 if !r.store.timers.cancel(fire_plan.key.timer) { break }
                 continue
             }
-            let .Some(eff) = plan.fire_timer_effect() else { fail .Unavailable }
-            let target = eff.target
-            let timer_id = eff.timer_id
-            r.commit_write(.FireTimer(eff), move plan)?
+            let (target, timer_id) = match plan.action_view() {
+                .FireTimer(act) => (act.target, act.timer_id)
+                _ => fail .Unavailable
+            }
+            r.commit_plan(move plan)?
             let did_fire = fire_plan.should_fire
             r.store.timers.commit_fire_plan(fire_plan)
             if did_fire { fired.push((target, timer_id)) }
@@ -191,9 +206,11 @@ pub fn Runtime.drain_wakeups_with_targets(
     let targets: Vec<viz.contract.Target> = []
     loop {
         let .Ok(plan) = try r.store.state.plan_deliver_wakeup(now) else { break }
-        let .Some(eff) = plan.deliver_wakeup_effect() else { fail .Unavailable }
-        let subscriber = eff.subscriber
-        r.commit_write(.DeliverWakeup(eff), move plan)?
+        let subscriber = match plan.action_view() {
+            .DeliverWakeup(act) => act.subscriber
+            _ => fail .Unavailable
+        }
+        r.commit_plan(move plan)?
         targets.push(subscriber)
     }
     (targets.len(), targets)
@@ -229,15 +246,15 @@ pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
     r.store.state.attempted(id)
 }
 
-priv fn Runtime.commit_write(
+priv fn Runtime.commit_plan(
     mut r: Runtime,
-    write: Write,
     move plan: viz.server.DeliveryPlan,
+    binding: Option<Binding> = .None,
 ) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let changed = try {
-        write_store(r.store, write, plan.version(), .None)?
+        persist_delivery_plan(r.store, plan, binding)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -248,63 +265,49 @@ priv fn Runtime.commit_write(
     r.stopped = false
 }
 
-priv fn Runtime.delivery(mut r: Runtime, target: viz.contract.Target, id: viz.contract.Operation, stage: DeliveryStage, body: str, binding: Option<Binding>, move plan: viz.server.DeliveryPlan) needs { sql.Db } fails { Error } {
-    let write = Write.Delivery(
-        target, id, stage, body.clone(), binding.clone(),
-        plan.queue_snapshot(), plan.halts_target(), plan.cancels_thread_questions(), plan.updated_watches(),
-    )
-    r.commit_write(write, move plan)?
-}
-
 pub fn Runtime.ask_question(mut r: Runtime, target: viz.contract.Target, kind: viz.contract.QuestionKind, now: viz.contract.Timestamp) -> viz.contract.QuestionId needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_ask_question(target, kind, now) else { fail .Unavailable }
     let .Some(q) = plan.asked_question() else { fail .Unavailable }
-    let .Some(next_q) = plan.next_question() else { fail .Unavailable }
     let qid = q.id
-    let write = Write.AskQuestion(q, next_q, plan.updated_watches())
-    r.commit_write(write, move plan)?
+    r.commit_plan(move plan)?
     qid
 }
 
 pub fn Runtime.withdraw_question(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QuestionId) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_withdraw_question(target, id) else { return }
-    r.commit_write(.WithdrawQuestion(target, id), move plan)?
+    r.commit_plan(move plan)?
 }
 
 pub fn Runtime.cancel_all_pending_questions(mut r: Runtime) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_cancel_all_pending_questions() else { return }
-    r.commit_write(.CancelAllPendingQuestions, move plan)?
+    r.commit_plan(move plan)?
 }
 
 pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_dispatch_queued(target, id, now) else { fail .Unavailable }
-    let .Some((qid, turn)) = plan.dispatched_turn() else { fail .Unavailable }
-    let .Some(next_queue) = plan.queue_snapshot() else { fail .Unavailable }
-    r.commit_write(.DispatchQueued(qid, turn, next_queue), move plan)?
+    r.commit_plan(move plan)?
 }
 
 pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, outcome: viz.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_resolve_steering(target, id, outcome, note) else { fail .Unavailable }
-    let .Some(next_queue) = plan.queue_snapshot() else { fail .Unavailable }
-    let confirmed = plan.confirmed_queue()
-    r.commit_write(.ResolveSteering(confirmed, next_queue), move plan)?
+    r.commit_plan(move plan)?
 }
 
 pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_attempt(id) else { fail .Unavailable }
     let .Some(work) = plan.command() else { fail .Unavailable }
-    r.delivery(work.target, id, .Attempted, "", .None, move plan)?
+    r.commit_plan(move plan)?
     work
 }
 
 pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_finish(done) else { fail .Unavailable }
-    r.delivery(done.target, done.id, .Completed, "", .None, move plan)?
+    r.commit_plan(move plan)?
 }
 
 priv fn handle_put_blob(
@@ -359,32 +362,27 @@ priv fn handle_cleanup_blobs(
     .BlobsCleaned { removed: removed_digests.len(), retained }
 }
 
-// Pump a single peer without waiting for input or buffering output.
-// Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
-    if r.stopped { fail .Interrupted }
-    errdefer r.listener.drop_peer(id)
-    let .Some(req) = r.listener.read(id)? else { return false }
-    let response: viz.transport.Response = match req {
+/// Authoritative request dispatcher shared by Unix socket peers (`Runtime.step`) and framed harnesses.
+pub fn Runtime.handle_request(
+    mut r: Runtime,
+    req: viz.transport.Request,
+    now: viz.contract.Timestamp,
+    cursor: Option<viz.contract.Revision> = .None,
+    fault: Fault = .None,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    if r.stopped { fail Error.Interrupted }
+    match req {
         .Hello(version) => {
-            if version != viz.transport.VERSION {
-                r.listener.write(id, .Incompatible)?
-                fail viz.transport.Error.Incompatible
-            }
+            if version != viz.transport.VERSION { return .Incompatible }
             .Welcome(r.snapshot_view().machine, r.store.instance)
         }
         .Read(q) => {
-            if !r.store.state.allows(q) {
-                r.listener.write(id, .Limit)?
-                return true
-            }
-            let .Ok(page) = try read_history(r.snapshot_view(), q) else {
-                fail .Storage
-            }
+            if !r.store.state.allows(q) { return .Limit }
+            let .Ok(page) = try read_history(r.snapshot_view(), q) else { fail Error.Storage }
             .Page(page)
         }
         .Subscribe => .Snapshot(r.snapshot())
-        .Next => r.listener.next(id, r.snapshot_view())?
+        .Next => viz.transport.next_response(cursor, r.snapshot_view())?
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
@@ -392,18 +390,17 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
             let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
             let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
             let .Ok(proposal) = try prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok) else {
-                r.listener.write(id, .Limit)?
-                return true
+                return .Limit
             }
             r.stopped = true
             let effects = try {
                 submit_with_effects(mut r.store, move proposal, fault)?
             } catch {
-                Error.Interrupted => fail .Interrupted
-                Error.Stale => fail .Stale
-                _ => fail .Storage
+                Error.Interrupted => fail Error.Interrupted
+                Error.Stale => fail Error.Stale
+                _ => fail Error.Storage
             }
-            if fault == .BeforeReply { fail .Interrupted }
+            if fault == .BeforeReply { fail Error.Interrupted }
             if effects.answered is .Some((qid, val)) {
                 r.pending_answers.push((effects.reply.command.target, qid, val))
             }
@@ -417,6 +414,22 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
             .Reply(effects.reply)
         }
     }
+}
+
+// Pump a single peer without waiting for input or buffering output.
+// Any framing or write failure retires that peer only.
+pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, fault: Fault = .None) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+    if r.stopped { fail .Interrupted }
+    errdefer r.listener.drop_peer(id)
+    let .Some(req) = r.listener.read(id)? else { return false }
+    let response = match req {
+        .Next => r.listener.next(id, r.snapshot_view())?
+        other => r.handle_request(other, now, .None, fault)?
+    }
+    if response == .Incompatible {
+        r.listener.write(id, .Incompatible)?
+        fail viz.transport.Error.Incompatible
+    }
     r.listener.write(id, response)?
     true
 }
@@ -427,14 +440,7 @@ pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.
 
 fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: Option<Binding>, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_advance(owner, change, now) else { fail .Unavailable }
-    let (stage, body) = match change {
-        .Started => (DeliveryStage.Started, "")
-        .Chunk(text) => (DeliveryStage.Chunk, text.clone())
-        .Completed => (DeliveryStage.Done, "")
-        .Cancelled => (DeliveryStage.Cancelled, "")
-        .Interrupted(reason) => (DeliveryStage.Interrupted, reason.clone())
-    }
-    r.delivery(owner.target, owner.id, stage, body, binding, move plan)?
+    r.commit_plan(move plan, binding)?
 }
 
 priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {

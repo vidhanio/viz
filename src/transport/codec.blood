@@ -330,6 +330,14 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
     b
 }
 
+pub fn encode_request(move req: Request) -> Vec<u8> fails { Error } {
+    std.bytes.Bytes.into_vec(encode(.Ask(move req))?)
+}
+
+pub fn encode_response(move res: Response) -> Vec<u8> fails { Error } {
+    std.bytes.Bytes.into_vec(encode(.Answer(move res))?)
+}
+
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
     let r = try { bind.reader_with_limit(bytes, MAX_FRAME)? } catch {
         bind.TooLarge { .. } => fail .Limit
