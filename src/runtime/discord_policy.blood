@@ -1,0 +1,392 @@
+/// Discord connector policy, secret references, redaction, and bot-chain guard.
+///
+/// Enforces parse-don't-validate secret references, owner/user/channel/DM access control
+/// (immune to untrusted quoted history), bounded bot-to-bot reply chains, and outbound
+/// secret scrubbing.
+namespace viz.runtime
+
+/// Replacement marker substituted for any registered secret in outbound text and logs.
+pub const DISCORD_REDACTED_MARKER: str = "[REDACTED]"
+
+/// Default cap on remembered inbound `MessageId`s for gateway replay deduplication.
+pub const DISCORD_DEFAULT_MAX_SEEN_MESSAGES: u64 = 4096u64
+
+/// Maximum length of a `SecretRef` environment variable name.
+pub const DISCORD_MAX_SECRET_REF_LEN: u64 = 128u64
+
+/// Structured connector errors. Never carries raw bot tokens or secret values.
+@derive(Eq, Show)
+pub enum DiscordConnectorError {
+    InvalidSecretRef(str)
+    SecretUnavailable(str)
+    InvalidToken
+    InvalidConfig(str)
+    NotConnected
+    Protocol(discord.Error)
+}
+
+/// Named reference to an external secret (e.g. an environment variable).
+/// Connector configuration stores only this reference name, never the raw credential.
+@derive(Eq, Ord, Hash, Show)
+pub struct SecretRef {
+    pub env_var: str
+}
+
+/// Parses and validates an ASCII environment variable reference (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn SecretRef.parse(raw: str) -> SecretRef fails { DiscordConnectorError } {
+    if raw.is_empty() || raw.len() > DISCORD_MAX_SECRET_REF_LEN {
+        fail .InvalidSecretRef("secret reference must be 1..=$DISCORD_MAX_SECRET_REF_LEN ASCII bytes")
+    }
+    let first = raw.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail .InvalidSecretRef("secret reference must start with an ASCII letter or '_'")
+    }
+    for i in 1u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .InvalidSecretRef("secret reference contains invalid character")
+        }
+    }
+    SecretRef { env_var: raw.clone() }
+}
+
+/// Pure on-demand secret store resolving `SecretRef`s without exposing values in `Show`.
+pub struct SecretProvider {
+    priv entries: Map<str, std.Redacted<str>> = Map.new<str, std.Redacted<str>>()
+}
+
+impl std.Show for SecretProvider {
+    fn show(p: Self, mut out: str) {
+        out.push("SecretProvider { count: ${p.entries.len()} }")
+    }
+}
+
+pub fn SecretProvider.new() -> SecretProvider { SecretProvider {} }
+
+/// Populates a `SecretProvider` snapshot from the process environment for the named refs.
+pub fn SecretProvider.from_env(refs: [SecretRef]) -> SecretProvider needs { std.sys.Env } {
+    let provider = SecretProvider.new()
+    for r in refs {
+        if std.sys.Env.var_non_empty(r.env_var) is .Some(val) {
+            provider.set(r, val)
+        }
+    }
+    provider
+}
+
+/// Sets or replaces a secret value; an empty string clears the entry.
+pub fn SecretProvider.set(mut p: SecretProvider, key: SecretRef, value: str) {
+    if value.is_empty() {
+        let _ = p.entries.remove(key.env_var)
+        return
+    }
+    p.entries.insert(key.env_var.clone(), std.Redacted.new<str>(value.clone()))
+}
+
+/// Removes a secret by reference, returning `true` if one was present.
+pub fn SecretProvider.remove(mut p: SecretProvider, key: SecretRef) -> bool {
+    p.entries.remove(key.env_var).is_some()
+}
+
+/// Returns whether a non-empty secret currently exists for `key`.
+pub fn SecretProvider.contains(p: SecretProvider, key: SecretRef) -> bool {
+    p.entries.contains(key.env_var)
+}
+
+/// Resolves a secret on demand, returning `.None` if absent or revoked.
+pub fn SecretProvider.lookup(p: SecretProvider, key: SecretRef) -> Option<std.Redacted<str>> {
+    if p.entries.get_view(key.env_var) is .Some(val) {
+        return .Some(std.Redacted.new<str>(val.expose().to_owned()))
+    }
+    .None
+}
+
+/// Resolves and validates a `discord.BotToken` from `key`, returning `.None` if removed.
+pub fn SecretProvider.resolve_token(
+    p: SecretProvider,
+    key: SecretRef,
+) -> Option<discord.BotToken> fails { DiscordConnectorError } {
+    let .Some(secret) = p.lookup(key) else { return .None }
+    let token = discord.BotToken.parse(secret.expose().to_owned()) catch {
+        discord.InvalidToken {} => fail .InvalidToken
+    }
+    .Some(token)
+}
+
+/// Registers every currently stored secret value into `redactor`.
+pub fn SecretProvider.register_all(p: SecretProvider, mut redactor: SecretRedactor) {
+    for k in p.entries.keys_view() {
+        if p.entries.get_view(k) is .Some(val) {
+            redactor.register(val.expose().to_owned())
+        }
+    }
+}
+
+/// Outbound secret scrubber keeping registered secret values redacted in `Show`.
+pub struct SecretRedactor {
+    priv values: Vec<std.Redacted<str>> = []
+}
+
+impl std.Show for SecretRedactor {
+    fn show(r: Self, mut out: str) {
+        out.push("SecretRedactor { count: ${r.values.len()} }")
+    }
+}
+
+pub fn SecretRedactor.new() -> SecretRedactor { SecretRedactor {} }
+
+pub fn SecretRedactor.len(r: SecretRedactor) -> u64 { r.values.len() }
+
+/// Registers a raw secret string for outbound scrubbing (longest-first ordering).
+pub fn SecretRedactor.register(mut r: SecretRedactor, secret: str) {
+    if secret.is_empty() { return }
+    for existing in r.values {
+        if existing.eq_str(secret) { return }
+    }
+    r.values.push(std.Redacted.new<str>(secret.clone()))
+    // Keep longer secrets first so overlapping prefixes never leave trailing fragments.
+    let n = r.values.len()
+    let i = n - 1
+    while i > 0 {
+        if r.values[i].expose().len() > r.values[i - 1].expose().len() {
+            let tmp = std.Redacted.new<str>(r.values[i].expose().to_owned())
+            r.values[i] = std.Redacted.new<str>(r.values[i - 1].expose().to_owned())
+            r.values[i - 1] = tmp
+            i -= 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn SecretRedactor.register_redacted(mut r: SecretRedactor, secret: std.Redacted<str>) {
+    r.register(secret.expose().to_owned())
+}
+
+/// Registers both `"Bot <token>"` and the raw token string for scrubbing.
+pub fn SecretRedactor.register_token(mut r: SecretRedactor, token: discord.BotToken) {
+    r.register_redacted(token.authorization())
+    r.register(token.expose().to_owned())
+}
+
+/// Replaces all registered secret values in `text` with `DISCORD_REDACTED_MARKER`.
+pub fn SecretRedactor.scrub(r: SecretRedactor, text: str) -> str {
+    let out = text.clone()
+    for secret in r.values {
+        let needle = secret.expose()
+        if !needle.is_empty() && out.contains(needle) {
+            out = out.replace(needle, DISCORD_REDACTED_MARKER)
+        }
+    }
+    out
+}
+
+/// Scrubs any registered secret values from `text` prior to transmission or logging.
+pub fn scrub_secrets(text: str, redactor: SecretRedactor) -> str {
+    redactor.scrub(text)
+}
+
+priv fn dc_scrub_bytes(redactor: SecretRedactor, bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.is_empty() || redactor.len() == 0 { return bytes.clone() }
+    if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
+        return std.bytes.of_str(redactor.scrub(text))
+    }
+    let current = bytes.clone()
+    let marker: [u8] = DISCORD_REDACTED_MARKER
+    for secret in redactor.values {
+        let needle_str = secret.expose().to_owned()
+        let needle: [u8] = needle_str
+        if needle.is_empty() || current.len() < needle.len() { continue }
+        current = dc_replace_byte_seq(current.view_of(), needle, marker)
+    }
+    current
+}
+
+priv fn dc_replace_byte_seq(haystack: [u8], needle: [u8], replacement: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(haystack.len())
+    let i = 0u64
+    while i < haystack.len() {
+        if i + needle.len() <= haystack.len() && dc_bytes_match_at(haystack, i, needle) {
+            for b in replacement { out.push(b) }
+            i += needle.len()
+        } else {
+            out.push(haystack[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn dc_bytes_match_at(haystack: [u8], at: u64, needle: [u8]) -> bool {
+    for j in 0u64..needle.len() {
+        if haystack[at + j] != needle[j] { return false }
+    }
+    true
+}
+
+fn dc_scrub_file_upload(redactor: SecretRedactor, upload: discord.FileUpload) -> discord.FileUpload {
+    discord.FileUpload {
+        filename: redactor.scrub(upload.filename)
+        content_type: upload.content_type.clone()
+        bytes: dc_scrub_bytes(redactor, upload.bytes)
+    }
+}
+
+/// Exhaustive Discord connector actions authorized by `DiscordAccessPolicy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DiscordAction {
+    Send
+    Reply
+    ReadHistory
+    React
+    UploadFile
+    Admin
+}
+
+/// Structured reason why an access policy check refused an action or inbound trigger.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDenial {
+    UnauthorizedUser
+    OwnerRequired
+    DisallowedChannel
+    DirectMessagesDisabled
+    BotLoopBlocked
+    SelfAuthored
+}
+
+/// Result of evaluating a Discord action against `DiscordAccessPolicy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDecision {
+    Allowed
+    Denied(AccessDenial)
+}
+
+pub fn AccessDecision.is_allowed(d: AccessDecision) -> bool { d == .Allowed }
+
+/// Access rules for owners, allowed users, allowed channels, DMs, and bot reply depth.
+///
+/// Authorization checks only server-verified actor and channel identity. Untrusted
+/// quoted history, replied-to message authors, or mentions inside message content can
+/// never authorize or escalate privileges.
+@derive(Eq, Show)
+pub struct DiscordAccessPolicy {
+    pub owners: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_users: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_channels: Set<discord.ChannelId> = Set.new<discord.ChannelId>()
+    pub allow_dm: bool = false
+    pub max_bot_hops: u64 = 2u64
+}
+
+pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user)
+}
+
+pub fn DiscordAccessPolicy.is_allowed_user(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user) || p.allowed_users.contains(user)
+}
+
+/// Checks whether `channel` (guild channel or DM) is permitted by `p`.
+pub fn DiscordAccessPolicy.allows_channel(
+    p: DiscordAccessPolicy,
+    channel: discord.ChannelId,
+    is_dm: bool,
+) -> AccessDecision {
+    if is_dm {
+        if p.allow_dm { return .Allowed }
+        return .Denied(.DirectMessagesDisabled)
+    }
+    if p.allowed_channels.contains(channel) { .Allowed } else { .Denied(.DisallowedChannel) }
+}
+
+/// Authorizes `actor` performing `action` in `channel` (`is_dm` differentiates DMs from guild channels).
+pub fn DiscordAccessPolicy.authorize(
+    p: DiscordAccessPolicy,
+    actor: discord.UserId,
+    channel: discord.ChannelId,
+    is_dm: bool,
+    action: DiscordAction,
+) -> AccessDecision {
+    let ch_dec = p.allows_channel(channel, is_dm)
+    if !ch_dec.is_allowed() { return ch_dec }
+    if !p.is_allowed_user(actor) { return .Denied(.UnauthorizedUser) }
+    if action == .Admin && !p.is_owner(actor) { return .Denied(.OwnerRequired) }
+    .Allowed
+}
+
+/// Authorizes an inbound `discord.Message` for `action` strictly from `msg.author.id` and
+/// `msg.channel_id`/`msg.guild_id`, never trusting `msg.content`, `msg.mentions`, or `msg.reply_to`.
+pub fn DiscordAccessPolicy.authorize_message(
+    p: DiscordAccessPolicy,
+    msg: discord.Message,
+    action: DiscordAction,
+) -> AccessDecision {
+    p.authorize(msg.author.id, msg.channel_id, msg.guild_id.is_none(), action)
+}
+
+/// Connector configuration; stores only `SecretRef` names, never raw credentials.
+@derive(Eq, Show)
+pub struct DiscordConnectorConfig {
+    pub token_secret: SecretRef
+    pub extra_secrets: Vec<SecretRef> = []
+    pub api_base: str = discord.DEFAULT_API_BASE
+    pub gateway_url: str = discord.DEFAULT_GATEWAY_URL
+    pub intents: discord.Intents = discord.Intents.default_bot()
+    pub policy: DiscordAccessPolicy = DiscordAccessPolicy {}
+    pub buckets: discord.BucketConfig = discord.BucketConfig {}
+    pub max_seen_messages: u64 = DISCORD_DEFAULT_MAX_SEEN_MESSAGES
+}
+
+/// Formats historical Discord messages as neutralized, scrubbed Markdown quotes so untrusted
+/// channel history cannot spoof pings, break code fences, or leak secrets.
+pub fn format_untrusted_history(messages: [discord.Message], redactor: SecretRedactor) -> str {
+    let parts: Vec<str> = []
+    for msg in messages {
+        let safe_body = redactor.scrub(msg.content)
+        parts.push(discord.quote_untrusted(msg.author.display_name(), safe_body))
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Tracks consecutive bot-authored messages per channel without human participation.
+/// Blocks further bot replies once `max_bot_hops` is reached and resets on any human post.
+@derive(Eq, Show)
+pub struct BotChainGuard {
+    priv max_bot_hops: u64
+    priv consecutive: Map<discord.ChannelId, u64> = Map.new<discord.ChannelId, u64>()
+}
+
+pub fn BotChainGuard.new(max_bot_hops: u64) -> BotChainGuard {
+    BotChainGuard { max_bot_hops }
+}
+
+pub fn BotChainGuard.max_hops(g: BotChainGuard) -> u64 { g.max_bot_hops }
+
+pub fn BotChainGuard.hops_in(g: BotChainGuard, channel: discord.ChannelId) -> u64 {
+    g.consecutive.lookup(channel) ?? 0u64
+}
+
+/// Whether another bot reply is currently allowed in `channel`.
+pub fn BotChainGuard.can_bot_reply(g: BotChainGuard, channel: discord.ChannelId) -> bool {
+    g.hops_in(channel) < g.max_bot_hops
+}
+
+/// Resets the consecutive bot counter for `channel` when any human user posts.
+pub fn BotChainGuard.record_human(mut g: BotChainGuard, channel: discord.ChannelId) {
+    let _ = g.consecutive.remove(channel)
+}
+
+/// Records one observed bot-authored message in `channel` and returns the new streak count.
+pub fn BotChainGuard.observe_bot_message(mut g: BotChainGuard, channel: discord.ChannelId) -> u64 {
+    let next = g.hops_in(channel).saturating_add(1)
+    g.consecutive.insert(channel, next)
+    next
+}
+
+/// Attempts to consume one bot reply hop in `channel`; returns `false` if the bound is reached.
+pub fn BotChainGuard.try_record_bot_reply(mut g: BotChainGuard, channel: discord.ChannelId) -> bool {
+    if !g.can_bot_reply(channel) { return false }
+    let _ = g.observe_bot_message(channel)
+    true
+}

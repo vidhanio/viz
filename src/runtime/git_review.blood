@@ -1,0 +1,332 @@
+namespace viz.runtime
+
+// Pure ReviewSession generation fencing, line quoting, and per-turn authorship classification.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ReviewGen {
+    pub value: u64
+}
+
+pub fn ReviewGen.next(g: ReviewGen) -> ReviewGen {
+    ReviewGen { value: g.value + 1u64 }
+}
+
+@derive(Eq)
+pub enum DiffScope {
+    WorkingTree
+    Staged
+    Unstaged
+    Commit(str)
+    BranchRange { base: str, head: str }
+    TurnSnapshot { turn_op: viz.contract.Operation }
+}
+
+@derive(Copy, Eq)
+pub enum Authorship {
+    ProvenTurn(viz.contract.Operation)
+    SharedWorkingTree
+}
+
+@derive(Eq, Show)
+pub struct QuotedChange {
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub excerpt: str
+}
+
+pub fn QuotedChange.format_prompt(q: QuotedChange) -> str {
+    let header = if q.start_line == q.end_line {
+        "`${q.path}:L${q.start_line}`"
+    } else {
+        "`${q.path}:L${q.start_line}-L${q.end_line}`"
+    }
+    "${header}\n```diff\n${q.excerpt}\n```"
+}
+
+// -----------------------------------------------------------------------------
+// Quote builder for changed lines
+// -----------------------------------------------------------------------------
+
+priv fn parse_hunk_start(token: str) -> Option<u64> {
+    if token.len() < 2u64 { return .None }
+    let body = token[1u64..token.len()]
+    let num_str = match (try body.find(",")) {
+        .Ok(idx) => body[0u64..idx]
+        .Err(_) => body
+    }
+    try { .Some(std.num.parse_u64(num_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_hunk_header(line: str) -> Option<(u64, u64)> {
+    if !line.starts_with("@@ ") { return .None }
+    let parts = line.split(" ")
+    if parts.len() < 3u64 { return .None }
+    let .Some(old_start) = parse_hunk_start(parts[1]) else { return .None }
+    let .Some(new_start) = parse_hunk_start(parts[2]) else { return .None }
+    .Some((old_start, new_start))
+}
+
+pub fn quote_changed_lines(diff: DiffResult, path: str, start_line: u64, end_line: u64) -> QuotedChange fails { GitError } {
+    if start_line == 0u64 || end_line < start_line {
+        fail .InvalidLineRange { start_line, end_line, max_line: 0u64 }
+    }
+    let found: Option<FilePatch> = .None
+    for f in diff.files {
+        if f.path == path {
+            found = .Some(f.clone())
+            break
+        }
+    }
+    let .Some(fp) = found else { fail .NotFound { path: path.clone() } }
+    if fp.is_binary { fail .BinaryFile { path: path.clone() } }
+
+    let use_old = fp.kind is .Deleted
+    let old_line: u64 = 0u64
+    let new_line: u64 = 0u64
+    let max_seen: u64 = 0u64
+    let in_hunk = false
+    let picked: Vec<str> = []
+
+    for line in fp.patch.lines() {
+        if parse_hunk_header(line) is .Some((os, ns)) {
+            old_line = os
+            new_line = ns
+            in_hunk = true
+            continue
+        }
+        if !in_hunk || line.is_empty() { continue }
+        let prefix = line.byte(0u64)
+        if prefix == '+' {
+            let cur = new_line
+            if cur > max_seen { max_seen = cur }
+            if !use_old && cur >= start_line && cur <= end_line {
+                picked.push("${cur} | ${line}")
+            }
+            new_line += 1u64
+        } else if prefix == '-' {
+            let cur = if use_old { old_line } else { new_line }
+            if cur > max_seen { max_seen = cur }
+            if cur >= start_line && cur <= end_line {
+                if use_old {
+                    picked.push("${old_line} | ${line}")
+                } else {
+                    picked.push("  | ${line}")
+                }
+            }
+            old_line += 1u64
+        } else if prefix == ' ' {
+            let cur = if use_old { old_line } else { new_line }
+            if cur > max_seen { max_seen = cur }
+            if cur >= start_line && cur <= end_line {
+                picked.push("${cur} | ${line}")
+            }
+            old_line += 1u64
+            new_line += 1u64
+        }
+    }
+    if picked.is_empty() {
+        fail .InvalidLineRange { start_line, end_line, max_line: max_seen }
+    }
+    QuotedChange {
+        path: path.clone(),
+        start_line,
+        end_line,
+        excerpt: std.text.join(picked, "\n"),
+    }
+}
+
+pub fn quote_file_lines(path: str, content: str, start_line: u64, end_line: u64) -> QuotedChange fails { GitError } {
+    let lines = content.lines()
+    let total = lines.len()
+    if start_line == 0u64 || end_line < start_line || end_line > total {
+        fail .InvalidLineRange { start_line, end_line, max_line: total }
+    }
+    let picked: Vec<str> = []
+    for line_no in start_line..=end_line {
+        picked.push("${line_no} | ${lines[line_no - 1u64]}")
+    }
+    QuotedChange {
+        path: path.clone(),
+        start_line,
+        end_line,
+        excerpt: std.text.join(picked, "\n"),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pure ReviewSession: monotonic ReviewGen fencing & per-turn authorship
+// -----------------------------------------------------------------------------
+
+priv fn hash_snapshot_bytes(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    std.enc.hex_str(digest)
+}
+
+priv struct TurnBaseline {
+    priv turn_op: viz.contract.Operation
+    priv before: Map<str, Vec<u8>>
+    priv after: Option<Map<str, Vec<u8>>> = .None
+    priv proven_digests: Map<str, str> = Map.new<str, str>()
+}
+
+pub struct ReviewSession {
+    priv gen: ReviewGen
+    priv active_scope: DiffScope
+    priv applied_diff: Option<DiffResult> = .None
+    priv discarded: u64 = 0u64
+    priv turns: Vec<TurnBaseline> = []
+}
+
+pub fn ReviewSession.new(initial_scope: DiffScope) -> ReviewSession {
+    ReviewSession {
+        gen: ReviewGen { value: 1u64 },
+        active_scope: initial_scope.clone(),
+    }
+}
+
+pub fn ReviewSession.generation(s: ReviewSession) -> ReviewGen { s.gen }
+pub fn ReviewSession.scope(s: ReviewSession) -> DiffScope { s.active_scope.clone() }
+pub fn ReviewSession.current_diff(s: ReviewSession) -> Option<DiffResult> { s.applied_diff.clone() }
+pub fn ReviewSession.discarded_count(s: ReviewSession) -> u64 { s.discarded }
+
+/// Switches the active diff target, monotonically bumping ReviewGen and clearing any prior diff.
+pub fn ReviewSession.select_scope(mut s: ReviewSession, scope: DiffScope) -> ReviewGen {
+    s.gen = s.gen.next()
+    s.active_scope = scope.clone()
+    s.applied_diff = .None
+    s.gen
+}
+
+/// Applies an async diff result only if its generation matches the current ReviewGen.
+/// Older or mismatched generations are discarded cleanly.
+pub fn ReviewSession.apply_diff(mut s: ReviewSession, gen: ReviewGen, result: DiffResult) -> bool {
+    if gen != s.gen {
+        s.discarded += 1u64
+        return false
+    }
+    s.applied_diff = .Some(result.clone())
+    true
+}
+
+/// Records the file snapshot immediately before `turn_op` begins executing.
+pub fn ReviewSession.record_turn_baseline(mut s: ReviewSession, turn_op: viz.contract.Operation, files: Map<str, Vec<u8>>) {
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_op == turn_op {
+            s.turns[i].before = files.clone()
+            s.turns[i].after = .None
+            s.turns[i].proven_digests = Map.new<str, str>()
+            return
+        }
+    }
+    s.turns.push(TurnBaseline { turn_op, before: files.clone() })
+}
+
+/// Records post-turn files and the exact subset of paths proven to be written by `turn_op`.
+/// Paths modified outside `proven_paths` (e.g. concurrent edits in a shared working folder)
+/// are NOT attributed to `turn_op`.
+pub fn ReviewSession.complete_turn(
+    mut s: ReviewSession,
+    turn_op: viz.contract.Operation,
+    after_files: Map<str, Vec<u8>>,
+    proven_paths: [str],
+) {
+    let idx: Option<u64> = .None
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_op == turn_op {
+            idx = .Some(i)
+            break
+        }
+    }
+    let slot = match idx {
+        .Some(i) => i
+        .None => {
+            s.turns.push(TurnBaseline { turn_op, before: Map.new<str, Vec<u8>>() })
+            s.turns.len() - 1u64
+        }
+    }
+    let proven: Map<str, str> = Map.new<str, str>()
+    for p in proven_paths {
+        let before_bytes: [u8] = match s.turns[slot].before.get_view(p) {
+            .Some(v) => v.view_of()
+            .None => []
+        }
+        let after_bytes: [u8] = match after_files.get_view(p) {
+            .Some(v) => v.view_of()
+            .None => []
+        }
+        if !std.bytes.eq(before_bytes, after_bytes) {
+            proven.insert(p.clone(), hash_snapshot_bytes(after_bytes))
+        }
+    }
+    s.turns[slot].after = .Some(after_files.clone())
+    s.turns[slot].proven_digests = move proven
+}
+
+/// Classifies whether `path` with `current_bytes` is proven authored by a recorded turn
+/// or is an unattributed/post-modified edit in a shared working tree.
+pub fn ReviewSession.classify_authorship(s: ReviewSession, path: str, current_bytes: [u8]) -> Authorship {
+    let cur_digest = hash_snapshot_bytes(current_bytes)
+    let i = s.turns.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.turns[i].proven_digests.get_view(path) is .Some(expected) {
+            if expected == cur_digest {
+                return .ProvenTurn(s.turns[i].turn_op)
+            }
+            return .SharedWorkingTree
+        }
+    }
+    .SharedWorkingTree
+}
+
+/// Computes a unified diff from `turn_op`'s recorded baseline to its post-turn snapshot.
+pub fn ReviewSession.diff_turn(s: ReviewSession, turn_op: viz.contract.Operation, context: u64 = 3u64) -> DiffResult fails { GitError } {
+    let found: Option<u64> = .None
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_op == turn_op {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(slot) = found else {
+        fail .InvalidScope { detail: "unknown turn baseline" }
+    }
+    let .Some(after_map) = s.turns[slot].after else {
+        fail .InvalidScope { detail: "turn has no completed post-snapshot" }
+    }
+    let seen: Set<str> = Set.new<str>()
+    let paths: Vec<str> = []
+    for k in s.turns[slot].before.keys_view() {
+        if seen.insert(k.clone()) { paths.push(k.clone()) }
+    }
+    for k in after_map.keys_view() {
+        if seen.insert(k.clone()) { paths.push(k.clone()) }
+    }
+    paths.sort()
+    let patches: Vec<FilePatch> = []
+    for p in paths {
+        let old_opt = s.turns[slot].before.get_view(p)
+        let new_opt = after_map.get_view(p)
+        let (old_mode, old_bytes): (u32, [u8]) = match old_opt {
+            .Some(v) => (0o100644u32, v.view_of())
+            .None => (0u32, [])
+        }
+        let (new_mode, new_bytes): (u32, [u8]) = match new_opt {
+            .Some(v) => (0o100644u32, v.view_of())
+            .None => (0u32, [])
+        }
+        if old_mode == new_mode && std.bytes.eq(old_bytes, new_bytes) { continue }
+        let kind: git.diff.DeltaKind = if old_mode == 0u32 {
+            .Added
+        } else if new_mode == 0u32 {
+            .Deleted
+        } else {
+            .Modified
+        }
+        let old_oid: Option<git.Oid> = if old_mode == 0u32 { .None } else { .Some(git.Oid.hash_object(.Sha1, .Blob, old_bytes)) }
+        let new_oid: Option<git.Oid> = if new_mode == 0u32 { .None } else { .Some(git.Oid.hash_object(.Sha1, .Blob, new_bytes)) }
+        patches.push(build_file_patch(p, kind, old_mode, new_mode, old_oid, new_oid, old_bytes, new_bytes, context))
+    }
+    assemble_diff(.TurnSnapshot { turn_op }, move patches)
+}

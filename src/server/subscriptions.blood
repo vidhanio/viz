@@ -1,17 +1,5 @@
 namespace viz.server
 
-/// Identity role of a thread within a project.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub enum ThreadKind { Thread, Lead, Bot }
-
-/// Monotonic counter incremented each time a thread/bot's active context is wiped.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct WipeGeneration { pub value: u64 }
-
-pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
-    WipeGeneration { value: g.value + 1 }
-}
-
 /// Server-assigned identifier for an explicit watch subscription.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct SubscriptionId { pub value: u64 }
@@ -49,45 +37,6 @@ pub struct WakeupKey {
     pub source: viz.contract.Target
     pub revision: viz.contract.Revision
     pub trigger: WakeupTrigger
-}
-
-/// Typed refusal reasons for thread identity, pause, wipe, message, and watch operations.
-@derive(Copy, Eq, Show)
-pub enum SubscriptionError {
-    DuplicateLead
-    LeadProtected
-    UnknownThread
-    EmptyMessage
-    EmptyTargets
-    InvalidPauseState
-    UnknownSubscription
-}
-
-/// Durable identity, hierarchy, pause, and context-wipe policy for a thread, lead, or bot.
-@derive(Eq)
-pub struct ThreadPolicy {
-    pub target: viz.contract.Target
-    pub kind: ThreadKind = .Thread
-    pub parent: Option<viz.contract.Thread> = .None
-    pub cwd: str = ""
-    pub instructions: str = ""
-    pub paused: bool = false
-    pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
-    pub context_since: viz.contract.EntryPos = viz.contract.EntryPos { value: 0 }
-}
-
-/// Resolves the parent `Target` in the same project, if this thread has a parent.
-pub fn ThreadPolicy.parent_target(p: ThreadPolicy) -> Option<viz.contract.Target> {
-    match p.parent {
-        .Some(parent_thread) => .Some(viz.contract.Target { project: p.target.project, thread: parent_thread })
-        .None => .None
-    }
-}
-
-/// Returns whether an entry at `pos` belongs to the thread's active context window.
-/// Entries before `context_since` remain searchable in history without entering new turns.
-pub fn ThreadPolicy.in_active_context(p: ThreadPolicy, pos: viz.contract.EntryPos) -> bool {
-    pos.value >= p.context_since.value
 }
 
 /// Explicit subscription watching one or more targets under `WatchMode.All` or `WatchMode.Any`.
@@ -618,12 +567,6 @@ pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, subscriber: v
         let _ = b.delivered.insert(item.key)
     }
     .Some(move pw)
-}
-
-priv fn compare_policy_by_target(a: ThreadPolicy, b: ThreadPolicy) -> Ordering {
-    if a.target < b.target { .Less }
-    else if a.target > b.target { .Greater }
-    else { .Equal }
 }
 
 priv fn compare_watch_by_id(a: Watch, b: Watch) -> Ordering {
